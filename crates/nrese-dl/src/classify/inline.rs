@@ -69,10 +69,8 @@ pub fn eliminate(n: &Normalised) -> (Normalised, Inlined) {
     stats.flipped = flipped;
     stats.clauses_after = clauses.len();
     stats.wide_after = wide(&clauses);
-    let out = Normalised {
-        clauses,
-        ..n.clone()
-    };
+    let mut out = n.clone();
+    out.clauses = clauses;
     (out, stats)
 }
 

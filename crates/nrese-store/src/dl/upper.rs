@@ -5,7 +5,7 @@
 //! a clash fact). It is evaluated **over L ∪ data**: its input is the store's
 //! materialised view (asserted and inferred statements, every graph) plus the program's
 //! own facts, so U1 ⊇ L by construction. Only what it derives beyond that input is kept
-//! here, in [`Stack`]: never in the engine's inferred stack, so never visible as inferred
+//! here, in a [`TripleVersion`]: never in the engine's inferred stack, so never visible as inferred
 //! data. Queries read it through a snapshot of their own (`super::query`).
 //!
 //! **Maintained per commit** by the reasoner's delta executor (`nrese_reasoner::delta`),
@@ -28,229 +28,21 @@
 //! commit's equality would give classes ([`Change::merges`]): the delta executor reads
 //! facts as stored, and a class that may split is never maintained.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nrese_dl::bounds;
-use nrese_engine::{CountedSnapshot, GraphSelector, QuadPattern, ReadModel, Snapshot, TermId};
-use nrese_owl::{Normalised, Ontology};
+use nrese_engine::{
+    CountedSnapshot, GraphSelector, QuadPattern, ReadModel, Snapshot, TermId, TripleVersion,
+};
+use nrese_exec::ChargedMap;
+use nrese_owl::{NormalisedData, ReadView};
 use nrese_rdf::{LiteralRef, NamedNodeRef, TermRef};
 use nrese_reasoner::delta::{self, Base, VisitsBase};
 use nrese_reasoner::eval::{GroundProgram, Poller, Probe, Schema, Stop, Stopped, Visit};
 use nrese_reasoner::ir::{self, Triple};
-
-/// U1's own facts beyond its input, indexed for every bound pattern. What it holds is charged
-/// to `held` before it grows ([`Self::try_insert`], SYN-61); a fact's share is released once
-/// it is removed and the trees have freed what they free.
-#[derive(Debug, Default)]
-pub struct Stack {
-    spo: BTreeSet<[u64; 3]>,
-    pos: BTreeSet<[u64; 3]>,
-    osp: BTreeSet<[u64; 3]>,
-    /// Facts per predicate, for the delta executor's estimates.
-    per_predicate: std::collections::HashMap<u64, usize>,
-    /// Last: released after the trees and table it covers are freed.
-    held: Option<nrese_exec::Reservation>,
-}
-
-/// The largest node of the stack's trees: std's B-tree (B = 6) internal node, 11 keys, 12
-/// child links, a parent link and two 16-bit counts, aligned.
-const TREE_NODE: usize =
-    (11 * size_of::<[u64; 3]>() + 13 * size_of::<usize>() + 4).next_multiple_of(8);
-/// An upper bound on what one fact takes in each tree: every node but the root holds at
-/// least 5 keys, after an insert and after a remove alike (std's B-tree rebalances an
-/// underfull node), so the nodes number at most one per 5 keys, the root aside.
-const TREE_FACT: usize = TREE_NODE.div_ceil(5);
-/// An upper bound on what one more predicate takes in the per-predicate table: an entry and
-/// its control byte at a load of 7/8 rounded up to a power of two (so at most 16/7 slots an
-/// entry), the old table beside the new one while it grows (half as many again).
-const PREDICATE: usize = (16 + 1) * 16 * 3 / (7 * 2) + 1;
-/// What the stack takes once it holds anything: each tree's root, which may hold fewer than 5
-/// keys, and the table's smallest allocation (4 slots and its control group), twice over while
-/// it grows.
-const FIRST: usize = 3 * TREE_NODE + 2 * (4 * (16 + 1) + 16);
-
-impl Stack {
-    /// An empty stack charging what it holds to `budget`.
-    pub fn within(budget: &std::sync::Arc<nrese_exec::Budget>) -> Self {
-        Self {
-            held: Some(nrese_exec::Reservation::new(std::sync::Arc::clone(budget))),
-            ..Self::default()
-        }
-    }
-
-    /// `Self::insert`, charging what the fact takes first; nothing is inserted where the
-    /// budget can't take it.
-    pub fn try_insert(&mut self, t: Triple) -> Result<bool, nrese_exec::BudgetExceeded> {
-        if self.spo.contains(&t) {
-            return Ok(false);
-        }
-        if let Some(held) = &mut self.held {
-            // Charged once and kept: the roots and the table, which removes don't shrink.
-            let first = if held.bytes() == 0 { FIRST } else { 0 };
-            let predicate = match self.per_predicate.contains_key(&t[1]) {
-                true => 0,
-                false => PREDICATE,
-            };
-            held.charge(3 * TREE_FACT + first + predicate)?;
-        }
-        Ok(self.insert(t))
-    }
-
-    /// `Self::remove`, releasing the fact's share of the trees once they have freed it.
-    pub fn remove_charged(&mut self, t: Triple) -> bool {
-        let removed = self.remove(t);
-        if removed && let Some(held) = &mut self.held {
-            held.release(3 * TREE_FACT);
-        }
-        removed
-    }
-    pub fn len(&self) -> usize {
-        self.spo.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.spo.is_empty()
-    }
-
-    pub fn contains(&self, t: &Triple) -> bool {
-        self.spo.contains(t)
-    }
-
-    /// Uncharged: [`Self::try_insert`] outside this module.
-    fn insert(&mut self, [s, p, o]: Triple) -> bool {
-        if !self.spo.insert([s, p, o]) {
-            return false;
-        }
-        self.pos.insert([p, o, s]);
-        self.osp.insert([o, s, p]);
-        *self.per_predicate.entry(p).or_default() += 1;
-        true
-    }
-
-    /// Uncharged: [`Self::remove_charged`] outside this module.
-    fn remove(&mut self, [s, p, o]: Triple) -> bool {
-        if !self.spo.remove(&[s, p, o]) {
-            return false;
-        }
-        self.pos.remove(&[p, o, s]);
-        self.osp.remove(&[o, s, p]);
-        if let Some(n) = self.per_predicate.get_mut(&p) {
-            *n -= 1;
-        }
-        true
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = Triple> + '_ {
-        self.spo.iter().copied()
-    }
-
-    /// An upper bound on the facts matching `pattern`, zero only if none does. O(log n).
-    pub fn estimate(&self, pattern: [Option<u64>; 3]) -> usize {
-        self.estimate_counted(pattern, &|| true)
-    }
-
-    /// [`Self::estimate`], each fact its search for a match passes over counted with
-    /// `visited` (false once the reader's poller has stopped: then 0, an answer that means
-    /// nothing).
-    pub fn estimate_counted(&self, pattern: [Option<u64>; 3], visited: &dyn Fn() -> bool) -> usize {
-        let bound = match pattern[1] {
-            Some(p) => self.per_predicate.get(&p).copied().unwrap_or(0),
-            None => self.len(),
-        };
-        if bound == 0 {
-            return 0;
-        }
-        let mut any = false;
-        self.first(pattern, visited, &mut any);
-        if any { bound } else { 0 }
-    }
-
-    /// Whether a fact matches `pattern`, by the index whose prefix it binds, each fact it
-    /// passes over counted with `visited`.
-    fn first(&self, pattern: [Option<u64>; 3], visited: &dyn Fn() -> bool, any: &mut bool) {
-        let hit = |set: &BTreeSet<[u64; 3]>, prefix: &[u64], test: &dyn Fn(&[u64; 3]) -> bool| {
-            let mut low = [0u64; 3];
-            let mut high = [u64::MAX; 3];
-            low[..prefix.len()].copy_from_slice(prefix);
-            high[..prefix.len()].copy_from_slice(prefix);
-            let mut found = false;
-            for t in set.range(low..=high) {
-                if !visited() {
-                    return false;
-                }
-                if test(t) {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
-        *any = match pattern {
-            [Some(s), Some(p), o] => hit(&self.spo, &[s, p], &|t| o.is_none_or(|o| t[2] == o)),
-            [Some(s), None, o] => hit(&self.spo, &[s], &|t| o.is_none_or(|o| t[2] == o)),
-            [None, Some(p), Some(o)] => hit(&self.pos, &[p, o], &|_| true),
-            [None, Some(p), None] => hit(&self.pos, &[p], &|_| true),
-            [None, None, Some(o)] => hit(&self.osp, &[o], &|_| true),
-            [None, None, None] => !self.is_empty(),
-        };
-    }
-
-    /// The facts matching `pattern`, by the index whose prefix it binds. O(log n + k).
-    pub fn scan(&self, pattern: [Option<u64>; 3], f: &mut dyn FnMut(Triple)) {
-        self.visit(pattern, &mut |t| {
-            if let Some(t) = t {
-                f(t);
-            }
-            true
-        });
-    }
-
-    /// Hands each fact of the index range `pattern` binds to `f` as it reads it: `Some` for
-    /// a match, `None` for one it passes over; ends once `f` returns false (the reader's
-    /// poller stopped).
-    pub fn visit(&self, pattern: [Option<u64>; 3], f: &mut dyn FnMut(Option<Triple>) -> bool) {
-        fn range<'s>(
-            set: &'s BTreeSet<[u64; 3]>,
-            prefix: &[u64],
-        ) -> impl Iterator<Item = [u64; 3]> + use<'s> {
-            let mut low = [0u64; 3];
-            let mut high = [u64::MAX; 3];
-            low[..prefix.len()].copy_from_slice(prefix);
-            high[..prefix.len()].copy_from_slice(prefix);
-            set.range(low..=high).copied()
-        }
-        let matches = |t: &Triple| {
-            pattern
-                .iter()
-                .zip(t)
-                .all(|(bound, value)| bound.is_none_or(|b| b == *value))
-        };
-        let mut hand = |t: Triple| f(matches(&t).then_some(t));
-        let _ = match pattern {
-            [Some(s), Some(p), _] => range(&self.spo, &[s, p]).try_for_each(|t| go(hand(t))),
-            [Some(s), None, _] => range(&self.spo, &[s]).try_for_each(|t| go(hand(t))),
-            [None, Some(p), Some(o)] => {
-                range(&self.pos, &[p, o]).try_for_each(|[p, o, s]| go(hand([s, p, o])))
-            }
-            [None, Some(p), None] => {
-                range(&self.pos, &[p]).try_for_each(|[p, o, s]| go(hand([s, p, o])))
-            }
-            [None, None, Some(o)] => {
-                range(&self.osp, &[o]).try_for_each(|[o, s, p]| go(hand([s, p, o])))
-            }
-            [None, None, None] => self.spo.iter().try_for_each(|&t| go(hand(t))),
-        };
-    }
-}
-
-/// `try_for_each`'s step: go on while `true`.
-fn go(on: bool) -> std::ops::ControlFlow<()> {
-    match on {
-        true => std::ops::ControlFlow::Continue(()),
-        false => std::ops::ControlFlow::Break(()),
-    }
-}
+use nrese_reasoner::representatives::EqualityClasses;
 
 /// A pattern over every graph.
 fn pattern([s, p, o]: [Option<u64>; 3]) -> QuadPattern {
@@ -270,7 +62,7 @@ fn pattern([s, p, o]: [Option<u64>; 3]) -> QuadPattern {
 /// it, U1 would miss what such an equality entails and stop being an upper bound. A
 /// literal whose value can't be read (ill-typed, outside the map, beyond the value spaces)
 /// is its own, and U1 then proves no consistency: an equal value written otherwise would be
-/// a join it misses ([`Upper::proves_consistency`], [`Upper::reads_every_value`]).
+/// a join it misses ([`UpperVersion::proves_consistency`]).
 /// Representatives are ids the store has already: nothing is interned (replicas too).
 #[derive(Debug, Default)]
 pub(crate) struct Values {
@@ -434,7 +226,7 @@ struct UpperBase<'a> {
     /// (REAS-3, sweeps SW020, SW021).
     view: CountedSnapshot,
     facts: &'a HashSet<Triple>,
-    stack: &'a Stack,
+    stack: &'a TripleVersion,
     values: &'a Noting<'a>,
 }
 
@@ -516,11 +308,17 @@ impl VisitsBase for UpperBase<'_> {
                 return;
             }
         }
-        // Each stack fact the index range holds is a position, the ones it passes over too.
-        self.stack.visit(bound, &mut |t| match t {
-            Some(t) => visit.fact(t),
-            None => visit.skip(),
-        });
+        let Ok(facts) = self.stack.scan_counted(bound, &reads) else {
+            return;
+        };
+        for fact in facts {
+            let Ok(fact) = fact else {
+                return;
+            };
+            if !visit.fact(fact) {
+                return;
+            }
+        }
     }
 
     /// The view's count's work counted on `probe` as it goes; [`Stopped`]
@@ -532,7 +330,7 @@ impl VisitsBase for UpperBase<'_> {
                 probe.visited(n)
             })?
             .at_least();
-        let stack = self.stack.estimate_counted(bound, &|| probe.units(1));
+        let stack = estimate(self.stack, bound, &|n| probe.visited(n))?;
         probe.ended()?;
         // An expanded count past `u64` reads as its maximum (`Snapshot::count_in`): the sum
         // saturates too, never wrapping to a smaller estimate.
@@ -543,13 +341,30 @@ impl VisitsBase for UpperBase<'_> {
     }
 
     fn holds(&self, fact: Triple, probe: Probe<'_, '_>) -> Result<bool, Stopped> {
-        Ok(self.stack.contains(&fact) || self.asserts(fact, probe)?)
+        Ok(self
+            .stack
+            .any_counted(fact.map(Some), &|n| probe.visited(n))?
+            || self.asserts(fact, probe)?)
     }
 
     /// Each literal member the view is asked about is a unit, counted as it is asked.
     fn asserts(&self, fact: Triple, probe: Probe<'_, '_>) -> Result<bool, Stopped> {
         Ok(self.facts.contains(&fact) || self.in_view(fact, probe.poller())?)
     }
+}
+
+/// Upper bound on the matching facts. A narrower shape reports zero only after a
+/// counted probe establishes that it is empty.
+fn estimate(
+    stack: &TripleVersion,
+    bound @ [s, p, o]: [Option<u64>; 3],
+    visit: nrese_engine::Visitor<'_>,
+) -> Result<usize, Stopped> {
+    let count = p.map_or_else(|| stack.len(), |p| stack.count_predicate(p));
+    if count != 0 && (s.is_some() || o.is_some()) && !stack.any_counted(bound, visit)? {
+        return Ok(0);
+    }
+    Ok(count)
 }
 
 /// Gives IRIs and literals their ids in the store's dictionary (U1's own terms: fresh
@@ -607,6 +422,14 @@ impl Change {
     /// Whether the change equates two terms ([`Self::merges`] field).
     pub fn merges(&self) -> bool {
         self.merges
+    }
+
+    #[cfg(test)]
+    pub(super) fn inserting(fact: Triple) -> Self {
+        Self {
+            insert: vec![fact],
+            ..Self::default()
+        }
     }
 }
 
@@ -676,17 +499,177 @@ fn check_stop(stop: Stop<'_>) -> Result<(), GaveUp> {
     }
 }
 
-/// U1: the compiled program, its rules as the reasoner's, and its stack.
+/// The immutable part of U1 a read can keep while a commit updates the stack.
+pub(super) struct ProgramFacts {
+    pub(super) triples: HashSet<Triple>,
+    pub(super) classes: nrese_reasoner::representatives::EqualityClasses,
+}
+
+/// Incremental gap-signature counts across the disjoint union `stack ∪ eligible` when U1 has
+/// no equality classes, excluding `clash` and U1's own internal class or predicate terms.
+/// Each entry holds `(total_facts, named_facts)` so view construction reads the gap signature
+/// in O(|gap signature|) without scanning `stack` or `eligible`.
+///
+/// Its tables are charged to the bounds' kept memory before they grow, and released when they
+/// drop (SYN-61). It is built and staged under the operation's poller: stopped or refused, the
+/// scratch is dropped and the version keeps no summary, so the view scans `stack ∪ eligible`.
+#[derive(Debug)]
+pub(super) struct GapSummary {
+    pub(super) classes: ChargedMap<u64, (u64, u64)>,
+    pub(super) predicates: ChargedMap<u64, (u64, u64)>,
+}
+
+impl GapSummary {
+    fn empty(budget: &Arc<nrese_exec::Budget>) -> Self {
+        Self {
+            classes: ChargedMap::new(Arc::clone(budget)),
+            predicates: ChargedMap::new(Arc::clone(budget)),
+        }
+    }
+
+    /// `None` where `poll` stopped or `budget` refused it.
+    fn from_versions(
+        program: &bounds::Program,
+        stack: &TripleVersion,
+        eligible: &TripleVersion,
+        budget: &Arc<nrese_exec::Budget>,
+        poll: &Poller<'_>,
+    ) -> Option<Self> {
+        let mut summary = Self::empty(budget);
+        for t in stack.scan([None; 3]).chain(eligible.scan([None; 3])) {
+            if poll.tick() {
+                return None;
+            }
+            summary.add(program, t).ok()?;
+        }
+        Some(summary)
+    }
+
+    /// This summary changed by `added` and `removed`, in a copy charged to `budget`: `None`
+    /// where `poll` stopped or `budget` refused it.
+    fn staged<'t>(
+        &self,
+        program: &bounds::Program,
+        added: impl Iterator<Item = &'t Triple>,
+        removed: impl Iterator<Item = &'t Triple>,
+        budget: &Arc<nrese_exec::Budget>,
+        poll: &Poller<'_>,
+    ) -> Option<Self> {
+        let mut next = Self::empty(budget);
+        for (from, to) in [
+            (&self.classes, &mut next.classes),
+            (&self.predicates, &mut next.predicates),
+        ] {
+            for (&key, &counts) in from.iter() {
+                if poll.tick() {
+                    return None;
+                }
+                to.insert(key, counts).ok()?;
+            }
+        }
+        for &t in added {
+            if poll.tick() {
+                return None;
+            }
+            next.add(program, t).ok()?;
+        }
+        for &t in removed {
+            if poll.tick() {
+                return None;
+            }
+            next.remove(program, t);
+        }
+        Some(next)
+    }
+
+    fn add(
+        &mut self,
+        program: &bounds::Program,
+        [s, p, o]: Triple,
+    ) -> Result<(), nrese_exec::BudgetExceeded> {
+        if p == program.names.clash {
+            return Ok(());
+        }
+        if p == program.names.rdf_type {
+            if program.is_internal(o) {
+                return Ok(());
+            }
+            let (entry, _) = self.classes.get_or_insert_with(o, Default::default)?;
+            entry.0 += 1;
+            if !program.is_internal(s) {
+                entry.1 += 1;
+            }
+        } else {
+            if program.is_internal(p) {
+                return Ok(());
+            }
+            let (entry, _) = self.predicates.get_or_insert_with(p, Default::default)?;
+            entry.0 += 1;
+            if !program.is_internal(s) && !program.is_internal(o) {
+                entry.1 += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, program: &bounds::Program, [s, p, o]: Triple) {
+        if p == program.names.clash {
+            return;
+        }
+        if p == program.names.rdf_type {
+            if program.is_internal(o) {
+                return;
+            }
+            if let Some(entry) = self.classes.get_mut(&o) {
+                debug_assert!(entry.0 > 0);
+                entry.0 = entry.0.saturating_sub(1);
+                if !program.is_internal(s) {
+                    debug_assert!(entry.1 > 0);
+                    entry.1 = entry.1.saturating_sub(1);
+                }
+                if entry.0 == 0 {
+                    self.classes.remove(&o);
+                }
+            }
+        } else {
+            if program.is_internal(p) {
+                return;
+            }
+            if let Some(entry) = self.predicates.get_mut(&p) {
+                debug_assert!(entry.0 > 0);
+                entry.0 = entry.0.saturating_sub(1);
+                if !program.is_internal(s) && !program.is_internal(o) {
+                    debug_assert!(entry.1 > 0);
+                    entry.1 = entry.1.saturating_sub(1);
+                }
+                if entry.0 == 0 {
+                    self.predicates.remove(&p);
+                }
+            }
+        }
+    }
+}
+
+/// Immutable evidence held together by a read of one publication.
+#[derive(Clone)]
+pub struct UpperVersion {
+    pub(crate) program: Arc<bounds::Program>,
+    pub(crate) stack: TripleVersion,
+    pub(crate) eligible: TripleVersion,
+    pub(super) gap: Option<Arc<GapSummary>>,
+    facts: Arc<ProgramFacts>,
+    values_unread: bool,
+    pub(crate) literals_by_value: usize,
+}
+
+/// U1: its published read evidence and the writer's state for maintaining it.
 pub struct Upper {
-    pub program: bounds::Program,
+    pub(super) version: UpperVersion,
     rules: Vec<ir::Rule>,
     schema: Schema,
     /// The `owl:sameAs` id `rules` hold the equality rules over, if they do, asked once with
     /// them ([`nrese_reasoner::delta::Rules::equality`]).
     equality: Option<u64>,
-    /// The program's facts.
-    facts: HashSet<Triple>,
-    pub stack: Stack,
     /// The classes U1 was compiled for: memberships in others change it.
     signature: HashSet<u64>,
     /// Its object and data properties: an assertion that uses one as the other kind, or
@@ -702,19 +685,25 @@ pub struct Upper {
     /// as its change is computed and kept with the change ([`Self::apply`]): U1 is read,
     /// never changed, while the change is computed.
     values: Values,
-    /// The `owl:sameAs` classes, by representative: the stack is over them.
-    classes: nrese_reasoner::representatives::EqualityClasses,
     rdf_type: u64,
     same_as: u64,
     /// How long the last evaluation or maintenance took.
     pub elapsed: Duration,
 }
 
+impl std::ops::Deref for Upper {
+    type Target = UpperVersion;
+
+    fn deref(&self) -> &Self::Target {
+        &self.version
+    }
+}
+
 impl std::fmt::Debug for Upper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Upper")
             .field("rules", &self.rules.len())
-            .field("facts", &self.facts.len())
+            .field("facts", &self.facts.triples.len())
             .field("stack", &self.stack.len())
             .finish_non_exhaustive()
     }
@@ -751,7 +740,6 @@ fn reasoner_rules(program: &bounds::Program, values: &Values) -> Vec<ir::Rule> {
         .collect()
 }
 
-/// The materialised view's facts (every graph, each once).
 /// The materialised view's facts (every graph, each once), charged to `budget` as they are
 /// collected (SYN-61: the whole view, U1's build's largest scratch).
 fn view_facts(
@@ -760,20 +748,53 @@ fn view_facts(
     budget: &std::sync::Arc<nrese_exec::Budget>,
 ) -> Result<nrese_exec::ChargedVec<Triple>, GaveUp> {
     let mut facts = nrese_exec::ChargedVec::new(std::sync::Arc::clone(budget));
-    for q in view.quads_for_pattern_in(ReadModel::Materialised, &pattern([None, None, None])) {
-        if facts.len() % 1024 == 0 {
-            check_stop(stop)?;
+    let stopped = std::cell::RefCell::new(Ok(()));
+    let stop_scan = || {
+        if stopped.borrow().is_ok() {
+            *stopped.borrow_mut() = check_stop(stop);
         }
+        stopped.borrow().is_err()
+    };
+    let poll = super::query::polled(&stop_scan);
+    let visit = |units| !poll.spend(units);
+    let counted = view.counted();
+    for q in counted.quads(
+        ReadModel::Materialised,
+        &pattern([None, None, None]),
+        &visit,
+    ) {
+        let Ok(q) = q else {
+            return Err(stopped
+                .borrow()
+                .as_ref()
+                .expect_err("the visitor stopped")
+                .clone());
+        };
         facts
             .push([q.subject.raw(), q.predicate.raw(), q.object.raw()])
             .map_err(|_| GaveUp::refused(SCRATCH_REFUSED))?;
     }
-    sort_dedup(&mut facts);
+    check_stop(stop)?;
     Ok(facts)
 }
 
 /// Why U1 isn't available when its build's scratch doesn't fit.
 const SCRATCH_REFUSED: &str = "its evaluation's input doesn't fit the queries' memory";
+
+fn facts_refused(_: nrese_exec::BudgetExceeded) -> GaveUp {
+    GaveUp::refused("its facts don't fit the queries' memory")
+}
+
+fn is_eligible(
+    view: &Snapshot,
+    classes: &EqualityClasses,
+    fact: Triple,
+    stacked: impl FnOnce() -> bool,
+) -> bool {
+    !fact.iter().any(|&id| classes.class_of(id).is_some())
+        && !super::bounds::in_view(view, fact)
+        && !stacked()
+}
 
 /// `facts` sorted, each once; in place, allocating nothing.
 pub(crate) fn sort_dedup(facts: &mut nrese_exec::ChargedVec<Triple>) {
@@ -793,9 +814,9 @@ impl Upper {
     /// ontology was read from). `resolve` gives U1's own terms their ids (`None`: not in
     /// a replica's dictionary yet, and U1 isn't available); `stop` ends the evaluation (U1
     /// is then not available). O(the closure).
-    pub fn build(
-        ontology: &Ontology,
-        normalised: &Normalised,
+    pub fn build<A>(
+        ontology: &ReadView,
+        normalised: &NormalisedData<A>,
         view: &Snapshot,
         resolve: &dyn Fn(TermRef<'_>) -> Option<TermId>,
         stop: Stop<'_>,
@@ -807,9 +828,16 @@ impl Upper {
             resolve,
             missing: false,
         };
-        let mut program = bounds::compile(ontology, normalised, &mut |iri| {
-            ir::Vocabulary::iri(&mut vocabulary, iri)
-        });
+        let stopped = |_| GaveUp::new("the upper bound's evaluation was stopped");
+        let mut poll = nrese_owl::Poll::new(stop).map_err(stopped)?;
+        let mut program = bounds::compile_within(
+            ontology,
+            normalised,
+            bounds::Options::default(),
+            &mut |iri| ir::Vocabulary::iri(&mut vocabulary, iri),
+            &mut poll,
+        )
+        .map_err(stopped)?;
         let schema = Schema::owl(&mut vocabulary);
         if vocabulary.missing {
             return Err(GaveUp::new(
@@ -820,7 +848,23 @@ impl Upper {
         let compared = program.compared_predicates();
         let mut values = Values::default();
         let mut input = view_facts(view, stop, kept)?;
-        values.add_objects(view, input.iter(), compared);
+        input
+            .reserve(program.facts.len())
+            .map_err(|_| GaveUp::refused(SCRATCH_REFUSED))?;
+        // The input's existing charge travels through the sort and the evaluation.
+        let (input, input_held) = input.into_parts();
+        let mut input = input;
+        let mut poll = nrese_owl::Poll::new(stop).map_err(stopped)?;
+        if !compared.is_empty() {
+            // The first literal of a value in SPO order is its representative.
+            poll.canonical(&mut input).map_err(stopped)?;
+            for &[_, p, o] in &input {
+                poll.tick(1).map_err(stopped)?;
+                if compared.contains(&p) {
+                    values.add(view, o);
+                }
+            }
+        }
         let program_facts: Vec<Triple> = program.facts.iter().map(|(f, _)| *f).collect();
         values.add_objects(view, &program_facts, compared);
         for rule in &program.rules {
@@ -844,17 +888,17 @@ impl Upper {
         }
         rules.retain(ir::Rule::fits);
         let facts: HashSet<Triple> = program_facts.iter().map(|&f| values.map(f)).collect();
-        for t in input.iter_mut() {
-            *t = values.map(*t);
+        if !values.rep.is_empty() {
+            for t in &mut input {
+                poll.tick(1).map_err(stopped)?;
+                *t = values.map(*t);
+            }
         }
         for &fact in &facts {
-            input
-                .push(fact)
-                .map_err(|_| GaveUp::refused(SCRATCH_REFUSED))?;
+            poll.tick(1).map_err(stopped)?;
+            input.push(fact);
         }
-        sort_dedup(&mut input);
-        // The input's charge is held until the evaluation that consumes it returns.
-        let (input, input_held) = input.into_parts();
+        poll.canonical(&mut input).map_err(stopped)?;
         // Equality by representatives: the closure over one term per class, the input's
         // facts that mention a class rewritten beside it, each other identity placed in
         // its class.
@@ -870,13 +914,12 @@ impl Upper {
         let same_as = program.names.same_as;
         // What U1 keeps of the evaluation, charged to `kept` before it is made (SYN-61); the
         // evaluation's own working set is watched (`stop`), as the support sets' is.
-        let mut stack = Stack::within(kept);
-        let refused = |_| GaveUp::refused("its facts don't fit the queries' memory");
+        let mut facts_derived = nrese_exec::ChargedVec::new(Arc::clone(kept));
         for (i, t) in m.derived.into_iter().enumerate() {
             if i % 1024 == 0 {
                 check_stop(stop)?;
             }
-            stack.try_insert(t).map_err(refused)?;
+            facts_derived.push(t).map_err(facts_refused)?;
         }
         // The input is consumed and the derived facts (which may have reused it) freed.
         drop(input_held);
@@ -885,11 +928,29 @@ impl Upper {
                 if i % 1024 == 0 {
                     check_stop(stop)?;
                 }
-                stack
-                    .try_insert([member, same_as, representative])
-                    .map_err(refused)?;
+                facts_derived
+                    .push([member, same_as, representative])
+                    .map_err(facts_refused)?;
             }
         }
+        let stack =
+            TripleVersion::build(facts_derived.iter().copied(), kept).map_err(facts_refused)?;
+        drop(facts_derived);
+        let eligible = TripleVersion::build(
+            facts
+                .iter()
+                .copied()
+                .filter(|&t| is_eligible(view, &m.classes, t, || stack.contains(t))),
+            kept,
+        )
+        .map_err(facts_refused)?;
+        let gap = m
+            .classes
+            .is_empty()
+            .then(|| Poller::new(stop))
+            .flatten()
+            .and_then(|poll| GapSummary::from_versions(&program, &stack, &eligible, kept, &poll))
+            .map(Arc::new);
         let s = &program.signature;
         let signature = s.classes.iter().copied().collect();
         let object_properties = s.object_properties.iter().copied().collect();
@@ -897,18 +958,26 @@ impl Upper {
         Ok(Self {
             rdf_type: program.names.rdf_type,
             same_as: program.names.same_as,
-            program,
             equality: nrese_reasoner::representatives::same_as(&rules, schema.same_as()),
             rules,
             schema,
-            facts,
-            stack,
+            version: UpperVersion {
+                program: Arc::new(program),
+                facts: Arc::new(ProgramFacts {
+                    triples: facts,
+                    classes: m.classes,
+                }),
+                stack,
+                eligible,
+                gap,
+                values_unread: values.unread,
+                literals_by_value: values.seen.len(),
+            },
             signature,
             object_properties,
             data_properties,
             ground: None,
             values,
-            classes: m.classes,
             elapsed: started.elapsed(),
         })
     }
@@ -960,7 +1029,7 @@ impl Upper {
         let mut inserted: Vec<Triple> = inserted
             .iter()
             .map(|&t| values.map(t))
-            .filter(|t| !self.facts.contains(t))
+            .filter(|t| !self.facts.triples.contains(t))
             .collect();
         inserted.sort_unstable();
         inserted.dedup();
@@ -968,20 +1037,20 @@ impl Upper {
         // consequences are already there.
         let moved: Vec<Triple> = inserted
             .iter()
-            .filter(|t| self.stack.contains(t))
+            .filter(|&&t| self.stack.contains(t))
             .copied()
             .collect();
-        inserted.retain(|t| !self.stack.contains(t));
+        inserted.retain(|&t| !self.stack.contains(t));
         let mut deleted: Vec<Triple> = deleted
             .iter()
             .map(|&t| values.map(t))
-            .filter(|t| !self.facts.contains(t))
+            .filter(|t| !self.facts.triples.contains(t))
             .collect();
         deleted.sort_unstable();
         deleted.dedup();
         let base = UpperBase {
             view: view.counted(),
-            facts: &self.facts,
+            facts: &self.facts.triples,
             stack: &self.stack,
             values: &values,
         };
@@ -1042,79 +1111,153 @@ impl Upper {
         Ok(change)
     }
 
-    /// Applies a commit's change ([`Self::change`]) once the commit is done, the literals
-    /// it read by value first among them. Refused where the stack's budget can't take its
-    /// new facts: U1 is then partly changed, and not to be kept.
-    pub fn apply(&mut self, change: Change) -> Result<(), nrese_exec::BudgetExceeded> {
-        for t in change.moved.into_iter().chain(change.remove) {
-            self.stack.remove_charged(t);
+    /// Stages both exact deltas before the commit can publish either; the gap summary under
+    /// `stop` ([`GapSummary`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stage(
+        &self,
+        mut change: Change,
+        changed: impl Iterator<Item = Triple>,
+        view: &Snapshot,
+        budget: &Arc<nrese_exec::Budget>,
+        compacted: Option<(TripleVersion, TripleVersion)>,
+        stop: Stop<'_>,
+        #[cfg(test)] bounds: &super::bounds::Bounds,
+    ) -> Result<(UpperVersion, Change), GaveUp> {
+        let (stack, eligible) =
+            compacted.unwrap_or_else(|| (self.stack.clone(), self.eligible.clone()));
+        change.moved.append(&mut change.remove);
+        change.moved.sort_unstable();
+        change.moved.dedup();
+        change.insert.sort_unstable();
+        change.insert.dedup();
+        change
+            .moved
+            .retain(|&t| stack.contains(t) && change.insert.binary_search(&t).is_err());
+        change.insert.retain(|&t| !stack.contains(t));
+        let mut candidates = nrese_exec::ChargedVec::new(Arc::clone(budget));
+        let stack_changes = change.insert.iter().chain(&change.moved).copied();
+        for t in changed
+            .chain(stack_changes)
+            .filter(|t| self.facts.triples.contains(t))
+        {
+            candidates.push(t).map_err(facts_refused)?;
         }
-        for t in change.insert {
-            self.stack.try_insert(t)?;
+        sort_dedup(&mut candidates);
+        let mut inserts = nrese_exec::ChargedVec::new(Arc::clone(budget));
+        let mut deletes = nrese_exec::ChargedVec::new(Arc::clone(budget));
+        for &t in candidates.iter() {
+            let was = eligible.contains(t);
+            let now = is_eligible(view, self.classes(), t, || {
+                change.insert.binary_search(&t).is_ok()
+                    || (change.moved.binary_search(&t).is_err() && stack.contains(t))
+            });
+            match (was, now) {
+                (false, true) => inserts.push(t).map_err(facts_refused)?,
+                (true, false) => deletes.push(t).map_err(facts_refused)?,
+                _ => {}
+            }
         }
+        let eligible = advance(&eligible, &inserts, &deletes)?;
+        #[cfg(test)]
+        super::bounds::seam::at(bounds, super::bounds::seam::Point::StageStack);
+
+        let stack = advance(&stack, &change.insert, &change.moved);
+        #[cfg(test)]
+        super::bounds::seam::at(bounds, super::bounds::seam::Point::StackAttempted);
+        let stack = stack?;
+        let gap = self.version.gap.as_ref().and_then(|prev| {
+            if change.insert.is_empty()
+                && change.moved.is_empty()
+                && inserts.is_empty()
+                && deletes.is_empty()
+            {
+                return Some(Arc::clone(prev));
+            }
+            let poll = Poller::new(stop)?;
+            prev.staged(
+                &self.program,
+                change.insert.iter().chain(inserts.iter()),
+                change.moved.iter().chain(deletes.iter()),
+                budget,
+                &poll,
+            )
+            .map(Arc::new)
+        });
+        let version = UpperVersion {
+            program: Arc::clone(&self.program),
+            facts: Arc::clone(&self.facts),
+            values_unread: self.values.unread || change.noted.unread,
+            literals_by_value: self.values.seen.len() + change.noted.seen.len(),
+            stack,
+            eligible,
+            gap,
+        };
+        Ok((version, change))
+    }
+
+    /// Installs the writer's accompanying state after its evidence was published.
+    pub(super) fn apply(&mut self, change: Change, version: UpperVersion) {
         if let Some(program) = change.program {
             self.ground = Some(program);
         }
         self.values.absorb(change.noted);
         self.elapsed = change.elapsed;
-        Ok(())
+        self.version = version;
     }
+}
 
-    /// The clashes the stack would have after `change`.
-    pub fn clashes_after(&self, change: &Change) -> usize {
-        let clash = self.program.names.clash;
-        let is_clash = |t: &Triple| t[1] == clash && t[2] == clash;
-        let gone = change
-            .moved
-            .iter()
-            .chain(&change.remove)
-            .filter(|t| is_clash(t) && self.stack.contains(t))
-            .count();
-        let new = change
-            .insert
-            .iter()
-            .filter(|t| is_clash(t) && !self.stack.contains(t))
-            .count();
-        (self.clashes() + new).saturating_sub(gone)
+fn advance(
+    previous: &TripleVersion,
+    inserts: &[Triple],
+    deletes: &[Triple],
+) -> Result<TripleVersion, GaveUp> {
+    let version = previous
+        .successor(inserts, deletes)
+        .map_err(facts_refused)?;
+    if let Some(splice) = version
+        .compact(nrese_engine::CompactionPolicy::default())
+        .map_err(facts_refused)?
+    {
+        return Ok(splice(&version)
+            .map_err(facts_refused)?
+            .expect("compaction against its own version"));
     }
+    Ok(version)
+}
 
+impl UpperVersion {
     /// The terms a clash was derived at (`⊥` fired in U1): the ontology may be
     /// inconsistent.
     pub fn clashes(&self) -> usize {
-        let clash = self.program.names.clash;
-        let mut n = 0;
-        self.stack
-            .scan([None, Some(clash), Some(clash)], &mut |_| n += 1);
-        n
+        self.stack.count_predicate(self.program.names.clash)
     }
 
     /// Whether U1 proves the ontology consistent (PAGOdA, Theorem 5.5 (i)): no clash, and
-    /// U1 checks every `⊥` ([`bounds::Program::proves_consistency`]).
-    pub fn proves_consistency(&self) -> bool {
-        self.program.proves_consistency() && self.clashes() == 0 && !self.values.unread
-    }
-
-    /// Whether U1 and `change` read the value of every literal its rules compare: else a
-    /// clash-free U1 proves nothing ([`Values`]).
-    pub fn reads_every_value(&self, change: &Change) -> bool {
-        !self.values.unread && !change.noted.unread
+    /// U1 checks every `⊥` ([`bounds::Program::proves_consistency`]) but one that reads a value
+    /// of a property neither `view`, the materialised view U1 is over, nor U1 has a statement of.
+    pub fn proves_consistency(&self, view: &Snapshot) -> bool {
+        let holds = |p| {
+            let of_p = pattern([None, Some(p), None]);
+            let mut stated = view.quads_for_pattern_in(ReadModel::Materialised, &of_p);
+            // Over equality classes a statement may stand under another name of `p`.
+            !self.classes().is_empty()
+                || self.stack.count_predicate(p) + self.eligible.count_predicate(p) > 0
+                || stated.next().is_some()
+        };
+        self.program.proves_consistency(holds) && self.clashes() == 0 && !self.values_unread
     }
 
     /// U1's `owl:sameAs` classes: its stack is over their representatives, each other
     /// identity stored as `identity sameAs representative`; empty where nothing is
     /// equated. A U1 with classes is evaluated afresh on each commit.
     pub fn classes(&self) -> &nrese_reasoner::representatives::EqualityClasses {
-        &self.classes
+        &self.facts.classes
     }
 
     /// `owl:sameAs`, as U1's program names it.
     pub fn same_as(&self) -> u64 {
-        self.same_as
-    }
-
-    /// How many literals U1 reads by value (`Values`).
-    pub fn literals_by_value(&self) -> usize {
-        self.values.seen.len()
+        self.program.names.same_as
     }
 
     /// Whether `term` is one of U1's own (a Skolem constant, a fresh class, the clash).
@@ -1125,7 +1268,11 @@ impl Upper {
 
 #[cfg(test)]
 mod tests {
-    use super::Stack;
+    use super::{Triple, TripleVersion, estimate};
+
+    fn stack(facts: impl IntoIterator<Item = Triple>) -> TripleVersion {
+        TripleVersion::build(facts, &std::sync::Arc::new(nrese_exec::Budget::unlimited())).unwrap()
+    }
 
     /// REAS-2 (a counted test per leaf that filters): U1's base counts
     /// the program facts its scan passes over, not only those it delivers. Over three poll
@@ -1143,7 +1290,7 @@ mod tests {
         .unwrap();
         let view = engine.snapshot();
         let facts: std::collections::HashSet<[u64; 3]> = (0..n).map(|i| [i, 5, i]).collect();
-        let (stack, values) = (Stack::default(), super::Values::default());
+        let (stack, values) = (stack([]), super::Values::default());
         let noting = super::Noting {
             base: &values,
             added: super::Values::default(),
@@ -1168,9 +1315,8 @@ mod tests {
         );
     }
 
-    /// The same for U1's stack: a scan of `x type B` reads the index range
-    /// of `x type`, three poll intervals of other types, and passes over each; uncounted,
-    /// the poller would never poll.
+    /// A bound scan polls while it cancels the deleted prefix
+    /// and reports the stop before the final live fact.
     #[test]
     fn the_upper_base_counts_the_stack_facts_it_passes_over() {
         use nrese_reasoner::delta::Base;
@@ -1183,10 +1329,11 @@ mod tests {
         .unwrap();
         let view = engine.snapshot();
         let facts = std::collections::HashSet::new();
-        let mut stack = Stack::default();
-        for c in 0..n {
-            stack.insert([1, 2, 1_000 + c]);
-        }
+        let deleted: Vec<_> = (0..n).map(|c| [1, 2, 1_000 + c]).collect();
+        let tail = [1, 2, 1_000 + n];
+        let stack = stack(deleted.iter().copied().chain([tail]))
+            .successor(&[], &deleted)
+            .unwrap();
         let values = super::Values::default();
         let noting = super::Noting {
             base: &values,
@@ -1203,9 +1350,13 @@ mod tests {
         let poll = nrese_reasoner::eval::Poller::new(&stop).expect("not stopped yet");
         fired.store(true, Ordering::Relaxed);
         let mut delivered = 0;
-        let scanned = base.scan([Some(1), Some(2), Some(7)], &poll, &mut |_| delivered += 1);
+        let scanned = base.scan([Some(1), Some(2), None], &poll, &mut |_| delivered += 1);
         assert!(scanned.is_err(), "a scan its poller stopped says so");
-        assert_eq!(delivered, 0, "no stack fact has the object");
+        assert_eq!(delivered, 0, "the last fact is beyond the stopped prefix");
+        assert_eq!(
+            stack.scan([Some(1), Some(2), None]).collect::<Vec<_>>(),
+            [tail]
+        );
         assert!(
             poll.stopped(),
             "{n} stack facts passed over without the poller polling"
@@ -1241,7 +1392,7 @@ mod tests {
         let n = 64 * u64::from(nrese_exec::POLL_UNITS);
         let (engine, values, rep) = one_value_written(n);
         let view = engine.snapshot();
-        let (facts, stack) = (std::collections::HashSet::new(), Stack::default());
+        let (facts, stack) = (std::collections::HashSet::new(), stack([]));
         let noting = super::Noting {
             base: &values,
             added: super::Values::default(),
@@ -1286,7 +1437,7 @@ mod tests {
         let n = 8 * interval as u64;
         let (engine, values, rep) = one_value_written(n);
         let view = engine.snapshot();
-        let (facts, stack) = (std::collections::HashSet::new(), Stack::default());
+        let (facts, stack) = (std::collections::HashSet::new(), stack([]));
         let noting = super::Noting {
             base: &values,
             added: super::Values::default(),
@@ -1321,12 +1472,9 @@ mod tests {
     /// count of the matches.
     #[test]
     fn stack_estimates_are_bounds_and_zero_only_without_a_match() {
-        let mut stack = Stack::default();
-        for s in 0..50u64 {
-            stack.insert([s, 1, s + 100]);
-            stack.insert([s, 2, 7]);
-        }
-        stack.remove([0, 1, 100]);
+        let stack = stack((0..50u64).flat_map(|s| [[s, 1, s + 100], [s, 2, 7]]))
+            .successor(&[], &[[0, 1, 100]])
+            .unwrap();
         let patterns = [
             [None, None, None],
             [Some(3), None, None],
@@ -1340,14 +1488,128 @@ mod tests {
             [Some(0), Some(1), None],
         ];
         for pattern in patterns {
-            let mut matches = 0;
-            stack.scan(pattern, &mut |_| matches += 1);
-            let estimate = stack.estimate(pattern);
+            let matches = stack.scan(pattern).count();
+            let estimate = estimate(&stack, pattern, &|_| true).unwrap();
             assert!(estimate >= matches, "{pattern:?}: {estimate} < {matches}");
             assert_eq!(estimate == 0, matches == 0, "{pattern:?}");
         }
         // Bounded by the predicate's facts, not the stack's.
-        assert_eq!(stack.estimate([None, Some(2), Some(7)]), 50);
-        assert_eq!(stack.estimate([Some(3), Some(1), None]), 49);
+        assert_eq!(
+            estimate(&stack, [None, Some(2), Some(7)], &|_| true).unwrap(),
+            50
+        );
+        assert_eq!(
+            estimate(&stack, [Some(3), Some(1), None], &|_| true).unwrap(),
+            49
+        );
+    }
+
+    type Counts = std::collections::HashMap<u64, (u64, u64)>;
+
+    /// A gap summary's classes and predicates, by entry.
+    fn counts(gap: &super::GapSummary) -> (Counts, Counts) {
+        let of = |map: &nrese_exec::ChargedMap<u64, (u64, u64)>| -> Counts {
+            map.iter().map(|(&k, &v)| (k, v)).collect()
+        };
+        (of(&gap.classes), of(&gap.predicates))
+    }
+
+    /// U1 as a commit through the `owl2-dl` pipeline published it: an existential, so U1 has
+    /// Skolem facts on `:p` and `:B`, over 32 members of `:A`.
+    fn published_upper() -> super::UpperVersion {
+        use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+        use std::sync::Arc;
+
+        let store = Arc::new(crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+        let pipeline = crate::MutationPipeline::new(
+            Arc::clone(&store),
+            Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+                ReasoningMode::Owl2Dl,
+            ))),
+        );
+        let mut text = String::from(
+            "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA {
+               :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .",
+        );
+        for i in 0..32 {
+            text.push_str(&format!(" :a{i} a :A ."));
+        }
+        text.push('}');
+        pipeline
+            .apply(
+                crate::MutationCommand::Update(crate::SparqlUpdateRequest::new(text)),
+                &crate::Requester::all(),
+                &crate::MutationTicket::new(),
+            )
+            .expect("update commits");
+        crate::service::PublicationBasis::upper(&store.engine().snapshot())
+            .expect("published upper")
+            .upper
+            .expect("upper version")
+    }
+
+    /// Spec (SYN-61: what the bounds keep is charged to their kept memory while they keep it;
+    /// F3's retained-state check, `review-sol.md` Q3): a gap summary is charged to the budget
+    /// it is built against, at least its tables' allocation, and dropping it releases it all.
+    #[test]
+    fn a_gap_summary_is_charged_to_kept_until_it_drops() {
+        use std::sync::Arc;
+
+        let upper = published_upper();
+        let kept = Arc::new(nrese_exec::Budget::unlimited());
+        let gap = super::GapSummary::from_versions(
+            &upper.program,
+            &upper.stack,
+            &upper.eligible,
+            &kept,
+            &nrese_reasoner::eval::Poller::never(),
+        )
+        .expect("unlimited and never stopped");
+        let (classes, predicates) = counts(&gap);
+        assert!(
+            !classes.is_empty() && !predicates.is_empty(),
+            "premise: a gap"
+        );
+        let allocated = gap.classes.allocation_size() + gap.predicates.allocation_size();
+        assert!(
+            kept.used() >= allocated && allocated > 0,
+            "{} bytes charged for {allocated} allocated",
+            kept.used()
+        );
+        drop(gap);
+        assert_eq!(kept.used(), 0, "bytes still charged after the drop");
+    }
+
+    /// Spec (F3, `review-sol.md` 3: staging the gap asks the operation's stop and discards
+    /// its scratch): a staging whose stop has fired leaves no summary, so the version scans
+    /// `stack ∪ eligible`, and nothing of its copy stays charged. The copy has more entries than
+    /// a poll interval, so the stop is asked within it.
+    #[test]
+    fn a_stopped_gap_staging_leaves_no_partial_summary() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let upper = published_upper();
+        let kept = Arc::new(nrese_exec::Budget::unlimited());
+        let mut prev = super::GapSummary::empty(&kept);
+        for class in 0..2 * u64::from(nrese_exec::POLL_UNITS) {
+            prev.classes.insert(class, (1, 1)).expect("unlimited");
+        }
+        let held = kept.used();
+        let fired = AtomicBool::new(false);
+        let stop = || fired.load(Ordering::SeqCst);
+        let poll = nrese_reasoner::eval::Poller::new(&stop).expect("not fired yet");
+        fired.store(true, Ordering::SeqCst);
+        let staged = prev.staged(
+            &upper.program,
+            std::iter::empty(),
+            std::iter::empty(),
+            &kept,
+            &poll,
+        );
+        assert!(staged.is_none(), "a summary from a stopped staging");
+        assert_eq!(kept.used(), held, "the stopped copy's bytes still charged");
     }
 }

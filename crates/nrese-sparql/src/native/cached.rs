@@ -21,11 +21,22 @@ use nrese_exec::{IdTable, computed_index};
 use nrese_rdf::Variable;
 use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
 use nrese_sparql_syntax::term::TriplePattern;
+use nrese_sparql_syntax::visit::{Node, triple_bytes};
 
 use super::cache_key::Encoder;
 use super::{Context, GraphScope, NativeResult, RangedScan, ScanPattern, Solutions};
 use crate::cache::{Claim, Key, Part, PinRequest, ResultCache};
 use crate::results::{CancellationToken, QueryEvaluationError};
+
+/// The computed terms a result's table holds, as a part numbers them: computed ids are the
+/// query's own, renumbered from 0 in the order the table first holds them.
+#[derive(Default)]
+struct Held {
+    /// Each one's position in the query's computed terms, in the part's order.
+    order: Vec<usize>,
+    /// Each held id's id in the part.
+    local: HashMap<u64, u64>,
+}
 
 /// The cache and what every key of a context starts with.
 pub(super) struct CacheScope {
@@ -182,6 +193,22 @@ impl Context<'_> {
         if trivial && pin.is_none() {
             return self.eval_operator(pattern);
         }
+        // The key writes the pattern out, and is held while the part is evaluated: weighed
+        // and charged before it is written, twice over for its growth. Without room for it,
+        // the part is evaluated without the cache, as a whole answer is; a pin is refused.
+        // Optional work, unless pinned: its refusal is recorded on its own part alone.
+        let budget = match pin {
+            Some(_) => Arc::clone(&self.budget),
+            None => Arc::new(self.memory.optional_part()),
+        };
+        let mut key_held = nrese_exec::Reservation::new(budget);
+        let weight = nrese_sparql_syntax::visit::Node::Pattern(pattern).held_bytes();
+        if let Err(refused) = key_held.charge(weight.saturating_mul(2)) {
+            return match pin {
+                Some(_) => Err(QueryEvaluationError::from(refused).into()),
+                None => self.eval_operator(pattern),
+            };
+        }
         let Some((key, vars)) = self.cache_key(scope, pattern) else {
             if pin.is_some() {
                 return Err(QueryEvaluationError::Argument(
@@ -218,13 +245,25 @@ impl Context<'_> {
             Claim::Bypass => self.eval_operator(pattern),
             Claim::Compute(computing) => {
                 let start = Instant::now();
-                // On an error the claim is dropped: whoever waits computes it.
+                // On an error the claim is dropped: whoever waits computes it. A request
+                // refused for a triple term past the ceiling publishes nothing: the part may
+                // lack its value or its row.
                 let solutions = self.eval_operator(pattern)?;
+                self.built_within()?;
                 let cost = start.elapsed();
-                let part = (pin.is_some() || computing.wants(solutions.table.memory_bytes(), cost))
-                    .then(|| self.to_part(&solutions, &vars))
-                    .flatten();
-                if pin.is_some() && part.is_none() {
+                // Weighed whole, its computed terms too, before any of them is copied; by its
+                // id table first, which no terms make lighter. A pin request always makes its
+                // part; a pin the cache can't hold is refused by `finish`.
+                #[cfg(test)]
+                around_weighing(&scope.cache, token, &key, true);
+                let wants = |bytes| pin.is_some() || computing.wants(bytes, cost);
+                let held = wants(solutions.table.memory_bytes()).then(|| self.held(&solutions));
+                let held = held.filter(|held| wants(self.part_bytes(&solutions, held)));
+                #[cfg(test)]
+                around_weighing(&scope.cache, token, &key, false);
+                let wanted = held.is_some();
+                let part = held.and_then(|held| self.to_part(&solutions, &vars, &held));
+                if pin.is_some() && wanted && part.is_none() {
                     return Err(QueryEvaluationError::Unexpected(
                         "the result has a column its key doesn't name; not pinned".to_owned(),
                     )
@@ -238,16 +277,41 @@ impl Context<'_> {
         }
     }
 
-    /// `solutions` as a part with variables by number (`vars`) and its computed terms by
-    /// position; `None` if it has a column the key doesn't number.
-    fn to_part(&self, solutions: &Solutions, vars: &[Variable]) -> Option<Part> {
+    /// The computed terms `solutions` holds ([`Held`]), found without copying any.
+    fn held(&self, solutions: &Solutions) -> Held {
+        let mut held = Held::default();
+        if self.computed.borrow().is_empty() {
+            return held;
+        }
+        for column in solutions.table.columns() {
+            for &id in column {
+                if let Some(index) = computed_index(id) {
+                    held.local.entry(id).or_insert_with(|| {
+                        held.order.push(index as usize);
+                        nrese_exec::computed_id(held.order.len() as u64 - 1)
+                    });
+                }
+            }
+        }
+        held
+    }
+
+    /// What `solutions` takes as a part, the computed terms it holds (`held`) included.
+    fn part_bytes(&self, solutions: &Solutions, held: &Held) -> usize {
+        let computed = self.computed.borrow();
+        let terms = held.order.iter().map(|&index| &computed[index]);
+        Part::bytes_of(&solutions.table, solutions.vars.len(), terms)
+    }
+
+    /// `solutions` as a part with variables by number (`vars`) and the computed terms it
+    /// holds (`held`) by position; `None` if it has a column the key doesn't number.
+    fn to_part(&self, solutions: &Solutions, vars: &[Variable], held: &Held) -> Option<Part> {
         let numbers = solutions
             .vars
             .iter()
             .map(|v| vars.iter().position(|w| w == v).map(|n| n as u32))
             .collect::<Option<Vec<u32>>>()?;
-        let computed = self.computed.borrow();
-        if computed.is_empty() {
+        if held.order.is_empty() {
             return Some(Part {
                 vars: numbers,
                 table: solutions.table.clone(),
@@ -255,9 +319,8 @@ impl Context<'_> {
                 computed: Vec::new(),
             });
         }
-        // Computed ids are the query's own: renumber those the table holds from 0.
-        let mut local: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
-        let mut terms = Vec::new();
+        let computed = self.computed.borrow();
+        let terms: Vec<_> = held.order.iter().map(|&i| computed[i].clone()).collect();
         let columns = solutions
             .table
             .columns()
@@ -266,15 +329,17 @@ impl Context<'_> {
                 column
                     .iter()
                     .map(|&id| match computed_index(id) {
-                        Some(index) => *local.entry(id).or_insert_with(|| {
-                            terms.push(computed[index as usize].clone());
-                            nrese_exec::computed_id(terms.len() as u64 - 1)
-                        }),
+                        Some(_) => held.local[&id],
                         None => id,
                     })
                     .collect()
             })
             .collect();
+        #[cfg(test)]
+        LARGEST_PART_COPY.with(|largest| {
+            let copied = terms.iter().map(crate::cache::term_heap).sum::<usize>();
+            largest.set(largest.get().max(copied));
+        });
         Some(Part {
             vars: numbers,
             table: IdTable::from_columns(columns),
@@ -496,6 +561,8 @@ pub(super) struct PrefixKeys {
     numbered: Vec<usize>,
     /// The prefix length from which each variable is bound.
     bound_at: HashMap<Variable, usize>,
+    /// The keys' charge, optional work on the request's memory.
+    held: nrese_exec::Reservation,
 }
 
 impl PrefixKeys {
@@ -521,6 +588,10 @@ impl Context<'_> {
             .keys
             .get_or_init(|| {
                 let scope = self.cache.as_ref()?;
+                // Only prefixes of two patterns or more are cached ([`Self::cached_prefix`]).
+                if joins.order.len() < 2 {
+                    return None;
+                }
                 let mut bound_at = HashMap::new();
                 for (step, &i) in joins.order.iter().enumerate() {
                     for v in joins.scans[i].vars() {
@@ -532,6 +603,7 @@ impl Context<'_> {
                     vars: Vec::new(),
                     numbered: Vec::with_capacity(joins.order.len()),
                     bound_at,
+                    held: nrese_exec::Reservation::new(Arc::new(self.memory.optional_part())),
                 };
                 let applies: Vec<Option<usize>> = joins
                     .filters
@@ -545,6 +617,15 @@ impl Context<'_> {
                 let mut keyed = true;
                 for (step, &i) in joins.order.iter().enumerate() {
                     let length = step + 1;
+                    // Weighed and charged before it is written, as optional work, twice over
+                    // (the encoder's bytes and the key's): without room, no longer prefix is.
+                    let applied = joins.filters.iter().zip(&applies);
+                    let conjuncts = applied.filter(|(_, from)| **from == Some(length));
+                    let conjuncts = conjuncts.map(|((c, _), _)| Node::Expression(c).held_bytes());
+                    let ranges = joins.ranged[i].as_ref().map_or(0, |(_, r)| 16 * r.len());
+                    let triple = triple_bytes(&joins.triples[i]) + start + 64 + ranges;
+                    let weight = triple + conjuncts.sum::<usize>();
+                    keyed = keyed && keys.held.charge(weight.saturating_mul(2)).is_ok();
                     encoder.bytes.truncate(start);
                     encoder.number(length as u64);
                     encoder.bytes.extend_from_slice(&link);
@@ -642,22 +723,25 @@ impl Context<'_> {
         let (Some((scope, token)), Some(keys)) = (self.admission(), self.prefix_keys(joins)) else {
             return;
         };
-        if length < 2 {
+        // A request refused for a triple term past the ceiling publishes nothing: the rows
+        // may lack the ones its filters dropped.
+        if length < 2 || self.built_within().is_err() {
             return;
         }
         let Some((key, vars)) = keys.key(length) else {
             return;
         };
-        scope.cache.offer(
-            token,
-            &key.part,
-            solutions.table.memory_bytes(),
-            cost,
-            || {
-                let part = self.to_part(solutions, vars)?;
+        // Weighed by its id table first, then whole, its computed terms too, before any of
+        // them is copied.
+        let table = solutions.table.memory_bytes();
+        scope.cache.offer(token, &key.part, table, cost, || {
+            let held = self.held(solutions);
+            let bytes = self.part_bytes(solutions, &held);
+            (bytes, move || {
+                let part = self.to_part(solutions, vars, &held)?;
                 Some(crate::cache::Payload::Part(Arc::new(part)))
-            },
-        );
+            })
+        });
     }
 }
 
@@ -666,6 +750,29 @@ thread_local! {
     /// The bytes of the prefix keys made ([`PrefixKeys`]): the guard that they are linear in
     /// a pattern's length.
     static KEY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most heap bytes of computed terms one part has copied ([`Context::to_part`]).
+    static LARGEST_PART_COPY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A test's hook around a claimed part's weighing ([`around_weighing`]).
+    static AROUND_WEIGHING: std::cell::Cell<Option<WeighingHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Called with the cache, the admission and the part's key, and `true` right before the
+/// computing query weighs its part, `false` right after: what other queries do meanwhile.
+#[cfg(test)]
+type WeighingHook = fn(&ResultCache, nrese_engine::Admission<'_>, &Arc<[u8]>, bool);
+
+/// Runs the hook a test set in [`AROUND_WEIGHING`], if any.
+#[cfg(test)]
+fn around_weighing(
+    cache: &ResultCache,
+    token: nrese_engine::Admission<'_>,
+    part: &Arc<[u8]>,
+    before: bool,
+) {
+    if let Some(hook) = AROUND_WEIGHING.with(std::cell::Cell::get) {
+        hook(cache, token, part, before);
+    }
 }
 
 #[cfg(test)]
@@ -673,6 +780,7 @@ mod tests {
     use nrese_rdf::{GraphName, NamedNode, Quad};
     use nrese_sparql_syntax::SparqlParser;
 
+    use crate::results::QueryEvaluationError;
     use crate::{QueryOptions, QueryResults, ResultCache, evaluate_query};
 
     #[test]
@@ -878,5 +986,189 @@ mod tests {
         let (short, long) = (bytes(100), bytes(400));
         assert!(short > 0, "the prefixes were keyed");
         assert!(long < 5 * short, "100 steps: {short} bytes, 400: {long}");
+    }
+
+    /// The cache keeps no part larger than a quarter of its budget (`crate::cache`): it weighs
+    /// a part whole, its computed terms too, before it copies them, so it copies no part it
+    /// won't keep.
+    ///
+    /// - Input: a 64 KiB cache admitting all; `SELECT ?b100` over 100 chained binds, each a
+    ///   string 100 characters longer than the one before, so the last parts hold about
+    ///   0.5 MB of computed terms in a one-row table.
+    /// - Expected: one row, the 10,001-character string; a part rejected; no part's copied
+    ///   terms more than a quarter of the cache.
+    #[test]
+    fn the_cache_copies_no_part_larger_than_it_keeps() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let cache = std::sync::Arc::new(ResultCache::new(64 << 10).admitting_all());
+        let options = QueryOptions {
+            result_cache: Some(std::sync::Arc::clone(&cache)),
+            ..QueryOptions::default()
+        };
+        let piece = "x".repeat(100);
+        let mut binds = String::from("BIND(\"x\" AS ?b0)");
+        for i in 1..=100 {
+            binds += &format!(" BIND(CONCAT(?b{}, \"{piece}\") AS ?b{i})", i - 1);
+        }
+        let text = format!("SELECT ?b100 WHERE {{ {binds} }}");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        super::LARGEST_PART_COPY.with(|largest| largest.set(0));
+        let snapshot = engine.snapshot();
+        let QueryResults::Solutions(solutions) =
+            evaluate_query(&snapshot, &query, &options).unwrap()
+        else {
+            unreachable!("a SELECT")
+        };
+        let rows: Vec<String> = solutions
+            .map(|row| match row.unwrap().get("b100") {
+                Some(nrese_rdf::Term::Literal(l)) => l.value().to_owned(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        let largest = super::LARGEST_PART_COPY.with(|largest| largest.get());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 10_001, "the chain's last string");
+        assert!(cache.stats().rejected > 0, "a part too large was not kept");
+        assert!(
+            largest <= cache.capacity() / 4,
+            "a part copied {largest} bytes of terms; the cache keeps at most {}",
+            cache.capacity() / 4
+        );
+    }
+
+    /// A request refused for a triple term past the limit it would build leaves no part of
+    /// its evaluation in the cache: the same request again is refused too, never answered
+    /// from a part that lacks the value or the row.
+    ///
+    /// - Input: a cache admitting all; a store holding `:r :p` with a term 128 levels deep,
+    ///   and `:r :q :p`; `TRIPLE()` one level above it, in a `BIND`, in a filter over a
+    ///   `LIMIT` subquery, and in a filter over two patterns (the joins' prefix); each query
+    ///   run twice.
+    /// - Expected: every run refused, naming the term 129 levels deep and the limit of 128.
+    #[test]
+    fn a_request_refused_for_a_term_too_deep_leaves_no_part_cached() {
+        let node = |name: &str| NamedNode::new_unchecked(format!("http://e/{name}"));
+        let mut term = nrese_rdf::Term::from(node("leaf"));
+        for _ in 0..nrese_rdf::MAX_TRIPLE_TERM_DEPTH {
+            term = nrese_rdf::Triple::new(node("s"), node("p"), term).into();
+        }
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        let quad = Quad::new(node("r"), node("p"), term, GraphName::DefaultGraph);
+        assert!(tx.insert(quad.as_ref()));
+        let quad = Quad::new(node("r"), node("q"), node("p"), GraphName::DefaultGraph);
+        assert!(tx.insert(quad.as_ref()));
+        tx.commit().unwrap();
+        let options = QueryOptions {
+            result_cache: Some(std::sync::Arc::new(
+                ResultCache::new(1 << 24).admitting_all(),
+            )),
+            ..QueryOptions::default()
+        };
+        let one_more = "TRIPLE(<http://e/s>, <http://e/p>, ?t)";
+        let read = "<http://e/r> <http://e/p> ?t";
+        let queries = [
+            format!("SELECT ?u WHERE {{ {read} BIND({one_more} AS ?u) }}"),
+            format!(
+                "SELECT ?t WHERE {{ {{ SELECT ?t WHERE {{ {read} }} LIMIT 1 }} \
+                 FILTER(isTRIPLE({one_more})) }}"
+            ),
+            format!(
+                "SELECT ?t WHERE {{ {read} . <http://e/r> <http://e/q> ?p \
+                 FILTER(isTRIPLE(TRIPLE(<http://e/s>, ?p, ?t))) }}"
+            ),
+        ];
+        let refused = nrese_rdf::TermTooDeep {
+            depth: nrese_rdf::MAX_TRIPLE_TERM_DEPTH + 1,
+            limit: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
+        };
+        for text in &queries {
+            let query = SparqlParser::new().parse_query(text).unwrap();
+            for run in ["first", "second"] {
+                let snapshot = engine.snapshot();
+                let answer = evaluate_query(&snapshot, &query, &options).map(|_| ());
+                assert!(
+                    matches!(answer, Err(QueryEvaluationError::TermTooDeep(r)) if r == refused),
+                    "{run} run of {text}: {answer:?}"
+                );
+            }
+        }
+    }
+
+    /// Before the weighing: the pin request's own pin is unpinned.
+    /// After it: another pin of the same part registers, as a claim of another query.
+    fn unpin_then_pin_again(
+        cache: &ResultCache,
+        token: nrese_engine::Admission<'_>,
+        part: &std::sync::Arc<[u8]>,
+        before: bool,
+    ) {
+        if before {
+            assert!(cache.unpin("first"), "the request's own pin");
+            return;
+        }
+        let second = crate::PinRequest {
+            name: "second".into(),
+            query: "SELECT …".into(),
+        };
+        let claim = cache.claim(token, part, Some(&second));
+        assert!(
+            matches!(claim, crate::cache::Claim::Bypass),
+            "the part is in flight"
+        );
+    }
+
+    /// A pin request makes its part whatever the cache's registry says when the part is
+    /// weighed: its own pin dropped before the weighing and another registered after it, the
+    /// part is made, and the cache keeps it under the other pin.
+    ///
+    /// - Input: a 16 KiB cache; 700 triples `<urn:sN> <urn:p> <urn:o>`; `SELECT ?s WHERE
+    ///   { ?s <urn:p> ?o }` pinned as `first` (700 rows, past the quarter an unpinned part
+    ///   may take); around its weighing, `first` unpinned before and `second` pinned after.
+    /// - Expected: 700 rows; `second` holds them at the snapshot's revision, the only pin.
+    #[test]
+    fn a_pin_request_makes_its_part_whatever_the_registry_says() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        for i in 0..700 {
+            let quad = Quad::new(
+                NamedNode::new_unchecked(format!("urn:s{i}")),
+                NamedNode::new_unchecked("urn:p"),
+                NamedNode::new_unchecked("urn:o"),
+                GraphName::DefaultGraph,
+            );
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let text = "SELECT ?s WHERE { ?s <urn:p> ?o }";
+        let query = SparqlParser::new().parse_query(text).unwrap();
+        let cache = std::sync::Arc::new(ResultCache::new(16 << 10));
+        let options = QueryOptions {
+            result_cache: Some(std::sync::Arc::clone(&cache)),
+            pin: Some(crate::PinRequest {
+                name: "first".into(),
+                query: text.into(),
+            }),
+            ..QueryOptions::default()
+        };
+        super::AROUND_WEIGHING.with(|hook| hook.set(Some(unpin_then_pin_again)));
+        let answer = evaluate_query(&snapshot, &query, &options);
+        super::AROUND_WEIGHING.with(|hook| hook.set(None));
+        let rows = match answer.unwrap() {
+            QueryResults::Solutions(solutions) => solutions.count(),
+            _ => unreachable!("a SELECT"),
+        };
+        let pins: Vec<_> = cache
+            .pins()
+            .into_iter()
+            .map(|pin| (pin.name, pin.revision, pin.rows))
+            .collect();
+        assert_eq!(
+            pins,
+            [("second".to_owned(), Some(snapshot.revision()), 700)],
+            "the part kept under the later pin"
+        );
+        assert_eq!(rows, 700);
     }
 }

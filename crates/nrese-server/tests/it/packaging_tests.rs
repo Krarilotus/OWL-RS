@@ -29,6 +29,35 @@ fn the_image_builds_with_the_pinned_toolchain() {
     );
 }
 
+/// The image's build stage takes the source revision as a build argument
+/// (`--build-arg NRESE_BUILD_REVISION=…`, empty by default) before it runs `cargo build`, so
+/// the build's environment carries it to the server, which names it on `/version`.
+#[test]
+fn the_image_build_hands_its_revision_to_cargo() {
+    let dockerfile = read("Dockerfile");
+    let lines: Vec<&str> = dockerfile.lines().map(str::trim).collect();
+    let stage = lines
+        .iter()
+        .position(|line| line.starts_with("FROM ") && line.ends_with(" AS build"))
+        .expect("the build stage");
+    let end = lines[stage + 1..]
+        .iter()
+        .position(|line| line.starts_with("FROM "))
+        .map_or(lines.len(), |next| stage + 1 + next);
+    let build = &lines[stage..end];
+    let argument = build
+        .iter()
+        .position(|line| *line == "ARG NRESE_BUILD_REVISION=");
+    let cargo = build
+        .iter()
+        .position(|line| line.contains("cargo build"))
+        .expect("the cargo build");
+    assert!(
+        argument.is_some_and(|argument| argument < cargo),
+        "the build stage declares `ARG NRESE_BUILD_REVISION=` before its cargo build"
+    );
+}
+
 /// The compose file for ResearchSpace points it at an endpoint the server has, and sets
 /// the default graph ResearchSpace needs.
 #[test]

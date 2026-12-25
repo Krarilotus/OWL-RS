@@ -51,7 +51,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "benches" / "suite"))
-from suitekit import cases as cases_registry, hosts, manifest  # noqa: E402
+from suitekit import cases as cases_registry, hosts, manifest, processes  # noqa: E402
 from suitekit.runtime import anon_kernel_bytes, end_scope, scope_argv, stat_fields  # noqa: E402
 from suitekit.compare import (KEPT_POINTS, UNSTABLE_PEAK, bootstrap_ratio, client_throughput,  # noqa: E402,F401
                               compare_reports, counter_changes, load_report, peak_spread, pooled,
@@ -63,8 +63,13 @@ from suitekit.workloads import fast_data_name  # noqa: E402
 from suitekit import ns  # noqa: E402
 
 # The volumes (benches/hosts.toml [volumes]; NRESE_FAST_VOLUME and NRESE_BENCH_VOLUME name others).
-DATA_VOLUME = hosts.volume("fast")
-BENCH_VOLUME = hosts.volume("data")
+def data_volume() -> str:
+    return hosts.volume("fast")
+
+
+def bench_volume() -> str:
+    return hosts.volume("data")
+
 # This checkout's own build volume, and its containers' and scratch's names: the job's
 # namespace (suitekit/ns.py); the Cargo registry is a cache every job shares.
 TARGET_VOLUME = ns.name("target", ROOT)
@@ -75,7 +80,6 @@ VOLUME_SCRATCH = f"/fast/scratch/{ns.name('scratch', ROOT)}"
 # The host lock under which shared fast data is made (generated or concatenated): one job at a time.
 FAST_LOCK = ns.lock_dir() / "fast-data.lock"
 SCRATCH = ROOT / "tmp" / "fast"
-BASELINES = Path(os.environ.get("NRESE_FAST_BASELINES") or ROOT / "benches" / "baselines" / "fast")
 # The full reports, outside git (the same path on the development machine and the shared host).
 REPORTS = Path(os.environ.get("NRESE_BENCH_REPORTS") or Path.home() / "nrese-bench" / "reports") / "fast"
 CASE_TIMEOUT_S = 900
@@ -135,7 +139,12 @@ def select(cases: list[dict], args) -> list[dict]:
 # Docker (benches/hosts.toml): the binaries a build host made (NRESE_FAST_BIN, laid out as a
 # target directory), the datasets from the verified inputs (read-only), generated data in a
 # directory of the host's (NRESE_FAST_DATA), peak memory from the scope's cgroup.
-RUNTIME = os.environ.get("NRESE_FAST_RUNTIME") or ("native" if hosts.lacking(["docker"]) else "docker")
+RUNTIME = os.environ.get("NRESE_FAST_RUNTIME")
+
+
+def runtime() -> str:
+    return RUNTIME or ("native" if hosts.lacking(["docker"]) else "docker")
+
 FAST_DATA = Path(os.environ.get("NRESE_FAST_DATA") or Path.home() / "nrese-bench" / "fast-data")
 # A container path at the start of a word: the native runtime's directory for it.
 CONTAINER_PATH = re.compile(r"(?<![\w./:-])(/target|/fast|/data|/src|/out|/inputs|/ore)(?=/|\s|'|\"|;|$)")
@@ -154,8 +163,8 @@ def native_dirs() -> dict[str, Path]:
                            "directory (release/examples/perf_lab, release/nrese-server, ...)")
     data = hosts.input_path("general")
     return {"/target": Path(binaries), "/fast": FAST_DATA, "/data": data or FAST_DATA / "no-datasets",
-            "/src": ROOT, "/out": SCRATCH, "/inputs": FAST_INPUTS or FAST_DATA / "no-inputs",
-            "/ore": ORE_DIR or FAST_DATA / "no-ore"}
+            "/src": ROOT, "/out": SCRATCH, "/inputs": fast_inputs() or FAST_DATA / "no-inputs",
+            "/ore": ore_dir() or FAST_DATA / "no-ore"}
 
 
 def native(text: str, dirs: dict[str, Path] | None = None) -> str:
@@ -167,18 +176,18 @@ def native(text: str, dirs: dict[str, Path] | None = None) -> str:
 def files(script: str) -> subprocess.CompletedProcess:
     """A shell script over the fast data (/fast), the datasets (/data, read-only) and the
     verified inputs (/inputs, read-only): in an Alpine container, or natively."""
-    if RUNTIME == "native":
+    if runtime() == "native":
         FAST_DATA.mkdir(parents=True, exist_ok=True)
-        return subprocess.run(["sh", "-c", native(script)], capture_output=True, text=True, encoding="utf-8",
+        return hosts.launch(subprocess.run, ["sh", "-c", native(script)], capture_output=True, text=True, encoding="utf-8",
                               errors="replace")
-    mounts = ["-v", f"{DATA_VOLUME}:/fast", "-v", f"{BENCH_VOLUME}:/data:ro"]
-    if FAST_INPUTS is not None:
-        mounts += ["-v", f"{host_path(FAST_INPUTS)}:/inputs:ro"]
+    mounts = ["-v", f"{data_volume()}:/fast", "-v", f"{bench_volume()}:/data:ro"]
+    if fast_inputs() is not None:
+        mounts += ["-v", f"{host_path(fast_inputs())}:/inputs:ro"]
     return docker(["run", "--rm", *mounts, "alpine", "sh", "-c", script])
 
 
 def docker(args: list[str], timeout: float | None = None, capture: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run([ns.executable(), *args], capture_output=capture, text=True, timeout=timeout, env=ENV,
+    return hosts.launch(subprocess.run, [ns.executable(), *args], capture_output=capture, text=True, timeout=timeout, environ=ENV,
                           encoding="utf-8", errors="replace")
 
 
@@ -193,7 +202,7 @@ def quiet_label() -> list[str]:
     """The quiet slot's token as a container label: the measurement's own containers."""
     token = ENV.get("NRESE_QUIET_TOKEN") or os.environ.get("NRESE_QUIET_TOKEN")
     labels = ["--label", f"nrese.quiet={token}"] if token else []
-    # A queue job's containers: its host's guard stops them with the job (benches/suite/measurement_queue.py).
+    # A queue job's containers: its host's guard stops them with the job (the measurement queue before the fleet).
     if os.environ.get("QUEUE_JOB"):
         labels += ["--label", f"nrese.queue={os.environ['QUEUE_JOB']}"]
     return labels
@@ -210,14 +219,20 @@ def quiet_slot(what: str):
     """Holds the machine's quiet slot (scripts/quiet-slot.sh: one timing at a time, no build of
     ours running, new builds waiting) while the block runs. A shell holds it until its stdin
     closes, so waiting for the slot doesn't count against a case's timeout and the slot is
-    freed if this process dies. NRESE_QUIET_SLOT=0 skips it (counts need no slot)."""
+    freed if this process dies. NRESE_QUIET_SLOT=0 skips it (counts need no slot, and it only
+    means no slot: run_case() then watches the case itself). The yielded dict gets the slot
+    watcher's reading (watch_record()) when the slot is released; with no slot it stays empty."""
+    reading: dict = {}
     if os.environ.get("NRESE_QUIET_SLOT") == "0":
-        yield
+        yield reading
         return
+    kept = Path(tempfile.gettempdir()) / f"nrese-quiet-verdict-{os.getpid()}.json"
+    kept.unlink(missing_ok=True)
     bash = os.environ.get("NRESE_BASH") or (r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "bash")
-    holder = subprocess.Popen([bash, str(ROOT / "scripts" / "quiet-slot.sh"), "bash", "-c",
+    holder = hosts.launch(subprocess.Popen, [bash, str(ROOT / "scripts" / "quiet-slot.sh"), "bash", "-c",
                                'echo "held $NRESE_QUIET_TOKEN"; read _', what],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=ENV)
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                          environ={**ENV, "NRESE_QUIET_VERDICT": str(kept)})
     said = holder.stdout.readline().split()
     if not said or said[0] != "held":
         holder.kill()
@@ -225,11 +240,135 @@ def quiet_slot(what: str):
     # The slot's token labels the measurement's containers: the slot's watcher pauses others.
     ENV["NRESE_QUIET_TOKEN"] = said[1] if len(said) > 1 else ""
     try:
-        yield
+        yield reading
     finally:
         ENV.pop("NRESE_QUIET_TOKEN", None)
         holder.stdin.close()
         holder.wait(timeout=60)
+        reading.update(watch_record(kept, "case", unwatchable(slot=True)))
+        kept.unlink(missing_ok=True)
+
+
+def unwatchable(slot: bool = False) -> str | None:
+    """Why what this process times can't be watched here, if it can't. The Docker runtime's own
+    containers aren't the measurement's process family, so the watcher would count them as load."""
+    return ("docker runtime" if runtime() != "native"
+            else "GATE_QUIET=0" if not slot and os.environ.get("GATE_QUIET") == "0"
+            else None if Path("/proc").is_dir() else "not Linux")
+
+
+def watch_record(verdict: Path, scope: str, why: str | None = None) -> dict:
+    """A watch as a pass or a record keeps it (benches/fast/README.md, `watch`): the watcher's
+    verdict.json, or "unwatched" and why (`why`, or no verdict written: the watcher failed)."""
+    try:
+        found = {} if why else json.loads(verdict.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        found = {}
+    watch = {"verdict": found.get("verdict", "unwatched"), "watcher": found.get("watcher", 1) if found else 2,
+             "scope": scope, "samples": found.get("samples", 0), "unowned_share": found.get("unowned_share", 0.0)}
+    if watch["verdict"] == "unwatched":
+        watch["why"] = why or found.get("why") or "the watcher wrote no verdict"
+    return watch
+
+
+# The watches running in this process, by scope: a case inside a watched block isn't watched again.
+WATCHING: set[str] = set()
+# Without NRESE_QUIET_STATE, a watch's directory is QUIET_HOME/<its pid>: one root per user, so the
+# next run finds and settles what a killed run's watcher left suspended.
+QUIET_HOME = REPORTS.parent / "quiet-watch"
+# A watch directory's files (quiet-watch.py's, and watched()'s watcher.pid): settling removes only these.
+WATCH_FILES = ("frozen", "verdict.json", "watch.log", "watcher.pid")
+
+
+def claim(left: Path) -> Path | None:
+    """A dead run's watch directory (QUIET_HOME/<runner pid>[.<claimer pid>...]) renamed to this run's claim
+    (its name and this pid: unique), once its runner and any earlier claimer are gone and then its watcher
+    (watcher.pid, read only after them: a runner alive then may still record it) (alive: /proc/<pid>);
+    None for a link or no such directory, a link at its claim's name, while one lives, or when another run's rename came first."""
+    pids = left.name.split(".")
+    if left.is_symlink() or not left.is_dir() or not all(p.isdigit() for p in pids):
+        return None
+    if any(Path(f"/proc/{p}").exists() for p in pids):
+        return None
+    if (left / "frozen").is_symlink():  # no watch's journal: left where it is, never claimed again and again
+        print(f"watch: {left / 'frozen'} is a link, not a watch's journal: left there")
+        return None
+    watcher: list[str] = []
+    with contextlib.suppress(OSError):
+        watcher = (left / "watcher.pid").read_text(encoding="utf-8").split()
+    if any(Path(f"/proc/{p}").exists() for p in watcher):
+        return None
+    if left.with_name(f"{left.name}.{os.getpid()}").is_symlink():  # evidence_path would follow it
+        print(f"watch: {left}.{os.getpid()} is a link: {left} left there")
+        return None
+    with contextlib.suppress(OSError):
+        return left.rename(hosts.evidence_path(left.with_name(f"{left.name}.{os.getpid()}")))
+    return None
+
+
+@contextlib.contextmanager
+def watched(scope: str):
+    """Watches what this process times (scripts/lib/quiet-watch.py, its root this process: all it
+    runs is the measurement; the job's own other busy work is suspended meanwhile). The yielded
+    dict gets the reading (watch_record()) when the watch ends. NRESE_QUIET_STATE is the watcher's
+    directory (release-gate.sh's, whose resume checks read it); without it, QUIET_HOME/<pid>,
+    removed after. A dead watcher's suspensions there (and, without NRESE_QUIET_STATE, in the
+    directories of runs no longer alive) are resumed first; any the watch leaves raise."""
+    reading: dict = {}
+    if why := unwatchable():
+        yield reading
+        reading.update(watch_record(Path(), scope, why))
+        return
+    named = os.environ.get("NRESE_QUIET_STATE")
+    state = Path(named) if named else QUIET_HOME / str(os.getpid())
+    state.mkdir(parents=True, exist_ok=True)
+    script = str(ROOT / "scripts" / "lib" / "quiet-watch.py")
+    dead = [] if named else [c for d in QUIET_HOME.iterdir() if d != state and (c := claim(d))]
+    for left in [state, *dead]:
+        if (left / "frozen").is_symlink():
+            if left == state:
+                raise RuntimeError(f"{left / 'frozen'} is a link, not a watch's journal")
+            print(f"watch: {left / 'frozen'} is a link, not a watch's journal: left there")
+            continue
+        if (left / "frozen").is_file() and hosts.launch(subprocess.run, [sys.executable, script, str(left), "--resume"],
+                                                        check=False).returncode:
+            raise RuntimeError(f"an earlier watcher's suspensions couldn't be resumed ({left / 'frozen'})")
+        if left != state:
+            for name in WATCH_FILES:
+                (left / name).unlink(missing_ok=True)
+            if any(left.iterdir()):
+                print(f"watch: {left} holds files no watch writes: left there")
+            else:
+                left.rmdir()
+    for old in ("verdict.json", "watch.log"):
+        (state / old).unlink(missing_ok=True)
+    token = os.environ.get("NRESE_QUIET_TOKEN") or f"{scope}-{os.getpid()}"
+    hosts.evidence_path(state / "watcher.pid")  # refused before the watcher starts, not after
+    watcher = hosts.launch(subprocess.Popen, [sys.executable, script, str(state), str(os.getpid()), token])
+    try:
+        hosts.evidence_path(state / "watcher.pid").write_text(str(watcher.pid), encoding="utf-8")
+    except BaseException:
+        watcher.terminate()
+        watcher.wait()
+        raise
+    WATCHING.add(scope)
+    try:
+        yield reading
+    finally:
+        WATCHING.discard(scope)
+        watcher.terminate()
+        # Its verdict counts only after a clean exit: a watcher that failed may have written one from
+        # an incomplete watch, and one stopped before it set its handler (a block shorter than its
+        # start) saw nothing. Both read unwatched.
+        code = watcher.wait()
+        reading.update(watch_record(state / "verdict.json", scope, f"watcher failed (exit {code})" if code else None))
+        log = state / "watch.log"
+        print(f"watch: {(log.read_text(encoding='utf-8').splitlines() or [''])[-1] if log.is_file() else '-'}")
+        # Its journal, whatever its exit, says what it left suspended.
+        if (state / "frozen").exists():
+            raise RuntimeError(f"the watcher left suspensions ({state / 'frozen'})")
+        if not named:
+            shutil.rmtree(state, ignore_errors=True)
 
 
 def container(kind: str, cap_gb: float, command: list[str], env: dict | None = None,
@@ -240,12 +379,12 @@ def container(kind: str, cap_gb: float, command: list[str], env: dict | None = N
     name = ns.name(f"fast-{kind}", ROOT)
     cap_gb = capped(cap_gb)
     SCRATCH.mkdir(parents=True, exist_ok=True)
-    if RUNTIME == "native":
+    if runtime() == "native":
         return process(name, cap_gb, command, env, timeout, measured)
     argv = ["run", "--rm", *ns.name_args(name, ROOT, OWNER), f"--memory={cap_gb}g", f"--memory-swap={cap_gb}g", *cpu_args(),
             *quiet_label(),
-            "-v", f"{TARGET_VOLUME}:/target:ro", "-v", f"{DATA_VOLUME}:/fast",
-            "-v", f"{BENCH_VOLUME}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
+            "-v", f"{TARGET_VOLUME}:/target:ro", "-v", f"{data_volume()}:/fast",
+            "-v", f"{bench_volume()}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
             "-v", f"{host_path(SCRATCH)}:/out"]
     for key, value in (env or {}).items():
         argv += ["-e", f"{key}={value}"]
@@ -397,8 +536,8 @@ def process(name: str, cap_gb: float, command: list[str], env: dict | None = Non
     sampler.start()
     at_timeout = ""
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, encoding="utf-8",
-                              errors="replace", env={**ENV, **pad, "FAST_SCOPE_DIR": str(where),
+        done = hosts.launch(subprocess.run, argv, capture_output=True, text=True, timeout=timeout, encoding="utf-8",
+                              errors="replace", environ={**ENV, **pad, "FAST_SCOPE_DIR": str(where),
                                                      **{k: str(v) for k, v in (env or {}).items()}},
                               pass_fds=tuple(map(int, os.environ.get("SUITE_LEASE_FDS", "").split())))
     except subprocess.TimeoutExpired:
@@ -481,7 +620,7 @@ BUILD = [
 
 
 def build(args) -> int:
-    if RUNTIME == "native":
+    if runtime() == "native":
         sys.exit("the native runtime builds nothing: a build host's binaries come in NRESE_FAST_BIN "
                  "(scripts/cargo-guarded.sh build --release --locked with the packages of fast.py BUILD)")
     pin_images([rust_image()])
@@ -518,8 +657,13 @@ def data_file(spec: str) -> str:
 
 # Verified inputs on this host (benches/hosts.toml; the variables override): the ORE corpus,
 # and a read-only copy of the data volume's converted ontologies and reference taxonomies.
-ORE_DIR = hosts.input_path("ore")
-FAST_INPUTS = hosts.input_path("fast")
+def ore_dir() -> Path | None:
+    return hosts.input_path("ore")
+
+
+def fast_inputs() -> Path | None:
+    return hosts.input_path("fast")
+
 
 
 def seed_from_inputs(target: str) -> bool:
@@ -529,9 +673,9 @@ def seed_from_inputs(target: str) -> bool:
     if files(f"test -s {target}").returncode == 0:
         return True
     relative = target.removeprefix("/fast/")
-    if FAST_INPUTS is None or not (FAST_INPUTS / relative).is_file():
+    if fast_inputs() is None or not (fast_inputs() / relative).is_file():
         return False
-    print(f"  copying {relative} from {FAST_INPUTS}", flush=True)
+    print(f"  copying {relative} from {fast_inputs()}", flush=True)
     parent = Path(target).parent.as_posix()
     files(f"mkdir -p {parent} && for f in /inputs/{relative} /inputs/{relative}.*; do "
           f"[ -e \"$f\" ] && cp -r \"$f\" {parent}/; done; true")
@@ -599,7 +743,7 @@ def warm_inputs(case: dict) -> int:
     """Reads a warm case's input files once before its timing, so that every pass meets them
     in the page cache whatever ran before (a large case evicting them, the first pass after
     prepare); the bytes read. Cold runs empty the cache themselves (drop_page_cache)."""
-    if RUNTIME != "native" or "cold" in case.get("page_cache", ["warm"]):
+    if runtime() != "native" or any(m in EMPTIED for m in case.get("page_cache", ["warm"])):
         return 0
     total = 0
     for path in input_files(case):
@@ -622,19 +766,78 @@ def pinned_cpus() -> str | None:
     return (config or {}).get("cpus")
 
 
-def host_state() -> dict | None:
+# release-gate.sh admits a harness's blocks only from this check on (a timed block runs only on a host in its
+# declared state): an older harness would time a host in any state.
+HOST_DECLARATION = 1
+# The cases a gate names to run once more per side at each block's end with their sweep reversed (block()).
+REVERSED = "GATE_REVERSED"
+
+
+def declared_state() -> dict | None:
+    """What this host declares for timing (hosts.toml `config` in force now): its `governor` and the
+    `background` processes it keeps; {} for a configuration that declares neither; None where this
+    host or its configuration can't be resolved (a job without the overlay): fails closed."""
+    found = hosts.current()
+    config = hosts.configuration(found[0]) if found else None
+    if config is None:
+        return None
+    return {k: config[k] for k in ("governor", "background") if k in config}
+
+
+def on_linux() -> bool:
+    return Path("/proc/self").exists()
+
+
+def host_state(any_runtime: bool = False) -> dict | None:
     """The host's state now (scripts/hosts/hygiene.py): frequency policy, THP, load, others
-    busy; None off Linux."""
-    if RUNTIME != "native" or not Path("/proc/self").exists():
+    busy, and how it differs from what the host declares (`undeclared`; absent where the
+    declaration can't be resolved); None off Linux (and, unless `any_runtime`, in a container runtime)."""
+    if (runtime() != "native" and not any_runtime) or not on_linux():
         return None
     cpus = pinned_cpus()
-    done = subprocess.run([sys.executable, str(ROOT / "scripts" / "hosts" / "hygiene.py"),
-                           *(["--cpus", cpus] if cpus else []), "--sample-s", "1"],
+    declared = declared_state()
+    done = hosts.launch(subprocess.run, [sys.executable, str(ROOT / "scripts" / "hosts" / "hygiene.py"),
+                           *(["--cpus", cpus] if cpus else []), "--sample-s", "1",
+                           *(["--declared", json.dumps(declared)] if declared is not None else [])],
                           capture_output=True, text=True, timeout=60)
     try:
-        return json.loads(done.stdout)
+        state = json.loads(done.stdout)
     except ValueError:
         return {"problems": [f"hygiene.py failed: {done.stderr.strip()[-200:]}"]}
+    if declared is None:
+        state.setdefault("problems", []).append("no declaration resolved for this host (hosts.toml config, its overlay)")
+    return state
+
+
+def undeclared_host(state: dict | None) -> str:
+    """Why timings may not run on this host as `state` found it (empty when they may): each way it
+    differs from its declaration, or that its state couldn't be read against it (fail closed)."""
+    if not state or "undeclared" not in state:
+        problems = "; ".join((state or {}).get("problems", []))
+        return "its state couldn't be read against its declaration" + (f" ({problems})" if problems else "")
+    return "; ".join(state["undeclared"])
+
+
+@hosts.run_snapshot
+def host_check(args) -> int:
+    """`host-check`: the host's state (hygiene.py, against its declaration) written to --out (else
+    printed), for a timed job's own record; exit 75 when the host isn't in its declared state. The
+    state is private host evidence: never written into the public checkout (hosts.evidence_path)."""
+    state = host_state(any_runtime=True)
+    text = json.dumps(state, indent=1)
+    if args.out:
+        try:
+            # Private whoever runs it: a session with neither the fleet nor the overlay too.
+            hosts.evidence_path(args.out, True, ROOT).write_text(text, encoding="utf-8")
+        except ValueError as error:
+            print(f"host-check: {error}", file=sys.stderr)
+            return 2
+    else:
+        print(text)
+    if why := undeclared_host(state):
+        print(f"host-check: the host is not in its declared state: {why}", file=sys.stderr)
+        return 75
+    return 0
 
 
 def ensure_data(spec: str) -> dict:
@@ -713,17 +916,17 @@ def ensure_ore(name: str):
     target = f"/fast/ore/{name}.nt"
     if seed_from_inputs(target):
         return
-    if ORE_DIR is None or not (ORE_DIR / f"{name}.owl").exists():
-        raise RuntimeError(f"missing input: {name}.owl, ORE 2015 corpus at {ORE_DIR or 'no path'} "
+    if ore_dir() is None or not (ore_dir() / f"{name}.owl").exists():
+        raise RuntimeError(f"missing input: {name}.owl, ORE 2015 corpus at {ore_dir() or 'no path'} "
                            "(benches/hosts.toml inputs.ore, or NRESE_ORE_DIR)")
-    if RUNTIME == "native":
+    if runtime() == "native":
         raise RuntimeError(f"missing input: ore/{name}.nt (the native runtime converts no ontology: the DL kit's "
                            "converter runs in Docker; the verified inputs, hosts.toml inputs.fast, hold the converted ones)")
     print(f"  converting {name} to N-Triples", flush=True)
     script = (f"mkdir -p /fast/ore && cp /ore/{name}.owl /fast/ore/{name}.owl && "
               f"printf '{name}\\tconvert\\tntriples\\t/fast/ore/{name}.owl\\n' > /fast/ore/{name}.manifest.tsv")
-    docker(["run", "--rm", "-v", f"{DATA_VOLUME}:/fast", "-v", f"{host_path(ORE_DIR)}:/ore:ro", "alpine", "sh", "-c", script])
-    docker(["run", "--rm", "--memory=10g", "-v", f"{DATA_VOLUME}:/fast", pinned(dl_image()), "batch",
+    docker(["run", "--rm", "-v", f"{data_volume()}:/fast", "-v", f"{host_path(ore_dir())}:/ore:ro", "alpine", "sh", "-c", script])
+    docker(["run", "--rm", "--memory=10g", "-v", f"{data_volume()}:/fast", pinned(dl_image()), "batch",
             f"/fast/ore/{name}.manifest.tsv", f"/fast/ore/{name}.results.tsv", "/fast/ore", "600"], timeout=900)
     files(f"rm -f /fast/ore/{name}.owl /fast/ore/{name}.manifest.tsv /fast/ore/{name}.results.tsv")
     if files(f"test -s {target}").returncode != 0:
@@ -769,7 +972,33 @@ def parse_query_definitions() -> dict:
         "filter-or-2000": "SELECT ?u WHERE { ?u e:age ?a FILTER(" + " || ".join(f"?a = {i}" for i in range(2000)) + ") }",
         "path-alternatives-300": "SELECT ?y WHERE { e:u1 (" + "|".join(f"e:p{i}" for i in range(300)) + ")+ ?y }",
         "expression-depth-120": "SELECT ?v WHERE { ?u e:age ?a BIND(" + "(" * 120 + "?a" + " + 1)" * 120 + " AS ?v) }",
+        # The parser's checks one path at a time: groups nested with a BIND and a LATERAL each (the scope
+        # check), VALUES with many names, a projection and GROUP BY over many names, one aggregate used
+        # again, and variables whose leading underscores collide with the prefix of generated names.
+        "lateral-binds-40": "SELECT * WHERE { ?s0 e:follows ?o0 "
+                            + "".join(f"{{ ?s{i} e:follows ?o{i} BIND(?o{i - 1} AS ?b{i}) LATERAL {{ ?o{i} e:name ?n{i} }} "
+                                      for i in range(1, 41))
+                            + "}" * 40 + " }",
+        "values-names-500": "SELECT * WHERE { VALUES (" + " ".join(f"?v{i}" for i in range(500)) + ") { ("
+                            + " ".join(str(i) for i in range(500)) + ") } }",
+        "group-by-names-300": "SELECT " + " ".join(f"?x{i}" for i in range(300)) + " WHERE { "
+                              + " ".join(f"?u e:p{i} ?x{i} ." for i in range(300)) + " } GROUP BY "
+                              + " ".join(f"?x{i}" for i in range(300)),
+        "aggregate-again-300": "SELECT ?u (COUNT(?f) AS ?c) WHERE { ?u e:follows ?f } GROUP BY ?u HAVING ("
+                               + " && ".join(f"COUNT(?f) > {i}" for i in range(300)) + ")",
+        "underscore-names-300": "SELECT * WHERE { "
+                                + " ".join(f"?{'_' * 20}v{i} e:follows [ e:name ?n{i} ] ." for i in range(300)) + " }",
+        # Groups that each begin a scope check: OPTIONALs nested 60 deep, three BINDs after each.
+        "optional-three-binds-60": "ASK { " + optional_binds(60, 3) + " }",
     }
+
+
+def optional_binds(depth: int, binds: int) -> str:
+    """`{ ?s ?p ?o OPTIONAL { ... } BIND(1 AS ?bK) ... }`, `depth` levels, `binds` BINDs after each OPTIONAL."""
+    unit = "{ ?s ?p ?x }"
+    for k in range(depth, 0, -1):
+        unit = "{ ?s ?p ?o OPTIONAL " + unit + "".join(f" BIND({n + 1} AS ?{'bcd'[n]}{k})" for n in range(binds)) + " }"
+    return unit
 
 
 def cache_log(entries: int = 1000, seed: int = 7) -> Path:
@@ -820,7 +1049,7 @@ def queries_path(case: dict, expect: dict) -> str | None:
         # set kept with the data (NRESE_FAST_QUERY_SETS/NAME: WatDiv's, never committed; their
         # SHA-256 in benches/sparql/queries.sha256, checked by release-gate.sh prepare).
         kept = os.environ.get("NRESE_FAST_QUERY_SETS")
-        if kept and RUNTIME == "native" and (Path(kept) / name[1:]).is_dir():
+        if kept and runtime() == "native" and (Path(kept) / name[1:]).is_dir():
             return (Path(kept) / name[1:]).as_posix()
         return f"/src/benches/competitors/queries/{name[1:]}"
     if name in ("lubm", "owl2bench"):
@@ -866,8 +1095,9 @@ def profile_line(stderr: str, stdout: str, prefix: str = "profile ") -> dict:
     return {}
 
 
-def run_case(case: dict, label: str, rep: int) -> dict:
-    """Runs a case once; the record: status, metric, samples, memory, checks, routes."""
+def run_case(case: dict, label: str, rep: int, sweep_order: str | None = None) -> dict:
+    """Runs a case once; the record: status, metric, samples, memory, checks, routes. `sweep_order` "reversed":
+    its sweep entries in reverse (reversed_plan())."""
     case = measured(case)
     expect = ensure_data(case["data"])
     alt_expect = ensure_data(case["data_alt"]) if case.get("data_alt") else {}
@@ -878,15 +1108,21 @@ def run_case(case: dict, label: str, rep: int) -> dict:
         vector_queries(expect, exact=case["queries"] == "@vectors-exact")
     # Times count only from the machine's quiet slot, held for this case's repetitions alone,
     # so other agents' builds wait for one case, not for the whole run.
+    # Watched: by the slot's watcher, else (no slot) by its own, unless its block's watch covers it.
     waited = time.monotonic()
-    with quiet_slot(f"fast {case['name']}"):
+    with quiet_slot(f"fast {case['name']}") as slot:
         waited = time.monotonic() - waited
-        warmed = warm_inputs(case)
-        record = measure(case, label, rep, expect, alt_expect, data)
-        # Not in a gate's pass (--prepared): the rerun past the limit times nothing the gate
-        # judges, and took a quarter of a pass (dl-transitive-400: 226 of 1,018 s, 19 Oct 2026).
-        if rep == 1 and case.get("frontier") and record["status"] in LIMITS and not OPTIONS["prepared"]:
-            record["frontier"] = frontier(case, label, rep, expect, alt_expect, data)
+        own = (contextlib.nullcontext({}) if os.environ.get("NRESE_QUIET_SLOT") != "0" or "block" in WATCHING
+               else watched("case"))
+        with own as watch:
+            warmed = warm_inputs(case)
+            record = measure(case, label, rep, expect, alt_expect, data, sweep_order=sweep_order)
+            # Not in a gate's pass (--prepared): the rerun past the limit times nothing the gate
+            # judges, and took a quarter of a pass (dl-transitive-400: 226 of 1,018 s, 19 Oct 2026).
+            if rep == 1 and case.get("frontier") and record["status"] in LIMITS and not OPTIONS["prepared"]:
+                record["frontier"] = frontier(case, label, rep, expect, alt_expect, data)
+    if slot or watch:
+        record["watch"] = slot or watch
     record["slot_wait_s"] = round(waited, 1)
     # How the case was measured: the calibration's settings, if it has an entry, and the bytes
     # of input read into the page cache first.
@@ -979,7 +1215,8 @@ def shacl_report_reading(path: Path) -> tuple[dict[str, int] | None, str]:
     return counts, "" if counts is not None else "its SHACL report isn't N-Triples as written"
 
 
-def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, data: str) -> dict:
+def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, data: str,
+            sweep_order: str | None = None) -> dict:
     """run_case's measurement, its data ready: the record."""
     name = case["name"]
     tool = case.get("tool", "perf_lab")
@@ -1019,6 +1256,9 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         owner = uuid.uuid4().hex[:12]
         made: list[Path] = []
         script = ""
+        # `fresh_scratch`: every process starts with an empty scratch (a load into a new store
+        # each repetition, never into the one an earlier process filled).
+        fresh = f"rm -rf {scratch} && mkdir -p {scratch} && " if case.get("fresh_scratch") else ""
         if "setup" in case:
             setup = ["/target/release/examples/perf_lab", *substitute(case["setup"], data, scratch)]
             script = f"rm -rf {scratch} && mkdir -p {scratch} && {' '.join(setup)} >/dev/null 2>&1 && "
@@ -1035,10 +1275,21 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         record["page_cache"] = modes
         # Warm and cold alternate, so that drift over the case touches both alike.
         runs = invocation_plan(case, modes)
+        if sweep_order == "reversed":
+            runs = reversed_plan(runs)
+        if runs and runs[0]["cache"] in EMPTIED:
+            # The first process runs the setup and is neither emptied nor read back: never a
+            # warm process recorded under an emptied mode's name (the registry names it too).
+            record["status"] = "failed"
+            record["notes"].append(f"page cache {modes}: a list with an emptied mode starts with warm "
+                                   "(the first process runs the setup and meets the cache warm)")
+            runs = []
         try:
             for index, identity in enumerate(runs):
                 entry, mode = sweep[identity["sweep"]], identity["cache"]
-                if mode == "cold" and index > 0 and not drop_page_cache(record):
+                if mode in EMPTIED and index > 0 and not drop_page_cache(record):
+                    break
+                if mode == "store-cold" and index > 0 and not warm_binary(record):
                     break
                 report_nt = SCRATCH / f"{case['name']}-{owner}-{index}.shacl.nt"
                 if shapes and report_nt.exists():  # not this invocation's: never counted, never removed
@@ -1049,7 +1300,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 if shapes:
                     made.append(report_nt)
                 # The setup (a store on disk) runs once; each repeat is a fresh process opening it.
-                shell = (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *entry])
+                shell = fresh + (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *entry])
                 code, _, err, w = container(name, case["cap_gb"], ["bash", "-c", shell], case.get("env"), timeout=timeout_s)
                 wall += w
                 path = SCRATCH / f"{case['name']}.json"
@@ -1086,7 +1337,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         finally:
             for report_nt in made:  # only the paths this measurement named, each its own invocation's
                 report_nt.unlink(missing_ok=True)
-        if "setup" in case:
+        if "setup" in case or fresh:
             container(name, 1, ["rm", "-rf", scratch], measured=False)
         if samples_runs:
             result = samples_runs[-1]
@@ -1117,22 +1368,46 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
             if code != 0:
                 break
         # The tool names each file as it was given: natively, by its host path.
-        named = native(data) if RUNTIME == "native" else data
+        named = native(data) if runtime() == "native" else data
         main = [r for r in rows if r["file"] == named]
         alt = [r for r in rows if r["file"] != named]
-        result = dict(main[0]) if main else {}
-        result["samples_ms"] = [r.get("whole_ms", 0.0) for r in rows]
-        # The pipeline's phases, one series each (reading, normalising, then the tableau's).
-        result["phase_samples"] = {phase: [r[f"{phase}_ms"] for r in rows if isinstance(r.get(f"{phase}_ms"), float)]
+
+        stops = ("gave-up", "timeout", "unsupported")
+
+        def right(row: dict, path: str) -> bool:
+            """A row's answer, checked as the case checks its file's (`answer`, `alt.answer`)."""
+            got = {"answer": row["answer"], "alt": {"answer": row["answer"]}}
+            return all(check(p, w, got, expect, alt_expect)["ok"] is not False
+                       for p, w in case.get("check", {}).items() if p == path)
+
+        # Every row's answer is checked, each file's as the case checks it, not each file's first
+        # alone. A completed wrong answer in either file makes the case wrong (no stop hides one);
+        # else a stop at a limit in either makes it gave-up (below); only checked rows are samples,
+        # and the result's figures are an accepted row's.
+        files = ((main, "answer"), (alt, "alt.answer"))
+        wrong = [(r, p) for rs, p in files for r in rs if r["answer"] not in stops and not right(r, p)]
+        stopped = [r for rs, _ in files for r in rs if r["answer"] in stops]
+        timed = [r for rs, p in files for r in rs if r["answer"] not in stops and right(r, p)]
+        result = dict(next((r for r in main if r in timed), main[0])) if main else {}
+        result["samples_ms"] = [r.get("whole_ms", 0.0) for r in timed]
+        # The pipeline's phases, one series each (reading, normalising, then the tableau's), and
+        # each file's whole run, `wall`: the tool's clock from reading the file to its answer, every
+        # phase inside it, the cover of a phase too short for the counter (release_gate.COVER).
+        result["phase_samples"] = {phase: [r[f"{phase}_ms"] for r in timed if isinstance(r.get(f"{phase}_ms"), float)]
                                    for phase in DL_PHASES}
-        result["whole_ms"] = statistics.median(result["samples_ms"]) if rows else None
+        result["phase_samples"][cases_registry.WHOLE_RUN] = [r["whole_ms"] for r in timed
+                                                              if isinstance(r.get("whole_ms"), float)]
+        result["whole_ms"] = statistics.median(result["samples_ms"]) if timed else None
         if alt:
             result["alt"] = {"answer": alt[0]["answer"]}
+        # Each file's first wrong answer, for the case's checks to judge it wrong (record["checks"], below).
+        for row, path in reversed(wrong):
+            (result["alt"] if path == "alt.answer" else result)["answer"] = row["answer"]
         record["wall_s"] = round(wall, 2)
         if code != 0 or not rows:
             record["status"] = classify_failure(code, err, result)
             record["notes"].append(err.strip()[-300:])
-        elif result.get("answer") in ("gave-up", "timeout", "unsupported"):
+        elif stopped and not wrong:
             record["status"] = "gave-up"
     elif tool in ("classify-el", "classify-horn"):
         binary = "classify" if tool == "classify-el" else "context_classify"
@@ -1272,6 +1547,13 @@ def invocation_plan(case: dict, modes: list[str] | None = None) -> list[dict]:
     return [{"sweep": s, "repeat": r, "cache": m}
             for s in range(len(case.get("sweep", [[]]))) for r in range(int(case.get("repeat", 1)))
             for m in (modes if modes is not None else case.get("page_cache", ["warm"]))]
+
+
+def reversed_plan(runs: list[dict]) -> list[dict]:
+    """A case's processes with its sweep entries in reverse order, each entry's own processes in their order (the
+    first process stays warm: it runs the setup), each marked `order = reversed`: a gate's named case, run once
+    more per side beside its rows (block(), GATE_REVERSED)."""
+    return [{**i, "order": "reversed"} for i in sorted(runs, key=lambda i: -i["sweep"])]
 
 
 def invocation_observation(case: dict, result: dict, stderr: str, identity: dict) -> dict:
@@ -1623,7 +1905,7 @@ def route(path: str, want: str, result: dict) -> dict:
 
 def cold_series(result: dict, detailed: bool = False) -> dict[str, list[float]]:
     """cold_ms of each fresh process, by the page cache it met: `_` when the case ran in one
-    mode, else `warm` and `cold`."""
+    mode, else its mode (`warm`, `cold`, `store-cold`)."""
     runs = result.get("_repeats", [result])
     modes = {r.get("_page_cache", "warm") for r in runs}
     out: dict[str, list[float]] = {}
@@ -1641,14 +1923,24 @@ def cold_series(result: dict, detailed: bool = False) -> dict[str, list[float]]:
     return out
 
 
+# The modes that empty the page cache before a fresh process. `cold`: everything cold, the
+# binary's code pages too. `store-cold`: the cache emptied, then the binary and the libraries it
+# loads read back in, so the process meets its store cold and its code warm. A measured cold
+# reopen's difference to v1.5.0 was the cold reopen's code pages; the store's open was equal.
+EMPTIED = cases_registry.EMPTIED_CACHE
+
+
 def page_cache_modes(case: dict) -> tuple[list[str], str]:
     """The page-cache modes a case runs in here (`page_cache`, default warm only), and why a
     declared one is left out: emptying the cache needs the host's command (hosts.toml
-    config `cold_cache`)."""
+    config `cold_cache`); store-cold reads the binary from this host's disk (native runtime)."""
     wanted = case.get("page_cache", ["warm"])
-    if "cold" in wanted and not cold_cache_command():
+    if any(m in wanted for m in EMPTIED) and not cold_cache_command():
         why = "page cache: warm only (this host's configuration names no cold_cache command, hosts.toml)"
-        return [m for m in wanted if m != "cold"] or ["warm"], why
+        return [m for m in wanted if m not in EMPTIED] or ["warm"], why
+    if "store-cold" in wanted and runtime() != "native":
+        why = "page cache: store-cold left out (it reads the binary on this host's disk: native runtime only)"
+        return [m for m in wanted if m != "store-cold"] or ["warm"], why
     return wanted, ""
 
 
@@ -1662,11 +1954,66 @@ def cold_cache_command() -> str | None:
 def drop_page_cache(record: dict) -> bool:
     """Empties the page cache (the host's cold_cache command); a failure ends the case's
     runs as a harness failure."""
-    done = subprocess.run(["sh", "-c", cold_cache_command()], capture_output=True, text=True)
+    done = hosts.launch(subprocess.run, ["sh", "-c", cold_cache_command()], capture_output=True, text=True)
     if done.returncode != 0:
         record["status"] = "failed"
         record["notes"].append(f"missing input: the cold-cache command failed: {(done.stderr or '').strip()[:200]}")
     return done.returncode == 0
+
+
+# ldd's lines: `libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x...)` and the loader's
+# `/lib64/ld-linux-x86-64.so.2 (0x...)`; a library not found or the vDSO has no path. A path
+# runs up to its load address, spaces included.
+LDD_PATH = re.compile(r"(?:=>\s*|^\s*)(/.*?)\s+\(0x[0-9a-f]+\)\s*$", re.M)
+# Library discovery's deadline: ldd answers in milliseconds; one that doesn't is stopped.
+LDD_DEADLINE_S = 10
+
+
+def note_once(record: dict, note: str):
+    if note not in record["notes"]:
+        record["notes"].append(note)
+
+
+def loaded_libraries(binary: Path, record: dict) -> list[str]:
+    """The libraries ldd names for `binary`: none, with a note, where ldd is missing or doesn't
+    answer within LDD_DEADLINE_S (then stopped with its process group), or fails (a static binary)."""
+    try:
+        started = hosts.launch(subprocess.Popen, ["ldd", str(binary)], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    except OSError as error:
+        note_once(record, f"store-cold: no ldd here ({error.__class__.__name__}): the binary read alone")
+        return []
+    try:
+        out, _ = started.communicate(timeout=LDD_DEADLINE_S)
+    except subprocess.TimeoutExpired:
+        processes.stop(started, grace_s=1)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            started.communicate(timeout=LDD_DEADLINE_S)  # reaped; what it held is closed
+        note_once(record, f"store-cold: ldd gave no answer within {LDD_DEADLINE_S} s (stopped with its group): "
+                          "the binary read alone")
+        return []
+    return LDD_PATH.findall(out) if started.returncode == 0 else []
+
+
+def warm_binary(record: dict, tool: str = "perf_lab") -> bool:
+    """Reads the case's binary and the libraries it loads whole into the emptied page cache
+    (store-cold); a binary that can't be read ends the case's runs as a harness failure."""
+    binary = native_dirs()["/target"] / "release" / "examples" / tool
+    read = 0
+    for path in [binary, *map(Path, loaded_libraries(binary, record))]:
+        try:
+            with path.open("rb") as stream:
+                while stream.read(1 << 22):
+                    pass
+        except OSError as error:
+            if path == binary:
+                record["status"] = "failed"
+                record["notes"].append(f"missing input: store-cold could not read the binary: {error}")
+                return False
+            continue  # a library it can't read: left out of the count
+        read += path != binary
+    note_once(record, f"store-cold: the binary and {read} libraries read in after each emptying")
+    return True
 
 
 def cold_ms(result: dict) -> float | None:
@@ -1689,10 +2036,11 @@ def metric_value(case: dict, result: dict):
     """The case's declared metric in this result, in milliseconds (ms_scale())."""
     case = {**case, "metric": timed_metric(case)}
     if case["metric"] == "cold_ms":
-        # With the page cache warm and emptied: the sum of the two modes' medians.
+        # With more than one page-cache mode: the sum of the warm and cold medians. store-cold
+        # has series of its own and stays out, so the headline is comparable across heads.
         total = None
-        for values in cold_series(result).values():
-            if values:
+        for mode, values in cold_series(result).items():
+            if values and mode != "store-cold":
                 total = (total or 0.0) + statistics.median(values)
         return total
     scale = ms_scale(case["metric"])
@@ -1891,7 +2239,7 @@ def loaded_digest(key: str) -> str | None:
         container = data_file(f"volume:{key}")
     try:
         # The Docker runtime reads them from a volume this process can't hash: unknown, said so.
-        path = Path(native(container)) if RUNTIME == "native" else None
+        path = Path(native(container)) if runtime() == "native" else None
         stat = path.stat() if path else None
     except (OSError, RuntimeError):
         stat = None
@@ -1966,16 +2314,22 @@ def share(paths: list[Path], index: dict, shared: Path, data: Path) -> None:
         index[next(iter(group))] = group
 
 
+@hosts.run_snapshot
 def prepare(args) -> int:
     """`prepare`: the selected cases' data, generated once by this perf lab (NRESE_FAST_BIN:
     the harness revision's, for every side of a gate), and FAST_DATA/PREPARED.json: every file
     the cases read, generated or a dataset, with its size, modification time and SHA-256.
     `run --prepared` then generates nothing and checks the files before and after its pass."""
-    if RUNTIME != "native":
+    if runtime() != "native":
         sys.exit("prepare is the native runtime's (a release gate's host)")
     cases = select(load_cases(), args)
     entries, failed = {}, {}
+    private = hosts.private_session()
+    manifest_path = hosts.evidence_path(FAST_DATA / PREPARED, private, ROOT)
     index_path = SHARED / "index" / f"{generator_key()}.json" if SHARED else None
+    if index_path:
+        index_path = hosts.evidence_path(index_path, private, ROOT)
+        index_part = hosts.evidence_path(index_path.with_suffix(".partial"), private, ROOT)
     index = json.loads(index_path.read_text(encoding="utf-8")) if index_path and index_path.is_file() else {}
     adopted = 0
     for case in cases:
@@ -2004,11 +2358,10 @@ def prepare(args) -> int:
             print(f"NOT prepared {case['name']}: {failed[case['name']]}", flush=True)
     if index_path:
         index_path.parent.mkdir(parents=True, exist_ok=True)
-        index_path.with_suffix(".partial").write_text(json.dumps(index, indent=0), encoding="utf-8")
-        os.replace(index_path.with_suffix(".partial"), index_path)
+        hosts.evidence_path(index_part, private, ROOT).write_text(json.dumps(index, indent=0), encoding="utf-8")
+        os.replace(index_part, hosts.evidence_path(index_path, private, ROOT))
         print(f"shared data ({SHARED}): {adopted} data files linked in, not generated")
-    manifest_path = FAST_DATA / PREPARED
-    manifest_path.write_text(json.dumps({"git": manifest.git(ROOT), "binaries": binaries(),
+    hosts.evidence_path(manifest_path, private, ROOT).write_text(json.dumps({"git": manifest.git(ROOT), "binaries": binaries(),
                                          "cases": [c["name"] for c in cases if c["name"] not in failed],
                                          "failed": failed, "files": entries}, indent=1), encoding="utf-8")
     print(f"{len(cases) - len(failed)} of {len(cases)} cases prepared, {len(entries)} files: {manifest_path}")
@@ -2095,8 +2448,9 @@ def suite_rows(report: dict, cases: list[dict]) -> list:
     return rows
 
 
+@hosts.run_snapshot
 def run(args) -> int:
-    if RUNTIME == "native":
+    if runtime() == "native":
         try:
             native_dirs()
         except RuntimeError as error:
@@ -2106,10 +2460,6 @@ def run(args) -> int:
                  "the cases as host processes")
     catalog = load_cases()
     cases = select(catalog, args)
-    if RUNTIME != "native":
-        # Every image the cases' containers use, pinned before the first case (pin_images).
-        ore = any(spec.startswith("ore:") for c in cases for spec in [c["data"], *c.get("extra", [])])
-        pin_images([rust_image(), *([dl_image()] if ore else [])])
     OPTIONS.update(prepared=getattr(args, "prepared", False), routes=not getattr(args, "no_routes", False),
                    empty_queries=getattr(args, "empty_queries", False))
     # A timed gate's pass (scripts/release-gate.sh sets NRESE_TIMED_GATE) reads prepared data
@@ -2123,7 +2473,7 @@ def run(args) -> int:
     if getattr(args, "measure", None):
         found, OPTIONS["measure"] = load_measure(Path(args.measure))
         MEASURE.update(found)
-    OPTIONS["cpus"] = pinned_cpus() if RUNTIME == "native" else None
+    OPTIONS["cpus"] = pinned_cpus() if runtime() == "native" else None
     prepared = None
     if OPTIONS["prepared"]:
         prepared = prepared_inputs(cases)
@@ -2132,13 +2482,21 @@ def run(args) -> int:
             return 2
     label = args.label or (manifest.git(ROOT).get("commit") or "nrese")[:8]
     started = datetime.datetime.now()
-    # The full report outside git; the repository keeps its compact record (README, "What is kept").
-    REPORTS.mkdir(parents=True, exist_ok=True)
-    BASELINES.mkdir(parents=True, exist_ok=True)
-    out = (Path(args.out) if args.out else REPORTS / f"{started:%Y-%m-%d}-{label}.json").resolve()
+    machine = manifest.machine(runtime(), ROOT)
+    private = hosts.private_run(machine)
+    out = hosts.evidence_path(Path(args.out) if args.out else REPORTS / f"{started:%Y-%m-%d}-{label}.json",
+                              private, ROOT).resolve()
+    home = (hosts.private_dir() or hosts.private_home()) if private else ROOT / "benches"
+    baselines = Path(os.environ.get("NRESE_FAST_BASELINES") or home / "baselines" / "fast")
+    compact_path = hosts.evidence_path(baselines / out.name, private, ROOT)
+    rows = hosts.evidence_path(Path(args.rows), private, ROOT) if getattr(args, "rows", None) else None
+    if runtime() != "native":
+        ore = any(spec.startswith("ore:") for c in cases for spec in [c["data"], *c.get("extra", [])])
+        pin_images([rust_image(), *([dl_image()] if ore else [])])
     out.parent.mkdir(parents=True, exist_ok=True)
+    compact_path.parent.mkdir(parents=True, exist_ok=True)
     report = {"label": label, "started": started.isoformat(timespec="seconds"), "started_ns": time.time_ns(),
-              "git": manifest.git(ROOT), "machine": manifest.machine(RUNTIME, ROOT), "runtime": RUNTIME,
+              "git": manifest.git(ROOT), "machine": machine, "runtime": runtime(),
               "reps": args.reps, "planned_cases": [c["name"] for c in cases],
               "all_cases": [c["name"] for c in catalog], "case_manifest": case_manifest(catalog),
               "options": dict(OPTIONS), "records": []}
@@ -2147,7 +2505,7 @@ def run(args) -> int:
     # The host as the pass met it, and as it left it: a governor, boost or another user's work
     # that differs between passes is in the passes' own reports (release_gate.py reports it).
     report["host_state"] = host_state()
-    if RUNTIME == "native":
+    if runtime() == "native":
         # What the binaries are: they come from a build host, not from this checkout.
         report["binaries"] = binaries()
     else:
@@ -2187,24 +2545,24 @@ def run(args) -> int:
                 f = record["frontier"]
                 print(f"      past its limit ({', '.join(f'{k} = {x}' for k, x in f['settings'].items())}): {f['status']}, "
                       f"metric {f['metric']}, peak {f['peak_mib']} MiB")
-            out.write_text(json.dumps(report, indent=1), encoding="utf-8")
+            hosts.evidence_path(out, private, ROOT).write_text(json.dumps(report, indent=1), encoding="utf-8")
     report["git_finished"] = manifest.git(ROOT)
     report["host_state_finished"] = host_state()
-    if RUNTIME == "native":
+    if runtime() == "native":
         report["binaries_finished"] = binaries()
     if prepared:
         # The prepared data must be what it was at the start of the pass, file by file.
         report["prepared"]["changed"] = changed_inputs(prepared["files"])
-    if RUNTIME != "native":
+    if runtime() != "native":
         report["images"] = ns.pinned(ROOT)  # what the cases ran: the job's image IDs
     report["finished_ns"] = time.time_ns()
     report["finished"] = datetime.datetime.now().isoformat(timespec="seconds")
     report["duration_s"] = round((datetime.datetime.now() - started).total_seconds(), 1)
-    out.write_text(json.dumps(report, indent=1), encoding="utf-8")
-    kept = write_compact(out, BASELINES / out.name)
-    if getattr(args, "rows", None):
+    hosts.evidence_path(out, private, ROOT).write_text(json.dumps(report, indent=1), encoding="utf-8")
+    kept = write_compact(out, compact_path)
+    if rows:
         from suitekit.schema import Writer
-        writer = Writer(Path(args.rows))
+        writer = Writer(rows)
         for row in suite_rows(report, cases):
             writer.write(row)
     bad = not_as_expected(report["records"], getattr(args, "off_route_ok", False))
@@ -2321,6 +2679,7 @@ def use_side(side: dict) -> None:
     OPTIONS.update(routes=side["routes"], empty_queries=side["empty_queries"], timing=side["timing"])
 
 
+@hosts.run_snapshot
 def block(args) -> int:
     """`block`: one block of a release gate: every case run on every side as a palindrome
     (palindrome()), the runs written as one report per side and run, `pass-<n>-<side>.json`
@@ -2328,7 +2687,7 @@ def block(args) -> int:
     and nanosecond start and end. `--seed`: the orientation and the cases' order drawn from it;
     `--fresh-copies DIR`: every side's binaries timed from a copy made for this block
     (fresh_copies()), removed after it."""
-    if RUNTIME != "native":
+    if runtime() != "native":
         sys.exit("block is the native runtime's (a release gate's host)")
     sides = [parse_side(s) for s in args.side]
     catalog = load_cases()
@@ -2363,18 +2722,32 @@ def absent_sides(catalog: list[dict]) -> dict[tuple[str, str], str]:
     return release_gate.declared_absent(catalog, policy)
 
 
+@hosts.run_snapshot
 def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict], prepared: dict,
                 order: list[tuple[str, int]], place: dict, seed: str | None,
                 absent: dict[tuple[str, str], str] | None = None) -> int:
-    """The block's runs; a side ABSENT for a case isn't run: its record says so, in its place."""
+    """The block's runs; a side ABSENT for a case isn't run: its record says so, in its place. A host
+    not in its declared state (undeclared_host()) runs none: exit 75, no pass written."""
+    from release_gate import round_inputs
+
+    state = host_state()
+    if why := undeclared_host(state):
+        print(f"block {args.block}: refused, the host is not in its declared state: {why}", file=sys.stderr)
+        return 75
+
     absent = absent or {}
     by_name = {s["name"]: s for s in sides}
     started = time.time_ns()
+    machine = manifest.machine(runtime())
+    timing_inputs = round_inputs(os.environ.get("GATE_HOST") or machine.get("fleet_host") or machine["host"])
+    private = hosts.private_run(machine) or timing_inputs["overlay"] is not None
+    paths = {(name, run): hosts.evidence_path(args.out / f"pass-{place[(name, run)]}-{name}.json", private, ROOT)
+             for name, run in order}
     common = {"started": datetime.datetime.now().isoformat(timespec="seconds"), "git": manifest.git(ROOT),
-              "machine": manifest.machine(RUNTIME), "runtime": RUNTIME, "reps": 1, "block": args.block,
+              "machine": machine, "timing_inputs": timing_inputs, "runtime": runtime(), "reps": 1, "block": args.block,
               "layout": args.layout, "planned_cases": [c["name"] for c in cases], "seed": seed,
               "orientation": [name for name, run in order if run == 1],
-              "case_manifest": case_manifest(catalog), "host_state": host_state(),
+              "case_manifest": case_manifest(catalog), "host_state": state,
               "prepared": {"manifest_sha256": prepared["sha256"], "files": len(prepared["files"])}}
     reports = {}
     for name, run in order:
@@ -2383,32 +2756,61 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                                 "options": dict(OPTIONS), "binaries": binaries(), "records": [],
                                 "instance": {k: by_name[name].get(k) for k in ("built", "inode")}}
     args.out.mkdir(parents=True, exist_ok=True)
-    for case in cases:
-        for name, run in order:
-            use_side(by_name[name])
-            t0 = time.monotonic()
-            start_ns = time.time_ns()
-            if why := absent.get((case["name"], name)):
-                record = {"case": case["name"], "rep": 1, "status": "absent", "notes": [why], "checks": [],
-                          "routes": [], "samples": {}, "metric": None, "expected_outcome": "absent",
-                          "verdict": {"verdict": "absent", "whose": "-"}}
-            else:
-                try:
-                    record = run_case(case, f"gate-{args.block}-{name}", 1)
-                except Exception as error:  # a case that breaks mustn't stop the block
-                    record = {"case": case["name"], "rep": 1, "status": "failed", "notes": [str(error)[:300]],
-                              "checks": [], "routes": [], "samples": {}, "metric": None,
-                              "expected_outcome": case.get("outcome", "ok")}
-                record["verdict"] = verdict(case, record)
-            record["series_units"] = SERIES_UNITS
-            record["case_s"] = round(time.monotonic() - t0 - record.get("slot_wait_s", 0.0), 1)
-            record["inputs"] = case_inputs(case)  # the frozen bytes it loaded (compare.input_check)
-            record.update(started_ns=start_ns, finished_ns=time.time_ns(), block=args.block, layout=args.layout,
-                          side=name, run=run)
-            reports[(name, run)]["records"].append(record)
-            print(f"block {args.block} {case['name']:<24} {name:<5} {run} {record['status']:<13} "
-                  f"{record['case_s']:>6.1f} s", flush=True)
-    finished = {"git_finished": manifest.git(ROOT), "host_state_finished": host_state()}
+    # One watch over the block, whoever runs it (the gate, abba, a set's job), stopped before the
+    # reports are written: its reading is every pass's `watch`. release-gate.sh refuses a harness
+    # whose fast.py lacks the next line.
+    with watched("block") as watch:
+        for case in cases:
+            for name, run in order:
+                use_side(by_name[name])
+                t0 = time.monotonic()
+                start_ns = time.time_ns()
+                if why := absent.get((case["name"], name)):
+                    record = {"case": case["name"], "rep": 1, "status": "absent", "notes": [why], "checks": [],
+                              "routes": [], "samples": {}, "metric": None, "expected_outcome": "absent",
+                              "verdict": {"verdict": "absent", "whose": "-"}}
+                else:
+                    try:
+                        record = run_case(case, f"gate-{args.block}-{name}", 1)
+                    except Exception as error:  # a case that breaks mustn't stop the block
+                        record = {"case": case["name"], "rep": 1, "status": "failed", "notes": [str(error)[:300]],
+                                  "checks": [], "routes": [], "samples": {}, "metric": None,
+                                  "expected_outcome": case.get("outcome", "ok")}
+                    record["verdict"] = verdict(case, record)
+                record["series_units"] = SERIES_UNITS
+                record["case_s"] = round(time.monotonic() - t0 - record.get("slot_wait_s", 0.0), 1)
+                record["inputs"] = case_inputs(case)  # the frozen bytes it loaded (compare.input_check)
+                record.update(started_ns=start_ns, finished_ns=time.time_ns(), block=args.block, layout=args.layout,
+                              side=name, run=run)
+                reports[(name, run)]["records"].append(record)
+                print(f"block {args.block} {case['name']:<24} {name:<5} {run} {record['status']:<13} "
+                      f"{record['case_s']:>6.1f} s", flush=True)
+        # The cases the gate names (GATE_REVERSED) once more per side, after every row's run, their sweep entries
+        # reversed: kept beside the pass's records, never one of them (release_gate.py sweep_orders()).
+        named = set(filter(None, os.environ.get(REVERSED, "").split(",")))
+        for case in (c for c in cases if c["name"] in named):
+            for name in [n for n, run in order if run == 1]:
+                start_ns = time.time_ns()
+                if len(case.get("sweep", [[]])) < 2:
+                    record = {"case": case["name"], "status": "not run", "notes": ["one sweep entry: nothing to reverse"]}
+                elif why := absent.get((case["name"], name)):
+                    record = {"case": case["name"], "status": "absent", "notes": [why]}
+                else:
+                    use_side(by_name[name])
+                    try:
+                        record = run_case(case, f"gate-{args.block}-{name}-reversed", 1, sweep_order="reversed")
+                    except Exception as error:  # beside the rows: it mustn't stop the block
+                        record = {"case": case["name"], "status": "failed", "notes": [str(error)[:300]]}
+                record.update(order="reversed", started_ns=start_ns, finished_ns=time.time_ns(), side=name)
+                reports[(name, 1)].setdefault("beside", []).append(record)
+                print(f"block {args.block} {case['name']:<24} {name:<5} reversed {record['status']}", flush=True)
+    finished ={"git_finished": manifest.git(ROOT), "host_state_finished": host_state(), "watch": watch}
+    if os.environ.get("NRESE_QUIET_STATE"):
+        # The gate's retry reads the block's verdict beside its passes (release-gate.sh block).
+        state, sidecar = Path(os.environ["NRESE_QUIET_STATE"]), args.out / f"quiet-block-{args.block}"
+        hosts.evidence_path(sidecar.with_suffix(".json"), private, ROOT).write_text(json.dumps(watch), encoding="utf-8")
+        if (state / "watch.log").is_file():
+            shutil.copyfile(state / "watch.log", hosts.evidence_path(sidecar.with_suffix(".log"), private, ROOT))
     changed = changed_inputs(prepared["files"])
     bad = 0
     for (name, run), report in reports.items():
@@ -2418,9 +2820,10 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                       started_ns=min((r["started_ns"] for r in records), default=started),
                       finished_ns=max((r["finished_ns"] for r in records), default=time.time_ns()))
         report["prepared"] = {**report["prepared"], "changed": changed}
-        (args.out / f"pass-{place[(name, run)]}-{name}.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
+        hosts.evidence_path(paths[(name, run)], private, ROOT).write_text(json.dumps(report, indent=1), encoding="utf-8")
         bad += len(not_as_expected(records))
-    print(f"block {args.block}: {len(cases)} cases x {len(order)} runs, layout {args.layout}; {bad} runs not as expected")
+    print(f"block {args.block}: {len(cases)} cases x {len(order)} runs, layout {args.layout}; {bad} runs not as expected; "
+          f"watch {watch.get('verdict')}")
     return 1 if bad else 0
 
 
@@ -2435,14 +2838,15 @@ def write_compact(full: Path, target: Path) -> Path:
     and where the full report is, with its hash."""
     data = full.read_bytes()
     report = json.loads(data)
+    private = hosts.private_run(report.get("machine") or {})
     home = Path.home()
     where = f"~/{full.relative_to(home).as_posix()}" if full.is_relative_to(home) else full.as_posix()
     keep = {k: v for k, v in report.items() if k != "records"}
-    keep["full_report"] = {"path": where, "host": socket.gethostname(), "bytes": len(data),
+    keep["full_report"] = {"path": where, "host": (report.get("machine") or {}).get("host"), "bytes": len(data),
                            "sha256": hashlib.sha256(data).hexdigest()}
     keep["records"] = [compact_record(r) for r in report["records"]]
-    target.write_text(json.dumps(keep, indent=1), encoding="utf-8")
-    return target
+    hosts.evidence_path(target, private, ROOT).write_text(json.dumps(keep, indent=1), encoding="utf-8")
+    return hosts.evidence_path(target, private, ROOT)
 
 
 def compact_record(r: dict) -> dict:
@@ -2515,7 +2919,8 @@ def table(args) -> int:
     path = ROOT / "benches" / "CATALOG.md"
     catalog = path.read_text(encoding="utf-8")
     start, end = catalog.index(MARKERS[0]) + len(MARKERS[0]), catalog.index(MARKERS[1])
-    path.write_text(catalog[:start] + "\n" + text + "\n" + catalog[end:], encoding="utf-8")
+    hosts.evidence_path(path, bool(args.baseline and hosts.private_run(report.get("machine") or {}))).write_text(
+        catalog[:start] + "\n" + text + "\n" + catalog[end:], encoding="utf-8")
     print(f"wrote {len(cases)} cases into {path.relative_to(ROOT)}")
     return 0
 
@@ -2526,7 +2931,7 @@ def clean(args) -> int:
     volume only with `--data`, by hand, and never while a container uses it: it is shared by
     every job on the host and holds copies of the verified inputs besides the generated data."""
     import shutil
-    if RUNTIME == "native":
+    if runtime() == "native":
         shutil.rmtree(SCRATCH, ignore_errors=True)
         files(f"rm -rf {VOLUME_SCRATCH}")
         print(f"removed {SCRATCH} and {VOLUME_SCRATCH}")
@@ -2539,14 +2944,14 @@ def clean(args) -> int:
     shutil.rmtree(SCRATCH, ignore_errors=True)
     print(f"removed {SCRATCH} and {VOLUME_SCRATCH}" + (f"; this checkout's {', '.join(removed)}" if removed else ""))
     if not args.data:
-        print(f"kept the volume {DATA_VOLUME} (shared; `clean --data` removes it)")
+        print(f"kept the volume {data_volume()} (shared; `clean --data` removes it)")
         return 0
-    users = docker(["ps", "-a", "--filter", f"volume={DATA_VOLUME}", "--format", "{{.Names}}"]).stdout.split()
+    users = docker(["ps", "-a", "--filter", f"volume={data_volume()}", "--format", "{{.Names}}"]).stdout.split()
     if users:
-        print(f"kept the volume {DATA_VOLUME}: in use by {', '.join(users)}")
+        print(f"kept the volume {data_volume()}: in use by {', '.join(users)}")
         return 1
-    done = docker(ns.volume("rm", DATA_VOLUME))
-    print(f"removed the volume {DATA_VOLUME}" if done.returncode == 0 else f"volume {DATA_VOLUME}: {done.stderr.strip()}")
+    done = docker(ns.volume("rm", data_volume()))
+    print(f"removed the volume {data_volume()}" if done.returncode == 0 else f"volume {data_volume()}: {done.stderr.strip()}")
     return done.returncode
 
 
@@ -2609,6 +3014,9 @@ def main() -> int:
     s.add_argument("--fresh-copies", type=Path, metavar="DIR",
                    help="time every side from a copy of its binaries made for this block under DIR")
     s.add_argument("--out", type=Path, required=True, help="the directory the side-runs' reports go to")
+    h = sub.add_parser("host-check", help="the host's state against its declaration, for a timed job's record; "
+                                            "exit 75 when the host isn't in its declared state")
+    h.add_argument("--out", type=Path, help="the file the state goes to (else printed)")
     t = sub.add_parser("table")
     t.add_argument("--baseline", help="a run's report, for each case's time and peak")
     t.add_argument("--write", action="store_true", help="into benches/CATALOG.md between its markers")
@@ -2630,7 +3038,7 @@ def main() -> int:
         from compete import compete
         return compete(args)
     return {"list": list_cases, "build": build, "run": run, "compare": compare, "clean": clean,
-            "table": table, "prepare": prepare, "block": block}[args.command](args)
+            "table": table, "prepare": prepare, "block": block, "host-check": host_check}[args.command](args)
 
 
 if __name__ == "__main__":

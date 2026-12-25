@@ -39,14 +39,12 @@ fn repositories_outlive_the_catalogue_that_made_them() {
         catalog
             .change(DEFAULT_REPOSITORY, titled("The default"))
             .expect("default changed");
-        let store = catalog
+        // Written through the repository's own pipeline, which keeps its rules registered.
+        catalog
             .get("bench")
             .expect("bench")
             .pipeline
             .read()
-            .store()
-            .clone();
-        store
             .execute_update_str("INSERT DATA { <urn:a> <urn:p> <urn:b> }")
             .expect("written");
     }
@@ -116,9 +114,10 @@ fn the_catalogue_refuses_what_it_cant_do() {
         catalog.delete(DEFAULT_REPOSITORY),
         Err(CatalogError::Invalid(_))
     ));
+    // The default repository is open: its id exists.
     assert!(matches!(
         catalog.create(DEFAULT_REPOSITORY, RepositorySettings::default()),
-        Err(CatalogError::Conflict(_))
+        Err(CatalogError::Exists(_))
     ));
     // Ids differing only in case are one directory on Windows and macOS.
     assert!(matches!(
@@ -131,6 +130,10 @@ fn the_catalogue_refuses_what_it_cant_do() {
     catalog
         .create("bench", RepositorySettings::default())
         .expect("created");
+    assert!(matches!(
+        catalog.create("bench", RepositorySettings::default()),
+        Err(CatalogError::Exists(_))
+    ));
     assert!(matches!(
         catalog.create("Bench", RepositorySettings::default()),
         Err(CatalogError::Conflict(_))
@@ -206,14 +209,12 @@ fn a_repository_switches_the_ql_rewriting() {
         ..RepositorySettings::default()
     };
     catalog.create("rl", rl(None)).expect("created");
-    let store = catalog
-        .get("rl")
-        .expect("rl")
+    // Written through the repository's own pipeline, which keeps its rules registered.
+    let repository = catalog.get("rl").expect("rl");
+    let store = repository.pipeline.read().store().clone();
+    repository
         .pipeline
         .read()
-        .store()
-        .clone();
-    store
         .execute_update_str(
             "PREFIX owl: <http://www.w3.org/2002/07/owl#>
              PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
@@ -308,7 +309,8 @@ fn a_change_from_owl2_dl_to_owl2_rl_keeps_the_ql_rewriting() {
 }
 
 /// A change of reasoning whose inferences can't be recomputed (here: the process's memory
-/// limit) leaves the old reasoning in effect, its write path open, and the old settings.
+/// limit) leaves the old reasoning in effect, its write path open, and the old settings; the
+/// stop is told as one.
 #[test]
 fn a_failed_reconfiguration_keeps_the_old_reasoning() {
     let store = StoreService::new(StoreConfig {
@@ -334,7 +336,7 @@ fn a_failed_reconfiguration_keeps_the_old_reasoning() {
     };
     assert!(matches!(
         catalog.change(DEFAULT_REPOSITORY, rdfs),
-        Err(CatalogError::Store(_))
+        Err(CatalogError::MemoryStopped { .. })
     ));
     assert_eq!(pipeline().reasoner().mode_name(), before);
     assert!(!pipeline().is_retired(), "writes go on");
@@ -344,8 +346,9 @@ fn a_failed_reconfiguration_keeps_the_old_reasoning() {
     );
 }
 
-/// Two creations of one id at once: one is made, the other refused, not both reported
-/// made with the second replacing the first.
+/// Two creations of one id at once: one is made, the other refused (while the first is
+/// under way, or as existing after it), not both reported made with the second replacing
+/// the first.
 #[test]
 fn concurrent_creations_of_one_id_make_one_repository() {
     let store = StoreService::new(StoreConfig::in_memory()).expect("store");
@@ -366,9 +369,10 @@ fn concurrent_creations_of_one_id_make_one_repository() {
         "{results:?}"
     );
     assert!(
-        results
-            .iter()
-            .any(|result| matches!(result, Err(CatalogError::Conflict(_)))),
+        results.iter().any(|result| matches!(
+            result,
+            Err(CatalogError::Conflict(_) | CatalogError::Exists(_))
+        )),
         "{results:?}"
     );
 }
@@ -523,6 +527,24 @@ fn a_change_whose_recomputation_fails_after_publishing_restores_the_old_closure(
         Some(RepositorySettings::default())
     );
     assert!(!derived(), "the failed change left its inferences");
+    let restored = catalog.get("probe").unwrap();
+    let writer = restored.pipeline.read();
+    writer
+        .execute_update_str("INSERT DATA { <urn:restored> a <urn:C> }")
+        .unwrap();
+    assert_eq!(writer.write_program_metrics(), (0, 0, 0));
+    let after = |class| {
+        writer
+            .store()
+            .execute_query_str(&format!("ASK {{ <urn:restored> a <urn:{class}> }}"))
+            .unwrap()
+            .payload
+    };
+    let boolean = |class| {
+        serde_json::from_slice::<serde_json::Value>(&after(class)).unwrap()["boolean"].clone()
+    };
+    assert_eq!(boolean("C"), true);
+    assert_eq!(boolean("D"), false);
 }
 
 /// When the old closure can't be restored either (both reasonings need the marker), the

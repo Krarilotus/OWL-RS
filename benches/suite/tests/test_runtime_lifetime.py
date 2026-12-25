@@ -14,6 +14,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from suitekit import runtime
 
+READS = ("benches/fast/fast.py", "benches/hosts.toml", "benches/suite/suitekit/*")
+
 
 def load_fast():
     """benches/fast/fast.py as a module of its own, as test_fast_timeouts loads it."""
@@ -74,8 +76,8 @@ class ScopeLifetime(unittest.TestCase):
         class Executed(BaseException):
             pass
         captured = {}
-        def execute(program, argv, environ):
-            captured.update(program=program, argv=argv, environ=dict(environ))
+        def execute(program, argv, env):
+            captured.update(program=program, argv=argv, environ=dict(env))
             self.assertTrue(os.get_inheritable(descriptor), "entry dropped an existing inheritable lease")
             raise Executed()
         with patch.dict(os.environ, {"FLEET_SLICE": "fleet-example.slice"}, clear=True), \

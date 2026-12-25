@@ -10,12 +10,13 @@
 //! independent of run order. Merges of any adjacent runs just add the signs.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use rayon::prelude::*;
 
 use super::Layout;
 use super::derive::Ordered;
-use super::keys::PackedKeys;
+use super::keys::{BLOCK, IndexEncoding, PackedKeys, Packer, Sizer};
 use crate::quad::{EncodedQuad, Key, Permutation};
 
 /// Deltas at least this large are sorted with all of the layout's permutations in parallel.
@@ -121,9 +122,76 @@ impl PermutationRun {
             .unwrap_or_else(|_| unreachable!("nothing is charged"))
     }
 
+    /// Builds a run from at most `entries` entries that arrive sorted by key (a merge's),
+    /// each flagged as tombstone or not: the run [`Self::from_sorted`] makes of them all,
+    /// without a list of them. The keys are packed as they come ([`Packer`]) in `encoding`.
+    /// The tombstone marks stay empty until the first tombstone, then grow a word at a
+    /// time, and end one bit a position.
+    pub(crate) fn from_signed(
+        entries: impl Iterator<Item = (Key, bool)>,
+        capacity: usize,
+        encoding: IndexEncoding,
+    ) -> Self {
+        let mut packer = Packer::new(capacity, encoding);
+        let mut tombstones: Vec<u64> = Vec::new();
+        let mut at = 0;
+        for (key, tombstone) in entries {
+            if tombstone {
+                if tombstones.len() <= at / 64 {
+                    tombstones.resize(at / 64 + 1, 0);
+                }
+                tombstones[at / 64] |= 1 << (at % 64);
+            } else if !tombstones.is_empty() && at % 64 == 0 {
+                tombstones.push(0);
+            }
+            packer.push(key);
+            at += 1;
+        }
+        if !tombstones.is_empty() {
+            tombstones.resize(at.div_ceil(64), 0);
+        }
+        Self {
+            keys: packer.finish(),
+            tombstones: tombstones.into_boxed_slice(),
+        }
+    }
+
+    /// [`Self::from_signed`] in two passes over the entries `entries` makes, each made when
+    /// its pass begins, the first dropped before the second is made: the first sizes the
+    /// keys' blocks and counts the tombstones ([`Sizer`]), the second packs the keys into
+    /// data of its exact size and marks the tombstones in marks of theirs
+    /// ([`super::keys::Filler`]). The same run, byte for byte.
+    pub(crate) fn from_signed_twice<I: Iterator<Item = (Key, bool)>>(
+        entries: impl Fn() -> I,
+        capacity: usize,
+        encoding: IndexEncoding,
+    ) -> Self {
+        let mut sizer = Sizer::new(capacity, encoding);
+        let mut tombstones = 0usize;
+        for (key, tombstone) in entries() {
+            sizer.push(key);
+            tombstones += usize::from(tombstone);
+        }
+        let mut filler = sizer.finish();
+        let mut marks = match tombstones {
+            0 => Vec::new(),
+            _ => vec![0u64; filler.keys().div_ceil(64)],
+        };
+        for (at, (key, tombstone)) in entries().enumerate() {
+            if tombstone {
+                marks[at / 64] |= 1 << (at % 64);
+            }
+            filler.push(key);
+        }
+        Self {
+            keys: filler.finish(),
+            tombstones: marks.into_boxed_slice(),
+        }
+    }
+
     /// [`Self::from_sorted`], each array reserved on `charge` before it is made, the keys
     /// packed on one thread unless `parallel`.
-    fn from_sorted_within<C: super::Charge>(
+    pub(super) fn from_sorted_within<C: super::Charge>(
         entries: Vec<(Key, bool)>,
         charge: &mut C,
         parallel: bool,
@@ -197,6 +265,13 @@ struct Accounted {
     forms: Forms,
 }
 
+#[derive(Debug)]
+struct TripleSummary {
+    counts: Vec<(u64, i64)>,
+    _held: nrese_exec::Reservation,
+    compactions: AtomicUsize,
+}
+
 impl Drop for Accounted {
     fn drop(&mut self) {
         (self.forms.0).fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
@@ -215,6 +290,8 @@ pub(crate) struct Run {
     quads_form: parking_lot::Mutex<std::sync::Weak<Run>>,
     /// On a quad-layout form: its bytes in its engine's [`Forms`] while it lives.
     account: Option<Accounted>,
+    /// The signed predicate summary and the charge owned by a derived triple run.
+    triples: Option<TripleSummary>,
 }
 
 impl Run {
@@ -359,7 +436,65 @@ impl Run {
             deletes,
             quads_form: Default::default(),
             account: None,
+            triples: None,
         }
+    }
+
+    pub(super) fn keep_triples(
+        &mut self,
+        budget: &std::sync::Arc<nrese_exec::Budget>,
+        held: &mut nrese_exec::Reservation,
+    ) -> Result<(), nrese_exec::BudgetExceeded> {
+        let mut counts = nrese_exec::ChargedVec::new(std::sync::Arc::clone(budget));
+        let pos = self.permutation(Permutation::Posg);
+        let len = pos.keys.len();
+        {
+            // The summary only needs the predicate column, one block at a time.
+            let capacity = len.min(BLOCK);
+            let mut scratch = nrese_exec::Reservation::new(Arc::clone(budget));
+            scratch.charge(capacity * size_of::<u64>())?;
+            let mut predicates = [Vec::with_capacity(capacity)];
+            for start in (0..len).step_by(BLOCK) {
+                pos.keys
+                    .decode_columns(start, (start + BLOCK).min(len), &[0], &mut predicates);
+                for (i, predicate) in predicates[0].drain(..).enumerate() {
+                    let sign = if pos.is_tombstone(start + i) { -1 } else { 1 };
+                    match counts.last_mut() {
+                        Some((p, count)) if *p == predicate => *count += sign,
+                        _ => counts.push((predicate, sign))?,
+                    }
+                }
+            }
+        }
+        let (counts, charge) = counts.into_parts();
+        held.absorb(charge);
+        self.triples = Some(TripleSummary {
+            counts,
+            _held: std::mem::replace(held, nrese_exec::Reservation::new(Arc::clone(budget))),
+            compactions: AtomicUsize::new(0),
+        });
+        Ok(())
+    }
+
+    pub(super) fn predicate_delta(&self, predicate: u64) -> i64 {
+        let counts = &self.triples.as_ref().expect("derived triple run").counts;
+        counts
+            .binary_search_by_key(&predicate, |&(p, _)| p)
+            .map_or(0, |i| counts[i].1)
+    }
+
+    pub(super) fn compactions(&self) -> &AtomicUsize {
+        &self
+            .triples
+            .as_ref()
+            .expect("derived triple run")
+            .compactions
+    }
+
+    #[cfg(test)]
+    pub(super) fn triple_overhead(&self) -> usize {
+        let counts = &self.triples.as_ref().unwrap().counts;
+        counts.capacity() * size_of::<(u64, i64)>() + crate::term::ChargedArc::<Self>::COST
     }
 
     pub(crate) fn layout(&self) -> Layout {
@@ -503,6 +638,29 @@ impl Run {
             (start, end) if start == end => 0,
             (start, _) if perm.is_tombstone(start) => -1,
             _ => 1,
+        })
+    }
+
+    pub(super) fn triple_sign_counted(
+        &self,
+        quad: &EncodedQuad,
+        account: &mut impl crate::visit::Account,
+    ) -> Option<i64> {
+        let perm = self.permutation(Permutation::Spog);
+        let key = Permutation::Spog.to_key(quad);
+        let at = perm.keys.bound_counted(&key, account)?;
+        if at == perm.keys.len() {
+            return Some(0);
+        }
+        if !account.take(3) {
+            return None;
+        }
+        Some(if perm.keys.get(at) != key {
+            0
+        } else if perm.is_tombstone(at) {
+            -1
+        } else {
+            1
         })
     }
 }
@@ -688,6 +846,30 @@ pub(crate) fn build_all(
     } else {
         for &permutation in wanted {
             perms[permutation as usize] = build(permutation);
+        }
+    }
+    perms
+}
+
+/// [`build_all`], at most `at_once` permutations built at once: in batches of that many,
+/// each batch's permutations in the result before the next batch begins.
+pub(crate) fn build_bounded(
+    layout: Layout,
+    size: usize,
+    at_once: usize,
+    build: impl Fn(Permutation) -> PermutationRun + Sync,
+) -> [PermutationRun; Permutation::COUNT] {
+    let mut perms: [PermutationRun; Permutation::COUNT] = Default::default();
+    for batch in layout.permutations().chunks(at_once.max(1)) {
+        if size >= PARALLEL_BUILD_THRESHOLD && batch.len() > 1 {
+            let built: Vec<PermutationRun> = batch.par_iter().map(|&p| build(p)).collect();
+            for (&permutation, run) in batch.iter().zip(built) {
+                perms[permutation as usize] = run;
+            }
+        } else {
+            for &permutation in batch {
+                perms[permutation as usize] = build(permutation);
+            }
         }
     }
     perms

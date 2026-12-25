@@ -32,6 +32,92 @@ const ADMIN: &[&str] = &["nrese.admin"];
 const DATA: &str = "GRAPH :g1 { ex:p rdfs:subPropertyOf ex:q . ex:a ex:p ex:b }";
 const ENTAILED: &str = "ASK { ex:a ex:q ex:b }";
 
+fn quarantined_ql_app() -> TestResult<Router> {
+    let store = nrese_store::StoreService::new(StoreConfig::in_memory())?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("clash.ttl");
+    std::fs::write(
+        &path,
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> . @prefix : <urn:clash:> .
+         :A owl:disjointWith :B . :a a :A, :B .",
+    )?;
+    store.bulk_load(&nrese_store::BulkLoadRequest {
+        files: vec![path],
+        replace: false,
+        graph: nrese_store::GraphTarget::DefaultGraph,
+        invalid: None,
+    })?;
+    let reasoner = ReasonerConfig::for_mode(ReasoningMode::Owl2Ql);
+    store.rematerialise(reasoner.materialised_program().unwrap())?;
+    assert!(store.is_quarantined());
+    crate::support::test_app_with_store(store, Default::default(), reasoner)
+}
+
+/// The consistency reason survives a competing query reason in the claim header and
+/// EXPLAIN or plan's reasons, with the documented report fields.
+#[tokio::test]
+async fn a_clash_and_a_query_reason_are_reported_together() -> TestResult {
+    let app = quarantined_ql_app()?;
+    for suffix in ["", "?explain=true", "?explain=plan"] {
+        let response = send(
+            &app,
+            ADMIN,
+            Method::POST,
+            &format!("/dataset/query{suffix}"),
+            "SELECT ?t WHERE { <urn:clash:a> a ?t }".to_owned(),
+        )
+        .await?;
+        let (body, header) = read(response).await?;
+        assert_eq!(header.split(';').next(), Some("sound-only"), "{header}");
+        assert!(header.contains("quarantine"), "{header}");
+        assert!(header.contains("class it doesn't name"), "{header}");
+        if !suffix.is_empty() {
+            let claim = &body["completeness"];
+            assert_eq!(claim["status"], "sound-only", "{body}");
+            let reasons = claim["reasons"].as_array().unwrap();
+            assert!(
+                reasons
+                    .iter()
+                    .any(|r| r["text"].as_str().unwrap().contains("quarantine"))
+            );
+            assert_eq!(body["ql"]["reasons"], claim["reasons"], "{body}");
+            assert!(claim.get("consistency").is_none(), "{body}");
+            assert!(body["ql"].get("consistency").is_none(), "{body}");
+        }
+    }
+    Ok(())
+}
+
+/// SYN-72 and the HTTP API: an asserted read answers over stored rows with a bare
+/// `complete`, even when the corresponding reasoned read cannot be complete.
+#[tokio::test]
+async fn asserted_negation_is_complete_on_a_quarantined_store() -> TestResult {
+    let app = quarantined_ql_app()?;
+    let response = send(
+        &app,
+        ADMIN,
+        Method::POST,
+        "/dataset/query?infer=false",
+        "SELECT ?s WHERE { ?s a <urn:clash:A> FILTER NOT EXISTS { ?s a <urn:clash:C> } }"
+            .to_owned(),
+    )
+    .await?;
+    let exposed = response
+        .headers()
+        .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+        .cloned();
+    let (body, claim) = read(response).await?;
+    assert_eq!(
+        body["results"]["bindings"],
+        serde_json::json!([
+            { "s": { "type": "uri", "value": "urn:clash:a" } }
+        ])
+    );
+    assert_eq!(claim, "complete");
+    assert_eq!(exposed.unwrap(), "nrese-completeness");
+    Ok(())
+}
+
 /// How the reader reads [`ENTAILED`].
 #[derive(Debug, Clone, Copy)]
 enum Route {
@@ -167,8 +253,25 @@ async fn ask(app: &Router, roles: &[&str], route: Route) -> TestResult<Told> {
     };
     let uri = format!("/dataset/query?explain={explain}");
     let explain = send(app, roles, Method::POST, &uri, query).await?;
-    let (explanation, _) = read(explain).await?;
+    let (explanation, header) = read(explain).await?;
     let c = &explanation["completeness"];
+    // Spec: docs/spec/reasoning-semantics.md:86. A plan's header, body and nested QL
+    // report describe the same read and expose the same reasoning regime and status.
+    assert_eq!(
+        header.split(';').next(),
+        c["status"].as_str(),
+        "{explanation}"
+    );
+    let regime = header
+        .split("; ")
+        .find_map(|field| field.strip_prefix("regime="));
+    assert_eq!(regime, c["regime"].as_str(), "{explanation}");
+    if let Some(ql) = explanation.get("ql").filter(|report| !report.is_null()) {
+        assert_eq!(ql["completeness"], c["status"]);
+        for field in ["sound", "complete", "reasons"] {
+            assert_eq!(ql[field], c[field], "QL report differs on {field}");
+        }
+    }
     let bare = c["regime"].is_null() && c["reasons"].as_array().is_some_and(Vec::is_empty);
     let status =
         c["status"].as_str().unwrap_or_default().to_owned() + if bare { "" } else { "; …" };
@@ -181,9 +284,9 @@ async fn ask(app: &Router, roles: &[&str], route: Route) -> TestResult<Told> {
 /// `complete` says no entailed row is missing, and a regime's status speaks of the closure the
 /// reader reads. So a reader of `:g1` asking for `ex:a ex:q ex:b`, which `:g1` alone entails,
 /// is answered `false` under compact and told `not-certified`, on every route, with no QL
-/// report; never `complete` or a regime's `sound-only`. Under `representatives` its view is its
-/// closure: `true`, with the status a reader of every graph gets (the control). The reader of
-/// every graph is answered `true` either way (the row is entailed).
+/// report; never `complete` or a regime's `sound-only`. Under `representatives` the reader
+/// gets `true` and the ordinary status, subject to the OWL 2 QL grant's `sound-only` cap.
+/// The reader of every graph is answered `true` either way (the row is entailed).
 #[tokio::test]
 async fn a_reader_by_support_is_never_told_complete_for_a_view_without_its_closure() -> TestResult {
     use QlRewritingMode::{Auto, Off, On};
@@ -209,7 +312,7 @@ async fn a_reader_by_support_is_never_told_complete_for_a_view_without_its_closu
             Owl2Ql,
             Auto,
             Route::Query,
-            told(true, "complete", None),
+            told(true, "sound-only", None),
         ),
         (
             "transaction",

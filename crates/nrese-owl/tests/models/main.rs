@@ -730,6 +730,7 @@ fn clauses_and_ontologies_have_the_same_models() {
                 complements: false,
                 // Minimal automata accept the same words: the same models.
                 exact_provenance: case % 3 != 0,
+                max_clause_variables: usize::MAX,
             },
         );
         assert!(
@@ -1174,7 +1175,7 @@ fn a_shared_definition_that_fails_leaves_out_every_user() {
     let unsupported = normalise_with(&o, Options::default()).unsupported;
     if unsupported
         .iter()
-        .any(|&(i, why)| i != 4 || why == nrese_owl::Unsupported::IrregularRoleHierarchy)
+        .any(|&(i, why)| i != 4 || why != nrese_owl::Unsupported::Keys)
     {
         wrong.push(format!("needed nothing: {unsupported:?}"));
     }

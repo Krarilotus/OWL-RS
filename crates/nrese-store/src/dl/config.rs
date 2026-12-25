@@ -67,7 +67,8 @@ pub enum OutsideProfile {
     /// left out named. No procedure outside the profile runs.
     DlPart,
     /// Where a procedure proven sound for the input applies, its answer: today the EL
-    /// classifier, where an irregular role hierarchy is all the DL engines leave out
+    /// classifier, where role automata (an irregular role hierarchy, or one their
+    /// construction can't take) are all the DL engines leave out
     /// (`crate::dl::classification::el_answer`). Elsewhere as [`Self::DlPart`].
     #[default]
     Proven,
@@ -134,7 +135,23 @@ pub struct DlConfig {
     pub outside_profile: OutsideProfile,
     /// Whether an exact read first refutes candidates by one model of the premise (off: tests).
     pub model_labels: bool,
+    /// What the store does with each kind of part that breaks the premise of the OWL 2 RL
+    /// rules' closure (`nrese_owl::Treatments`). Default: a name used as two kinds that an
+    /// axiom names is fatal, one only assertions name is counted, and a structure no axiom
+    /// uses that the rules may read more of leaves the rules route, its consistency decided.
+    pub treatments: nrese_owl::Treatments,
 }
+
+/// Default values for [`DlConfig`], shared with `nrese-server/src/config/settings.rs`.
+pub const DEFAULT_DL_TIMEOUT_SECS: u64 = 30 * 60;
+pub const DEFAULT_DL_MEMORY_BYTES: Option<usize> = None;
+pub const DEFAULT_DL_MAX_CANDIDATES: usize = 1_000;
+pub const DEFAULT_DL_THREADS: usize = 0;
+pub const DEFAULT_DL_MODEL_LABELS: bool = false;
+/// Route thresholds of `nrese_dl::classify::Options::default()` (checked against it by
+/// `nrese-server` defaults tests).
+pub const DEFAULT_DL_MAX_JOIN: usize = 1 << 20;
+pub const DEFAULT_DL_MAX_JOIN_STEPS: usize = 1 << 16;
 
 impl Default for DlConfig {
     fn default() -> Self {
@@ -142,10 +159,10 @@ impl Default for DlConfig {
         Self {
             answers: DlAnswers::default(),
             consistency: DlConsistency::default(),
-            timeout: Some(Duration::from_secs(30 * 60)),
-            memory_bytes: None,
-            max_candidates: Some(1_000),
-            threads: 0,
+            timeout: Some(Duration::from_secs(DEFAULT_DL_TIMEOUT_SECS)),
+            memory_bytes: DEFAULT_DL_MEMORY_BYTES,
+            max_candidates: Some(DEFAULT_DL_MAX_CANDIDATES),
+            threads: DEFAULT_DL_THREADS,
             max_nodes: None,
             max_branch_points: None,
             max_merges: None,
@@ -154,7 +171,8 @@ impl Default for DlConfig {
             max_join: routes.max_join,
             max_join_steps: routes.max_join_steps,
             outside_profile: OutsideProfile::default(),
-            model_labels: false,
+            model_labels: DEFAULT_DL_MODEL_LABELS,
+            treatments: nrese_owl::Treatments::default(),
         }
     }
 }

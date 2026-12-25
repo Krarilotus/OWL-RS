@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 rayon = { workspace = true }
@@ -35,10 +36,16 @@ nrese-sparql-syntax = { path = "../rdf/nrese-sparql-syntax" }
 nrese-sparql-results = { path = "../rdf/nrese-sparql-results" }
 thiserror.workspace = true
 
+[features]
+# The QL schema reads' work counters (src/ql), for other crates' tests (debug builds only).
+witness = []
+
 [dev-dependencies]
+# Work counters inside the engine for test assertions (never in product builds).
+nrese-engine = { path = "../nrese-engine", features = ["witness"] }
 # The unit tests' counting allocator (src/lib.rs): measured operations hold no more than
-# they charge.
-nrese-exec = { path = "../nrese-exec", features = ["measure"] }
+# they charge; and parallel parts in a given order (native/parallel_refusal_tests.rs).
+nrese-exec = { path = "../nrese-exec", features = ["measure", "forced-order"] }
 # The GeoSPARQL compliance runner reasons over the benchmark's dataset (RDFS).
 nrese-reasoner = { path = "../nrese-reasoner" }
 # The differential tests' reference: the specification's algebra, evaluated plainly.

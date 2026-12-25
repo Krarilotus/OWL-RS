@@ -91,3 +91,77 @@ fn a_query_nothing_rewrites_is_prepared_without_a_copy() {
         );
     }
 }
+
+#[test]
+fn lone_pattern_fast_path_and_identity_project_match_cached_and_reordered_paths() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    let self_q = nrese_rdf::Quad::new(
+        nrese_rdf::NamedNode::new_unchecked("http://e/self"),
+        nrese_rdf::NamedNode::new_unchecked("http://e/loop"),
+        nrese_rdf::NamedNode::new_unchecked("http://e/self"),
+        nrese_rdf::GraphName::DefaultGraph,
+    );
+    tx.insert(self_q.as_ref());
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+
+    let cache = Arc::new(crate::ResultCache::new(1024 * 1024));
+    let queries = [
+        "SELECT ?s WHERE { ?s <http://e/p> <http://e/b> }",
+        "SELECT ?s ?o WHERE { ?s <http://e/q> ?o }",
+        "SELECT ?o ?s WHERE { ?s <http://e/q> ?o }",
+        "SELECT ?s ?u WHERE { ?s <http://e/p> <http://e/b> }",
+        "SELECT ?x WHERE { ?x <http://e/loop> ?x }",
+        "SELECT ?x WHERE { ?x <http://e/missing> ?x }",
+        "ASK { <http://e/a> <http://e/p> <http://e/b> }",
+        "ASK { <http://e/a> <http://e/p> <http://e/missing> }",
+    ];
+    for text in queries {
+        let query = Query::parse(text, None).unwrap();
+        let plain = QueryOptions::default();
+        let with_cache = QueryOptions {
+            result_cache: Some(Arc::clone(&cache)),
+            ..QueryOptions::default()
+        };
+        let mut out_plain = Vec::new();
+        let mut out_cached = Vec::new();
+        crate::write_results(
+            &snapshot,
+            &query,
+            &plain,
+            ResultsFormat::Json,
+            None,
+            &mut out_plain,
+        )
+        .expect("plain write handled natively")
+        .expect("plain write succeeded");
+        crate::write_results(
+            &snapshot,
+            &query,
+            &with_cache,
+            ResultsFormat::Json,
+            None,
+            &mut out_cached,
+        )
+        .expect("cached write handled natively")
+        .expect("cached write succeeded");
+        assert_eq!(out_plain, out_cached, "output mismatch for {text}");
+    }
+
+    // Identity project must still respect cancellation.
+    let token = crate::CancellationToken::new();
+    token.cancel();
+    let query = Query::parse(ONE, None).unwrap();
+    let cancelled = QueryOptions {
+        resources: crate::Resources {
+            cancellation: Some(token),
+            ..Default::default()
+        },
+        ..QueryOptions::default()
+    };
+    assert!(matches!(
+        crate::evaluate_query(&snapshot, &query, &cancelled),
+        Err(QueryEvaluationError::Cancelled)
+    ));
+}

@@ -109,29 +109,28 @@ fn readers_see_the_inferences_their_graphs_support() {
         "{names}"
     );
 
-    // Explanations of statements the reader doesn't see are refused.
+    // The statement-explanation access rule applies even when ASK sees the inference.
     let explain = |subject: &str, class: &str| {
-        store
-            .explain_statement(
-                Ruleset::Owl2Rl,
-                &supported,
-                nrese_rdf::NamedNode::new_unchecked(format!("{EX}{subject}"))
-                    .as_ref()
-                    .into(),
-                nrese_rdf::NamedNode::new_unchecked(
-                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-                )
+        store.explain_statement(
+            Ruleset::Owl2Rl,
+            &supported,
+            nrese_rdf::NamedNode::new_unchecked(format!("{EX}{subject}"))
                 .as_ref()
                 .into(),
-                nrese_rdf::NamedNode::new_unchecked(format!("{EX}{class}"))
-                    .as_ref()
-                    .into(),
-            )
-            .unwrap()
+            nrese_rdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
+                .as_ref()
+                .into(),
+            nrese_rdf::NamedNode::new_unchecked(format!("{EX}{class}"))
+                .as_ref()
+                .into(),
+        )
     };
-    assert!(explain("a", "E").is_some());
-    assert!(explain("a", "F").is_none());
-    assert!(explain("b", "D").is_none());
+    for (subject, class) in [("a", "E"), ("a", "F"), ("b", "D")] {
+        assert_eq!(
+            explain(subject, class).unwrap_err().to_string(),
+            super::explanation_refusal_tests::DETAIL,
+        );
+    }
 }
 
 /// A new revision gets its own sets: data the reader may read, added later, supports
@@ -702,11 +701,13 @@ fn a_pending_read_charges_its_view_to_the_query() {
 /// A read inside a transaction charges what its operations' replay reads and builds to its
 /// query's memory, as it charges the read itself (PR #50; G1's I37). Each row: a control
 /// that answers within the query's limit, then the read whose
-/// replay takes it past that limit, refused with the query's memory limit, not the server's.
-/// - The view: the replay's `WHERE` reads through the reader's view, so the reader's first
-///   read makes it there (5,000 facts in its graph: well past 64 KiB, as in
-///   `a_pending_read_charges_its_view_to_the_query`). The control: a reader of every graph,
-///   who has no view.
+/// replay takes it past that limit, refused for memory, though no budget but the query's
+/// limit is below the process's.
+/// - The view: the reader's view of the committed base, which the read makes before the
+///   replay (5,000 facts in its graph: well past 64 KiB, as in
+///   `a_pending_read_charges_its_view_to_the_query`); the replay itself is the next row's.
+///   The control: a reader of every graph, who has no view. A view's refusal is told the
+///   server's class alone (its budget may depend on graphs the reader can't read).
 /// - The `WHERE`'s solutions: 10,000 statements matched by a reader of every graph, at 16 KiB
 ///   (`ASK {}` itself needs 64 bytes). The control: a `WHERE` that matches nothing.
 #[test]
@@ -727,8 +728,11 @@ fn a_pending_reads_replay_is_charged_to_the_query() {
             &mut Vec::new(),
         )
     };
+    // No process limit: only the query's own limit can refuse the view.
     let supported = || {
-        let store = StoreService::new(in_memory_store_config()).unwrap();
+        let mut config = in_memory_store_config();
+        config.process_memory_bytes = nrese_store::ProcessMemory::Bytes(0);
+        let store = StoreService::new(config).unwrap();
         let facts: String = (0..5_000).map(|i| format!("ex:i{i} a ex:C . ")).collect();
         store
             .execute_update(&SparqlUpdateRequest::new(format!(
@@ -756,25 +760,28 @@ fn a_pending_reads_replay_is_charged_to_the_query() {
             "INSERT {{ GRAPH <urn:open> {{ ?s <urn:q> ?o }} }} WHERE {{ GRAPH <urn:open> {{ ?s <{p}> ?o }} }}"
         )
     };
-    let rows: [(&str, StoreResult<()>, StoreResult<()>); 2] = [
+    // Whether a refusal is told as the server's class (a view's) or the query's own limit.
+    let rows: [(&str, StoreResult<()>, StoreResult<()>, bool); 2] = [
         (
             "the view",
             ask(&supported(), ReadScope::All, &marker, 64 * 1024),
             ask(&supported(), reader(true), &marker, 64 * 1024),
+            true,
         ),
         (
             "the WHERE's solutions",
             ask(&matched, ReadScope::All, &copy("urn:none"), 16 * 1024),
             ask(&matched, ReadScope::All, &copy("urn:p"), 16 * 1024),
+            false,
         ),
     ];
     let wrong: Vec<String> = rows
         .iter()
-        .filter(|(_, control, read)| {
+        .filter(|(_, control, read, class)| {
             !(control.is_ok()
-                && matches!(read, Err(error) if error.is_memory_limit() && !error.is_server_memory_limit()))
+                && matches!(read, Err(error) if error.is_memory_limit() && error.is_server_memory_limit() == *class))
         })
-        .map(|(row, control, read)| format!("{row}: control {control:?}, read {read:?}"))
+        .map(|(row, control, read, _)| format!("{row}: control {control:?}, read {read:?}"))
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
@@ -953,20 +960,21 @@ fn a_cancelled_statement_read_fails_and_keeps_no_view() {
 }
 
 /// A planned read (EXPLAIN without running) charges the view it makes to its query's memory,
-/// as a run does. With the query's limit at 1 byte,
-/// a supported reader whose view is past it is refused by that limit, not by the server's
-/// query memory (64 KiB here), which the view passes too.
+/// as a run does. With the query's limit past its parse and no budget for all queries, a
+/// supported reader whose view is past it is refused, by that limit alone. A view's refusal is
+/// told the server's class (its budget may depend on graphs the reader can't read).
 #[test]
 fn a_planned_read_charges_its_view_to_the_query() {
     use nrese_store::{CancellationToken, StoreConfig};
     let store = StoreService::new(StoreConfig {
-        total_query_memory_bytes: 64 * 1024,
+        total_query_memory_bytes: 0,
+        process_memory_bytes: nrese_store::ProcessMemory::Bytes(0),
         ..in_memory_store_config()
     })
     .unwrap();
     let facts: String = (0..5_000).map(|i| format!("ex:i{i} a ex:C . ")).collect();
-    // Loaded past the pipeline: a write's pending changes draw on the same 64 KiB (D16-039),
-    // and the data is the read's, not what this tests.
+    // Loaded past the pipeline, as a bulk load of a file is: the data is the read's, not what
+    // this tests.
     crate::support::load_past_the_pipeline(
         &store,
         &format!(
@@ -980,11 +988,13 @@ fn a_planned_read_charges_its_view_to_the_query() {
         format!("PREFIX ex: <{EX}> ASK {{ ex:i0 a ex:D }}"),
         reader(true),
     );
-    request.memory_limit = Some(1);
+    // Holds the query's parse (82 bytes), which the plan's envelope keeps, and not the view of
+    // five thousand inferred facts (over 2 MB).
+    request.memory_limit = Some(4_096);
     let prepared = store.prepare_query(&request).unwrap();
     let planned = store.plan_query(&prepared, &CancellationToken::new());
     assert!(
-        matches!(&planned, Err(error) if error.is_memory_limit() && !error.is_server_memory_limit()),
+        matches!(&planned, Err(error) if error.is_memory_limit() && error.is_server_memory_limit()),
         "{planned:?}"
     );
 }
@@ -1424,4 +1434,82 @@ fn updated_sets_equal_fresh_ones_across_commits() {
     assert!(statistics.updated >= 6, "{statistics:?}");
     assert!(statistics.patched >= 10, "{statistics:?}");
     assert!(statistics.computed >= 2, "{statistics:?}");
+}
+
+/// A cyclic chain has a private table (OWL 2 RL Table 5 prp-spo2 over each cell). An
+/// ordinary commit that reaches neither the table nor a chain's conclusion leaves the
+/// chain's support as it was: the warm reader's next read updates the sets, as it does
+/// without a table, and sees what a store forced to compute them sees.
+#[test]
+fn an_ordinary_commit_beside_a_private_table_updates_the_sets() {
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    use nrese_store::{MutationCommand, MutationPipeline, MutationTicket, Requester};
+    let pipeline = || {
+        MutationPipeline::new(
+            Arc::new(StoreService::new(in_memory_store_config()).unwrap()),
+            Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+                ReasoningMode::Owl2Rl,
+            ))),
+        )
+    };
+    let (updating, fresh) = (pipeline(), pipeline());
+    let apply = |pipeline: &MutationPipeline, update: &str| {
+        pipeline
+            .apply(
+                MutationCommand::Update(SparqlUpdateRequest::new(format!(
+                    "PREFIX ex: <{EX}> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+                     PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+                     PREFIX owl: <http://www.w3.org/2002/07/owl#> {update}"
+                ))),
+                &Requester::all(),
+                &MutationTicket::new(),
+            )
+            .unwrap();
+    };
+    let commits = [
+        "INSERT DATA { ex:out owl:propertyChainAxiom ex:h .
+                       ex:h rdf:first ex:p . ex:h rdf:rest ex:t .
+                       ex:t rdf:first ex:q . ex:t rdf:rest ex:h . ex:t rdf:rest rdf:nil .
+                       ex:C rdfs:subClassOf ex:D .
+                       GRAPH ex:open { ex:a ex:p ex:b . ex:b ex:q ex:c . ex:e ex:q ex:f }
+                       GRAPH ex:secret { ex:d ex:p ex:e } }",
+        "INSERT DATA { GRAPH ex:open { ex:w0 a ex:C } }",
+    ];
+    let narrow = reader(true);
+    let seen = |pipeline: &MutationPipeline| -> Vec<String> {
+        let mut seen: Vec<String> = select(
+            pipeline.store(),
+            &narrow,
+            "SELECT ?s ?o WHERE { ?s ex:out ?o }",
+        )
+        .lines()
+        .filter(|line| line.contains("example.com"))
+        .map(str::to_owned)
+        .collect();
+        seen.extend(classes(pipeline.store(), &narrow, "w0"));
+        seen
+    };
+    apply(&updating, commits[0]);
+    apply(&fresh, commits[0]);
+    // Warm the reader's sets.
+    let warm = seen(&updating);
+    assert!(warm.iter().any(|line| line.contains("/a")), "{warm:?}");
+    let before = updating.store().support_statistics();
+    apply(&updating, commits[1]);
+    apply(&fresh, commits[1]);
+    fresh
+        .store()
+        .use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+    let expected = seen(&fresh);
+    assert_eq!(seen(&updating), expected);
+    assert!(expected.contains(&"<D>".to_owned()), "{expected:?}");
+    let after = updating.store().support_statistics();
+    assert_eq!(
+        (
+            after.computed - before.computed,
+            after.updated - before.updated
+        ),
+        (0, 1),
+        "{before:?} -> {after:?}"
+    );
 }

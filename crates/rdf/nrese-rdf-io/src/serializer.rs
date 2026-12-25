@@ -3,7 +3,7 @@
 use crate::binary::BinaryWriter;
 use std::io::{self, Write};
 
-use nrese_rdf::{GraphNameRef, Iri, Quad, QuadRef, TripleRef};
+use nrese_rdf::{GraphNameRef, Iri, Quad, QuadRef, TermRef, TripleRef};
 
 use crate::format::RdfFormat;
 use crate::jsonld::writer::JsonLdWriter;
@@ -178,6 +178,12 @@ impl<W: Write> QuadSerializer<W> {
         match self.format {
             RdfFormat::NQuads => ntriples::write_quad(&mut self.buffer, quad)?,
             RdfFormat::NTriples => ntriples::write_triple(&mut self.buffer, quad.into())?,
+            RdfFormat::N3 if matches!(quad.object, TermRef::Triple(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("N3 can't express the triple term {}", quad.object),
+                ));
+            }
             RdfFormat::Turtle | RdfFormat::TriG | RdfFormat::N3 => {
                 if let Some(turtle) = &mut self.turtle {
                     turtle.write(&mut self.buffer, quad)?;

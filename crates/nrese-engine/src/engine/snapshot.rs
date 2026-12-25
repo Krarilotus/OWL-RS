@@ -9,7 +9,8 @@ use super::equality::{
     Visibility as CopyVisibility,
 };
 use super::statistics::Statistics;
-use super::{ReadModel, Stack, Version};
+use super::{ReadModel, Stack, Version, VersionData, Watch, WatchedRef};
+use crate::error::{EngineError, EngineResult};
 use crate::index::{IndexVersion, QuadScan};
 use crate::quad::{AccessPlan, EncodedQuad, GraphSelector, Permutation, QuadPattern};
 use crate::term::resolve::Vocabulary;
@@ -215,9 +216,13 @@ mod reference {
 #[cfg(test)]
 mod pending_bound_tests;
 #[cfg(test)]
+mod plan_tests;
+#[cfg(test)]
 mod point_stop_tests;
 #[cfg(test)]
 mod point_tests;
+#[cfg(test)]
+mod upper_bound_tests;
 
 /// A charge for memory masks and views keep, shared by every holder of it. The last holder
 /// takes the charge out of its box (freeing the box), drops its parts (the charges of what
@@ -439,7 +444,7 @@ impl Snapshot {
     }
 
     /// [`Self::new`] of a version the engine has installed or recovered: published, so it
-    /// grants a [`SharedState`], read as installed (its [`Version::reading`]). Only the
+    /// grants a [`SharedState`], read as installed (its [`VersionData::reading`]). Only the
     /// engine's own snapshot acquisition calls it.
     pub(super) fn published(
         version: Arc<Version>,
@@ -462,6 +467,19 @@ impl Snapshot {
             true => Admission::Shared(SharedState { snapshot: self }),
             false => Admission::Own(OwnState::new(self)),
         }
+    }
+
+    /// Charges shared by the prepared version and any of its derived snapshots.
+    pub(super) fn keep_preparation(&mut self, reservation: nrese_exec::Reservation) {
+        self.held = Held::new(Vec::new(), reservation);
+    }
+
+    pub(super) fn preparation_charge(&self) -> Held {
+        self.held.clone()
+    }
+
+    pub(super) fn preparation_charge_overhead() -> usize {
+        Held::overhead(0)
     }
 
     /// The capability to admit into state other operations reach, for a published snapshot
@@ -870,7 +888,7 @@ impl Snapshot {
     /// its own. Published as its source is if `inferred` only restricts the source's
     /// inferred statements; never if it adds any ([`ViewOf`]).
     fn restricted(&self, inferred: crate::index::IndexVersion, held: Held, of: ViewOf) -> Snapshot {
-        let version = Arc::new(Version {
+        let data = VersionData {
             content: super::Content::fresh(),
             // A masked or restricted view: the same asserted stack.
             asserted_content: self.version.asserted_content,
@@ -893,7 +911,12 @@ impl Snapshot {
                     .certificate_for_rows()
                     .map(|c| Arc::new(Withheld(Arc::clone(c))) as super::Certificate),
             },
-        });
+        };
+        let watch = match of {
+            ViewOf::Restriction | ViewOf::Derived => Watch::Keep(&self.version),
+            ViewOf::Addition | ViewOf::Withheld => Watch::unwatched(),
+        };
+        let version = Arc::new(Version::new(watch, data));
         let canonical_data = self.canonical_view(&version);
         Snapshot {
             canonical_data,
@@ -916,6 +939,30 @@ impl Snapshot {
     pub fn equality_classes(&self) -> Option<Arc<EqualityClasses>> {
         let same_as = self.equality?;
         Some(self.version.equality.classes(&self.version, same_as))
+    }
+
+    /// Whether both snapshots read without equality, or share their reading, answer
+    /// mode and version equality cell.
+    pub fn shares_equality(&self, other: &Self) -> bool {
+        self.equality == other.equality
+            && (self.equality.is_none()
+                || self.canonical == other.canonical
+                    && Arc::ptr_eq(&self.version.equality, &other.version.equality))
+    }
+
+    /// [`Self::equality_classes`], counting a cold build on the reader's visitor.
+    pub fn equality_classes_visiting(
+        &self,
+        visit: crate::Visitor<'_>,
+    ) -> Result<Option<Arc<EqualityClasses>>, crate::Stopped> {
+        let Some(same_as) = self.equality else {
+            return Ok(None);
+        };
+        self.version
+            .equality
+            .classes_with(&self.version, same_as, visit)
+            .map(Some)
+            .ok_or(crate::Stopped)
     }
 
     /// `pattern` as a read in `model` takes it: under canonical reads, in a model with
@@ -944,7 +991,8 @@ impl Snapshot {
 
     /// [`Self::expanding`], a build of the classes counted on `meter`: `Err` where it stopped
     /// (REAS-3, sweep SW012). A canonical snapshot's alias view is made as `expanding` makes
-    /// it: no counted reader reads canonically.
+    /// it, unmetered: a counted bound of a canonical read never comes here
+    /// (`canonical_bound`), and a counted count of one reads through that view.
     fn expanding_with<M: super::equality::Metering>(
         &self,
         model: ReadModel,
@@ -971,6 +1019,14 @@ impl Snapshot {
                 .ok_or(crate::visit::Stopped)?,
         };
         Ok((!classes.is_empty()).then_some(classes))
+    }
+
+    /// Whether a read of `pattern` in `model` expands equality classes ([`Self::expanding`]
+    /// of its read pattern): then a range scan reads nothing of it, and the characteristic
+    /// sets build none (`Statistics::set_size`).
+    pub(crate) fn reads_expanded(&self, model: ReadModel, pattern: &QuadPattern) -> bool {
+        let pattern = self.read_pattern(model, pattern);
+        self.expanding(model, &pattern).is_some()
     }
 
     /// The classes a read of `pattern` in `model` expands: equality is on, some class
@@ -1195,6 +1251,141 @@ impl Snapshot {
         estimate
     }
 
+    /// An upper bound on [`count_in`](Self::count_in) for planning, unmetered: zero only
+    /// where nothing matches, never an exact count (`CountedSnapshot::upper_bound`).
+    pub fn upper_bound_in(&self, model: ReadModel, pattern: &QuadPattern) -> u64 {
+        self.upper_bound_with(model, pattern, u64::MAX, Unmetered)
+            .expect("never stopped")
+    }
+
+    /// An upper bound on the quads matching `pattern` in `model`, for a planner: what an
+    /// estimate must be (zero only where nothing matches), never an exact count, so it makes
+    /// no copy and asks no copy whether it is shown, which can only count more. Under
+    /// expansion, the stored matches of the read's pattern over representatives, each
+    /// weighed by the copies it stands for (its free positions' class sizes; a bound one
+    /// stands for itself), from every stack as the exact count reads them; and where named
+    /// graphs are read with the pattern's own constants, their range. Past [`BOUND_WORK`]
+    /// units of the stored scan's work (its searches and every position it passes, deleted
+    /// ones too), the stored matches are bounded by their runs' range lengths instead, each
+    /// weighed by the largest class to the power of the free positions: O(r log n) more.
+    /// Saturating at `u64::MAX`. At or past `limit` it may answer with what it has: at least
+    /// `limit`, never more than the whole bound. Without expansion, the held count. Every
+    /// search and position counted on `meter`; `None` once it has stopped.
+    pub(crate) fn upper_bound_with<M: Metering>(
+        &self,
+        model: ReadModel,
+        pattern: &QuadPattern,
+        limit: u64,
+        meter: M,
+    ) -> Option<u64> {
+        if meter.stopped() {
+            return None;
+        }
+        if self.canonical && model != ReadModel::Asserted && self.equality.is_some() {
+            return self.canonical_bound(model, meter);
+        }
+        let read = self.read_pattern(model, pattern);
+        let read = &*read;
+        let Some(classes) = self.expanding_with(model, read, meter).ok()? else {
+            return self
+                .count_with(model, read, u64::MAX, meter)
+                .map(|count| count.at_least());
+        };
+        let data = self.data(model);
+        let normalised = classes.normalised(read);
+        let plan = AccessPlan::for_pattern(&normalised);
+        // Named graphs in the stored scan, as the exact count reads them.
+        let named_here =
+            model == ReadModel::Materialised && (normalised == *read || self.canonical);
+        let mut account = OnMeter::new(meter);
+        let mut bound: u64 = 0;
+        let mut capped = false;
+        {
+            let mut work = Capped {
+                account: &mut account,
+                left: BOUND_WORK,
+                over: false,
+            };
+            'stacks: for stack in Stack::ALL {
+                let mut scan = match data.stack(stack).scan_plan_with(&plan, &mut work) {
+                    Ok(scan) => scan,
+                    Err(_) if work.over => {
+                        capped = true;
+                        break 'stacks;
+                    }
+                    Err(_) => return None,
+                };
+                loop {
+                    if bound >= limit {
+                        return Some(bound);
+                    }
+                    let quad = match scan.step_with(&mut work) {
+                        Ok(Some(quad)) => quad,
+                        Ok(None) => break,
+                        Err(_) if work.over => {
+                            capped = true;
+                            break 'stacks;
+                        }
+                        Err(_) => return None,
+                    };
+                    let copies = match quad.graph.is_default_graph() {
+                        false => u64::from(named_here),
+                        true if classes.is_canonical(&quad) => {
+                            classes.multiplicity(&quad, read).unwrap_or(u64::MAX)
+                        }
+                        // Its copy over representatives stands for it.
+                        true => 0,
+                    };
+                    bound = bound.saturating_add(copies);
+                }
+            }
+        }
+        if capped {
+            let free = [read.subject, read.predicate, read.object]
+                .into_iter()
+                .filter(Option::is_none)
+                .count();
+            let weight = classes.largest().saturating_pow(free as u32);
+            let mut stored: u64 = 0;
+            for stack in Stack::ALL {
+                let len = data.stack(stack).range_len_with(&plan, &mut account).ok()?;
+                stored = stored.saturating_add(len);
+            }
+            bound = stored.saturating_mul(weight);
+        }
+        if bound < limit
+            && model == ReadModel::Materialised
+            && read.graph == GraphSelector::Any
+            && normalised != *read
+            && !self.canonical
+        {
+            let plan = AccessPlan::for_pattern(read);
+            let named = data.asserted.range_len_with(&plan, &mut account).ok()?;
+            bound = bound.saturating_add(named);
+        }
+        Some(bound)
+    }
+
+    /// [`Self::upper_bound_with`] for a canonical read in a model with inferred statements:
+    /// every stored statement its view holds, whatever the pattern. The pattern isn't read
+    /// through the alias view: normalising its constants needs that view, a copy of every
+    /// alias made on a cache miss (a derived snapshot's cell starts cold). Nothing expands in
+    /// a canonical read, so each stored statement is read at most once and their range bounds
+    /// any pattern's count. The range of the pattern's own constants would not: an alias's
+    /// statements are its representative's, under another id. Looser, still a bound (zero
+    /// only where nothing is stored); no in-tree caller bounds a canonical read.
+    fn canonical_bound<M: Metering>(&self, model: ReadModel, meter: M) -> Option<u64> {
+        let data = self.data(model);
+        let plan = AccessPlan::for_pattern(&QuadPattern::all());
+        let mut account = OnMeter::new(meter);
+        let mut bound: u64 = 0;
+        for stack in Stack::ALL {
+            let len = data.stack(stack).range_len_with(&plan, &mut account).ok()?;
+            bound = bound.saturating_add(len);
+        }
+        Some(bound)
+    }
+
     /// Whether `other` shows the same version of the same engine (a cache key).
     pub fn same_version(&self, other: &Snapshot) -> bool {
         Arc::ptr_eq(&self.version, &other.version)
@@ -1339,6 +1530,20 @@ impl Snapshot {
         self.vocabulary.dictionary()
     }
 
+    /// How deep the triple term `id` nests, counted by reading at most `limit + 1` keys
+    /// ([`Dictionary::triple_depth_within`]); 0 for a term that isn't a triple term. A private
+    /// snapshot walks its own entries' keys the same way.
+    pub fn triple_depth_within(&self, id: TermId, limit: usize) -> EngineResult<usize> {
+        match &self.vocabulary {
+            Vocabulary::Private(view) => view.triple_depth_within(id, limit),
+            Vocabulary::Shared(dictionary) if id.payload() < self.version.dictionary_len => {
+                dictionary.triple_depth_within(id, limit)
+            }
+            _ if id.kind() != crate::TermKind::Triple => Ok(0),
+            _ => Err(EngineError::UnknownTerm(id.raw())),
+        }
+    }
+
     /// The dictionary under this snapshot's vocabulary, private or not, for what reads its
     /// shared state only (planning, sizes, search's indexes). Never a decoder of this
     /// snapshot's ids: a private snapshot's own ids aren't in it.
@@ -1374,6 +1579,11 @@ impl Snapshot {
 
     pub fn revision(&self) -> u64 {
         self.version.revision
+    }
+
+    /// The observation cell for the asserted graph watched by this published snapshot.
+    pub fn watched(&self) -> Option<WatchedRef<'_>> {
+        self.version.watched()
     }
 
     /// What was vouched for its version ([`super::Certificate`]). A pending or private
@@ -1842,11 +2052,11 @@ impl Snapshot {
         low: TermId,
         high: TermId,
     ) -> Option<AccessPlan> {
-        let pattern = self.read_pattern(model, pattern);
-        let pattern = &*pattern;
-        if self.expanding(model, pattern).is_some() {
+        if self.reads_expanded(model, pattern) {
             return None;
         }
+        let pattern = self.read_pattern(model, pattern);
+        let pattern = &*pattern;
         let mut plan = AccessPlan::in_permutation(pattern, permutation)?;
         let bound = plan
             .low
@@ -2305,10 +2515,39 @@ impl Snapshot {
                     })
             };
             let peaks = peak(by_subject).saturating_add(peak(by_object));
+            // At once, the two walks are the two parts of one [`nrese_exec::Parts`]: refused
+            // only where they are, walked one after the other, each in parts.
+            let walks = nrese_exec::Parts::new(2, budget, nrese_exec::NEVER_CANCELLED);
             let (subjects, objects) = if budget.remaining() >= peaks {
-                let (subjects, objects) =
-                    rayon::join(|| distinct(by_subject, true), || distinct(by_object, true));
-                (subjects?, objects?)
+                let walked = walks.run(|walk| {
+                    let permutation = [by_subject, by_object][walk.index()];
+                    let groups = self.group_counts_on(
+                        model,
+                        &pattern,
+                        permutation,
+                        None,
+                        walk.budget(),
+                        Some(true),
+                    );
+                    groups.map_err(nrese_exec::PartStop::<std::convert::Infallible>::Refused)
+                });
+                let mut both = match walked {
+                    Ok(both) => both,
+                    Err(stop) => {
+                        let error = match stop {
+                            nrese_exec::PartStop::Refused(error) => error,
+                            nrese_exec::PartStop::Cancelled => unreachable!("never cancelled"),
+                            nrese_exec::PartStop::Other(never) => match never {},
+                        };
+                        refused
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get_or_insert(error);
+                        return None;
+                    }
+                };
+                let objects = both.pop().expect("two walks");
+                (both.pop().expect("two walks")?, objects?)
             } else {
                 let subjects = distinct(by_subject, false)?;
                 (subjects, distinct(by_object, false)?)
@@ -2549,12 +2788,27 @@ impl Snapshot {
     }
 
     /// Calls `f` with a lookup of the views of this snapshot's dictionary terms, under one
-    /// read lock ([`Self::with_view`] for many terms).
+    /// read lock ([`Self::with_view`] for many terms). `f` runs under that lock: it may decode,
+    /// but not intern, search or take any other lock (the dictionary's lock order).
     pub fn with_views<R>(
         &self,
         f: impl for<'v> FnOnce(&'v dyn Fn(TermId) -> Option<crate::TermView<'v>>) -> R,
     ) -> R {
         self.vocabulary.with_views(self.version.dictionary_len, f)
+    }
+
+    /// Calls `f` with lookups of this snapshot's dictionary views and triple-term component ids,
+    /// under one read lock ([`Self::with_views`] and [`Self::components`] for many terms
+    /// without re-locking per term). `f` runs under that lock, as [`Self::with_views`]' does.
+    pub fn with_views_and_components<R>(
+        &self,
+        f: impl for<'v> FnOnce(
+            &'v dyn Fn(TermId) -> Option<crate::TermView<'v>>,
+            &'v dyn Fn(TermId) -> Option<[TermId; 3]>,
+        ) -> R,
+    ) -> R {
+        self.vocabulary
+            .with_views_and_components(self.version.dictionary_len, f)
     }
 
     pub fn decode_quad(&self, quad: EncodedQuad) -> Option<Quad> {
@@ -2909,6 +3163,31 @@ fn merge_columns(
     out
 }
 
+/// The stored scan's work an upper bound reads before it bounds the stored matches by their
+/// runs' range lengths ([`Snapshot::upper_bound_with`]): a planner's estimate costs at most
+/// this much more than its O(r log n) searches. In the engine's own tests 64, so that their
+/// small stores are bounded both ways.
+const BOUND_WORK: u64 = if cfg!(test) { 64 } else { 1 << 16 };
+
+/// An account that refuses past `left` units, saying so (`over`), before its own is asked:
+/// a capped read tells where its cap ended it from where its stop did.
+struct Capped<'a, A: Account> {
+    account: &'a mut A,
+    left: u64,
+    over: bool,
+}
+
+impl<A: Account> Account for Capped<'_, A> {
+    fn take(&mut self, n: u64) -> bool {
+        if n > self.left {
+            self.over = true;
+            return false;
+        }
+        self.left -= n;
+        self.account.take(n)
+    }
+}
+
 /// [`Snapshot::quads_for_pattern_in`]'s plain read: the matches in a model's stacks, asserted
 /// first, one stack's scan held at a time. A `flat_map` over the stacks held two scans and
 /// the stacks' iterator, all made and moved on every lookup.
@@ -3129,6 +3408,89 @@ mod count_visiting_tests {
              run of {interval}"
         );
         assert_eq!(counted, None, "a count its visitor stopped answers nothing");
+    }
+}
+
+#[cfg(test)]
+mod range_visiting_tests {
+    use super::*;
+    use crate::visit::Stopped;
+    use crate::witness::{self, Site};
+    use nrese_rdf::{GraphName, NamedNode};
+
+    /// REAS-3, counted range reads. Spec (`CountedSnapshot::scan_range`'s contract, as
+    /// `quads`'): with a visitor that never stops it answers what `Snapshot::scan_range_in`
+    /// answers; with one that answers "stop" at its first call it answers `Stopped` and
+    /// nothing else, after at most `POLL_UNITS` plus one run of steps, though the range holds
+    /// 4 × `POLL_UNITS` deleted positions before its one survivor (runs kept apart).
+    #[test]
+    fn a_counted_range_read_stops_where_its_visitor_does() {
+        let interval = u64::from(nrese_exec::POLL_UNITS);
+        let n = 4 * interval;
+        let ex = |local: &str| NamedNode::new_unchecked(format!("http://example.com/{local}"));
+        let engine = crate::Engine::new(crate::EngineConfig {
+            background_maintenance: false,
+            compaction: crate::CompactionPolicy {
+                fanout: 0,
+                inline_entry_limit: 0,
+            },
+            ..crate::EngineConfig::default()
+        })
+        .unwrap();
+        let statement = |i: u64| {
+            Quad::new(
+                ex("s"),
+                ex("p"),
+                ex(&format!("o{i:06}")),
+                GraphName::DefaultGraph,
+            )
+        };
+        let mut tx = engine.transaction();
+        for i in 0..=n {
+            tx.insert(statement(i).as_ref());
+        }
+        tx.commit().unwrap();
+        let mut tx = engine.transaction();
+        for i in 0..n {
+            tx.remove(statement(i).as_ref());
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let p = snapshot.lookup(ex("p").as_ref().into()).unwrap();
+        let pattern = QuadPattern {
+            predicate: Some(p),
+            ..QuadPattern::all()
+        };
+        let (low, high) = (
+            TermId::kind_range(crate::TermKind::Iri).0,
+            TermId::kind_range(crate::TermKind::BlankNode).1,
+        );
+        let range = (ReadModel::Asserted, Permutation::Posg);
+        let plain: Vec<_> = (snapshot.scan_range_in(range.0, &pattern, range.1, low, high))
+            .unwrap()
+            .collect();
+        let counted = snapshot.counted();
+        let all: Vec<_> = (counted.scan_range(range.0, &pattern, range.1, [low, high], &|_| true))
+            .unwrap()
+            .collect();
+        assert_eq!(all, plain.into_iter().map(Ok).collect::<Vec<_>>());
+        assert_eq!(all.len(), 1, "the survivor alone");
+        let before = witness::get(Site::ScanSteps);
+        let stopped: Vec<_> =
+            (counted.scan_range(range.0, &pattern, range.1, [low, high], &|_| false))
+                .unwrap()
+                .collect();
+        let steps = witness::get(Site::ScanSteps) - before;
+        assert_eq!(
+            stopped,
+            vec![Err(Stopped)],
+            "a stopped read answers nothing else"
+        );
+        assert!(
+            steps <= 2 * interval,
+            "{steps} scan steps after the visitor was first due: more than {interval} plus one \
+             run of {interval}"
+        );
     }
 }
 

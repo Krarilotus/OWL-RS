@@ -26,6 +26,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read};
+use std::sync::Arc;
 
 use nrese_rdf::{
     BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, QuadRef, Term, TermRef,
@@ -58,24 +59,68 @@ const MAX_STRING: usize = 1 << 30;
 /// arrive, so a record's declared length never allocates more than the document holds.
 const EAGER: usize = 1 << 16;
 
+const NO_SUBJECT: &str = "a subject that is no IRI or blank node";
+const NO_PREDICATE: &str = "a predicate that is no IRI";
+
+/// A value as read: a term, a triple term as its values (built when a statement gives it), or
+/// a declared one, shared as it was when the reference was read.
+enum Value {
+    Term(Term),
+    Triple(Box<[Value; 3]>),
+    Shared(Arc<Value>),
+}
+
+impl Value {
+    /// The term it is, if it isn't a triple term.
+    fn term(&self) -> Option<&Term> {
+        match self {
+            Self::Term(term) => Some(term),
+            Self::Triple(_) => None,
+            Self::Shared(shared) => shared.term(),
+        }
+    }
+
+    /// The term it gives, a triple term built along its objects from the innermost out.
+    fn build(&self) -> Term {
+        let (mut levels, mut value) = (Vec::new(), self);
+        let last = loop {
+            match value {
+                Self::Shared(shared) => value = shared.as_ref(),
+                Self::Term(term) => break term.clone(),
+                Self::Triple(parts) => {
+                    levels.push(parts);
+                    value = &parts[2];
+                }
+            }
+        };
+        levels.into_iter().rev().fold(last, |object, parts| {
+            let subject = NamedOrBlankNode::try_from(parts[0].build()).expect("checked as read");
+            let Term::NamedNode(predicate) = parts[1].build() else {
+                unreachable!("checked as read")
+            };
+            Triple::new(subject, predicate, object).into()
+        })
+    }
+}
+
 /// The values a document declared, by id. RDF4J's writer numbers them from 0 and reuses
 /// ids within its table, so they are dense: a `Vec`. An id past its end goes to a map, so
 /// that memory follows the declarations made, never the largest id named.
 #[derive(Default)]
 struct Declared {
-    dense: Vec<Option<Term>>,
-    sparse: HashMap<usize, Option<Term>>,
+    dense: Vec<Option<(Arc<Value>, usize)>>,
+    sparse: HashMap<usize, Option<(Arc<Value>, usize)>>,
 }
 
 impl Declared {
-    fn get(&self, id: usize) -> Option<&Term> {
+    fn get(&self, id: usize) -> Option<&(Arc<Value>, usize)> {
         match self.dense.get(id) {
             Some(value) => value.as_ref(),
             None => self.sparse.get(&id)?.as_ref(),
         }
     }
 
-    fn set(&mut self, id: usize, value: Option<Term>) {
+    fn set(&mut self, id: usize, value: Option<(Arc<Value>, usize)>) {
         if id < self.dense.len() {
             self.dense[id] = value;
         } else if id == self.dense.len() {
@@ -136,38 +181,48 @@ impl<R: Read> BinaryParser<R> {
         RdfSyntaxError::new(message, at..at).without_lines().into()
     }
 
+    fn ended(&self) -> RdfParseError {
+        self.error("the document ends in the middle of a record")
+    }
+
+    /// `buffer` filled with the next bytes. A byte or an integer is read so: most reads are, and
+    /// an allocation for each would be most of their cost.
+    fn fill(&mut self, buffer: &mut [u8]) -> Result<(), RdfParseError> {
+        let read = self.reader.read_exact(buffer);
+        read.map_err(|error| match error.kind() {
+            io::ErrorKind::UnexpectedEof => self.ended(),
+            _ => error.into(),
+        })?;
+        self.offset += buffer.len() as u64;
+        Ok(())
+    }
+
     /// The next `n` bytes, in a buffer that holds no more than the bytes that came.
     fn bytes(&mut self, n: usize) -> Result<Vec<u8>, RdfParseError> {
-        let ended = |parser: &Self| parser.error("the document ends in the middle of a record");
-        let buffer = if n <= EAGER {
+        if n <= EAGER {
             let mut buffer = vec![0; n];
-            self.reader.read_exact(&mut buffer).map_err(|error| {
-                if error.kind() == io::ErrorKind::UnexpectedEof {
-                    ended(self)
-                } else {
-                    error.into()
-                }
-            })?;
-            buffer
-        } else {
-            let mut buffer = Vec::with_capacity(EAGER);
-            Read::take(&mut self.reader, n as u64).read_to_end(&mut buffer)?;
-            if buffer.len() < n {
-                return Err(ended(self));
-            }
-            buffer
-        };
+            self.fill(&mut buffer)?;
+            return Ok(buffer);
+        }
+        let mut buffer = Vec::with_capacity(EAGER);
+        Read::take(&mut self.reader, n as u64).read_to_end(&mut buffer)?;
+        if buffer.len() < n {
+            return Err(self.ended());
+        }
         self.offset += n as u64;
         Ok(buffer)
     }
 
     fn byte(&mut self) -> Result<u8, RdfParseError> {
-        Ok(self.bytes(1)?[0])
+        let mut byte = [0];
+        self.fill(&mut byte)?;
+        Ok(byte[0])
     }
 
     fn int(&mut self) -> Result<i32, RdfParseError> {
-        let bytes = self.bytes(4)?;
-        Ok(i32::from_be_bytes(bytes.try_into().expect("4 bytes")))
+        let mut bytes = [0; 4];
+        self.fill(&mut bytes)?;
+        Ok(i32::from_be_bytes(bytes))
     }
 
     fn varint(&mut self) -> Result<u32, RdfParseError> {
@@ -264,19 +319,77 @@ impl<R: Read> BinaryParser<R> {
         NamedNode::new(text).map_err(|error| self.error(error.to_string()))
     }
 
-    fn value(&mut self, depth: usize) -> Result<Option<Term>, RdfParseError> {
-        if depth > 64 {
-            return Err(self.error("triple terms nested too deep"));
-        }
+    /// The depth refusal, where a value would nest triple terms `depth` deep.
+    fn within(&self, depth: usize) -> Result<(), RdfParseError> {
+        let at = TextPosition {
+            offset: self.offset,
+            ..TextPosition::default()
+        };
+        nrese_rdf::check_triple_depth(depth, nrese_rdf::MAX_TRIPLE_TERM_DEPTH)
+            .map_err(|refused| RdfSyntaxError::too_deep(refused, at..at).without_lines())?;
+        Ok(())
+    }
+
+    /// The declared value referred to inside `above` triple terms, and how deep it nests them.
+    fn reference(&mut self, above: usize) -> Result<&(Arc<Value>, usize), RdfParseError> {
+        let id = self.id()?;
+        let declared = self.declared.get(id);
+        let declared = declared
+            .ok_or_else(|| self.error(format!("a reference to value {id}, never declared")))?;
+        self.within(above + declared.1)?;
+        Ok(declared)
+    }
+
+    /// A value inside `above` triple terms, and how deep it nests triple terms itself, through
+    /// references too: refused past the ceiling before anything is built.
+    fn value(&mut self, above: usize) -> Result<Option<(Value, usize)>, RdfParseError> {
         Ok(Some(match self.byte()? {
             NULL_VALUE => return Ok(None),
             VALUE_REF => {
-                let id = self.id()?;
-                return match self.declared.get(id) {
-                    Some(term) => Ok(Some(term.clone())),
-                    None => Err(self.error(format!("a reference to value {id}, never declared"))),
-                };
+                let (value, depth) = self.reference(above)?;
+                (Value::Shared(Arc::clone(value)), *depth)
             }
+            TRIPLE_VALUE => self.triple(above)?,
+            kind => (Value::Term(self.plain(kind)?), 0),
+        }))
+    }
+
+    /// A statement's own value, taken as it is read. A declared one or a triple term is copied
+    /// only if it `fits`, asked with the term it is (`None`: a triple term), else it is `None`.
+    fn term(&mut self, fits: fn(Option<&Term>) -> bool) -> Result<Option<Term>, RdfParseError> {
+        let fits = |value: &Value| fits(value.term()).then(|| value.build());
+        Ok(match self.byte()? {
+            NULL_VALUE => None,
+            VALUE_REF => fits(&self.reference(0)?.0),
+            TRIPLE_VALUE => fits(&self.triple(0)?.0),
+            kind => {
+                let start = self.offset;
+                let term = self.plain(kind)?;
+                // Longer than `EAGER`, or of UTF-16, its strings may have room to spare: a copy has
+                // none.
+                if self.charset == Charset::Utf8 && self.offset - start <= EAGER as u64 {
+                    Some(term)
+                } else {
+                    fits(&Value::Term(term))
+                }
+            }
+        })
+    }
+
+    fn triple(&mut self, above: usize) -> Result<(Value, usize), RdfParseError> {
+        self.within(above + 1)?;
+        let subject = self.node(above + 1, false)?;
+        let predicate = self.node(above + 1, true)?;
+        let (object, depth) = self
+            .value(above + 1)?
+            .ok_or_else(|| self.error("a triple term without an object"))?;
+        let parts = Box::new([subject, predicate, object]);
+        Ok((Value::Triple(parts), depth + 1))
+    }
+
+    /// The term of type `kind`, neither a reference nor a triple term.
+    fn plain(&mut self, kind: u8) -> Result<Term, RdfParseError> {
+        Ok(match kind {
             URI_VALUE => {
                 let text = self.string()?;
                 self.iri(text)?.into()
@@ -300,30 +413,19 @@ impl<R: Read> BinaryParser<R> {
                 let datatype = self.string()?;
                 Literal::new_typed_literal(label, self.iri(datatype)?).into()
             }
-            TRIPLE_VALUE => {
-                let subject = self.subject(depth + 1)?;
-                let predicate = self.predicate(depth + 1)?;
-                let object = self
-                    .value(depth + 1)?
-                    .ok_or_else(|| self.error("a triple term without an object"))?;
-                Term::Triple(Box::new(Triple::new(subject, predicate, object)))
-            }
             other => return Err(self.error(format!("unknown value type {other}"))),
-        }))
+        })
     }
 
-    fn subject(&mut self, depth: usize) -> Result<NamedOrBlankNode, RdfParseError> {
-        match self.value(depth)? {
-            Some(Term::NamedNode(node)) => Ok(node.into()),
-            Some(Term::BlankNode(node)) => Ok(node.into()),
-            other => Err(self.error(format!("a subject that is no IRI or blank node: {other:?}"))),
-        }
-    }
-
-    fn predicate(&mut self, depth: usize) -> Result<NamedNode, RdfParseError> {
-        match self.value(depth)? {
-            Some(Term::NamedNode(node)) => Ok(node),
-            other => Err(self.error(format!("a predicate that is no IRI: {other:?}"))),
+    /// A triple term's subject, an IRI or a blank node; or, `iri`, its predicate, an IRI.
+    fn node(&mut self, above: usize, iri: bool) -> Result<Value, RdfParseError> {
+        match (self.value(above)?, iri) {
+            (Some((value, _)), _) if matches!(value.term(), Some(Term::NamedNode(_))) => Ok(value),
+            (Some((value, _)), false) if matches!(value.term(), Some(Term::BlankNode(_))) => {
+                Ok(value)
+            }
+            (_, true) => Err(self.error(NO_PREDICATE)),
+            (_, false) => Err(self.error(NO_SUBJECT)),
         }
     }
 
@@ -350,12 +452,23 @@ impl<R: Read> BinaryParser<R> {
             match self.byte()? {
                 END_OF_DATA => return Ok(false),
                 STATEMENT => {
-                    let subject = self.subject(0)?;
-                    let predicate = self.predicate(0)?;
+                    let node = |term: Option<&Term>| {
+                        matches!(term, Some(Term::NamedNode(_) | Term::BlankNode(_)))
+                    };
+                    let subject: NamedOrBlankNode = match self.term(node)? {
+                        Some(Term::NamedNode(node)) => node.into(),
+                        Some(Term::BlankNode(node)) => node.into(),
+                        _ => return Err(self.error(NO_SUBJECT)),
+                    };
+                    let Some(Term::NamedNode(predicate)) =
+                        self.term(|term| matches!(term, Some(Term::NamedNode(_))))?
+                    else {
+                        return Err(self.error(NO_PREDICATE));
+                    };
                     let object = self
-                        .value(0)?
+                        .term(|_| true)?
                         .ok_or_else(|| self.error("a statement without an object"))?;
-                    let graph = match self.value(0)? {
+                    let graph = match self.term(|_| true)? {
                         None => GraphName::DefaultGraph,
                         Some(Term::NamedNode(node)) => GraphName::NamedNode(node),
                         Some(Term::BlankNode(node)) => GraphName::BlankNode(node),
@@ -370,7 +483,11 @@ impl<R: Read> BinaryParser<R> {
                 }
                 VALUE_DECL => {
                     let id = self.id()?;
-                    let value = self.value(0)?;
+                    // A reference declared again shares what it refers to: no chain of them.
+                    let value = self.value(0)?.map(|(value, depth)| match value {
+                        Value::Shared(shared) => (shared, depth),
+                        value => (Arc::new(value), depth),
+                    });
                     self.declared.set(id, value);
                 }
                 NAMESPACE_DECL => {

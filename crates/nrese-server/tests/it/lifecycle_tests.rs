@@ -11,6 +11,81 @@ use tower::util::ServiceExt;
 
 use crate::support::{body_text, test_app_with_store};
 
+#[cfg(feature = "fault-points")]
+mod write_program {
+    use super::*;
+    use crate::support::test_state_with_store_config;
+    use nrese_store::mutation::write_program_hooks::{Stage, set};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // Each hold is owned by the test that creates the server, across the worker's spawn.
+    fn hold(stage: Stage) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, seen) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        set(stage, move || {
+            entered.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+        });
+        (seen, release)
+    }
+
+    /// Spec: the serving router answers ready while write preparation is held before
+    /// its claim or inside grounding.
+    #[tokio::test]
+    async fn readiness_does_not_join_write_program_preparation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for stage in [Stage::BeforeClaim, Stage::DuringGrounding] {
+            let (entered, release) = hold(stage);
+            let state = test_state_with_store_config(
+                StoreConfig::in_memory(),
+                PolicyConfig::default(),
+                ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
+            )?;
+            entered.recv_timeout(Duration::from_secs(10))?;
+            let app = nrese_server::app::build_app(state);
+            let ready =
+                tokio::time::timeout(Duration::from_secs(2), app.oneshot(get("/readyz"))).await??;
+            assert_eq!(ready.status(), StatusCode::OK);
+            release.send(())?;
+        }
+        Ok(())
+    }
+
+    /// Spec: an update awaiting a preparation past its deadline gets a 408 and
+    /// publishes nothing after the preparation resumes.
+    #[tokio::test]
+    async fn a_write_program_wait_uses_the_http_deadline() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (entered, release) = hold(Stage::BeforeInstall);
+        let mut policy = PolicyConfig::default();
+        policy.timeouts.update = Duration::from_millis(150);
+        let state = test_state_with_store_config(
+            StoreConfig::in_memory(),
+            policy,
+            ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
+        )?;
+        entered.recv_timeout(Duration::from_secs(10))?;
+        let revision = state.store().current_revision();
+        let pipeline = state.pipeline();
+        let app = nrese_server::app::build_app(state);
+        let response = app.oneshot(update(
+            "INSERT DATA { <http://example.org/x> <http://example.org/p> <http://example.org/y> }",
+        )).await?;
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        release.send(())?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pipeline.write_program_metrics().0 != 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(pipeline.store().current_revision(), revision);
+        assert_eq!(pipeline.write_program_metrics().2, 0);
+        Ok(())
+    }
+}
+
 const EX: &str = "http://example.com/";
 
 fn get(uri: &str) -> Request<Body> {
@@ -58,7 +133,12 @@ async fn inconsistent_data_is_quarantined_but_readable_and_repairable()
     assert_eq!(public, serde_json::json!({"status": "quarantined"}));
     let info = app.clone().oneshot(get("/dataset/info")).await?;
     assert_eq!(info.status(), StatusCode::OK);
-    assert!(body_text(info).await?.contains("\"violations\":1"));
+    let info: serde_json::Value = serde_json::from_str(&body_text(info).await?)?;
+    assert_eq!(info["violations"], 1);
+    // Spec: docs/spec/reasoning-semantics.md:166. Information and readiness agree on
+    // disposition while the store keeps the inconsistent publication.
+    assert_eq!(info["consistency"], "inconsistent");
+    assert_eq!(info["status"], public["status"]);
 
     let query = format!("/dataset/query?query=ASK%20%7B%20%3C{EX}x%3E%20%3Fp%20%3Fo%20%7D");
     let answer = app.clone().oneshot(get(&query)).await?;
@@ -69,8 +149,13 @@ async fn inconsistent_data_is_quarantined_but_readable_and_repairable()
         .oneshot(update(&format!("DELETE DATA {{ <{EX}x> a <{EX}B> }}")))
         .await?;
     assert!(repair.status().is_success(), "{}", repair.status());
-    let ready = app.oneshot(get("/readyz")).await?;
+    let ready = app.clone().oneshot(get("/readyz")).await?;
     assert_eq!(ready.status(), StatusCode::OK);
+    let latest = app.oneshot(get("/dataset/info")).await?;
+    let latest: serde_json::Value = serde_json::from_str(&body_text(latest).await?)?;
+    assert_eq!(latest["consistency"], "consistent");
+    assert_eq!(latest["status"], "ready");
+    assert!(latest["revision"].as_u64() > info["revision"].as_u64());
     Ok(())
 }
 

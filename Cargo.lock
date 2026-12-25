@@ -86,6 +86,7 @@ dependencies = [
  "matchit",
  "memchr",
  "mime",
+ "multer",
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
@@ -437,9 +438,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -1130,8 +1131,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "multer"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
+dependencies = [
+ "bytes",
+ "encoding_rs",
+ "futures-util",
+ "http",
+ "httparse",
+ "memchr",
+ "mime",
+ "spin",
+ "version_check",
+]
+
+[[package]]
 name = "nrese-dl"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "hashbrown 0.16.1",
  "nrese-exec",
@@ -1145,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-engine"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "aho-corasick",
  "crc32fast",
@@ -1168,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-exec"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.16.1",
@@ -1180,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-fuzz"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "nrese-rdf",
  "nrese-rdf-io",
@@ -1190,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-json"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "memchr",
  "thiserror 2.0.21",
@@ -1198,16 +1216,17 @@ dependencies = [
 
 [[package]]
 name = "nrese-owl"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "foldhash 0.2.0",
+ "nrese-exec",
  "nrese-rdf",
  "nrese-rdf-io",
 ]
 
 [[package]]
 name = "nrese-rdf"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "foldhash 0.2.0",
  "nrese-xsd",
@@ -1218,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-rdf-io"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "foldhash 0.2.0",
  "memchr",
@@ -1231,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-reasoner"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "hashbrown 0.16.1",
  "nrese-engine",
@@ -1248,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-server"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1256,26 +1275,32 @@ dependencies = [
  "base64",
  "dotenvy",
  "futures-util",
+ "h2",
  "http-body",
  "http-body-util",
  "jsonwebtoken",
  "libc",
  "libmimalloc-sys",
  "mimalloc",
+ "nrese-engine",
  "nrese-exec",
  "nrese-rdf",
  "nrese-rdf-io",
  "nrese-reasoner",
+ "nrese-server",
  "nrese-sparql",
  "nrese-sparql-results",
+ "nrese-sparql-syntax",
  "nrese-store",
  "nrese-xsd",
  "parking_lot",
+ "rayon",
  "reqwest",
  "serde",
  "serde_json",
  "serde_urlencoded",
  "sha2",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1290,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-shacl"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "nrese-engine",
  "nrese-exec",
@@ -1301,11 +1326,14 @@ dependencies = [
  "nrese-xsd",
  "rayon",
  "regex",
+ "serde",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]
 name = "nrese-sparql"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "geo",
  "hashbrown 0.16.1",
@@ -1335,7 +1363,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-sparql-reference"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "nrese-engine",
  "nrese-rdf",
@@ -1345,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-sparql-results"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "memchr",
  "nrese-exec",
@@ -1357,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-sparql-syntax"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "nrese-rdf",
  "nrese-rdf-io",
@@ -1367,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-store"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "argon2",
  "bytes",
@@ -1386,6 +1414,7 @@ dependencies = [
  "nrese-sparql",
  "nrese-sparql-results",
  "nrese-sparql-syntax",
+ "nrese-store",
  "nrese-xsd",
  "parking_lot",
  "rayon",
@@ -1401,7 +1430,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-vector"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "nrese-exec",
  "parking_lot",
@@ -1410,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-xsd"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "iri-string",
  "regex-syntax",
@@ -1535,9 +1564,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "potential_utf"
@@ -2015,9 +2044,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -2156,6 +2185,12 @@ dependencies = [
  "robust",
  "smallvec",
 ]
+
+[[package]]
+name = "spin"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "stable_deref_trait"
@@ -2560,9 +2595,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",

@@ -5,6 +5,7 @@
 //! error or an unbound variable, which SPARQL treats alike in FILTERs. The supported set
 //! grows with coverage (execution-core design, XC5).
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -19,13 +20,14 @@ use sha2::{Sha256, Sha384, Sha512};
 
 use nrese_xsd::{
     Date, DateTime, DayTimeDuration, Decimal, Double, Duration, Float, GDay, GMonth, GMonthDay,
-    GYear, GYearMonth, Integer, Time, TimezoneOffset, YearMonthDuration,
+    GYear, GYearMonth, Time, TimezoneOffset, YearMonthDuration,
 };
 
 use super::calendar;
 use super::numeric::{Numeric, Operator};
 use super::value::{
-    Value, boolean_term, canonical, compare, effective_boolean, equals, is_lang_string,
+    Value, boolean_term, canonical, compare_rel, effective_boolean, equals, is_lang_string,
+    parse_integer,
 };
 
 /// True if the native evaluator implements every node of `expr`.
@@ -50,9 +52,11 @@ pub(crate) fn supported(expr: &Expression) -> bool {
         Expression::Not(a) => supported(a),
         Expression::If(a, b, c) => supported(a) && supported(b) && supported(c),
         Expression::Coalesce(list) => list.iter().all(supported),
+        // Every argument first, whatever the function: an `EXISTS` behind a cast is one the
+        // evaluator can't answer either.
         Expression::FunctionCall(function, args) => {
             args.iter().all(supported)
-                && matches!(
+                && (matches!(
                     function,
                     Function::Str
                         | Function::Lang
@@ -112,7 +116,7 @@ pub(crate) fn supported(expr: &Expression) -> bool {
                 )
                 // Casts, GeoSPARQL; any other IRI is an unknown function: an error.
                 || matches!(function, Function::Custom(_))
-                || (matches!(function, Function::BNode) && args.len() <= 1)
+                || (matches!(function, Function::BNode) && args.len() <= 1))
         }
         _ => false,
     }
@@ -134,14 +138,90 @@ pub struct Evaluator {
     /// Under canonical answers, the classes the canonical-name function names terms by
     /// ([`super::canonical`]).
     canonical: Option<super::canonical::Names>,
+    /// The first thing past a limit the request would build ([`Refused`]): it fails the
+    /// request whole.
+    refused: OnceLock<Refused>,
+}
+
+/// What a request would build past a limit of this engine.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Refused {
+    /// A triple term past the ceiling ([`Evaluator::triple`]).
+    TermTooDeep(nrese_rdf::TermTooDeep),
+    /// A regular expression past the size limit ([`compile_regex`]).
+    RegexTooLarge,
+}
+
+impl From<nrese_rdf::TermTooDeep> for Refused {
+    fn from(refused: nrese_rdf::TermTooDeep) -> Self {
+        Self::TermTooDeep(refused)
+    }
+}
+
+impl From<Refused> for crate::QueryEvaluationError {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::TermTooDeep(refused) => Self::TermTooDeep(refused),
+            Refused::RegexTooLarge => Self::RegexTooLarge,
+        }
+    }
+}
+
+/// A triple term of `subject`, `predicate` and `object`, or the refusal where it would nest
+/// past the ceiling ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]): counted along its object,
+/// without recursion, before it is built. An update's template refuses the update whole
+/// with it; a query builds through [`Evaluator::triple`], which records it. The store's own
+/// limit is the store's.
+pub(super) fn triple_within(
+    subject: nrese_rdf::NamedOrBlankNode,
+    predicate: nrese_rdf::NamedNode,
+    object: Term,
+) -> Result<Term, nrese_rdf::TermTooDeep> {
+    let depth = 1 + nrese_rdf::triple_depth(object.as_ref());
+    nrese_rdf::check_triple_depth(depth, nrese_rdf::MAX_TRIPLE_TERM_DEPTH)?;
+    Ok(nrese_rdf::Triple::new(subject, predicate, object).into())
 }
 
 thread_local! {
     /// The solution an expression is evaluated for ([`Evaluator::in_solution`]).
     static SOLUTION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whether the `TRIPLE()` evaluated only matches stored terms
+    /// ([`super::triple_terms::matches`]).
+    static MATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Evaluator {
+    /// `TRIPLE(subject, predicate, object)`: the triple term, or `None` past the ceiling.
+    /// A term the request builds past it is the request's refusal, recorded here: the
+    /// request fails whole ([`Self::refusal`]), never answered with the value left out. A
+    /// term that only matches stored ones (the triple-term rewrite's) is no stored term
+    /// past the ceiling, so it matches none and refuses nothing.
+    pub(super) fn triple(
+        &self,
+        subject: nrese_rdf::NamedOrBlankNode,
+        predicate: NamedNode,
+        object: Term,
+    ) -> Option<Term> {
+        match triple_within(subject, predicate, object) {
+            Ok(term) => Some(term),
+            Err(_) if MATCHING.with(std::cell::Cell::get) => None,
+            Err(refused) => {
+                self.refuse(refused);
+                None
+            }
+        }
+    }
+
+    /// Records `refused`, what the request would build past a limit; the first one is kept.
+    pub(super) fn refuse(&self, refused: impl Into<Refused>) {
+        let _ = self.refused.set(refused.into());
+    }
+
+    /// The first thing past a limit the request would build, if any.
+    pub(super) fn refusal(&self) -> Option<Refused> {
+        self.refused.get().copied()
+    }
+
     /// The query's `BASE`.
     pub(super) fn base(&self) -> Option<&Iri<String>> {
         self.base.as_ref()
@@ -177,14 +257,43 @@ impl Evaluator {
             .insert(alias.to_owned(), term);
     }
 
-    /// The compiled `pattern` with `flags`, cached per query; `None` if it doesn't compile.
+    /// How many aliases the map has room for.
+    #[cfg(test)]
+    pub(crate) fn alias_room(&self) -> usize {
+        self.aliases
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capacity()
+    }
+
+    /// Lets `forgotten` go ([`Self::register_alias`]), with the map's room for them.
+    pub(crate) fn forget_aliases(&self, forgotten: &[String]) {
+        let mut aliases = self
+            .aliases
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for alias in forgotten {
+            aliases.remove(alias);
+        }
+        aliases.shrink_to_fit();
+    }
+
+    /// The compiled `pattern` with `flags`, cached per query; `None` if it is invalid, or past
+    /// the size limit, which refuses the request ([`Self::refuse`]).
     /// A clone shares the compiled program, so matching runs outside the lock.
     fn regex(&self, pattern: &str, flags: &str) -> Option<Regex> {
         self.regexes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry((pattern.to_owned(), flags.to_owned()))
-            .or_insert_with(|| compile_regex(pattern, flags))
+            .or_insert_with(|| match compile_regex(pattern, flags) {
+                Ok(regex) => Some(regex),
+                Err(RegexError::Invalid) => None,
+                Err(RegexError::TooLarge) => {
+                    self.refuse(Refused::RegexTooLarge);
+                    None
+                }
+            })
             .clone()
     }
 
@@ -242,22 +351,34 @@ impl Evaluator {
                 let (x, y) = values(a, b)?;
                 equals(&x, &y).map(boolean_term)
             }
-            Expression::SameTerm(a, b) => boolean(self.eval(a, binding)? == self.eval(b, binding)?),
+            Expression::SameTerm(a, b) => {
+                let pair = || Some((self.eval(a, binding)?, self.eval(b, binding)?));
+                let (x, y) = match super::triple_terms::matches(a, b) {
+                    true => {
+                        let outer = MATCHING.with(|m| m.replace(true));
+                        let pair = pair();
+                        MATCHING.with(|m| m.set(outer));
+                        pair
+                    }
+                    false => pair(),
+                }?;
+                boolean(x == y)
+            }
             Expression::Greater(a, b) => {
                 let (x, y) = values(a, b)?;
-                compare(&x, &y).map(|o| boolean_term(o.is_gt()))
+                compare_rel(&x, &y).map(|o| boolean_term(o.is_some_and(Ordering::is_gt)))
             }
             Expression::GreaterOrEqual(a, b) => {
                 let (x, y) = values(a, b)?;
-                compare(&x, &y).map(|o| boolean_term(o.is_ge()))
+                compare_rel(&x, &y).map(|o| boolean_term(o.is_some_and(Ordering::is_ge)))
             }
             Expression::Less(a, b) => {
                 let (x, y) = values(a, b)?;
-                compare(&x, &y).map(|o| boolean_term(o.is_lt()))
+                compare_rel(&x, &y).map(|o| boolean_term(o.is_some_and(Ordering::is_lt)))
             }
             Expression::LessOrEqual(a, b) => {
                 let (x, y) = values(a, b)?;
-                compare(&x, &y).map(|o| boolean_term(o.is_le()))
+                compare_rel(&x, &y).map(|o| boolean_term(o.is_some_and(Ordering::is_le)))
             }
             Expression::In(a, list) => {
                 let needle = Value::of(&self.eval(a, binding)?);
@@ -682,7 +803,8 @@ impl Evaluator {
                 let Term::NamedNode(predicate) = arg(1)? else {
                     return None;
                 };
-                Some(nrese_rdf::Triple::new(subject, predicate, arg(2)?).into())
+                // Past the ceiling, never built: the request's refusal.
+                self.triple(subject, predicate, arg(2)?)
             }
             Function::Subject => match arg(0)? {
                 Term::Triple(t) => Some(Term::from(t.subject)),
@@ -733,12 +855,7 @@ impl Evaluator {
                 })
                 .flatten()
             }
-            Function::IsNumeric => arg(0).map(|t| {
-                boolean_term(matches!(
-                    Value::of(&t),
-                    Value::Integer(_) | Value::Decimal(_) | Value::Float(_) | Value::Double(_)
-                ))
-            }),
+            Function::IsNumeric => arg(0).map(|t| boolean_term(Value::of(&t).is_numeric())),
         }
     }
 }
@@ -830,10 +947,26 @@ fn xpath_replacement(replacement: &str, groups: usize) -> Option<String> {
     Some(out)
 }
 
-/// The regular expression of SPARQL's `REGEX(_, pattern, flags)`; `None` if the pattern
-/// or a flag is invalid. Flags (XPath): i, s, m, x, and q (the pattern is a literal string).
-/// With q only i still applies; s, m and x have no effect (F&O 3.1 §5.6.1).
-pub fn compile_regex(pattern: &str, flags: &str) -> Option<Regex> {
+/// The size limit of [`compile_regex`], in MiB of the compiled expression.
+const REGEX_MIB: usize = 1;
+
+/// Why a regular expression isn't there to match with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RegexError {
+    #[error("isn't a valid regular expression")]
+    Invalid,
+    /// It is past the size limit: refused by name, never answered for.
+    #[error(
+        "is a regular expression that compiles to more than {} MiB: a limit of this engine, not an error in the expression",
+        REGEX_MIB
+    )]
+    TooLarge,
+}
+
+/// The regular expression of SPARQL's `REGEX(_, pattern, flags)`. Flags (XPath): i, s, m, x,
+/// and q (the pattern is a literal string). With q only i still applies; s, m and x have no
+/// effect (F&O 3.1 §5.6.1).
+pub fn compile_regex(pattern: &str, flags: &str) -> Result<Regex, RegexError> {
     let mut builder_pattern = String::new();
     let literal = flags.contains('q');
     for flag in flags.chars() {
@@ -844,7 +977,7 @@ pub fn compile_regex(pattern: &str, flags: &str) -> Option<Regex> {
                 builder_pattern.push(')');
             }
             'i' | 's' | 'm' | 'x' | 'q' => {}
-            _ => return None,
+            _ => return Err(RegexError::Invalid),
         }
     }
     if literal {
@@ -853,9 +986,12 @@ pub fn compile_regex(pattern: &str, flags: &str) -> Option<Regex> {
         builder_pattern.push_str(pattern);
     }
     regex::RegexBuilder::new(&builder_pattern)
-        .size_limit(1 << 20)
+        .size_limit(REGEX_MIB << 20)
         .build()
-        .ok()
+        .map_err(|error| match error {
+            regex::Error::CompiledTooBig(_) => RegexError::TooLarge,
+            _ => RegexError::Invalid,
+        })
 }
 
 fn arithmetic(operator: Operator, (x, y): (Value, Value)) -> Option<Term> {
@@ -895,6 +1031,7 @@ fn cast(name: &str, term: Term) -> Option<Term> {
             Value::Float(v) => Boolean::from(v).into(),
             Value::Double(v) => Boolean::from(v).into(),
             Value::Integer(v) => Boolean::from(v).into(),
+            Value::BigInteger(_) => true,
             Value::Decimal(v) => Boolean::from(v).into(),
             Value::String(s) => s.parse::<Boolean>().ok()?.into(),
             _ => return None,
@@ -906,6 +1043,7 @@ fn cast(name: &str, term: Term) -> Option<Term> {
             Value::Float(v) => v.into(),
             Value::Double(v) => v,
             Value::Integer(v) => v.into(),
+            Value::BigInteger(v) => v.to_double(),
             Value::Decimal(v) => v.into(),
             Value::Boolean(b) => Boolean::from(b).into(),
             Value::String(s) => s.parse().ok()?,
@@ -918,6 +1056,7 @@ fn cast(name: &str, term: Term) -> Option<Term> {
             Value::Float(v) => v,
             Value::Double(v) => v.into(),
             Value::Integer(v) => v.into(),
+            Value::BigInteger(v) => v.to_float(),
             Value::Decimal(v) => v.into(),
             Value::Boolean(b) => Boolean::from(b).into(),
             Value::String(s) => s.parse().ok()?,
@@ -926,22 +1065,32 @@ fn cast(name: &str, term: Term) -> Option<Term> {
         return typed(v.to_string(), xsd::FLOAT);
     }
     if name == xsd::INTEGER.as_str() {
-        let v: Integer = match value {
-            Value::Float(v) => v.try_into().ok()?,
-            Value::Double(v) => v.try_into().ok()?,
-            Value::Integer(v) => v,
-            Value::Decimal(v) => v.try_into().ok()?,
-            Value::Boolean(b) => Boolean::from(b).into(),
-            Value::String(s) => s.parse().ok()?,
-            _ => return None,
+        let v = match value {
+            Value::Float(v) => Value::Integer(v.try_into().ok()?),
+            Value::Double(v) => Value::Integer(v.try_into().ok()?),
+            Value::Decimal(v) => match v.try_into() {
+                Ok(v) => Value::Integer(v),
+                // Beyond i64: the canonical form's whole digits, its truncation toward zero.
+                Err(_) => parse_integer(v.to_string().split('.').next()?, None, None)?,
+            },
+            Value::Boolean(b) => Value::Integer(Boolean::from(b).into()),
+            // A cast collapses the string's whitespace first (XPath F&O §17.1.1); an RDF
+            // literal's lexical form is never trimmed.
+            Value::String(s) => parse_integer(s.trim_matches(['\t', '\n', '\r', ' ']), None, None)?,
+            v => v,
         };
-        return typed(v.to_string(), xsd::INTEGER);
+        return match v {
+            Value::Integer(v) => typed(v.to_string(), xsd::INTEGER),
+            Value::BigInteger(v) => typed(v.to_string(), xsd::INTEGER),
+            _ => None,
+        };
     }
     if name == xsd::DECIMAL.as_str() {
         let v: Decimal = match value {
             Value::Float(v) => v.try_into().ok()?,
             Value::Double(v) => v.try_into().ok()?,
             Value::Integer(v) => v.into(),
+            Value::BigInteger(v) => v.to_decimal()?,
             Value::Decimal(v) => v,
             Value::Boolean(b) => Boolean::from(b).into(),
             Value::String(s) => s.parse().ok()?,

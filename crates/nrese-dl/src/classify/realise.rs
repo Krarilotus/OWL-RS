@@ -79,10 +79,27 @@ pub fn realise(ontology: &Ontology, options: &Options) -> Realisation {
         return r;
     }
     let t = Instant::now();
-    let prepared = tableau::prepared(ontology);
-    let (normalised, _) = super::clauses(&prepared, options);
+    let (prepared, normalised, _) = match super::clauses(ontology, options, deadline) {
+        Ok(prepared) => prepared,
+        Err(gave_up) => {
+            r.incomplete.push(gave_up.why);
+            return r;
+        }
+    };
     let classes = &r.taxonomy.classification.classes;
-    let program = Prepared::new(&prepared, &normalised, classes, &individuals);
+    let program = match super::prepare_program(
+        &prepared,
+        &normalised,
+        classes,
+        &individuals,
+        &deadline.config(&options.tableau),
+    ) {
+        Ok(program) => program,
+        Err(gave_up) => {
+            r.incomplete.push(gave_up.why);
+            return r;
+        }
+    };
     let mut work = Work::new(&r.taxonomy.classification, &individuals, options, deadline);
     work.run(&program);
     r.types = work

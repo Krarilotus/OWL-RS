@@ -700,8 +700,8 @@ fn a_later_write_over_a_list_past_the_cap_gets_its_inference() {
 /// - `cax-adc` (Table 7), with `prp-spo1` for `ex:alt rdfs:subPropertyOf rdf:first`: the
 ///   second cell's members come only through `ex:alt` (65 of them), then `ex:c2 rdf:first
 ///   ex:B` and `ex:x rdf:type ex:B` are written with `ex:x` in `ex:A`: `(ex:A ex:B)`;
-/// - `cax-adc`: the second cell holds 65 written members, `ex:x` in `ex:A` and `ex:B`, and a
-///   delete of one member leaves `(ex:A ex:B)` with both;
+/// - `cax-adc`: deleting one of 65 written members still leaves a walk through the second
+///   cell's derived member `ex:Z1`, so adding its type clashes with `ex:A`;
 /// - `cax-adc` with `eq-rep-o`: the axiom's head `ex:c1` is the same as `ex:h`, whose list is
 ///   `(ex:C ex:B)`; the tail is equal to a node with 64 more members (through a subproperty of
 ///   `owl:sameAs`, `prp-spo1`); `ex:x` in `ex:C`, and later in `ex:B`;
@@ -759,13 +759,14 @@ fn a_clash_a_later_write_gives_through_a_list_past_the_cap_is_refused() {
             "cax-adc",
         ),
         (
-            "a delete that brings the written cell to 64",
+            "a delete and a type in a derived member",
             format!(
                 "{alt}{head}ex:c2 rdf:first ex:B , {} ; rdf:rest rdf:nil ; \
-                 ex:alt ex:Z1 , ex:Z2 . ex:x rdf:type ex:A , ex:B .",
+                 ex:alt ex:Z1 , ex:Z2 . ex:x rdf:type ex:A .",
                 b(1)
             ),
-            "DELETE DATA { ex:c2 rdf:first ex:B1 . }".to_owned(),
+            "DELETE DATA { ex:c2 rdf:first ex:B1 . } ; INSERT DATA { ex:x rdf:type ex:Z1 . }"
+                .to_owned(),
             "cax-adc",
         ),
         (
@@ -799,7 +800,8 @@ fn a_clash_a_later_write_gives_through_a_list_past_the_cap_is_refused() {
 /// over any other store. Spec: OWL 2 Profiles §4.3, `prp-fp` (Table 5) and `eq-diff1` (Table
 /// 4): `ex:a` and `ex:b` have different values (`ex:m1 owl:differentFrom ex:m2`) of a
 /// functional property, so `ex:a owl:sameAs ex:b` is inconsistent and `ex:a
-/// owl:differentFrom ex:b` is entailed; `ex:a owl:differentFrom ex:m1` is not (the control).
+/// owl:differentFrom ex:b` is entailed. Under the read-boundary contract §4.5 the
+/// rules leave the control `ex:a owl:differentFrom ex:m1` undecided without a refutation.
 /// The store also holds the intersection of seven aliased classes, past the cap. In every
 /// equality mode.
 #[test]
@@ -832,7 +834,8 @@ fn a_difference_over_a_store_with_a_list_past_the_cap_is_decided_by_refutation()
             wrong.push(format!("{mode}: a differentFrom b: {entailed:?}"));
         }
         let control = store.entails(program(), &different("a", "m1"));
-        if !matches!(control, Ok(Entailment::NotEntailed)) {
+        if !matches!(&control, Err(nrese_store::StoreError::Undecided(why)) if why.contains("did not refute"))
+        {
             wrong.push(format!("{mode}: a differentFrom m1: {control:?}"));
         }
     }

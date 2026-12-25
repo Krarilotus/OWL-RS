@@ -22,6 +22,45 @@ pub const RDFS: &str = namespace!(RDFS);
 pub const OWL: &str = namespace!(OWL);
 pub const XSD: &str = namespace!(XSD);
 
+macro_rules! datatype_map {
+    ($($ns:ident => $($name:literal),+;)+) => {
+        &[$($(concat!(namespace!($ns), $name)),+),+]
+    };
+}
+
+/// Built-in datatypes admitted by OWL 2 DL (Structural Specification, `w3c2012owl2syntax.txt`).
+pub(crate) const DL_DATATYPES: &[&str] = datatype_map![
+    OWL => "real", "rational"; // §4.1, lines 1023–1025
+    XSD => "decimal", "integer", "nonNegativeInteger", "nonPositiveInteger"; // §4.1, lines 1027–1033
+    XSD => "positiveInteger", "negativeInteger", "long", "int", "short", "byte"; // §4.1, lines 1035–1045
+    XSD => "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte"; // §4.1, lines 1047–1053
+    XSD => "double", "float"; // §4.2, lines 1107–1109
+    RDF => "PlainLiteral"; // §4.3, line 1169
+    XSD => "string", "normalizedString", "token", "language", "Name", "NCName", "NMTOKEN"; // §4.3, lines 1173–1185
+    XSD => "boolean"; // §4.4, line 1191
+    XSD => "hexBinary", "base64Binary"; // §4.5, lines 1197–1199
+    XSD => "anyURI"; // §4.6, line 1227
+    XSD => "dateTime", "dateTimeStamp"; // §4.7, lines 1237–1239
+    RDF => "XMLLiteral"; // §4.8, line 1302
+    RDFS => "Literal"; // §11.2, line 4884
+];
+
+/// Datatypes outside the map with at least one value under every reading: XML Schema 1.1 or RDF
+/// fixes their values, and an impossible literal of theirs is noticed ([`literals_judged`]).
+pub const VALUED_DATATYPES: &[&str] = datatype_map![
+    XSD => "date", "time", "gYearMonth", "gYear", "gMonthDay", "gDay", "gMonth", "QName";
+    XSD => "duration", "yearMonthDuration", "dayTimeDuration", "ID", "IDREF", "IDREFS", "NMTOKENS";
+    RDF => "HTML", "langString";
+];
+
+/// Whether an impossible literal of the datatype `iri` outside the map is noticed, or there is
+/// none: any text may be a form of a user's own, not of another name of `xsd:` or `rdf:`.
+pub(crate) fn literals_judged(iri: &str) -> bool {
+    !(iri.starts_with(XSD) || iri.starts_with(RDF))
+        || iri == concat!(namespace!(XSD), "error")
+        || VALUED_DATATYPES.contains(&iri)
+}
+
 /// The IRIs of the OWL 2 datatype map's datatypes and facets, `rdfs:Literal` and
 /// `rdf:langString`: those a source's ids are looked up by when it can't give an IRI's
 /// text. Joined at compile time, so a caller that looks them up pays no allocation for

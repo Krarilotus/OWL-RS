@@ -16,7 +16,7 @@
 
 use std::time::{Duration, Instant};
 
-use nrese_owl::{Concept, Normalised, Ontology, Term};
+use nrese_owl::{Concept, Normalised, Ontology, Poll, Term};
 
 use super::depset::DepSetId;
 use super::engine::Engine;
@@ -125,36 +125,58 @@ impl Prepared {
         classes: &[Term],
         individuals: &[Term],
     ) -> Self {
+        Self::new_within(
+            ontology,
+            normalised,
+            classes,
+            individuals,
+            &mut Poll::unstopped(),
+        )
+        .expect("never stops")
+    }
+
+    /// [`Self::new`], its compilation, tables, maps and features polled by `poll` (a unit a
+    /// clause, fact, class, individual and table entry: [`Program::compile_within`]).
+    pub fn new_within(
+        ontology: &Ontology,
+        normalised: &Normalised,
+        classes: &[Term],
+        individuals: &[Term],
+        poll: &mut Poll<'_>,
+    ) -> Result<Self, nrese_exec::Stop> {
         let started = Instant::now();
-        let mut program = Program::compile(ontology, normalised);
-        let concept_of: Vec<ConceptId> = classes
-            .iter()
-            .map(|&c| program.concept(ConceptName::Clause(Concept::Named(c))))
-            .collect();
-        program.ensure_tables();
-        let mut class_of = vec![NONE; program.concepts.len()];
+        let mut program = Program::compile_within(ontology, normalised, poll)?;
+        let mut concept_of: Vec<ConceptId> = Vec::with_capacity(classes.len());
+        for &c in classes {
+            poll.tick(1)?;
+            concept_of.push(program.concept(ConceptName::Clause(Concept::Named(c))));
+        }
+        program.ensure_tables_within(poll)?;
+        let mut class_of = Vec::new();
+        poll.extend(&mut class_of, &program.concepts, |_| NONE)?;
         for (i, &c) in concept_of.iter().enumerate() {
+            poll.tick(1)?;
             class_of[c as usize] = i as u32;
         }
-        let at: hashbrown::HashMap<Term, u32> = program
-            .individuals
-            .iter()
-            .enumerate()
-            .map(|(i, &t)| (t, i as u32))
-            .collect();
-        let individual_of = individuals
-            .iter()
-            .map(|t| at.get(t).copied().unwrap_or(NONE))
-            .collect();
-        let features = features(&program);
-        Self {
+        let mut at = hashbrown::HashMap::with_capacity(program.individuals.len());
+        for (i, &t) in program.individuals.iter().enumerate() {
+            poll.tick(1)?;
+            at.insert(t, i as u32);
+        }
+        let mut individual_of = Vec::with_capacity(individuals.len());
+        for t in individuals {
+            poll.tick(1)?;
+            individual_of.push(at.get(t).copied().unwrap_or(NONE));
+        }
+        let features = features(&program, poll)?;
+        Ok(Self {
             program,
             features,
             compile: started.elapsed(),
             class_of,
             concept_of,
             individual_of,
-        }
+        })
     }
 
     pub fn features(&self) -> Features {

@@ -12,7 +12,7 @@ use nrese_reasoner::ReasonerService;
 use nrese_server::ai::AiSuggestionService;
 use nrese_server::auth::{AuthConfig, StaticBearerConfig};
 use nrese_server::http::MAX_BUFFERED_OUTPUT_BYTES;
-use nrese_server::policy::PolicyConfig;
+use nrese_server::policy::{PolicyConfig, RequestTimeouts};
 use nrese_server::{AppState, DeploymentPosture, ServerConfig, build_app};
 use nrese_store::{ProcessMemory, StoreConfig, StoreService};
 use tower::util::ServiceExt;
@@ -93,7 +93,11 @@ fn opening_repositories_and_system_stores_preserves_the_startup_policy() {
 /// An app over an in-memory store whose graph `urn:n8:g` holds `n` statements about `n`
 /// subjects and whose graph `urn:n8:hub` holds `n` statements about one subject, loaded
 /// through the Graph Store Protocol.
-fn app_with(n: usize, runtime: &tokio::runtime::Runtime) -> axum::Router {
+fn app_with(
+    n: usize,
+    runtime: &tokio::runtime::Runtime,
+    timeouts: RequestTimeouts,
+) -> axum::Router {
     let state = AppState::new(
         StoreService::new(StoreConfig::in_memory()).unwrap(),
         ReasonerService::new(Default::default()),
@@ -102,6 +106,7 @@ fn app_with(n: usize, runtime: &tokio::runtime::Runtime) -> axum::Router {
                 read_token: None,
                 admin_token: "admin".to_owned(),
             }),
+            timeouts,
             ..PolicyConfig::default()
         },
         AiSuggestionService::disabled(),
@@ -178,7 +183,7 @@ fn server_output_holds_the_same_memory_for_a_graph_four_times_larger() {
         .build()
         .unwrap();
     let n = 20_000;
-    let apps = [app_with(n, &runtime), app_with(4 * n, &runtime)];
+    let apps = [n, 4 * n].map(|size| app_with(size, &runtime, RequestTimeouts::default()));
     let rows: [(&str, Method, &str, &str); 4] = [
         (
             "GET N-Triples",
@@ -251,6 +256,119 @@ fn assert_output_growth(name: &str, peaks: [usize; 2]) {
     );
 }
 
+/// A draft check holds the scope it echoes as the bytes it was sent: a large scope costs a
+/// few copies of the body (the body, the scope, the reply), not a tree of its values.
+#[test]
+fn a_draft_check_holds_its_scope_as_sent() {
+    if !measure::alone() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let app = app_with(1, &runtime, RequestTimeouts::default());
+    let capabilities = (
+        Method::GET,
+        "/api/v1/draft-check/capabilities",
+        "application/json",
+    );
+    let declared: serde_json::Value = runtime.block_on(async {
+        let response = response(app.clone(), capabilities).await;
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    });
+    let elements = 4_000_000;
+    let scope = format!("[{}1]", "1,".repeat(elements - 1));
+    let asked = serde_json::json!({
+        "protocol": "store-check/1",
+        "operation": "shacl",
+        "request_sha256": "a".repeat(64),
+        "scope": "SCOPE",
+        "build_id": declared["build_id"],
+        "semantics_id": declared["semantics"][0],
+        "profile": "owl2-rl",
+        "input_hashes": {},
+        "limits": {"max_seconds": 5.0, "max_results": 10, "max_triples": 100},
+        "inputs": {"data": "", "schema": "", "shapes": ""}
+    });
+    let body = asked.to_string().replacen("\"SCOPE\"", &scope, 1);
+    let size = body.len();
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/draft-check")
+        .header("authorization", "Bearer admin")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let ((status, bytes), peak) = measure::measure(|| {
+        runtime.block_on(async {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let (mut bytes, mut body) = (0, response.into_body());
+            while let Some(frame) = body.frame().await {
+                if let Ok(data) = frame.unwrap().into_data() {
+                    bytes += data.len();
+                }
+            }
+            (status, bytes)
+        })
+    });
+    assert_eq!(status, StatusCode::OK);
+    assert!(bytes > scope.len(), "{bytes} bytes answered");
+    eprintln!("draft-check: body={size}, peak={peak}");
+    assert!(peak < 8 * size, "{peak} bytes held for a body of {size}");
+}
+
+/// A repository `PATCH` whose setting has the wrong type, or which names many keys that are
+/// no settings, is refused holding a few copies of the body, not a tree of its values.
+#[test]
+fn a_repository_patch_of_the_wrong_type_is_refused_holding_little() {
+    if !measure::alone() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let app = app_with(1, &runtime, RequestTimeouts::default());
+    let flat = format!("{{\"title\":[{}1]}}", "1,".repeat(4_000_000 - 1));
+    let keys: Vec<String> = (0..700_000).map(|i| format!("\"k{i}\":0")).collect();
+    let unknown = format!("{{{}}}", keys.join(","));
+    drop(keys);
+    for (name, body, why) in [
+        ("flat", flat, "invalid type"),
+        ("unknown keys", unknown, "unknown field `k0`"),
+    ] {
+        let size = body.len();
+        let request = Request::builder()
+            .method(Method::PATCH)
+            .uri("/api/v1/repositories/nrese")
+            .header("authorization", "Bearer admin")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let app = app.clone();
+        let ((status, text), peak) = measure::measure(|| {
+            runtime.block_on(async {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            })
+        });
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {text}");
+        assert!(text.contains(why), "{name}: {text}");
+        eprintln!("repository patch, {name}: body={size}, peak={peak}");
+        assert!(
+            peak < 4 * size,
+            "{name}: {peak} bytes held for a body of {size}"
+        );
+    }
+}
+
 #[test]
 fn export_growth_accepts_the_bounded_channel_occupancy() {
     // Spec: IB0622-25e2 / SS-15: scheduling may fill the bounded export channel.
@@ -258,6 +376,7 @@ fn export_growth_accepts_the_bounded_channel_occupancy() {
     assert_output_growth("export", [292_588, 598_064]);
 }
 
+/// Use a 300 ms stall deadline by default and with `NRESE_CHECK_TIER=nightly`.
 #[test]
 fn get_growth_accepts_a_channel_filled_by_an_unread_body() {
     // Spec: SS-15's controlled witness: scheduling alone may fill GET's channel.
@@ -270,7 +389,14 @@ fn get_growth_accepts_a_channel_filled_by_an_unread_body() {
         .enable_all()
         .build()
         .unwrap();
-    let app = app_with(80_000, &runtime);
+    let app = app_with(
+        80_000,
+        &runtime,
+        RequestTimeouts {
+            graph_read: std::time::Duration::from_millis(300),
+            ..RequestTimeouts::default()
+        },
+    );
     let request = (
         Method::GET,
         "/dataset/data?graph=urn%3An8%3Ag",

@@ -48,6 +48,15 @@ pub(super) fn decode(text: &str) -> Term {
     Literal::new_simple_literal(text).into()
 }
 
+/// How deep the term `text` writes nests ([`nrese_rdf::triple_depth`] of [`decode`]'s term),
+/// let go a level at a time: a text that is no term reads as its literal, depth 0.
+pub(super) fn depth(text: &str) -> usize {
+    let term = decode(text);
+    let depth = nrese_rdf::triple_depth(term.as_ref());
+    let_go(term);
+    depth
+}
+
 /// Drops `term` a triple term at a time, its object taken out first.
 fn let_go(mut term: Term) {
     while let Term::Triple(triple) = term {

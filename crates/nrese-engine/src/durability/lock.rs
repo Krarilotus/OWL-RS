@@ -27,12 +27,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::error::{EngineError, EngineResult};
+use crate::index::CompactionPolicy;
+use crate::term::Dictionary;
+
+use super::{DurabilityConfig, Durable, RestoreReport};
 
 /// The directories of the stores this process has open.
 static OPEN: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 /// The lock of an open store, released when dropped.
-pub(crate) struct StoreLock {
+pub struct StoreLock {
     /// Holds the lock; unlocked and closed, when dropped, before [`OPEN`] lets another open of
     /// the store in.
     file: Option<File>,
@@ -43,7 +47,7 @@ pub(crate) struct StoreLock {
 impl StoreLock {
     /// Locks the store in `root` (created), or [`EngineError::Locked`] if another engine, in
     /// this process or another, has it open.
-    pub(crate) fn acquire(root: &Path) -> EngineResult<Self> {
+    pub fn acquire(root: &Path) -> EngineResult<Self> {
         let dir = root.canonicalize()?;
         let locked = || EngineError::Locked(root.to_path_buf());
         let mut open = OPEN
@@ -68,10 +72,36 @@ impl StoreLock {
             dir,
         })
     }
+
+    /// Replays and cuts a restore target under this lock, its merges within
+    /// `compaction_memory` (`budgets.compaction_memory`), then returns the lock still held.
+    pub fn recover_restore(
+        self,
+        config: DurabilityConfig,
+        compaction_memory: Option<u64>,
+    ) -> EngineResult<(Self, u64, RestoreReport)> {
+        let root = self.dir.clone();
+        let recovered = Durable::open(
+            &root,
+            &Dictionary::default(),
+            &CompactionPolicy::default(),
+            compaction_memory,
+            config,
+            Some(self),
+        )?;
+        Ok((
+            recovered.durable._lock,
+            recovered.version.revision,
+            recovered.restore,
+        ))
+    }
 }
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
+        // Before the registry is taken: a held close blocks no other store's open.
+        #[cfg(any(test, feature = "fault-points"))]
+        crate::fault_points::hold_close(&self.dir);
         let mut open = OPEN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -121,6 +121,12 @@ impl Key {
     fn admitted(admission: Admission<'_>, part: Arc<[u8]>) -> Self {
         Self::new(of(admission).identity(), part)
     }
+
+    /// What an entry under this key takes for a payload of `bytes`: the payload, the key and
+    /// the entry's bookkeeping. Every size the cache judges is this.
+    fn entry(&self, bytes: usize) -> usize {
+        bytes + self.part.len() + ENTRY_OVERHEAD
+    }
 }
 
 /// The snapshot `admission` was taken from.
@@ -145,23 +151,38 @@ pub(crate) struct Part {
 
 impl Part {
     fn bytes(&self) -> usize {
-        let computed: usize = self
-            .computed
-            .iter()
+        Self::bytes_of(&self.table, self.vars.len(), &self.computed)
+    }
+
+    /// What a part of `table`, `vars` variables and `computed` terms takes: the cache weighs
+    /// a part by it before the part is made (`native::cached`) and once it is.
+    pub(crate) fn bytes_of<'t>(
+        table: &IdTable,
+        vars: usize,
+        computed: impl IntoIterator<Item = &'t Term>,
+    ) -> usize {
+        let computed: usize = (computed.into_iter())
             .map(|term| std::mem::size_of::<Term>() + term_heap(term))
             .sum();
-        let columns = self.table.width() * std::mem::size_of::<Vec<u64>>();
-        self.table.memory_bytes() + columns + self.vars.len() * 4 + computed
+        let columns = table.width() * std::mem::size_of::<Vec<u64>>();
+        table.memory_bytes() + columns + vars * 4 + computed
     }
 }
 
-/// Heap bytes of a term's strings, roughly (for the budget).
+/// Heap bytes of a term's strings (for the budget), by their length: what a clone of the
+/// term holds, the same for the term charged and the copy kept. A plain literal stores no
+/// datatype, so none is counted for it.
 pub fn term_heap(term: &Term) -> usize {
     match term {
         Term::NamedNode(n) => n.as_str().len(),
         Term::BlankNode(b) => b.as_str().len(),
         Term::Literal(l) => {
-            l.value().len() + l.datatype().as_str().len() + l.language().map_or(0, str::len)
+            let datatype = if l.is_plain() {
+                0
+            } else {
+                l.datatype().as_str().len()
+            };
+            l.value().len() + datatype + l.language().map_or(0, str::len)
         }
         // Its box and what that holds, counted without writing the term out (D16-039: a
         // nested term's text written out only to be sized was itself an uncharged copy).
@@ -484,6 +505,8 @@ pub struct OutputSlot<'s> {
     _state: Admission<'s>,
     /// The key it was looked up by, made once.
     key: Key,
+    /// The key's charge to the request's memory, while the slot holds it.
+    _held: Reservation,
 }
 
 impl OutputSlot<'_> {
@@ -532,11 +555,11 @@ pub(crate) struct Computing<'c> {
 
 impl Computing<'_> {
     /// Whether a part of `bytes` that took `cost` to compute is wanted: the cache would
-    /// admit it, or a query waits for it.
+    /// admit it (weighed as its entry), or a query waits for it.
     pub(crate) fn wants(&self, bytes: usize, cost: Duration) -> bool {
         self.flight.waiters.load(Ordering::Acquire) > 0
             || self.cache.state().pinned(&self.key.part)
-            || self.cache.worth(bytes, cost, MIN_COST)
+            || self.cache.worth(self.key.entry(bytes), cost, MIN_COST)
     }
 
     /// Hands `part` (if it was computed and wanted) to the waiters and offers it to the
@@ -753,6 +776,7 @@ impl ResultCache {
         self: &Arc<Self>,
         token: Admission<'s>,
         part: Arc<[u8]>,
+        held: Reservation,
     ) -> CachedOutput<'s> {
         if !self.admits(token) {
             return CachedOutput::Off;
@@ -764,27 +788,42 @@ impl ResultCache {
                 cache: Arc::clone(self),
                 _state: token,
                 key,
+                _held: held,
             }),
         }
     }
 
     /// Offers a part computed on the admission's snapshot without a claim (a prefix of a
-    /// basic graph pattern's joins, which no other query waits for): `payload` is made only
-    /// if one of `bytes` that took `cost` is worth keeping.
-    pub(crate) fn offer(
+    /// basic graph pattern's joins, which no other query waits for), at least `least` bytes
+    /// and taking `cost`: `weigh` gives its whole size and what makes it, and is asked only
+    /// if `least` is worth keeping; the part is made only if its whole size is.
+    pub(crate) fn offer<P: FnOnce() -> Option<Payload>>(
         &self,
         token: Admission<'_>,
         part: &Arc<[u8]>,
-        bytes: usize,
+        least: usize,
         cost: Duration,
-        payload: impl FnOnce() -> Option<Payload>,
+        weigh: impl FnOnce() -> (usize, P),
     ) {
         if !self.admits(token) {
             return;
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         let key = Key::admitted(token, Arc::clone(part));
+        if !self.wanted(&key, least, cost, MIN_COST) {
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let (bytes, payload) = weigh();
         self.admit(&key, bytes, cost, MIN_COST, payload);
+    }
+
+    /// Whether an entry under `key` of a payload of `bytes` that took `cost` (at least
+    /// `floor`) is worth keeping and fits; nothing is made for a version's own cache whose
+    /// budget can't take it.
+    fn wanted(&self, key: &Key, bytes: usize, cost: Duration, floor: Duration) -> bool {
+        let bytes = key.entry(bytes);
+        self.worth(bytes, cost, floor) && self.room(bytes)
     }
 
     /// Stores what `payload` makes if one of `bytes` that took `cost` (at least `floor`)
@@ -797,8 +836,7 @@ impl ResultCache {
         floor: Duration,
         payload: impl FnOnce() -> Option<Payload>,
     ) {
-        // Nothing is made for a version's own cache whose budget can't take it.
-        if !self.worth(bytes, cost, floor) || !self.room(bytes) {
+        if !self.wanted(key, bytes, cost, floor) {
             self.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -826,9 +864,21 @@ impl ResultCache {
         flight.finish(part);
     }
 
+    /// Refuses the pinned part under `key`, whose entry takes `bytes`: counted as refused,
+    /// its pin dropped, and the error says why.
+    fn refuse_pin(&self, state: &mut State, key: &Key, bytes: usize) -> String {
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+        state.pins.retain(|_, pin| *pin.part != *key.part);
+        format!(
+            "the result takes {bytes} bytes, more than the result cache's budget of {} bytes \
+             leaves beside the other pinned results",
+            self.capacity
+        )
+    }
+
     /// Admits `part` if it is worth its bytes (module docs), or pins it.
     fn store(&self, key: &Key, payload: Payload, cost: Duration) -> Result<(), String> {
-        let bytes = payload.bytes() + key.part.len() + ENTRY_OVERHEAD;
+        let bytes = key.entry(payload.bytes());
         let cost = cost.as_micros() as u64;
         let mut state = self.state();
         let pinned = state.pinned(&key.part);
@@ -837,15 +887,9 @@ impl ResultCache {
             Payload::Output(..) => Duration::ZERO,
         };
         state.advance(key.snapshot.revision);
-        let reject = |state: &mut State, reason: Option<String>| {
+        let reject = || {
             self.rejected.fetch_add(1, Ordering::Relaxed);
-            match reason {
-                Some(reason) => {
-                    state.pins.retain(|_, pin| *pin.part != *key.part);
-                    Err(reason)
-                }
-                None => Ok(()),
-            }
+            Ok(())
         };
         if key.snapshot.revision < state.revision || state.entries.contains_key(key) {
             return Ok(());
@@ -860,14 +904,10 @@ impl ResultCache {
             }
         };
         let Some(victims) = victims else {
-            let reason = pinned.then(|| {
-                format!(
-                    "the result takes {bytes} bytes, more than the result cache's budget of \
-                     {} bytes leaves beside the other pinned results",
-                    self.capacity
-                )
-            });
-            return reject(&mut state, reason);
+            return match pinned {
+                true => Err(self.refuse_pin(&mut state, key, bytes)),
+                false => reject(),
+            };
         };
         for victim in victims {
             if let Some(entry) = state.remove(&victim)
@@ -881,12 +921,12 @@ impl ResultCache {
         // envelope it draws from, another request's, isn't marked refused by a charge that
         // can't fit (`Budget::refused`, which the DL status path reads).
         if !self.room(bytes) {
-            return reject(&mut state, None);
+            return reject();
         }
         if let Some(held) = &mut state.held
             && held.charge(bytes).is_err()
         {
-            return reject(&mut state, None);
+            return reject();
         }
         state.bytes += bytes;
         state.entries.insert(
@@ -1107,7 +1147,8 @@ mod tests {
     }
 
     fn output<'s>(cache: &Arc<ResultCache>, at: &'s Probe) -> CachedOutput<'s> {
-        cache.output(at.token(), Arc::clone(&at.part))
+        let held = Reservation::new(Arc::new(Budget::unlimited()));
+        cache.output(at.token(), Arc::clone(&at.part), held)
     }
 
     fn part(rows: usize) -> Part {
@@ -1289,6 +1330,24 @@ mod tests {
             (before.misses + 1, before.stored, before.rejected + 1),
             "{after:?}"
         );
+    }
+
+    /// A part is weighed before it is copied as the entry the cache would keep: its key
+    /// and the entry's bookkeeping too, which keeping it adds.
+    ///
+    /// - Input: a 64 KiB cache that admits every part within its quarter; parts of exactly
+    ///   the quarter (16 KiB) and of 1 KiB less, weighed by the computing query.
+    /// - Expected: the first isn't wanted (its entry is over the quarter), the second is.
+    #[test]
+    fn a_part_is_weighed_with_its_key_and_bookkeeping() {
+        let one = published(1);
+        let cache = ResultCache::new(64 << 10).admitting_all();
+        let at = key(&one, "whole");
+        let Claim::Compute(computing) = claim(&cache, &at, None) else {
+            panic!("a miss")
+        };
+        assert!(!computing.wants(16 << 10, SLOW), "the quarter alone");
+        assert!(computing.wants((16 << 10) - 1024, SLOW));
     }
 
     #[test]
@@ -1628,5 +1687,221 @@ mod tests {
         assert_eq!(cache.stats().pinned_bytes, 0);
         cache.clear();
         assert_eq!(cache.stats().entries, 0);
+    }
+
+    /// A part pinned while another query computes it is wanted whatever its buffers weigh:
+    /// the cache weighs the copy it keeps when it stores it, so the pin is made and its
+    /// waiter is handed the part.
+    ///
+    /// - Input: a 16 KiB cache; an ordinary claim computing a part; a pinning claim of the
+    ///   same part, which waits; the producer weighing 32,000 bytes of buffers, cheaply, and
+    ///   finishing with one row.
+    /// - Expected: wanted; the pin holds the one row, and the waiter gets it.
+    #[test]
+    fn a_pin_that_waits_on_an_ordinary_computation_is_made() {
+        let cache = ResultCache::new(16 << 10);
+        let at = key(&published(1), "waited");
+        let pin = PinRequest {
+            name: "waited".into(),
+            query: "SELECT …".into(),
+        };
+        let Claim::Compute(computing) = claim(&cache, &at, None) else {
+            panic!("a miss")
+        };
+        let flight = std::thread::scope(|scope| {
+            scope
+                .spawn(|| match claim(&cache, &at, Some(&pin)) {
+                    Claim::Wait(flight) => flight,
+                    _ => panic!("computed elsewhere"),
+                })
+                .join()
+                .unwrap()
+        });
+        // As `eval_cached` does: the part is made only if it is wanted.
+        let cheap = Duration::from_micros(1);
+        let made = computing.wants(32_000, cheap).then(|| part(1));
+        let finished = computing.finish(made, cheap);
+        let pins: Vec<_> = cache.pins().iter().map(|p| (p.revision, p.rows)).collect();
+        assert_eq!(pins, [(Some(1), 1)], "pinned with its one row");
+        assert_eq!(finished, Ok(()));
+        assert_eq!(flight.wait(|| false).unwrap().unwrap().table.len(), 1);
+    }
+
+    /// A computation on an older revision changes no pin of a newer one, whether it ends
+    /// without a part or with one: only `store` refuses a pin, and it ignores a stale part.
+    ///
+    /// - Input: a 16 KiB cache; an ordinary claim at revision 1; the part pinned and stored
+    ///   at revision 2; the old producer weighing 32,000 bytes and finishing without a part.
+    ///   Then the same for another part at revisions 2 and 3, the old producer finishing
+    ///   with 200 rows.
+    /// - Expected: each time the newer pin stays, with its 10 rows at its revision.
+    #[test]
+    fn an_older_computation_leaves_a_newer_pin() {
+        let cache = ResultCache::new(16 << 10);
+        let pin = PinRequest {
+            name: "newer".into(),
+            query: "SELECT …".into(),
+        };
+        for (old, new, finished) in [(1, 2, None), (2, 3, Some(200))] {
+            let name = format!("pinned-{old}");
+            let stale = key(&published(old), &name);
+            let Claim::Compute(computing) = claim(&cache, &stale, None) else {
+                panic!("a miss at revision {old}")
+            };
+            let newer = key(&published(new), &name);
+            let Claim::Compute(pinning) = claim(&cache, &newer, Some(&pin)) else {
+                panic!("a miss at revision {new}")
+            };
+            pinning.finish(Some(part(10)), SLOW).unwrap();
+            let _ = computing.wants(32_000, SLOW);
+            let ended = computing.finish(finished.map(part), SLOW);
+            let pins: Vec<_> = cache.pins().iter().map(|p| (p.revision, p.rows)).collect();
+            assert_eq!(
+                pins,
+                [(Some(new), 10)],
+                "after revision {old}'s computation"
+            );
+            assert_eq!(ended, Ok(()));
+        }
+    }
+
+    /// What a pin registered late ([`late_pin`]) came to: the pinning query's answer (its
+    /// rows), what the computing query's `finish` returned, the cache's pins as revision and
+    /// rows, and the snapshot's revision.
+    struct LatePin {
+        answer: Result<usize, crate::results::QueryEvaluationError>,
+        finished: Result<(), String>,
+        pins: Vec<(Option<u64>, usize)>,
+        revision: u64,
+    }
+
+    /// `SELECT DISTINCT ?s WHERE { ?s <urn:p> ?o }` over `subjects` subjects with `objects`
+    /// objects each, pinned after the query computing its part decided whether to make that
+    /// part: in a 16 KiB cache an ordinary claim of the part the query pins, which an ordinary
+    /// query waits for, weighs 32,000 bytes cheaply and makes the part if it is wanted, as
+    /// `eval_cached` does; the query is then evaluated with a pin, which waits; the ordinary
+    /// claim finishes with what it made.
+    fn late_pin(subjects: usize, objects: usize) -> LatePin {
+        let text = "SELECT DISTINCT ?s WHERE { ?s <urn:p> ?o }";
+        let query = nrese_sparql_syntax::SparqlParser::new()
+            .parse_query(text)
+            .unwrap();
+        let pin = PinRequest {
+            name: "late".into(),
+            query: text.into(),
+        };
+        let cheap = Duration::from_micros(1);
+        let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
+        let mut tx = engine.transaction();
+        for s in 0..subjects {
+            for o in 0..objects {
+                tx.insert(nrese_rdf::QuadRef::new(
+                    nrese_rdf::NamedNodeRef::new_unchecked(&format!("urn:s{s}")),
+                    nrese_rdf::NamedNodeRef::new_unchecked("urn:p"),
+                    nrese_rdf::NamedNodeRef::new_unchecked(&format!("urn:o{o}")),
+                    nrese_rdf::GraphNameRef::DefaultGraph,
+                ));
+            }
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let run = |cache: &Arc<ResultCache>| {
+            let options = crate::QueryOptions {
+                result_cache: Some(Arc::clone(cache)),
+                pin: Some(pin.clone()),
+                ..crate::QueryOptions::default()
+            };
+            crate::evaluate_query(&snapshot, &query, &options).map(|results| match results {
+                crate::QueryResults::Solutions(rows) => rows.count(),
+                _ => unreachable!("a SELECT"),
+            })
+        };
+        // The part the query pins, as it pins it in a cache with room for it.
+        let roomy = Arc::new(ResultCache::new(1 << 20));
+        run(&roomy).unwrap();
+        let part = Arc::clone(&roomy.state().pins.values().next().expect("pinned").part);
+        // The result as the computing query makes it: a copy of the part kept there.
+        let result = || {
+            let state = roomy.state();
+            let kept = state.entries.iter().find(|(key, _)| *key.part == *part);
+            let Some(Payload::Part(kept)) = kept.map(|(_, entry)| &entry.payload) else {
+                panic!("the pinned part is kept")
+            };
+            Part {
+                vars: kept.vars.clone(),
+                table: kept.table.clone(),
+                ordered: kept.ordered,
+                computed: kept.computed.clone(),
+            }
+        };
+        let cache = Arc::new(ResultCache::new(16 << 10));
+        let at = Probe {
+            snapshot: snapshot.clone(),
+            part: Arc::clone(&part),
+        };
+        let Claim::Compute(computing) = claim(&cache, &at, None) else {
+            panic!("a miss")
+        };
+        let ordinary = std::thread::scope(|scope| {
+            scope
+                .spawn(|| match claim(&cache, &at, None) {
+                    Claim::Wait(flight) => flight,
+                    _ => panic!("computed elsewhere"),
+                })
+                .join()
+                .unwrap()
+        });
+        let made = computing.wants(32_000, cheap).then(result);
+        let (answer, finished) = std::thread::scope(|scope| {
+            let pinning = scope.spawn(|| run(&cache));
+            let start = std::time::Instant::now();
+            while ordinary.waiters.load(Ordering::Acquire) < 2 {
+                assert!(!pinning.is_finished(), "the pinning query didn't wait");
+                assert!(start.elapsed() < Duration::from_secs(10), "no wait in 10 s");
+                std::thread::yield_now();
+            }
+            let finished = computing.finish(made, cheap);
+            (pinning.join().unwrap(), finished)
+        });
+        LatePin {
+            answer,
+            finished,
+            pins: cache.pins().iter().map(|p| (p.revision, p.rows)).collect(),
+            revision: snapshot.revision(),
+        }
+    }
+
+    /// A pin registered while another query computes its part, after that query weighed it,
+    /// is stored when it fits: a part a query waits for is made, and the cache stores it as
+    /// the pin.
+    ///
+    /// - Input: [`late_pin`] over one subject with 4,000 objects (one row, 32,000 bytes of
+    ///   buffers).
+    /// - Expected: the pin holds the one row at the snapshot's revision; the pinning query
+    ///   answers it, and the computing query's `finish` succeeds.
+    #[test]
+    fn a_late_pin_of_one_row_is_stored() {
+        let late = late_pin(1, 4_000);
+        assert_eq!(late.pins, [(Some(late.revision), 1)], "pinned");
+        assert_eq!(late.answer.as_ref().ok(), Some(&1), "{:?}", late.answer);
+        assert_eq!(late.finished, Ok(()));
+    }
+
+    /// A pin registered while another query computes its part, after that query weighed it,
+    /// is refused when it doesn't fit, as any pin past the cache's budget is.
+    ///
+    /// - Input: [`late_pin`] over 4,000 subjects with one object each (4,000 rows).
+    /// - Expected: no pin is left; the computing query's `finish` reports the refusal for the
+    ///   result cache's budget.
+    #[test]
+    fn a_late_pin_past_the_cache_is_refused() {
+        let late = late_pin(4_000, 1);
+        assert!(late.pins.is_empty(), "no pin left: {:?}", late.pins);
+        assert!(
+            matches!(&late.finished, Err(refusal)
+                if refusal.contains("more than the result cache's budget")),
+            "{:?}",
+            late.finished
+        );
     }
 }

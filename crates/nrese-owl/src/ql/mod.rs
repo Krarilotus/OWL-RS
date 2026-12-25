@@ -14,6 +14,7 @@ mod witness;
 mod tests;
 
 pub use hazards::{Hazard, reads_data_values};
+pub(crate) use hazards::{nameable, reads_data_values_within};
 pub use rewrite::{Branch, Budget, Limits, Outcome, Part, Probe, Rewriting, rewrite, rewrite_with};
 pub use tbox::{Basic, Closure, Role, Tbox};
 

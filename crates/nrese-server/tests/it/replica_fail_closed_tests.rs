@@ -779,11 +779,11 @@ async fn a_state_takes_its_role_in_replication_from_its_store_s_open() -> TestRe
 /// Spec: a replica's reasoned reads say `not-certified` whatever reasons on its store. Over a
 /// directory holding [`ANIMALS`], opened as a replica and built into a replica's state, with an
 /// unreachable primary and before any batch: its reasoned read of [`ANIMAL_QUERY`] says
-/// `not-certified` (the precondition), and after its store is rematerialised for `rdfs` from
-/// the library (`StoreService::rematerialise`) it still says `not-certified`, and its
-/// consistency is `Unknown`.
+/// `not-certified` (the precondition); a rematerialisation for `rdfs` from the library
+/// (`StoreService::rematerialise`) is refused as a replica's local write, and the read still
+/// says `not-certified`, and its consistency is `Unknown`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replica_rematerialised_from_the_library_says_not_certified() -> TestResult<()> {
+async fn a_replica_refuses_a_library_rematerialisation_and_says_not_certified() -> TestResult<()> {
     let rdfs = ReasonerConfig::for_mode(ReasoningMode::Rdfs)
         .materialised_program()
         .expect("RDFS reasons");
@@ -811,13 +811,17 @@ async fn a_replica_rematerialised_from_the_library_says_not_certified() -> TestR
         Some("not-certified"),
         "the precondition: the replica's read before"
     );
-    state.store().rematerialise(&rdfs)?;
+    let refused = state.store().rematerialise(&rdfs);
+    assert!(
+        matches!(&refused, Err(error) if error.is_replica_write()),
+        "a replica's rematerialisation: {refused:?}"
+    );
     let (rows, status) = answered(build_app(state.clone()), ANIMAL_QUERY).await?;
     let consistency = state.store().consistency();
     let right = status.as_deref() == Some("not-certified")
         && consistency == nrese_store::ConsistencyStatus::Unknown;
     println!(
-        "CASE a replica rematerialised from the library: {} {status:?} {consistency:?} {rows}",
+        "CASE a replica refusing a library rematerialisation: {} {status:?} {consistency:?} {rows}",
         if right { "right" } else { "WRONG" }
     );
     assert!(

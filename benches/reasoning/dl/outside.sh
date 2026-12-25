@@ -40,11 +40,14 @@ S=$OUT/summary.tsv
   awk -F'\t' '$5 == "reference-gap" {s = s " " $1} END {print "reference-gap, set aside whole, seeds:" s}' "$S"
   echo "not judged: an inconsistent state after the first commit that the store accepted"
   echo "failures not written (unwritten.tsv, with why): $(wc -l < "$OUT/unwritten.tsv")"
-  # The certification: answers marked unsound and wrong, unsound and right, unmarked and wrong.
+  # The certification: answers marked unsound and wrong, unsound and right, unmarked and wrong;
+  # an unmarked wrong answer on a row set aside is no breach but read by hand, counted apart.
   awk -F'\t' -v OFS='\t' '{s[$1]; u[$1] += $5 == "unsound-wrong"; r[$1] += $5 == "unsound-right"
-    w[$1] += $5 == "wrong"} END {for (k in s) print k, u[k], r[k], w[k]}' "$S" | sort -n > "$OUT/marks.tsv"
-  awk -F'\t' '{u += $2; r += $3; w += $4} END {print "marked unsound and wrong", u + 0
-    print "marked unsound and right", r + 0; print "not marked and wrong (must be 0)", w + 0}' "$OUT/marks.tsv"
+    w[$1] += $5 == "wrong" && $6 != "set-aside"; a[$1] += $5 == "wrong" && $6 == "set-aside"}
+    END {for (k in s) print k, u[k], r[k], w[k], a[k]}' "$S" | sort -n > "$OUT/marks.tsv"
+  awk -F'\t' '{u += $2; r += $3; w += $4; a += $5} END {print "marked unsound and wrong", u + 0
+    print "marked unsound and right", r + 0; print "not marked and wrong (must be 0)", w + 0
+    print "set aside and wrong, read by hand", a + 0}' "$OUT/marks.tsv"
   # Key rows by outcome; in a run of 100 cases or more each control needs 5 passes by both references.
   awk -F'\t' '$4 ~ /^(anon|named|mixed)-/ {n[$4 " " $6]++} END {for (k in n) print "key row", k, n[k]}' "$S" | sort
   awk -F'\t' '!c[$1]++ {all++} $4 ~ /^(named|mixed)-/ {s[$4]; p[$4] += $6 == "pass"}

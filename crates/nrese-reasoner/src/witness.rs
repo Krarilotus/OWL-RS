@@ -12,6 +12,8 @@ pub(crate) enum Site {
     /// Maintenance's lookups of a fact in the state before its transaction
     /// (`EngineBase::known_before`).
     KnownBefore,
+    /// Program axioms examined by an asserted scan.
+    AssertedAxiom,
     /// Candidates a morsel's keep looks at (`Store::retain_new`).
     RetainStep,
     /// Job constructions started (`Job::new`).
@@ -20,6 +22,8 @@ pub(crate) enum Site {
     PartnerRead,
     /// List-rule extractions started for an overdelete pass (`Rules::list_rules`).
     ListRules,
+    /// Starts of one grounding pass over list axioms.
+    ListGrounding,
     /// Morsel tasks started (`run_morsels`).
     MorselTask,
     /// Facts an expanded listing's fold takes (`batch::list`).
@@ -30,10 +34,22 @@ pub(crate) enum Site {
     HeadGroup,
     /// Merges of a fact's derivations into its sets started (`merge`).
     Merge,
+    /// Old consistency instances inspected in a delete's witness lookup.
+    OldWitnessInstance,
+    /// Full materialisations started, including runs that keep only a consistency report.
+    FullMaterialisation,
+    /// Identities of a class looked through for a blank one (`has_inverse_expression`).
+    ClassIdentity,
+    /// Instance rules a grounding finds through schema facts (`eval::ground`,
+    /// `eval::ground_delta`).
+    Grounding,
+    /// Length of the counter array.
+    Count,
 }
 
 thread_local! {
-    static COUNTS: [Cell<u64>; 10] = const { [const { Cell::new(0) }; 10] };
+    static COUNTS: [Cell<u64>; Site::Count as usize] =
+        const { [const { Cell::new(0) }; Site::Count as usize] };
 }
 
 /// Counts `n` units at `site` on this thread.
@@ -162,6 +178,13 @@ impl FirstWork {
                 .compare_exchange(u64::MAX, seen, Relaxed, Relaxed);
         }
         self.fired_at.load(Relaxed) != u64::MAX
+    }
+
+    /// The units `site` had counted on the asking thread when the stop fired (the work done
+    /// before the stop could be seen), or `None` if it never fired.
+    pub(crate) fn at(&self) -> Option<u64> {
+        let fired = self.fired_at.load(std::sync::atomic::Ordering::Relaxed);
+        (fired != u64::MAX).then_some(fired)
     }
 
     /// The units counted at `site` on this thread after the stop fired.

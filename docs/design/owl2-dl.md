@@ -132,7 +132,7 @@ Graphs*, §3), as a pass over the store's triples by predicate:
 **Diagnostics**, as typed values with the triples involved, never a silent drop:
 - ill-formed structures (missing `owl:onProperty`, broken lists, a blank node shared between expressions);
 - untyped entities;
-- violations of the global restrictions: non-simple roles in cardinalities, `Self`, `owl:disjointWith` of properties, irreflexive and asymmetric; and an RBox that isn't regular. `owl:topObjectProperty` is composite (*OWL 2 Structural Specification* §11.1), so a property above it is non-simple (12 October); `owl:bottomObjectProperty`, composite too, adds no pair to what is above it and isn't counted.
+- violations of the global restrictions: non-simple roles in cardinalities, `Self`, `owl:disjointWith` of properties, irreflexive and asymmetric; and an RBox that isn't regular. `owl:topObjectProperty` and `owl:bottomObjectProperty` are composite (*OWL 2 Structural Specification* §11.1), so a property above either is non-simple. The check of a stored ontology counts both, though the bottom property adds no pair to what is above it: a functional property above it is reported.
 
 An ontology with violations is still loaded for the parts that are well-formed, and its
 answers are `unsupported` for the tasks the violations touch (A: `unsupported` is a result
@@ -839,7 +839,7 @@ The campaigns and their adjudications are in `benches/reasoning/dl/README.md`.
 | Corpus | Use |
 |---|---|
 | the W3C suite | the first gate |
-| ORE 2015 (Zenodo, by hash, never committed) | the second gate; development subsets on the main PC, the full 1,920 × 3 tasks on the Draco cluster |
+| ORE 2015 (Zenodo, by hash, never committed) | the second gate; development subsets on the main PC, the full 1,920 × 3 tasks on the SLURM cluster |
 | the Oxford corpus (Bate and Sequoia evaluations) | the context core |
 | UOBM 1/5/10, OWL2Bench, LUBM | ABox and query bounds |
 | BioPortal snapshots (SNOMED only with a licence) | large ontologies |
@@ -1006,7 +1006,7 @@ performance gate for each package are in [owl2-dl-performance.md](owl2-dl-perfor
 | 3.4 | Classification and realisation driver (known/possible subsumers, parallel tests, model merging) | taxonomies equal to the references'; total time at most Konclude's ([performance plan](owl2-dl-performance.md) row 5) |
 | 3.5 | The datatype theory | the W3C DL suite green |
 | 3.6 | Context core, SRIQ and SROIQ stages; dynamic fallback, racing, telemetry | §5's gates; the Oxford sample: every task Konclude solves and more |
-| 3.7 | Caches with footprints, completion-graph reuse, saturation coupling; profiled SIMD | metamorphic on/off tests; first in every category of the full ORE run (Draco) |
+| 3.7 | Caches with footprints, completion-graph reuse, saturation coupling; profiled SIMD | metamorphic on/off tests; first in every category of the full ORE run (on the SLURM cluster) |
 | 3.8 | Black-box justifications over the hypertableau; glass-box certificates | equal to the glass-box results where both apply |
 | 3.9 | Conflict-driven hypertableau (research): learned nogoods, activity order, restarts ([performance plan](owl2-dl-performance.md) §6) | no answer changes on or off; a robust gain on the holdout or the switch stays off |
 
@@ -1030,7 +1030,7 @@ versions run anew (A, F). It is not a first milestone.
 - **Incremental SROIQ deletion:** open research. NRESE claims only bounded cones, and module re-saturation otherwise.
 - **Certain answers to arbitrary conjunctive queries over SROIQ(D):** open. NRESE reports completeness and offers only the exact services it can prove.
 - **Datatype coverage:** reported apart in every benchmark. Unsupported never counts as success (A).
-- **Benchmark compute:** ORE's full corpus doesn't fit on one PC. The full runs go to the Draco cluster (review §3 item 7).
+- **Benchmark compute:** ORE's full corpus doesn't fit on one PC. The full runs go to the SLURM cluster (review §3 item 7).
 
 ## 16. Inputs outside OWL 2 DL (as built, 13 October)
 
@@ -1052,7 +1052,7 @@ input, never assumed.
 | the reserved vocabulary used as a class, property or individual (`rdfs:Class`, `rdf:type`, `rdf:first`; §2.4) | the axioms left out, each with a `Diagnostic::Reserved`; they were read as fresh names, which decided what OWL 2 Full says otherwise | monotonicity only |
 | a non-simple property where a simple one is required, an irregular hierarchy (§11) | kept in the model, left out of the clauses | monotonicity; the certificate checks the axiom itself |
 | an ill-typed literal (§5.7), syntax and mapping errors | left out | monotonicity only |
-| an anonymous individual where §11.2 keeps it out: in `owl:sameAs`, `owl:differentFrom`, a negative assertion, a nominal or `hasValue`, or in assertions that form no forest of §11.2's shape | read as it is; a nominal or `hasValue` with a non-fatal `Diagnostic::AnonymousIndividual`, the rest unflagged | our argument (below); its witness covers the derived form only; the asserted forms are judged by no reference (one refuses, the other reads blank nodes as named) |
+| an anonymous individual where §11.2 keeps it out: in `owl:sameAs`, `owl:differentFrom`, a negative assertion, a nominal or `hasValue`, or in assertions that form no forest of §11.2's shape | read as written and reported by a non-fatal `Diagnostic::AnonymousIndividual`. The note in a committed revision's status reports the first finding with an axiom witness from the ontology read that last set the note (during a commit, a rebuild, or a query that rebuilds the upper bound) and names that read's revision. A pending read stays `sound-only`. | Our argument below gives a witness for the derived form. For the asserted forms, one reference reasoner refuses the input and the other reads blank nodes as named. |
 
 **Anonymous individuals where §11.2 keeps them out.** §11.2 keeps OWL 2 DL decidable and its
 anonymous individuals eliminable; the Direct Semantics still reads every OWL 2 ontology
@@ -1131,7 +1131,7 @@ the DL engines' answer on the part they read. No value lets an unproven procedur
 
 | Case | What it answers | Soundness and completeness rest on | Complete |
 |---|---|---|---|
-| `el`, classification | an irregular role hierarchy that is all the DL engines leave out; no assertion, no range on a property of a chain, nothing the EL classifier skips | the EL++ completion rules, which allow arbitrary role inclusions (Baader, Brandt and Lutz, *Pushing the EL Envelope*, IJCAI 2005, Lemma 3, Theorem 4) | where the input states no object-property range (the paper has none); with one, marked incomplete |
+| `el`, classification | role automata that are all the DL engines leave out (an irregular role hierarchy, or one within §11.2 their construction can't take; the record names each cause apart, both where both apply, and says the input breaks the global restrictions only where the reader found the first); no assertion, no range on a property of a chain, nothing the EL classifier skips | the EL++ completion rules, which allow arbitrary role inclusions (Baader, Brandt and Lutz, *Pushing the EL Envelope*, IJCAI 2005, Lemma 3, Theorem 4) | where the input states no object-property range (the paper has none); with one, marked incomplete |
 
 **A further case** is keyed on the reason the DL engines left out (`Unsupported`), and
 brings: its guard, the input checks its proof needs (where one fails it refuses, and the

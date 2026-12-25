@@ -87,6 +87,9 @@ build_identity() {
   echo "linker ${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-cc} $(cc --version 2>/dev/null | head -1)"
   echo "profile release --locked"
   echo "layout ${2:-1}"
+  # Since the server is shuffled too: an earlier layout-L build, its server layout 1's, isn't reused.
+  [ "${2:-1}" -gt 1 ] && echo "layout scope: timed tools and nrese-server"
+  return 0
 }
 
 identity_dir() {

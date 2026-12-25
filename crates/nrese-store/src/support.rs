@@ -49,15 +49,18 @@ use nrese_engine::{
     CountedSnapshot, EncodedQuad, EngineError, GraphSelector, InferredMask, PendingView,
     PrivateTransaction, QuadPattern, ReadModel, Snapshot, TermId, Transaction,
 };
+use nrese_exec::cell::{BuildCell, Claim, End, Ended, Joined, Kind};
 use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Envelope, Reservation};
 use nrese_reasoner::RuleProgram;
-use nrese_reasoner::eval::{Poller, Probe, Seg, Stopped as ReadStopped, Visit, Visits};
+use nrese_reasoner::eval::{
+    GroundProgram, OperationStop, Poller, Probe, Seg, Stopped as ReadStopped, Visit, Visits,
+};
 use nrese_reasoner::graph_sets::{
     Annotation, Change, GraphSet, Graphs, InGraphs, Limits, Previous, Sets, Stopped,
     closure_within, rederived, rederived_candidates, support_sets, update_support_sets,
 };
 use nrese_reasoner::ir::Triple;
-use nrese_sparql::{CancellationToken, GraphAccess, PendingRead, ReadView};
+use nrese_sparql::{CancellationToken, GraphAccess, PendingRead};
 
 use crate::reasoning::Program;
 
@@ -140,6 +143,9 @@ pub enum Unavailable {
     /// The memory it needs is past a budget: the store's support budget (what is kept)
     /// or the reading query's (what computing it reads and builds).
     Memory(BudgetExceeded),
+    /// [`Self::Memory`] as a reader of some graphs is told it ([`Reading::committed`]): the
+    /// server's query memory is in use, and nothing more.
+    QueryMemoryInUse,
     /// The process held more than its memory limit.
     ProcessMemory,
     /// The process's memory couldn't be read for its limit, which then can't be enforced.
@@ -162,6 +168,10 @@ impl From<Unavailable> for crate::StoreError {
     fn from(unavailable: Unavailable) -> Self {
         match unavailable {
             Unavailable::Memory(exceeded) => exceeded.into(),
+            Unavailable::QueryMemoryInUse => crate::StoreError::MemoryLimitWithoutAmounts {
+                limit: None,
+                shared: true,
+            },
             Unavailable::ProcessMemory => crate::StoreError::ProcessMemoryLimit {
                 limit: nrese_exec::memory::process_limit().unwrap_or(0),
             },
@@ -198,6 +208,31 @@ impl Work {
         self.cancellation
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
+    }
+}
+
+/// `program`'s ground program of `snapshot`, its grounding stopped by the reading query's
+/// cancellation or the process's memory limit, asked as it grounds: where either stops it,
+/// unavailable as the evaluations after it are, and what it had grounded is dropped.
+fn grounded(
+    program: &Program,
+    snapshot: &Snapshot,
+    working: &Work,
+) -> Result<GroundProgram, Unavailable> {
+    let cancelled = || working.cancelled();
+    let operation = OperationStop::new(&cancelled);
+    program
+        .ground_program_until(snapshot, &|| operation.fired())
+        .map_err(|_| stopped_by(operation.interrupted().memory))
+}
+
+/// What the rules' work stopped by the process's memory (`memory`: its cause, if the memory
+/// stopped it) or else by the reading query is unavailable as.
+fn stopped_by(memory: Option<nrese_exec::memory::MemoryStopCause>) -> Unavailable {
+    match memory {
+        Some(nrese_exec::memory::MemoryStopCause::OverLimit) => Unavailable::ProcessMemory,
+        Some(nrese_exec::memory::MemoryStopCause::Unread) => Unavailable::MemoryUnreadable,
+        None => Unavailable::Cancelled,
     }
 }
 
@@ -522,7 +557,9 @@ impl SupportSets {
         // each lookup counted before it is made, then its entries, on the reading task's
         // poller ([`InGraphs`]'s `Graphs`).
         let graphs_of = InGraphs(&closure.asserted);
-        let ground = program.ground_program(snapshot);
+        let ground = grounded(program, snapshot, working)?;
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::SupportGrounding, 1);
         let following = Following::new(working);
         let by_fact = support_sets(
             &closure.facts,
@@ -673,7 +710,9 @@ impl SupportSets {
         kept: &Arc<Budget>,
         working: &Work,
     ) -> Result<Option<Self>, Unavailable> {
-        let ground = program.ground_program(snapshot);
+        let ground = grounded(program, snapshot, working)?;
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::SupportGrounding, 1);
         let schema = ground.schema_premises();
         if schema.len() != self.schema.len()
             || !self.schema.iter().all(|fact| schema.contains(fact))
@@ -1411,7 +1450,7 @@ fn starts_with(
         })
 }
 
-/// Where a statement is asserted, for one reader ([`asserted`]).
+/// Where a statement is asserted, for one reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Asserted {
     Nowhere,
@@ -1421,24 +1460,7 @@ pub(crate) enum Asserted {
     OutOfReach,
 }
 
-/// Where `fact` is asserted in `view` (a snapshot, or a transaction with its pending
-/// changes), for a reader with `access`: the one test of whether a reader may know a
-/// statement is asserted, for its views, its pending reads and what it is told.
-///
-/// One fact's answer, run to its end (an explanation's reader, a commit's report); loops
-/// over many facts use [`asserted_counted`].
-pub(crate) fn asserted(view: &impl ReadView, access: &GraphAccess, fact: Triple) -> Asserted {
-    let mut found = Asserted::Nowhere;
-    for quad in view.quads_for_pattern_in(ReadModel::Asserted, &pattern(fact, GraphSelector::Any)) {
-        if access.allows_id(view, quad.graph) {
-            return Asserted::InReach;
-        }
-        found = Asserted::OutOfReach;
-    }
-    found
-}
-
-/// [`asserted`] over `view` read through `counted` (the same snapshot, read counted),
+/// Where `fact` is asserted for a reader with `access`, over `view` read through `counted`,
 /// counting the call and each asserting quad it reads on `poll`, and the engine's work below
 /// them (REAS-3, sweep SW024); `None` once that has stopped (REAS-2, sweep M15: a loop over
 /// facts, each read scanning its copies).
@@ -1699,8 +1721,97 @@ fn bound_pattern([s, p, o]: [Option<u64>; 3]) -> QuadPattern {
     }
 }
 
-/// One revision's sets, computed once (or not: a failure is kept by no one).
-type Cell = Shared<OnceLock<Result<Option<Shared<SupportSets>>, Unavailable>>>;
+/// A value computed once and kept (a failure too, until [`Supports::drop_failed`] forgets
+/// its slot), and its computation under way: one at a time, and a reader that waits for
+/// another's leaves at its own cancellation ([`get_or_build`]).
+struct Slot<V> {
+    /// Set once, by the builder only.
+    kept: OnceLock<Arc<V>>,
+    build: BuildCell<(), V>,
+}
+
+impl<V> Default for Slot<V> {
+    fn default() -> Self {
+        Self {
+            kept: OnceLock::new(),
+            build: BuildCell::default(),
+        }
+    }
+}
+
+impl<V> Slot<V> {
+    /// The value kept, if computed.
+    fn get(&self) -> Option<&V> {
+        self.kept.get().map(|value| &**value)
+    }
+}
+
+impl<V> std::fmt::Debug for Slot<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Slot")
+            .field("kept", &self.kept.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// `slot`'s value: kept, built here by `build`, or another's build joined until `stop`
+/// fires (`None`: this caller left; that build goes on and keeps its value). A builder keeps
+/// its value, a failure too, before its waiters are told it. One that ends with none (a
+/// panic) leaves the next claim to build. On a Rayon worker, which never waits, it builds
+/// its own and keeps nothing. Once `stop` has fired, it claims and builds nothing.
+fn get_or_build<T: Clone + Send + Sync + 'static>(
+    slot: &Slot<T>,
+    stop: &dyn Fn() -> bool,
+    build: impl FnOnce() -> T,
+) -> Option<T> {
+    if let Some(value) = slot.kept.get() {
+        return Some(T::clone(value));
+    }
+    let builder = loop {
+        if stop() {
+            return None;
+        }
+        // Kept meanwhile: the claim reads it again under the cell's lock.
+        let kept = || slot.kept.get().map(|value| Some(Arc::clone(value)));
+        match slot.build.claim((), Kind::Opaque, kept) {
+            Claim::Build(builder) => {
+                if stop() {
+                    // Let go unrun: it ends abandoned, and its waiters claim again.
+                    drop(builder);
+                    return None;
+                }
+                break Some(builder);
+            }
+            Claim::Wait(flight) => match flight.join(None, stop) {
+                Joined::Told(Ended::End(End::Kept(value) | End::Unkept(Some(value)))) => {
+                    return Some(T::clone(&value));
+                }
+                // Its builder named no end (a panic), or one these builders never name: the
+                // next claim builds, unless this caller's stop fired (asked before it).
+                Joined::Told(
+                    Ended::End(End::Empty | End::Later | End::Unkept(None)) | Ended::Abandoned,
+                ) => {}
+                Joined::Busy => {
+                    if stop() {
+                        return None;
+                    }
+                    break None;
+                }
+                Joined::Left => return None,
+            },
+        }
+    };
+    let value = build();
+    if let Some(builder) = builder {
+        let value = Arc::new(value.clone());
+        let _ = slot.kept.set(Arc::clone(&value));
+        builder.end(End::Kept(value));
+    }
+    Some(value)
+}
+
+/// One revision's sets, computed once (a failure kept until it is forgotten).
+type Cell = Shared<Slot<Result<Option<Shared<SupportSets>>, Unavailable>>>;
 
 /// The asserted facts of a revision that follow from its other facts without their own
 /// assertion ([`nrese_reasoner::graph_sets::rederived`]; a cycle through the fact supports
@@ -1734,11 +1845,11 @@ impl Rederived {
     }
 }
 
-/// One revision's re-derived facts, computed once (or not: a failure is kept by no one).
-type Rederiving = Shared<OnceLock<Result<Shared<Rederived>, Unavailable>>>;
+/// One revision's re-derived facts, computed once (a failure kept until it is forgotten).
+type Rederiving = Shared<Slot<Result<Shared<Rederived>, Unavailable>>>;
 
 /// A reader's view of one revision, computed once.
-type ViewCell = Shared<OnceLock<Result<Snapshot, Unavailable>>>;
+type ViewCell = Shared<Slot<Result<Snapshot, Unavailable>>>;
 
 /// The views of one revision, by access.
 type View = (Arc<GraphAccess>, ViewCell);
@@ -1762,6 +1873,78 @@ pub(crate) struct Supports {
     in_use: std::sync::atomic::AtomicBool,
     /// What the sets and views keep is charged to.
     kept: Arc<Budget>,
+    /// Where the latch tests hold a build ([`gate`]).
+    #[cfg(test)]
+    gate: gate::Gate,
+}
+
+/// Where the latch tests hold a build: a hook run once, on the thread that builds, at the
+/// start of the sets', the re-derived facts' or a view's build. Kept per `Supports`, not per
+/// process: the other tests reach these builds too.
+#[cfg(test)]
+mod gate {
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Point {
+        Sets,
+        Rederived,
+        View,
+    }
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    #[derive(Default)]
+    pub(super) struct Gate(Mutex<Vec<(Point, Hook)>>);
+
+    impl Gate {
+        pub(super) fn set(&self, point: Point, hook: impl FnOnce() + Send + 'static) {
+            let mut hooks = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            hooks.retain(|(at, _)| *at != point);
+            hooks.push((point, Box::new(hook)));
+        }
+
+        pub(super) fn at(&self, point: Point) {
+            let hook = {
+                let mut hooks = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                let at = hooks.iter().position(|(at, _)| *at == point);
+                at.map(|at| hooks.swap_remove(at))
+            };
+            if let Some((_, hook)) = hook {
+                hook();
+            }
+        }
+    }
+
+    impl std::fmt::Debug for Gate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Gate").finish_non_exhaustive()
+        }
+    }
+
+    impl super::Supports {
+        /// Readers asleep on the latest revision's latch at `point` (a view's: `access`'s).
+        /// A waiter's count dips between its sleeps: poll it.
+        pub(super) fn waiting(
+            &self,
+            point: Point,
+            access: Option<&nrese_sparql::GraphAccess>,
+        ) -> usize {
+            let state = self.state();
+            let Some((_, cell, rederiving, views)) = state.latest.as_ref() else {
+                return 0;
+            };
+            match point {
+                Point::Sets => cell.build.waiting(&()),
+                Point::Rederived => rederiving.build.waiting(&()),
+                Point::View => views
+                    .iter()
+                    .filter(|(seen, _)| access.is_some_and(|access| **seen == *access))
+                    .map(|(_, view)| view.build.waiting(&()))
+                    .sum(),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1806,12 +1989,33 @@ pub struct SupportStatistics {
 /// still in place (the epoch unchanged): a computation that outlives a change of the rules
 /// answers its own read by the rules it began with, and leaves the state of the new ones.
 #[derive(Debug, Clone, Default)]
-struct Generation {
-    rules: Option<RuleProgram>,
-    epoch: u64,
+pub(crate) struct Generation {
+    pub(crate) rules: Option<RuleProgram>,
+    pub(crate) epoch: u64,
     /// Whether rules were registered in this generation or any before it: clearing them
-    /// doesn't lower it ([`Supports::has_rules`]).
-    ever: bool,
+    /// doesn't lower it.
+    pub(crate) ever: bool,
+}
+
+impl Generation {
+    pub(crate) fn with_rules(self, rules: Option<RuleProgram>) -> Self {
+        Self {
+            ever: self.ever || rules.is_some(),
+            epoch: self.epoch + 1,
+            rules,
+        }
+    }
+
+    /// Whether this generation vouches for a stack recorded by `state`: with rules
+    /// registered, only where those rules made it; with none registered, only on a store
+    /// where no rules were ever registered (`!self.ever`, a library store). Once rules have
+    /// been registered, clearing them (`None`) vouches for nothing.
+    pub(crate) fn vouches_for(&self, state: &crate::ReasoningState, hide: bool) -> bool {
+        match &self.rules {
+            Some(rules) => state.made_by(rules, hide),
+            None => !self.ever,
+        }
+    }
 }
 
 /// Whether `snapshot`'s certificate was made with other rules than `generation`'s (they were
@@ -1819,7 +2023,8 @@ struct Generation {
 /// kept, its certificate gone: nothing vouches for it); `hide`: unnamed classes' memberships
 /// left out ([`Compilation::hide_unnamed_classes`]). No rules registered count as other rules
 /// here: a view of the inferences a reader's graphs support needs rules to be made at all, so
-/// that reader is refused while the store's label goes by its marker ([`Supports::vouches_for`]).
+/// that reader is refused, and after any registration clearing the rules also stops vouching
+/// for an existing reasoned stack ([`Generation::vouches_for`]).
 fn made_with_other_rules(generation: &Generation, snapshot: &Snapshot, hide: bool) -> bool {
     let rules = generation.rules.as_ref();
     match crate::service::Certificate::of(snapshot) {
@@ -1875,8 +2080,8 @@ impl State {
         {
             self.latest = Some((
                 snapshot.clone(),
-                Shared::new(OnceLock::new(), kept)?,
-                Shared::new(OnceLock::new(), kept)?,
+                Shared::new(Slot::default(), kept)?,
+                Shared::new(Slot::default(), kept)?,
                 ChargedVec::new(Arc::clone(kept)),
             ));
         }
@@ -1980,33 +2185,60 @@ impl Reading {
 
     /// `snapshot`, a committed revision, as this reader reads it. Refused while the rules in
     /// place aren't its certificate's, with a view or without one: a refusal only where a
-    /// graph is out of the reader's reach would tell it that one is.
+    /// graph is out of the reader's reach would tell it that one is. Its view refused for
+    /// memory is told as the server's query memory in use, and nothing more: the view is
+    /// built from every graph (its sets, the facts it adds), so which budget refused it,
+    /// the reading query's or the one all queries share, and that budget's limit, depend on
+    /// graphs it can't read. A refusal because the process's memory couldn't be read depends
+    /// on no graph, and is told as it is.
     pub(crate) fn committed(&self, snapshot: &Snapshot) -> Result<Snapshot, Unavailable> {
-        let generation = self.supports.state().generation.clone();
+        self.committed_told(snapshot, true)
+    }
+
+    /// [`Self::committed`], its view's memory refusal told as the class only where
+    /// `class_only`: a dataset's selector ([`Self::scoped`]) reads as a reader of some graphs
+    /// does, for whichever reader asked.
+    fn committed_told(
+        &self,
+        snapshot: &Snapshot,
+        class_only: bool,
+    ) -> Result<Snapshot, Unavailable> {
+        let generation = self.supports.generation_at(snapshot);
         if made_with_other_rules(&generation, snapshot, self.compilation.hide_unnamed_classes) {
             return Err(Unavailable::OtherProgram(self.compilation.replica));
         }
         match self.through_view(snapshot) {
-            true => self.supports.view(
-                snapshot,
-                &self.access,
-                self.compilation,
-                &self.memory,
-                self.cancellation.as_ref(),
-            ),
+            true => self
+                .supports
+                .view(
+                    snapshot,
+                    &self.access,
+                    self.compilation,
+                    &self.memory,
+                    self.cancellation.as_ref(),
+                )
+                .map_err(|unavailable| match unavailable {
+                    Unavailable::Memory(exceeded) if class_only && !exceeded.unread => {
+                        Unavailable::QueryMemoryInUse
+                    }
+                    unavailable => unavailable,
+                }),
             false => Ok(snapshot.clone()),
         }
     }
 
-    /// A dataset's view may use only a supported, certified closure.
+    /// A dataset's view may use only a supported, certified closure. Its memory refusal is
+    /// told as the class only to a reader of some graphs (`reader_of_some_graphs`), not to
+    /// a reader of every graph: the selector is the query's, not the reader's.
     pub(crate) fn scoped(
         &self,
         snapshot: &Snapshot,
         model: ReadModel,
+        reader_of_some_graphs: bool,
     ) -> crate::StoreResult<Snapshot> {
         use crate::{StoreError, service::Certificate};
         use nrese_sparql::QueryEvaluationError::ScopedInferenceUnavailable;
-        let generation = self.supports.state().generation.clone();
+        let generation = self.supports.generation_at(snapshot);
         let replica = self.compilation.replica;
         if !replica && Certificate::bare(snapshot, generation.rules.is_some()) {
             return Ok(snapshot.clone());
@@ -2034,7 +2266,7 @@ impl Reading {
         if generation.rules.is_none() {
             return Err(ScopedInferenceUnavailable("reasoner.mode").into());
         }
-        Ok(self.committed(snapshot)?)
+        Ok(self.committed_told(snapshot, reader_of_some_graphs)?)
     }
 
     /// What `tx` holds, its base and its pending changes, as this reader reads it: with
@@ -2060,8 +2292,9 @@ impl Reading {
             return Ok(tx.pending_snapshot_within(budget)?);
         }
         // A view made before isn't made again: the read's cancellation still stops it here.
+        // What the view adds to the pending snapshot is kept with it, on `budget`.
         let working = Work {
-            budget: Arc::new(self.memory.part()),
+            budget: Arc::clone(budget),
             cancellation: self.cancellation.clone(),
         };
         working.go_on()?;
@@ -2129,37 +2362,33 @@ impl Supports {
             counters: Counters::default(),
             in_use: std::sync::atomic::AtomicBool::default(),
             kept,
+            #[cfg(test)]
+            gate: gate::Gate::default(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn use_rules(&self, rules: Option<RuleProgram>) {
-        // Sets and views of other rules are stale, and so is what is being computed under
-        // them: the rules and their state change together.
-        let mut state = self.state();
-        let epoch = state.generation.epoch + 1;
-        let ever = state.generation.ever || rules.is_some();
-        *state = State::new(&self.kept, Generation { rules, epoch, ever });
+        self.set_generation(self.generation().with_rules(rules));
     }
 
-    /// Whether the store may vouch for the stack `state` records under the rules registered
-    /// here: they made it ([`crate::ReasoningState::made_by`]), or none are registered and its
-    /// label goes by its marker, naming the marker's rules. A reader of some graphs who sees
-    /// inferences is refused with none registered all the same ([`made_with_other_rules`]).
-    pub(crate) fn vouches_for(&self, state: &crate::ReasoningState, hide: bool) -> bool {
-        (self.state().generation.rules.as_ref()).is_none_or(|rules| state.made_by(rules, hide))
+    /// Switch the support caches to the generation the store has just published.
+    pub(crate) fn set_generation(&self, generation: Generation) {
+        *self.state() = State::new(&self.kept, generation);
     }
 
-    /// Whether rules were ever registered here ([`Self::use_rules`]): a reasoner maintains,
-    /// or maintained, the stack. Clearing the rules doesn't lower it; a store opened again
-    /// starts without it.
-    pub(crate) fn has_rules(&self) -> bool {
-        self.state().generation.ever
+    pub(crate) fn generation(&self) -> Generation {
+        self.state().generation.clone()
     }
 
-    /// How many times the rules were set ([`Self::use_rules`]): what a read decided under
-    /// them, a session's kept view included ([`crate::sessions`]), holds while it is the same.
-    pub(crate) fn epoch(&self) -> u64 {
-        self.state().generation.epoch
+    fn generation_at(&self, snapshot: &Snapshot) -> Generation {
+        crate::service::PublicationBasis::of(snapshot)
+            .map_or_else(Generation::default, |basis| basis.generation.clone())
+    }
+
+    /// The rules registered here ([`Self::use_rules`]), if any.
+    pub(crate) fn rules(&self) -> Option<RuleProgram> {
+        self.state().generation.rules.clone()
     }
 
     /// Whether readers used sets since the rules were set.
@@ -2195,10 +2424,12 @@ impl Supports {
                     budget: Arc::new(memory.part()),
                     cancellation: None,
                 };
-                let sets = cell.get_or_init(|| {
+                // A reader's build under way is joined, with no stop: it ends at that
+                // builder's drop, and one that named no end leaves this thread to build.
+                let sets = get_or_build(&cell, &|| false, || {
                     supports.compute(&snapshot, &generation, compilation, &working)
                 });
-                if let Err(error) = sets {
+                if let Some(Err(error)) = sets {
                     tracing::warn!(?error, "support graph sets not prepared");
                     supports.drop_failed(&snapshot, &cell, None, None);
                 }
@@ -2329,67 +2560,80 @@ impl Supports {
     ) -> Result<Snapshot, Unavailable> {
         let (cell, rederiving, view, generation) = {
             let mut state = self.state();
-            let generation = state.generation.clone();
+            let generation = self.generation_at(snapshot);
             // A view under other rules than its certificate's would show what they derive,
             // which a graph the reader can't read may decide: refused, nothing kept. Asked
             // again here, of the rules the view is made with.
             if made_with_other_rules(&generation, snapshot, compilation.hide_unnamed_classes) {
                 return Err(Unavailable::OtherProgram(compilation.replica));
             }
-            let (_, cell, rederiving, views) = state.latest_for(snapshot, &self.kept)?;
-            let view = match views.iter().find(|(seen, _)| **seen == **access) {
-                Some((_, view)) => view.clone(),
-                None => {
-                    if views.len() >= VIEWS {
-                        without_first(views);
+            if generation.epoch != state.generation.epoch {
+                // During registration, or on a held version, the cache tracks other rules.
+                // Compute with the publication's rules and keep the cells only for this read.
+                (
+                    Shared::new(Slot::default(), &self.kept)?,
+                    Shared::new(Slot::default(), &self.kept)?,
+                    Shared::new(Slot::default(), &self.kept)?,
+                    generation,
+                )
+            } else {
+                let (_, cell, rederiving, views) = state.latest_for(snapshot, &self.kept)?;
+                let view = match views.iter().find(|(seen, _)| **seen == **access) {
+                    Some((_, view)) => view.clone(),
+                    None => {
+                        if views.len() >= VIEWS {
+                            without_first(views);
+                        }
+                        let view = Shared::new(Slot::default(), &self.kept)?;
+                        views.push((Arc::clone(access), view.clone()))?;
+                        view
                     }
-                    let view = Shared::new(OnceLock::new(), &self.kept)?;
-                    views.push((Arc::clone(access), view.clone()))?;
-                    view
-                }
-            };
-            (cell.clone(), rederiving.clone(), view, generation)
+                };
+                (cell.clone(), rederiving.clone(), view, generation)
+            }
         };
         let working = Work {
             budget: Arc::new(memory.part()),
             cancellation: cancellation.cloned(),
         };
-        let made = view
-            .get_or_init(|| match access.inferred_by_support {
-                true => {
-                    let sets = cell
-                        .get_or_init(|| self.compute(snapshot, &generation, compilation, &working));
-                    // The cell's sets were computed under its state's rules, `generation`'s:
-                    // the closure deciding what they leave open is by the same rules.
-                    match (sets, &generation.rules) {
-                        (Ok(Some(sets)), Some(rules)) => {
-                            let within =
-                                || self.within(snapshot, access, rules, compilation, &working);
-                            self.build_view(
-                                snapshot,
-                                access,
-                                sets,
-                                within,
-                                generation.epoch,
-                                &working,
-                            )
-                        }
-                        // No sets (compact equality, or no rules): not the reader's closure.
-                        (Ok(_), _) => Ok(snapshot.with_inferred_only(&[], false, &self.kept)?),
-                        (Err(unavailable), _) => Err(*unavailable),
+        // A build this read waits for, another reader's or the background's, is left at this
+        // read's cancellation: it goes on, and keeps what it makes.
+        let stop = || working.cancelled();
+        let made = get_or_build(&view, &stop, || match access.inferred_by_support {
+            true => {
+                let Some(sets) = get_or_build(&cell, &stop, || {
+                    self.compute(snapshot, &generation, compilation, &working)
+                }) else {
+                    return Err(Unavailable::Cancelled);
+                };
+                // The cell's sets were computed under its state's rules, `generation`'s:
+                // the closure deciding what they leave open is by the same rules.
+                match (&sets, &generation.rules) {
+                    (Ok(Some(sets)), Some(rules)) => {
+                        let within = || self.within(snapshot, access, rules, compilation, &working);
+                        self.build_view(snapshot, access, sets, within, generation.epoch, &working)
                     }
+                    // No sets (compact equality, or no rules): not the reader's closure.
+                    (Ok(_), _) => Ok(snapshot.with_inferred_only(&[], false, &self.kept)?),
+                    (Err(unavailable), _) => Err(*unavailable),
                 }
-                false => {
-                    let found = rederiving.get_or_init(|| {
-                        self.compute_rederived(snapshot, &generation, compilation, &working)
-                    });
-                    match found {
-                        Ok(found) => self.visible_view(snapshot, access, found, &working),
-                        Err(unavailable) => Err(*unavailable),
-                    }
+            }
+            false => {
+                let Some(found) = get_or_build(&rederiving, &stop, || {
+                    self.compute_rederived(snapshot, &generation, compilation, &working)
+                }) else {
+                    return Err(Unavailable::Cancelled);
+                };
+                match &found {
+                    Ok(found) => self.visible_view(snapshot, access, found, &working),
+                    Err(unavailable) => Err(*unavailable),
                 }
-            })
-            .clone();
+            }
+        });
+        let Some(made) = made else {
+            // Left another reader's build of this view: it goes on, so nothing is forgotten.
+            return Err(Unavailable::Cancelled);
+        };
         if made.is_err() {
             self.drop_failed(snapshot, &cell, Some(&rederiving), Some(&view));
         }
@@ -2452,6 +2696,8 @@ impl Supports {
         compilation: Compilation,
         working: &Work,
     ) -> Result<Shared<Rederived>, Unavailable> {
+        #[cfg(test)]
+        self.gate.at(gate::Point::Rederived);
         let Some(rules) = &generation.rules else {
             return Ok(Shared::new(Rederived::empty(&self.kept), &self.kept)?);
         };
@@ -2459,7 +2705,9 @@ impl Supports {
             return Ok(Shared::new(Rederived::empty(&self.kept), &self.kept)?);
         }
         let program = self.program(rules, snapshot, compilation)?;
-        let ground = program.ground_program(snapshot);
+        let ground = grounded(&program, snapshot, working)?;
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::SupportGrounding, 1);
         let schema = ground.schema_premises();
         let mut axioms: Kept<Triple> =
             ChargedVec::with_capacity(Arc::clone(&self.kept), program.axioms().len())?;
@@ -2664,7 +2912,8 @@ impl Supports {
         if !seen.same_version(snapshot) {
             return;
         }
-        if let Some(view) = view {
+        // A view's slot whose computation failed; one under way, another reader's, stays.
+        if let Some(view) = view.filter(|view| matches!(view.get(), Some(Err(_)))) {
             views.retain(|(_, kept)| !kept.ptr_eq(view));
         }
         let failed = (latest.ptr_eq(cell) && matches!(cell.get(), Some(Err(_))))
@@ -2694,6 +2943,8 @@ impl Supports {
         epoch: u64,
         working: &Work,
     ) -> Result<Snapshot, Unavailable> {
+        #[cfg(test)]
+        self.gate.at(gate::Point::View);
         working.go_on()?;
         let started = std::time::Instant::now();
         let earlier = {
@@ -2800,11 +3051,7 @@ impl Supports {
             })
         })
         .hiding_unnamed_classes(compilation.hide_unnamed_classes)
-        .map_err(|interrupted| match interrupted.memory {
-            Some(nrese_exec::memory::MemoryStopCause::OverLimit) => Unavailable::ProcessMemory,
-            Some(nrese_exec::memory::MemoryStopCause::Unread) => Unavailable::MemoryUnreadable,
-            None => Unavailable::Cancelled,
-        })
+        .map_err(|interrupted| stopped_by(interrupted.memory))
         .map(|program| program.by_representatives(compilation.by_representatives))
     }
 
@@ -2847,7 +3094,9 @@ impl Supports {
             }
             Ok(found)
         };
-        let ground = program.ground_program(snapshot);
+        let ground = grounded(&program, snapshot, working)?;
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::SupportGrounding, 1);
         let following = Following::new(working);
         let limits = Limits {
             watch: &|bytes| following.watch(bytes),
@@ -2874,6 +3123,8 @@ impl Supports {
         compilation: Compilation,
         working: &Work,
     ) -> Result<Option<Shared<SupportSets>>, Unavailable> {
+        #[cfg(test)]
+        self.gate.at(gate::Point::Sets);
         let Some(rules) = &generation.rules else {
             return Ok(None);
         };

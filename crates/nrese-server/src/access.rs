@@ -93,6 +93,9 @@ impl From<AccessError> for ApiError {
             AccessError::Throttled(message) => ApiError::too_many_requests(message),
             AccessError::Busy(message) => ApiError::busy(message),
             AccessError::Store(message) => ApiError::internal(message),
+            AccessError::MemoryLimit(exceeded) => {
+                crate::http::refused_or(exceeded.into(), ApiError::internal)
+            }
         }
     }
 }

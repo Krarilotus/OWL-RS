@@ -21,6 +21,10 @@ sys.path.insert(0, str(ROOT / "benches/fast"))
 import fast  # noqa: E402
 import release_gate as rg  # noqa: E402
 
+READS = ("benches/datasets.toml", "benches/fast/compete.py", "benches/fast/fast.py",
+         "benches/fast/release_gate.py", "benches/hosts.toml", "benches/reasoning/dl/canonical.py",
+         "benches/suite/suitekit/*")
+
 E = "http://example.org/"
 THING, NOTHING = "http://www.w3.org/2002/07/owl#Thing", "http://www.w3.org/2002/07/owl#Nothing"
 CASE = dict(name="ep", data="none", metric="whole_ms", cap_gb=2, tool="endpoint-classify", phases=["request"],
@@ -29,7 +33,8 @@ CASE = dict(name="ep", data="none", metric="whole_ms", cap_gb=2, tool="endpoint-
 REFERENCE = "\n".join(sorted([f"= {THING} {THING}", f"= {NOTHING} {NOTHING}", f"= {E}A {E}A", f"= {E}B {E}B",
                               f"< {E}A {E}B", f"< {E}B {THING}"])) + "\n"
 # engine-v2's answer to el-classify-irregular under `dl.outside_profile = dl-part`, in its fields.
-REFUSED = {"engine": "tableau", "complete": False, "incomplete": ["axioms left out: an irregular role hierarchy"],
+REFUSED = {"engine": "tableau", "complete": False,
+           "incomplete": ["axioms left out: a role automaton the engine could not build"],
            "consistent": None, "subsumptions": [[f"{E}A", f"{E}B"]], "unsatisfiable": [], "equivalent_to_thing": []}
 
 

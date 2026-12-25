@@ -27,11 +27,19 @@ const CHUNK: usize = 1 << 16;
 const BLOCK_ROWS: usize = 4096;
 /// Blocks serialised in parallel before they are written, per thread.
 const BLOCKS_PER_THREAD: usize = 4;
+/// Row count up to which the output buffer is sized to the table rather than `CHUNK + 4096`.
+const SMALL_BUFFER_ROWS: usize = 64;
+/// Cell count up to which rows are written directly without allocating a per-block `IdMap`.
+const SMALL_UNCACHED_CELLS: usize = 32;
+/// Maximum number of variables whose JSON object keys fit inline on the stack.
+const INLINE_KEY_VARS: usize = 16;
+/// Stack byte budget for packed JSON object keys (`"var":`).
+const INLINE_KEY_BYTES: usize = 256;
 
 /// Writes `s` as a JSON string, escaped as `json-event-parser` does: `\` and `"`, and
 /// control characters as `\b \f \n \r \t` or `\u00xx`; everything else verbatim.
-fn escaped(s: &str, out: &mut Vec<u8>) {
-    out.push(b'"');
+fn write_escaped<E>(s: &str, mut write: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    write(b"\"")?;
     let bytes = s.as_bytes();
     let mut start = 0;
     for (i, &b) in bytes.iter().enumerate() {
@@ -44,27 +52,114 @@ fn escaped(s: &str, out: &mut Vec<u8>) {
             b'\r' => b"\\r",
             b'\t' => b"\\t",
             0..=0x1F => {
-                out.extend_from_slice(&bytes[start..i]);
+                write(&bytes[start..i])?;
                 const HEX: &[u8; 16] = b"0123456789abcdef";
-                out.extend_from_slice(&[
+                write(&[
                     b'\\',
                     b'u',
                     b'0',
                     b'0',
                     HEX[(b >> 4) as usize],
                     HEX[(b & 15) as usize],
-                ]);
+                ])?;
                 start = i + 1;
                 continue;
             }
             _ => continue,
         };
-        out.extend_from_slice(&bytes[start..i]);
-        out.extend_from_slice(escape);
+        write(&bytes[start..i])?;
+        write(escape)?;
         start = i + 1;
     }
-    out.extend_from_slice(&bytes[start..]);
-    out.push(b'"');
+    write(&bytes[start..])?;
+    write(b"\"")
+}
+
+/// Appends `s` as an escaped JSON string to `out`.
+fn escaped(s: &str, out: &mut Vec<u8>) {
+    let _ = write_escaped::<std::convert::Infallible>(s, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    });
+}
+
+/// Formatted JSON object keys (`"var":`), packed on the stack for typical projections.
+// Kept unboxed on the stack for one `DirectResults::write` call (296 bytes total; 288-byte
+// `Inline` vs 48-byte `Heap`) so small JSON queries avoid a heap allocation.
+#[allow(clippy::large_enum_variant)]
+enum JsonKeys {
+    Empty,
+    Inline {
+        bytes: [u8; INLINE_KEY_BYTES],
+        ends: [u16; INLINE_KEY_VARS],
+    },
+    Heap {
+        bytes: Vec<u8>,
+        ends: Vec<usize>,
+    },
+}
+
+impl JsonKeys {
+    fn build(vars: &[Variable]) -> Self {
+        if vars.is_empty() {
+            return Self::Empty;
+        }
+        if vars.len() <= INLINE_KEY_VARS {
+            let mut bytes = [0u8; INLINE_KEY_BYTES];
+            let mut ends = [0u16; INLINE_KEY_VARS];
+            let mut pos = 0usize;
+            let mut fits = true;
+            for (i, v) in vars.iter().enumerate() {
+                let ok = write_escaped(v.as_str(), |chunk| {
+                    let next = pos.checked_add(chunk.len()).ok_or(())?;
+                    if next > INLINE_KEY_BYTES {
+                        return Err(());
+                    }
+                    bytes[pos..next].copy_from_slice(chunk);
+                    pos = next;
+                    Ok(())
+                })
+                .is_ok();
+                if !ok || pos >= INLINE_KEY_BYTES {
+                    fits = false;
+                    break;
+                }
+                bytes[pos] = b':';
+                pos += 1;
+                ends[i] = pos as u16;
+            }
+            if fits {
+                return Self::Inline { bytes, ends };
+            }
+        }
+        let mut bytes = Vec::with_capacity(vars.len().saturating_mul(12));
+        let mut ends = Vec::with_capacity(vars.len());
+        for v in vars {
+            escaped(v.as_str(), &mut bytes);
+            bytes.push(b':');
+            ends.push(bytes.len());
+        }
+        Self::Heap { bytes, ends }
+    }
+
+    #[inline]
+    fn key(&self, column: usize) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { bytes, ends } => {
+                let start = if column == 0 {
+                    0
+                } else {
+                    ends[column - 1] as usize
+                };
+                &bytes[start..ends[column] as usize]
+            }
+            Self::Heap { bytes, ends } => {
+                let start = if column == 0 { 0 } else { ends[column - 1] };
+                &bytes[start..ends[column]]
+            }
+        }
+    }
 }
 
 /// The results formats written directly.
@@ -142,12 +237,51 @@ impl DirectResults<'_> {
         }
     }
 
-    /// Appends the rows `rows` of `table` (`keys`: each column's JSON object key).
+    /// Appends the rows `rows` of `table` (`keys`: each column's JSON object key when
+    /// `self.format == ResultsFormat::Json`).
     fn rows(
         &self,
         table: &IdTable,
         rows: std::ops::Range<usize>,
-        keys: &[Vec<u8>],
+        width: usize,
+        keys: &JsonKeys,
+        buffer: &mut Vec<u8>,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        if width == 0 {
+            let json = self.format == ResultsFormat::Json;
+            let end_of_row: &[u8] = match self.format {
+                ResultsFormat::Json => b"}",
+                ResultsFormat::Tsv => b"\n",
+                ResultsFormat::Csv => b"\r\n",
+            };
+            for row in rows {
+                if json {
+                    if row > 0 {
+                        buffer.push(b',');
+                    }
+                    buffer.push(b'{');
+                }
+                buffer.extend_from_slice(end_of_row);
+            }
+            return;
+        }
+        if rows.len().saturating_mul(width) > SMALL_UNCACHED_CELLS {
+            self.write_rows::<true>(table, rows, width, keys, buffer);
+        } else {
+            self.write_rows::<false>(table, rows, width, keys, buffer);
+        }
+    }
+
+    #[inline(always)]
+    fn write_rows<const CACHED: bool>(
+        &self,
+        table: &IdTable,
+        rows: std::ops::Range<usize>,
+        width: usize,
+        keys: &JsonKeys,
         buffer: &mut Vec<u8>,
     ) {
         let json = self.format == ResultsFormat::Json;
@@ -156,8 +290,8 @@ impl DirectResults<'_> {
             ResultsFormat::Tsv => (b'\t', b"\n"),
             ResultsFormat::Csv => (b',', b"\r\n"),
         };
-        // Each distinct id's bytes, written once: where they lie in `buffer`, which only grows
-        // while this cache lives.
+        // Each distinct id's bytes, written once when `CACHED`: where they lie in `buffer`,
+        // which only grows while this cache lives.
         let mut cache: IdMap<(u32, u32)> = IdMap::default();
         self.snapshot.with_views(|view| {
             for row in rows {
@@ -168,7 +302,7 @@ impl DirectResults<'_> {
                     buffer.push(b'{');
                 }
                 let mut first = true;
-                for (column, key) in keys.iter().enumerate() {
+                for column in 0..width {
                     let id = table.get(row, column);
                     if json {
                         // Unbound variables are left out of the binding object.
@@ -186,18 +320,24 @@ impl DirectResults<'_> {
                     if id == UNDEF {
                         continue;
                     }
-                    buffer.extend_from_slice(key);
-                    if let Some(&(start, end)) = cache.get(&id) {
-                        buffer.extend_from_within(start as usize..end as usize);
-                    } else {
-                        let start = buffer.len();
-                        self.id(id, view, buffer);
-                        if cache.len() < CACHE_ENTRIES
-                            && let (Ok(start), Ok(end)) =
-                                (u32::try_from(start), u32::try_from(buffer.len()))
-                        {
-                            cache.insert(id, (start, end));
+                    if json {
+                        buffer.extend_from_slice(keys.key(column));
+                    }
+                    if CACHED {
+                        if let Some(&(start, end)) = cache.get(&id) {
+                            buffer.extend_from_within(start as usize..end as usize);
+                        } else {
+                            let start = buffer.len();
+                            self.id(id, view, buffer);
+                            if cache.len() < CACHE_ENTRIES
+                                && let (Ok(start), Ok(end)) =
+                                    (u32::try_from(start), u32::try_from(buffer.len()))
+                            {
+                                cache.insert(id, (start, end));
+                            }
                         }
+                    } else {
+                        self.id(id, view, buffer);
                     }
                 }
                 buffer.extend_from_slice(end_of_row);
@@ -215,7 +355,17 @@ impl DirectResults<'_> {
         alive: &dyn Fn() -> std::io::Result<()>,
         workers: &nrese_exec::workers::Workers,
     ) -> std::io::Result<()> {
-        let mut buffer: Vec<u8> = Vec::with_capacity(CHUNK + 4096);
+        let rows = table.len();
+        let initial_cap = if rows <= SMALL_BUFFER_ROWS {
+            let cells = rows.saturating_mul(vars.len().max(1));
+            256usize
+                .saturating_add(vars.len().saturating_mul(16))
+                .saturating_add(cells.saturating_mul(128))
+                .min(CHUNK + 4096)
+        } else {
+            CHUNK + 4096
+        };
+        let mut buffer: Vec<u8> = Vec::with_capacity(initial_cap);
         let json = self.format == ResultsFormat::Json;
         let (separator, end_of_row): (u8, &[u8]) = match self.format {
             ResultsFormat::Json => (b',', b"}"),
@@ -251,45 +401,39 @@ impl DirectResults<'_> {
                 buffer.extend_from_slice(end_of_row);
             }
         }
-        // JSON object keys per variable, formatted once.
-        let keys: Vec<Vec<u8>> = vars
-            .iter()
-            .map(|v| {
-                let mut key = Vec::new();
-                if json {
-                    escaped(v.as_str(), &mut key);
-                    key.push(b':');
-                }
-                key
-            })
-            .collect();
-        let rows = table.len();
         let blocks = rows.div_ceil(BLOCK_ROWS);
         let block = |b: usize| b * BLOCK_ROWS..((b + 1) * BLOCK_ROWS).min(rows);
-        if blocks <= 1 {
-            self.rows(table, 0..rows, &keys, &mut buffer);
-        } else {
-            // A window of blocks serialised in parallel, then written in order. A
-            // cancelled query stops within one chunk of output (and one window of work).
-            let window = workers.width() * BLOCKS_PER_THREAD;
-            for start in (0..blocks).step_by(window) {
-                alive()?;
-                let parts = workers.map_range(start..(start + window).min(blocks), |b| {
-                    let mut part = Vec::with_capacity(CHUNK);
-                    self.rows(table, block(b), &keys, &mut part);
-                    part
-                });
-                for part in parts {
-                    let mut rest = part.as_slice();
-                    while !rest.is_empty() {
-                        let (now, later) =
-                            rest.split_at(CHUNK.saturating_sub(buffer.len()).min(rest.len()));
-                        buffer.extend_from_slice(now);
-                        rest = later;
-                        if buffer.len() >= CHUNK {
-                            alive()?;
-                            out.write_all(&buffer)?;
-                            buffer.clear();
+        if rows > 0 {
+            let keys = if json {
+                JsonKeys::build(vars)
+            } else {
+                JsonKeys::Empty
+            };
+            if blocks <= 1 {
+                self.rows(table, 0..rows, vars.len(), &keys, &mut buffer);
+            } else {
+                // A window of blocks serialised in parallel, then written in order. A
+                // cancelled query stops within one chunk of output (and one window of work).
+                let window = workers.width() * BLOCKS_PER_THREAD;
+                for start in (0..blocks).step_by(window) {
+                    alive()?;
+                    let parts = workers.map_range(start..(start + window).min(blocks), |b| {
+                        let mut part = Vec::with_capacity(CHUNK);
+                        self.rows(table, block(b), vars.len(), &keys, &mut part);
+                        part
+                    });
+                    for part in parts {
+                        let mut rest = part.as_slice();
+                        while !rest.is_empty() {
+                            let (now, later) =
+                                rest.split_at(CHUNK.saturating_sub(buffer.len()).min(rest.len()));
+                            buffer.extend_from_slice(now);
+                            rest = later;
+                            if buffer.len() >= CHUNK {
+                                alive()?;
+                                out.write_all(&buffer)?;
+                                buffer.clear();
+                            }
                         }
                     }
                 }
@@ -556,5 +700,217 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "\"a\\\"b\\\\c\\nd\\te\\u0001f\\u001fé/ü\u{7f}\""
         );
+    }
+
+    #[test]
+    fn small_and_boundary_results_match_the_results_serialiser() {
+        use nrese_rdf::vocab::xsd;
+        use nrese_rdf::{BaseDirection, BlankNode, GraphName, Literal, NamedNode, Quad, Triple};
+        use nrese_sparql_results::QueryResultsSerializer;
+
+        let iri = |s: &str| NamedNode::new_unchecked(format!("http://example.com/{s}"));
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        let terms: Vec<Term> = vec![
+            iri("a").into(),
+            iri("b\"q").into(),
+            BlankNode::new_unchecked("b0").into(),
+            Literal::new_simple_literal("v \"\\\t\n,é").into(),
+            Literal::new_language_tagged_literal_unchecked("hello", "en-gb").into(),
+            Literal::new_directional_language_tagged_literal_unchecked(
+                "rtl",
+                "ar",
+                BaseDirection::Rtl,
+            )
+            .into(),
+            Literal::new_directional_language_tagged_literal_unchecked(
+                "ltr",
+                "en",
+                BaseDirection::Ltr,
+            )
+            .into(),
+            Literal::new_typed_literal("custom", iri("dt")).into(),
+            Triple::new(
+                iri("s"),
+                iri("p"),
+                Literal::new_typed_literal("42", xsd::INTEGER),
+            )
+            .into(),
+            Literal::new_typed_literal("42", xsd::INTEGER).into(),
+            Literal::new_typed_literal("+7", xsd::INTEGER).into(),
+        ];
+        for term in &terms {
+            let quad = Quad::new(iri("s"), iri("o"), term.clone(), GraphName::DefaultGraph);
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let ids: Vec<u64> = terms
+            .iter()
+            .map(|t| snapshot.lookup(t.as_ref()).unwrap().raw())
+            .collect();
+        let computed: Vec<Term> = vec![
+            Literal::new_simple_literal("computed \"0\"\n").into(),
+            iri("computed-iri").into(),
+        ];
+        let mut pool = ids;
+        pool.push(nrese_exec::computed_id(0));
+        pool.push(nrese_exec::computed_id(1));
+        pool.push(UNDEF);
+
+        let var_sets: Vec<Vec<Variable>> = vec![
+            vec![],
+            vec![Variable::new_unchecked("a")],
+            vec![Variable::new_unchecked("a"), Variable::new_unchecked("b")],
+            (0..=INLINE_KEY_VARS + 1)
+                .map(|i| Variable::new_unchecked(format!("v{i}")))
+                .collect(),
+            (0..4)
+                .map(|i| Variable::new_unchecked(format!("long_var_{i}_{}", "x".repeat(72))))
+                .collect(),
+        ];
+        assert!(matches!(JsonKeys::build(&var_sets[0]), JsonKeys::Empty));
+        assert!(matches!(
+            JsonKeys::build(&var_sets[1]),
+            JsonKeys::Inline { .. }
+        ));
+        assert!(matches!(
+            JsonKeys::build(&var_sets[2]),
+            JsonKeys::Inline { .. }
+        ));
+        assert!(matches!(
+            JsonKeys::build(&var_sets[3]),
+            JsonKeys::Heap { .. }
+        ));
+        assert!(matches!(
+            JsonKeys::build(&var_sets[4]),
+            JsonKeys::Heap { .. }
+        ));
+
+        let workers = nrese_exec::workers::Workers::current();
+        for vars in &var_sets {
+            let width = vars.len();
+            for row_count in [0, 1, 4, 9, 13, 16, 17, 32, 33, 64, 65] {
+                let rows: Vec<Vec<u64>> = (0..row_count)
+                    .map(|r| {
+                        (0..width)
+                            .map(|c| {
+                                // Mix repeated ids (column 0) and cycling across all term kinds.
+                                if c == 0 && r % 3 != 0 {
+                                    pool[0]
+                                } else {
+                                    pool[(r * 7 + c * 3) % pool.len()]
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let table = IdTable::from_rows(width, rows.iter().map(Vec::as_slice));
+                for format in [ResultsFormat::Json, ResultsFormat::Tsv, ResultsFormat::Csv] {
+                    for version in [None, Some("1.2")] {
+                        let mut direct = Vec::new();
+                        DirectResults {
+                            snapshot: &snapshot,
+                            computed: &computed,
+                            format,
+                            version,
+                        }
+                        .write(vars, &table, &mut direct, &|| Ok(()), &workers)
+                        .unwrap();
+
+                        let mut expected = Vec::new();
+                        let serializer =
+                            QueryResultsSerializer::from_format(format.results_format());
+                        let serializer = match version {
+                            Some(v) => serializer.with_version(v),
+                            None => serializer,
+                        };
+                        let mut writer = serializer
+                            .serialize_solutions_to_writer(&mut expected, vars.clone())
+                            .unwrap();
+                        for row in &rows {
+                            let decoded: Vec<Option<Term>> = row
+                                .iter()
+                                .map(|&id| match computed_index(id) {
+                                    _ if id == UNDEF => None,
+                                    Some(index) => Some(computed[index as usize].clone()),
+                                    None => snapshot.decode(TermId::from_raw(id)),
+                                })
+                                .collect();
+                            let row: Vec<Option<TermRef<'_>>> = decoded
+                                .iter()
+                                .map(|t| t.as_ref().map(Term::as_ref))
+                                .collect();
+                            writer.serialize_row(&row).unwrap();
+                        }
+                        writer.finish().unwrap();
+                        assert!(
+                            direct == expected,
+                            "width={width}, rows={row_count}, format={format:?}, version={version:?}: first difference at byte {:?}",
+                            direct.iter().zip(&expected).position(|(a, b)| a != b)
+                        );
+                    }
+                }
+            }
+        }
+
+        // Parallel-block boundary: BLOCK_ROWS + 1 rows (full cached block + 1-row uncached tail)
+        // and failing-writer error propagation across formats.
+        let one_var = vec![Variable::new_unchecked("a")];
+        let boundary_rows: Vec<Vec<u64>> = (0..=BLOCK_ROWS)
+            .map(|r| vec![pool[r % pool.len()]])
+            .collect();
+        let boundary_table = IdTable::from_rows(1, boundary_rows.iter().map(Vec::as_slice));
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for format in [ResultsFormat::Json, ResultsFormat::Tsv, ResultsFormat::Csv] {
+            let output = DirectResults {
+                snapshot: &snapshot,
+                computed: &computed,
+                format,
+                version: None,
+            };
+            let mut direct = Vec::new();
+            output
+                .write(&one_var, &boundary_table, &mut direct, &|| Ok(()), &workers)
+                .unwrap();
+            let mut expected = Vec::new();
+            let mut writer = QueryResultsSerializer::from_format(format.results_format())
+                .serialize_solutions_to_writer(&mut expected, one_var.clone())
+                .unwrap();
+            for row in &boundary_rows {
+                let decoded = match computed_index(row[0]) {
+                    _ if row[0] == UNDEF => None,
+                    Some(index) => Some(computed[index as usize].clone()),
+                    None => snapshot.decode(TermId::from_raw(row[0])),
+                };
+                writer
+                    .serialize_row(&[decoded.as_ref().map(Term::as_ref)])
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            assert_eq!(direct, expected, "BLOCK_ROWS + 1 mismatch for {format:?}");
+
+            let err = output
+                .write(
+                    &one_var,
+                    &boundary_table,
+                    &mut FailingWriter,
+                    &|| Ok(()),
+                    &workers,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        }
     }
 }

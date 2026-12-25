@@ -49,6 +49,9 @@ use std::collections::{HashMap, HashSet};
 use nrese_owl::{Axiom, BodyAtom, ClassExpr, ExprId, HeadAtom, ObjProp, Ontology, Term, Var};
 use nrese_xsd::owl::{Datatype, Value};
 
+use nrese_exec::Held;
+
+use crate::memory::{EXHAUSTED, Scratch};
 use crate::tableau;
 use crate::tableau::budget::{memory_share, workers};
 
@@ -73,12 +76,14 @@ pub struct Islands {
     pub sizes: Vec<usize>,
     /// Role assertions replaced by their two existentials.
     pub split_edges: usize,
-    pub batches: Vec<Ontology>,
+    /// Held with the request's charge for their axioms, from their first allocation until
+    /// they are freed.
+    pub batches: Held<Vec<Ontology>, Scratch>,
 }
 
 /// The ABox of `ontology` in islands, or why it is decided whole.
 pub fn split(ontology: &Ontology) -> Split {
-    split_into(ontology, BATCH, None)
+    split_into(ontology, BATCH, None, &tableau::Config::default())
 }
 
 /// The batch size for `config`: [`BATCH`] assertions, at most a quarter of its node budget.
@@ -89,14 +94,21 @@ fn batch_for(config: &tableau::Config) -> usize {
 }
 
 /// [`split`] with batches of about `batch` assertions; `touched`: only the islands with
-/// one of these individuals.
-fn split_into(ontology: &Ontology, batch: usize, touched: Option<&HashSet<Term>>) -> Split {
+/// one of these individuals. The batches are charged to `config`'s envelope as they grow,
+/// and the split stops with its run: the whole ABox, [`EXHAUSTED`] or the stop then its
+/// reason.
+fn split_into(
+    ontology: &Ontology,
+    batch: usize,
+    touched: Option<&HashSet<Term>>,
+    config: &tableau::Config,
+) -> Split {
     // What the tableau decides: a negative assertion over a non-simple property is a
     // universal there (`tableau::prepared`), which reads the edges the property's chains
     // compose, so the analysis must see it too.
     let prepared = tableau::prepared(ontology);
     let ontology = prepared.as_ref();
-    let (roles, keys) = match unsplittable(ontology) {
+    let (roles, keys) = match unsplittable(ontology, config) {
         Ok(analysis) => analysis,
         Err(why) => return Split::Whole(why),
     };
@@ -147,7 +159,7 @@ fn split_into(ontology: &Ontology, batch: usize, touched: Option<&HashSet<Term>>
             }
         }
     }
-    parts.islands(ontology, &roles, batch, touched)
+    parts.islands(ontology, &roles, batch, touched, config)
 }
 
 /// Whether `ontology` is consistent: the whole ABox first, and island by island
@@ -164,7 +176,7 @@ pub fn consistency(ontology: &Ontology, config: &tableau::Config) -> tableau::Ou
     if let Some(why) = config.stopped() {
         return tableau::Outcome::stopped(why);
     }
-    match split_into(ontology, batch_for(config), None) {
+    match split_into(ontology, batch_for(config), None, config) {
         Split::Whole(_) => whole,
         Split::Islands(islands) => match decide(&islands, config, tableau::consistency) {
             Some(outcome)
@@ -189,7 +201,7 @@ pub fn by_islands(ontology: &Ontology, config: &tableau::Config) -> tableau::Out
     if let Some(why) = config.stopped() {
         return tableau::Outcome::stopped(why);
     }
-    match split_into(ontology, batch_for(config), None) {
+    match split_into(ontology, batch_for(config), None, config) {
         Split::Whole(_) => tableau::consistency(ontology, config),
         Split::Islands(islands) => decide(&islands, config, tableau::consistency)
             .unwrap_or_else(|| tableau::consistency(ontology, config)),
@@ -209,7 +221,7 @@ pub fn after_assertions(
     if let Some(why) = config.stopped() {
         return Some(tableau::Outcome::stopped(why));
     }
-    match split_into(ontology, batch_for(config), Some(touched)) {
+    match split_into(ontology, batch_for(config), Some(touched), config) {
         Split::Whole(_) => None,
         Split::Islands(islands) => Some(
             decide(&islands, config, tableau::consistency).unwrap_or_else(|| tableau::Outcome {
@@ -232,18 +244,6 @@ fn decide(
 ) -> Option<tableau::Outcome> {
     if islands.batches.is_empty() {
         return None;
-    }
-    // The batches are the request's compilation scratch while they are decided.
-    let mut scratch = crate::memory::Scratch::new(config.memory.as_ref());
-    let bytes = || {
-        islands
-            .batches
-            .iter()
-            .map(crate::memory::ontology_bytes)
-            .sum()
-    };
-    if scratch.charge(bytes).is_err() {
-        return Some(tableau::Outcome::stopped(crate::memory::EXHAUSTED));
     }
     // An island has at most two portfolio variants. With fewer islands than workers,
     // retain their useful nested race; otherwise give each concurrent island one slot.
@@ -276,8 +276,17 @@ fn decide(
 /// The roles whose assertions carry information between their individuals (the module
 /// docs) and the keys' data properties each data property's values are values of
 /// ([`key_data`]), or why the ABox can't split at all.
-fn unsplittable(ontology: &Ontology) -> Result<(HashSet<Term>, KeyData), String> {
-    let normalised = nrese_owl::normalise(&analysed(ontology));
+fn unsplittable(
+    ontology: &Ontology,
+    config: &tableau::Config,
+) -> Result<(HashSet<Term>, KeyData), String> {
+    // The analysed TBox's normalisation, polled by the run's stop.
+    let stop = || config.stopped().is_some();
+    let stopped = |_| config.stopped().unwrap_or(EXHAUSTED).to_owned();
+    let mut poll = nrese_owl::Poll::new(&stop).map_err(stopped)?;
+    let normalised =
+        nrese_owl::normalise_within(&analysed(ontology), Default::default(), &mut poll)
+            .map_err(stopped)?;
     let top = ontology.builtin.top_object;
     let mut out: HashSet<Term> = HashSet::new();
     // `sub → sup`: a role inclusion (an atom over the same pair in the head).
@@ -598,6 +607,7 @@ impl Parts {
         roles: &HashSet<Term>,
         batch: usize,
         touched: Option<&HashSet<Term>>,
+        config: &tableau::Config,
     ) -> Split {
         let n = self.parent.len();
         let roots: Vec<usize> = (0..n).map(|i| self.find(i)).collect();
@@ -670,11 +680,14 @@ impl Parts {
             .filter(|i| kept.as_ref().is_none_or(|k| k.contains(i)))
             .collect();
         order.sort_by_key(|&i| std::cmp::Reverse(per[i].len()));
-        let mut batches = Vec::new();
         let mut current: Vec<Axiom> = Vec::new();
-        let flush = |current: &mut Vec<Axiom>, batches: &mut Vec<Ontology>| {
+        // A batch: each growth of its axioms charged first, to the batches' own scratch.
+        let flush = |current: &mut Vec<Axiom>,
+                     batches: &mut Vec<Ontology>,
+                     meter: &mut Scratch|
+         -> Result<(), nrese_exec::BudgetExceeded> {
             if current.is_empty() {
-                return;
+                return Ok(());
             }
             let mut o = base.clone();
             let mut all: Vec<(Axiom, Vec<nrese_owl::Source>)> = tbox.clone();
@@ -682,18 +695,26 @@ impl Parts {
             all.sort_by(|a, b| a.0.cmp(&b.0));
             all.dedup_by(|a, b| a.0 == b.0);
             for (a, s) in all {
-                o.axioms.push(a);
+                nrese_exec::held::push(meter, &mut o.axioms, a)?;
                 o.sources.push(s);
             }
             batches.push(o);
+            Ok(())
         };
-        for i in order {
-            if !current.is_empty() && current.len() + per[i].len() > batch {
-                flush(&mut current, &mut batches);
+        let built = Held::build(Scratch::new(config.memory.as_ref()), |meter| {
+            let mut batches = Vec::new();
+            for i in order {
+                if !current.is_empty() && current.len() + per[i].len() > batch {
+                    flush(&mut current, &mut batches, meter)?;
+                }
+                current.append(&mut per[i]);
             }
-            current.append(&mut per[i]);
-        }
-        flush(&mut current, &mut batches);
+            flush(&mut current, &mut batches, meter)?;
+            Ok::<_, nrese_exec::BudgetExceeded>(batches)
+        });
+        let Ok(batches) = built else {
+            return Split::Whole(EXHAUSTED.into());
+        };
         sizes.sort_unstable_by(|a, b| b.cmp(a));
         Split::Islands(Islands {
             sizes,

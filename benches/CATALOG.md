@@ -231,6 +231,25 @@ Later goals, from QLever's other strengths (catalogue rows only; no work now):
 |---|---|---|---|---|---|
 | ERA-SHACL | none stated in the repository (ERA's data terms); internal use only: ask the authors before publishing | 55 M statements: 8 GB N-Triples (est.), NRESE store 3 GB | 1.5 | minutes per engine for NRESE and RDF4J; pySHACL hours (reported scale) | NRESE, Jena, RDF4J, TopBraid SHACL, pySHACL |
 
+#### The gate's change validation
+
+[shacl-gate-cost](shacl-gate-cost/run.sh) times the enforcing mutation pipeline and its
+call into SHACL on OWL 2 RL with compact equality. Every case uses 100,000 conforming
+subjects and a `sh:targetSubjectsOf` shape with `sh:minCount 1`. After a warm-up it
+checks 20 unrelated inserts and 20 name inserts at the reference subject for admission
+and no new findings. Full SHACL validation checks the fixture before and after the writes.
+
+| Case | Purpose | Generated asserted data, excluding shapes | Memory | Time per tree |
+|---|---|---|---|---|
+| No equality class | Establish the cost floor of each write without an equality class | 200,000 statements | 92–157 MiB peak RSS | setup 0.1 s; a write 2.2–2.6 ms, the gate 2.0–2.2 ms |
+| 50,000 identities | Compare unrelated writes and writes into a class below the affected-focus bound | 249,999 statements | 112–183 MiB peak RSS | setup 0.2 s; an unrelated write 10.7–13.3 ms, the gate 6.4–8.8 ms; one name insert at the reference subject took about 11 min (the gate 24 ms) |
+| 150,000 identities | Measure writes into a class above the affected-focus bound | 349,999 statements | 167–229 MiB peak RSS | setup 0.2–0.5 s; an unrelated write 19.4–22.3 ms, the gate 6.2–7.9 ms |
+
+Measured on a Linux measure host (Sat 28 Nov 2026), in memory and on disk. Each build takes
+141–164 s, and a run of every case's unrelated writes on two trees, three processes per case,
+fits in about 10 min. Because the name insert takes minutes, the `controls` and `disk` cases
+time unrelated writes only; `disk` runs them on an on-disk store with the union default graph.
+
 ### 3.8 GeoSPARQL
 
 | Benchmark | Measures; who publishes | Check | Shows about NRESE | Mark | Now |
@@ -450,8 +469,8 @@ cases, each 10-300 s, all of them in under an hour on the development machine, r
 performance ([fast/README.md](fast/README.md)). Each case is one bottleneck, on generated
 data with a fixed seed or a pinned file, checked before its time counts, with time and
 peak memory under a memory cap and, where a plan or engine path should handle it, that
-path asserted. Results go to `baselines/fast/` and are compared beyond a confidence
-interval.
+path asserted. Results go to `baselines/fast/` (our hosts' to the private overlay's) and are
+compared beyond a confidence interval.
 
 **Who runs a case**:
 - **NRESE runs every case:** every reasoning profile (rdfs, rdfs-full, rdfs-plus,
@@ -581,8 +600,10 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `el-classify-irregular` | dl | el | elk: el, konclude: dl | ELK | the same EL ontology with an irregular role chain (r1 ∘ r2 ⊑ r3, r3 ⊑ r1): outside OWL 2 DL and OWL 2 EL, which keeps the regularity of Structural Specification §11.2 (Profiles §2.2.6) |
 | `horn-classify` | dl | dl | hermit: dl, konclude: dl, openllet: dl | Konclude | classification of 1,500 Horn classes beyond EL (inverse roles, universals) by the context core |
 | `canon-twins` | dl | canonical | none: NRESE's own column |  | blank-node canonicalisation: 3,000 equal children and 200 rings of 12, under two labellings (time grows with the square of the twins: 2,000 0.6 s, 8,000 12.7 s on 6 Oct 2026) |
-| `mem-load-2g` | memory | none | none: NRESE's own column |  | a 10 M-statement bulk load in a 2 GiB container, spilling past a 256 MiB budget |
-| `mem-load-20m-2g` | memory | none | none: NRESE's own column |  | a 20 M-statement load in 2 GiB with a 512 MiB budget: the dictionary isn't under the budget (the frontier) |
+| `mem-load-2g` | memory | none | none: NRESE's own column |  | a 10 M-statement bulk load into memory in a 2 GiB container: its 256 MiB budget has no effect without a store on disk, so nothing spills (mem-load-2g-spill spills) |
+| `mem-load-20m-2g` | memory | none | none: NRESE's own column |  | a 20 M-statement load into memory in 2 GiB (the frontier): its 512 MiB budget has no effect without a store on disk, so nothing spills (mem-load-20m-2g-spill spills) |
+| `mem-load-2g-spill` | memory | none | none: NRESE's own column |  | a 10 M-statement bulk load into a new store on disk in a 2 GiB container, spilling past a 256 MiB budget |
+| `mem-load-20m-2g-spill` | memory | none | none: NRESE's own column |  | a 20 M-statement bulk load into a new store on disk in 2 GiB, spilling past a 512 MiB budget |
 | `mem-reason-2g` | memory | owl2-rl | none: NRESE's own column |  | LUBM 10 materialised (OWL 2 RL) and queried in a 2 GiB container |
 | `mem-reason-lubm100-2g` | memory | owl2-rl | none: NRESE's own column |  | LUBM 100 materialised in a 2 GiB container: the frontier until reasoning spills |
 | `load-entities` | load | none | jena: plain, qlever: plain, oxigraph: plain, virtuoso: plain | Jena | bulk load of 20 M statements (the harness's entity shape) into memory |
@@ -601,6 +622,7 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `q-topk` | query | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | ORDER BY with LIMIT over 600 k scores and 300 k dates |
 | `op-group` | operator | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | COUNT … GROUP BY on one pattern, NOT EXISTS by a group walk, COUNT DISTINCT |
 | `op-aggregates` | operator | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | AVG, MAX, SUM and HAVING over a join; a grouped count ordered and cut |
+| `op-group-concat` | operator | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | GROUP_CONCAT of 300 k names into 1,000 groups, aggregated in parallel, each query within the server's default limits: the workers' grants refill at the request's envelope |
 | `op-optional` | operator | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | OPTIONAL-heavy: two optionals over 600 k posts, nested optionals |
 | `op-negation` | operator | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | MINUS and NOT EXISTS over all people |
 | `op-strings` | operator | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | CONTAINS, STRSTARTS and LANG over 300 k names |
@@ -634,7 +656,7 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `first-load-chain-ranged` | maintenance | owl2-rl | none: NRESE's own column |  | first-load-chain plus a ranged property with one literal value, whose conclusion (the literal's type) no store holds (PR #46 review r1 F1: such a load ran the batch, dropped it and ran the delta executor) |
 | `deletes-tail` | maintenance | owl2-rl | graphdb: owl2-rl |  | 3,000 people of the data deleted one per commit under OWL 2 RL: the tail of deletion latency (p99) |
 | `dl-pipeline` | dl | dl | hermit: dl, openllet: dl, konclude: dl |  | a 60,000-class Horn ontology through the DL pipeline: reading, normalisation and the tableau's phases timed apart |
-| `parse-large` | parse | none | none: NRESE's own column |  | parsing and planning without running: 5,000 VALUES, a 1,000-pattern BGP, 500 UNIONs, 120 nested OPTIONALs, 50 nested subqueries, 2,000 ORs, 300 path alternatives, an expression 120 deep (the parser stops at 128 levels) |
+| `parse-large` | parse | none | none: NRESE's own column |  | parsing and planning without running: 5,000 VALUES, a 1,000-pattern BGP, 500 UNIONs, 120 nested OPTIONALs, 50 nested subqueries, 2,000 ORs, 300 path alternatives, an expression 120 deep (the parser stops at 128 levels); and one text per parser check: 40 nested groups each with a BIND and a LATERAL, VALUES over 500 names, a projection and GROUP BY over 300 names, one aggregate used 300 times, 300 variables with leading underscores, 60 nested OPTIONALs with three BINDs after each |
 | `parse-turtle-flat` | parse | none | none: NRESE's own column |  | the Turtle parser alone, one thread, from memory: 1 M flat IRI triples (250,000 subjects, four each, no brackets), the parser's per-token cost |
 | `split-turtle-flat` | parse | none | none: NRESE's own column |  | the Turtle splitter alone (bulk load's skim before its parallel parse), one thread, from memory: the parse-turtle-flat file cut into 16 chunks, recovering, nothing parsed |
 | `split-turtle-nested` | parse | none | none: NRESE's own column |  | the Turtle splitter alone, one thread, from memory: the parse-turtle-nested file (every bracket) cut into 16 chunks, recovering, nothing parsed |
@@ -664,7 +686,7 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `checkpoint-under-readers-w1` | concurrency | none | none: NRESE's own column |  | checkpoint-under-readers on a pool of one thread: the checkpoint's thread is the pool's only one |
 | `cache-replay` | cache | none | qlever: plain | QLever | a repeating query log (1,000 entries: a few queries recurring by a power law, a long tail of lookups) replayed in order with NRESE's result cache off and on (256 MiB) |
 | `cache-replay-cached` | cache | none | none: NRESE's own column |  | the same query log with the result cache on (256 MiB) alone, checked: a recurring query is answered from the cache (N11's timing) |
-| `ql-owl2bench` | reasoning | owl2-ql | qlever: rewritten, oxigraph: rewritten, virtuoso: rewritten |  | OWL2Bench's QL profile under owl2-ql: the RL closure and the tree-witness rewriting of each query (its rewrites and completeness recorded) |
+| `ql-owl2bench` | reasoning | owl2-ql | qlever: rewritten, oxigraph: rewritten, virtuoso: rewritten |  | OWL2Bench's QL profile under owl2-ql at the default settings: tree-witness rewriting and sound-only answers |
 | `dlmode-lubm1` | dl | owl2-dl | none: NRESE's own column |  | LUBM 1 under owl2-dl: the 14 queries over the bounds, each answer's status (sound, complete) and the path that decided it |
 | `dlmode-commits` | maintenance | owl2-dl | none: NRESE's own column |  | 4,000 commits under owl2-dl: the RL closure maintained and each commit's consistency checked under OWL 2 DL (the gate inline) |
 | `dlmode-commits-readers` | maintenance | owl2-dl | none: NRESE's own column |  | 4,000 owl2-dl commits over a schema outside OWL 2 RL (a union on the right), 8 readers alongside, each read taking the bounds' view of the latest revision: U1's change and install against its reads; the last commit, inconsistent only under OWL 2 DL, is rejected |

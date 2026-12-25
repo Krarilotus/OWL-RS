@@ -18,6 +18,9 @@ use crate::{
 use nrese_reasoner::rulesets::Ruleset;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 
+#[path = "certificate_record_tests.rs"]
+pub(super) mod certificate_record_tests;
+
 const PREFIXES: &str = "PREFIX : <http://example.com/> \
      PREFIX owl: <http://www.w3.org/2002/07/owl#> \
      PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
@@ -74,7 +77,7 @@ fn class(header: &str) -> &str {
     header.split(';').next().unwrap_or(header)
 }
 
-fn header(status: Option<nrese_sparql::Completeness>) -> String {
+fn header(status: Option<crate::Claim>) -> String {
     status.map_or_else(|| "none".to_owned(), |s| s.header())
 }
 
@@ -137,6 +140,696 @@ fn commit(pipeline: &MutationPipeline, data: &str) {
 /// The status headers of [`READ`] and [`NEGATED`].
 fn reads(store: &StoreService) -> [String; 2] {
     [status(store, READ), status(store, NEGATED)]
+}
+
+/// A value-spelling reason needs a literal in the data read (reasoning-semantics,
+/// status reasons). Compact equality between IRIs doesn't supply one.
+#[test]
+fn distinct_iri_answers_have_no_literal_spelling_reason() {
+    let store = Arc::new(
+        StoreService::new(StoreConfig {
+            equality_compact: true,
+            ql_rewriting: crate::QlRewritingMode::On,
+            ..StoreConfig::in_memory()
+        })
+        .unwrap(),
+    );
+    let writes = pipeline(&store, ReasoningMode::Owl2Rl);
+    commit(&writes, ":x :p :a . :p a owl:ObjectProperty .");
+    commit(&writes, ":a owl:sameAs :b .");
+    let request = SparqlQueryRequest::all(format!(
+        "{PREFIXES} SELECT DISTINCT ?o WHERE {{ :x :p ?o }} ORDER BY ?o"
+    ));
+    let answer = store.execute_query(&request).unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&answer.payload).unwrap();
+    let values: Vec<_> = body["results"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["o"]["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, ["http://example.com/a", "http://example.com/b"]);
+    let claim = answer.completeness.unwrap();
+    assert!(
+        !claim
+            .reasons
+            .iter()
+            .any(|r| r.text.contains("two spellings")),
+        "{}",
+        claim.header()
+    );
+    assert_eq!(claim.as_str(), "complete");
+}
+
+/// A spelling comparison under DISTINCT must account for a literal alias that
+/// the stored property lacks (reasoning-semantics, values compared by spelling).
+#[test]
+fn a_literal_identity_requires_unchecked_spelling_evidence() {
+    let store = compact_spelling_store(":r owl:sameAs 7 . :s :p :r .");
+    let (values, claim) = spelling_answer(&store, "SELECT DISTINCT ?o { ?s :p ?o }", "o");
+    assert_eq!(values, ["7", "http://example.com/r"]);
+    assert!(
+        claim
+            .header()
+            .contains("literal evidence could not be checked"),
+        "the spelling check must account for a literal identity: {claim:?}"
+    );
+    assert!(!claim.complete, "{claim:?}");
+}
+
+fn compact_spelling_store(data: &str) -> Arc<StoreService> {
+    let store = Arc::new(
+        StoreService::new(StoreConfig {
+            equality_compact: true,
+            ql_rewriting: crate::QlRewritingMode::On,
+            ..StoreConfig::in_memory()
+        })
+        .unwrap(),
+    );
+    let _writes = pipeline(&store, ReasoningMode::Owl2Rl);
+    load(&store, data);
+    store.rematerialise(Ruleset::Owl2Rl).unwrap();
+    store
+}
+
+fn spelling_answer(store: &StoreService, query: &str, var: &str) -> (Vec<String>, crate::Claim) {
+    let answer = store
+        .execute_query_str(&format!("{PREFIXES}{query}"))
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&answer.payload).unwrap();
+    let mut values: Vec<_> = body["results"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[var]["value"].as_str().unwrap().to_owned())
+        .collect();
+    values.sort();
+    (values, answer.completeness.unwrap())
+}
+
+/// The streamed lower bound adds the membership that makes this query match. The
+/// claim and evaluator must agree on canonical equality over its named graph.
+#[test]
+fn dl_streamed_lower_bound_and_claim_agree_on_canonical_scope() {
+    use crate::dl::query::{Outcome, Read, answer};
+
+    let store = Arc::new(
+        StoreService::new(StoreConfig {
+            union_default_graph: true,
+            equality_compact: true,
+            equality_canonical_answers: true,
+            ..StoreConfig::in_memory()
+        })
+        .unwrap(),
+    );
+    let writes = pipeline(&store, ReasoningMode::Owl2Dl);
+    commit(
+        &writes,
+        ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :B rdfs:subClassOf :D . \
+         :C rdfs:subClassOf :D . :x a :A . :left owl:sameAs :right . \
+         :p a owl:ObjectProperty . GRAPH :held { :parcel :p :left, :right }",
+    );
+    let mut request = SparqlQueryRequest::all(format!(
+        "{PREFIXES}SELECT DISTINCT ?o {{ :x a :D . :parcel :p ?o }}"
+    ));
+    request.dl_answers = Some(crate::DlAnswers::Sound);
+    let prepared = store.prepare_query(&request).unwrap();
+    let base = store.read_snapshot(None).unwrap();
+    let cancellation = CancellationToken::new();
+    let Outcome::Stream(_, Read::Lower(lower), _) = answer(
+        &store,
+        Revision::Committed(&base),
+        &prepared,
+        &cancellation,
+        &nrese_exec::Envelope::unlimited(),
+        crate::DlAnswers::Sound,
+        None,
+    )
+    .unwrap() else {
+        panic!("the fixture must stream over L's view");
+    };
+    assert_eq!(
+        lower.named_graphs().collect::<Vec<_>>(),
+        base.named_graphs().collect::<Vec<_>>()
+    );
+    let evaluator_scope =
+        prepared.canonical_equality_in_scope(&lower, store.query_settings().union_default_graph);
+    assert!(
+        evaluator_scope,
+        "a union default graph admits canonical equality"
+    );
+    assert_eq!(
+        store.canonical_spelling_read(&prepared, &base),
+        evaluator_scope
+    );
+
+    let mut payload = Vec::new();
+    let (claim, _) = store
+        .run_query_dl(&prepared, &cancellation, &mut payload)
+        .unwrap()
+        .expect("DL reports a claim");
+    let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    let rows = body["results"]["bindings"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "canonical equality collapses the two named-graph values"
+    );
+    assert_eq!(
+        claim
+            .header()
+            .contains("literal evidence could not be checked"),
+        evaluator_scope,
+        "the streamed claim must use the evaluator's scope"
+    );
+}
+
+/// Equality can supply a literal in subject position to DISTINCT.
+#[test]
+fn distinct_subjects_account_for_literal_aliases() {
+    let store = compact_spelling_store(":r owl:sameAs 7, 7.0 . :r :p :o .");
+    let (values, claim) = spelling_answer(&store, "SELECT DISTINCT ?s { ?s :p :o }", "s");
+    assert_eq!(values, ["7", "7.0", "http://example.com/r"]);
+    assert!(
+        claim
+            .header()
+            .contains("literal evidence could not be checked"),
+        "a distinct subject can be a literal alias: {claim:?}"
+    );
+}
+
+/// A join compares a shared subject across the rows of both literal-bearing classes.
+#[test]
+fn subject_joins_account_for_literal_aliases() {
+    let store = compact_spelling_store(
+        ":a owl:sameAs 7 ; :p :left ; :q :right .
+         :b owl:sameAs 8 ; :p :left ; :q :right .",
+    );
+    let (values, claim) = spelling_answer(&store, "SELECT ?s { ?s :p :left ; :q :right }", "s");
+    assert_eq!(
+        values,
+        ["7", "8", "http://example.com/a", "http://example.com/b"]
+    );
+    assert!(
+        claim
+            .header()
+            .contains("literal evidence could not be checked"),
+        "a subject join can compare a literal alias: {claim:?}"
+    );
+}
+
+/// The filter compares by value, on either end of an equality-expanded pattern.
+#[test]
+fn filter_only_comparisons_leave_spelling_unmarked() {
+    let store = compact_spelling_store(":r owl:sameAs 7 . :s :p :r . :r :q :x .");
+    for (query, var) in [
+        ("SELECT ?o { :s :p ?o FILTER(?o = 7.0) }", "o"),
+        ("SELECT ?s { ?s :q :x FILTER(?s = 7.0) }", "s"),
+    ] {
+        let (values, claim) = spelling_answer(&store, query, var);
+        assert_eq!(values, ["7"]);
+        let header = claim.header();
+        assert!(
+            !header.contains("literal evidence could not be checked")
+                && !header.contains("two spellings of one value"),
+            "a value-only filter leaves spelling unmarked: {header}"
+        );
+    }
+}
+
+/// The named graph sees the predicate's class under canonical answers.
+#[test]
+fn canonical_named_graph_accounts_for_a_literal_predicate_range() {
+    use nrese_engine::{EncodedQuad, EncodedTriple};
+    use nrese_rdf::{
+        Literal, NamedNodeRef,
+        vocab::{owl, xsd},
+    };
+    for canonical in [false, true] {
+        let store = StoreService::new(StoreConfig {
+            equality_compact: true,
+            equality_canonical_answers: canonical,
+            ..StoreConfig::in_memory()
+        })
+        .unwrap();
+        store.rematerialise(Ruleset::Owl2Rl).unwrap();
+        // Supply a compact version whose only literal statements are in the named graph.
+        let mut tx = store.engine.transaction();
+        let iri = |name| tx.intern(NamedNodeRef::new_unchecked(name).into());
+        let representative = iri("http://example.com/rep");
+        let alias = iri("http://example.com/alias");
+        let subject = iri("http://example.com/s");
+        let graph = iri("http://example.com/g");
+        let same_as = tx.intern(owl::SAME_AS.into());
+        for value in [
+            Literal::new_typed_literal("7", xsd::INTEGER),
+            Literal::new_typed_literal("7.0", xsd::DECIMAL),
+        ] {
+            let object = tx.intern(value.as_ref().into());
+            tx.insert_encoded(EncodedQuad::new(subject, representative, object, graph));
+        }
+        tx.insert_inferred(EncodedTriple {
+            subject: alias,
+            predicate: same_as,
+            object: representative,
+        });
+        tx.read_equality_as(Some(same_as));
+        tx.vouch(tx.base().certificate().unwrap().clone());
+        tx.commit().unwrap();
+        let (values, claim) = spelling_answer(
+            &store,
+            "SELECT DISTINCT ?o { GRAPH ?g { :s :alias ?o } }",
+            "o",
+        );
+        let header = claim.header();
+        assert_eq!(
+            values,
+            if canonical {
+                vec!["7", "7.0"]
+            } else {
+                Vec::new()
+            }
+        );
+        assert_eq!(claim.regime, Some(nrese_sparql::Regime::Owl2Rl));
+        let marked = header.contains("literal evidence could not be checked")
+            || header.contains("two spellings of one value");
+        if canonical {
+            assert!(
+                marked,
+                "the named graph's canonical read needs spelling evidence: {header}"
+            );
+        } else {
+            assert!(
+                !marked,
+                "the named graph's strict read retains its predicate: {header}"
+            );
+        }
+    }
+}
+
+/// A FROM merge with a held named graph does not canonicalise the dataset.
+/// Its IRI-only comparisons keep their status (reasoning-semantics, values compared by spelling).
+#[test]
+fn a_from_merge_with_a_held_named_graph_keeps_its_spelling_status() {
+    let store = Arc::new(
+        StoreService::new(StoreConfig {
+            equality_compact: true,
+            equality_canonical_answers: true,
+            ..StoreConfig::in_memory()
+        })
+        .unwrap(),
+    );
+    let writes = pipeline(&store, ReasoningMode::Owl2Rl);
+    commit(
+        &writes,
+        ":s :p :o . GRAPH :g { :t :p :n . } :left owl:sameAs :right .",
+    );
+    for (named, expected, unchecked) in [
+        (
+            ":g",
+            &["http://example.com/n", "http://example.com/o"][..],
+            false,
+        ),
+        (":missing", &["http://example.com/o"][..], true),
+    ] {
+        let query = format!(
+            "SELECT DISTINCT ?o FROM <urn:x-arq:DefaultGraph> FROM {named} WHERE {{ ?s :p ?o }}"
+        );
+        let (values, claim) = spelling_answer(&store, &query, "o");
+        assert_eq!(values, expected);
+        assert_eq!(claim.regime, Some(nrese_sparql::Regime::Owl2Rl));
+        let header = claim.header();
+        assert_eq!(
+            header.contains("literal evidence could not be checked")
+                || header.contains("two spellings of one value"),
+            unchecked,
+            "a held FROM graph disables the canonical spelling fallback: {named}: {header}"
+        );
+    }
+}
+
+/// Graph scope (reasoning-semantics): changing only hidden axioms can't change a
+/// restricted QL reader's reasons about its own answer.
+#[test]
+fn a_restricted_ql_reason_does_not_report_hidden_equality() {
+    let query = |hidden| {
+        let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+        let writes = pipeline(&store, ReasoningMode::Owl2Ql);
+        commit(
+            &writes,
+            "GRAPH :visible { :A rdfs:subClassOf :B . :x a :A }",
+        );
+        if hidden {
+            commit(&writes, "GRAPH :hidden { :x owl:sameAs :y }");
+        }
+        let mut req = SparqlQueryRequest::all(format!("{PREFIXES} ASK {{ :x a :B }}"));
+        req.scope = crate::ReadScope::of(Some(Arc::new(nrese_sparql::GraphAccess {
+            graphs: vec!["http://example.com/visible".into()],
+            default_graph: true,
+            inferred: true,
+            inferred_by_support: true,
+            ..Default::default()
+        })));
+        let result = store.execute_query(&req).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&result.payload).unwrap();
+        assert_eq!(body["boolean"], true);
+        let claim = result.completeness.unwrap();
+        assert_eq!(result.ql.unwrap().completeness, claim);
+        claim.reasons.clone()
+    };
+    let visible = query(false);
+    assert!(
+        visible
+            .iter()
+            .any(|r| r.text.contains("can't read every graph"))
+    );
+    assert_eq!(query(true), visible);
+}
+
+/// A QL schema hazard depends on the pinned revision (reasoning-semantics, status
+/// reasons). Keeping the deleted predicate's dictionary ID cannot change the answer.
+#[test]
+fn ql_reasons_match_a_fresh_store_after_the_property_axiom_is_deleted() {
+    let query = |historical| {
+        let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+        let writes = pipeline(&store, ReasoningMode::Owl2Ql);
+        commit(&writes, ":i1 owl:sameAs :i0 .");
+        if historical {
+            commit(&writes, ":p1 rdfs:subPropertyOf :p0 .");
+            writes
+                .execute_update_str(&format!(
+                    "{PREFIXES} DELETE DATA {{ :p1 rdfs:subPropertyOf :p0 }}"
+                ))
+                .unwrap();
+        }
+        let answer = store
+            .execute_query(&SparqlQueryRequest::all(format!(
+                "{PREFIXES} SELECT ?x ?o WHERE {{ ?x :p0 ?o }}"
+            )))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&answer.payload).unwrap();
+        assert_eq!(body["results"]["bindings"], serde_json::json!([]));
+        let claim = answer.completeness.unwrap();
+        (claim.as_str(), claim.reasons.clone())
+    };
+    assert_eq!(query(true), query(false));
+}
+
+/// A published clash is part of the read's claim even when its completeness was
+/// already lowered (reasoning-semantics, consistency).
+#[test]
+fn a_query_on_an_inconsistent_ql_publication_reports_the_clash() {
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    load(&store, ":A owl:disjointWith :B . :a a :A, :B .");
+    store
+        .rematerialise(
+            ReasonerConfig::for_mode(ReasoningMode::Owl2Ql)
+                .materialised_program()
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        store.consistency(),
+        crate::ConsistencyStatus::Inconsistent { .. }
+    ));
+    let result = store
+        .execute_query(&SparqlQueryRequest::all(format!(
+            "{PREFIXES} SELECT ?t WHERE {{ :a a ?t }}"
+        )))
+        .unwrap();
+    let claim = result.completeness.unwrap();
+    assert_eq!(claim.as_str(), "sound-only");
+    assert!(matches!(
+        claim.consistency(),
+        crate::ConsistencyStatus::Inconsistent { .. }
+    ));
+    assert!(claim.reasons.iter().any(|r| r.text.contains("quarantine")));
+}
+
+/// A rules hold ranks before the QL omission reason in the public read claim.
+#[test]
+fn a_rules_hold_ranks_before_the_undecided_ql_reason() {
+    let store =
+        StoreService::new(StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On))
+            .unwrap();
+    load(&store, ":A a owl:Class . :a a :A .");
+    let user = nrese_reasoner::UserRules::pie("user.pie",
+        "Prefices { rdf : http://www.w3.org/1999/02/22-rdf-syntax-ns# }\nRules {\nConsistency: require\n  x <rdf:type> <http://example.com/A>\n  ---\n}".to_owned(),
+    ).unwrap();
+    let program = ReasonerConfig::for_mode(ReasoningMode::Owl2Ql)
+        .with_rules(Some(Arc::new(user)))
+        .unwrap()
+        .materialised_program()
+        .unwrap();
+    store.rematerialise(program).unwrap();
+    assert!(store.is_quarantined());
+    assert_eq!(
+        store
+            .publication_report()
+            .claim
+            .ql_report()
+            .unwrap()
+            .verdict,
+        "undecided"
+    );
+    let result = store
+        .execute_query(&SparqlQueryRequest::all(format!(
+            "{PREFIXES} SELECT ?t WHERE {{ :a a ?t }}"
+        )))
+        .unwrap();
+    let claim = result.completeness.unwrap();
+    assert!(
+        claim
+            .consistency_reason()
+            .is_some_and(|reason| reason.contains("quarantine")),
+        "{}",
+        claim.header()
+    );
+    assert_eq!(
+        claim.reasons.first().map(|reason| reason.text.as_str()),
+        claim.consistency_reason()
+    );
+}
+
+/// A complete service decision can report a clash without saying the service result
+/// is incomplete (read contract, consistency independent of coverage).
+#[test]
+fn complete_services_report_quarantine_without_lowering_language() {
+    use crate::ReadScope;
+    use crate::dl::{Verdict, entailment::Entailed};
+    use crate::reasoning::JustificationMode;
+    use nrese_rdf::NamedNode;
+
+    let (store, _) = certificate_record_tests::quarantined(StoreConfig::in_memory());
+    let snapshot = store.engine.snapshot();
+    let subject = NamedNode::new("http://example.org/x").unwrap();
+    let class = NamedNode::new("http://example.org/A").unwrap();
+    let rules = ReasonerConfig::for_mode(ReasoningMode::Owl2Rl)
+        .materialised_program()
+        .unwrap();
+    let justification = store
+        .justify_statement(
+            rules,
+            &ReadScope::All,
+            [
+                subject.as_ref().into(),
+                nrese_rdf::vocab::rdf::TYPE.into(),
+                class.as_ref().into(),
+            ],
+            JustificationMode::One,
+        )
+        .unwrap()
+        .unwrap();
+    let claims = [
+        (
+            "classification",
+            store.classify(&ReadScope::All).unwrap().claim,
+        ),
+        ("realisation", store.realise(&ReadScope::All).unwrap().claim),
+        ("rules justification", justification.claim),
+        (
+            "rules entailment",
+            store.assess(
+                Revision::Committed(&snapshot),
+                super::Evidence::RulesEntailment(super::RulesEntailment::InconsistentPremise),
+            ),
+        ),
+        (
+            "DL entailment",
+            store.assess(
+                Revision::Committed(&snapshot),
+                super::Evidence::DlEntailment {
+                    premise: Verdict::Inconsistent,
+                    answer: &Entailed::Yes,
+                },
+            ),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (route, claim) in claims {
+        assert_eq!(claim.as_str(), "complete", "{route}: {claim:?}");
+        let reason = claim.consistency_reason().expect("clash or hold");
+        if reason.contains("no read is certified complete") {
+            wrong.push((route, reason.to_owned()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Where certification is withheld, the publication's quarantine is still reported.
+#[test]
+fn a_restricted_read_keeps_the_quarantine_reason_when_not_certified() {
+    let (store, _) = certificate_record_tests::quarantined(StoreConfig {
+        equality_compact: true,
+        ..StoreConfig::in_memory()
+    });
+    let request = SparqlQueryRequest::new(
+        "ASK { <http://example.org/x> a <http://example.org/A> }",
+        crate::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
+            default_graph: true,
+            inferred: true,
+            ..Default::default()
+        })),
+    );
+    let claim = store.execute_query(&request).unwrap().completeness.unwrap();
+    let header = claim.header();
+    assert!(
+        header.starts_with("not-certified; reasons=\"consistency: "),
+        "{header}"
+    );
+    assert!(header.contains("quarantine"), "{header}");
+}
+
+/// A missing evidence source lowers coverage without asserting that it found a literal.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own text
+fn unchecked_spelling_evidence_lowers_a_value_comparison() {
+    let prepared = crate::PreparedQuery::parse(&SparqlQueryRequest::all(
+        "SELECT DISTINCT ?o { <urn:s> <urn:p> ?o }",
+    ))
+    .unwrap();
+    let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Rl);
+    crate::dl::query::certify_closure(&mut status, prepared.reads(), "rules", None, false);
+    let header = status.header();
+    assert!(
+        header.contains("literal evidence could not be checked"),
+        "{header}"
+    );
+    assert!(!header.contains("two spellings of one value"), "{header}");
+}
+
+/// A printed query also applies the operator rule when quarantine can leave rows missing.
+#[test]
+fn a_printed_negation_on_a_quarantined_store_is_unsound() {
+    let (store, _) = certificate_record_tests::quarantined(StoreConfig::in_memory());
+    let snapshot = store.engine.snapshot();
+    #[allow(clippy::disallowed_methods)] // the test's own text
+    let query = nrese_sparql::compat::parse_query(
+        "SELECT ?s { ?s a <http://example.org/A> FILTER NOT EXISTS { ?s a <http://example.org/C> } }",
+        None,
+    ).unwrap();
+    let claim = store.assess(
+        Revision::Committed(&snapshot),
+        super::Evidence::Printed {
+            query: &query,
+            status: nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Rl),
+        },
+    );
+    assert_eq!(claim.as_str(), "unsound", "{claim:?}");
+    assert!(
+        claim.header().contains("over answers that may be missing"),
+        "{claim:?}"
+    );
+}
+
+/// The header's reason cap never hides a known clash behind reasons about the query.
+#[test]
+fn the_reason_cap_keeps_the_publications_clash() {
+    let (store, _) = certificate_record_tests::quarantined(StoreConfig::in_memory());
+    let snapshot = store.engine.snapshot();
+    let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Rl);
+    for i in 0..10 {
+        status.incomplete("query", format!("branch {i} is incomplete"));
+    }
+    let claim = store.assess(
+        Revision::Committed(&snapshot),
+        super::Evidence::Service {
+            status,
+            verdict: None,
+        },
+    );
+    assert!(claim.header().contains("quarantine"), "{}", claim.header());
+    assert!(
+        claim.header().contains("more"),
+        "the fixture reached the cap"
+    );
+}
+
+/// The pinned publication, not the withheld view or a later mode switch, decides the
+/// route for the same query, its explanation, and its plan.
+#[test]
+fn a_withheld_view_keeps_its_committed_bases_dl_route() {
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+    let request = SparqlQueryRequest::all("ASK { <urn:a> <urn:p> <urn:b> }");
+    let prepared = store.prepare_query(&request).unwrap();
+    let arm = || {
+        store.use_dl(true, false);
+        let switcher = Arc::clone(&store);
+        hooks::QUERY_VIEW.set(Some(Box::new(move |base| {
+            let view = base
+                .with_inferred_mask(
+                    &nrese_engine::InferredMask::default(),
+                    false,
+                    &Arc::new(nrese_exec::Budget::unlimited()),
+                )
+                .unwrap()
+                .unwrap();
+            switcher.use_dl(false, false);
+            assert!(super::Certificate::route(base, switcher.dl()).0);
+            assert!(!super::Certificate::route(&view, switcher.dl()).0);
+            view
+        })));
+    };
+    arm();
+    let run = store.execute_query(&request).unwrap();
+    assert_eq!(
+        run.completeness.map(|c| c.as_str()),
+        Some("not-certified"),
+        "execute"
+    );
+    arm();
+    let explained = store
+        .explain_query(&prepared, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(
+        explained.completeness.unwrap().as_str(),
+        "not-certified",
+        "EXPLAIN"
+    );
+    arm();
+    let planned = store
+        .plan_query(&prepared, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(
+        planned.completeness.unwrap().as_str(),
+        "not-certified",
+        "plan"
+    );
+
+    store.use_reasoning_rules(
+        ReasonerConfig::for_mode(ReasoningMode::Owl2Rl).materialised_program(),
+    );
+    arm();
+    let mut request = request;
+    request.read_model = Some(nrese_engine::ReadModel::Inferred);
+    request.dl_answers = Some(crate::DlAnswers::Exact);
+    assert!(
+        matches!(
+            store.execute_query(&request),
+            Err(crate::StoreError::Incomplete(_))
+        ),
+        "exact"
+    );
 }
 
 /// Whether `header` is OWL 2 RL's closure status for [`READ`].
@@ -498,7 +1191,11 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
         &crate::ReadScope::of(None),
         &memory,
         &cancel,
-        |snapshot| Ok(store.status_outside_dl(&prepared, None, Revision::Committed(snapshot))),
+        |snapshot| {
+            Ok(store
+                .status_outside_dl(&prepared, None, Revision::Committed(snapshot), None)
+                .into_report())
+        },
     );
     match private {
         Ok(got) => cells.class("row 14 a private version", &header(got), "not-certified"),
@@ -519,7 +1216,11 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
         &restricted,
         &memory,
         &cancel,
-        |snapshot| Ok(store.status_outside_dl(&prepared, None, Revision::Committed(snapshot))),
+        |snapshot| {
+            Ok(store
+                .status_outside_dl(&prepared, None, Revision::Committed(snapshot), None)
+                .into_report())
+        },
     );
     match private {
         Ok(got) => cells.class(
@@ -539,8 +1240,13 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
     ) {
         Ok(()) => {
             let snapshot = tx.pending_snapshot();
-            let got = store.status_outside_dl(&prepared, None, Revision::Committed(&snapshot));
-            cells.class("row 14 a pending version", &header(got), "not-certified");
+            let got =
+                store.status_outside_dl(&prepared, None, Revision::Committed(&snapshot), None);
+            cells.class(
+                "row 14 a pending version",
+                &header(got.into_report()),
+                "not-certified",
+            );
         }
         Err(error) => cells.unmet("row 14 a pending version", &error.to_string()),
     }
@@ -796,113 +1502,6 @@ fn a_repair_commit_in_quarantine_establishes_no_consistency_it_did_not_check() {
     cells.finish();
 }
 
-/// A store in `dir` holding `data` (Turtle over [`PREFIXES`]'s names), reasoned under OWL 2
-/// RL, its memory read through [`capacity`].
-fn reasoned(dir: &Path, data: &str) -> Arc<StoreService> {
-    let store = StoreService::new(StoreConfig::on_disk(dir))
-        .expect("store")
-        .with_capacity(capacity);
-    load(&store, data);
-    store.rematerialise(Ruleset::Owl2Rl).expect("reasoned");
-    Arc::new(store)
-}
-
-/// Commits `DELETE DATA { data }` through `pipeline`, its revalidation stopped: the store's
-/// memory can't be read from the commit's publication on. Whether the commit succeeded, and
-/// whether the memory was read while it couldn't be.
-fn repaired_unrevalidated(pipeline: &MutationPipeline, data: &str) -> (Result<(), String>, bool) {
-    hooks::BEFORE_REVALIDATION.set(Some(Box::new(|| UNREAD.set((true, false)))));
-    let repaired = pipeline.apply(
-        MutationCommand::Update(SparqlUpdateRequest::new(format!(
-            "{PREFIXES}DELETE DATA {{ {data} }}"
-        ))),
-        &Requester::all(),
-        &MutationTicket::new(),
-    );
-    hooks::BEFORE_REVALIDATION.set(None);
-    let (_, tried) = UNREAD.get();
-    UNREAD.set((false, false));
-    (repaired.map(|_| ()).map_err(|e| e.to_string()), tried)
-}
-
-/// A readiness reading (`is_quarantined`) with a change of the store's assessment between
-/// its reads, where the store is in quarantine before the change and after it, says
-/// quarantined: whatever it read first and last, the store was never ready.
-/// - Across a repair commit whose revalidation stops: before it, the data is inconsistent;
-///   after it, the consistency isn't assessed again.
-/// - Across a rematerialisation that records the data inconsistent: before it, a repair
-///   commit's revalidation stopped and the consistency isn't assessed; after it, the data is
-///   inconsistent.
-#[test]
-fn a_readiness_reading_across_a_change_of_quarantine_says_quarantined() {
-    use crate::ConsistencyStatus::{Inconsistent, Unknown};
-    let mut cells = Cells::default();
-    let readiness = |quarantined: bool| match quarantined {
-        true => "quarantined",
-        false => "ready",
-    };
-    let quarantined = |h: &str| h == "quarantined";
-
-    let dir = tempfile::tempdir().expect("dir");
-    let store = reasoned(dir.path(), &format!("{DATA} :a a owl:Nothing ."));
-    let before = store.consistency();
-    let rl = pipeline(&store, ReasoningMode::Owl2Rl);
-    let kept = Arc::new(Mutex::new(None));
-    let into = Arc::clone(&kept);
-    hooks::BETWEEN_QUARANTINE_READS.set(Some(Box::new(move || {
-        *into.lock().unwrap() = Some(repaired_unrevalidated(&rl, ":a a owl:Nothing"));
-    })));
-    let read = store.is_quarantined();
-    hooks::BETWEEN_QUARANTINE_READS.set(None);
-    let after = store.consistency();
-    match (before, kept.lock().unwrap().take(), after) {
-        (Inconsistent { .. }, Some((Ok(()), true)), Unknown) => cells.check(
-            "a reading across a repair commit | readiness",
-            readiness(read),
-            quarantined,
-            "quarantined",
-        ),
-        (before, committed, after) => cells.unmet(
-            "a reading across a repair commit",
-            &format!("{before:?}, then {committed:?} (committed, the memory read), then {after:?}"),
-        ),
-    }
-
-    let dir = tempfile::tempdir().expect("dir");
-    let store = reasoned(
-        dir.path(),
-        &format!("{DATA} :a a owl:Nothing . :b a owl:Nothing ."),
-    );
-    let (repaired, tried) =
-        repaired_unrevalidated(&pipeline(&store, ReasoningMode::Owl2Rl), ":a a owl:Nothing");
-    let before = store.consistency();
-    let (recorder, kept) = (Arc::clone(&store), Arc::new(Mutex::new(None)));
-    let into = Arc::clone(&kept);
-    hooks::BETWEEN_QUARANTINE_READS.set(Some(Box::new(move || {
-        let recorded = recorder.rematerialise(Ruleset::Owl2Rl);
-        *into.lock().unwrap() = Some(recorded.map(|_| ()).map_err(|e| e.to_string()));
-    })));
-    let read = store.is_quarantined();
-    hooks::BETWEEN_QUARANTINE_READS.set(None);
-    let after = store.consistency();
-    match (repaired, tried, before, kept.lock().unwrap().take(), after) {
-        (Ok(()), true, Unknown, Some(Ok(())), Inconsistent { violations: 1 }) => cells.check(
-            "a reading across a recorded assessment | readiness",
-            readiness(read),
-            quarantined,
-            "quarantined",
-        ),
-        (repaired, tried, before, recorded, after) => cells.unmet(
-            "a reading across a recorded assessment",
-            &format!(
-                "repaired {repaired:?} (the memory read: {tried}), then {before:?}, \
-                 recorded {recorded:?}, then {after:?}"
-            ),
-        ),
-    }
-    cells.finish();
-}
-
 /// A change of a repository's reasoning (`Catalog::change`) rebuilds its inferences under the
 /// new rules before its new write path registers them. A reader of every graph between the
 /// rebuild's publication and that registration is told `not-certified`: the closure published
@@ -1017,7 +1616,7 @@ fn a_store_leaving_quarantine_is_not_complete_until_revalidated_then_as_clean_da
     clean.rematerialise(rules()).expect("rebuilt");
     let clean = status(&clean, IN_H);
     let (revision, quarantined, during) = kept.lock().unwrap().take().expect("the hook ran");
-    let told = "sound-only; regime=owl2-dl; reasons=\"dl: the store is in quarantine (the \
+    let told = "sound-only; regime=owl2-dl; reasons=\"consistency: the store is in quarantine (the \
                 consistency rules found violations and have not found the data clean since), and \
                 as inconsistent data entail every answer, no read is certified complete until it \
                 leaves\"";
@@ -1087,12 +1686,11 @@ fn a_store_entering_quarantine_at_a_rebuild_is_told_inconsistent_after_a_read_in
 /// A pending fact through an alias of `owl:hasKey` reaches the list scan of a reader by
 /// support's own pending view, under compact equality: the data of
 /// `tests/it/mutation_pipeline_tests.rs`'s
-/// `a_pending_fact_through_an_alias_of_has_key_leaves_out_a_list_under_compact_equality`,
+/// `a_pending_fact_through_an_alias_of_has_key_keeps_the_transaction_status`,
 /// whose reader is told `not-certified`, so its status no longer shows the scan. `:hk`, its
 /// class's representative with `owl:hasKey`, is written first with reasoning off; the pending
-/// `:K :hk :head` (an RDF4J `ADD`, `:K` already in the store) makes a key of 128 properties,
-/// more than the rules build. Committed, no list is left out; the scanned view is the
-/// reader's own, which holds none of the store's inferences (`:x a :L` among them).
+/// `:K :hk :head` makes a readable key of 128 properties. The scanned view is the
+/// reader's own and holds none of the store's inferences (`:x a :L` among them).
 #[test]
 fn a_readers_pending_view_scans_a_key_through_an_alias_of_has_key() {
     let config = StoreConfig {
@@ -1149,7 +1747,660 @@ fn a_readers_pending_view_scans_a_key_through_an_alias_of_has_key() {
     let committed = store.lists_left_out(&full);
     assert_eq!(
         (committed, pending, seen),
-        (false, true, 0),
+        (false, false, 0),
         "(committed, pending, the inferences the reader's pending view holds)"
     );
+}
+
+/// Two writers and a literal equality's condition. The
+/// first writer's commit derives an equality of two literals and fails; in the gap after
+/// its failure, before its write returns, a second writer commits an equality of its own.
+/// The second writes through a second pipeline over the store.
+/// A certificate made again afterwards (a change of the QL setting, made under the writer
+/// slot) still withholds the word from a read of the second writer's values: what the
+/// failed commit leaves, or takes back, is never the second's.
+#[test]
+fn a_failed_commit_leaves_a_later_writers_literal_equality_withheld() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const XSD: &str = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+    fn write(
+        pipeline: &MutationPipeline,
+        data: &str,
+        note: Option<nrese_engine::CommitNote<'_>>,
+    ) -> Result<(), String> {
+        let update = format!("{PREFIXES}{XSD}INSERT DATA {{ {data} }}");
+        let command = MutationCommand::Update(SparqlUpdateRequest::new(update));
+        (pipeline.apply_noted(command, &Requester::all(), &MutationTicket::new(), note))
+            .map(drop)
+            .map_err(|error| format!("{error:?}"))
+    }
+    let store = Arc::new(
+        StoreService::new(StoreConfig {
+            ql_rewriting: crate::QlRewritingMode::On,
+            ..StoreConfig::in_memory()
+        })
+        .expect("store"),
+    );
+    let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Rl));
+    let pipeline = Arc::new(MutationPipeline::new(
+        Arc::clone(&store),
+        Arc::new(reasoner),
+    ));
+    write(&pipeline, ":u :r :w .", None).expect("the first commit");
+    // A second pipeline over the store (one that takes it over, say): a pipeline's own
+    // writers wait for its ground program, which the first holds until its write returns.
+    let second = MutationPipeline::new(
+        Arc::clone(&store),
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Rl,
+        ))),
+    );
+    let (second, ran) = (Arc::new(second), Arc::new(AtomicBool::new(false)));
+    let seen = Arc::clone(&ran);
+    hooks::AFTER_FAILED_COMMIT.set(Some(Box::new(move || {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let equated = ":g a owl:FunctionalProperty . \
+                           :t :g \"2\"^^xsd:integer , \"2.0\"^^xsd:decimal .";
+            let _ = done.send(write(&second, equated, None));
+        });
+        let outcome = finished
+            .recv_timeout(WAIT)
+            .expect("the second writer commits");
+        outcome.expect("the second writer's commit");
+        seen.store(true, Ordering::SeqCst);
+    })));
+    let refused: nrese_engine::CommitNote<'_> = Box::new(|_| {
+        Err(nrese_engine::NoteError::Refused(std::io::Error::other(
+            "refused by the test",
+        )))
+    });
+    let first = ":p a owl:FunctionalProperty . \
+                 :s :p \"1\"^^xsd:integer , \"1.0\"^^xsd:decimal .";
+    let failed = write(&pipeline, first, Some(refused));
+    hooks::AFTER_FAILED_COMMIT.set(None);
+    assert!(
+        failed.is_err(),
+        "the setup: the first writer's commit didn't fail"
+    );
+    assert!(
+        ran.load(Ordering::SeqCst),
+        "the setup: no writer ran in the gap"
+    );
+    store.set_ql_rewriting(crate::QlRewritingMode::On);
+    let request = SparqlQueryRequest::all(format!("{PREFIXES}SELECT ?v {{ :t :g ?v }}"));
+    let status = store.execute_query(&request).expect("read").completeness;
+    let reasons: Vec<String> = status
+        .iter()
+        .flat_map(|s| &s.reasons)
+        .map(|r| r.text.clone())
+        .collect();
+    assert!(
+        status.as_ref().is_some_and(|s| s.as_str() != "complete")
+            && reasons
+                .iter()
+                .any(|r| r.contains("an owl:sameAs between literals")),
+        "the second writer's equality is no longer withheld: {} {reasons:?}",
+        header(status.clone())
+    );
+}
+
+/// An ill-typed literal (OWL 2 Structural Specification §5.7): [`PREFIXES`] names no `xsd:`.
+const ILL_TYPED: &str = ":a :d \"abc\"^^<http://www.w3.org/2001/XMLSchema#integer> .";
+
+thread_local! {
+    /// How many more memory readings of a [`counted`] store succeed; unset: every one.
+    static READINGS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The memory reading of a store given it by [`StoreService::with_capacity`]: readable while
+/// [`READINGS`] is unset, else for that many readings more, then unreadable (the store's
+/// operations stop, failing closed).
+fn counted() -> nrese_exec::memory::Reading {
+    match READINGS.get() {
+        Some(0) => Err(nrese_exec::memory::Unread::Failed),
+        Some(left) => {
+            READINGS.set(Some(left - 1));
+            nrese_exec::memory::capacity()
+        }
+        None => nrese_exec::memory::capacity(),
+    }
+}
+
+/// A published QL assessment survives a later failure to read process memory.
+#[test]
+fn a_ql_read_keeps_its_published_assessment_without_sampling_memory() {
+    let store =
+        StoreService::new(StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On))
+            .expect("store")
+            .with_capacity(counted);
+    load(&store, DATA);
+    store.rematerialise(Ruleset::Owl2Ql).expect("reasoned");
+    READINGS.set(Some(0));
+    let stopped = (store.consistency(), status(&store, READ));
+    READINGS.set(None);
+    let again = (store.consistency(), status(&store, READ));
+    assert_eq!(stopped.0, crate::ConsistencyStatus::Consistent);
+    assert_eq!(stopped, again);
+}
+
+/// Resource failure while assessing a QL candidate leaves the publication intact.
+#[test]
+fn a_stopped_ql_assessment_leaves_the_publication_intact() {
+    let store = Arc::new(
+        StoreService::new(StoreConfig {
+            gates_undecided: crate::UndecidedPolicy::Refuse,
+            ..StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On)
+        })
+        .expect("store")
+        .with_capacity(counted),
+    );
+    let ql = pipeline(&store, ReasoningMode::Owl2Ql);
+    load(&store, DATA);
+    store.rematerialise(Ruleset::Owl2Ql).expect("reasoned");
+    let before = store.current_revision();
+
+    // The request loses its memory reading after preflight, with a published basis still held.
+    hooks::AFTER_PREFLIGHT.set(Some(Box::new(|| READINGS.set(Some(0)))));
+    let written = ql.execute_update_str(&format!("{PREFIXES}INSERT DATA {{ :fido a :Dog }}"));
+    hooks::AFTER_PREFLIGHT.set(None);
+    let status = store.consistency();
+    READINGS.set(None);
+
+    assert!(written.is_err(), "the interrupted candidate published");
+    assert_eq!(store.current_revision(), before);
+    assert_eq!(status, crate::ConsistencyStatus::Consistent);
+}
+
+thread_local! {
+    /// Whether the commit's shared memory watch reports unreadable memory on its next poll.
+    static WITNESS_MEMORY_UNREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn switchable_witness_memory() -> nrese_exec::memory::Reading {
+    if WITNESS_MEMORY_UNREAD.get() {
+        Err(nrese_exec::memory::Unread::Failed)
+    } else {
+        Ok(1 << 20)
+    }
+}
+
+/// Runs `run` under a shared commit watch that starts readable and turns unreadable right
+/// before the commit's ill-typed witness search polls again.
+fn with_stopped_witness_search(run: impl FnOnce()) {
+    WITNESS_MEMORY_UNREAD.set(false);
+    hooks::BEFORE_ILL_TYPED_SEARCH.set(Some(Box::new(|| {
+        std::thread::sleep(std::time::Duration::from_micros(
+            nrese_exec::memory::MemoryWatch::INTERVAL_MICROS + 2_000,
+        ));
+        WITNESS_MEMORY_UNREAD.set(true);
+    })));
+    crate::service::test_memory_watch::with(1 << 30, switchable_witness_memory, run);
+    hooks::BEFORE_ILL_TYPED_SEARCH.set(None);
+    WITNESS_MEMORY_UNREAD.set(false);
+}
+
+/// A stopped ill-typed search proves nothing even when the rules have found no clash.
+#[test]
+fn an_ill_typed_search_stopped_at_a_dl_commit_records_no_verdict_and_the_next_read_searches() {
+    check_stopped_dl_commit(DATA, "rules");
+}
+
+/// A stopped ill-typed search proves nothing even when U1 has found no clash.
+#[test]
+fn an_ill_typed_search_stopped_at_an_upper_bound_commit_leaves_the_verdict_for_the_next_read() {
+    check_stopped_dl_commit(
+        &format!("{DATA} :A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :rex a :A ."),
+        "delta",
+    );
+}
+
+/// Let the reasoning and bounds finish, then stop the commit's witness search. The revision
+/// has no verdict. Once memory is readable, its next read searches and is complete and consistent.
+fn check_stopped_dl_commit(data: &str, route: &str) {
+    let store = StoreService::new(StoreConfig::in_memory()).expect("store");
+    let store = Arc::new(store);
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    commit(&dl, data);
+    with_stopped_witness_search(|| commit(&dl, ":fido a :Dog ."));
+    assert_eq!(store.dl_bounds().last, route);
+    let at = store.current_revision();
+    let recorded = (store.dl().status()).filter(|s| s.revision == at);
+    assert!(
+        recorded.is_none(),
+        "a verdict recorded at the stopped revision: {recorded:?}"
+    );
+    let read = (status(&store, READ), store.consistency());
+    assert!(
+        read.0.starts_with("complete") && read.1 == crate::ConsistencyStatus::Consistent,
+        "after the stop: {read:?}"
+    );
+}
+
+/// OWL 2 Structural Specification §5.7: a literal's lexical form must belong to its
+/// datatype. The read must withhold consistency and completeness even where the DL engine
+/// can model the logical axioms and the commit left no verdict.
+#[test]
+fn a_dl_read_does_not_record_consistency_for_an_ill_typed_literal() {
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    commit(&dl, DATA);
+
+    // U1 shares the existential witness, so it collides with the disjoint ranges. The
+    // logical axioms have a model with a different successor for each individual.
+    let schema =
+        ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .
+         :Left rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:allValuesFrom :C ] .
+         :Right rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:allValuesFrom :D ] .
+         :C owl:disjointWith :D . :left a :A, :Left . :right a :A, :Right .";
+    // Let the rules and U1 use memory. The commit's DL witness search then stops.
+    with_stopped_witness_search(|| {
+        commit(
+            &dl,
+            &format!("{schema} :d a owl:AnnotationProperty . {ILL_TYPED}"),
+        );
+    });
+    let at = store.current_revision();
+    let committed = store.dl().status().filter(|report| report.revision == at);
+    assert!(committed.is_none(), "the commit left {committed:?}");
+
+    let read = status(&store, READ);
+    let recorded = store
+        .dl()
+        .status()
+        .filter(|report| report.revision == at)
+        .expect("the read reached the consistency engine");
+    let snapshot = store.engine().snapshot();
+    let witness = super::Certificate::of(&snapshot)
+        .expect("the read has a certified revision")
+        .ill_typed(&snapshot, &|| false)
+        .flatten();
+    assert!(
+        witness.is_some(),
+        "the store still holds the ill-typed literal"
+    );
+    println!(
+        "F3 engine={} verdict={:?} read={read}",
+        recorded.consistency.engine, recorded.consistency.verdict
+    );
+    assert_eq!(
+        (
+            recorded.consistency.verdict == crate::dl::Verdict::Consistent,
+            read.starts_with("complete"),
+        ),
+        (false, false),
+        "an ill-typed literal withholds the read verdict and completeness"
+    );
+}
+
+/// Removing the last occurrence of the literal needs one scan for both the DL verdict and
+/// the version's certificate. Both must then vouch for the repaired store.
+#[test]
+fn a_dl_witness_search_is_shared_when_the_last_ill_typed_literal_is_removed() {
+    use crate::dl::query::ILL_TYPED_AFTER_CALLS;
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    commit(
+        &dl,
+        &format!("{DATA} :d a owl:DatatypeProperty . {ILL_TYPED}"),
+    );
+    assert_eq!(store.consistency(), crate::ConsistencyStatus::Unknown);
+    ILL_TYPED_AFTER_CALLS.set(0);
+    dl.execute_update_str(&format!("{PREFIXES}DELETE DATA {{ {ILL_TYPED} }}"))
+        .expect("delete the sole occurrence");
+    assert_eq!(
+        ILL_TYPED_AFTER_CALLS.replace(0),
+        1,
+        "commit witness searches"
+    );
+    let recorded = store.dl().status().expect("the repair's verdict");
+    assert_eq!(recorded.revision, store.current_revision());
+    assert_eq!(recorded.consistency.verdict, crate::dl::Verdict::Consistent);
+    assert_eq!(store.consistency(), crate::ConsistencyStatus::Consistent);
+    assert!(status(&store, READ).starts_with("complete"));
+}
+
+/// Even if the tableau finds a model, the commit gate must withhold consistency when its
+/// RDF data contain an ill-typed literal. The real tableau also has its own approximation guard.
+#[test]
+fn a_dl_witness_search_checks_even_a_tableau_model() {
+    use crate::dl::{Verdict, gate};
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    gate::TABLEAU_FINDS_MODEL.set(true);
+    commit(
+        &dl,
+        &format!(
+            "{DATA} :A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . \
+                  :a a :A . :B owl:disjointWith :C . {ILL_TYPED}"
+        ),
+    );
+    let checked = store
+        .dl()
+        .status()
+        .expect("the write's verdict")
+        .consistency;
+    assert_eq!(checked.engine, "hypertableau", "{checked:?}");
+    assert_eq!(
+        checked.verdict,
+        Verdict::Unknown(gate::ILL_TYPED.to_owned())
+    );
+}
+
+/// A pending proof has no reusable verdict once the gate's request has stopped. Calling the
+/// gate directly leaves the separately cancelled publication out of the experiment.
+#[test]
+fn a_dl_witness_search_stops_with_the_gate_request() {
+    use crate::dl::{Verdict, bounds, gate, query};
+    use crate::mutation::evidence::{EvidenceView, nothing_shown};
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    commit(&dl, DATA);
+    let mut tx = store.engine().transaction();
+    tx.insert(
+        nrese_rdf::Quad::new(
+            nrese_rdf::NamedNode::new_unchecked("http://example.com/fido"),
+            nrese_rdf::vocab::rdf::TYPE,
+            nrese_rdf::NamedNode::new_unchecked("http://example.com/Dog"),
+            nrese_rdf::GraphName::DefaultGraph,
+        )
+        .as_ref(),
+    );
+    let mut prepared = bounds::prepare(&store, &tx, nrese_reasoner::eval::NEVER, false);
+    assert!(prepared.proves_consistency);
+    let gate = gate::check_commit(
+        &store,
+        &tx,
+        &|| true,
+        &mut prepared,
+        &EvidenceView::new(&crate::ReadScope::All, &tx),
+        &|_, _| nothing_shown(),
+        &nrese_exec::Envelope::unlimited(),
+    );
+    assert_eq!(
+        gate.checked.verdict,
+        Verdict::Unknown(query::UNCHECKED.to_owned())
+    );
+    assert!(!gate.record_verdict, "another read must be able to retry");
+}
+
+/// A pinned consistency read still checks its DL record's ill-typed witness after DL is
+/// switched off at the same revision. A new read answers under the new record.
+#[test]
+fn an_ill_typed_consistency_reading_decides_from_one_observation() {
+    use crate::ConsistencyStatus::{Consistent, Unknown};
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    commit(
+        &dl,
+        &format!("{DATA} :d a owl:DatatypeProperty . {ILL_TYPED}"),
+    );
+    let snapshot = store.engine().snapshot();
+    assert_eq!(store.consistency(), Unknown);
+    store.use_dl(false, false);
+    assert_eq!(store.current_revision(), snapshot.revision());
+    assert_eq!(
+        (store.consistency_at(&snapshot, None), store.consistency()),
+        (Unknown, Consistent)
+    );
+}
+
+/// A consistency reading inside a registration of rules, after the rules are registered and
+/// before a certificate is made under them: a store holding an ill-typed literal, materialised
+/// under `owl2-rl` (its certificate that program's, which keeps no witness: `consistent`), is
+/// given an `owl2-ql` pipeline. During registration a read still sees the old version's
+/// verdict. Once the replacement record is published it answers unknown.
+#[test]
+fn a_consistency_read_during_rule_registration_answers_the_published_record() {
+    use crate::ConsistencyStatus::{Consistent, Unknown};
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    commit(&pipeline(&store, ReasoningMode::Disabled), ILL_TYPED);
+    store.rematerialise(Ruleset::Owl2Rl).expect("reasoned");
+    assert_eq!(store.consistency(), Consistent);
+    let (reader, seen) = (Arc::clone(&store), Arc::new(Mutex::new(None)));
+    let into = Arc::clone(&seen);
+    hooks::AFTER_RULES_REGISTERED.set(Some(Box::new(move || {
+        *into.lock().unwrap() = Some(reader.consistency());
+    })));
+    let _ql = pipeline(&store, ReasoningMode::Owl2Ql);
+    hooks::AFTER_RULES_REGISTERED.set(None);
+    assert_eq!(*seen.lock().unwrap(), Some(Consistent), "read in the gap");
+    assert_eq!(store.consistency(), Unknown, "read after recertification");
+}
+
+/// A commit's search for its base's ill-typed literal (`dl::query::ill_typed_after`) where an
+/// earlier commit deleted the base's 20 000 occurrences, its deletions a run of their own (left
+/// uncompacted: the run they were inserted in, with 100 000 other statements, is more than the
+/// compaction's fanout times larger), and the commit inserts one more, its stop raised once
+/// the search has begun: the search stops (nothing kept) within its poll, while it passes the
+/// deleted keys, before it reaches the one inserted.
+#[test]
+fn an_ill_typed_search_past_deleted_occurrences_stops_within_its_poll() {
+    use nrese_engine::{EncodedQuad, Engine, EngineConfig, QuadPattern, ReadModel};
+    let engine = Engine::new(EngineConfig::default()).expect("engine");
+    let ex = "http://example.org/";
+    let integer = "\"abc\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let held = (0..20_000).map(|i| format!("<{ex}s{i}> <{ex}d> {integer} .\n"));
+    let other = (0..100_000).map(|i| format!("<{ex}f{i}> <{ex}e> <{ex}g> .\n"));
+    let data: String = held.chain(other).collect();
+    let mut tx = engine.transaction();
+    let parser = nrese_rdf_io::RdfParser::from_format(nrese_rdf_io::RdfFormat::Turtle);
+    for quad in parser.for_reader(data.as_bytes()) {
+        tx.insert(quad.expect("a statement").as_ref());
+    }
+    tx.commit().expect("inserted");
+    let snapshot = engine.snapshot();
+    let mut all = snapshot.quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all());
+    let any = all.find(|q| q.object.kind().is_dictionary_literal());
+    let any = any.expect("the literal");
+    let mut held = QuadPattern::all();
+    held.object = Some(any.object);
+    let mut gone = engine.transaction();
+    gone.remove_matching(&held).expect("deleted");
+    gone.commit().expect("deleted");
+    let mut tx = engine.transaction();
+    let keep = tx.intern(nrese_rdf::NamedNodeRef::new_unchecked("http://example.org/keep").into());
+    tx.insert_encoded(EncodedQuad::new(keep, any.predicate, any.object, any.graph));
+    let asked = std::cell::Cell::new(0u32);
+    let stop = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 1
+    };
+    let found = crate::dl::query::ill_typed_after(&tx, Some(any.object), &stop);
+    assert_eq!((found, asked.get()), (None, 2), "found, and the stop asked");
+}
+
+/// A commit on a store in quarantine whose rules equate two literals (two spellings of one
+/// value under a functional property), under OWL 2 RL with the QL rewriting on. The
+/// quarantine's invalidation takes the kept state and its marker before the commit publishes,
+/// so the mark the equality calls for rests on the version's certificate alone. A read of the
+/// equated values is `sound-only`, naming the equality:
+/// - after a repair commit's publication, before its revalidation;
+/// - after its revalidation, which takes the store out of quarantine;
+/// - after a certificate made again (`use_reasoning_rules`) under OWL 2 RL. Under other rules
+///   first, the read is `not-certified`: the certificate was made again, and none vouches.
+///
+/// A repair commit of an equality that fails after staging keeps the old assessed hold.
+/// A read of the property still returns only the old value.
+#[test]
+fn a_commit_in_quarantine_that_equates_two_literals_is_never_told_complete() {
+    const INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+    const DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
+    const EQUALITY: &str = "an owl:sameAs between literals";
+    type Answer = (Vec<(String, String)>, Option<crate::Claim>);
+    /// A store in `dir` holding `data` and `:a a owl:Nothing`, reasoned under OWL 2 RL with the
+    /// QL rewriting on: inconsistent, so in quarantine.
+    fn quarantined(dir: &Path, data: &str) -> Arc<StoreService> {
+        let config = StoreConfig {
+            ql_rewriting: crate::QlRewritingMode::On,
+            ..StoreConfig::on_disk(dir)
+        };
+        let store = StoreService::new(config).expect("store");
+        load(&store, &format!("{data} :a a owl:Nothing ."));
+        store.rematerialise(Ruleset::Owl2Rl).expect("reasoned");
+        Arc::new(store)
+    }
+    /// The values of `?v` in `select` (over [`PREFIXES`]), as (lexical form, datatype), sorted,
+    /// and the answer's status.
+    fn answer(store: &StoreService, select: &str) -> Answer {
+        let request = SparqlQueryRequest::all(format!("{PREFIXES}{select}"));
+        let answer = store.execute_query(&request).expect("answered");
+        let json: serde_json::Value = serde_json::from_slice(&answer.payload).expect("json");
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+        let mut values: Vec<_> = (json["results"]["bindings"].as_array().into_iter().flatten())
+            .map(|b| (text(&b["v"]["value"]), text(&b["v"]["datatype"])))
+            .collect();
+        values.sort();
+        (values, answer.completeness)
+    }
+    /// The status's word and its reasons, for the cell's line.
+    fn said(status: &Option<crate::Claim>) -> String {
+        let reasons: Vec<&str> = (status.iter())
+            .flat_map(|s| s.reasons.iter().map(|r| r.text.as_str()))
+            .collect();
+        format!(
+            "{} {reasons:?}",
+            status.as_ref().map_or("none", |s| s.as_str())
+        )
+    }
+    /// `sound-only`, naming the equality.
+    fn withheld(status: &Option<crate::Claim>) -> bool {
+        status.as_ref().is_some_and(|s| {
+            s.as_str() == "sound-only" && s.reasons.iter().any(|r| r.text.contains(EQUALITY))
+        })
+    }
+    let mut cells = Cells::default();
+    let dir = tempfile::tempdir().expect("dir");
+    let equated =
+        format!(":g a owl:FunctionalProperty . :t :g \"2\"^^<{INTEGER}> , \"2.0\"^^<{DECIMAL}> .");
+    let read = "SELECT ?v { :t :g ?v }";
+
+    // The repair commit that succeeds.
+    let store = quarantined(&dir.path().join("committed"), "");
+    let rl = pipeline(&store, ReasoningMode::Owl2Rl);
+    let before = store.is_quarantined();
+    let seen = Arc::new(Mutex::new(None));
+    let (reader, kept) = (Arc::clone(&store), Arc::clone(&seen));
+    hooks::BEFORE_REVALIDATION.set(Some(Box::new(move || {
+        *kept.lock().unwrap() = Some((reader.is_quarantined(), answer(&reader, read)));
+    })));
+    let repaired = rl.apply(
+        MutationCommand::Update(SparqlUpdateRequest::new(format!(
+            "{PREFIXES}DELETE DATA {{ :a a owl:Nothing }} ; INSERT DATA {{ {equated} }}"
+        ))),
+        &Requester::all(),
+        &MutationTicket::new(),
+    );
+    hooks::BEFORE_REVALIDATION.set(None);
+    let seen = seen.lock().unwrap().take();
+    match (before, repaired, seen) {
+        (false, _, _) => cells.unmet("a repair commit", "the store wasn't in quarantine"),
+        (true, Err(error), _) => {
+            cells.unmet("a repair commit", &format!("the commit failed: {error}"))
+        }
+        (true, Ok(_), None) => cells.unmet(
+            "a repair commit",
+            "the commit didn't reach its revalidation",
+        ),
+        (true, Ok(_), Some((quarantined, (values, status)))) => {
+            if !quarantined {
+                cells.unmet(
+                    "a repair commit before its revalidation",
+                    "the store wasn't in quarantine",
+                );
+            }
+            let name = "a repair commit before its revalidation";
+            println!("{name}: values {values:?}");
+            cells.check(name, &said(&status), |_| withheld(&status), "withheld");
+            let name = "a repair commit after its revalidation";
+            let left = !store.is_quarantined();
+            cells.check(
+                &format!("{name} | out of quarantine"),
+                &left.to_string(),
+                |_| left,
+                "true",
+            );
+            let (values, status) = answer(&store, read);
+            println!("{name}: values {values:?}");
+            cells.check(name, &said(&status), |_| withheld(&status), "withheld");
+            store.use_reasoning_rules(Some(Ruleset::Rdfs.into()));
+            let (_, status) = answer(&store, read);
+            let name = "a repair commit and a certificate made again under rdfs";
+            let none = status
+                .as_ref()
+                .is_some_and(|s| s.as_str() == "not-certified" && s.reasons.is_empty());
+            cells.check(name, &said(&status), |_| none, "not-certified, no reasons");
+            store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+            let (values, status) = answer(&store, read);
+            let name = "a repair commit and a certificate made again under owl2-rl";
+            println!("{name}: values {values:?}");
+            cells.check(name, &said(&status), |_| withheld(&status), "withheld");
+        }
+    }
+
+    // The repair commit that fails after staging: its log write is refused.
+    let store = quarantined(
+        &dir.path().join("failed"),
+        &format!(":s :p \"1\"^^<{INTEGER}> ."),
+    );
+    let rl = pipeline(&store, ReasoningMode::Owl2Rl);
+    let before = store.is_quarantined();
+    let refused: nrese_engine::CommitNote<'_> = Box::new(|_| {
+        Err(nrese_engine::NoteError::Refused(std::io::Error::other(
+            "refused by the test",
+        )))
+    });
+    let failed = rl.apply_noted(
+        MutationCommand::Update(SparqlUpdateRequest::new(format!(
+            "{PREFIXES}DELETE DATA {{ :a a owl:Nothing }} ; \
+             INSERT DATA {{ :p a owl:FunctionalProperty . :s :p \"1.0\"^^<{DECIMAL}> }}"
+        ))),
+        &Requester::all(),
+        &MutationTicket::new(),
+        Some(refused),
+    );
+    let by_the_note = |error: &crate::MutationError| {
+        matches!(
+            error,
+            crate::MutationError::Store {
+                source: crate::StoreError::Engine(nrese_engine::EngineError::CommitNoteRefused(_)),
+                ..
+            }
+        )
+    };
+    match (before, failed) {
+        (false, _) => cells.unmet("a failed commit", "the store wasn't in quarantine"),
+        (true, Ok(_)) => cells.unmet("a failed commit", "the commit didn't fail"),
+        (true, Err(error)) if !by_the_note(&error) => cells.unmet(
+            "a failed commit",
+            &format!("the commit failed otherwise: {error:?}"),
+        ),
+        (true, Err(_)) => {
+            store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+            let name = "a failed commit and a certificate made again";
+            let (values, status) = answer(&store, "SELECT ?v { :s :p ?v }");
+            let verdict = store.consistency();
+            cells.check(
+                &format!("{name} | the held verdict"),
+                verdict.as_str(),
+                |word| word == "inconsistent" && store.is_quarantined(),
+                "inconsistent and held",
+            );
+            let complete = |s: &Option<crate::Claim>| s.as_ref().is_some_and(|s| s.complete);
+            cells.check(
+                &format!("{name} | the status"),
+                &said(&status),
+                |_| status.is_some() && !complete(&status),
+                "not complete",
+            );
+            let stored = vec![("1".to_owned(), INTEGER.to_owned())];
+            cells.check(
+                &format!("{name} | the answer"),
+                &format!("{values:?}"),
+                |_| values == stored,
+                &format!("{stored:?}"),
+            );
+        }
+    }
+    cells.finish();
 }

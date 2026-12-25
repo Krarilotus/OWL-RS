@@ -40,6 +40,9 @@ spec.loader.exec_module(verify)
 from verifykit import scenario  # noqa: E402
 from verifykit.server import LaunchError, Server  # noqa: E402
 
+READS = ("benches/suite/suitekit/__init__.py", "benches/suite/suitekit/processes.py",
+         "scripts/verify/build-on-host.sh", "scripts/verify/verify.py", "scripts/verify/verifykit/")
+
 # nrese-server's routes the self-test and the doctor read, answered as it answers them (compact
 # JSON), its words when its port is taken, and with VERIFY_STAND_IN=never-ready a /readyz of 503.
 # With VERIFY_STAND_IN=behind-a-launcher it is a launcher, as a Windows venv's python.exe is: the
@@ -578,6 +581,24 @@ class Refusals(unittest.TestCase):
         for case, message in cases:
             with self.subTest(message=message), self.assertRaisesRegex(scenario.ScenarioError, re.escape(message)):
                 scenario.from_dict({"step": [case]}, "case")
+
+
+class Jobs(unittest.TestCase):
+    """verify.py jobs (verifykit/jobs.py): the build and the run go to the checks host the private
+    overlay's [fleet] verify names, never a timed host; without the overlay none is written."""
+
+    def test_both_jobs_go_to_the_overlays_checks_host_and_none_without_it(self):
+        from unittest.mock import patch
+        from verifykit import jobs
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        isolation.repo(root / "repo", 1)
+        (root / "overlay").mkdir()
+        (root / "overlay" / "hosts.toml").write_text('[fleet]\nverify = ["checks-host"]\n', encoding="utf-8")
+        with patch.dict(os.environ, {"NRESE_BENCH_PRIVATE": str(root / "overlay")}):
+            found = jobs.jobs(root / "repo", "HEAD", "HEAD", [], [], 500, "test")
+        self.assertEqual([j["requires"]["hosts"] for j in found.values()], [["checks-host"]] * 2)
+        with patch.dict(os.environ, {"NRESE_BENCH_PRIVATE": ""}), self.assertRaises(SystemExit):
+            jobs.jobs(root / "repo", "HEAD", "HEAD", [], [], 500, "test")
 
 
 if __name__ == "__main__":

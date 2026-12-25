@@ -322,6 +322,21 @@
           "x-env": "NRESE_BULK_LOAD_MEMORY",
           "x-unit": "bytes-or-share"
         },
+        "compaction_memory": {
+          "default": "unlimited",
+          "description": "What a merge of index runs may hold beside the run it builds, by a conservative planning bound; below its floor a merge builds one order at a time (0 or unlimited: none).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "string"
+          ],
+          "x-env": "NRESE_COMPACTION_MEMORY",
+          "x-unit": "bytes-or-share",
+          "x-unlimited": [
+            "0",
+            "unlimited"
+          ]
+        },
         "graph_read_timeout": {
           "default": "30s",
           "description": "A Graph Store or statements read.",
@@ -363,7 +378,7 @@
         },
         "process_memory": {
           "default": "75%",
-          "description": "The memory the server may hold before a materialisation or a commit's reasoning stops with an error instead of taking the machine; 0 is unlimited.",
+          "description": "The memory the server may hold before a materialisation or a commit's reasoning stops with an error instead of taking the machine; 0 is unlimited. Keep it at the default or lower: an operation it stops can go past it before it stops.",
           "minimum": 0,
           "type": [
             "integer",
@@ -675,7 +690,7 @@
         },
         "outside_profile": {
           "default": "proven",
-          "description": "Under owl2-dl, what a classification answers on an input outside OWL 2 DL: where a procedure proven sound for the input applies, its answer, marked as outside the profile (proven, the default); or the DL engines' answer on the part they read, marked incomplete (dl-part). A repository's outside_profile overrides it.",
+          "description": "Under owl2-dl, what a classification answers on an input the DL engines leave part of out: where a procedure proven sound for the input applies, its answer, marked with what the engines left out (proven, the default); or the DL engines' answer on the part they read, marked incomplete (dl-part). A repository's outside_profile overrides it.",
           "enum": [
             "proven",
             "dl-part"
@@ -685,7 +700,7 @@
         },
         "threads": {
           "default": 0,
-          "description": "Under owl2-dl, the workers of a classification (0: every core).",
+          "description": "Under owl2-dl, the workers of a classification, of the commit gate's consistency check and of the exact query services (0: every core).",
           "minimum": 0,
           "type": "integer",
           "x-env": "NRESE_DL_THREADS"
@@ -743,6 +758,22 @@
           ],
           "x-env": "NRESE_FEDERATION_TIMEOUT_MS",
           "x-unit": "milliseconds"
+        }
+      },
+      "type": "object"
+    },
+    "gates": {
+      "additionalProperties": false,
+      "properties": {
+        "undecided": {
+          "default": "mark",
+          "description": "What to do when the store's consistency cannot be decided.",
+          "enum": [
+            "mark",
+            "refuse"
+          ],
+          "type": "string",
+          "x-env": "NRESE_GATES_UNDECIDED"
         }
       },
       "type": "object"
@@ -948,6 +979,20 @@
       },
       "type": "object"
     },
+    "rdf": {
+      "additionalProperties": false,
+      "properties": {
+        "max_triple_term_depth": {
+          "default": 128,
+          "description": "How deep triple terms may nest in what the store is asked to write; deeper is refused. It may only lower the ceiling, 128.",
+          "maximum": 128,
+          "minimum": 0,
+          "type": "integer",
+          "x-env": "NRESE_MAX_TRIPLE_TERM_DEPTH"
+        }
+      },
+      "type": "object"
+    },
     "reasoner": {
       "additionalProperties": false,
       "properties": {
@@ -999,9 +1044,26 @@
           "type": "string",
           "x-env": "NRESE_REASONING_MODE"
         },
+        "ql_consistency": {
+          "default": "off",
+          "description": "Run the OWL 2 QL consistency assessment on a primary (experimental in v1.5.1). Fixed at open.",
+          "enum": [
+            "off",
+            "on"
+          ],
+          "type": "string",
+          "x-env": "NRESE_QL_CONSISTENCY"
+        },
+        "ql_hub_degree": {
+          "default": 256,
+          "description": "Incident statements above which OWL 2 QL keeps a source record (at least 2).",
+          "minimum": 2,
+          "type": "integer",
+          "x-env": "NRESE_QL_HUB_DEGREE"
+        },
         "ql_rewriting": {
           "default": "auto",
-          "description": "OWL 2 QL answers through existentials by tree-witness rewriting of queries: auto under owl2-ql, on under owl2-ql and owl2-rl, or off.",
+          "description": "OWL 2 QL answers through existentials by tree-witness rewriting of queries: auto under owl2-ql, on under owl2-ql and owl2-rl (on is experimental under owl2-rl in v1.5.1), or off.",
           "enum": [
             "auto",
             "on",
@@ -1018,7 +1080,7 @@
         "support_sets": {
           "default": 16,
           "description": "Support graph sets kept per inferred statement for inferred = \"supported\" in the access policy (at least 1): a bound on memory and work; a reader past it is decided by the closure of its graphs, with the same answers.",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer",
           "x-env": "NRESE_REASONING_SUPPORT_SETS"
         },
@@ -1182,6 +1244,21 @@
           "type": "string",
           "x-env": "NRESE_SHACL_GATE_SEVERITY"
         },
+        "reject_results": {
+          "default": 10,
+          "description": "The count limit for each list in a SHACL refusal (0 or unlimited: no count limit). The write's memory budget also applies.",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "string"
+          ],
+          "x-env": "NRESE_SHACL_REJECT_RESULTS",
+          "x-unit": "count",
+          "x-unlimited": [
+            "0",
+            "unlimited"
+          ]
+        },
         "shapes_graph": {
           "default": "http://rdf4j.org/schema/rdf4j#SHACLShapeGraph",
           "description": "The graph of the shapes validation uses (an IRI).",
@@ -1305,14 +1382,14 @@
         "reader_documents_per_probe": {
           "default": 10,
           "description": "Documents a reader corpus walk visits for the work of one probe: after commits, a kept corpus is derived while the terms touched since are at most its documents over this, else walked again (measured in work; at least 1). A latency-first store with one tenant may raise it.",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer",
           "x-env": "NRESE_READER_DOCUMENTS_PER_PROBE"
         },
         "reader_walk_slice": {
           "default": 1024,
           "description": "Words of bits (64 terms each) one slice of a reader corpus walk covers at most; each slice also holds 16 bytes a term.",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer",
           "x-env": "NRESE_READER_WALK_SLICE"
         },

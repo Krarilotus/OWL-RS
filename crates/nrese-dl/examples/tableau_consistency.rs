@@ -244,6 +244,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 lazy_definitions: config.lazy_definitions && !config.keep_model,
                 complements: config.complements && !config.keep_model,
                 exact_provenance,
+                max_clause_variables: nrese_dl::tableau::MAX_CLAUSE_VARIABLES,
             },
         );
         let normalise_time = at.elapsed();

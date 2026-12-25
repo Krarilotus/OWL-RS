@@ -538,7 +538,7 @@ fn a_load_that_stops_keeps_the_answers_and_the_certificate() {
     let store_dir = dir.path().join("store");
     let config = || StoreConfig {
         ql_rewriting: QlRewritingMode::On,
-        ..StoreConfig::on_disk(&store_dir)
+        ..StoreConfig::on_disk(&store_dir).with_ql_consistency(nrese_store::QlConsistency::On)
     };
     let request = |files: &[&Path], replace, invalid| BulkLoadRequest {
         files: files.iter().map(|f| f.to_path_buf()).collect(),
@@ -565,18 +565,32 @@ fn a_load_that_stops_keeps_the_answers_and_the_certificate() {
         ask(&store),
         "the certificate's rewriting answers the existential"
     );
-    let certified = (store.reasoning_state(), store.consistency());
+    // The recorded identity of the closure is preserved across a reopen.
+    let recorded = |store: &StoreService| {
+        let state = store.reasoning_state();
+        state.map(|s| {
+            (
+                s.ruleset,
+                s.fingerprint,
+                s.violations,
+                s.compact_equality,
+                s.nil_lists,
+            )
+        })
+    };
+    let certified = recorded(&store);
+    let consistency = store.consistency();
     let (revision, written) = (store.current_revision(), marker());
     assert!(
-        certified.0.is_some() && written.is_some(),
+        certified.is_some() && written.is_some(),
         "the store is certified"
     );
     let mut wrong = Vec::new();
-    let unchanged = |store: &StoreService, after: &str, wrong: &mut Vec<String>| {
+    let unchanged = |store: &StoreService, after: &str, expected, wrong: &mut Vec<String>| {
         let seen = [
             (ask(store), "the answer"),
             (
-                (store.reasoning_state(), store.consistency()) == certified,
+                recorded(store) == certified && store.consistency() == expected,
                 "the certificate",
             ),
             (store.current_revision() == revision, "the revision"),
@@ -620,7 +634,7 @@ fn a_load_that_stops_keeps_the_answers_and_the_certificate() {
         if result.is_ok() {
             wrong.push(format!("{stop}: the load didn't stop"));
         }
-        unchanged(&store, stop, &mut wrong);
+        unchanged(&store, stop, consistency, &mut wrong);
     }
     // A statement the store holds: no blank node, so nothing new.
     let known = file("known.ttl", &format!("{prefixes}:a a :A .\n"));
@@ -630,10 +644,10 @@ fn a_load_that_stops_keeps_the_answers_and_the_certificate() {
             "a load of what is there added something: {again:?}"
         ));
     }
-    unchanged(&store, "a load that adds nothing", &mut wrong);
+    unchanged(&store, "a load that adds nothing", consistency, &mut wrong);
     drop(store);
     let store = StoreService::new(config()).unwrap();
-    unchanged(&store, "after a reopen", &mut wrong);
+    unchanged(&store, "after a reopen", consistency, &mut wrong);
     store
         .bulk_load(&request(&[&whole], false, quarantine))
         .unwrap();

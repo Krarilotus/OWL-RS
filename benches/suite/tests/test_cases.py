@@ -18,6 +18,10 @@ sys.path.insert(0, str(HERE.parent))
 import isolation  # noqa: E402
 from suitekit import cases  # noqa: E402
 
+READS = ("benches/CATALOG.md", "benches/cases/core.toml", "benches/cases/sparql.toml", "benches/datasets.toml",
+         "benches/fast/fast.py", "benches/hosts.toml", "benches/suite/suitekit/*",
+         "benches/suite/systems.toml", "benches/suite/workloads.toml")
+
 SUITE = HERE.parent
 
 
@@ -63,6 +67,14 @@ class Mistakes(unittest.TestCase):
         self.assertEqual(self.problems(absent={"main": "supported inference"}), [])
         self.assertEqual(self.problems(tool="classify-el", phases=["read", "normalise", "wall"]), [])
         self.assertEqual(self.problems(tool="classify-horn", phases=["read", "owl", "write"]), [])
+        self.assertEqual(self.problems(fresh_scratch=True), [])
+
+    def test_an_emptied_page_cache_needs_a_warm_first_process(self):
+        """A case's first process runs its setup, so it meets the cache warm: a page_cache with
+        cold or store-cold starts with warm, or a warm process would carry an emptied mode's name."""
+        self.assertEqual(self.problems(page_cache=["warm", "cold", "store-cold"]), [])
+        for modes in (["store-cold"], ["cold", "warm"], ["store-cold", "warm"]):
+            self.assertTrue(any("starts with warm" in p for p in self.problems(page_cache=modes)), modes)
 
     def test_each_mistake_is_named(self):
         for changes, words in [
@@ -89,6 +101,10 @@ class Mistakes(unittest.TestCase):
             # unobserved after the drop).
             ({"tool": "classify-el", "phases": ["read", "normalise", "saturate", "assemble", "write"]},
              "phases: leaving out prepare, it declares wall"),
+            # README.md `fresh_scratch`: true or left out; a setup's store would be gone for every
+            # process after the first.
+            ({"fresh_scratch": "yes"}, "fresh_scratch is true or left out"),
+            ({"fresh_scratch": True, "setup": ["--store", "{scratch}/store"]}, "never beside a setup"),
         ]:
             with self.subTest(changes=changes):
                 found = self.problems(**changes)

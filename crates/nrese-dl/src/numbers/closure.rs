@@ -19,7 +19,8 @@
 //! equations set apart, or that an equation sets to a fraction, refutes the problem.
 
 use hashbrown::{HashMap, HashSet};
-use nrese_owl::Term;
+use nrese_exec::Stop;
+use nrese_owl::{Poll, Term};
 
 use super::problem::{Dir, Expr, NumberProblem};
 
@@ -72,8 +73,14 @@ struct Facts {
     domain: HashMap<Dir, Term>,
 }
 
-fn facts(p: &NumberProblem) -> Facts {
-    let has = |sub: Expr, sup: Expr| p.inclusions.iter().any(|i| i.sub == sub && i.sup == sup);
+/// The facts of `p`, each inclusion, bound and domain a unit of `poll`'s.
+fn facts(p: &NumberProblem, poll: &mut Poll<'_>) -> Result<Facts, Stop> {
+    let mut pairs: HashSet<(Expr, Expr)> = HashSet::with_capacity(p.inclusions.len());
+    for i in &p.inclusions {
+        poll.tick(1)?;
+        pairs.insert((i.sub, i.sup));
+    }
+    let has = |sub: Expr, sup: Expr| pairs.contains(&(sub, sup));
     let mut f = Facts {
         singleton: HashMap::new(),
         defined: Vec::new(),
@@ -84,6 +91,7 @@ fn facts(p: &NumberProblem) -> Facts {
     let mut at_most: HashMap<(Term, Dir), u64> = HashMap::new();
     let mut seen: HashSet<(Term, Dir, Term)> = HashSet::new();
     for i in &p.inclusions {
+        poll.tick(1)?;
         let Expr::Class(c) = i.sub else {
             continue;
         };
@@ -112,29 +120,34 @@ fn facts(p: &NumberProblem) -> Facts {
             *e = (*e).min(u64::from(n));
         }
     }
-    for &d in &p.functional {
-        for (&(c, d2), _) in at_least.iter().filter(|&(&(_, d2), &n)| d2 == d && n >= 1) {
-            let e = at_most.entry((c, d2)).or_insert(u64::MAX);
+    for (&(c, d), &n) in &at_least {
+        poll.tick(1)?;
+        if n >= 1 && p.functional.contains(&d) {
+            let e = at_most.entry((c, d)).or_insert(u64::MAX);
             *e = (*e).min(1);
         }
     }
     for (&key, &n) in &at_least {
+        poll.tick(1)?;
         if at_most.get(&key) == Some(&n) {
             f.exact.insert(key, n);
         }
     }
     for &(d, c, _) in &p.domains {
+        poll.tick(1)?;
         if let Some(c) = c {
             f.domain.insert(d, c);
         }
     }
-    f
+    Ok(f)
 }
 
-fn equations(p: &NumberProblem, f: &Facts) -> Vec<Equation> {
+/// The equations of `f`, each singleton, definition and domain a unit of `poll`'s.
+fn equations(p: &NumberProblem, f: &Facts, poll: &mut Poll<'_>) -> Result<Vec<Equation>, Stop> {
     let mut eqs = Vec::new();
     let flip = |(t, inverted): Dir| (t, !inverted);
     for &c in f.singleton.keys() {
+        poll.tick(1)?;
         eqs.push(Equation {
             left: (1, Some(Unknown::Size(c))),
             right: (1, None),
@@ -142,6 +155,7 @@ fn equations(p: &NumberProblem, f: &Facts) -> Vec<Equation> {
         });
     }
     for &(x, d, o) in &f.defined {
+        poll.tick(1)?;
         if f.singleton.contains_key(&o)
             && let Some(&n) = f.exact.get(&(o, flip(d)))
         {
@@ -163,6 +177,7 @@ fn equations(p: &NumberProblem, f: &Facts) -> Vec<Equation> {
     }
     // Degree sums: a direction's domain and range, each with an exact degree.
     for (&d, &from) in &f.domain {
+        poll.tick(1)?;
         let edges = Some(Unknown::Edges(d.0));
         if let Some(&a) = f.exact.get(&(from, d)) {
             eqs.push(Equation {
@@ -172,13 +187,22 @@ fn equations(p: &NumberProblem, f: &Facts) -> Vec<Equation> {
             });
         }
     }
-    eqs
+    Ok(eqs)
 }
 
 /// The counts `p` fixes, or why it has no model.
 pub fn close(p: &NumberProblem) -> Result<Counts, Refutation> {
-    let f = facts(p);
-    let eqs = equations(p, &f);
+    close_within(p, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`close`], each fact, equation and equation read in a pass of the fixpoint a unit of
+/// `poll`'s: a stop is the outer `Err`.
+pub fn close_within(
+    p: &NumberProblem,
+    poll: &mut Poll<'_>,
+) -> Result<Result<Counts, Refutation>, Stop> {
+    let f = facts(p, poll)?;
+    let eqs = equations(p, &f, poll)?;
     let mut counts = Counts::default();
     let value = |counts: &Counts, (a, u): (u64, Option<Unknown>)| match u {
         None => Some(a),
@@ -188,9 +212,10 @@ pub fn close(p: &NumberProblem) -> Result<Counts, Refutation> {
     loop {
         let mut changed = false;
         for e in &eqs {
+            poll.tick(1)?;
             match (value(&counts, e.left), value(&counts, e.right)) {
                 (Some(l), Some(r)) if l != r => {
-                    return Err(Refutation {
+                    return Ok(Err(Refutation {
                         why: format!(
                             "{} · {} = {l} and {} · {} = {r} ({})",
                             e.left.0,
@@ -199,7 +224,7 @@ pub fn close(p: &NumberProblem) -> Result<Counts, Refutation> {
                             name(e.right.1),
                             e.why
                         ),
-                    });
+                    }));
                 }
                 (Some(known), None) | (None, Some(known)) => {
                     let (a, u) = if value(&counts, e.left).is_none() {
@@ -214,9 +239,9 @@ pub fn close(p: &NumberProblem) -> Result<Counts, Refutation> {
                         continue;
                     }
                     if known % a != 0 {
-                        return Err(Refutation {
+                        return Ok(Err(Refutation {
                             why: format!("{a} · {u:?} = {known} ({}): not a whole number", e.why),
-                        });
+                        }));
                     }
                     counts.values.insert(u, known / a);
                     changed = true;
@@ -225,7 +250,7 @@ pub fn close(p: &NumberProblem) -> Result<Counts, Refutation> {
             }
         }
         if !changed {
-            return Ok(counts);
+            return Ok(Ok(counts));
         }
     }
 }

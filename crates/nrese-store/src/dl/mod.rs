@@ -130,36 +130,42 @@ impl Dl {
     /// Why `owl2-dl` wouldn't decide the OWL 2 RL rules' violations in `snapshot`, where it
     /// wouldn't: one read of its asserted ontology, charged to the bounds' budget. A read
     /// refused there leaves it undecided too, and says so.
-    pub(crate) fn undecided(&self, snapshot: &nrese_engine::Snapshot) -> Option<WhyUndecided> {
-        why(source::read_snapshot(
-            snapshot,
-            std::sync::Arc::clone(self.bounds.kept()),
-        ))
+    pub(crate) fn undecided(
+        &self,
+        snapshot: &nrese_engine::Snapshot,
+        treatments: &nrese_owl::Treatments,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<WhyUndecided> {
+        why(source::fold_snapshot(snapshot, treatments, None, stop).map(|read| read.ontology))
     }
 
     /// [`Self::undecided`] for the data a commit `tx` leaves (`lists_left_out`: whether its
     /// closure leaves out a list axiom). Where `tx` keeps its base's RL route, no read: the
-    /// kinds the route was decided on prove the rules read the data as OWL 2 DL does.
+    /// kinds the route was decided on prove the rules read the data as OWL 2 DL does. The
+    /// route's probes and the read ask `stop`.
     pub(crate) fn undecided_after(
         &self,
         tx: &nrese_engine::Transaction<'_>,
         lists_left_out: bool,
+        treatments: &nrese_owl::Treatments,
+        stop: &dyn Fn() -> bool,
     ) -> Option<WhyUndecided> {
-        if self.bounds.keeps_route(tx, lists_left_out) {
+        if self.bounds.keeps_route(tx, lists_left_out, stop) {
             return None;
         }
-        why(source::read_pending(
-            tx,
-            std::sync::Arc::clone(self.bounds.kept()),
-        ))
+        why(source::fold_pending(tx, treatments, None, stop).map(|read| read.ontology))
     }
 }
 
-fn why<E>(read: Result<nrese_owl::Ontology, E>) -> Option<WhyUndecided> {
+/// Why the rules' clash in the data `read` is no verdict of OWL 2 DL's: they read it otherwise
+/// ([`nrese_owl::profile::rules_read_differently`]), or the reader left out a part whose
+/// statements they still read ([`nrese_owl::Diagnostic::leaves_out`]), from which their clash
+/// may come.
+fn why<E>(read: Result<nrese_owl::Folded, E>) -> Option<WhyUndecided> {
     match read {
-        Ok(o) => {
-            nrese_owl::profile::rules_read_differently(&o).then_some(WhyUndecided::ReadsDifferently)
-        }
+        Ok(o) => (nrese_owl::profile::rules_read_differently(&o)
+            || o.diagnostics.iter().any(nrese_owl::Diagnostic::leaves_out))
+        .then_some(WhyUndecided::ReadsDifferently),
         Err(_) => Some(WhyUndecided::Unchecked),
     }
 }

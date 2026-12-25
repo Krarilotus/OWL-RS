@@ -33,6 +33,9 @@ working rules on top of them.
   a dependency changes. Keep lower-level regression tests at the cause as well.
 - Every optimisation has a differential test against an oracle; every fix a test that
   fails without it.
+- A sweep over memory limits is made sparser only where a search shows that every band
+  of outcomes is still reached. Where a path sizes its work from the room that remains,
+  with no refusal to show for it (as the tableau's joins do), the sweep keeps every point.
 - Small RDF fixtures inline; larger ones under the crate's `tests/` and fetched corpora
   never committed.
 - The console is tested through its public components and client, not its styling.

@@ -9,10 +9,13 @@
 //! different terms and get different ids). See ADR-0002.
 
 mod charged;
+pub(crate) use charged::ChargedArc;
 pub(crate) mod derived;
 pub(crate) mod dictionary;
 pub(crate) mod hash;
 mod inline;
+#[cfg(test)]
+mod mask_components_tests;
 pub(crate) mod offsets;
 pub(crate) mod order;
 pub(crate) mod overlay;

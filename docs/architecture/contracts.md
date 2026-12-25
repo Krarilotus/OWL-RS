@@ -51,6 +51,48 @@ observes process memory (`crates/nrese-exec/src/memory.rs:297`). Reserve before 
 and account old-plus-new transient buffers and nested owned payloads. Request parts share one envelope under the shared root. `Gauge` estimates and
 sampled `MemoryWatch` are not exact pre-allocation admission. See [resource lifetimes](../design/execution-core.md#execution-and-resource-lifetime).
 
+**The budget's resolution.** Memory is charged ahead of its use in two places, so that a copy or a row doesn't charge
+every level one at a time: a grant's spare (`Grant`), and an envelope's credit at the server. Both are charged at every
+level above them while unused. Once the charges and releases in progress have settled (a release reaches the credit
+whole and is trimmed to its cap after; charges at once on one envelope can each take credit before either publishes),
+the server holds charged at most this much more than is in use:
+- the spare of every live grant, which is at most a grant cap per envelope part (64 KiB, and no more than a 64th of the
+  envelope's limit), shared among the part's workers;
+- plus every live envelope's credit, at most 64 KiB, and no more than a 65,536th of the server's limit.
+
+That sum is how early a request can be refused near a limit. A recorded peak is a high-water mark of reservations:
+beyond that sum, it may hold a charge the envelope took and a level above then refused.
+A shared level (the queries' budget within the process's) shows a charge only once every level admitted it: under a
+lock of its own it checks that the charge fits, has the level above charge it, and only then adds it, and its peak with
+it; a refill likewise. A charge refused at any level is seen at none: it refuses no other request, shows in no reading
+of the room, and stays in no peak. Releases take no lock.
+A grant lives while its operator runs, or while its request's text is parsed: one grant a parse, given back when the
+parse ends. The number of parses at once is bounded only by the threads that parse. A query and a saved query's check
+parse on the async runtime's workers, one a core unless `TOKIO_WORKER_THREADS` sets their number; an update and a
+cache pin's query parse on its blocking pool, at most 512 threads, tokio's default. So the parses at once hold at most
+one grant cap of spare per async worker plus one per blocking-pool thread, whatever the limits. No limit on requests
+in flight bounds it further.
+
+A parallel operator whose parts charge a query's budget runs them through `nrese_exec::parts::Parts`
+(`crates/nrese-exec/src/parts.rs`): grouped aggregation, the index join's chunks, a spatial filter's chunks, the
+index's group walks and the node count's two walks. Where the operator's budget is an unlimited part of an
+envelope, the parts charge a budget beside it, an optional part of the same envelope, which records no refusal
+(`Budget::unrecorded_beside`); for any other budget they charge the operator's own. What the operator makes of
+their outputs (the index join's one table, the spatial filter's one list) is judged with them (`Parts::run_and`:
+it charges the operator's budget only through `Finish`, which records a refusal only after the run one at a time),
+and an index join's chunk reads the index with a reader of its own, on the budget its run charges, whose refusal
+is the chunk's stop, before any it met after (`Snapshot::reading_within`); a refused match ends its read
+where the read expands equality classes, the only read its reader charges, so that nothing after it is made or
+charged there (`ProbeCursor::for_each_until`); every other read, one of the named graphs only included, visits
+every match, as before. On a refusal by the query's own limit
+they are let go, their rows counted included, and run again one at a time in index order, whose verdict is final
+and recorded. Cancellation wins, wherever it is seen: before a part starts, once the parts have ended, once they
+are let go, once that finishing has; then a refusal by the shared limit, final and recorded; then, where no part
+was refused by the query's own limit, an operator's own stop, the first in index order. Sites decide no stop of
+their own: a cancellation reaches the operator's caller typed, before it charges more. A part takes its grant's and
+cache's share from the number of parts (at most 64), never from the pool, so the run one at a time is the run on
+one worker.
+
 Known bypasses:
 
 - `crates/nrese-store/src/statements.rs:212`: Pattern matching materializes decoded quads in a plain growing vector.
@@ -67,6 +109,7 @@ Known bypasses:
 - `crates/nrese-dl/src/context/memory.rs:11`: `Observer` maintains its own sampled capacity counters and per-task limit beside a shared `Gauge`.
 - `crates/nrese-dl/src/tableau/engine.rs:628`: Solver checks estimated current bytes then `Gauge::follow` (:645); this observes after growth rather than enforcing every allocation beforehand.
 - `crates/nrese-engine/src/term/vectors.rs:136`: Vector-space growth parses literals and pushes persistent vectors without a budget parameter; :287 only reports bytes.
+- `crates/nrese-shacl/src/compile.rs:58`: `compile_until` builds the shapes and uses a walk stack, both linear in the compiled shapes graph and uncharged.
 - `crates/nrese-shacl/src/validate.rs:143`: Validator precomputes class/subclass lists into a plain map at :159 without reserving this container there.
 - `crates/nrese-sparql/src/native/mod.rs:1173`: `Solutions` owns a plain IdTable without carrying its charge; manual produced/consumed accounting elsewhere must stay synchronized.
 - `crates/nrese-exec/src/graph.rs:118`: Plain closure produces a growing IdTable with no budget argument.
@@ -91,8 +134,7 @@ What stays outside a request's envelope in v1.5, by design (users read the short
   the data builds sets of its own that no budget limits, and closing the store doesn't stop a rebuild.
 - A join's cap, half the room left at its start, is checked every 1,024 rows, and the capacity of its vectors and
   the joining of its parts can exceed it.
-- Reservations are taken ahead, in grants and credit; the unused part has no stated bound yet. A cached decoding
-  near the limit can refuse while the cache holds memory it could give back.
+- A cached decoding near the limit can refuse while the cache holds memory it could give back.
 
 DL documents sampled accounting in `crates/nrese-dl/src/memory.rs:1`; it is not exact pre-allocation admission.
 
@@ -106,7 +148,10 @@ one index → inner → order → derived bookkeeping, never two locks of one le
 compaction holders run serial work. Vector filters use `SearchInput` after index locks are released (`crates/nrese-engine/src/term/vectors.rs:480`).
 A commit's note (`Transaction::note_commit`, `crates/nrese-engine/src/engine/writer.rs`) runs with the writer slot, the WAL and, where the
 commit converts the stack, the compaction slot held: it takes no lock and calls nothing in the engine, and its journal's sync holds back
-compaction, checkpoints and the served log for its length (quarantine readmissions only). State that changes only between commits takes a
+compaction, checkpoints and the served log for its length (quarantine readmissions only).
+The publication report (`Transaction::note_publication`) runs after the current-version lock is released, under the writer slot, with the
+WAL on durable commits and the compaction slot on layout conversions. A no-op reports the unchanged revision under the writer slot alone.
+State that changes only between commits takes a
 `WriterHeld` proof (the store's reasoning certificate: `StoreService::invalidate_held`, `record_reasoning` under `Rematerialisation::finish_held`).
 
 A write publishes only with the rights it was evaluated with (`RightsCheck::hold`, `crates/nrese-store/src/access/control.rs`): the pipeline holds the access
@@ -121,15 +166,31 @@ value up or store one (:102), never while a value is made or dropped, and nothin
 the snapshot and its other slots. The engine takes it under none of its own locks: an installed version is a value no snapshot held
 (`Versions::install`), so nothing drains it.
 
+The store's QL rewriting (`QlRewriting`, `crates/nrese-sparql/src/ql/mod.rs`; per closure, the rewritings a store makes share one `cached` and
+one `notes` for the store's life): a read takes its `cached` mutex, then `notes` inside it, then reads the snapshot and its dictionary under
+`cached`; a commit takes `notes` alone, under the writer slot and the access state's read lock, after it has read its changes. `notes` is a leaf,
+released before any engine call. The store's slot per closure (`ql_rewritings`, `crates/nrese-store/src/service.rs`), a rewriting no publication
+carries and so with no answers, is a leaf taken under the writer slot.
+
 The `owl2-dl` bounds (U1) are `Bounds` in `crates/nrese-store/src/dl/bounds.rs:145`. Its `state` and `view` mutexes guard
 serial work only: taking what a read or a commit needs, a revision check, publishing, applying a computed change. The engine's writer slot and
 the mutation pipeline's ground cache (`crates/nrese-store/src/mutation/pipeline.rs:227`) come before the mutation-side `state`, which `install`
-takes after the commit returns (:363). A build cell's `building` mutex (`crates/nrese-exec/src/cell.rs:145`) comes before the `state`/`view`
-check its `kept` closure makes. No path that holds a bounds guard enters the Rayon pool, the engine or the dictionary: U1's change, its
+takes after the commit returns (:363). A build cell's `building` mutex (`crates/nrese-exec/src/cell.rs:382`) comes before the `state`/`view`
+check its `kept` closure makes. Inside a build cell, the end of a build nests the cell's `building` mutex → the build's `state` mutex → its
+terminal's lock; nothing takes an outer one of these while holding an inner one.
+No path that holds a bounds guard enters the Rayon pool or the dictionary, nor the engine but for the one check below: U1's change, its
 builds, the taxonomy and a view's runs hold none, and a revision's builds go through the `BuildCell` under the bounded rule (a Rayon worker
 builds its own instead of waiting). "Before the dictionary" is the guards' place in the hierarchy, not permission to call the dictionary or a
 dictionary callback under one. Until it was changed, `state` was held across that parallel work. At pool widths 1 and 2 the cycle with pool readers
 was reproduced on `2f0d2c9e`.
+One engine call is made under `state`, and only this one: a read that built U1 afresh checks that its publication is the engine's current one
+(`Engine::snapshot`, compared by `Snapshot::same_version`) before it replaces the root (`published_for_read`). Under `state` it takes two
+successive read locks, never both at once: the engine's current-version lock, released before its canonical-view budget lock. A `state`
+waiter can so wait behind a writer of either, a version's publication or the budget setter. Nothing takes `state` under either: publication
+callbacks and listeners run after `current` is released, the budget setter only replaces its `Arc`, and building the snapshot enters no
+dictionary, writer slot or Rayon work. The check stays under `state` so that no commit installs between it and the
+replacement; outside it, a read of a superseded publication could replace the writer's root. The engine has no lock-free read of its current
+version that would keep `state` a leaf here.
 
 Known bypasses and gaps:
 

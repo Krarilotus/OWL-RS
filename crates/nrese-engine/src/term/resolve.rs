@@ -177,16 +177,34 @@ impl Vocabulary {
         bound: u64,
         f: impl for<'v> FnOnce(&'v dyn Fn(TermId) -> Option<TermView<'v>>) -> R,
     ) -> R {
+        self.with_views_and_components(bound, |views, _| f(views))
+    }
+
+    /// Calls `f` with lookups of entry views and triple-term component ids under one of the
+    /// dictionary's read guards, a private view's own entries from its frozen ones. `f` is
+    /// called in one place for both kinds (as [`Self::with_views`]).
+    pub(crate) fn with_views_and_components<R>(
+        &self,
+        bound: u64,
+        f: impl for<'v> FnOnce(
+            &'v dyn Fn(TermId) -> Option<TermView<'v>>,
+            &'v dyn Fn(TermId) -> Option<[TermId; 3]>,
+        ) -> R,
+    ) -> R {
         let (dictionary, bound, own) = match self {
             Self::Shared(dictionary) => (dictionary, bound, None),
             Self::Private(view) => (view.dictionary(), view.start(), Some(view)),
         };
-        dictionary.with_views(bound, |shared| {
+        dictionary.with_views_and_components(bound, |shared_view, shared_components| {
             let views = |id: TermId| match own.and_then(|view| view.own_view(id)) {
                 Some(view) => view,
-                None => shared(id),
+                None => shared_view(id),
             };
-            f(&views)
+            let components = |id: TermId| match own.and_then(|view| view.own_components(id)) {
+                Some(parts) => parts,
+                None => shared_components(id),
+            };
+            f(&views, &components)
         })
     }
 

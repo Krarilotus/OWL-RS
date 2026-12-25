@@ -27,10 +27,14 @@
 
 mod bulk;
 pub mod characteristic;
+#[cfg(test)]
+mod compaction_memory_tests;
 mod corpora;
 mod equality;
 #[cfg(test)]
 mod lock_tests;
+#[cfg(test)]
+mod maintenance_tests;
 #[cfg(test)]
 mod own_state_tests;
 mod pending_traits;
@@ -44,37 +48,44 @@ mod speculative_tests;
 pub(crate) mod spill;
 mod statistics;
 mod transaction;
+mod watched;
+#[cfg(test)]
+mod watched_tests;
 mod writer;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
+use nrese_exec::terminal::{Terminal, terminal};
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
 use crate::durability::codec::CommitRecord;
 use crate::durability::{DurabilityConfig, Durable, checkpoint};
 use crate::error::{EngineError, EngineResult};
-use crate::index::compaction::merge_runs;
+use crate::index::compaction::{Build, merge_runs_within};
 use crate::index::run::Run;
 use crate::index::{CompactionPolicy, IndexVersion, Layout};
 use crate::quad::{EncodedQuad, EncodedTriple};
 use crate::term::{Dictionary, DictionaryStats, TermId};
 
-pub use bulk::{BulkLoad, BulkMode, Rematerialisation};
+pub use bulk::{BulkLoad, BulkMode, Prepared, Rematerialisation};
 pub use corpora::{CorpusTuning, DEFAULT_READER_CORPUS_BYTES, TextCorpusStats};
 pub use equality::Classes as EqualityClasses;
 pub use pending_traits::{PendingView, PendingWrite};
 pub use private::PrivateTransaction;
-pub use replication::{Applied, LogBatch, LogExpectation};
+pub use replication::{Applied, LogBatch, LogCounts, LogExpectation};
 pub use snapshot::{
     Admission, Count, CountedSnapshot, GroupCounts, HeavyGroups, InferredMask, InferredSubset,
     OwnState, ProbeCursor, ScanColumns, SearchRefused, Seek, SharedState, Snapshot,
     SnapshotIdentity, TextScope,
 };
 pub use transaction::{CommitSummary, Transaction};
-pub use writer::{CommitNote, Finished, NoteError, WriterHeld};
+pub use watched::WatchedRef;
+pub(crate) use watched::{Version, Watch};
+pub use writer::{CommitNote, CommitPublication, Finished, NoteError, WriterHeld};
 
 /// `slot` (the writer or checkpoint slot, `name`d), taken if free; otherwise waited for off
 /// the Rayon pool, and refused on a pool thread ([`EngineError::SlotBusy`]). Its holder runs
@@ -100,6 +111,16 @@ fn on_the_pool(instead: &str) -> ! {
     )
 }
 
+/// The infallible bulk forms' answer to a refusal: a read replica's
+/// ([`EngineError::ReplicaWrite`], the caller's error), or the pool's ([`on_the_pool`]).
+#[cold]
+fn refused(error: EngineError, instead: &str) -> ! {
+    match error {
+        EngineError::ReplicaWrite => panic!("{error}: use Engine::{instead}"),
+        _ => on_the_pool(instead),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub compaction: CompactionPolicy,
@@ -113,6 +134,19 @@ pub struct EngineConfig {
     /// (its own, images, bulk loads') is charged within before it is allocated: one more
     /// can't spend what queries or another store's checkpoint hold. `None`: no limit.
     pub admission: Option<Arc<nrese_exec::SharedBudget>>,
+    /// The deepest a triple term this engine stores may nest: at most
+    /// [`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`], the default; a store's setting may only lower it.
+    pub max_triple_term_depth: usize,
+    /// A read replica's engine: its content comes only from its primary's log
+    /// ([`Engine::apply_log`]). Local content is refused ([`EngineError::ReplicaWrite`]): a
+    /// transaction's commit, a bulk load, a rematerialisation and new system vocabulary.
+    pub replica: bool,
+    /// `budgets.compaction_memory`: what a merge of runs may hold beside the run it builds,
+    /// by a conservative planning bound computed before the merge, the open's replay included.
+    /// `None`: unbounded, as before it existed. It never refuses or delays a merge: below its
+    /// floor a merge builds one order at a time, counted in
+    /// [`EngineStats::compactions_below_floor`].
+    pub compaction_memory: Option<u64>,
 }
 
 impl Default for EngineConfig {
@@ -122,6 +156,9 @@ impl Default for EngineConfig {
             background_maintenance: true,
             durability: DurabilityConfig::default(),
             admission: None,
+            max_triple_term_depth: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
+            replica: false,
+            compaction_memory: None,
         }
     }
 }
@@ -162,6 +199,16 @@ pub struct EngineStats {
     pub compactions: u64,
     /// Checkpoints written since the engine started (bulk loads write one each).
     pub checkpoints: u64,
+    /// `budgets.compaction_memory` ([`EngineConfig::compaction_memory`]).
+    pub compaction_memory: Option<u64>,
+    /// Merges since the engine started (in a commit, in the background or by
+    /// [`Engine::compact`]) that found [`Self::compaction_memory`] below their floor: what
+    /// one order needs by a conservative planning bound. Each built one order at a time.
+    /// The open's replay doesn't count here: it writes a warning line instead.
+    pub compactions_below_floor: u64,
+    /// The floor of the latest of those merges, in bytes; `u64::MAX` where it was too large
+    /// to state, 0 while there is none.
+    pub compaction_floor_bytes: u64,
 }
 
 /// Which statements a read sees. GraphDB calls them explicit and implicit statements.
@@ -231,11 +278,9 @@ impl CommitRecord {
     }
 }
 
-/// One committed state of the dataset. Immutable; shared by snapshots via `Arc`.
-///
-/// Invariant: no quad is visible in both stacks. Transactions enforce it at commit.
+/// The stacks and metadata passed to the version constructor.
 #[derive(Debug)]
-pub(crate) struct Version {
+pub(crate) struct VersionData {
     pub(crate) asserted: IndexVersion,
     pub(crate) inferred: IndexVersion,
     pub(crate) revision: u64,
@@ -263,9 +308,7 @@ pub(crate) struct Version {
     /// What its asserted statements are ([`AssertedIdentity`]): new wherever the asserted
     /// stack is built or changed (a commit with asserted changes, a bulk publication,
     /// recovery and open, a transaction's pending state), kept wherever only the inferred
-    /// stack, the layout or the view changes. No default: each construction chooses, and
-    /// `Engine::build`'s `..version` is the only copy by spread (its version is recovery's
-    /// or the empty one).
+    /// stack, the layout or the view changes. Each construction chooses.
     pub(crate) asserted_content: AssertedIdentity,
     /// What canonical reads of it read, once asked for ([`equality::CanonicalCache`]).
     pub(crate) canonical: equality::CanonicalCache,
@@ -328,7 +371,7 @@ impl Content {
 impl Version {
     /// The empty revision 0.
     pub(crate) fn empty() -> Self {
-        Self {
+        let data = VersionData {
             asserted: IndexVersion::empty(Layout::DefaultGraph),
             inferred: IndexVersion::empty(Layout::DefaultGraph),
             revision: 0,
@@ -342,7 +385,8 @@ impl Version {
             canonical: Default::default(),
             own: Default::default(),
             certificate: None,
-        }
+        };
+        Self::new(Watch::unwatched(), data)
     }
 
     pub(crate) fn stack(&self, stack: Stack) -> &IndexVersion {
@@ -359,14 +403,17 @@ impl Version {
         }
     }
 
-    /// This version with the time `committed_micros` (a bulk publication, stamped as it
-    /// commits).
-    pub(crate) fn with_time(&self, committed_micros: Option<u64>) -> Self {
-        Self {
-            asserted: self.asserted.clone(),
-            inferred: self.inferred.clone(),
+    /// Data for another version of the same statements. Its read-side caches start empty.
+    fn copy_data(&self) -> VersionData {
+        self.data_with_stacks(self.asserted.clone(), self.inferred.clone())
+    }
+
+    fn data_with_stacks(&self, asserted: IndexVersion, inferred: IndexVersion) -> VersionData {
+        VersionData {
+            asserted,
+            inferred,
             revision: self.revision,
-            committed_micros,
+            committed_micros: self.committed_micros,
             dictionary_len: self.dictionary_len,
             equality: Arc::clone(&self.equality),
             reading: self.reading,
@@ -379,22 +426,8 @@ impl Version {
     }
 
     fn with_stack(&self, stack: Stack, index: IndexVersion) -> Self {
-        let mut next = Self {
-            asserted: self.asserted.clone(),
-            inferred: self.inferred.clone(),
-            revision: self.revision,
-            committed_micros: self.committed_micros,
-            dictionary_len: self.dictionary_len,
-            equality: Arc::clone(&self.equality),
-            reading: self.reading,
-            // Only compaction replaces a stack this way: the same statements.
-            content: self.content,
-            asserted_content: self.asserted_content,
-            // A canonical view of the old runs would hold them: made afresh.
-            canonical: Default::default(),
-            own: Default::default(),
-            certificate: self.certificate.clone(),
-        };
+        // Compaction replaces only the layout of the same statements.
+        let mut next = Self::new(Watch::Keep(self), self.copy_data());
         *next.stack_mut(stack) = index;
         next
     }
@@ -414,19 +447,48 @@ enum CompactionOutcome {
     Deferred,
 }
 
+/// Observes a published version after its version and WAL locks have been released.
+/// The writer slot may still be held: a listener cannot take it or wait for a writer.
+pub trait PublicationListener: Send + Sync {
+    /// The revision and equality reading visible when the notification is sent.
+    fn published(self: Arc<Self>, revision: u64, reading: Option<TermId>);
+}
+
 struct Versions {
     current: RwLock<Arc<Version>>,
+    listeners: OnceLock<Mutex<Vec<Weak<dyn PublicationListener>>>>,
     /// Held to replace runs, and only for serial work: anyone may wait for it.
     compaction_slot: Mutex<()>,
     /// A merge runs ([`Self::claim`]); `merged` is notified when it ends.
     merging: Mutex<bool>,
     merged: Condvar,
     policy: CompactionPolicy,
+    /// `budgets.compaction_memory`.
+    compaction_memory: Option<u64>,
     /// Merges published.
     compactions: AtomicU64,
+    /// Merges below the floor and the latest one's floor ([`EngineStats`]), under one lock:
+    /// a reading never pairs a count with an earlier merge's floor.
+    below_floor: Mutex<(u64, u64)>,
 }
 
 impl Versions {
+    fn notify(&self) {
+        let Some(listeners) = self.listeners.get() else {
+            return;
+        };
+        let live = {
+            let mut listeners = listeners.lock();
+            let live: Vec<_> = listeners.iter().filter_map(Weak::upgrade).collect();
+            listeners.retain(|listener| listener.strong_count() > 0);
+            live
+        };
+        let current = self.load();
+        for listener in live {
+            listener.published(current.revision, current.reading);
+        }
+    }
+
     fn load(&self) -> Arc<Version> {
         self.current.read().clone()
     }
@@ -437,6 +499,10 @@ impl Versions {
     /// compaction slot, so that none is published while it is replaced. A value, never an
     /// `Arc`: no snapshot can have held it, so its own slots ([`OwnState`]) are empty.
     fn install(&self, version: Version) {
+        #[cfg(test)]
+        if crate::durability::fault::PANIC_AT_VERSION_INSTALL.replace(false) {
+            panic!("{}", crate::durability::fault::VERSION_INSTALL_PANIC);
+        }
         let version = Arc::new(version);
         *self.current.write() = version;
     }
@@ -476,19 +542,18 @@ impl Versions {
                 return CompactionOutcome::Deferred;
             };
             let runs = version.stack(stack).runs();
-            let merged = merge_runs(&runs[plan.window.clone()]);
-            let _slot = self.compaction_slot.lock();
+            let (merged, build) =
+                merge_runs_within(&runs[plan.window.clone()], self.compaction_memory);
+            if let Build::BelowFloor { floor } = build {
+                let mut below_floor = self.below_floor.lock();
+                *below_floor = (below_floor.0 + 1, floor.unwrap_or(u64::MAX));
+            }
+            let slot = self.compaction_slot.lock();
             self.publish(|current| {
                 let index = current.stack(stack);
                 // A commit that turned the stack into the quad layout replaced its runs
                 // meanwhile: the merge is of runs that are gone.
-                let unchanged = index.layout() == merged.layout()
-                    && plan.window.clone().all(|i| {
-                        index
-                            .runs()
-                            .get(i)
-                            .is_some_and(|run| Arc::ptr_eq(run, &runs[i]))
-                    });
+                let unchanged = index.retains(version.stack(stack), plan.window.clone());
                 match unchanged {
                     true => {
                         self.compactions.fetch_add(1, Ordering::Relaxed);
@@ -497,6 +562,8 @@ impl Versions {
                     false => current.with_stack(stack, index.clone()),
                 }
             });
+            drop(slot);
+            self.notify();
         }
     }
 
@@ -565,6 +632,7 @@ struct Shared {
     dictionary: Arc<Dictionary>,
     statistics: Arc<statistics::Statistics>,
     versions: Versions,
+    watched_graph: OnceLock<watched::WatchedGraph>,
     durable: Option<Durable>,
     wants_compaction: AtomicBool,
     wants_checkpoint: AtomicBool,
@@ -600,6 +668,19 @@ impl Drop for Shared {
 }
 
 impl Shared {
+    /// Whether a write that changes nothing in memory may be acknowledged: not on a poisoned
+    /// log, whose store may hold a revision memory doesn't (a bulk publication's checkpoint in
+    /// place, its version not installed), so that "nothing changed" isn't known until a
+    /// reopen. The writes that return without the log ask it: a transaction or bulk load that
+    /// changes nothing, a rematerialisation whose stored rows don't change, a replica's replay
+    /// (asked once, at its entry).
+    fn acknowledge_unchanged(&self) -> EngineResult<()> {
+        match &self.durable {
+            Some(durable) if durable.wal.lock().is_poisoned() => Err(EngineError::WalPoisoned),
+            _ => Ok(()),
+        }
+    }
+
     /// A stamp for a new commit: never before the store's clock, which takes it.
     fn stamp(&self) -> u64 {
         let stamp = crate::durability::commit_time(Some(self.clock.load(Ordering::Relaxed)));
@@ -629,15 +710,27 @@ impl Shared {
     /// nothing is right: neither is stored, every open derives them again from the store's
     /// marker. Published where either differs: the reading by value, the certificate by
     /// pointer.
-    fn install(&self, reading: Option<TermId>, certificate: Option<Certificate>) {
+    fn install(
+        &self,
+        reading: Option<TermId>,
+        certificate: Option<Certificate>,
+        publication: Option<CommitPublication<'_>>,
+    ) {
         let current = self.versions.load();
         let at = |c: &Option<Certificate>| c.as_ref().map(|c| Arc::as_ptr(c).cast::<()>());
         if current.reading != reading || at(&current.certificate) != at(&certificate) {
-            self.versions.publish(|current| Version {
-                reading,
-                certificate,
-                ..current.with_time(current.committed_micros)
+            self.versions.publish(|current| {
+                let data = VersionData {
+                    reading,
+                    certificate,
+                    ..current.copy_data()
+                };
+                Version::new(Watch::Keep(current), data)
             });
+            if let Some(note) = publication {
+                note(current.revision);
+            }
+            self.versions.notify();
         }
     }
 
@@ -700,36 +793,34 @@ impl Shared {
                 return;
             }
         };
-        let covered = |stack: Stack, current: &Version| {
+        // The runs the checkpoint was written from, where the current stack still starts with
+        // them in the layout the file holds. An empty capture covers no runs, so it cannot
+        // replace data committed while the checkpoint is written.
+        let covered = |stack: Stack, current: &Version, mapped: &IndexVersion| {
             let runs = written.version().stack(stack).runs();
-            let now = current.stack(stack).runs();
-            (now.len() >= runs.len() && runs.iter().zip(now).all(|(a, b)| Arc::ptr_eq(a, b)))
-                .then_some(runs.len())
+            let now = current.stack(stack);
+            (!runs.is_empty()
+                && mapped.layout() == now.layout()
+                && now.runs().len() >= runs.len()
+                && runs.iter().zip(now.runs()).all(|(a, b)| Arc::ptr_eq(a, b)))
+            .then_some(runs.len())
         };
         {
             let _compaction = self.versions.compaction_slot.lock();
             self.versions.publish(|current| {
-                let index = |stack: Stack, mapped: &IndexVersion| match covered(stack, current) {
-                    Some(runs) => current.stack(stack).with_base(runs, mapped),
-                    None => current.stack(stack).clone(),
-                };
-                Version {
-                    asserted: index(Stack::Asserted, &asserted),
-                    inferred: index(Stack::Inferred, &inferred),
-                    revision: current.revision,
-                    committed_micros: current.committed_micros,
-                    dictionary_len: current.dictionary_len,
-                    equality: Arc::clone(&current.equality),
-                    reading: current.reading,
-                    content: current.content,
-                    // A checkpoint mapped: the same statements.
-                    asserted_content: current.asserted_content,
-                    canonical: Default::default(),
-                    own: Default::default(),
-                    certificate: current.certificate.clone(),
-                }
+                let index =
+                    |stack: Stack, mapped: &IndexVersion| match covered(stack, current, mapped) {
+                        Some(runs) => current.stack(stack).with_base(runs, mapped),
+                        None => current.stack(stack).clone(),
+                    };
+                let data = current.data_with_stacks(
+                    index(Stack::Asserted, &asserted),
+                    index(Stack::Inferred, &inferred),
+                );
+                Version::new(Watch::Keep(current), data)
             });
         }
+        self.versions.notify();
         drop(written);
         if let Err(error) = self.dictionary.rebase(base) {
             tracing::warn!(%error, "checkpoint dictionary not mapped; it stays in memory");
@@ -739,15 +830,25 @@ impl Shared {
     /// Runs whatever maintenance was requested: a task of the background worker. Returns what
     /// is to be done again because it couldn't be done now (on a pool thread nothing waits
     /// for a running merge or checkpoint); the requests stay set for it.
-    fn maintain(&self) -> Again {
+    fn maintain(&self, step: &Mutex<&'static str>) -> Again {
         let mut again = Again::default();
-        if self.wants_compaction.swap(false, Ordering::AcqRel)
-            && self.versions.compact(false) == CompactionOutcome::Deferred
-        {
-            self.wants_compaction.store(true, Ordering::Release);
-            again.merge = true;
+        if self.wants_compaction.swap(false, Ordering::AcqRel) {
+            *step.lock() = "compaction";
+            #[cfg(any(test, feature = "fault-points"))]
+            if let Some(durable) = &self.durable {
+                crate::fault_points::panic_in_maintenance(durable.root(), "compaction");
+            }
+            if self.versions.compact(false) == CompactionOutcome::Deferred {
+                self.wants_compaction.store(true, Ordering::Release);
+                again.merge = true;
+            }
         }
         if self.wants_checkpoint.swap(false, Ordering::AcqRel) {
+            *step.lock() = "checkpoint";
+            #[cfg(any(test, feature = "fault-points"))]
+            if let Some(durable) = &self.durable {
+                crate::fault_points::panic_in_maintenance(durable.root(), "checkpoint");
+            }
             match self.checkpoint() {
                 Ok(_) => {}
                 // Another checkpoint is being written; it may be of an older revision than
@@ -809,6 +910,8 @@ struct Lifecycle {
     /// The current task, and the drop under way, if any.
     state: Mutex<(Task, Option<Shutdown>)>,
     changed: Condvar,
+    /// The operation named by the terminal fallback. Released before that operation runs.
+    step: Mutex<&'static str>,
 }
 
 /// Background maintenance. Wakeups are coalesced. While the engine lives, each task (a
@@ -820,6 +923,8 @@ struct Worker {
     wake: Option<mpsc::SyncSender<()>>,
     thread: Option<JoinHandle<()>>,
     life: Arc<Lifecycle>,
+    terminal: Terminal<&'static str>,
+    reported_end: AtomicBool,
 }
 
 impl Worker {
@@ -828,12 +933,16 @@ impl Worker {
         let life = Arc::new(Lifecycle {
             state: Mutex::new((Task::None, None)),
             changed: Condvar::new(),
+            step: Mutex::new("worker"),
         });
+        let fallback = Arc::clone(&life);
+        let (terminal, guard) = terminal(move || *fallback.step.lock());
         let thread = {
             let life = Arc::clone(&life);
             std::thread::Builder::new()
                 .name("nrese-maintenance".to_owned())
                 .spawn(move || {
+                    let _guard = guard;
                     while wakeups.recv().is_ok() {
                         loop {
                             let again = Self::task(&shared, &life);
@@ -855,7 +964,17 @@ impl Worker {
             wake: Some(wake),
             thread: Some(thread),
             life,
+            terminal,
+            reported_end: AtomicBool::new(false),
         })
+    }
+
+    fn end_error(&self, step: &'static str) -> EngineError {
+        // Logging can call a subscriber. Do it in a reader, outside the guard's unwind.
+        if !self.reported_end.swap(true, Ordering::Relaxed) {
+            tracing::error!(step, "maintenance ended");
+        }
+        EngineError::MaintenanceEnded(step)
     }
 
     /// Runs one task and waits for it: on the pool while the engine lives, on this thread
@@ -875,7 +994,7 @@ impl Worker {
         // Before the requests are taken, so that one is always visible ([`Engine::settle`]).
         shared.maintaining.store(true, Ordering::SeqCst);
         if here {
-            let again = shared.maintain();
+            let again = shared.maintain(&life.step);
             shared.maintaining.store(false, Ordering::SeqCst);
             return again;
         }
@@ -896,7 +1015,7 @@ impl Worker {
                 let ended = match shared.upgrade() {
                     Some(shared) => {
                         let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            shared.maintain()
+                            shared.maintain(&life.step)
                         }));
                         // Let go of the store before the drop waiting for this task can return.
                         drop(shared);
@@ -919,7 +1038,7 @@ impl Worker {
             Task::Ended(Ok(again)) => again,
             Task::Ended(Err(panic)) => std::panic::resume_unwind(panic),
             // The pool may have no thread free to start it (base ran it on this thread).
-            Task::Reclaimed => shared.maintain(),
+            Task::Reclaimed => shared.maintain(&life.step),
             _ => Again::default(),
         };
         shared.maintaining.store(false, Ordering::SeqCst);
@@ -971,9 +1090,23 @@ struct Inner {
     shared: Arc<Shared>,
     writer: Mutex<()>,
     worker: Option<Worker>,
+    /// [`EngineConfig::replica`], set at the build and never changed. Atomic only for its
+    /// layout: a type without a niche goes after the writer slot, so no field before it
+    /// moves.
+    replica: AtomicBool,
 }
 
 impl Inner {
+    /// Refuses local content on a read replica's engine ([`EngineConfig::replica`]): asked
+    /// where a commit, bulk load or rematerialisation starts and where system vocabulary is
+    /// asked for ([`EngineConfig::replica`] says what each leaves untouched).
+    fn refuse_local_content(&self) -> EngineResult<()> {
+        match self.replica.load(Ordering::Relaxed) {
+            true => Err(EngineError::ReplicaWrite),
+            false => Ok(()),
+        }
+    }
+
     /// Post-commit maintenance: bounded inline compaction, background requests for the rest.
     fn after_commit(&self, wal_bytes_since_checkpoint: u64) {
         let shared = &self.shared;
@@ -1026,7 +1159,9 @@ impl Engine {
             dir.as_ref(),
             &dictionary,
             &config.compaction,
+            config.compaction_memory,
             config.durability,
+            None,
         )?;
         let version = recovered.version;
         dictionary.set_derived_dir(dir.as_ref().join("derived"));
@@ -1055,23 +1190,25 @@ impl Engine {
         config: EngineConfig,
         dictionary: Arc<Dictionary>,
         durable: Option<Durable>,
-        version: Version,
+        mut version: Version,
         clock: u64,
     ) -> EngineResult<Self> {
-        let version = Version {
-            dictionary_len: dictionary.len(),
-            ..version
-        };
+        version.dictionary_len = dictionary.len();
+        dictionary.set_triple_depth_limit(config.max_triple_term_depth);
         let shared = Arc::new(Shared {
             dictionary,
             statistics: Arc::new(statistics::Statistics::for_engine()),
+            watched_graph: OnceLock::new(),
             versions: Versions {
                 current: RwLock::new(Arc::new(version)),
+                listeners: OnceLock::new(),
                 compaction_slot: Mutex::new(()),
                 merging: Mutex::new(false),
                 merged: Condvar::new(),
                 policy: config.compaction,
+                compaction_memory: config.compaction_memory,
                 compactions: AtomicU64::new(0),
+                below_floor: Mutex::new((0, 0)),
             },
             durable,
             wants_compaction: AtomicBool::new(false),
@@ -1092,8 +1229,25 @@ impl Engine {
                 shared,
                 writer: Mutex::new(()),
                 worker,
+                replica: AtomicBool::new(config.replica),
             }),
         })
+    }
+
+    /// Subscribes while the caller keeps the listener alive.
+    pub fn listen_publications(&self, listener: &Arc<dyn PublicationListener>) {
+        self.inner
+            .shared
+            .versions
+            .listeners
+            .get_or_init(Mutex::default)
+            .lock()
+            .push(Arc::downgrade(listener));
+    }
+
+    /// Notifies listeners after a store records the reasoning state of the published version.
+    pub fn notify_publication(&self) {
+        self.inner.shared.versions.notify();
     }
 
     /// The latest committed state. Never blocks on writers.
@@ -1171,8 +1325,14 @@ impl Engine {
         self.inner.shared.versions.load().reading
     }
 
+    /// Refuses if the WAL is poisoned and the store must reopen before it can write.
+    pub fn check_writable(&self) -> EngineResult<()> {
+        self.inner.shared.acknowledge_unchanged()
+    }
+
     /// Starts a transaction, waiting for the writer slot. Dropping it without
-    /// [`commit`](Transaction::commit) aborts it.
+    /// [`commit`](Transaction::commit) aborts it. On a read replica's engine its commit is
+    /// refused ([`EngineError::ReplicaWrite`]).
     ///
     /// Contract (here, for [`Self::bulk_load`] and for [`Self::rematerialisation`]): a Rayon
     /// pool thread never waits for the writer slot, whose holder runs parallel work on its
@@ -1188,6 +1348,12 @@ impl Engine {
     pub fn try_transaction(&self) -> EngineResult<Transaction<'_>> {
         let slot = admit(&self.inner.writer, "writer")?;
         Ok(Transaction::new(&self.inner, Some(slot)))
+    }
+
+    /// Opens a writer only if its slot is free, including outside the Rayon pool.
+    pub fn transaction_if_idle(&self) -> Option<Transaction<'_>> {
+        let slot = self.inner.writer.try_lock()?;
+        Some(Transaction::new(&self.inner, Some(slot)))
     }
 
     /// A private transaction over the latest snapshot ([`Self::speculative_over`]): for
@@ -1219,11 +1385,13 @@ impl Engine {
     /// `clippy.toml` (dictionary lifecycle V1); a request's terms go through
     /// [`Self::speculative_over`]'s private vocabulary instead.
     ///
-    /// Never refused today: the result is the contract for an engine that may not append.
+    /// Refused on a read replica's engine ([`EngineError::ReplicaWrite`]), nothing interned:
+    /// its dictionary takes only its primary's entries.
     pub fn intern_system_vocabulary<'t>(
         &self,
         terms: impl IntoIterator<Item = nrese_rdf::TermRef<'t>>,
     ) -> EngineResult<Vec<TermId>> {
+        self.inner.refuse_local_content()?;
         let dictionary = &self.inner.shared.dictionary;
         Ok(terms
             .into_iter()
@@ -1244,47 +1412,66 @@ impl Engine {
     }
 
     /// Starts a bulk load, waiting for the writer slot. See [`BulkLoad`]; on a Rayon pool
-    /// thread, the contract of [`Self::transaction`].
+    /// thread, the contract of [`Self::transaction`]. Invariant: not on a read replica's
+    /// engine, where it panics ([`Self::try_bulk_load`] refuses).
     pub fn bulk_load(&self, mode: BulkMode) -> BulkLoad<'_> {
         self.try_bulk_load(mode)
-            .unwrap_or_else(|_| on_the_pool("try_bulk_load"))
+            .unwrap_or_else(|error| refused(error, "try_bulk_load"))
     }
 
     /// [`Self::bulk_load`], or [`EngineError::SlotBusy`] on a Rayon pool thread while the
-    /// writer slot is held.
+    /// writer slot is held. Refused on a read replica's engine
+    /// ([`EngineError::ReplicaWrite`]) before anything is read, interned or spilled.
     pub fn try_bulk_load(&self, mode: BulkMode) -> EngineResult<BulkLoad<'_>> {
+        self.inner.refuse_local_content()?;
         let slot = admit(&self.inner.writer, "writer")?;
         Ok(BulkLoad::new(&self.inner, slot, mode))
     }
 
     /// Starts replacing the inferred stack, waiting for the writer slot. See
     /// [`Rematerialisation`]; on a Rayon pool thread, the contract of [`Self::transaction`].
+    /// Invariant: not on a read replica's engine, where it panics
+    /// ([`Self::try_rematerialisation`] refuses).
     pub fn rematerialisation(&self) -> Rematerialisation<'_> {
         self.try_rematerialisation()
-            .unwrap_or_else(|_| on_the_pool("try_rematerialisation"))
+            .unwrap_or_else(|error| refused(error, "try_rematerialisation"))
     }
 
     /// [`Self::rematerialisation`], or [`EngineError::SlotBusy`] on a Rayon pool thread while
-    /// the writer slot is held.
+    /// the writer slot is held. Refused on a read replica's engine
+    /// ([`EngineError::ReplicaWrite`]) before anything is interned, computed or written.
     pub fn try_rematerialisation(&self) -> EngineResult<Rematerialisation<'_>> {
+        self.inner.refuse_local_content()?;
         let slot = admit(&self.inner.writer, "writer")?;
         Ok(Rematerialisation::new(&self.inner, slot))
     }
 
     /// Waits until background maintenance has nothing requested or running: a compaction
     /// or checkpoint holds memory and files while it runs. For measurements and tests;
-    /// commits may request more at any time.
-    pub fn settle(&self) {
-        if self.inner.worker.is_none() {
-            return;
-        }
+    /// commits may request more at any time. If the worker ended, returns that error.
+    pub fn settle(&self) -> EngineResult<()> {
+        let Some(worker) = &self.inner.worker else {
+            return Ok(());
+        };
         let shared = &self.inner.shared;
         while shared.wants_compaction.load(Ordering::SeqCst)
             || shared.wants_checkpoint.load(Ordering::SeqCst)
             || shared.maintaining.load(Ordering::SeqCst)
         {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            if let Some(step) = worker
+                .terminal
+                .wait_until(Instant::now() + Duration::from_millis(1))
+            {
+                return Err(worker.end_error(step));
+            }
         }
+        self.maintenance_error().map_or(Ok(()), Err)
+    }
+
+    /// The background worker's recorded error, once it has ended.
+    pub fn maintenance_error(&self) -> Option<EngineError> {
+        let worker = self.inner.worker.as_ref()?;
+        worker.terminal.get().map(|step| worker.end_error(step))
     }
 
     /// Compacts until the policy is satisfied, waiting for any background merge. On a Rayon
@@ -1329,6 +1516,8 @@ impl Engine {
 
     pub fn stats(&self) -> EngineStats {
         let version = self.inner.shared.versions.load();
+        let (compactions_below_floor, compaction_floor_bytes) =
+            *self.inner.shared.versions.below_floor.lock();
         EngineStats {
             revision: version.revision,
             quads: version.asserted.len(),
@@ -1357,6 +1546,9 @@ impl Engine {
                 .compactions
                 .load(Ordering::Relaxed),
             checkpoints: self.inner.shared.checkpoints.load(Ordering::Relaxed),
+            compaction_memory: self.inner.shared.versions.compaction_memory,
+            compactions_below_floor,
+            compaction_floor_bytes,
         }
     }
 }

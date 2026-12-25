@@ -236,7 +236,7 @@ impl<'e> PendingView for Transaction<'e> {
 impl PendingWrite for Transaction<'_> {
     #[inline]
     fn try_intern(&self, term: TermRef<'_>) -> EngineResult<TermId> {
-        Ok(Transaction::intern(self, term))
+        Transaction::try_intern(self, term)
     }
 
     #[inline]

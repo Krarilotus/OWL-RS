@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,25 @@ spec.loader.exec_module(gate_module)
 import fast  # noqa: E402
 import isolation  # noqa: E402
 from suitekit import gatestats  # noqa: E402
+
+READS = (".gitignore", "benches/cases/core.toml", "benches/cases/sparql.toml", "benches/competitors/queries/",
+         "benches/datasets.toml", "benches/fast/compete.py", "benches/fast/fast.py",
+         "benches/fast/measurement-sides.toml", "benches/fast/queries/", "benches/fast/release_gate.py",
+         "benches/fast/w3c-expected.toml", "benches/hosts.toml", "benches/probes/gate-power.py",
+         "benches/reasoning/prepare-lubm.sh", "benches/reasoning/prepare-owl2bench.sh",
+         "benches/reasoning/queries/lubm/", "benches/reasoning/queries/owl2bench/",
+         "benches/sparql/prepare.sh", "benches/sparql/queries.sha256", "benches/suite/suitekit/",
+         "crates/nrese-store/examples/perf_lab/generate.rs", "docs/design/performance.md", "scripts/lib/",
+         "scripts/release-gate.sh")
+
+OVERLAY_HEAD = ""  # the commit of this module's private bench overlay (setUpModule)
+
+
+def setUpModule():  # noqa: N802
+    """The job writers stop without the private bench overlay: this module's own."""
+    global OVERLAY_HEAD
+    OVERLAY_HEAD = isolation.writers_overlay()
+
 
 def LOCAL_TABLES(checkout, harness):  # noqa: N802
     """A fake harness (a test's "c" * 40 in "C:/repo") reads as this tree's dataset metadata."""
@@ -119,8 +139,10 @@ def harness_commit(repo: Path, lubm_size: tuple | None = (4, 8), lubm_made_by: s
 HARNESS = "h" * 40
 REVS = {"cand": "c" * 40, "base": "b" * 40, "main": "m" * 40}
 SIDES = ("base", "main", "cand")
-MACHINE = {"host": "phuoc-yu", "cpu": "Ryzen", "governor": "performance", "fleet_host": "phuoc-yu"}
-CONTEXT = {"host": "phuoc-yu", "round": 0, "prefix": "rg-cccccccc", "max_gb": 24.0, "ram_gb": 24.0}
+MACHINE = {"host": "timed-host", "cpu": "Ryzen", "governor": "performance", "fleet_host": "timed-host"}
+# A host state as hygiene.py reads it on a host in its declared state (undeclared(): nothing differs).
+DECLARED_HOST = {"frequency": {"governor": ["performance"]}, "undeclared": [], "problems": []}
+CONTEXT = {"host": "timed-host", "round": 0, "prefix": "rg-cccccccc", "max_gb": 24.0, "ram_gb": 24.0}
 
 
 def remove_checkout(tree, repo=ROOT) -> subprocess.CompletedProcess:
@@ -223,7 +245,13 @@ def report(side, n, records, options=None):
             "binaries": binaries, "binaries_finished": copy.deepcopy(binaries), "machine": MACHINE,
             "instance": {"built": f"/gate/bin-{side}", "inode": n},
             "runtime": "native", "prepared": {"manifest_sha256": "p" * 64, "files": 3, "changed": []},
-            "options": options or {"prepared": True, "routes": True, "empty_queries": False}}
+            "options": options or {"prepared": True, "routes": True, "empty_queries": False},
+            "watch": dict(QUIET), "host_state": copy.deepcopy(DECLARED_HOST),
+            "host_state_finished": copy.deepcopy(DECLARED_HOST)}
+
+
+# A block's watch as fast.py block records it in every pass (benches/fast/README.md, `watch`).
+QUIET = {"verdict": "quiet", "watcher": 2, "scope": "block", "samples": 30, "unowned_share": 0.0}
 
 
 def passes(records_of=None, blocks=2, layouts=None, sides=SIDES, order_of=None):
@@ -231,6 +259,7 @@ def passes(records_of=None, blocks=2, layouts=None, sides=SIDES, order_of=None):
     runs back to back as a palindrome (`order_of(block)` another order). records_of(side, n) gives
     a run's records, n its pass number (6 (block - 1) + its place)."""
     records_of = records_of or (lambda side, n: [record()])
+    timing = gate_module.round_inputs(MACHINE["fleet_host"])
     out, t = [], 1000
     for b in range(1, blocks + 1):
         layout = layouts[b - 1] if layouts else 1
@@ -246,7 +275,8 @@ def passes(records_of=None, blocks=2, layouts=None, sides=SIDES, order_of=None):
                         rec.update(started_ns=t, finished_ns=t + 10, block=b, layout=layout, side=side, run=run)
                         t += 10
         for (side, run), (n, rep) in runs.items():
-            rep.update(block=b, run=run, layout=layout, side=side,
+            rep.update(block=b, run=run, layout=layout, side=side, timing_inputs=timing,
+                       machine={**rep["machine"], "overlay": timing["overlay"]},
                        started_ns=min(r["started_ns"] for r in rep["records"]),
                        finished_ns=max(r["finished_ns"] for r in rep["records"]))
             if layout > 1:
@@ -258,9 +288,17 @@ def passes(records_of=None, blocks=2, layouts=None, sides=SIDES, order_of=None):
     return sorted(out, key=lambda p: p["n"])
 
 
+def round_layouts(k, blocks=2):
+    """The layouts round K's blocks ran, as passes() takes them: round 1 (k 0) the plain build, a
+    confirmation every side's layout-2 build (benches/PROTOCOL.md §5, confirmation rounds)."""
+    return [2] * blocks if k else None
+
+
 def run_gate(ps, sides=("cand", "base", "main"), require=("base", "main"), **kw):
     kw.setdefault("context", CONTEXT)
-    return gate_module.gate(ps, {s: REVS[s] for s in sides}, "cand", list(require), HARNESS, **kw)
+    summary = gate_module.gate(ps, {s: REVS[s] for s in sides}, "cand", list(require), HARNESS, **kw)
+    summary["timing_inputs"] = gate_module.round_inputs(kw["context"].get("host", ""))
+    return summary
 
 
 def worse(factor, n):
@@ -357,7 +395,24 @@ class NothingTimed(unittest.TestCase):
         self.assertFalse(summary["passed"])
         self.assertNotIn("**PASSED.**", text)
         self.assertNotEqual(code, 0)
-        self.assertFalse(gate_module.verdict([summary], Rounds.W3C, Rounds.GUARDS)[0])
+        self.assertIs(gate_module.verdict([summary], Rounds.W3C, Rounds.GUARDS)[0], False)
+
+    def test_a_round_that_blocks_nothing_stands_and_its_markdown_and_json_say_undecided(self):
+        """Spec (the owner's bar, 2 Dec 2026: no word says "no loss" without a bound, and this gate bounds
+        none): `report` on a clean round nothing screens. Its report stands (exit 0: the fleet step
+        succeeds; the verdict and a confirmation read it), and its Markdown and JSON say undecided. With its
+        fleet plan's family, as release-gate.sh gives it."""
+        family = run_gate(passes())["family"]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "passes"
+            directory.mkdir()
+            for p in passes():
+                (directory / p["path"]).write_text(json.dumps(p["report"]), encoding="utf-8")
+            code, summary, text = self.report(Path(tmp), family)
+        self.assertEqual(summary.get("timing"), "undecided", text)
+        self.assertIn("**UNDECIDED: nothing blocks", text)
+        self.assertNotIn("**PASSED", text)
+        self.assertEqual((code, summary["passed"]), (0, True), "SPEC the round's report stands")
 
     def test_a_report_over_no_passes_is_not_passed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -388,6 +443,72 @@ class NothingTimed(unittest.TestCase):
         passed, text = gate_module.verdict([earlier], Rounds.W3C, Rounds.GUARDS)
         self.assertFalse(passed)
         self.assertIn("nothing timed", text)
+
+
+class Watched(unittest.TestCase):
+    """Spec (timing-guard proposal §1, the master's word of 8 Dec 2026, 1 a and 2 a): a timed pass
+    counts only if its own record says it was watched and found quiet. A disturbed block is never
+    part of a verdict, all its sides together, a repeat disturbed again included; a pass without a
+    watch reads unwatched; either blocks the round. A gate pass from before the record has its
+    block's quiet-block-<n>.json beside it (watcher version 1), which counts as its watch."""
+
+    def report(self, ps: list[dict], sidecars: dict[int, dict] | None = None) -> tuple[int, dict, str]:
+        """`release_gate.py report` over the passes `ps` (and the blocks' sidecars), as the gate runs it."""
+        family = run_gate(passes())["family"]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "passes"
+            directory.mkdir()
+            for p in ps:
+                (directory / p["path"]).write_text(json.dumps(p["report"]), encoding="utf-8")
+            for n, v in (sidecars or {}).items():
+                (directory / f"quiet-block-{n}.json").write_text(json.dumps(v), encoding="utf-8")
+            return NothingTimed.report(self, Path(tmp), family)
+
+    @staticmethod
+    def watching(ps: list[dict], watch_of) -> list[dict]:
+        """The passes with each block's watch `watch_of(block)` (None: no watch record)."""
+        for p in ps:
+            p["report"].pop("watch", None)
+            if (w := watch_of(p["report"]["block"])) is not None:
+                p["report"]["watch"] = w
+        return ps
+
+    def test_a_pass_with_no_watch_and_no_sidecar_reads_unwatched_and_the_gate_does_not_pass(self):
+        code, summary, text = self.report(self.watching(passes(), lambda b: None))
+        self.assertFalse(summary["passed"], text)
+        self.assertNotEqual(code, 0)
+        self.assertTrue(any("unwatched" in e for e in summary["errors"]), summary["errors"])
+
+    def test_a_disturbed_block_is_left_out_on_all_sides_and_too_few_blocks_read_disturbed_rerun(self):
+        disturbed = {**QUIET, "verdict": "disturbed", "unowned_share": 0.4}
+        ps = self.watching(passes(blocks=3), lambda b: disturbed if b == 2 else dict(QUIET))
+        code, summary, text = self.report(copy.deepcopy(ps))
+        self.assertFalse(summary["passed"], text)
+        self.assertNotEqual(code, 0)
+        kept, reading = gate_module.watched(ps)
+        self.assertEqual(sorted({(p["report"]["block"], p["side"]) for p in kept}),
+                         [(b, s) for b in (1, 3) for s in sorted(SIDES)])
+        self.assertEqual(reading["verdict"], "disturbed: rerun")
+        self.assertTrue(any("disturbed: rerun" in e for e in summary["errors"]), summary["errors"])
+
+    def test_a_repeat_disturbed_again_is_left_out_too(self):
+        """benches/PROTOCOL.md kept it (since 20 Oct 2026) and only listed it; since 8 Dec 2026 a
+        disturbed block is never part of a verdict."""
+        disturbed = {**QUIET, "verdict": "disturbed", "unowned_share": 0.4}
+        ps = self.watching(passes(), lambda b: disturbed if b == 2 else dict(QUIET))
+        code, summary, text = self.report(ps, {1: dict(QUIET), 2: {**disturbed, "repeat": True}})
+        self.assertFalse(summary["passed"], text)
+        self.assertNotEqual(code, 0)
+
+    def test_a_version_1_sidecar_keeps_an_old_watched_pass_watched(self):
+        """An old gate pass has no `watch`; its block's sidecar (release-gate.sh's watcher, version 1)
+        is its watch: quiet with samples, the round stands; one that took no sample is unwatched."""
+        v1 = {"verdict": "quiet", "samples": 30, "unowned_share": 0.0, "stopped": 0, "paused": 0}
+        for case, second, stands in (("both blocks watched", v1, True),
+                                     ("block 2 took no sample", {**v1, "samples": 0}, False)):
+            with self.subTest(case):
+                code, summary, text = self.report(self.watching(passes(), lambda b: None), {1: v1, 2: second})
+                self.assertEqual((summary["passed"], code == 0), (stands, stands), text)
 
 
 class Layouts(unittest.TestCase):
@@ -457,6 +578,8 @@ class Rounds(unittest.TestCase):
     GUARDS = {"passed": True, "errors": [], "guards": 81}
 
     def round_(self, factor, k=0, **kw):
+        if k:  # a confirmation round times every side's layout-2 build (PROTOCOL.md §5)
+            kw.setdefault("layouts", [2, 2])
         return run_gate(passes(slower(factor), **kw), context={**CONTEXT, "round": k})
 
     def test_a_loss_needs_two_rounds_and_the_family_s_holm(self):
@@ -464,17 +587,36 @@ class Rounds(unittest.TestCase):
         self.assertEqual({(f["side"], f["dimension"]) for f in first["flagged"]},
                          {("base", "time/q06"), ("main", "time/q06")})
         passed, text = gate_module.verdict([first], self.W3C, self.GUARDS)
-        self.assertFalse(passed)
+        self.assertIs(passed, False, "a confirmation due blocks: NOT PASSED, never undecided")
         self.assertIn("**pending**", text)
         with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):  # no repository
             job = gate_module.confirm_job([first], "C:/repo")
-        self.assertEqual((job["id"], job["requires"]["hosts"]), ("rg-cccccccc-confirm", ["phuoc-yu"]))
+        self.assertEqual((job["id"], job["requires"]["hosts"]), ("rg-cccccccc-confirm", ["timed-host"]))
         self.assertEqual(job["steps"][0][2:], ["plan-cases", "lab-olympics"])
-        self.assertEqual({s[2] for s in job["steps"][1:-2]}, {"block"})
+        self.assertEqual({s[2] for s in job["steps"][1:-2] if s[:2] != ["bash", "-c"]}, {"block"})
         confirmed, text = gate_module.verdict([first, self.round_(1.08, 1)], self.W3C, self.GUARDS)
-        self.assertFalse(confirmed)
+        self.assertIs(confirmed, False)
         self.assertIn("**confirmed loss**: lab-olympics against base: time/q06", text)
-        self.assertTrue(gate_module.verdict([first, self.round_(1.0, 1)], self.W3C, self.GUARDS)[0])
+        # Not confirmed: undecided (None), never passed: this gate bounds no loss.
+        self.assertIsNone(gate_module.verdict([first, self.round_(1.0, 1)], self.W3C, self.GUARDS)[0])
+
+    def test_rows_no_round_confirms_are_undecided_never_passed(self):
+        """The owner's bar (the master, 2 Dec 2026): no word says "no loss" without a bound, and this gate
+        bounds none. Two clean rounds that confirm nothing passed the timed part: at the v1.5.1 head 1,006
+        row-rounds read "no loss shown" and the verdict's timing would have passed. Spec: each such row is
+        undecided; the verdict says UNDECIDED, never PASSED; a round that blocks nothing says UNDECIDED."""
+        first, second = self.round_(0.99), self.round_(0.99, 1)  # 1 % faster: measured, nothing screened
+        word, text = gate_module.verdict([first, second], self.W3C, self.GUARDS)
+        self.assertIsNone(word, f"SPEC undecided\n{text}")
+        self.assertIn("**UNDECIDED**", text)
+        self.assertNotIn("**PASSED**", text)
+        self.assertIn("- **undecided**: ", text)
+        statuses = {r["status"] for rows in first["comparisons"].values() for row in rows.values()
+                    for r in row["dimensions"].values()}
+        self.assertNotIn("no loss shown", statuses)
+        self.assertIn("undecided", statuses)
+        self.assertIn("**UNDECIDED: nothing blocks", gate_module.render(first))
+        self.assertNotIn("**PASSED", gate_module.render(first))
 
     def test_a_loss_first_seen_while_confirming_another_is_confirmed_not_dropped(self):
         """Round 8: combine() followed only round 1's flags, so a loss round 2 showed passed."""
@@ -533,7 +675,7 @@ class Rounds(unittest.TestCase):
             with self.subTest(hypotheses=len(family)):
                 s = run_gate(passes(records_of, blocks=4), family=family)
                 passed, text = gate_module.verdict([s], self.W3C, self.GUARDS)
-                self.assertFalse(passed)
+                self.assertIs(passed, False, "a row not compared blocks: NOT PASSED, never undecided")
                 self.assertNotIn("**PASSED**", text)
                 for h in memory:
                     side = h.split("|")[0]
@@ -551,24 +693,25 @@ class Rounds(unittest.TestCase):
                                anon=1_000_000 if side == "cand" else base_anon)]
             return of
         family = [f"{s}|lab-olympics|memory/anon_kernel" for s in ("base", "main")]
-        rounds = [run_gate(passes(records_of(1_000_000 if k < 3 else None), blocks=4), family=family,
+        rounds = [run_gate(passes(records_of(1_000_000 if k < 3 else None), blocks=4, layouts=round_layouts(k, 4)), family=family,
                            context={**CONTEXT, "round": k}) for k in range(4)]
         passed, text = gate_module.verdict(rounds, self.W3C, self.GUARDS)
-        self.assertFalse(passed)
+        self.assertIs(passed, False, "a row not compared blocks: NOT PASSED, never undecided")
         self.assertIn("**not compared**: lab-olympics against base: memory/anon_kernel", text)
-        self.assertTrue(gate_module.verdict(rounds[:3], self.W3C, self.GUARDS)[0])  # the three alone pass
+        # The three alone block nothing: undecided (None), their rows unbounded.
+        self.assertIsNone(gate_module.verdict(rounds[:3], self.W3C, self.GUARDS)[0])
 
     def test_a_refused_plan_of_the_gate_s_jobs_exits_as_refused(self):
         """`release_gate.py jobs --plan` returned 0 when the
         fleet check refused the set, as abba.py run --plan did. It exits 1; a taken plan 0."""
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(["git", "init", "-q", tmp], check=True, capture_output=True)
-            subprocess.run(["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
-                            "--allow-empty", "-m", "x"], check=True, capture_output=True)
+            checkout = Path(tmp) / "checkout"
+            isolation.repo(checkout, 1)
             for code, expected in ((1, 1), (0, 0)):
                 with self.subTest(fleet_check=code), \
                         patch.object(sys, "argv", ["release_gate.py", "jobs", "HEAD", "--base", "HEAD", "--main", "HEAD",
-                                                   "--checkout", tmp, "--out", str(Path(tmp) / "out"), "--plan"]), \
+                                                   "--checkout", str(checkout), "--out", str(Path(tmp) / "out"),
+                                                   "--plan"]), \
                         patch.object(gate_module, "jobs", return_value={"rg-x": {"id": "rg-x"}}), \
                         patch.object(gate_module, "set_plan", return_value="plan"), \
                         patch.object(gate_module, "toml_set", return_value=""), \
@@ -581,7 +724,7 @@ class Rounds(unittest.TestCase):
     def test_nothing_flagged_needs_no_confirmation(self):
         clean = self.round_(1.0)
         self.assertIsNone(gate_module.confirm_job([clean], "C:/repo"))
-        self.assertTrue(gate_module.verdict([clean], self.W3C, self.GUARDS)[0])
+        self.assertIsNone(gate_module.verdict([clean], self.W3C, self.GUARDS)[0])  # nothing blocks: undecided
 
     def test_two_parts_on_one_host_are_not_rounds_of_each_other(self):
         """Placed by capability, the timed and the big part may land on one host: grouped by host,
@@ -599,11 +742,88 @@ class Rounds(unittest.TestCase):
         first = self.round_(1.08)
         with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):
             job = gate_module.confirm_job([first], "C:/repo")
-            self.assertEqual((job["requires"]["hosts"], job["requires"]["roles"]), (["phuoc-yu"], ["measure", "build"]))
+            self.assertEqual((job["requires"]["hosts"], job["requires"]["roles"]), (["timed-host"], ["measure", "build"]))
             self.assertIn("first round", job["pin_reason"])
+            # Its host's floor and entry, from the private overlay, as every timed job's.
+            self.assertEqual((job["env"]["NRESE_BENCH_OVERLAY_REV"], [i["name"] for i in job["inputs"]]),
+                             (OVERLAY_HEAD, ["checkout"]))
             hostless = run_gate(passes(slower(1.08)), context={**CONTEXT, "host": ""})
             with self.assertRaises(SystemExit):
                 gate_module.confirm_job([hostless], "C:/repo")
+
+    def test_a_one_layout_gate_confirms_on_each_side_s_layout_2_build(self):
+        """Spec (benches/PROTOCOL.md §5, confirmation rounds): a gate of one layout times round 1 on
+        the plain build and its confirmation on every side's layout-2 build, which the confirmation
+        builds first, after its run's attempt is recorded (plan-cases) and before any block."""
+        first = self.round_(1.08)
+        with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):
+            steps = gate_module.confirm_job([first], "C:/repo")["steps"]
+        builds = [s for s in steps if s[:2] == ["bash", "-c"] and "GATE_LAYOUTS=2 " in s[2]
+                  and "release-gate.sh build" in s[2]]
+        self.assertEqual(sorted(s[-1] for s in builds), sorted({REVS["cand"], REVS["base"], REVS["main"]}))
+        blocks = [s for s in steps if s[2] == "block"]
+        self.assertEqual({s[5] for s in blocks}, {"2"})
+        self.assertEqual(steps[0][2], "plan-cases")
+        self.assertLess(max(steps.index(s) for s in builds), min(steps.index(s) for s in blocks))
+
+    def test_the_verdict_takes_no_confirmation_from_a_plain_build_round(self):
+        """Spec (benches/PROTOCOL.md §5, confirmation rounds): the verdict refuses a confirmation round
+        whose passes didn't verify every side's layout-2 build before any round is combined, whatever
+        its own report said: a round 2 timed on the plain builds (its report's check off), one whose
+        report records no builds (a harness from before the check), one whose layout 2 kept one of round
+        1's timed binaries (a build script that copied it), one missing a timed side, and one declaring a
+        side round 1 timed apart as another's build confirm no loss; a round 2 that moved every timed
+        binary of every side does."""
+        tools = [f"release/examples/{t}" for t in ("perf_lab", "tableau_consistency", "context_classify", "classify")]
+        tools.append("release/nrese-server")
+
+        def built(layout, kept=(), sides=tuple(REVS)):
+            # A report's recorded builds (verified_binary_hashes), given here so the rounds read the same to
+            # a reporter from before the check, which records none. A tool in `kept` is layout 1's file.
+            return {s: {str(layout): {t: f"{s}-{t}-l{1 if t in kept else layout}" for t in tools}} for s in sides}
+
+        def recorded(summary, hashes):
+            return {**summary, "verified_binary_hashes": hashes}
+
+        first = recorded(self.round_(1.08), built(1))
+        moved = recorded(self.round_(1.08, 1), built(2))
+        self.assertIn("**confirmed loss**", gate_module.verdict([first, moved], self.W3C, self.GUARDS)[1])
+        plain = recorded(self.round_(1.08, 1, layouts=[1, 1]), built(1))
+        older = {k: v for k, v in self.round_(1.08, 1).items() if k != "verified_binary_hashes"}
+        copied = recorded(self.round_(1.08, 1), built(2, kept=("release/nrese-server",)))
+        kept = recorded(self.round_(1.08, 1), built(2, kept=("release/examples/classify",)))
+        missing = recorded(self.round_(1.08, 1), built(2, sides=("cand", "base")))
+        folded = {**missing, "baselines": {**missing["baselines"], "main": REVS["base"]}}
+        # The correct round 2, only declaring a gate of two layouts, which rotates and so would ask nothing here.
+        rotating = {**moved, "context": {**moved["context"], "layouts": 2}}
+        for name, second in (("plain", plain), ("older", older), ("server copied", copied), ("classifier copied", kept),
+                             ("side missing", missing), ("side folded", folded), ("layouts changed", rotating)):
+            with self.subTest(name):
+                word, text = gate_module.verdict([first, second], self.W3C, self.GUARDS)
+                self.assertNotIn("confirmed loss", text)
+                self.assertIs(word, False)
+                self.assertIn("confirmation round 1", text)
+        with self.subTest("no valid layout count"):  # both rounds declaring one, a copied server behind it
+            def invalid(r):
+                return {**r, "context": {**r["context"], "layouts": -1}}
+            word, text = gate_module.verdict([invalid(first), invalid(copied)], self.W3C, self.GUARDS)
+            self.assertNotIn("confirmed loss", text)
+            self.assertIs(word, False)
+
+    def test_a_confirmation_round_that_timed_the_plain_build_is_refused(self):
+        """Spec (benches/PROTOCOL.md §5, confirmation rounds): a release gate's confirmation round
+        (round 1 or later of a one-layout gate) counts only when every side's passes verified its
+        layout-2 build: decided by the builds' recorded layout and hashes, not by the time. Round 1
+        (round 0) runs the plain build."""
+        plain = run_gate(passes(slower(1.0)), context={**CONTEXT, "round": 1}, confirm_layout=True)
+        self.assertEqual([e for e in plain["errors"] if e.startswith("confirmation round")],
+                         [f"confirmation round 1: {side} ran its builds of layout 1, not its layout-2 build"
+                          for side in ("base", "cand", "main")])
+        self.assertFalse(plain["passed"])
+        shuffled = run_gate(passes(slower(1.0), layouts=[2, 2]), context={**CONTEXT, "round": 1}, confirm_layout=True)
+        first = run_gate(passes(slower(1.0)), context={**CONTEXT, "round": 0}, confirm_layout=True)
+        for summary in (shuffled, first):
+            self.assertEqual([e for e in summary["errors"] if e.startswith("confirmation round")], [])
 
     def test_a_part_s_passes_must_come_from_the_host_its_report_names(self):
         """A timed part judged its passes by its report's host (its floor) without
@@ -614,9 +834,9 @@ class Rounds(unittest.TestCase):
                 p["report"]["machine"] = {**MACHINE, "fleet_host": host} if host else \
                     {k: v for k, v in MACHINE.items() if k != "fleet_host"}
             return out
-        self.assertEqual(run_gate(ran_on("phuoc-yu"))["errors"], [])
+        self.assertEqual(run_gate(ran_on("timed-host"))["errors"], [])
         moved = run_gate(ran_on("shared-a"))["errors"]
-        self.assertTrue(any("passes ran on shared-a, not on phuoc-yu" in e for e in moved), moved)
+        self.assertTrue(any("passes ran on shared-a, not on timed-host" in e for e in moved), moved)
         unsaid = run_gate(ran_on(None))["errors"]
         self.assertTrue(any("don't say which fleet host ran them" in e for e in unsaid), unsaid)
         # A report naming no host (a run outside a fleet job) holds them to none.
@@ -1228,7 +1448,7 @@ class Verdicts(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("NOT timed anywhere: bsbm-bi-100m", text)
         big = {**here, "planned": ["bsbm-bi-100m"], "elsewhere": {}, "context": {**CONTEXT, "host": "dev-a-wsl"}}
-        self.assertTrue(gate_module.verdict([here, big], w3c, ok)[0])
+        self.assertIsNone(gate_module.verdict([here, big], w3c, ok)[0])  # nothing blocks: undecided
 
     def test_a_series_the_candidate_lost_blocks(self):
         def records_of(side, n):
@@ -1739,7 +1959,7 @@ class BelowResolution(unittest.TestCase):
                 self.assertEqual(entry(bad).errors, [f"emerged 1: max: a finite number above 0, not {read}"])
         self.assertEqual(entry(5.0).errors, [])
         passed, text = gate_module.verdict([summary], Rounds.W3C, Rounds.GUARDS, entry(5.0))
-        self.assertTrue(passed, text)
+        self.assertIsNone(passed, text)  # covered: nothing blocks, the other rows undecided
         self.assertIn("accepted emerged cost: lab-olympics against base: time/prepare", text)
         self.assertFalse(gate_module.verdict([summary], Rounds.W3C, Rounds.GUARDS, entry(4.9))[0])
 
@@ -1828,6 +2048,48 @@ class ToolPhases(unittest.TestCase):
         self.assertEqual(times("horn-classify", "base"), ["time/owl", "time/read", "time/wall", "time/write"])
         self.assertEqual(times("horn-classify", "main"), [])
 
+    def test_a_tableau_case_declares_its_nine_phases_and_each_file_s_whole_run(self):
+        # Spec (release_gate.COVER, the below-resolution design, 14 Nov 2026): a tableau case is
+        # declared as a classifier's is, every phase the tool prints and its whole run, `wall`
+        # (tableau_consistency's whole_ms: each file from reading to its answer), against base; main
+        # lacks the tableau (absent). The catalogued tableau cases whose outcome is ok.
+        catalog = fast.load_cases()
+        cases = ["dl-abox-lubm1", "dl-datatypes", "dl-keys-100", "dl-keys-400", "dl-keys-1200", "dl-keys-2400",
+                 "dl-keys-8x3", "dl-keys-128x3", "dl-nominals", "dl-number", "dl-number-fragment", "dl-pipeline",
+                 "dl-roles", "dl-transitive"]
+        family = gate_module.family_of(catalog, cases)
+        phases = ["time/blocking", "time/compile", "time/datatypes", "time/expand", "time/normalise", "time/parse",
+                  "time/read", "time/saturate", "time/search", "time/wall"]
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(sorted(h.split("|")[2] for h in family if h.startswith(f"base|{case}|time/")), phases)
+                self.assertEqual([h for h in family if h.startswith(f"main|{case}|")], [])
+
+    def test_a_tableau_phase_below_the_step_is_covered_only_by_its_measured_whole_run(self):
+        # Spec (release_gate.uncovered, COVER): a series below the counter's step on both sides in
+        # every block is covered only by its case's declared and measured whole run. A tableau case,
+        # its family as the gate declares it: its `blocking` phase reads 0.000 ms on both sides in
+        # every block; with each file's whole run measured it blocks nothing and stays out of the
+        # Holm family; with no whole run measured it blocks.
+        family = gate_module.family_of(fast.load_cases(), ["dl-number-fragment"])
+
+        def blocking(wall):
+            def records_of(side, n):
+                samples = {"read": [0.101, 0.100, 0.102], "normalise": [0.042, 0.041, 0.043], "blocking": [0.0] * 3}
+                if wall:
+                    samples["wall"] = [0.150, 0.151, 0.149]
+                return [record(case="dl-number-fragment", samples=samples)]
+            summary = run_gate(passes(records_of, blocks=3, sides=("base", "cand")), sides=("cand", "base"),
+                               require=("base",), family=family)
+            return summary, [b for b in summary["blocking"] if "against base: time/blocking" in b]
+        summary, blocks = blocking(wall=True)
+        self.assertEqual(blocks, [], summary["blocking"])
+        self.assertEqual(summary["resolution"].get("base|dl-number-fragment|time/blocking"), "below resolution")
+        self.assertNotIn("base|dl-number-fragment|time/blocking", summary["pvalues"])
+        summary, blocks = blocking(wall=False)
+        self.assertEqual(len(blocks), 1, summary["blocking"])
+        self.assertIn("no measured time/wall covers it", blocks[0])
+
 
 class Evidence(unittest.TestCase):
     def test_a_declared_hypothesis_without_candidate_evidence_fails_closed(self):
@@ -1892,7 +2154,7 @@ class Parts(unittest.TestCase):
             logs = Path(tmp)
             (logs / "w3c_owl2_rl.log").write_text(
                 "W3C OWL 2 RL test cases (RDF-based semantics): 86 passed, 0 failed (0 expected), 3 skipped\n"
-                "test result: ok. 1 passed; 0 failed; 0 ignored\n")
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s\n")
             (logs / "w3c_shacl.log").write_text("W3C SHACL Core: 98 of 98 pass\n")
             (logs / "w3c_sparql11.log").write_text(
                 "W3C SPARQL 1.1 on engine v2: passed / failed / skipped (failures shared with the reference)\n"
@@ -1911,6 +2173,116 @@ class Parts(unittest.TestCase):
             self.assertEqual(errors, ["SHACL-SPARQL: no counts (its kit didn't run, or its data was missing)"])
             counts["OWL 2 RL"]["skipped"] = 89
             self.assertIn("OWL 2 RL: 89 skipped, at most 3 known", gate_module.w3c_check(counts, expected))
+
+    def test_every_runners_summary_lines_are_counted(self):
+        """Each W3C runner's own summary lines, as they print them, give its suite's counts; per-manifest
+        lines are summed under the suite, and a runner's listed failures are `known`, apart from `failed`."""
+        log = "\n".join([
+            "W3C OWL 2 QL test cases (Direct Semantics): 120 passed, 9 failed (9 expected), 4 skipped; 30 conclusions "
+            "asked as queries, 2 through anonymous individuals",
+            "W3C OWL 2 QL test cases (Direct Semantics), assessment Off: 53 passed, 7 failed (7 expected), 2 skipped",
+            "W3C OWL 2 QL test cases (Direct Semantics), assessment On: 55 passed, 5 failed (5 expected), 2 skipped",
+            "W3C RDF syntax suites: passed / failed",
+            "  untested http://x/y: the test type rdft:X is not run by this runner",
+            "  rdf11/rdf-turtle: 290 / 1",
+            "  rdf11/rdf-xml: 160 / 0",
+            "  rdf12/rdf-turtle/syntax: 80 / 0",
+            "W3C JSON-LD 1.1 suites: passed / failed / not run",
+            "  toRdf-manifest.jsonld: 400 / 0 / 50",
+            "  expand-manifest.jsonld: 350 / 0 / 20",
+            "W3C RDFC-1.0: 82 of 82 passed",
+            "W3C N3 parser suites: passed / failed (expected failures)",
+            "  manifest-parser.ttl: 300 / 1 (1)",
+            "  manifest-extended.ttl: 200 / 0 (0)",
+            "N3 reasoner tests: 90 in scope, 90 passed; 30 out of scope:",
+            "   12  builtins not supported",
+            "sparql10 PositiveQuery: 300/300",
+            "sparql11 NegativeUpdate: 40/41",
+            "400 ontologies of species DL checked",
+            "280 test cases compared",
+            "75 ontologies in both syntaxes compared, 900 axioms",
+        ])
+        counts = gate_module.log_counts(log)
+        self.assertEqual(counts["OWL 2 QL"], {"passed": 120, "failed": 0, "known": 9, "skipped": 4})
+        self.assertEqual(counts["OWL 2 QL (Off)"], {"passed": 53, "failed": 0, "known": 7, "skipped": 2})
+        self.assertEqual(counts["OWL 2 QL (On)"], {"passed": 55, "failed": 0, "known": 5, "skipped": 2})
+        self.assertEqual(counts["RDF 1.1 syntax"], {"passed": 450, "known": 1, "groups": 2})
+        self.assertEqual(counts["RDF 1.2 syntax"], {"passed": 80, "known": 0, "groups": 1})
+        self.assertEqual(counts["JSON-LD 1.1"], {"passed": 750, "failed": 0, "skipped": 70, "groups": 2})
+        self.assertEqual(counts["RDFC-1.0"], {"passed": 82, "failed": 0})
+        self.assertEqual(counts["N3 parser"], {"passed": 500, "failed": 0, "known": 1, "groups": 2})
+        self.assertEqual(counts["N3 reasoner"], {"passed": 90, "failed": 0, "skipped": 30})
+        self.assertEqual(counts["SPARQL syntax"], {"passed": 340, "known": 1, "groups": 2})
+        self.assertEqual(counts["OWL 2 RDF/XML round trip"], {"checked": 400})
+        self.assertEqual(counts["OWL 2 profiles"], {"checked": 280})
+        self.assertEqual(counts["OWL 2 functional syntax"], {"checked": 75})
+        # A per-manifest line counts only under its runner's own heading.
+        self.assertNotIn("RDF 1.1 syntax", gate_module.log_counts("  rdf11/rdf-turtle: 290 / 1\n"))
+
+    def test_a_summary_the_gate_cannot_trust_fails_its_suite(self):
+        """Run serially, libtest puts `test NAME ... ` before a test's first line: still counted. A manifest
+        reported twice, or a part larger than its whole, makes the suite unreadable, which fails it, so a
+        duplicate can't make up for a missing line and a negative count can't cancel a failure."""
+        serial = gate_module.log_counts("running 1 test\ntest w3c_rdfc10_suite ... W3C RDFC-1.0: 86 of 86 passed\nok\n")
+        self.assertEqual(serial["RDFC-1.0"], {"passed": 86, "failed": 0})
+        twice = gate_module.log_counts("W3C JSON-LD 1.1 suites: passed / failed / not run\n"
+                                       "  toRdf-manifest.jsonld: 455 / 0 / 12\n  toRdf-manifest.jsonld: 455 / 0 / 12\n")
+        self.assertEqual(twice["JSON-LD 1.1"], {"unreadable": "toRdf-manifest.jsonld reported twice"})
+        for log, suite in (("W3C RDFC-1.0: 86 of 85 passed\n", "RDFC-1.0"),
+                           ("W3C N3 parser suites: passed / failed (expected failures)\n"
+                            "  manifest-parser.ttl: 300 / 1 (1)\n  manifest-extended.ttl: 200 / 1 (2)\n", "N3 parser"),
+                           ("sparql11 PositiveQuery: 12/11\n", "SPARQL syntax")):
+            counts = gate_module.log_counts(log)
+            self.assertIn("unreadable", counts[suite], log)
+            self.assertEqual(gate_module.w3c_check(counts, {suite: {"passed": 1}}),
+                             [f"{suite}: its summary can't be read ({counts[suite]['unreadable']})"])
+        # A kit declared without a suite would pass on its exit code alone.
+        _, _, bad = gate_module.load_w3c_expected('[kit."a:b"]\nsuites = []\n')
+        self.assertIn("at least one", " ".join(bad))
+
+    def test_listed_failures_are_counted_exactly_and_checks_at_least(self):
+        """A list that grows or shrinks fails until w3c-expected.toml states the new count; a runner that
+        counts what it checked must check at least its stated number."""
+        expected = {"OWL 2 QL": {"passed": 120, "known": 9}, "OWL 2 profiles": {"checked": 280}}
+        counts = {"OWL 2 QL": {"passed": 120, "failed": 0, "known": 9}, "OWL 2 profiles": {"checked": 280}}
+        self.assertEqual(gate_module.w3c_check(counts, expected), [])
+        for known in (7, 11):
+            counts["OWL 2 QL"]["known"] = known
+            self.assertEqual(gate_module.w3c_check(counts, expected), [
+                f"OWL 2 QL: {known} listed failures, 9 stated (w3c-expected.toml changes with the list)"])
+        counts["OWL 2 QL"]["known"] = 9
+        counts["OWL 2 profiles"]["checked"] = 279
+        self.assertEqual(gate_module.w3c_check(counts, expected),
+                         ["OWL 2 profiles: 279 checked, at least 280 required"])
+        # A suite that states neither a pass nor a check count above 0 is refused when the file is read:
+        # `0 of 0 passed` would meet it.
+        for counts in ("skipped = 1", "passed = 0", "checked = 0"):
+            _, _, bad = gate_module.load_w3c_expected(f'[kit."a:b"]\nsuites = ["S"]\n[suite."S"]\n{counts}\n')
+            self.assertEqual(bad, ["S: no passed or checked count above 0"], counts)
+
+    def test_a_summary_is_read_whole_and_every_manifest_is_reported(self):
+        """Each summary pattern takes the whole line (a trailing `0bad` is no count), a suite reported per
+        manifest is held to its stated number of manifests, and GeoSPARQL's parts add up to its whole."""
+        garbled = gate_module.log_counts("W3C SPARQL 1.1 on engine v2: passed / failed / skipped\n"
+                                         "  total: 531 / 0 / 0bad (0)\n")
+        self.assertNotIn("SPARQL 1.1", garbled)
+        # Round 3's witnesses: a QL summary with a tail of its own, and a libtest footer cut short.
+        ql = "W3C OWL 2 QL test cases (Direct Semantics): 51 passed, 9 failed (9 expected), 2 skipped"
+        self.assertIn("OWL 2 QL", gate_module.log_counts(ql + "\n"))
+        self.assertNotIn("OWL 2 QL", gate_module.log_counts(ql + "; garbage\n"))
+        footer = "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s"
+        self.assertEqual(gate_module.log_counts(footer + "\n")["test results"], {"passed": 0, "failed": 1})
+        self.assertNotIn("test results", gate_module.log_counts("test result: ok. 0 passed; 0 failed;\n"))
+        self.assertNotIn("test results", gate_module.log_counts(footer.removesuffix("s") + "\n"))
+        one_missing = gate_module.log_counts("W3C JSON-LD 1.1 suites: passed / failed / not run\n"
+                                             "  toRdf-manifest.jsonld: 900 / 0 / 12\n"
+                                             "  expand-manifest.jsonld: 376 / 0 / 9\n")
+        self.assertEqual(gate_module.w3c_check(one_missing, {"JSON-LD 1.1": {"passed": 884, "groups": 3,
+                                                                             "skipped": 22}}),
+                         ["JSON-LD 1.1: 2 manifests reported, 3 stated"])
+        geo = gate_module.log_counts("GeoSPARQL compliance benchmark: 194 of 193 queries match the reference, "
+                                     "18 don't (18 disputed)\n")
+        self.assertIn("unreadable", geo["GeoSPARQL"])
 
     def test_the_jobs_run_the_whole_gate_in_blocks_asking_by_capability_one_set(self):
         """The gate asks by capability, never a host, and goes as one set.
@@ -1951,6 +2323,65 @@ class Parts(unittest.TestCase):
             self.assertEqual(job["priority_class"], "merge-gate")
         import tomllib
         self.assertEqual(tomllib.loads(gate_module.toml_job(timed))["steps"], timed["steps"])
+
+    def test_every_timed_job_reads_the_private_overlay_on_its_host(self):
+        """The lead's decision of 21 Nov 2026 (the fleet stages one git input, the checkout): a timed
+        job carries the private overlay's hosts.toml and commit in its environment, written where the
+        overlay is, and its inputs are as they were, so its checkout is exactly the harness's tree.
+        A writer without the overlay stops: its jobs would run without their hosts (no CPU pinning,
+        no cold-cache command, every configuration "-")."""
+        found = gate_module.jobs("c" * 40, "c" * 40, "C:/repo", "rg-test", 2, "lab-olympics", big_gb=None)
+        timed = [job for job in found.values() if job["kind"] == "owlrs.timed"]
+        self.assertEqual([j["id"] for j in timed], ["rg-test-timed"])
+        for job in timed:
+            self.assertEqual((job["env"]["NRESE_BENCH_HOSTS"], job["env"]["NRESE_BENCH_OVERLAY_REV"]),
+                             (isolation.OVERLAY_HOSTS, OVERLAY_HEAD), job["id"])
+            self.assertEqual([(i["name"], i["source"].get("rev")) for i in job["inputs"]], [("checkout", "c" * 40)],
+                             "the harness's commit, alone: no input of the overlay's")
+        with patch.dict(os.environ, {"NRESE_BENCH_PRIVATE": "", "BENCH_INPUTS_GIT": str(ROOT / "no-such-inputs")}), \
+                self.assertRaises(SystemExit) as stopped:
+            gate_module.jobs("c" * 40, "c" * 40, "C:/repo", "rg-test", 2, "lab-olympics")
+        self.assertIn("private bench overlay", str(stopped.exception))
+
+    def test_on_its_host_a_report_judges_by_the_floor_its_writer_had(self):
+        """The lead's decision of 21 Nov 2026: a host's A-A' noise floor travels with the job as its
+        hosts do. `release_gate.py report` on the timed host, with only the job's environment, judges
+        by the floor the overlay folder gives on the writing machine; without it the host found none,
+        and its verdict fell silently back to the round's own spread."""
+        def report_floor(root: Path) -> str | None:
+            """The floor `report` judged a round on timed-host by (its source), None for none."""
+            directory = root / "passes"
+            directory.mkdir(exist_ok=True)
+            for p in passes():
+                (directory / p["path"]).write_text(json.dumps(p["report"]), encoding="utf-8")
+            argv = ["release_gate.py", "report", "--passes", str(directory), "--candidate", "cand",
+                    *[a for s in SIDES for a in ("--side", f"{s}={REVS[s]}")], "--require", "base,main",
+                    "--harness-revision", HARNESS, "--min-blocks", "2", "--context", "host=timed-host",
+                    "--json", str(root / "release-gate.json")]
+            with patch.object(sys, "argv", argv), \
+                    contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="utf-8")):
+                gate_module.main()
+            return json.loads((root / "release-gate.json").read_text(encoding="utf-8"))["policy"]["floor"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = Path(tmp) / "inputs"
+            (inputs / "overlay" / "noise-floor").mkdir(parents=True)
+            (inputs / "overlay" / "noise-floor" / "timed-host.toml").write_text(gate_module.write_floor(
+                {"host": "timed-host", "blocks": 8, "cases": {"lab-olympics": {"time/q06": 0.04}}}, "aa-fixture"),
+                encoding="utf-8", newline="\n")
+            isolation.overlay_repo(inputs)
+            folder = {"NRESE_BENCH_PRIVATE": (inputs / "overlay").as_posix()}
+            with patch.dict(os.environ, folder):
+                here = report_floor(Path(tmp))
+                job = gate_module.jobs("c" * 40, "c" * 40, "C:/repo", "rg-test", 2, "lab-olympics",
+                                       big_gb=None)["rg-test-timed"]
+            carried = {k: v for k, v in job["env"].items() if k.startswith("NRESE_BENCH_")}
+            with patch.dict(os.environ, {**folder, "NRESE_BENCH_PRIVATE": "", **carried}):  # the host: no folder
+                there = report_floor(Path(tmp))
+            self.assertEqual(there, "timed-host.toml: aa-fixture, 8 blocks")
+            self.assertEqual(here, there)
+            with patch.dict(os.environ, {**folder, **carried}), self.assertRaises(ValueError):  # two overlays
+                gate_module.host_floor("timed-host")
 
     def test_the_big_cases_run_on_a_linux_host_never_native_windows(self):
         """Round 8: the big job went to the development machine, native Windows, with the build's ELF binaries. It
@@ -2039,7 +2470,8 @@ case " $* " in
     n=0; out=; sides=()
     while [ $# -gt 0 ]; do case $1 in --block) n=$2 ;; --out) out=$2 ;; --side) sides+=("${{2%%:*}}") ;; esac; shift; done
     per=$(( 2 * ${{#sides[@]}} ))
-    for k in $(seq 1 $per); do echo '{{"finished_ns": 1}}' > "$out/pass-$(( per * (n - 1) + k ))-x$k.json"; done ;;
+    for k in $(seq 1 $per); do echo '{{"finished_ns": 1}}' > "$out/pass-$(( per * (n - 1) + k ))-x$k.json"; done
+    echo '{{"verdict": "unwatched", "why": "GATE_QUIET=0"}}' > "$out/quiet-block-$n.json" ;;  # as fast.py's watch
   *) exec "{Path(python).as_posix()}" "$@" ;;
 esac
 """, encoding="utf-8", newline="\n")
@@ -2260,10 +2692,12 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
     @unittest.skipUnless(sys.platform.startswith("linux"), "the watcher watches /proc (Linux)")
     def test_a_blocks_attempts_from_every_crash_point_one_repeat_at_most_a_verdict_before_acceptance(self):
         """A disturbed block is left out of the statistics, both
-        sides, and repeated once; a disturbed repeat is kept and listed. A restart
+        sides, and repeated once; a disturbed repeat is accepted here, marked, and left out by the
+        report (since 8 Dec 2026). The verdicts are fast.py block's (faked). A restart
         accepted a disturbed block, or ran a third attempt. One table over the states a crash leaves
         a block in: what the restarted step runs and keeps. git, the watcher and fast.py are faked
         (the watcher's --resume is the real one); no repository is touched."""
+        import hashlib
         import shutil
         import subprocess
         bash, python = shutil.which("bash"), sys.executable  # as above: this test's own interpreter
@@ -2287,13 +2721,24 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
             "an archival move that fails: no repeat":
                 ("1:ran", {**complete, "quiet-block-1.json": disturbed}, None, ["quiet"], (2, 0, 4, 0, "1:archiving", None),
                  ("mv", "disturbed-pass")),
+            # Spec (timing-guard review r1, S4): a harness whose fast.py doesn't watch its blocks would
+            # time the whole block and then fail for want of a verdict: refused before anything runs.
+            "a harness from before the timing guard: refused, nothing run":
+                (None, {}, None, ["quiet"], (2, 0, 0, 0, None, None), ("old harness", "")),
+            # Spec (r2, S4): the capability is quiet-watch.py's WATCH_VERSION, not a text in fast.py.
+            "a harness whose fast.py names the watch only in a comment: refused, nothing run":
+                (None, {}, None, ["quiet"], (2, 0, 0, 0, None, None), ("old harness", '# with watched("block")')),
+            # Spec: a harness whose blocks don't check the host against its declaration (fast.py's
+            # HOST_DECLARATION) would time a host in any state: refused before anything runs.
+            "a harness from before the declared-host check: refused, nothing run":
+                (None, {}, None, ["quiet"], (2, 0, 0, 0, None, None), ("unchecked harness", 'with watched("block") as watch:')),
         }
         rows = [
             ("fresh, quiet", None, {}, None, ["quiet"], (0, 1, 4, 0, "1:accepted", None)),
             ("fresh, disturbed then quiet", None, {}, None, ["disturbed", "quiet"],
              (0, 2, 4, 4, "2:accepted", "left out of the statistics")),
-            ("fresh, disturbed twice: kept", None, {}, None, ["disturbed", "disturbed"],
-             (0, 2, 4, 4, "2:accepted", "its repeat disturbed, kept")),
+            ("fresh, disturbed twice: accepted, marked", None, {}, None, ["disturbed", "disturbed"],
+             (0, 2, 4, 4, "2:accepted", "its repeat disturbed, left out")),
             ("a crash during attempt 1: resumed", "1:running", dict(list(complete.items())[:2]), None, ["quiet"],
              (0, 1, 4, 0, "1:accepted", None)),
             ("attempt 1 run, its verdict not recorded: run again", "1:ran", complete, None, ["quiet"],
@@ -2306,7 +2751,7 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
             ("archived, a crash before the repeat", "2:start", archived, None, ["quiet"], (0, 1, 4, 4, "2:accepted", None)),
             ("a crash during the repeat: resumed, never a third", "2:running",
              {**archived, **dict(list(complete.items())[:1])}, None, ["disturbed"],
-             (0, 1, 4, 4, "2:accepted", "its repeat disturbed, kept")),
+             (0, 1, 4, 4, "2:accepted", "its repeat disturbed, left out")),
             ("the repeat disturbed and recorded: kept, nothing run", "2:ran",
              {**archived, **complete, "quiet-block-1.json": disturbed}, None, [], (0, 0, 4, 4, "2:accepted", None)),
             ("accepted before: nothing run", "1:accepted", {**complete, "quiet-block-1.json": quiet}, None, [],
@@ -2322,8 +2767,8 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
                 shim = Path(tmp) / "shim"
                 shim.mkdir()
                 (Path(tmp) / "verdicts").write_text("".join(f"{v}\n" for v in verdicts), encoding="utf-8")
-                # fast.py block writes the block's reports (each run counted); quiet-watch.py writes
-                # the next verdict when it is stopped; its --resume is the real watcher's.
+                # fast.py block writes the block's reports (each run counted) and, watching the block
+                # itself, the next verdict beside them; quiet-watch.py's --resume is the real watcher's.
                 (shim / "python3").write_text(f"""#!/usr/bin/env bash
 case " $* " in
   *" benches/fast/fast.py block "*)
@@ -2332,31 +2777,34 @@ case " $* " in
     while [ $# -gt 0 ]; do case $1 in --block) n=$2 ;; --out) out=$2 ;; --side) sides+=("${{2%%:*}}") ;; esac; shift; done
     per=$(( 2 * ${{#sides[@]}} ))
     for k in $(seq 1 $per); do echo '{{"finished_ns": 1}}' > "$out/pass-$(( per * (n - 1) + k ))-x$k.json"; done
-    sleep 1 ;;  # a block takes time: the watcher is up before it ends
+    v=$(head -1 {t}/verdicts); sed -i 1d {t}/verdicts
+    printf '{{"verdict": "%s", "watcher": 2, "scope": "block", "samples": 9, "unowned_share": 0.5}}\\n' "$v" \\
+      > "$out/quiet-block-$n.json" ;;
   *"quiet-watch.py"*" --resume "*) exec "{Path(python).as_posix()}" "{(ROOT / 'scripts/lib/quiet-watch.py').as_posix()}" "$2" --resume ;;
-  *"quiet-watch.py"*)
-    state=$2
-    verdict() {{
-      v=$(head -1 {t}/verdicts); sed -i 1d {t}/verdicts
-      printf '{{"verdict": "%s", "samples": 9, "unowned_share": 0.5}}\\n' "$v" > "$state/verdict.json"
-      echo "$v" > "$state/watch.log"; exit 0
-    }}
-    trap verdict TERM
-    while :; do sleep 0.2; done ;;
   *) exec "{Path(python).as_posix()}" "$@" ;;
 esac
 """, encoding="utf-8", newline="\n")
                 (shim / "python3").chmod(0o755)
-                # git, faked: the revision is a fixed id, its tree empty, a worktree an empty
-                # directory; anything else the step asks fails loudly (no repository is touched).
+                # git, faked: the revision is a fixed id, its tree a fast.py that watches its blocks
+                # and its quiet-watch.py's version (an older harness's: neither), a worktree those
+                # files; anything else the step asks fails loudly (no repository is touched).
+                old = fault[1] if fault and fault[0] in ("old harness", "unchecked harness") else None
+                tree = {"benches/fast/fast.py": 'with watched("block") as watch:\nHOST_DECLARATION = 1' if old is None
+                        else old,
+                        "scripts/lib/quiet-watch.py": "WATCH_VERSION = 2" if old is None or fault[0] == "unchecked harness"
+                        else ""}
+                blob = {p: hashlib.sha1(b"blob %d\0%s\n" % (len(s) + 1, s.encode())).hexdigest() for p, s in tree.items()}
+                listed = "; ".join(f"printf '100644 blob {blob[p]}\\t{p}\\0'" for p in tree)
+                written = "; ".join(f"mkdir -p \"${{@: -2:1}}/{p.rpartition('/')[0]}\"; printf '%s\\n' '{s}' > \"${{@: -2:1}}/{p}\""
+                                    for p, s in tree.items())
                 (shim / "git").write_text(f"""#!/usr/bin/env bash
 while [ "$1" = -c ] || [ "$1" = -C ]; do shift 2; done
 case "$1 $2" in
   "rev-parse --short=8") echo "${{3:0:8}}" ;;
   "rev-parse --show-object-format") echo sha1 ;;
   "rev-parse HEAD") echo {head} ;;
-  "ls-tree -r") ;;
-  "worktree add") mkdir -p "${{@: -2:1}}" ;;
+  "ls-tree -r") {listed} ;;
+  "worktree add") {written} ;;
   "status --porcelain") ;;
   *) if [ "$1" = rev-parse ] && [ $# -eq 2 ]; then echo "$2"; else echo "fake git: $*" >&2; exit 99; fi ;;
 esac
@@ -2411,7 +2859,7 @@ echo '{{"run": ["lab-olympics"]}}' > "$GATE/plan.json"
                 (directory / p["path"]).write_text(json.dumps(p["report"]), encoding="utf-8")
             summary = run_gate(gate_module.load_passes(directory))
             text = gate_module.render(summary)
-            self.assertIn("**PASSED.**", text)
+            self.assertIn("**UNDECIDED: nothing blocks", text)  # a round bounds no loss: never PASSED
             self.assertIn("## Against main", text)
 
 
@@ -2655,7 +3103,7 @@ class Instances(unittest.TestCase):
         summary = gate_module.gate(aa, {s: REVS["base"] for s in ("cand", "base", "main")}, "cand",
                                    ["base", "main"], HARNESS, context=CONTEXT)
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "phuoc-yu.toml"
+            path = Path(tmp) / "timed-host.toml"
             path.write_text(gate_module.write_floor(gate_module.noise_floor(summary), "aa-test"), encoding="utf-8")
             floor = gate_module.read_floor(path)
         self.assertGreater(floor["cases"]["lab-olympics"]["time/q06"], 0.03)
@@ -3006,9 +3454,8 @@ find "$b" -maxdepth 2 -exec touch -d "$4" {} +'''
 
     def test_a_callers_paths_are_the_launching_checkouts(self):
         """PR #60: the gate runs its code from a checkout of its own, and
-        `jobs HEAD --out jobs` wrote its jobs into that checkout, named it their repository, and
-        left it unclean, so the gate's next start refused it. A caller's paths, and the jobs'
-        repository, are the launching checkout's."""
+        `jobs HEAD --out ../plans` resolved its paths from the worktree that runs the gate.
+        The output is relative to the caller and the jobs name the caller's checkout."""
         if shutil.which("bash") is None:
             self.skipTest("needs bash")
         loop = self.commit({self.PERF_LAB: "fn main() { arm(); }\n"}, "its perf lab", self.side)
@@ -3016,10 +3463,11 @@ find "$b" -maxdepth 2 -exec touch -d "$4" {} +'''
         Path(self.repo, "benches").mkdir(exist_ok=True)
         shutil.copy(ROOT / "benches/hosts.toml", Path(self.repo, "benches/hosts.toml"))
         tmp = self.gate_beside(loop)
+        plans = tmp / "plans"
         for start in ("first", "next"):
             output = self.run_gate(tmp, "jobs", "jobs", "HEAD", "--base", "HEAD", "--main", "HEAD", "--no-checks",
-                                   "--out", "jobs")
-            written = sorted(Path(self.repo, "jobs").glob("*.toml"))
+                                   "--out", os.path.relpath(plans, self.repo))
+            written = sorted(plans.glob("*.toml"))
             self.assertTrue(written, f"SPEC the {start} start writes the jobs where the caller said:\n{output}")
         for file in written:
             repositories = re.findall(r'git = "([^"]+)"', file.read_text(encoding="utf-8"))
@@ -3111,6 +3559,38 @@ exec "{Path(sys.executable).as_posix()}" "$@"
         # The rerun's own report failed where the reviewer's did: reading the empty pass file.
         self.assertIn("JSONDecodeError", (out / "report.log").read_text(encoding="utf-8"))
 
+    def test_the_report_step_keeps_a_round_that_blocks_nothing_and_logs_it_undecided(self):
+        """Spec (the owner's bar, 2 Dec 2026: no word says "no loss" without a bound, and this gate bounds
+        none): the reporter's exit 0 is a round that blocks nothing. The step keeps its report for the
+        verdict and a confirmation, ends 0, and its log says undecided, never passed."""
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("needs bash")
+        loop = self.commit({self.PERF_LAB: "fn main() { arm(); }\n"}, "its perf lab", self.side)
+        tmp = self.gate_beside(loop)
+        head = self.git("rev-parse", "HEAD")
+        (tmp / "shim").mkdir()
+        (tmp / "shim" / "python3").write_text(f"""#!/usr/bin/env bash
+case " $* " in *" benches/fast/release_gate.py report "*)
+  echo '{{"timing": "undecided"}}' > "$FLEET_OUT/release-gate.json"; exit 0 ;; esac
+exec "{Path(sys.executable).as_posix()}" "$@"
+""", encoding="utf-8", newline="\n")
+        (tmp / "shim" / "python3").chmod(0o755)
+        env = self.gate_env(tmp, "undecided")
+        gate, out = Path(env["NRESE_GATE_DIR"]), Path(env["FLEET_OUT"])
+        gate.mkdir(parents=True)
+        out.mkdir(parents=True)
+        (out / "plan.json").write_text(json.dumps({"run": ["lab-olympics"], "not_run": {}, "elsewhere": {},
+                                                   "family": []}), encoding="utf-8")
+        (out / "inputs.txt").write_text("inputs\n", encoding="utf-8")
+        done = subprocess.run([bash, "scripts/release-gate.sh", "report", head, f"cand={head}", f"base={head}"],
+                              cwd=self.repo, env=env, capture_output=True, text=True)
+        said = done.stdout + done.stderr
+        self.assertIn("timed part: undecided (", said)
+        self.assertNotIn("timed part: passed", said)
+        self.assertEqual(done.returncode, 0, said)
+        self.assertTrue((out / "release-gate.json").is_file(), "SPEC the round's report stands")
+
     def test_callers_at_once_share_no_code_checkout(self):
         """PR #60: the code checkout, shared under the launching commit's name,
         had no owner: of two `jobs` started at once on one gate directory, one met the other's
@@ -3141,7 +3621,8 @@ exec "{Path(shutil.which("git")).as_posix()}" "$@"
 ''', encoding="utf-8", newline="\n")
         hold.chmod(0o755)
         path = hold.parent.as_posix() + os.pathsep + os.environ.get("PATH", "")
-        jobs = lambda out: ("jobs", "HEAD", "--base", "HEAD", "--main", "HEAD", "--no-checks", "--out", out)
+        jobs = lambda out: ("jobs", "HEAD", "--base", "HEAD", "--main", "HEAD", "--no-checks", "--out",
+                            (tmp / out).as_posix())
         start = lambda out: subprocess.Popen(
             [shutil.which("bash"), "scripts/release-gate.sh", *jobs(out)], cwd=self.repo,
             env=self.gate_env(tmp, "at-once", path), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -3162,11 +3643,11 @@ exec "{Path(shutil.which("git")).as_posix()}" "$@"
         output = first.communicate(timeout=300)[0]
         self.assertEqual(first.returncode, 0, f"SPEC so does the one paused while making it:\n{output}")
         for out in ("jobs-a", "jobs-b"):
-            self.assertTrue(list(Path(self.repo, out).glob("*.toml")), f"{out}: no jobs written")
+            self.assertTrue(list((tmp / out).glob("*.toml")), f"{out}: no jobs written")
         self.assertEqual(list((tmp / "at-once" / "gate" / "run").glob("*/[0-9]*-*")), [], "SPEC each removes its own")
         self.assertIn("MiB reclaimed", self.run_gate(tmp, "at-once", "clean"), "SPEC a clean after them runs")
         output = self.run_gate(tmp, "at-once", *jobs("jobs-c"))
-        self.assertTrue(list(Path(self.repo, "jobs-c").glob("*.toml")), f"SPEC and a restart:\n{output}")
+        self.assertTrue(list((tmp / "jobs-c").glob("*.toml")), f"SPEC and a restart:\n{output}")
         listed = self.git("worktree", "list", "--porcelain")
         self.assertEqual(listed.count("worktree "), 1, f"SPEC no checkout stays registered:\n{listed}")
 
@@ -3581,11 +4062,12 @@ class AbsentSides(unittest.TestCase):
             args = argparse.Namespace(side=[f"{s}:bin-{s}:{REVS[s]}" for s in SIDES], block=1, layout=1,
                                       seed=None, measure=None, fresh_copies=None, out=Path(tmp) / "out", batch=False)
             with patch.object(fast, "RUNTIME", "native"), patch.object(fast, "ROOT", tree), \
+                    patch.object(fast, "QUIET_HOME", Path(tmp) / "quiet-home"), \
                     patch.object(fast, "load_cases", return_value=[case]), \
                     patch.object(fast, "select", return_value=[case]), \
                     patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
                     patch.object(fast, "pinned_cpus", return_value=None), \
-                    patch.object(fast, "host_state", return_value=None), \
+                    patch.object(fast, "host_state", return_value=DECLARED_HOST), \
                     patch.object(fast, "binaries", return_value={"verified": True}), \
                     patch.object(fast, "case_inputs", return_value={}), \
                     patch.object(fast, "changed_inputs", return_value=[]), \
@@ -3604,6 +4086,604 @@ class AbsentSides(unittest.TestCase):
                 self.assertIn(why, found[(side, run)]["notes"][0])
         passes_ = [{"n": i, "side": r["side"], "path": f"pass-{i}", "report": r} for i, r in enumerate(written, 1)]
         self.assertEqual(gate_module.schedule_errors(passes_, list(SIDES), 1), [])
+
+    def test_every_pass_of_a_block_carries_its_block_s_watch_verdict(self):
+        """Spec (timing-guard proposal §2-§4): `fast.py block` watches the whole block, whoever calls
+        it (the gate, abba, a set's job), and puts the block's verdict into every pass-*.json; under
+        the gate (NRESE_QUIET_STATE) also as the block's quiet-block-<n>.json, which the gate's retry
+        reads. The watcher is a stub that reads disturbed."""
+        case = {"name": "lab-olympics", "area": "query", "what": "w", "semantics": "none", "data": "none",
+                "metric": "p50_ms", "cap_gb": 1, "systems": [], "sweep": [["q01"]]}
+        seen = {"verdict": "disturbed", "watcher": 2, "scope": "block", "samples": 9, "unowned_share": 0.4}
+
+        @contextlib.contextmanager
+        def stub(scope):
+            reading = {}
+            yield reading
+            reading.update(seen)
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(side=[f"{s}:bin-{s}:{REVS[s]}" for s in SIDES], block=1, layout=1,
+                                      seed=None, measure=None, fresh_copies=None, out=Path(tmp) / "out", batch=False)
+            with patch.object(fast, "RUNTIME", "native"), patch.object(fast, "ROOT", Path(tmp) / "tree"), \
+                    patch.dict(os.environ, {"NRESE_QUIET_STATE": str(Path(tmp) / "quiet")}), \
+                    patch.object(fast, "watched", stub, create=True), \
+                    patch.object(fast, "load_cases", return_value=[case]), \
+                    patch.object(fast, "select", return_value=[case]), \
+                    patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
+                    patch.object(fast, "pinned_cpus", return_value=None), \
+                    patch.object(fast, "host_state", return_value=DECLARED_HOST), \
+                    patch.object(fast, "binaries", return_value={"verified": True}), \
+                    patch.object(fast, "case_inputs", return_value={}), \
+                    patch.object(fast, "changed_inputs", return_value=[]), \
+                    patch.object(fast.manifest, "git", return_value={"commit": HARNESS, "dirty": 0}), \
+                    patch.object(fast.manifest, "machine", return_value=MACHINE), \
+                    patch.object(fast, "run_case", side_effect=lambda c, label, rep: record(case=c["name"])), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                fast.block(args)
+            written = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((Path(tmp) / "out").glob("pass-*.json"))]
+            sidecar = Path(tmp) / "out" / "quiet-block-1.json"
+            kept = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.is_file() else None
+        self.assertEqual(len(written), 2 * len(SIDES))
+        self.assertEqual([r.get("watch") for r in written], [seen] * len(written))
+        self.assertEqual(kept, seen)
+
+    def block_watched_by_a_stub(self, tmp: Path, run_case, env: dict) -> list[dict]:
+        """fast.py block's passes, watched by a stub quiet-watch.py (here on any system) that writes a
+        quiet verdict at once and exits with STUB_EXIT; its --resume settles a journal by removing it."""
+        case = {"name": "lab-olympics", "area": "query", "what": "w", "semantics": "none", "data": "none",
+                "metric": "p50_ms", "cap_gb": 1, "systems": [], "sweep": [["q01"]]}
+        stub = tmp / "tree" / "scripts" / "lib" / "quiet-watch.py"
+        stub.parent.mkdir(parents=True)
+        stub.write_text("""import json, os, sys
+from pathlib import Path
+state = Path(sys.argv[1])
+if sys.argv[2:] == ["--resume"]:
+    (state / "frozen").unlink()
+    sys.exit(0)
+(state / "verdict.new").write_text(json.dumps({"verdict": "quiet", "watcher": 2, "samples": 3, "unowned_share": 0.0}))
+os.replace(state / "verdict.new", state / "verdict.json")
+sys.exit(int(os.environ.get("STUB_EXIT", "0")))
+""", encoding="utf-8")
+        args = argparse.Namespace(side=[f"{s}:bin-{s}:{REVS[s]}" for s in SIDES], block=1, layout=1,
+                                  seed=None, measure=None, fresh_copies=None, out=tmp / "out", batch=False)
+        with patch.object(fast, "RUNTIME", "native"), patch.object(fast, "ROOT", tmp / "tree"), \
+                patch.object(fast, "unwatchable", return_value=None), patch.object(fast, "QUIET_HOME", tmp / "home", create=True), \
+                patch.dict(os.environ, env), \
+                patch.object(fast, "load_cases", return_value=[case]), \
+                patch.object(fast, "select", return_value=[case]), \
+                patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
+                patch.object(fast, "pinned_cpus", return_value=None), \
+                patch.object(fast, "host_state", return_value=DECLARED_HOST), \
+                patch.object(fast, "binaries", return_value={"verified": True}), \
+                patch.object(fast, "case_inputs", return_value={}), \
+                patch.object(fast, "changed_inputs", return_value=[]), \
+                patch.object(fast.manifest, "git", return_value={"commit": HARNESS, "dirty": 0}), \
+                patch.object(fast.manifest, "machine", return_value=MACHINE), \
+                patch.object(fast, "run_case", side_effect=run_case), contextlib.redirect_stdout(io.StringIO()):
+            if "NRESE_QUIET_STATE" not in env:
+                os.environ.pop("NRESE_QUIET_STATE", None)  # the default directory (patch.dict restores it)
+            fast.block(args)
+        return [json.loads(p.read_text(encoding="utf-8")) for p in sorted((tmp / "out").glob("pass-*.json"))]
+
+    def test_a_watcher_that_fails_leaves_its_block_unwatched_whatever_verdict_it_wrote(self):
+        """Spec (timing-guard review r1, S2): a watcher whose sampling raised after one quiet sample
+        wrote "quiet" from its `finally` and exited non-zero, and the block published clean passes
+        from an incomplete watch. Its verdict counts only after a clean exit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            spawn, started = subprocess.Popen, []
+
+            def run_case(c, label, rep):  # the block lasts until the stub has exited (r2, S7: not ended by the block)
+                next(p for p in started if "quiet-watch.py" in str(p.args)).wait(timeout=30)
+                return record(case=c["name"])
+            with patch.object(fast.subprocess, "Popen", side_effect=lambda *a, **k: started.append(spawn(*a, **k)) or started[-1]):
+                written = self.block_watched_by_a_stub(Path(tmp), run_case, {"NRESE_QUIET_STATE": str(Path(tmp) / "quiet"),
+                                                                             "STUB_EXIT": "1"})
+        self.assertEqual(len(written), 2 * len(SIDES))
+        self.assertEqual({r["watch"]["verdict"] for r in written}, {"unwatched"})
+        self.assertEqual({r["watch"]["why"] for r in written}, {"watcher failed (exit 1)"})
+
+    @staticmethod
+    def dead_run(home: Path) -> Path:
+        """A watch directory in `home` of a run no longer alive, its journal unsettled."""
+        ended = subprocess.Popen([sys.executable, "-c", "pass"])
+        ended.wait()
+        (home / str(ended.pid)).mkdir(parents=True)
+        (home / str(ended.pid) / "frozen").write_text("pid 51 777 boot-1\n", encoding="utf-8")
+        return home / str(ended.pid)
+
+    def test_a_journal_a_dead_run_left_in_the_default_directory_is_resumed_before_the_next_block(self):
+        """Spec (timing-guard review r1, S3): without NRESE_QUIET_STATE each run watched from a new
+        directory, so a journal a killed watcher left was never found again and what it suspended
+        stayed stopped. The next block settles it before it times anything."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = self.dead_run(Path(tmp) / "home")
+            left = []
+
+            def run_case(c, label, rep):
+                left.append((dead / "frozen").exists())
+                return record(case=c["name"])
+            self.block_watched_by_a_stub(Path(tmp), run_case, {})
+            self.assertEqual((left, dead.exists()), ([False] * 2 * len(SIDES), False))
+
+    @unittest.skipUnless(Path("/proc").is_dir(), "a pid lives while /proc/<pid> does (Linux)")
+    def test_a_dead_runs_journal_whose_watcher_still_lives_is_left_alone(self):
+        """Spec (timing-guard review r2, S3): a watcher outlives its runner killed mid-block, and can
+        still write while a new run settles the journal. Settled only once both are gone."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = self.dead_run(Path(tmp) / "home")
+            (dead / "watcher.pid").write_text(str(os.getpid()), encoding="utf-8")  # this test: alive
+            self.block_watched_by_a_stub(Path(tmp), lambda c, label, rep: record(case=c["name"]), {})
+            self.assertTrue((dead / "frozen").exists())
+
+    def test_of_two_runs_settling_a_dead_runs_directory_only_the_one_whose_claim_came_first_does(self):
+        """Spec (timing-guard review r2, S3): two new runs could settle one dead run's directory at
+        once. Each claims it by renaming it; one that listed it but lost the rename leaves it alone."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = self.dead_run(Path(tmp))
+            first, second = fast.claim(dead), fast.claim(dead)  # both listed it before either renamed
+            self.assertEqual((first, second), (dead.with_name(f"{dead.name}.{os.getpid()}"), None))
+            self.assertTrue((first / "frozen").exists())
+
+    def test_a_link_at_a_claims_name_is_not_followed_in_a_private_session(self):
+        """Spec (timing-guard review r5, S1): in a private session the claim's destination is resolved
+        (hosts.evidence_path), so a link at the claim's name moved the dead run's directory to the
+        link's target. A link there is no claim: the directory is left where it is."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dead, elsewhere = self.dead_run(Path(tmp) / "home"), Path(tmp) / "elsewhere"
+            elsewhere.mkdir()
+            try:
+                dead.with_name(f"{dead.name}.{os.getpid()}").symlink_to(elsewhere, target_is_directory=True)
+            except OSError:
+                self.skipTest("a link needs a privilege on Windows: checked on Linux")
+            with patch.object(fast.hosts, "private_session", return_value=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                claimed = fast.claim(dead)
+            self.assertEqual((claimed, (dead / "frozen").exists(), list(elsewhere.iterdir())), (None, True, []))
+
+    def test_a_watcher_whose_pid_cannot_be_recorded_is_not_left_running(self):
+        """Spec (timing-guard review r5, S2): the watcher started before its watcher.pid was checked and
+        written, so a refused or failed write raised with the watcher still running, its pid nowhere
+        for a later run to find. A refused path starts none; a failed write stops the one started."""
+        for row, refuse in (("refused", True), ("write failed", False)):
+            with self.subTest(row), tempfile.TemporaryDirectory() as tmp:
+                tree, state, spawn, started = Path(tmp) / "tree", Path(tmp) / "quiet", subprocess.Popen, []
+                (tree / "scripts" / "lib").mkdir(parents=True)
+                (tree / "scripts" / "lib" / "quiet-watch.py").write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+                (state / "watcher.pid").mkdir(parents=True)  # a directory: the write fails
+                checked = fast.hosts.evidence_path
+
+                def evidence_path(path, *a, **k):
+                    if refuse and Path(path).name == "watcher.pid":
+                        raise ValueError(f"refused: {path}")
+                    return checked(path, *a, **k)
+                try:
+                    with patch.object(fast, "ROOT", tree), patch.object(fast, "unwatchable", return_value=None), \
+                            patch.dict(os.environ, {"NRESE_QUIET_STATE": str(state)}), \
+                            patch.object(fast.hosts, "evidence_path", side_effect=evidence_path), \
+                            patch.object(fast.subprocess, "Popen", side_effect=lambda *a, **k: started.append(spawn(*a, **k)) or started[-1]), \
+                            self.assertRaises((ValueError, OSError)):
+                        with fast.watched("block"):
+                            pass
+                    self.assertEqual([p.args for p in started if p.poll() is None], [])
+                    self.assertEqual(len(started), 0 if refuse else 1)
+                finally:
+                    for p in started:
+                        p.kill()
+                        p.wait()
+
+    def test_settling_a_dead_runs_directory_removes_only_what_a_watch_writes_and_follows_no_link(self):
+        """Spec (timing-guard review r2, S6): settling removed any pid-named directory whole, and
+        followed a link named like a pid. Only a watch's own files go, and a link is no run's."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home, elsewhere = Path(tmp) / "home", Path(tmp) / "elsewhere"
+            (self.dead_run(home) / "notes.txt").write_text("a stranger's", encoding="utf-8")
+            elsewhere.mkdir()
+            (elsewhere / "frozen").write_text("pid 52 778 boot-1\n", encoding="utf-8")
+            with contextlib.suppress(OSError):  # a link needs a privilege on Windows: then checked on Linux only
+                (home / self.dead_run(Path(tmp) / "pids").name).symlink_to(elsewhere, target_is_directory=True)
+            self.block_watched_by_a_stub(Path(tmp), lambda c, label, rep: record(case=c["name"]), {})
+            self.assertEqual([p.name for p in home.glob("*/*") if not p.parent.is_symlink()], ["notes.txt"])
+            self.assertTrue((elsewhere / "frozen").exists())
+
+    def test_a_dead_runs_journal_that_is_a_link_is_neither_resumed_nor_removed(self):
+        """Spec (timing-guard review r3, S9): settling resumed a `frozen` that is a link, acting on its
+        target as a journal. Only a journal that is a file is resumed; a link is left there."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home, target = Path(tmp) / "home", Path(tmp) / "elsewhere"
+            target.write_text("pid 53 779 boot-1\n", encoding="utf-8")
+            dead = self.dead_run(home)
+            (dead / "frozen").unlink()
+            try:
+                (dead / "frozen").symlink_to(target)
+            except OSError:
+                self.skipTest("a link needs a privilege on Windows: checked on Linux")
+            self.block_watched_by_a_stub(Path(tmp), lambda c, label, rep: record(case=c["name"]), {})
+            self.assertEqual(target.read_text(encoding="utf-8"), "pid 53 779 boot-1\n")
+            self.assertEqual([(p.name, (p / "frozen").is_symlink()) for p in home.iterdir()], [(dead.name, True)])
+
+
+class DeclaredHost(unittest.TestCase):
+    """A timed block runs only on a host in the state it declares (hosts.toml `config`: its governor, the
+    background processes it keeps; scripts/hosts/hygiene.py undeclared()), and a round whose host left that
+    state in any pass, or whose state wasn't checked against it, has no verdict. A host that is wrong
+    throughout passes the between-passes policy check, so only its declaration can catch it."""
+
+    def block(self, state):
+        case = {"name": "lab-olympics", "area": "query", "what": "w", "semantics": "none", "data": "none",
+                "metric": "p50_ms", "cap_gb": 1, "systems": [], "sweep": [["q01"]]}
+        ran = []
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "tree"
+            (tree / "benches").mkdir(parents=True)
+            args = argparse.Namespace(side=[f"{s}:bin-{s}:{REVS[s]}" for s in SIDES], block=1, layout=1,
+                                      seed=None, measure=None, fresh_copies=None, out=Path(tmp) / "out", batch=False)
+            err = io.StringIO()
+            with patch.object(fast, "RUNTIME", "native"), patch.object(fast, "ROOT", tree), \
+                    patch.object(fast, "QUIET_HOME", Path(tmp) / "quiet-home"), \
+                    patch.object(fast, "load_cases", return_value=[case]), \
+                    patch.object(fast, "select", return_value=[case]), \
+                    patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
+                    patch.object(fast, "pinned_cpus", return_value=None), \
+                    patch.object(fast, "host_state", return_value=state), \
+                    patch.object(fast, "binaries", return_value={"verified": True}), \
+                    patch.object(fast, "case_inputs", return_value={}), \
+                    patch.object(fast, "changed_inputs", return_value=[]), \
+                    patch.object(fast.manifest, "git", return_value={"commit": HARNESS, "dirty": 0}), \
+                    patch.object(fast.manifest, "machine", return_value=MACHINE), \
+                    patch.object(fast, "run_case", side_effect=lambda c, label, rep: ran.append(label) or record()), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                code = fast.block(args)
+            written = sorted(p.name for p in (Path(tmp) / "out").glob("pass-*.json"))
+        return code, ran, written, err.getvalue()
+
+    def test_a_block_on_a_host_out_of_its_declared_state_runs_no_case_and_writes_no_pass(self):
+        for state in ({**DECLARED_HOST, "undeclared": ["governor powersave, declared performance"]},
+                      None,  # no state could be read
+                      {"problems": ["hygiene.py failed: x"]}):  # read, but not against the declaration
+            code, ran, written, err = self.block(state)
+            self.assertEqual((code, ran, written), (75, [], []), state)
+            self.assertIn("declared state", err)
+        self.assertIn("governor powersave, declared performance", self.block(
+            {**DECLARED_HOST, "undeclared": ["governor powersave, declared performance"]})[3])
+
+    def test_a_block_on_a_host_in_its_declared_state_runs(self):
+        code, ran, written, _ = self.block(DECLARED_HOST)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(ran), 6)
+        self.assertEqual(len(written), 6)
+
+    def test_a_pass_that_met_the_host_out_of_its_declared_state_is_an_error_in_the_verdict(self):
+        ps = passes()
+        for p in ps:
+            p["report"]["host_state"] = copy.deepcopy(DECLARED_HOST)
+            p["report"]["host_state_finished"] = copy.deepcopy(DECLARED_HOST)
+        self.assertFalse([e for e in run_gate(ps)["errors"] if "declared" in e])
+        # The governor changed during pass 4: its finished state says so.
+        ps[3]["report"]["host_state_finished"]["undeclared"] = ["governor powersave, declared performance"]
+        errors = [e for e in run_gate(ps)["errors"] if "declared state" in e]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("governor powersave, declared performance", errors[0])
+        self.assertIn("4", errors[0])
+
+    def test_a_pass_whose_host_state_was_not_checked_against_its_declaration_is_an_error(self):
+        ps = passes()
+        for p in ps:
+            p["report"]["host_state"] = copy.deepcopy(DECLARED_HOST)
+        del ps[2]["report"]["host_state"]["undeclared"]
+        self.assertTrue(any("not checked against its declaration" in e for e in run_gate(ps)["errors"]))
+
+    def test_host_check_writes_the_state_and_exits_75_out_of_the_declared_state(self):
+        """`fast.py host-check --out FILE`: a lead's own timed job's first step; its record holds the
+        host's state (governor included) and it stops when the host isn't in its declared state."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "host-state.json"
+            for state, code in ((DECLARED_HOST, 0), ({**DECLARED_HOST, "undeclared": ["localsearch-3 runs"]}, 75),
+                                (None, 75)):
+                with patch.object(fast, "host_state", return_value=state), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(fast.host_check(argparse.Namespace(out=out)), code, state)
+                self.assertEqual(json.loads(out.read_text(encoding="utf-8")), state)
+
+    def test_a_pass_whose_start_or_end_reading_failed_or_is_missing_is_an_error(self):
+        """A native pass is checked at both ends: a reading that failed (hygiene.py's problems only), or
+        none at all, is never taken for a host in its declared state."""
+        for broken in ({"problems": ["hygiene.py failed: x"]}, None):
+            for key in ("host_state", "host_state_finished"):
+                ps = passes()
+                if broken is None:
+                    del ps[4]["report"][key]
+                else:
+                    ps[4]["report"][key] = copy.deepcopy(broken)
+                errors = [e for e in run_gate(ps)["errors"] if "not checked against its declaration" in e]
+                self.assertEqual(len(errors), 1, (broken, key))
+                self.assertIn("5", errors[0])
+
+    def test_the_declaration_is_the_config_in_force_and_an_unresolved_one_is_none(self):
+        """declared_state(): None where this host or its configuration can't be resolved (a job without
+        the overlay), which fails closed; {} only for a configuration that declares neither key."""
+        config = {"since": "2026-10-12", "governor": "performance", "note": "private text"}
+        for found, entry, want in ((None, None, None), (("h", {}), None, None), (("h", {}), {"since": "x"}, {}),
+                                   (("h", {}), config, {"governor": "performance"})):
+            with patch.object(fast.hosts, "current", return_value=found), \
+                    patch.object(fast.hosts, "configuration", return_value=entry):
+                self.assertEqual(fast.declared_state(), want, (found, entry))
+
+    def test_a_host_whose_declaration_is_unresolved_is_not_in_its_declared_state(self):
+        def launched(start, argv, **kwargs):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"problems": []}), "")
+        seen = []
+        with patch.object(fast, "declared_state", return_value=None), patch.object(fast, "on_linux", return_value=True), \
+                patch.object(fast, "RUNTIME", "native"), patch.object(fast, "pinned_cpus", return_value=None), \
+                patch.object(fast.hosts, "launch", launched):
+            state = fast.host_state()
+        self.assertNotIn("--declared", seen[0])
+        self.assertIn("declaration", fast.undeclared_host(state))
+
+    def test_host_check_never_writes_private_evidence_into_the_checkout(self):
+        # On a fleet host and in a session with neither the fleet nor the overlay alike: the host's state is private
+        # whoever runs it.
+        # The test's own folder inside the checkout: nothing there but what a faulty host_check would write.
+        inside = tempfile.TemporaryDirectory(dir=fast.hosts.ROOT)
+        self.addCleanup(inside.cleanup)
+        out = Path(inside.name) / "host-state.json"
+        for fleet in (True, False):
+            with patch.dict(os.environ, {"FLEET_HOST": "timed-host"} if fleet else {}), \
+                    patch.object(fast.hosts, "private_session", return_value=fleet), \
+                    patch.object(fast, "host_state", return_value=DECLARED_HOST), \
+                    contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                code = fast.host_check(argparse.Namespace(out=out))
+            self.assertFalse(out.exists(), fleet)
+            self.assertNotEqual(code, 0, fleet)
+
+
+LADDER = {"name": "ladder", "area": "access", "what": "w", "semantics": "owl2-rl", "data": "none", "metric": "x_ms",
+          "cap_gb": 1, "systems": [], "sweep": [["--support-sets", "4"], ["--support-sets", "16"]],
+          "page_cache": ["warm", "cold"]}
+SOLO = {"name": "solo", "area": "query", "what": "w", "semantics": "none", "data": "none", "metric": "p50_ms",
+        "cap_gb": 1, "systems": [], "sweep": [["q01"]]}
+
+
+class ReversedSweep(unittest.TestCase):
+    """The cases a gate names (GATE_REVERSED) run once more per side at the end of each block with their sweep
+    entries in reverse order, so that "the case is slower" can be told from "slower in that place of its
+    sequence": the row is read in the block's order, this run beside it. The run is no row: it isn't a record of
+    the pass, enters no comparison, family or floor, and its failure fails no block."""
+
+    def block(self, cases, env, run_case):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "tree"
+            (tree / "benches").mkdir(parents=True)
+            args = argparse.Namespace(side=[f"{s}:bin-{s}:{REVS[s]}" for s in SIDES], block=1, layout=1,
+                                      seed=None, measure=None, fresh_copies=None, out=Path(tmp) / "out", batch=False)
+            with patch.object(fast, "RUNTIME", "native"), patch.object(fast, "ROOT", tree), \
+                    patch.dict(os.environ, env), \
+                    patch.object(fast, "QUIET_HOME", Path(tmp) / "quiet-home"), \
+                    patch.object(fast, "load_cases", return_value=cases), \
+                    patch.object(fast, "select", return_value=cases), \
+                    patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
+                    patch.object(fast, "pinned_cpus", return_value=None), \
+                    patch.object(fast, "host_state", return_value=DECLARED_HOST), \
+                    patch.object(fast, "binaries", return_value={"verified": True}), \
+                    patch.object(fast, "case_inputs", return_value={}), \
+                    patch.object(fast, "changed_inputs", return_value=[]), \
+                    patch.object(fast.manifest, "git", return_value={"commit": HARNESS, "dirty": 0}), \
+                    patch.object(fast.manifest, "machine", return_value=MACHINE), \
+                    patch.object(fast, "run_case", side_effect=run_case), contextlib.redirect_stdout(io.StringIO()):
+                if "GATE_REVERSED" not in env:
+                    os.environ.pop("GATE_REVERSED", None)  # patch.dict restores it
+                code = fast.block(args)
+            written = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((Path(tmp) / "out").glob("pass-*.json"))]
+        return code, written
+
+    def test_the_reversed_plan_runs_the_later_entries_first_each_with_its_own_cache_order(self):
+        # Spec: the sweep entries in reverse, each entry's processes in their own order, so the first process is
+        # still warm (it runs the setup: an emptied mode can't come first), each identity marked reversed.
+        plan = fast.reversed_plan(fast.invocation_plan(LADDER))
+        self.assertEqual([(i["sweep"], i["cache"]) for i in plan], [(1, "warm"), (1, "cold"), (0, "warm"), (0, "cold")])
+        self.assertEqual({i["order"] for i in plan}, {"reversed"})
+        self.assertNotIn(plan[0]["cache"], fast.EMPTIED)
+
+    def test_a_reversed_run_launches_the_later_entries_first(self):
+        # Spec: what run_case(..., sweep_order="reversed") measures, down to the processes it launches.
+        case = {**LADDER, "args": [], "queries": "", "repeat": 1}
+        launched = []
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+
+            def measured(name, cap, argv, env=None, timeout=None):
+                launched.append(argv[-1].rsplit("'--support-sets' ", 1)[1].strip("'"))
+                (scratch / "ladder.json").write_text(json.dumps({"peak_mib": 100, "support": {"first": {"read_ms": 5}}}))
+                return 0, "", "", 1
+            with patch.object(fast, "SCRATCH", scratch), patch.object(fast, "container", measured), \
+                    patch.object(fast, "page_cache_modes", return_value=(["warm", "cold"], "")), \
+                    patch.object(fast, "drop_page_cache", return_value=True):
+                record = fast.measure(case, "rev", 1, {}, {}, "none", sweep_order="reversed")
+                plain = fast.measure(case, "seq", 1, {}, {}, "none")
+        self.assertEqual(launched, ["16", "16", "4", "4", "4", "4", "16", "16"])
+        self.assertEqual({o["identity"].get("order") for o in record["observations"]}, {"reversed"})
+        self.assertEqual({o["identity"].get("order") for o in plain["observations"]}, {None})
+
+    def test_a_named_case_runs_once_more_per_side_reversed_beside_its_rows(self):
+        calls = []
+
+        def run_case(case, label, rep, **kw):
+            calls.append((case["name"], kw.get("sweep_order")))
+            return record(case=case["name"])
+        code, written = self.block([LADDER, SOLO], {"GATE_REVERSED": "ladder,solo,not-in-this-block"}, run_case)
+        self.assertEqual(code, 0)
+        # The block's palindrome as ever, then the named case once per side, reversed, after every row's run.
+        self.assertEqual(calls[:12], [(c, None) for c in ("ladder", "solo") for _ in range(6)])
+        self.assertEqual(calls[12:], [("ladder", "reversed")] * len(SIDES))
+        for report_ in written:
+            self.assertEqual([r["case"] for r in report_["records"]], ["ladder", "solo"], "SPEC rows unchanged")
+            beside = report_.get("beside")
+            if report_["run"] == 2:
+                self.assertIsNone(beside, "SPEC once per side: in its first run's pass")
+                continue
+            by_case = {r["case"]: r for r in beside}
+            self.assertEqual(by_case["ladder"]["order"], "reversed")
+            # A named case of one entry has nothing to reverse: said, not run; another block's case: nothing.
+            self.assertEqual(by_case["solo"]["status"], "not run")
+            self.assertIn("one sweep entry", by_case["solo"]["notes"][0])
+            self.assertNotIn("not-in-this-block", by_case)
+
+    def test_a_failed_reversed_run_fails_no_block(self):
+        def run_case(case, label, rep, **kw):
+            return record(case=case["name"], status="failed" if kw.get("sweep_order") else "ok")
+        code, written = self.block([LADDER], {"GATE_REVERSED": "ladder"}, run_case)
+        self.assertEqual(code, 0)
+        self.assertEqual({r["beside"][0]["status"] for r in written if r["run"] == 1}, {"failed"})
+
+    def test_without_a_named_case_a_block_runs_as_before(self):
+        calls = []
+        code, written = self.block([LADDER, SOLO], {},
+                                   lambda case, label, rep: calls.append(case["name"]) or record(case=case["name"]))
+        self.assertEqual((code, len(calls)), (0, 12))
+        self.assertFalse([r for r in written if "beside" in r])
+
+    def sided(self, seq, rev, failed=()):
+        """A round's passes (one block per value) whose ladder reads seq[side][block - 1] in the block's order and
+        rev[side][block - 1] reversed: each a record's median, its samples of uneven counts and skewed around it, so
+        a mean is not it (both series alike). `failed`: the (side, block) whose reversed run failed."""
+        def samples(value):
+            return {"--support-sets 4": [value - 10, value, value + 50],
+                    "--support-sets 16": [value * 2 - 1, value * 2, value * 2 + 30, value * 2 + 40, value * 2 + 2]}
+
+        def records_of(side, n):
+            return [record(case="ladder", samples=samples(seq[side][(n - 1) // 6]))]
+        ps = passes(records_of, blocks=len(seq["cand"]))
+        for p in ps:
+            if p["report"]["run"] == 1:
+                side, block = p["side"], p["report"]["block"]
+                status = "failed" if (side, block) in failed else "ok"
+                p["report"]["beside"] = [{**record(case="ladder", samples=samples(rev[side][block - 1]), status=status),
+                                          "order": "reversed"}]
+        return ps
+
+    def test_the_report_shows_each_series_in_sequence_and_reversed_and_tests_neither(self):
+        # Spec: each ratio is the median over the blocks where both sides read of the block's candidate value
+        # against its baseline value, each a median of the side's passes there and each pass's value its samples'
+        # median. Three blocks of ratios 1.0, 1.1 and 1.6 (in sequence 1.4, 1.5, 2.2): their mean, a pooled median
+        # and the samples' means all differ from it.
+        seq = {"cand": [2100.0, 1650.0, 2200.0], "base": [1500.0, 1100.0, 1000.0], "main": [1500.0] * 3}
+        rev = {"cand": [1500.0, 1210.0, 1600.0], "base": [1500.0, 1100.0, 1000.0], "main": [1500.0] * 3}
+        ps = self.sided(seq, rev)
+        rows = {(r["series"], r["baseline"]): r for r in run_gate(ps)["sweep_orders"]}
+        self.assertEqual(set(rows), {(s, b) for s in ("--support-sets 4", "--support-sets 16") for b in ("base", "main")})
+        row = rows[("--support-sets 4", "base")]
+        self.assertEqual(row["case"], "ladder")
+        self.assertAlmostEqual(row["in_sequence"], 1.5)
+        self.assertAlmostEqual(row["reversed"], 1.1)
+        self.assertEqual((row["blocks"], row["unread"]), (3, {}))
+        # A reversed run that failed on one side leaves its block out on both: never a candidate's good blocks
+        # against a baseline's other ones.
+        one = {(r["series"], r["baseline"]): r
+               for r in run_gate(self.sided(seq, rev, failed={("cand", 3)}))["sweep_orders"]}[("--support-sets 4", "base")]
+        self.assertAlmostEqual(one["reversed"], statistics.median([1.0, 1.1]))
+        self.assertEqual((one["blocks"], one["unread"]), (2, {"cand": {"failed": 1}}))
+        # Disjoint blocks, and a side with no reading at all: the row stays, with no ratio, 0 blocks and what failed.
+        for failed, unread in (({("cand", 2), ("cand", 3), ("base", 1)}, {"cand": {"failed": 2}, "base": {"failed": 1}}),
+                               ({("cand", 1), ("cand", 2), ("cand", 3)}, {"cand": {"failed": 3}})):
+            got = {(r["series"], r["baseline"]): r for r in run_gate(self.sided(seq, rev, failed=failed))["sweep_orders"]}
+            self.assertEqual(set(got), set(rows), failed)
+            kept = got[("--support-sets 4", "base")]
+            self.assertIsNone(kept["reversed"], failed)
+            self.assertAlmostEqual(kept["in_sequence"], 1.5)
+            self.assertEqual((kept["blocks"], kept["unread"]), (0, unread), failed)
+            self.assertIn("failed", gate_module.render(run_gate(self.sided(seq, rev, failed=failed))))
+        # Outside the family: the round's tests are the same with the reversed runs as without them.
+        plain = self.sided(seq, rev)
+        for p in plain:
+            p["report"].pop("beside", None)
+        with_, without = run_gate(ps), run_gate(plain)
+        self.assertEqual(without["sweep_orders"], [])
+        for key in ("family", "pvalues", "flagged", "comparisons", "errors", "blocking"):
+            self.assertEqual(with_[key], without[key], key)
+        text = gate_module.render(with_)
+        self.assertIn("in sequence", text)
+        self.assertIn("reversed", text)
+
+    def test_a_named_case_that_was_not_run_reversed_has_its_row(self):
+        # Spec: a named case its block couldn't run reversed (a harness whose catalogue gives it one sweep entry)
+        # keeps its rows, with the reason, never vanishes.
+        ps = passes(lambda side, n: [record(case="solo")])
+        for p in ps:
+            if p["report"]["run"] == 1:
+                p["report"]["beside"] = [{"case": "solo", "status": "not run", "order": "reversed",
+                                          "notes": ["one sweep entry: nothing to reverse"]}]
+        rows = run_gate(ps)["sweep_orders"]
+        self.assertEqual({(r["case"], r["series"], r["baseline"]) for r in rows},
+                         {("solo", s, b) for s in ("q01", "q06") for b in ("base", "main")})
+        # Each row names its own two sides' runs that read nothing.
+        for r in rows:
+            self.assertEqual(r["unread"], {s: {"not run": 2} for s in ("cand", r["baseline"])}, r)
+            self.assertEqual((r["reversed"], r["blocks"]), (None, 0), r)
+
+    def test_a_named_series_read_in_neither_order_has_its_row(self):
+        # Spec: a series the case's runs carry but never read (null samples on every pass, in sequence and
+        # reversed) keeps its own rows, with no ratio and no block, beside the series that read.
+        def samples():
+            return {"q01": [10.0, 10.1, 9.9], "cold/q01/first": [None, None, None]}
+        ps = passes(lambda side, n: [record(case="solo", samples=samples())])
+        for p in ps:
+            if p["report"]["run"] == 1:
+                p["report"]["beside"] = [{**record(case="solo", samples=samples()), "order": "reversed"}]
+        rows = {(r["series"], r["baseline"]): r for r in run_gate(ps)["sweep_orders"]}
+        self.assertEqual(set(rows), {(s, b) for s in ("q01", "cold/q01/first") for b in ("base", "main")})
+        for b in ("base", "main"):
+            self.assertEqual(rows[("q01", b)]["blocks"], 2)
+            unread = rows[("cold/q01/first", b)]
+            self.assertEqual((unread["in_sequence"], unread["reversed"], unread["blocks"]), (None, None, 0))
+
+    def test_a_part_s_minutes_count_the_reversed_runs(self):
+        # Spec: each block that holds a named case runs it once more per timed side: that time is planned too.
+        measure = {"ladder": {"seconds": 120}, "solo": {"seconds": 60}}
+        blocks_ = [["ladder", "solo"], ["solo"]]
+        plain = gate_module.plan_minutes(1, 3, blocks_, measure)
+        named = gate_module.plan_minutes(1, 3, blocks_, measure, reversed_cases=["ladder"])
+        self.assertAlmostEqual(named["timed_min"] - plain["timed_min"], 3 * 120 / 60)
+
+    def test_the_gate_s_jobs_carry_the_named_cases_into_every_round(self):
+        ladder = "support-ladder-256-capped"  # two sweep entries
+        with tempfile.TemporaryDirectory() as tmp:
+            sized = harness_commit(Path(tmp) / "sized", lubm_size=(6, 4))
+            where = (Path(tmp) / "sized").as_posix()
+            named = gate_module.jobs(sized, sized, where, "rg-test", 2, f"shacl-lubm,{ladder}", checks=False,
+                                     reversed_cases=ladder)["rg-test-timed"]
+            plain = gate_module.jobs(sized, sized, where, "rg-test", 2, f"shacl-lubm,{ladder}", checks=False)["rg-test-timed"]
+            # A case of one sweep entry has nothing to reverse: refused when planned, never charged or run.
+            with self.assertRaisesRegex(SystemExit, "one sweep entry"):
+                gate_module.jobs(sized, sized, where, "rg-test", 2, "shacl-lubm", checks=False, reversed_cases="shacl-lubm")
+        self.assertEqual(named["env"]["GATE_REVERSED"], ladder)
+        self.assertNotIn("GATE_REVERSED", plain["env"])
+        # The part's minutes: each of its blocks runs the ladder once more on each timed side (a minute uncalibrated).
+        blocks_ = int(plain["env"]["GATE_MIN_BLOCKS"])
+        self.assertAlmostEqual(named["_plan"]["timed_min"] - plain["_plan"]["timed_min"], 3 * blocks_)
+        # Round 2 runs them too: its job reads them from round 1's context (release-gate.sh report --context), and
+        # charges the reversed run once per timed side: a main that is base's build runs nothing.
+        first = run_gate(passes(slower(1.08)), context={**CONTEXT, "reversed": "lab-olympics"})
+        plain_first = run_gate(passes(slower(1.08)))
+        for r in (first, plain_first):  # round 1's measured seconds a pass: two minutes on every side
+            r["case_seconds"] = {"lab-olympics": {side: 120.0 for side in ("cand", "base", "main")}}
+        aliased = copy.deepcopy(first)
+        aliased["baselines"]["main"] = aliased["baselines"]["base"]
+        aliased_plain = copy.deepcopy(plain_first)
+        aliased_plain["baselines"]["main"] = aliased_plain["baselines"]["base"]
+        # A gate of one build on every side (the noise floor's): the candidate and base are both timed.
+        same, same_plain = copy.deepcopy(aliased), copy.deepcopy(aliased_plain)
+        for r in (same, same_plain):
+            r["candidate"]["revision"] = r["baselines"]["base"]
+        with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):
+            job, plain_job = gate_module.confirm_job([first], "C:/repo"), gate_module.confirm_job([plain_first], "C:/repo")
+            two, two_plain = gate_module.confirm_job([aliased], "C:/repo"), gate_module.confirm_job([aliased_plain], "C:/repo")
+            one, one_plain = gate_module.confirm_job([same], "C:/repo"), gate_module.confirm_job([same_plain], "C:/repo")
+        self.assertEqual(job["env"]["GATE_REVERSED"], "lab-olympics")
+        self.assertNotIn("GATE_REVERSED", plain_job["env"])
+        n = int(job["env"]["GATE_MIN_BLOCKS"])
+        self.assertEqual(job["est_min"] - plain_job["est_min"], 3 * 2 * n)
+        self.assertEqual(two["est_min"] - two_plain["est_min"], 2 * 2 * int(two["env"]["GATE_MIN_BLOCKS"]))
+        self.assertEqual(one["est_min"] - one_plain["est_min"], 2 * 2 * int(one["env"]["GATE_MIN_BLOCKS"]))
 
 
 if __name__ == "__main__":

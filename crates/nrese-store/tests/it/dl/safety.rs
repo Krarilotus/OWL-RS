@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use nrese_sparql::GraphAccess;
 use nrese_store::{
-    DlConfig, MutationCommand, MutationError, MutationTicket, ReadScope, Refusal, Requester,
+    DlConfig, MutationCommand, MutationError, MutationTicket, ReadScope, Requester,
     SparqlUpdateRequest, StoreError, WriteScope,
 };
 
@@ -163,12 +163,12 @@ fn explanations_are_only_for_readers_of_every_graph() {
             missing.as_ref().into(),
         ],
     );
-    let (Err(StoreError::Forbidden(hidden)), Err(StoreError::Forbidden(absent))) = (hidden, absent)
-    else {
-        panic!("refused to the open reader");
-    };
-    assert!(matches!(hidden, Refusal::ReadAll(_)), "{hidden:?}");
-    assert_eq!(hidden, absent);
+    for answer in [hidden, absent] {
+        assert_eq!(
+            answer.unwrap_err().to_string(),
+            crate::explanation_refusal_tests::DETAIL,
+        );
+    }
 }
 
 /// Consistency on commit (and the islands deciding it): a committer who may read and
@@ -192,28 +192,38 @@ fn a_rejection_shows_no_axiom_of_a_graph_the_committer_cannot_read() {
         ReadScope::Graphs(Arc::clone(&access)),
         WriteScope::Graphs(access),
     );
-    let rejected = dl.apply(
-        MutationCommand::Update(SparqlUpdateRequest::new(format!(
-            "{PREFIXES}INSERT DATA {{ GRAPH :open {{ :x a :A , :D }} }}"
-        ))),
-        &committer,
-        &MutationTicket::new(),
-    );
-    let Err(MutationError::Rejected(reject)) = rejected else {
-        panic!("expected a rejection, got {rejected:?}");
+    let rejection = |committer: &Requester| {
+        let rejected = dl.apply(
+            MutationCommand::Update(SparqlUpdateRequest::new(format!(
+                "{PREFIXES}INSERT DATA {{ GRAPH :open {{ :x a :A , :D }} }}"
+            ))),
+            committer,
+            &MutationTicket::new(),
+        );
+        let Err(MutationError::Rejected(reject)) = rejected else {
+            panic!("expected a rejection, got {rejected:?}");
+        };
+        reject
     };
+    // Each beside its control: the same words, where a committer that may read every graph
+    // is told them.
+    let (reject, full) = (rejection(&committer), rejection(&Requester::all()));
     // Not the secret union or disjointness, nor which of the committer's statements they
-    // take part in, nor how many axioms or statements it took.
+    // take part in: in the whole rejection, its evidence too.
     assert!(reject.explanation.is_none(), "{reject:?}");
-    for leak in [
+    let (shown, told) = (format!("{reject:?}"), format!("{full:?}"));
+    for term in [
         "unionOf",
         "disjointWith",
         "equivalentClass",
         "example.com/x",
-        "axiom",
     ] {
-        assert!(!reject.detail.contains(leak), "{leak}: {}", reject.detail);
+        assert!(!shown.contains(term), "{term}: {shown}");
+        assert!(told.contains(term), "{term} not in {told}");
     }
+    // Nor how many axioms it took: in the detail.
+    assert!(!reject.detail.contains("axiom"), "{}", reject.detail);
+    assert!(full.detail.contains("axiom"), "{}", full.detail);
     assert!(
         reject
             .detail

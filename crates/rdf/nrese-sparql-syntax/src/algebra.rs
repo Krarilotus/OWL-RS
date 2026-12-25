@@ -55,6 +55,19 @@ impl PropertyPathExpression {
             _ => Self::Alternative(paths),
         }
     }
+
+    /// Whether the path can match zero steps (`*`, `?`, a sequence of such, an alternative
+    /// with one): it then pairs every term of the graph with itself, data values included,
+    /// whatever its predicates hold.
+    pub fn can_match_zero(&self) -> bool {
+        match self {
+            Self::ZeroOrMore(_) | Self::ZeroOrOne(_) => true,
+            Self::NamedNode(_) | Self::NegatedPropertySet(_) => false,
+            Self::Reverse(p) | Self::OneOrMore(p) => p.can_match_zero(),
+            Self::Sequence(paths) => paths.iter().all(Self::can_match_zero),
+            Self::Alternative(paths) => paths.iter().any(Self::can_match_zero),
+        }
+    }
 }
 
 /// The operands of an n-ary node, the operands of nested nodes of its kind spliced in

@@ -6,7 +6,7 @@ use nrese_owl::{
     BodyAtom, Clause, Concept, DataRange, Filler, HeadAtom, ObjProp, RangeId, Term, Var,
 };
 
-use super::program::{Approximations, Atom, Origin, Provenance, Slot};
+use super::program::{Approximations, Atom, INVENTED_VALUE, Origin, Provenance, Slot};
 use super::project::Projections;
 use super::upper::Compiler;
 use crate::internal::u1;
@@ -55,7 +55,7 @@ fn mentions(atom: &BodyAtom, var: Var) -> bool {
 /// An at-most atom of a head: its role, filler and centre.
 type AtMost = (ObjProp, Filler, Slot);
 
-impl Compiler<'_> {
+impl<A> Compiler<'_, A> {
     pub(super) fn concept(&self, c: Concept) -> Term {
         match c {
             Concept::Named(t) => t,
@@ -188,6 +188,12 @@ impl Compiler<'_> {
                     }
                     let s = self.bind(*var, &mut body, &mut b);
                     let (values, skolem) = self.data_values((index, k), *range);
+                    if skolem {
+                        // U1 drops the heads over values, so it can't tell which one is meant.
+                        for &axiom in sources.iter().flatten() {
+                            self.program.incomplete.push((axiom, INVENTED_VALUE));
+                        }
+                    }
                     approx.skolem |= skolem;
                     approx.split |= values.len() > 1;
                     for value in values {
@@ -206,7 +212,8 @@ impl Compiler<'_> {
                     if values.over.is_empty() {
                         // A value in no values (`≤ 0 d`, `∀ d.⊥`): a false disjunct.
                         false_atoms += 1;
-                    } else if !values.under.complement().is_empty() {
+                    } else if !self.ranges.is_every_value(*range) {
+                        // Even a range of every value of the map leaves out a value outside it.
                         approx.data = true;
                         unchecked.get_or_insert("data values tested against a data range");
                     }
@@ -226,7 +233,11 @@ impl Compiler<'_> {
             }
         }
         if let Some(why) = unchecked {
-            self.program.unchecked.push((index, why));
+            let read = clause.body.iter().find_map(|a| match a {
+                BodyAtom::Data(p, ..) if *p != self.top_data => Some(*p),
+                _ => None,
+            });
+            self.program.unchecked.push((index, why, read));
         }
         if clause.head.len() == false_atoms {
             // `⊥`: an empty head, or only false atoms.
@@ -351,16 +362,12 @@ impl Compiler<'_> {
     }
 
     /// Whether `range` surely has `n` values, so that `≥ n` over it can't be a
-    /// contradiction: as the datatype theory evaluates it. A datatype outside the map that
-    /// no definition gives has no fixed values, so a model can give it the one value an
-    /// existential needs (its other value constraints are unchecked).
+    /// contradiction: as the datatype theory evaluates it. Of the datatypes outside the map
+    /// that no definition gives, those with values have the one an existential needs (its
+    /// other value constraints are unchecked); any other may be empty.
     fn has_values(&self, n: u32, range: RangeId) -> bool {
         let values = self.ranges.eval(range);
-        values.under.count().at_least(u64::from(n))
-            || (n <= 1
-                && values.approximate.is_some()
-                && matches!(self.ranges.get(range), DataRange::Datatype(t)
-                    if !self.normalised.definitions.iter().any(|(d, _)| d == t)))
+        values.under.count().at_least(u64::from(n)) || (n <= 1 && self.ranges.is_valued(range))
     }
 
     /// The values a data existential derives, and whether they are a Skolem constant:

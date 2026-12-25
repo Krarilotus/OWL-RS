@@ -224,6 +224,18 @@ pub struct DlExplanation {
     pub verified: bool,
     pub tests: usize,
     pub micros: u64,
+    pub claim: crate::Claim,
+}
+
+/// Why a statement holds ([`crate::StoreService::explain_held`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldBecause {
+    /// The rules' derivation from asserted statements, the statement first.
+    Rules(Vec<crate::reasoning::InferenceStep>),
+    /// Under `owl2-dl`, for a statement without a derivation from the rules: a set of the
+    /// ontology's axioms OWL 2 DL entails it from, minimal unless its `minimal` says the
+    /// minimisation stopped first.
+    Dl(Box<DlExplanation>),
 }
 
 /// The justification's axioms with their sources, decoded: each triple of an axiom's RDF
@@ -254,18 +266,36 @@ pub(crate) fn explained(
     justification.axioms.iter().map(|&i| explain(i)).collect()
 }
 
-/// An explanation OWL 2 DL didn't decide, for `why`: an answer that can't be proven
-/// complete, never "doesn't hold".
-fn undecided(why: String) -> crate::StoreError {
-    let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Dl);
-    status.incomplete("dl", why);
-    crate::StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
-        status,
-        unresolved: Vec::new(),
-    }))
-}
-
 impl crate::StoreService {
+    /// Why the statement holds under `program`: the rules' derivation
+    /// ([`Self::explain_statement`]); under `owl2-dl`, for a statement the rules don't derive
+    /// or whose derivation their search didn't reach, OWL 2 DL's justification
+    /// ([`Self::explain_dl`]). `None` if it doesn't hold. A statement the rules hold stays
+    /// [`crate::StoreError::Incomplete`] when their search didn't reach its derivation and
+    /// OWL 2 DL gives none: the rules hold more than OWL 2 DL reads (user rules), so OWL 2
+    /// DL's "doesn't hold" or "undecided" doesn't decide it.
+    pub fn explain_held(
+        &self,
+        program: impl Into<nrese_reasoner::RuleProgram>,
+        scope: &crate::ReadScope,
+        statement: [nrese_rdf::TermRef<'_>; 3],
+    ) -> crate::StoreResult<Option<HeldBecause>> {
+        use crate::StoreError::Incomplete;
+        let [s, p, o] = statement;
+        let under_dl = self.dl().active();
+        let held = match self.explain_statement(program, scope, s, p, o) {
+            Ok(Some(steps)) => return Ok(Some(HeldBecause::Rules(steps))),
+            Ok(None) if under_dl => None,
+            Err(Incomplete(held)) if under_dl => Some(held),
+            other => return other.map(|_| None),
+        };
+        match (self.explain_dl(scope, statement), held) {
+            (Ok(Some(dl)), _) => Ok(Some(HeldBecause::Dl(Box::new(dl)))),
+            (Ok(None) | Err(Incomplete(_)), Some(held)) => Err(Incomplete(held)),
+            (dl, _) => dl.map(|_| None),
+        }
+    }
+
     /// Why the statement `subject predicate object` holds under OWL 2 DL: a minimal set
     /// of the asserted ontology's axioms entailing it, with where each was read from
     /// (the module docs); `None` if it doesn't hold. [`crate::StoreError::Incomplete`]
@@ -281,9 +311,24 @@ impl crate::StoreService {
         use nrese_rdf::NamedNodeRef;
         // Before any term is looked up: the refusal is the same whatever the statement, so
         // the reader can't tell a term of a hidden graph from one the store doesn't hold.
-        scope.require_all("an explanation under OWL 2 DL")?;
+        scope.require_explanation_access()?;
         let started = Instant::now();
-        let snapshot = self.engine().snapshot();
+        let snapshot = self.explanation_snapshot();
+        let undecided = |why: String| {
+            let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Dl);
+            status.incomplete("dl", why);
+            let claim = self.assess(
+                super::query::Revision::Committed(&snapshot),
+                crate::service::Evidence::Service {
+                    status,
+                    verdict: None,
+                },
+            );
+            crate::StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
+                status: claim,
+                unresolved: Vec::new(),
+            }))
+        };
         let [s, p, o] = statement.map(|t| snapshot.lookup(t).map(TermId::raw));
         // A term the store doesn't hold can still be in an entailed statement (every
         // individual is an owl:Thing); the tests have no id to ask with.
@@ -292,12 +337,22 @@ impl crate::StoreService {
                 "the statement names a term the store doesn't hold".to_owned(),
             ));
         };
-        let base = super::query::ontology_at(self, &snapshot)?;
+        let task = self.dl_stop(None);
+        let deadline = task.deadline;
+        let stop = || task.reached();
+        #[cfg(feature = "fault-points")]
+        self.record_explanation_work(crate::service::ExplanationStage::OntologyLookup);
+        let base =
+            super::query::ontology_at(self, &snapshot, &stop).map_err(|failure| match failure {
+                nrese_exec::Stop::Memory(error) => error.into(),
+                _ => undecided(super::source::stopped("the revision", &task)),
+            })?;
         // The request's envelope: its copy of the premise, and the tests' engines.
-        let memory = self.envelope(None);
+        let memory = self.explanation_envelope();
         let mut scratch = nrese_dl::memory::Scratch::new(Some(&memory));
         scratch.charge(|| nrese_dl::memory::ontology_bytes(base.value()))?;
         let mut ontology = (**base.value()).clone();
+        let doubt = super::consistency::set_aside(&mut ontology, &snapshot);
         let ids = super::query::Ids::of(&snapshot);
         let axiom = super::query::ground_axiom(&mut ontology, &snapshot, [s, p, o], ids)
             .map_err(undecided)?;
@@ -322,9 +377,10 @@ impl crate::StoreService {
             .ok_or_else(|| {
                 undecided("the replica hasn't received the entailment tests' terms yet".to_owned())
             })?;
-        let deadline = Deadline::after(self.config().dl.timeout);
         // An entailment oracle can contain several consistency checks. The shared
         // token also stops those inner tests at this operation's deadline.
+        #[cfg(feature = "fault-points")]
+        self.record_explanation_work(crate::service::ExplanationStage::Proof);
         let justification = super::gate::cancellable(&|| deadline.passed(), |cancel| {
             justify(
                 &ontology,
@@ -336,19 +392,40 @@ impl crate::StoreService {
         })
         .map_err(undecided)?;
         let Some(justification) = justification else {
-            return Ok(None);
+            // A model of what the engines read doesn't show that the source doesn't entail it.
+            return doubt.map_or(Ok(None), |why| Err(undecided(why)));
         };
         let decode = |t: u64| {
             snapshot
                 .decode(TermId::from_raw(t))
                 .map_or_else(|| format!("#{t}"), |term| term.to_string())
         };
+        let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Dl);
+        if !justification.minimal || !justification.verified {
+            status.incomplete(
+                "dl",
+                "the proof search stopped before proving minimality and verification".to_owned(),
+            );
+        }
+        // An axiom the engines don't read may do alone what the set is found to need.
+        let minimal = justification.minimal && doubt.is_none();
+        if let Some(why) = doubt {
+            status.incomplete("dl", why);
+        }
+        let claim = self.assess(
+            super::query::Revision::Committed(&snapshot),
+            crate::service::Evidence::Service {
+                status,
+                verdict: None,
+            },
+        );
         Ok(Some(DlExplanation {
             axioms: explained(&ontology, &justification, &decode, &snapshot),
-            minimal: justification.minimal,
+            minimal,
             verified: justification.verified,
             tests: justification.tests,
             micros: started.elapsed().as_micros() as u64,
+            claim,
         }))
     }
 }

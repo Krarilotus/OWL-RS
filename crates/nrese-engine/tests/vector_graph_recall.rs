@@ -8,6 +8,7 @@
 //! one thread first, so the graph is built the same way every run (10 of 10 in 60 of 60 runs on
 //! one thread). This file is a test binary of its own, as `alone` needs the measured allocator.
 
+use nrese_engine::term::vectors::SYNC_BUILD;
 use nrese_engine::vector::{DATATYPE, Metric, lexical};
 use nrese_engine::{Engine, EngineConfig, VectorQuery, VectorStrategy};
 use nrese_exec::{Budget, measure};
@@ -17,6 +18,9 @@ use nrese_rdf::{Literal, NamedNode, QuadRef};
 static ALLOCATOR: measure::Measured<std::alloc::System> = measure::Measured(std::alloc::System);
 
 /// A large space is searched through its graph and finds what the exact scan finds.
+/// In every tier, `SYNC_BUILD` rounded up to a whole radius: a space of that many vectors,
+/// its graph warmed (`prepare_vector_graph`) before the search, which the graph answers;
+/// a selective filter still takes the exact route.
 #[test]
 fn large_spaces_are_searched_through_a_graph() {
     if !measure::alone() {
@@ -32,11 +36,13 @@ fn large_spaces_are_searched_through_a_graph() {
         ..EngineConfig::default()
     })
     .expect("engine");
-    // 72,000 points: the circle with 200 radii.
+    const POINTS_PER_RADIUS: usize = 360;
+    let points = SYNC_BUILD.div_ceil(POINTS_PER_RADIUS) * POINTS_PER_RADIUS;
     let mut tx = engine.transaction();
-    for i in 0..72_000usize {
-        let angle = ((i % 360) as f32 + (i / 360) as f32 * 0.001).to_radians();
-        let radius = 1.0 + (i / 360) as f32 * 0.01;
+    for i in 0..points {
+        let ring = i / POINTS_PER_RADIUS;
+        let angle = ((i % POINTS_PER_RADIUS) as f32 + ring as f32 * 0.001).to_radians();
+        let radius = 1.0 + ring as f32 * 0.01;
         let literal = Literal::new_typed_literal(
             lexical(&[radius * angle.cos(), radius * angle.sin(), (i % 7) as f32]),
             NamedNode::new_unchecked(DATATYPE),
@@ -60,7 +66,7 @@ fn large_spaces_are_searched_through_a_graph() {
         .vector_search(&query, &|_| true, &unlimited)
         .unwrap();
     assert!(
-        report.graph && report.space == 72_000 && report.scanned == 0,
+        report.graph && report.space == points && report.scanned == 0,
         "{report:?}"
     );
     let exact = VectorQuery {

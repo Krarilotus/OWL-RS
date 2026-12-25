@@ -1,0 +1,370 @@
+use crate as nrese_shacl;
+use nrese_engine::{ReadModel, Snapshot, TermId};
+use nrese_rdf::{GraphNameRef, NamedNodeRef, QuadRef, TermRef};
+use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
+
+#[path = "../../tests/support/validation_fixture.rs"]
+mod fixture;
+use crate::compile;
+use fixture::{DEFAULT, compiled, engine, failing_component, id, shapes_selection};
+use nrese_rdf::NamedNode;
+
+/// Concurrent SPARQL reads of a large private transaction finish:
+/// every focus node's check asks the one view for its evaluation snapshot, the first on a
+/// cold memo builds it, and a pending state of 16,384 or more changes is built in parallel
+/// (`index/run.rs`'s parallel build threshold). No reader may wait on a lock held across that
+/// Rayon work, or a worker that steals a queued check while waiting for its build blocks on
+/// the lock it holds.
+///
+/// - Input: committed shapes with a SPARQL constraint on `ex:C`; per round, a fresh private
+///   transaction (a cold memo) with 16,384 filler statements and 512 members of `ex:C`, each
+///   with a value of its own; validation in a 4-thread pool (more than one task of 32 nodes
+///   each, so checks run concurrently), 8 rounds.
+/// - Expected: each round reports its 512 results within the deadline. The deadline is a
+///   hang guard, not a bound on the work: each round records its elapsed time.
+#[test]
+fn parallel_sparql_validation_of_a_large_private_transaction_finishes() {
+    const ROUNDS: usize = 8;
+    const MEMBERS: usize = 512;
+    const FILLER: usize = 16 * 1024;
+    let deadline = std::time::Duration::from_secs(300);
+    let (done, outcome) = std::sync::mpsc::channel();
+    // Not scoped: a deadlocked validation must not keep the test from failing.
+    std::thread::spawn(move || {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("pool");
+        let store = engine(
+            "",
+            r#"ex:S sh:targetClass ex:C ; sh:sparql [ sh:select
+            "SELECT $this ?value WHERE { $this <http://example.com/q> ?value FILTER NOT EXISTS { ?value <http://example.com/ok> true } }" ] ."#,
+        );
+        let snapshot = store.snapshot();
+        let iri = |local: String| NamedNode::new_unchecked(format!("http://example.com/{local}"));
+        let (rdf_type, class, q, filler) = (
+            NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+            iri("C".to_owned()),
+            iri("q".to_owned()),
+            iri("filler".to_owned()),
+        );
+        for round in 0..ROUNDS {
+            let started = std::time::Instant::now();
+            let budget = std::sync::Arc::new(nrese_exec::Budget::unlimited());
+            let mut tx = store.speculative_over(&snapshot, budget).expect("private");
+            let mut insert =
+                |subject: &NamedNode, predicate: &NamedNode, object: nrese_rdf::Term| {
+                    tx.try_insert(QuadRef::new(
+                        subject,
+                        predicate,
+                        &object,
+                        GraphNameRef::DefaultGraph,
+                    ))
+                    .expect("room");
+                };
+            for n in 0..FILLER {
+                let value = nrese_rdf::Literal::new_simple_literal(format!("filler {n}"));
+                insert(&iri(format!("f{n}")), &filler, value.into());
+            }
+            for n in 0..MEMBERS {
+                let member = iri(format!("m{n}"));
+                insert(&member, &rdf_type, class.clone().into());
+                let value = nrese_rdf::Literal::new_simple_literal(format!("member {n}"));
+                insert(&member, &q, value.into());
+            }
+            let reads = std::sync::Arc::new(nrese_exec::Budget::unlimited());
+            let view = nrese_sparql::PendingRead::new(&tx, &reads);
+            let shapes = compile(&view, shapes_selection(&snapshot)).expect("shapes");
+            let results = pool
+                .install(|| {
+                    crate::validate(&view, &shapes, DEFAULT, &Resources::default()).unwrap()
+                })
+                .results
+                .len();
+            eprintln!(
+                "round {round}: {results} results in {:?}",
+                started.elapsed()
+            );
+            if done.send(results).is_err() {
+                return;
+            }
+        }
+    });
+    for round in 0..ROUNDS {
+        match outcome.recv_timeout(deadline) {
+            Ok(results) => assert_eq!(results, MEMBERS, "round {round}"),
+            Err(_) => panic!(
+                "round {round}: validation didn't finish within {deadline:?}: a reader waits on \
+                 the private snapshot memo while its builder needs the pool"
+            ),
+        }
+    }
+}
+
+/// The decoded report is charged before it is built. 16^2 = 256 results are
+/// a few hundred bytes each as ids, but each decodes the shape's 16 KiB message: 4 MiB of
+/// message text. A 1 MiB envelope holds the results (every combination runs: 256 queries)
+/// and refuses their report.
+#[test]
+fn a_report_past_the_envelope_is_refused() {
+    let store = engine("ex:a ex:q ex:b .", &failing_component(2, 16, 16 << 10));
+    let snapshot = store.snapshot();
+    // A view that never cancels: it counts the queries.
+    let view = CancelAfter {
+        inner: &snapshot,
+        token: CancellationToken::new(),
+        evaluations: std::sync::atomic::AtomicUsize::new(0),
+        at: usize::MAX,
+        in_report: false,
+        reverse_scan: None,
+    };
+    let resources = Resources {
+        memory: nrese_exec::Envelope::new(Some(1 << 20), None),
+        ..Resources::default()
+    };
+    let outcome = crate::validate(&view, &compiled(&snapshot), DEFAULT, &resources);
+    assert_eq!(
+        view.evaluations.load(std::sync::atomic::Ordering::SeqCst),
+        256,
+        "the walk ran every combination before the refusal"
+    );
+    assert!(
+        matches!(outcome, Err(QueryEvaluationError::MemoryLimit(_))),
+        "{:?}",
+        outcome.map(|report| report.results.len())
+    );
+}
+
+/// A view of `inner` that cancels `token` at its `at`-th query evaluation, or, with
+/// `in_report`, at the first term it decodes after that evaluation (by then the walk has
+/// run every query, so the decode is the report's). `reverse_scan` cancels after the given
+/// number of rows of a reverse scan of its predicate.
+struct CancelAfter<'v> {
+    inner: &'v Snapshot,
+    token: CancellationToken,
+    evaluations: std::sync::atomic::AtomicUsize,
+    at: usize,
+    in_report: bool,
+    reverse_scan: Option<(TermId, usize)>,
+}
+
+impl<'v> ReadView for CancelAfter<'v> {
+    fn quads_for_pattern_in<'a>(
+        &'a self,
+        model: ReadModel,
+        pattern: &nrese_engine::QuadPattern,
+    ) -> impl Iterator<Item = nrese_engine::EncodedQuad> + use<'a, 'v> {
+        let cancel_at = self.reverse_scan.and_then(|(predicate, rows)| {
+            (pattern.subject.is_none()
+                && pattern.predicate == Some(predicate)
+                && pattern.object.is_some())
+            .then_some(rows)
+        });
+        self.inner
+            .quads_for_pattern_in(model, pattern)
+            .enumerate()
+            .map(move |(i, quad)| {
+                if Some(i) == cancel_at {
+                    self.token.cancel();
+                }
+                quad
+            })
+    }
+
+    fn named_graphs<'a>(&'a self) -> impl Iterator<Item = TermId> + use<'a, 'v> {
+        ReadView::named_graphs(self.inner)
+    }
+
+    fn contains_named_graph(&self, graph: TermId) -> bool {
+        ReadView::contains_named_graph(self.inner, graph)
+    }
+
+    fn lookup(&self, term: TermRef<'_>) -> Option<TermId> {
+        ReadView::lookup(self.inner, term)
+    }
+
+    fn decode(&self, id: TermId) -> Option<nrese_rdf::Term> {
+        if self.in_report && self.evaluations.load(std::sync::atomic::Ordering::SeqCst) >= self.at {
+            self.token.cancel();
+        }
+        ReadView::decode(self.inner, id)
+    }
+
+    fn decode_quad(&self, quad: nrese_engine::EncodedQuad) -> Option<nrese_rdf::Quad> {
+        ReadView::decode_quad(self.inner, quad)
+    }
+
+    fn snapshot(&self) -> Option<&Snapshot> {
+        Some(self.inner)
+    }
+
+    fn evaluation_snapshot(&self) -> Result<std::borrow::Cow<'_, Snapshot>, QueryEvaluationError> {
+        let n = self
+            .evaluations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if !self.in_report && n == self.at {
+            self.token.cancel();
+        }
+        Ok(std::borrow::Cow::Borrowed(self.inner))
+    }
+}
+
+/// Validates `snapshot` against its shapes through a [`CancelAfter`] view: the outcome and
+/// the number of queries evaluated.
+fn cancelled_after(
+    snapshot: &Snapshot,
+    at: usize,
+    in_report: bool,
+) -> (Result<usize, QueryEvaluationError>, usize) {
+    let token = CancellationToken::new();
+    let view = CancelAfter {
+        inner: snapshot,
+        token: token.clone(),
+        evaluations: std::sync::atomic::AtomicUsize::new(0),
+        at,
+        in_report,
+        reverse_scan: None,
+    };
+    let resources = Resources {
+        cancellation: Some(token),
+        ..Resources::default()
+    };
+    let outcome = crate::validate(&view, &compiled(snapshot), DEFAULT, &resources)
+        .map(|report| report.results.len());
+    let evaluations = view.evaluations.load(std::sync::atomic::Ordering::SeqCst);
+    (outcome, evaluations)
+}
+
+/// Guard: a cancellation after some combinations ran stops the walk: of 4^2
+/// = 16 combinations, the cancellation at the 5th query leaves the 7th unrun.
+#[test]
+fn a_cancellation_between_combinations_stops_the_walk() {
+    let store = engine("ex:a ex:q ex:b .", &failing_component(2, 4, 16));
+    let snapshot = store.snapshot();
+    let (outcome, evaluations) = cancelled_after(&snapshot, 5, false);
+    assert!(
+        matches!(outcome, Err(QueryEvaluationError::Cancelled)),
+        "{outcome:?}"
+    );
+    assert!(evaluations <= 6, "{evaluations} queries ran");
+}
+
+/// A cancellation while the report is decoded, after all 4^2 = 16
+/// combinations ran, is the outcome: no report.
+#[test]
+fn a_cancellation_while_the_report_is_decoded_stops_it() {
+    let store = engine("ex:a ex:q ex:b .", &failing_component(2, 4, 16));
+    let snapshot = store.snapshot();
+    let (outcome, evaluations) = cancelled_after(&snapshot, 16, true);
+    assert_eq!(evaluations, 16, "every combination ran first");
+    assert!(
+        matches!(outcome, Err(QueryEvaluationError::Cancelled)),
+        "{outcome:?}"
+    );
+}
+
+/// Spec: a cancelled path scan stops the change validation. The partial output
+/// has more predecessors than the budget can hold, so trying to adopt it would refuse.
+#[test]
+fn cancelling_a_reverse_path_scan_stops_the_change() {
+    const ROWS: usize = 1024;
+    let data: String = (0..=ROWS)
+        .map(|i| format!("ex:n{i} ex:p ex:b .\n"))
+        .collect();
+    let store = engine(
+        &data,
+        "ex:S a sh:PropertyShape ; sh:targetNode ex:z ; sh:path ex:p .",
+    );
+    let before = store.snapshot();
+    let shapes = compiled(&before);
+    let mut tx = store.transaction();
+    tx.insert(QuadRef::new(
+        NamedNodeRef::new_unchecked("http://example.com/z"),
+        NamedNodeRef::new_unchecked("http://example.com/p"),
+        NamedNodeRef::new_unchecked("http://example.com/b"),
+        GraphNameRef::DefaultGraph,
+    ));
+    let changed: Vec<_> = tx.inserted().collect();
+    let after = tx.pending_snapshot();
+    let token = CancellationToken::new();
+    let probe = |inner, reverse_scan| CancelAfter {
+        inner,
+        token: token.clone(),
+        evaluations: std::sync::atomic::AtomicUsize::new(0),
+        at: usize::MAX,
+        in_report: false,
+        reverse_scan,
+    };
+    let before = probe(&before, Some((id(&before, "http://example.com/p"), ROWS)));
+    let after = probe(&after, None);
+    let resources = Resources {
+        cancellation: Some(token),
+        memory: nrese_exec::Envelope::new(Some(4 << 10), None),
+        ..Resources::default()
+    };
+    let outcome = crate::incremental::validate_changes_with_probe(
+        [&before, &after],
+        &shapes,
+        DEFAULT,
+        &changed,
+        &resources,
+        crate::incremental::MAX_AFFECTED,
+    )
+    .map(|report| report.results.len());
+    assert!(
+        matches!(outcome, Err(QueryEvaluationError::Cancelled)),
+        "{outcome:?}"
+    );
+    assert_eq!(resources.memory.used(), 0);
+}
+
+/// Whatever ends a validation, its charges end with it. The request's envelope
+/// draws on a server budget; after a refusal, after a cancellation while the report was
+/// decoded, and once a returned report is dropped, the server budget holds nothing.
+#[test]
+fn a_validation_s_charges_end_with_it() {
+    let server = nrese_exec::SharedBudget::new(64 << 20);
+    let envelope = || nrese_exec::Envelope::new(Some(1 << 20), Some(server.clone()));
+    // Refused.
+    let store = engine("ex:a ex:q ex:b .", &failing_component(4, 8, 4096));
+    let snapshot = store.snapshot();
+    let resources = Resources {
+        memory: envelope(),
+        ..Resources::default()
+    };
+    let refused = crate::validate(&snapshot, &compiled(&snapshot), DEFAULT, &resources);
+    assert!(matches!(refused, Err(QueryEvaluationError::MemoryLimit(_))));
+    assert_eq!(server.used(), 0, "after a refusal");
+    // Cancelled while the report was decoded.
+    let store = engine("ex:a ex:q ex:b .", &failing_component(2, 4, 16));
+    let snapshot = store.snapshot();
+    let token = CancellationToken::new();
+    let view = CancelAfter {
+        inner: &snapshot,
+        token: token.clone(),
+        evaluations: std::sync::atomic::AtomicUsize::new(0),
+        at: 16,
+        in_report: true,
+        reverse_scan: None,
+    };
+    let resources = Resources {
+        cancellation: Some(token),
+        memory: envelope(),
+        ..Resources::default()
+    };
+    let cancelled = crate::validate(&view, &compiled(&snapshot), DEFAULT, &resources);
+    assert!(matches!(cancelled, Err(QueryEvaluationError::Cancelled)));
+    assert_eq!(server.used(), 0, "after a cancellation");
+    // Returned, then dropped.
+    let resources = Resources {
+        memory: envelope(),
+        ..Resources::default()
+    };
+    let report =
+        crate::validate(&snapshot, &compiled(&snapshot), DEFAULT, &resources).expect("affordable");
+    assert_eq!(report.results.len(), 16);
+    assert!(server.used() > 0, "a report holds its charge");
+    drop(report);
+    assert_eq!(server.used(), 0, "after the report is dropped");
+}

@@ -1,11 +1,13 @@
 //! Built-in rulesets (reasoner-v2 design §3.3), as data in the [`parse_rules`] syntax.
 //!
 //! `OWL2_RL` is the W3C OWL 2 RL/RDF rule tables (OWL 2 Profiles, 2nd ed., §4.3), with
-//! the W3C rule names. Rules over RDF lists (`prp-spo2`, `prp-key`, `cls-int1/2`, `cls-uni`,
+//! the W3C rule names and one extra check for an empty `owl:Thing`.
+//! Rules over RDF lists (`prp-spo2`, `prp-key`, `cls-int1/2`, `cls-uni`,
 //! `cls-oo`, `scm-int`, `scm-uni`, `cax-adc`, `eq-diff2/3`, `prp-adp`) aren't in the
 //! text: they're instantiated per list axiom by [`super::lists`]. Left out, as in owlrl's
 //! default mode and the reasoning benchmark's normalisation: `eq-ref` (`x sameAs x` for
-//! every term), the datatype rules (table 8) and the axiomatic triples. What `eq-ref`
+//! every term), some datatype rules (table 8) and axiomatic triples beyond the rules'
+//! own seed statements. What `eq-ref`
 //! contributes to consistency is kept without materialising it: `x differentFrom x` is a
 //! second `eq-diff1` rule, and `AllDifferent` lists naming one individual twice are
 //! inconsistent (`eq-diff2/3` in [`super::lists`]).
@@ -19,7 +21,7 @@
 //! | `rdfs-full` | every RDFS entailment rule (RDF 1.1 Semantics §9.2) and the finite RDF and RDFS axiomatic triples |
 //! | `rdfs-plus` | `rdfs` with equality, inverse, symmetric, transitive, functional and inverse functional properties, equivalent classes and properties |
 //! | `owl-horst` | `rdfs-plus` with `hasValue`, `someValuesFrom` and `allValuesFrom` (ter Horst's pD*) |
-//! | `owl2-ql` | what OWL 2 QL axioms entail without inventing individuals: hierarchies, domains, ranges, inverses, reflexive properties, `someValuesFrom owl:Thing`, and the disjointness checks |
+//! | `owl2-ql` | what OWL 2 QL axioms entail without inventing individuals: hierarchies, domains, ranges, inverses, reflexive properties and `someValuesFrom owl:Thing`; like `owl2-rl`, its rules read every property's domain, range and sub-property statements, an annotation property's too |
 //! | `owl2-rl` | the OWL 2 RL/RDF rules |
 //!
 //! Every ruleset is validated by the tests: it parses, every rule is safe, and the
@@ -66,6 +68,8 @@ pub const ALL: [Ruleset; 6] = [
 /// - A [`SemanticPart`] covers what only some user rulesets use. A user ruleset's
 ///   fingerprint feeds the version of each part its validating compile reports using
 ///   ([`crate::RuleProgram::fingerprint`]), so bumping a part rebuilds only those stores.
+///   A built-in `owl2-ql` program with its closure denials feeds
+///   [`SemanticPart::ClosureDenials`].
 ///   A new part starts at 1.
 ///
 /// The fingerprint also covers the rule text and the relations a GraphDB ruleset's contexts
@@ -88,9 +92,25 @@ pub const ALL: [Ruleset; 6] = [
 /// store with an inverse property expression, a policy rebuild, a first write) is judged by
 /// the rebuild's own violations. Version 5 could accept such a commit and record the store
 /// consistent over a clash, so a version 5 verdict is rechecked once.
-pub const SEMANTICS_VERSION: u32 = 6;
+///
+/// 7 (19 Nov 2026): the OWL 2 RL closure includes the annotation property and class
+/// declarations from prp-ap, cls-thing and cls-nothing1, so version 6 stores rebuild once.
+///
+/// 8 (19 Nov 2026): an incomplete branch or a side loop no longer hides the
+/// rules of a list's walks to `rdf:nil`. An older store rematerialises once.
+///
+/// 9 (21 Nov 2026): every accepting list walk contributes its rule conclusions,
+/// including walks through cycles and walks beyond the rule encoder's bounds.
+/// An older store rematerialises once.
+///
+/// 10 (7 Dec 2026): disjoint data properties (prp-pdw, prp-adp) clash by data value, not
+/// only by term: two equal values under disjoint properties are now an inconsistency, so a
+/// version 9 verdict is rechecked once.
+pub const SEMANTICS_VERSION: u32 = 10;
 
-/// A part of the evaluation semantics only some user rulesets use ([`SEMANTICS_VERSION`]).
+/// A part of the evaluation semantics only some rulesets use ([`SEMANTICS_VERSION`]). A
+/// retired part's name isn't used again: `annotation-readings` (`owl2-ql`, 21 Nov to
+/// 12 Dec 2026).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticPart {
     /// Rules with guards, run over representatives of `owl:sameAs` classes. 1 (26 Oct 2026):
@@ -101,6 +121,9 @@ pub enum SemanticPart {
     /// 2026): the equality module stands in for the rules that say what those say, whatever
     /// their names (`equality_rules`), not for the rules so named.
     EqualityRules,
+    /// OWL 2 QL's closure checks (prp-asyp, prp-irp, prp-pdw, cls-nothing2, cax-dw), which
+    /// a store adds to `owl2-ql`'s rules with either consistency setting.
+    ClosureDenials,
 }
 
 impl SemanticPart {
@@ -109,13 +132,15 @@ impl SemanticPart {
         match self {
             Self::GuardsOverClasses => ("guards-over-classes", 1),
             Self::EqualityRules => ("equality-rules", 1),
+            Self::ClosureDenials => ("closure-denials", 1),
         }
     }
 }
 
 impl Ruleset {
     /// Identifies what this ruleset derives: FNV-1a over [`SEMANTICS_VERSION`], the name,
-    /// the rule text, and the name and text of every OWL 2 RL rule it adds (the bodies it
+    /// the rule text, the name and text of every OWL 2 RL rule it adds and its axioms (the
+    /// bodies it
     /// compiles, so editing one changes the fingerprint of every ruleset using it: the
     /// review of 3 October 2026, C6). Stable across builds and platforms (no std hasher,
     /// which may change).
@@ -125,11 +150,17 @@ impl Ruleset {
     pub fn fingerprint(self) -> u64 {
         static FINGERPRINTS: OnceLock<[u64; ALL.len()]> = OnceLock::new();
         // `ALL` lists the variants in declaration order, so a variant's discriminant is its index.
-        FINGERPRINTS.get_or_init(|| ALL.map(Self::hash_parts))[self as usize]
+        FINGERPRINTS.get_or_init(|| ALL.map(|ruleset| ruleset.hash_parts(false)))[self as usize]
+    }
+
+    pub(crate) fn fingerprint_with_denials(self) -> u64 {
+        static FINGERPRINT: OnceLock<u64> = OnceLock::new();
+        debug_assert_eq!(self, Self::Owl2Ql);
+        *FINGERPRINT.get_or_init(|| self.hash_parts(true))
     }
 
     /// The FNV-1a hash [`Ruleset::fingerprint`] returns.
-    fn hash_parts(self) -> u64 {
+    fn hash_parts(self, closure_denials: bool) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         let mut feed = |bytes: &[u8]| {
             for &byte in bytes {
@@ -140,11 +171,16 @@ impl Ruleset {
         feed(&SEMANTICS_VERSION.to_le_bytes());
         feed(self.name().as_bytes());
         feed(self.text().as_bytes());
-        for rule in self.added_rules() {
+        for rule in self.added_rules(closure_denials) {
             feed(rule.name.as_bytes());
             feed(rule.source.as_bytes());
         }
         feed(self.axioms().as_bytes());
+        if closure_denials {
+            let (name, version) = SemanticPart::ClosureDenials.version();
+            feed(name.as_bytes());
+            feed(&version.to_le_bytes());
+        }
         hash
     }
 
@@ -189,7 +225,12 @@ impl Ruleset {
     pub fn axioms(self) -> &'static str {
         match self {
             Self::RdfsFull => RDFS_AXIOMS,
-            Self::Owl2Rl => OWL2_RL_DATATYPE_AXIOMS,
+            Self::Owl2Rl => {
+                static AXIOMS: OnceLock<String> = OnceLock::new();
+                AXIOMS.get_or_init(|| {
+                    [OWL2_RL_DATATYPE_AXIOMS, OWL2_RL_ANNOTATION_AND_CLASS_AXIOMS].concat()
+                })
+            }
             _ => "",
         }
     }
@@ -199,22 +240,48 @@ impl Ruleset {
         self == Self::Owl2Rl
     }
 
+    /// Whether this built-in enables the engine's equality handling.
+    pub(crate) fn may_equate_literals(self) -> bool {
+        // OWL 2 RL defines the equality group. Built-ins that import eq-rep-s
+        // import the whole group.
+        self.owl_rules()
+            .map_or(self == Self::Owl2Rl, |rules| rules.contains(&"eq-rep-s"))
+    }
+
+    /// Compiles the rule templates.
     pub fn rules(self, vocabulary: &mut impl Vocabulary) -> Result<Vec<Rule>, ParseError> {
+        self.rules_with_denials(vocabulary, false)
+    }
+
+    pub(crate) fn rules_with_denials(
+        self,
+        vocabulary: &mut impl Vocabulary,
+        closure_denials: bool,
+    ) -> Result<Vec<Rule>, ParseError> {
         let mut rules = parse_rules(self.text(), vocabulary)?;
-        rules.extend(parse_sources(self.added_rules(), vocabulary)?);
+        rules.extend(parse_sources(
+            self.added_rules(closure_denials),
+            vocabulary,
+        )?);
+        // `owl2-ql` reads an annotation property's domain, range and sub-property statements
+        // as v1.5.0 did: reading them as OWL 2 does depends on declarations in every graph,
+        // so it let a user restricted to some graphs learn what the others declare.
         Ok(rules)
     }
 
     /// The OWL 2 RL rules [`Ruleset::owl_rules`] names, as written in [`OWL2_RL`]: what
     /// [`Ruleset::rules`] compiles and [`Ruleset::fingerprint`] hashes.
-    fn added_rules(self) -> Vec<RuleSource> {
+    fn added_rules(self, closure_denials: bool) -> Vec<RuleSource> {
         let Some(names) = self.owl_rules() else {
             return Vec::new();
         };
         rule_sources(OWL2_RL)
             .expect("the OWL 2 RL text starts with a rule")
             .into_iter()
-            .filter(|rule| names.contains(&rule.name.as_str()))
+            .filter(|rule| {
+                let name = rule.name.as_str();
+                names.contains(&name) || (closure_denials && QL_CLOSURE_DENIALS.contains(&name))
+            })
             .collect()
     }
 
@@ -311,6 +378,21 @@ xsd:dateTime rdf:type rdfs:Datatype
 xsd:dateTimeStamp rdf:type rdfs:Datatype
 "#;
 
+/// OWL 2 RL's empty-body rules prp-ap, cls-thing and cls-nothing1.
+const OWL2_RL_ANNOTATION_AND_CLASS_AXIOMS: &str = r#"
+rdfs:label rdf:type owl:AnnotationProperty
+rdfs:comment rdf:type owl:AnnotationProperty
+rdfs:seeAlso rdf:type owl:AnnotationProperty
+rdfs:isDefinedBy rdf:type owl:AnnotationProperty
+owl:deprecated rdf:type owl:AnnotationProperty
+owl:versionInfo rdf:type owl:AnnotationProperty
+owl:priorVersion rdf:type owl:AnnotationProperty
+owl:backwardCompatibleWith rdf:type owl:AnnotationProperty
+owl:incompatibleWith rdf:type owl:AnnotationProperty
+owl:Thing rdf:type owl:Class
+owl:Nothing rdf:type owl:Class
+"#;
+
 pub const RDFS_AXIOMS: &str = r#"
 rdf:type rdf:type rdf:Property
 rdf:subject rdf:type rdf:Property
@@ -384,7 +466,7 @@ pub const OWL_HORST: &[&str] = &[
 /// Under the Direct Semantics that is every element; materialised, every term used as
 /// an individual: a class's member, either end of an object property, a data property's
 /// subject, a declared named individual. Without them OWL2Bench QL's q01 (`?x :knows ?y`)
-/// missed the 3,677 pairs `a :knows a` (GraphDB's 5,104 rows; office batch B, 5 October
+/// missed the 3,677 pairs `a :knows a`, each individual with itself (5 October
 /// 2026).
 pub const OWL2_QL_OWN: &str = r#"
 prp-refl-c: (?p rdf:type owl:ReflexiveProperty), (?x rdf:type ?c), (?c rdf:type owl:Class)
@@ -397,8 +479,8 @@ prp-refl-i: (?p rdf:type owl:ReflexiveProperty), (?x rdf:type owl:NamedIndividua
             -> (?x ?p ?x)
 "#;
 
-/// OWL 2 QL, materialised: its axioms without the existentials on the right of
-/// `SubClassOf` (they would invent individuals), and its consistency checks.
+/// The materialised OWL 2 QL rules, without existential conclusions that invent individuals.
+#[rustfmt::skip]
 pub const OWL2_QL: &[&str] = &[
     "prp-dom",
     "prp-rng",
@@ -408,15 +490,10 @@ pub const OWL2_QL: &[&str] = &[
     "prp-inv1",
     "prp-inv2",
     "prp-symp",
-    "prp-asyp",
-    "prp-irp",
-    "prp-pdw",
-    "cls-nothing2",
     "cls-svf2",
     "cax-sco",
     "cax-eqc1",
     "cax-eqc2",
-    "cax-dw",
     "scm-cls",
     "scm-sco",
     "scm-eqc1",
@@ -432,7 +509,9 @@ pub const OWL2_QL: &[&str] = &[
     "scm-rng2",
 ];
 
-/// OWL 2 RL/RDF, tables 4-7 and 9 (list rules in `lists`).
+const QL_CLOSURE_DENIALS: &[&str] = &["prp-asyp", "prp-irp", "prp-pdw", "cls-nothing2", "cax-dw"];
+
+/// OWL 2 RL/RDF, tables 4-7 and 9 (list rules in `lists`), with the empty `owl:Thing` check.
 pub const OWL2_RL: &str = r#"
 # Table 4: equality
 eq-sym:   (?x owl:sameAs ?y) -> (?y owl:sameAs ?x)
@@ -467,6 +546,8 @@ prp-npa2: (?x owl:sourceIndividual ?i), (?x owl:assertionProperty ?p),
 
 # Table 6: classes
 cls-nothing2: (?x rdf:type owl:Nothing) -> false
+# Beyond the table: owl:Thing covers the nonempty universe (OWL 2 RDF-Based Semantics, Table 5.2).
+cls-thing-empty: (owl:Thing rdfs:subClassOf owl:Nothing) -> false
 cls-com:  (?c1 owl:complementOf ?c2), (?x rdf:type ?c1), (?x rdf:type ?c2) -> false
 cls-svf1: (?x owl:someValuesFrom ?y), (?x owl:onProperty ?p), (?u ?p ?v), (?v rdf:type ?y)
           -> (?u rdf:type ?x)
@@ -531,7 +612,7 @@ mod tests {
     #[test]
     fn every_added_rule_is_in_the_owl2_rl_text() {
         for ruleset in ALL {
-            let added = ruleset.added_rules();
+            let added = ruleset.added_rules(false);
             for name in ruleset.owl_rules().unwrap_or_default() {
                 assert!(
                     added.iter().any(|rule| rule.name == *name),
@@ -540,6 +621,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// OWL 2 Direct Semantics §2.2, OWL 2 RDF-Based Semantics Table 5.2 and RDF 1.1
+    /// The QL rules only maintain the closure. The RL rules detect an empty `owl:Thing`.
+    #[test]
+    fn the_ql_rules_do_not_report_an_empty_owl_thing_as_a_violation() {
+        use crate::delta::{MemoryBase, Rules, update};
+        use crate::eval::Schema;
+        use crate::ir::parse_triple;
+        use crate::vocabulary::LocalVocabulary;
+
+        let mut vocabulary = LocalVocabulary::default();
+        let schema = Schema::owl(&mut vocabulary);
+        let [thing, subclass, nothing] =
+            parse_triple("owl:Thing rdfs:subClassOf owl:Nothing", &mut vocabulary).unwrap();
+        let middle = vocabulary.iri("http://example.com/A");
+        let left = [thing, subclass, middle];
+        let right = [middle, subclass, nothing];
+        let base = MemoryBase::new(&[left, right], &[]);
+        let same_as = vocabulary.iri("http://www.w3.org/2002/07/owl#sameAs");
+        let consistent = [Ruleset::Owl2Ql, Ruleset::Owl2Rl].map(|ruleset| {
+            let rules = ruleset.rules(&mut vocabulary).unwrap();
+            update(
+                &base,
+                &[right],
+                &[],
+                Rules {
+                    rules: &rules,
+                    lists: None,
+                    schema: &schema,
+                    equality: crate::equality_rules::of(&rules, same_as),
+                },
+                None,
+            )
+            .violations
+            .consistent()
+        });
+        assert_eq!(
+            consistent,
+            [true, false],
+            "completing the subclass chain yields a rule violation only under OWL 2 RL"
+        );
     }
 
     /// A ruleset's fingerprint is FNV-1a (64-bit) over the semantics version, its name, its
@@ -556,7 +679,7 @@ mod tests {
         }
         for ruleset in ALL {
             let version = SEMANTICS_VERSION.to_le_bytes();
-            let added = ruleset.added_rules();
+            let added = ruleset.added_rules(false);
             let mut parts: Vec<&[u8]> = vec![
                 &version,
                 ruleset.name().as_bytes(),
@@ -572,5 +695,18 @@ mod tests {
                 assert_eq!(ruleset.fingerprint(), fnv1a(&parts), "{}", ruleset.name());
             }
         }
+    }
+
+    /// Spec (reasoning-semantics.md, "Freshness": a build that changes what a ruleset derives
+    /// rebuilds its stores once): both fingerprints include the semantics version. `owl2-ql`'s
+    /// no longer includes the annotation-reading part, whose build's value was
+    /// `9df9bb4fb7867e15`, so its stores rebuild once. Pin both fingerprints so a change to the
+    /// rule text or either version is visible.
+    #[test]
+    fn fingerprints_include_the_list_version() {
+        let [ql, rl] =
+            [Ruleset::Owl2Ql, Ruleset::Owl2Rl].map(|r| format!("{:016x}", r.fingerprint()));
+        assert_eq!(ql, "349cb9548e228fcf");
+        assert_eq!(rl, "b15897ac165ac0c1");
     }
 }

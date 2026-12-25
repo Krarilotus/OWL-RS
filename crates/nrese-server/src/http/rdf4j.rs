@@ -53,7 +53,6 @@ use crate::http::requests::{
 };
 use crate::http::sparql;
 use crate::policy::PolicyConfig;
-use crate::repositories::DEFAULT_REPOSITORY;
 use crate::state::AppState;
 
 /// The RDF4J protocol version answered at `/protocol`.
@@ -161,19 +160,28 @@ pub(crate) fn update(
     let mut request = SparqlUpdateRequest::new(operation.update);
     request.using_graphs = operation.using_graphs;
     request.using_named_graphs = operation.using_named_graphs;
+    let memory = policy.limits.max_query_memory_bytes;
+    request.memory_limit = (memory > 0).then_some(memory);
     Ok(request)
 }
 
-/// A store error of a namespace change: the store's fault.
+/// A store error of a namespace change: the store's fault, or a memory stop as it is
+/// answered on every route ([`crate::http::sparql::memory_stopped`]).
 fn store_error(error: nrese_store::StoreError) -> ApiError {
-    ApiError::internal(error.to_string())
+    crate::http::sparql::memory_stopped(&error)
+        .unwrap_or_else(|| ApiError::internal(error.to_string()))
 }
 
 /// A store error of a read: 403 for a forbidden one, 503 for one refused until the store is
-/// rematerialised.
+/// rematerialised, 400 for the client's own (a transaction's staged write it replays, one
+/// nesting a triple term too deep among them).
 fn read_error(error: nrese_store::StoreError) -> ApiError {
     match error {
         error @ nrese_store::StoreError::Forbidden(_) => ApiError::forbidden(error.to_string()),
+        error if error.is_term_too_deep() => {
+            ApiError::bad_request(format!("{error} (rdf.max_triple_term_depth)"))
+        }
+        error if error.is_request_error() => ApiError::bad_request(error.to_string()),
         error => crate::http::sparql::refused_or(error, ApiError::internal),
     }
 }
@@ -182,7 +190,7 @@ pub(crate) async fn apply(
     state: &AppState,
     ops: impl Into<nrese_store::StatementOps>,
     access: &AccessView,
-) -> Result<(), ApiError> {
+) -> Result<HeaderMap, ApiError> {
     mutation::run(
         state,
         MutationCommand::Statements(StatementsRequest::new(ops)),
@@ -191,7 +199,7 @@ pub(crate) async fn apply(
         "statement operation exceeded policy timeout",
     )
     .await
-    .map(|_| ())
+    .map(|(_, headers)| headers)
 }
 
 /// [`apply`] of a client transaction's commit, which ends it: so changed rights answer 409.
@@ -204,7 +212,7 @@ pub(crate) async fn commit(state: &AppState, ops: StatementOps, access: &AccessV
     }
 }
 
-type Ended = Result<(), ApiError>;
+type Ended = Result<HeaderMap, ApiError>;
 
 /// A table of terms as SPARQL results, JSON unless the client prefers XML.
 fn table(headers: &HeaderMap, vars: &[&str], rows: Vec<Vec<Option<Term>>>) -> Response {
@@ -314,35 +322,15 @@ pub async fn repositories(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     guard::enforce_query_read(&state, &authenticated).await?;
-    let writable = state.runtime_posture().sparql_update_enabled;
-    // Those that didn't open at start are listed neither readable nor writable.
-    let ids = std::iter::once((
-        DEFAULT_REPOSITORY.to_owned(),
-        Some("NRESE".to_owned()),
-        state.default_unavailable().is_none(),
-    ))
-    .chain(
-        state
-            .repositories()
-            .list()
-            .into_iter()
-            .map(|(id, title)| (id, title, true)),
-    )
-    .chain(
-        state
-            .repositories()
-            .unavailable_list()
-            .into_iter()
-            .map(|(id, _)| (id, None, false)),
-    );
-    let rows = ids
-        .map(|(id, title, open)| {
+    let rows = super::repository_list::entries(&state)
+        .into_iter()
+        .map(|entry| {
             vec![
-                literal(format!("/repositories/{id}")),
-                literal(id.as_str()),
-                literal(title.unwrap_or_else(|| format!("NRESE: {id}"))),
-                Some(Literal::from(open).into()),
-                Some(Literal::from(open && writable).into()),
+                literal(format!("/repositories/{}", entry.id)),
+                literal(entry.id),
+                literal(entry.title),
+                Some(Literal::from(entry.readable).into()),
+                Some(Literal::from(entry.writable).into()),
             ]
         })
         .collect();
@@ -375,7 +363,12 @@ pub async fn repository_put(
                 .repositories()
                 .parse_configuration(format, &body)
                 .map_err(|error| configuration_error(&state.policy(), error))?;
-            crate::repository_config::from_config(&id, &quads).map_err(ApiError::bad_request)?
+            crate::repository_config::from_config(
+                &id,
+                &quads,
+                crate::repository_config::RulesetFile::Read,
+            )
+            .map_err(ApiError::bad_request)?
         }
     };
     let repositories = state.clone();
@@ -429,8 +422,8 @@ pub async fn query_post(
     if form_update || media_type_matches(content_type, "application/sparql-update") {
         let access = guard::update_access(&state, &authenticated).await?;
         let request = update(&state.policy(), &raw, &headers, &body)?;
-        apply(&state, vec![StatementOp::Update(request)], &access).await?;
-        return Ok(StatusCode::NO_CONTENT.into_response());
+        let headers = apply(&state, vec![StatementOp::Update(request)], &access).await?;
+        return Ok((StatusCode::NO_CONTENT, headers).into_response());
     }
     let access = guard::query_access(&state, &authenticated).await?;
     let mut operation =
@@ -462,31 +455,41 @@ async fn statements(
     pending: Option<StatementsRequest>,
     access: &AccessView,
 ) -> Result<Response, ApiError> {
+    let scope = access.read_scope();
+    let reader = super::result_stream::Reader::of(&scope);
+    if let Some(response) = reader.refuse_unframed() {
+        return Ok(response);
+    }
     state.ensure_serving()?;
     let pairs = pairs(&raw)?;
     let pattern = pattern(&pairs)?;
     let (media_type, format) = negotiated(header_value_str(headers.get(header::ACCEPT)), GRAPHS)?;
     let store = state.store();
-    let (scope, infer) = (access.read_scope(), infer(&pairs));
+    let infer = infer(&pairs);
     // Streamed as read: a whole repository in constant memory, for as long as the client
-    // keeps reading.
+    // keeps reading (over HTTP/1.0 held whole: `result_stream`).
     let pace = super::result_stream::Pace::stalled_after(state.policy().timeouts.graph_read);
     let cancellation = nrese_store::CancellationToken::new();
     let token = cancellation.clone();
     super::result_stream::stream_blocking(
         pace,
         cancellation,
+        super::result_stream::read_envelope(&state),
+        reader,
         media_type,
         "reading the statements exceeded the policy timeout",
         move |out| {
+            // Held whole, the read's view and its transaction's replay draw on the answer's
+            // envelope.
             let read = nrese_store::ReadContext::new(scope)
                 .infer(infer)
                 .on(pending.as_ref())
-                .cancelled_by(token);
+                .cancelled_by(token)
+                .within(out.holding().cloned());
             store
-                .write_statements(&read, &pattern, format, out)
+                .write_statements(&read, &pattern, format, &mut *out)
                 .map(|_| ())
-                .map_err(read_error)
+                .map_err(|error| out.refused(error, read_error))
         },
     )
     .await
@@ -499,7 +502,7 @@ pub async fn statements_post(
     raw: RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     // Authenticated first; the view is the repository's (workspaces are per repository).
     let identity = guard::enforce_update_write(&state, &authenticated).await?;
     let state = state.for_repository(&id)?;
@@ -513,8 +516,8 @@ pub async fn statements_post(
             contexts: contexts(&pairs(&raw)?)?,
         }
     };
-    apply(&state, vec![op], &access).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let headers = apply(&state, vec![op], &access).await?;
+    Ok((StatusCode::NO_CONTENT, headers))
 }
 
 pub async fn statements_put(
@@ -524,7 +527,7 @@ pub async fn statements_put(
     raw: RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     // Authenticated first; the view is the repository's (workspaces are per repository).
     let identity = guard::enforce_update_write(&state, &authenticated).await?;
     let state = state.for_repository(&id)?;
@@ -541,8 +544,8 @@ pub async fn statements_put(
             contexts,
         },
     ];
-    apply(&state, ops, &access).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let headers = apply(&state, ops, &access).await?;
+    Ok((StatusCode::NO_CONTENT, headers))
 }
 
 pub async fn statements_delete(
@@ -550,14 +553,14 @@ pub async fn statements_delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
     raw: RawQuery,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     // Authenticated first; the view is the repository's (workspaces are per repository).
     let identity = guard::enforce_update_write(&state, &authenticated).await?;
     let state = state.for_repository(&id)?;
     let access = guard::view(&state, &identity);
     let pattern = pattern(&pairs(&raw)?)?;
-    apply(&state, vec![StatementOp::RemoveMatching(pattern)], &access).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let headers = apply(&state, vec![StatementOp::RemoveMatching(pattern)], &access).await?;
+    Ok((StatusCode::NO_CONTENT, headers))
 }
 
 pub async fn size(
@@ -719,7 +722,7 @@ pub async fn graph_store_put(
     raw: RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let state = state.for_repository(&id)?;
     graph_store::put_graph(state, authenticated, raw, headers, body).await
 }
@@ -731,7 +734,7 @@ pub async fn graph_store_post(
     raw: RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let state = state.for_repository(&id)?;
     graph_store::post_graph(state, authenticated, raw, headers, body).await
 }
@@ -741,7 +744,7 @@ pub async fn graph_store_delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
     raw: RawQuery,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let state = state.for_repository(&id)?;
     graph_store::delete_graph(state, authenticated, raw).await
 }
@@ -750,7 +753,7 @@ pub async fn graph_store_delete(
 /// or a proxy's `X-Forwarded-Host` and `X-Forwarded-Proto`): RDF4J's client follows a new
 /// transaction's `Location` as given and fails on a relative one ("Target host is not
 /// specified"). Without a host, the path alone.
-fn absolute(state: &AppState, headers: &HeaderMap, path: &str) -> String {
+pub(crate) fn absolute(state: &AppState, headers: &HeaderMap, path: &str) -> String {
     if let Some(url) = state.public_url() {
         return format!("{}{path}", url.strip_suffix('/').unwrap_or(url));
     }
@@ -915,8 +918,8 @@ pub async fn transaction_action(
             let pending = sessions
                 .take(&txid, owner)
                 .ok_or_else(|| ApiError::not_found(format!("no transaction '{txid}'")))?;
-            commit(&state, pending.ops, &access).await?;
-            Ok(StatusCode::OK.into_response())
+            let headers = commit(&state, pending.ops, &access).await?;
+            Ok((StatusCode::OK, headers).into_response())
         }
         "PING" => Ok(text(sessions.idle().as_millis().to_string())),
         // Reads see the transaction's changes (module docs).
@@ -970,7 +973,7 @@ pub async fn transaction_rollback(
 
 /// A repository configuration's parse error: malformed RDF is the request's (400); anything
 /// else as a query's is (memory refused: 503 or 413; the process's limit unread: 500).
-fn configuration_error(
+pub(crate) fn configuration_error(
     policy: &crate::policy::PolicyConfig,
     error: nrese_store::StoreError,
 ) -> ApiError {
@@ -998,6 +1001,7 @@ mod tests {
             used: 0,
             shared: true,
             unread: true,
+            for_held: false,
             rows: None,
         });
         let status = |error| {
@@ -1092,5 +1096,23 @@ mod tests {
         let graphs = contexts(&pairs).unwrap();
         assert_eq!(graphs.len(), 2);
         assert_eq!(graphs[0], GraphName::DefaultGraph);
+    }
+
+    /// Spec: a namespace change stopped at the process's memory limit is the server being
+    /// busy (503 with `Retry-After`), an unreadable memory its fault (500). The mapper alone:
+    /// by reading, a namespace change runs no long operation that meets the limit.
+    #[test]
+    fn a_namespace_change_stopped_by_memory_is_busy_or_the_servers_fault() {
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        let limit =
+            super::store_error(nrese_store::StoreError::ProcessMemoryLimit { limit: 1 << 30 })
+                .into_response();
+        assert_eq!(limit.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(limit.headers().contains_key(header::RETRY_AFTER));
+        let unread =
+            super::store_error(nrese_store::StoreError::MemoryUnreadable { limit: 1 << 30 })
+                .into_response();
+        assert_eq!(unread.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

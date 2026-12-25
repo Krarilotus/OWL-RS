@@ -272,6 +272,73 @@ fn reasoning_reports_consistency_and_unsatisfiable_classes() {
     assert_eq!(clash.logical_consistent, Some(false), "{clash:?}");
 }
 
+/// The domain is read of an object property and the restriction of a data property: one name, two
+/// kinds (*OWL 2 Structural Specification* §5.8.1), which the engines read as one. A class they
+/// find empty over it may have instances, so a draft lists none and says why. Declared a data
+/// property, the same name empties the class, which is listed.
+#[test]
+fn a_draft_lists_no_class_found_empty_over_a_name_of_two_kinds() {
+    let owl = |name: &str| format!("<http://www.w3.org/2002/07/owl#{name}>");
+    let schema = format!(
+        "{p} <http://www.w3.org/2000/01/rdf-schema#domain> {nothing} .\n\
+         {a} {SUBCLASS} _:r .\n_:r {RDF_TYPE} {restriction} .\n_:r {on} {p} .\n\
+         _:r {some} <http://www.w3.org/2001/XMLSchema#integer> .\n",
+        p = ex("p"),
+        a = ex("A"),
+        nothing = owl("Nothing"),
+        restriction = owl("Restriction"),
+        on = owl("onProperty"),
+        some = owl("someValuesFrom"),
+    );
+    let reasoned = |schema: String| {
+        let inputs = DraftInputs {
+            schema: Some(schema),
+            ..DraftInputs::default()
+        };
+        check(DraftOperation::Reasoning, inputs)
+    };
+    let joined = reasoned(schema.clone());
+    assert_eq!(joined.terminal_status, DraftStatus::Completed, "{joined:?}");
+    assert!(joined.unsatisfiable_classes.is_empty(), "{joined:?}");
+    assert!(!joined.complete, "{joined:?}");
+    let named = |why: &String| why.contains("two kinds") && why.contains("example.test/p");
+    assert!(joined.unsupported.iter().any(named), "{joined:?}");
+    let declared = format!(
+        "{schema}{} {RDF_TYPE} {} .\n",
+        ex("p"),
+        owl("DatatypeProperty")
+    );
+    let declared = reasoned(declared);
+    let empty = ["https://example.test/A".to_owned()];
+    assert_eq!(declared.unsatisfiable_classes, empty, "{declared:?}");
+}
+
+/// A class that is empty without a name used as two kinds (*OWL 2 Structural Specification* §5.8.1)
+/// has no instance whatever that name is, so a draft lists it.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_draft_lists_a_class_that_is_empty_without_a_name_of_two_kinds() {
+    let owl = |name: &str| format!("<http://www.w3.org/2002/07/owl#{name}>");
+    let datatype = "<http://www.w3.org/2000/01/rdf-schema#Datatype>";
+    let schema = format!(
+        "{a} {disjoint} {b} .\n{c} {SUBCLASS} {a} .\n{c} {SUBCLASS} {b} .\n\
+         {n} {RDF_TYPE} {class} .\n{n} {RDF_TYPE} {datatype} .\n{n} {SUBCLASS} {a} .\n",
+        a = ex("A"),
+        b = ex("B"),
+        c = ex("C"),
+        n = ex("N"),
+        class = owl("Class"),
+        disjoint = owl("disjointWith"),
+    );
+    let inputs = DraftInputs {
+        schema: Some(schema),
+        ..DraftInputs::default()
+    };
+    let told = check(DraftOperation::Reasoning, inputs);
+    let empty = "https://example.test/C".to_owned();
+    assert!(told.unsatisfiable_classes.contains(&empty), "{told:?}");
+}
+
 #[test]
 fn a_cancelled_check_times_out() {
     let cancellation = CancellationToken::new();
@@ -288,6 +355,122 @@ fn a_cancelled_check_times_out() {
         None,
     );
     assert_eq!(outcome.terminal_status, DraftStatus::Timeout, "{outcome:?}");
+}
+
+/// Qualified number restrictions met exactly: every `A` has at least `n` R-successors in
+/// `B = B1 ⊔ B2` (disjoint), at most `n/2` in each; `individuals` instances of `A`. Consistent,
+/// and a classification that takes the tableau's work, while the OWL 2 RL rules find little.
+fn exact_numbers(n: u32, individuals: u32) -> String {
+    let owl = |name: &str| format!("<http://www.w3.org/2002/07/owl#{name}>");
+    let count = |k: u32| format!("\"{k}\"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger>");
+    let (r, a, b, b1, b2) = (ex("R"), ex("A"), ex("B"), ex("B1"), ex("B2"));
+    let mut text = format!(
+        "{r} {RDF_TYPE} {property} .\n\
+         _:least {RDF_TYPE} {restriction} .\n_:least {on} {r} .\n\
+         _:least {min} {n_} .\n_:least {class} {b} .\n{a} {SUBCLASS} _:least .\n\
+         {b} {union} _:u0 .\n_:u0 {first} {b1} .\n_:u0 {rest} _:u1 .\n\
+         _:u1 {first} {b2} .\n_:u1 {rest} {nil} .\n{b1} {disjoint} {b2} .\n",
+        property = owl("ObjectProperty"),
+        restriction = owl("Restriction"),
+        on = owl("onProperty"),
+        min = owl("minQualifiedCardinality"),
+        n_ = count(n),
+        class = owl("onClass"),
+        union = owl("unionOf"),
+        first = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>",
+        rest = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>",
+        nil = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>",
+        disjoint = owl("disjointWith"),
+    );
+    for (id, member) in [("most1", &b1), ("most2", &b2)] {
+        text.push_str(&format!(
+            "_:{id} {RDF_TYPE} {restriction} .\n_:{id} {on} {r} .\n_:{id} {max} {half} .\n\
+             _:{id} {class} {member} .\n{a} {SUBCLASS} _:{id} .\n",
+            restriction = owl("Restriction"),
+            on = owl("onProperty"),
+            max = owl("maxQualifiedCardinality"),
+            half = count(n / 2),
+            class = owl("onClass"),
+        ));
+    }
+    for i in 0..individuals {
+        text.push_str(&format!("{} {RDF_TYPE} {a} .\n", ex(&format!("x{i}"))));
+    }
+    text
+}
+
+/// Spec (a draft check answers within its request's `max_seconds`; a check past it is a
+/// timeout): a reasoning check whose limit has passed by the time it classifies gives its
+/// classification that limit, so the classification stops at it and says why, and the check
+/// answers Timeout, not a completed answer.
+#[test]
+fn a_reasoning_check_classifies_within_its_requests_time() {
+    let disjoint = "<http://www.w3.org/2002/07/owl#disjointWith>";
+    let schema = format!(
+        "{a} {disjoint} {b} .\n{c} {SUBCLASS} {a} .\n{c} {SUBCLASS} {b} .\n",
+        a = ex("A"),
+        b = ex("B"),
+        c = ex("C"),
+    );
+    let outcome = run_draft_check(
+        DraftOperation::Reasoning,
+        &DraftInputs {
+            data: Some(format!("{} {RDF_TYPE} {} .\n", ex("x"), ex("A"))),
+            schema: Some(schema),
+            ..DraftInputs::default()
+        },
+        &DraftLimits {
+            max_seconds: 1e-9,
+            ..LIMITS
+        },
+        &CancellationToken::new(),
+        None,
+    );
+    assert_eq!(outcome.terminal_status, DraftStatus::Timeout, "{outcome:?}");
+    assert!(
+        outcome
+            .unsupported
+            .iter()
+            .any(|why| why.starts_with("owl2-dl classification: ")),
+        "the classification's own reason for stopping: {outcome:?}"
+    );
+}
+
+/// Spec (a draft check's work stops when its request is cancelled, as a query's and a SHACL
+/// validation's do): a reasoning check cancelled while it classifies an ontology whose
+/// classification takes the tableau's work answers Timeout soon after, not when the
+/// classification would have ended, with the classification's reason for stopping (so the
+/// cancellation reached the classification, not the rule pass before it).
+#[test]
+fn a_reasoning_check_cancelled_while_it_classifies_stops() {
+    let cancellation = CancellationToken::new();
+    let inputs = DraftInputs {
+        data: Some(exact_numbers(40, 200)),
+        ..DraftInputs::default()
+    };
+    let limits = DraftLimits {
+        max_seconds: 3600.0,
+        ..LIMITS
+    };
+    let (sent, outcome) = std::sync::mpsc::channel();
+    let token = cancellation.clone();
+    std::thread::spawn(move || {
+        let outcome = run_draft_check(DraftOperation::Reasoning, &inputs, &limits, &token, None);
+        let _ = sent.send(outcome);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    cancellation.cancel();
+    let outcome = outcome
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the check ends within 10 s of its cancellation");
+    assert_eq!(outcome.terminal_status, DraftStatus::Timeout, "{outcome:?}");
+    assert!(
+        outcome
+            .unsupported
+            .iter()
+            .any(|why| why.starts_with("owl2-dl classification: ")),
+        "the classification's own reason for stopping: {outcome:?}"
+    );
 }
 
 #[test]

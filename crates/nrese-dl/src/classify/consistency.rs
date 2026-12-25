@@ -13,7 +13,7 @@
 
 use nrese_owl::{Normalised, Ontology, Term};
 
-use crate::tableau::{self, Answer, At, Prepared, Probe, Want};
+use crate::tableau::{self, Answer, At, Probe, Want};
 
 /// A decided consistency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,16 +58,11 @@ pub(crate) fn by_context_core(
         return Some(Decided::Consistent);
     }
     // The literals alone.
-    let literals = Normalised {
-        facts: nrese_owl::Facts {
-            data: normalised.facts.data.clone(),
-            ..nrese_owl::Facts::default()
-        },
-        ranges: normalised.ranges.clone(),
-        classes: normalised.classes.clone(),
-        ..Normalised::default()
-    };
-    let program = Prepared::new(ontology, &literals, &[], &[]);
+    let mut literals = Normalised::default();
+    literals.facts.data = normalised.facts.data.clone();
+    literals.ranges = normalised.ranges.clone();
+    literals.classes = normalised.classes.clone();
+    let program = super::prepare_program(ontology, &literals, &[], &[], config).ok()?;
     let probe = Probe {
         at: At::Nothing,
         positive: &[],

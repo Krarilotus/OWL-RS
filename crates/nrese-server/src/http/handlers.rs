@@ -250,7 +250,7 @@ pub async fn update_post(
     RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let access = guard::update_access(&state, &authenticated).await?;
     let operation = update_from_post(
         raw_query.as_deref(),
@@ -301,9 +301,7 @@ pub async fn sparql_post(
         }
         SparqlOperation::Update(operation) => {
             let access = guard::update_access(&state, &authenticated).await?;
-            sparql::execute_update(state, operation, &access)
-                .await
-                .map(IntoResponse::into_response)
+            sparql::execute_update(state, operation, &access).await
         }
     }
 }
@@ -401,7 +399,7 @@ pub async fn tell_post(
     raw_query: RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let access = guard::tell_access(&state, &authenticated).await?;
     tell::execute_tell(state, raw_query, headers, body, &access).await
 }
@@ -430,7 +428,7 @@ pub async fn graph_put(
     raw_query: RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     graph_store::put_graph(state, authenticated, raw_query, headers, body).await
 }
 
@@ -440,7 +438,7 @@ pub async fn graph_post(
     raw_query: RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     graph_store::post_graph(state, authenticated, raw_query, headers, body).await
 }
 
@@ -448,6 +446,6 @@ pub async fn graph_delete(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,
     raw_query: RawQuery,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     graph_store::delete_graph(state, authenticated, raw_query).await
 }

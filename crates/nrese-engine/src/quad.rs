@@ -243,6 +243,17 @@ impl Permutation {
 
 /// How a pattern is evaluated: an inclusive key range in one permutation plus an optional
 /// post-filter that excludes the default graph.
+///
+/// Precondition: a graph-first plan whose graph range ascends over several graphs (its low
+/// end's graph below its high end's) has whole-graph ends, its low end a graph's first key
+/// `(g, 0, 0, 0)` and its high end a graph's last `(h, MAX, MAX, MAX)`
+/// ([`Self::whole_graph_ends`]). A layout of default-graph keys reads such a plan as the
+/// whole default graph or nothing ([`Layout::adapt`], which checks the precondition in
+/// debug builds). Every producer keeps it; a range whose end cuts inside a graph while it
+/// ascends over graphs is not a plan. Ends in one graph may cut anywhere inside it, and a
+/// plan whose low end's graph is above its high end's is empty, whatever its other parts.
+///
+/// [`Layout::adapt`]: crate::index::Layout::adapt
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AccessPlan {
     pub permutation: Permutation,
@@ -252,6 +263,15 @@ pub(crate) struct AccessPlan {
 }
 
 impl AccessPlan {
+    /// Whether the plan keeps its precondition (the type's docs): it isn't graph-first, its
+    /// ends name one graph, its graph range descends (an empty plan), or its ends are whole
+    /// graphs.
+    pub(crate) fn whole_graph_ends(&self) -> bool {
+        self.permutation.graph_last().is_none()
+            || self.low[0] >= self.high[0]
+            || (self.low[1..] == [0; 3] && self.high[1..] == [u64::MAX; 3])
+    }
+
     pub fn for_pattern(pattern: &QuadPattern) -> Self {
         let (s, p, o) = (pattern.subject, pattern.predicate, pattern.object);
         let raw = |t: Option<TermId>| t.map(TermId::raw);

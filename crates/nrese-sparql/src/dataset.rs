@@ -11,6 +11,10 @@ use nrese_sparql_syntax::algebra::QueryDataset;
 use crate::results::QueryDatasetSpecification;
 use crate::view::ReadView;
 
+#[cfg(test)]
+#[path = "dataset_tests.rs"]
+mod tests;
+
 /// The graphs a user may read (graph-level access control): named graphs by IRI or IRI
 /// prefix, and whether the store's default graph. A query of such a user evaluates over
 /// its dataset restricted to them: the others are absent, not forbidden (`GRAPH ?g` never
@@ -91,6 +95,12 @@ pub(crate) enum DefaultGraph {
     Empty,
 }
 
+impl DefaultGraph {
+    pub(crate) fn canonical_equality_in_scope(&self) -> bool {
+        matches!(self, Self::Store | Self::Merge(None))
+    }
+}
+
 /// The graphs of a merged default graph that isn't every graph: the listed ones (several
 /// `FROM`), or every graph but the listed ones (SHACL's data graph, without the shapes).
 /// Each list is sorted and holds a graph once.
@@ -120,6 +130,61 @@ impl GraphSet {
             Self::AllBut(graphs) => !graphs.contains(&quad.graph),
         }
     }
+}
+
+/// The dataset a request reads by: the protocol's if there is one, else the query's own
+/// (`FROM`, `FROM NAMED`; for an update `USING`, `WITH`); `None` where that leaves the
+/// store's dataset as it is. [`ResolvedDataset::resolve`], [`omits_store_default_graph`] and
+/// the store's preparation of scoped inference all take it from here.
+pub fn effective(
+    protocol: Option<&QueryDatasetSpecification>,
+    own: Option<&QueryDataset>,
+) -> Option<QueryDatasetSpecification> {
+    protocol
+        .cloned()
+        .or_else(|| own.cloned().map(Into::into))
+        .filter(|specification| !specification.is_default_dataset())
+}
+
+/// Whether the dataset a request reads by ([`effective`]) leaves the store's default graph,
+/// where the inferred statements are kept, out of its default graph: names it neither by
+/// its own name nor by another store's ([`crate::compat`]), as [`ResolvedDataset::resolve`]
+/// reads them. A list of graphs with the scoped inferred layer has inferred statements of its
+/// own: never (`resolve` adds the layer to a list of graphs alone).
+pub fn omits_store_default_graph(
+    protocol: Option<&QueryDatasetSpecification>,
+    own: Option<&QueryDataset>,
+) -> bool {
+    let Some(specification) = effective(protocol, own) else {
+        return false;
+    };
+    let names_it = |name: &GraphName| match name {
+        GraphName::DefaultGraph => true,
+        GraphName::NamedNode(n) => {
+            matches!(crate::compat::graph_named(n), GraphNameRef::DefaultGraph)
+        }
+        GraphName::BlankNode(_) => false,
+    };
+    match specification.default_graph_graphs() {
+        Some(_) if specification.scoped_inference => false,
+        Some(graphs) => !graphs.iter().any(names_it),
+        None => specification
+            .excluded_default_graphs()
+            .is_some_and(|left_out| left_out.iter().any(names_it)),
+    }
+}
+
+/// Whether the default graph of an unrestricted dataset can use canonical equality.
+/// Resolve graph names against the read's view, since an absent graph contributes nothing.
+pub fn canonical_equality_in_scope(
+    view: &impl ReadView,
+    union_default_graph: bool,
+    protocol: Option<&QueryDatasetSpecification>,
+    own: Option<&QueryDataset>,
+) -> bool {
+    ResolvedDataset::resolve(view, union_default_graph, protocol, own)
+        .default
+        .canonical_equality_in_scope()
 }
 
 /// What a query reads (SPARQL 1.1 §13.2): its default graph, and the graphs `GRAPH` may
@@ -158,11 +223,7 @@ impl ResolvedDataset {
         protocol: Option<&QueryDatasetSpecification>,
         own: Option<&QueryDataset>,
     ) -> Self {
-        let specification = protocol
-            .cloned()
-            .or_else(|| own.cloned().map(Into::into))
-            .filter(|specification| !specification.is_default_dataset());
-        let Some(specification) = specification else {
+        let Some(specification) = effective(protocol, own) else {
             return Self::of_store(union_default_graph);
         };
         // A graph the store doesn't hold contributes nothing.

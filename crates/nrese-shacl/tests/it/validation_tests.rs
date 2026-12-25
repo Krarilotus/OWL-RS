@@ -1,68 +1,25 @@
 //! What the W3C suite doesn't cover: ill-formed shapes, which statements are validated,
 //! recursion, severities and messages, and the report's RDF form.
 
-use nrese_engine::{
-    EncodedTriple, Engine, EngineConfig, GraphSelector, ReadModel, Snapshot, TermId,
-};
+use nrese_engine::{EncodedTriple, Engine, GraphSelector, ReadModel, Snapshot};
 use nrese_rdf::{Graph, GraphNameRef, NamedNode, NamedNodeRef, QuadRef, TermRef};
 use nrese_rdf_io::{RdfFormat, RdfParser};
-use nrese_shacl::{Component, PropertyPath, Selection, Shapes, ValidationReport, compile};
-use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
+use nrese_shacl::{self, Component, PropertyPath, Selection, Shapes, ValidationReport, compile};
+use nrese_sparql::{CancellationToken, QueryEvaluationError, Resources};
 
-/// Validation on resources that never stop it.
-fn validate<V: ReadView + Sync>(view: &V, shapes: &Shapes, data: Selection) -> ValidationReport {
-    nrese_shacl::validate(view, shapes, data, &Resources::default()).expect("nothing stops it")
-}
+#[path = "../support/validation_fixture.rs"]
+mod fixture;
+use fixture::{
+    DEFAULT, PREFIXES, SHAPES_GRAPH, compiled, engine, failing_component, id, insert,
+    shapes_selection,
+};
 
-const PREFIXES: &str = "@prefix ex: <http://example.com/> .
-@prefix sh: <http://www.w3.org/ns/shacl#> .
-@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
-@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
-";
-const SHAPES_GRAPH: &str = "http://example.com/shapes";
 const SH: &str = "http://www.w3.org/ns/shacl#";
 
-fn insert(engine: &Engine, turtle: &str, graph: Option<&str>) {
-    let graph = graph.map(NamedNodeRef::new_unchecked);
-    let mut tx = engine.transaction();
-    for quad in RdfParser::from_format(RdfFormat::Turtle)
-        .for_slice(format!("{PREFIXES}{turtle}").as_bytes())
-    {
-        let quad = quad.expect("turtle");
-        tx.insert(QuadRef::new(
-            &quad.subject,
-            &quad.predicate,
-            &quad.object,
-            graph.map_or(GraphNameRef::DefaultGraph, Into::into),
-        ));
-    }
-    tx.commit().expect("commit");
+/// Validation on resources that never stop it.
+fn validate(view: &Snapshot, shapes: &Shapes, data: Selection) -> ValidationReport {
+    nrese_shacl::validate(view, shapes, data, &Resources::default()).expect("nothing stops it")
 }
-
-/// An engine with `data` in the default graph and `shapes` in the shapes graph.
-fn engine(data: &str, shapes: &str) -> Engine {
-    let engine = Engine::new(EngineConfig::default()).expect("engine");
-    insert(&engine, data, None);
-    insert(&engine, shapes, Some(SHAPES_GRAPH));
-    engine
-}
-
-fn id(snapshot: &Snapshot, iri: &str) -> TermId {
-    snapshot
-        .lookup(NamedNodeRef::new_unchecked(iri).into())
-        .unwrap_or_else(|| panic!("{iri} is unknown"))
-}
-
-fn shapes_selection(snapshot: &Snapshot) -> Selection {
-    Selection::asserted(GraphSelector::Exact(id(snapshot, SHAPES_GRAPH)))
-}
-
-fn compiled(snapshot: &Snapshot) -> Shapes {
-    compile(snapshot, shapes_selection(snapshot)).expect("shapes")
-}
-
-const DEFAULT: Selection = Selection::of(GraphSelector::Exact(TermId::DEFAULT_GRAPH));
 
 // Spec: SHACL node kinds containing Literal do not accept an RDF 1.2 triple term.
 #[test]
@@ -626,29 +583,6 @@ fn shapes_tell_whether_any_constraint_is_a_sparql_query() {
     }
 }
 
-/// Shapes with a constraint component of `parameters` parameters, `values` values each on
-/// shape ex:S (targeting ex:a), an ASK that every combination fails, and a message of
-/// `message` bytes on ex:S: `values`^`parameters` results, each with that message.
-fn failing_component(parameters: usize, values: usize, message: usize) -> String {
-    let declared: Vec<String> = (0..parameters)
-        .map(|p| format!("[ sh:path ex:p{p} ]"))
-        .collect();
-    let given: Vec<String> = (0..parameters)
-        .map(|p| {
-            let values: Vec<String> = (0..values).map(|v| v.to_string()).collect();
-            format!("ex:p{p} {}", values.join(" , "))
-        })
-        .collect();
-    format!(
-        "ex:C a sh:ConstraintComponent ; sh:parameter {} ;
-           sh:validator [ a sh:SPARQLAskValidator ; sh:ask '''ASK {{ FILTER(false) }}''' ] .
-         ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:message \"{}\" ; {} .",
-        declared.join(" , "),
-        "x".repeat(message),
-        given.join(" ; ")
-    )
-}
-
 /// Guard: with room for them, every combination's result is reported:
 /// 8^4 = 4096, each with the shape's 4 KiB message.
 #[test]
@@ -663,39 +597,6 @@ fn a_component_s_results_are_all_reported_when_affordable() {
             .results
             .iter()
             .all(|result| result.messages.len() == 1 && result.messages[0].value().len() == 4096)
-    );
-}
-
-/// The decoded report is charged before it is built. 16^2 = 256 results are
-/// a few hundred bytes each as ids, but each decodes the shape's 16 KiB message: 4 MiB of
-/// message text. A 1 MiB envelope holds the results (every combination runs: 256 queries)
-/// and refuses their report.
-#[test]
-fn a_report_past_the_envelope_is_refused() {
-    let store = engine("ex:a ex:q ex:b .", &failing_component(2, 16, 16 << 10));
-    let snapshot = store.snapshot();
-    // A view that never cancels: it counts the queries.
-    let view = CancelAfter {
-        inner: &snapshot,
-        token: CancellationToken::new(),
-        evaluations: std::sync::atomic::AtomicUsize::new(0),
-        at: usize::MAX,
-        in_report: false,
-    };
-    let resources = Resources {
-        memory: nrese_exec::Envelope::new(Some(1 << 20), None),
-        ..Resources::default()
-    };
-    let outcome = nrese_shacl::validate(&view, &compiled(&snapshot), DEFAULT, &resources);
-    assert_eq!(
-        view.evaluations.load(std::sync::atomic::Ordering::SeqCst),
-        256,
-        "the walk ran every combination before the refusal"
-    );
-    assert!(
-        matches!(outcome, Err(QueryEvaluationError::MemoryLimit(_))),
-        "{:?}",
-        outcome.map(|report| report.results.len())
     );
 }
 
@@ -773,118 +674,6 @@ fn repeated_results_of_a_change_s_validation_are_returned() {
     );
 }
 
-/// A view of `inner` that cancels `token` at its `at`-th query evaluation, or, with
-/// `in_report`, at the first term it decodes after that evaluation (by then the walk has
-/// run every query, so the decode is the report's).
-struct CancelAfter<'v> {
-    inner: &'v Snapshot,
-    token: CancellationToken,
-    evaluations: std::sync::atomic::AtomicUsize,
-    at: usize,
-    in_report: bool,
-}
-
-impl<'v> ReadView for CancelAfter<'v> {
-    fn quads_for_pattern_in<'a>(
-        &'a self,
-        model: ReadModel,
-        pattern: &nrese_engine::QuadPattern,
-    ) -> impl Iterator<Item = nrese_engine::EncodedQuad> + use<'a, 'v> {
-        self.inner.quads_for_pattern_in(model, pattern)
-    }
-
-    fn named_graphs<'a>(&'a self) -> impl Iterator<Item = TermId> + use<'a, 'v> {
-        ReadView::named_graphs(self.inner)
-    }
-
-    fn contains_named_graph(&self, graph: TermId) -> bool {
-        ReadView::contains_named_graph(self.inner, graph)
-    }
-
-    fn lookup(&self, term: TermRef<'_>) -> Option<TermId> {
-        ReadView::lookup(self.inner, term)
-    }
-
-    fn decode(&self, id: TermId) -> Option<nrese_rdf::Term> {
-        if self.in_report && self.evaluations.load(std::sync::atomic::Ordering::SeqCst) >= self.at {
-            self.token.cancel();
-        }
-        ReadView::decode(self.inner, id)
-    }
-
-    fn decode_quad(&self, quad: nrese_engine::EncodedQuad) -> Option<nrese_rdf::Quad> {
-        ReadView::decode_quad(self.inner, quad)
-    }
-
-    fn snapshot(&self) -> Option<&Snapshot> {
-        Some(self.inner)
-    }
-
-    fn evaluation_snapshot(&self) -> Result<std::borrow::Cow<'_, Snapshot>, QueryEvaluationError> {
-        let n = self
-            .evaluations
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
-        if !self.in_report && n == self.at {
-            self.token.cancel();
-        }
-        Ok(std::borrow::Cow::Borrowed(self.inner))
-    }
-}
-
-/// Validates `snapshot` against its shapes through a [`CancelAfter`] view: the outcome and
-/// the number of queries evaluated.
-fn cancelled_after(
-    snapshot: &Snapshot,
-    at: usize,
-    in_report: bool,
-) -> (Result<usize, QueryEvaluationError>, usize) {
-    let token = CancellationToken::new();
-    let view = CancelAfter {
-        inner: snapshot,
-        token: token.clone(),
-        evaluations: std::sync::atomic::AtomicUsize::new(0),
-        at,
-        in_report,
-    };
-    let resources = Resources {
-        cancellation: Some(token),
-        ..Resources::default()
-    };
-    let outcome = nrese_shacl::validate(&view, &compiled(snapshot), DEFAULT, &resources)
-        .map(|report| report.results.len());
-    let evaluations = view.evaluations.load(std::sync::atomic::Ordering::SeqCst);
-    (outcome, evaluations)
-}
-
-/// Guard: a cancellation after some combinations ran stops the walk: of 4^2
-/// = 16 combinations, the cancellation at the 5th query leaves the 7th unrun.
-#[test]
-fn a_cancellation_between_combinations_stops_the_walk() {
-    let store = engine("ex:a ex:q ex:b .", &failing_component(2, 4, 16));
-    let snapshot = store.snapshot();
-    let (outcome, evaluations) = cancelled_after(&snapshot, 5, false);
-    assert!(
-        matches!(outcome, Err(QueryEvaluationError::Cancelled)),
-        "{outcome:?}"
-    );
-    assert!(evaluations <= 6, "{evaluations} queries ran");
-}
-
-/// A cancellation while the report is decoded, after all 4^2 = 16
-/// combinations ran, is the outcome: no report.
-#[test]
-fn a_cancellation_while_the_report_is_decoded_stops_it() {
-    let store = engine("ex:a ex:q ex:b .", &failing_component(2, 4, 16));
-    let snapshot = store.snapshot();
-    let (outcome, evaluations) = cancelled_after(&snapshot, 16, true);
-    assert_eq!(evaluations, 16, "every combination ran first");
-    assert!(
-        matches!(outcome, Err(QueryEvaluationError::Cancelled)),
-        "{outcome:?}"
-    );
-}
-
 /// Shapes with a component whose SELECT node validator reports `?failure` once for each of
 /// `values` parameter values on ex:S (targeting ex:a), and, with `named`, a property shape
 /// that ex:a fails (no ex:name): `values` failures, each the same 85-byte message.
@@ -954,55 +743,6 @@ fn a_change_s_failures_are_charged_once_and_the_earlier_ones_returned() {
     )
     .map(|report| (report.results.len(), report.failures.len()));
     assert!(matches!(outcome, Ok((0, 4096))), "{outcome:?}");
-}
-
-/// Whatever ends a validation, its charges end with it. The request's envelope
-/// draws on a server budget; after a refusal, after a cancellation while the report was
-/// decoded, and once a returned report is dropped, the server budget holds nothing.
-#[test]
-fn a_validation_s_charges_end_with_it() {
-    let server = nrese_exec::SharedBudget::new(64 << 20);
-    let envelope = || nrese_exec::Envelope::new(Some(1 << 20), Some(server.clone()));
-    // Refused.
-    let store = engine("ex:a ex:q ex:b .", &failing_component(4, 8, 4096));
-    let snapshot = store.snapshot();
-    let resources = Resources {
-        memory: envelope(),
-        ..Resources::default()
-    };
-    let refused = nrese_shacl::validate(&snapshot, &compiled(&snapshot), DEFAULT, &resources);
-    assert!(matches!(refused, Err(QueryEvaluationError::MemoryLimit(_))));
-    assert_eq!(server.used(), 0, "after a refusal");
-    // Cancelled while the report was decoded.
-    let store = engine("ex:a ex:q ex:b .", &failing_component(2, 4, 16));
-    let snapshot = store.snapshot();
-    let token = CancellationToken::new();
-    let view = CancelAfter {
-        inner: &snapshot,
-        token: token.clone(),
-        evaluations: std::sync::atomic::AtomicUsize::new(0),
-        at: 16,
-        in_report: true,
-    };
-    let resources = Resources {
-        cancellation: Some(token),
-        memory: envelope(),
-        ..Resources::default()
-    };
-    let cancelled = nrese_shacl::validate(&view, &compiled(&snapshot), DEFAULT, &resources);
-    assert!(matches!(cancelled, Err(QueryEvaluationError::Cancelled)));
-    assert_eq!(server.used(), 0, "after a cancellation");
-    // Returned, then dropped.
-    let resources = Resources {
-        memory: envelope(),
-        ..Resources::default()
-    };
-    let report = nrese_shacl::validate(&snapshot, &compiled(&snapshot), DEFAULT, &resources)
-        .expect("affordable");
-    assert_eq!(report.results.len(), 16);
-    assert!(server.used() > 0, "a report holds its charge");
-    drop(report);
-    assert_eq!(server.used(), 0, "after the report is dropped");
 }
 
 /// RSH-07: a validation runs on its caller's resources, its SHACL-SPARQL queries included,
@@ -1079,6 +819,57 @@ fn a_stopped_validation_returns_the_stop_not_a_report() {
         matches!(outcome, Err(QueryEvaluationError::Cancelled)),
         "validate_changes: {outcome:?}"
     );
+}
+
+/// A pattern past the size limit of a compiled regular expression, and one within it. The value
+/// "a" matches neither.
+const PAST_THE_LIMIT: &str = "^([a-z]{1000}){1000}$";
+const WITHIN_THE_LIMIT: &str = "^b$";
+
+/// A SELECT constraint that the values of `ex:p` on `ex:a` violate by matching `pattern`, and an
+/// ASK validator that they violate by not matching it, each with whether the value "a" conforms.
+fn pattern_constraints(pattern: &str) -> [(String, bool); 2] {
+    let select = format!(
+        "ex:Select a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql ex:Q .
+         ex:Q sh:select '''SELECT $this WHERE {{
+             $this <http://example.com/p> ?v FILTER REGEX(?v, \"{pattern}\") }}''' ."
+    );
+    let ask = format!(
+        "ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path ex:checked ] ;
+           sh:validator [ a sh:SPARQLAskValidator ;
+             sh:ask '''ASK {{ FILTER REGEX($value, \"{pattern}\") }}''' ] .
+         ex:Ask a sh:PropertyShape ; sh:targetNode ex:a ; sh:path ex:p ; ex:checked true ."
+    );
+    [(select, true), (ask, false)]
+}
+
+/// Spec: a SHACL-SPARQL constraint whose query needs a regular expression past this engine's
+/// size limit has no verdict, so the validation has no report: it ends with an error that names
+/// the limit. A constraint within the limit gives its verdict.
+#[test]
+fn a_constraint_past_the_pattern_size_limit_ends_the_validation_with_no_report() {
+    let outcome = |shape: &str| {
+        let engine = engine("ex:a ex:p \"a\" .", shape);
+        let snapshot = engine.snapshot();
+        nrese_shacl::validate(
+            &snapshot,
+            &compiled(&snapshot),
+            DEFAULT,
+            &Resources::default(),
+        )
+    };
+    for (shape, _) in pattern_constraints(PAST_THE_LIMIT) {
+        let outcome = outcome(&shape);
+        assert!(
+            matches!(&outcome, Err(error) if error.to_string().contains("1 MiB")),
+            "{shape}: {outcome:?}"
+        );
+    }
+    for (shape, conforms) in pattern_constraints(WITHIN_THE_LIMIT) {
+        let report = outcome(&shape).expect("a report");
+        assert_eq!(report.conforms(), conforms, "{shape}");
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+    }
 }
 
 /// SHACL §1.5: a shapes graph with `sh:entailment E`, where the processor doesn't support E,
@@ -1297,7 +1088,9 @@ fn sparql_constraints_validate_a_private_transaction() {
         .expect("room");
     }
     let reads = std::sync::Arc::new(nrese_exec::Budget::unlimited());
-    let view = nrese_sparql::PendingRead::new(&tx, &reads);
+    let view = tx
+        .pending_snapshot_within(&reads)
+        .expect("pending snapshot");
     let shapes = compile(&view, shapes_selection(&snapshot)).expect("shapes");
     let report = validate(&view, &shapes, DEFAULT);
     assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -1337,96 +1130,6 @@ fn sparql_constraints_validate_a_private_transaction() {
     for value in ["private 3", "private 3 computed"] {
         let value = nrese_rdf::Literal::new_simple_literal(value);
         assert_eq!(store.snapshot().lookup(TermRef::from(&value)), None);
-    }
-}
-
-/// Parallel SHACL-SPARQL over a large private transaction finishes:
-/// every focus node's check asks the one view for its evaluation snapshot, the first on a
-/// cold memo builds it, and a pending state of 16,384 or more changes is built in parallel
-/// (`index/run.rs`'s parallel build threshold). No reader may wait on a lock held across that
-/// Rayon work, or a worker that steals a queued check while waiting for its build blocks on
-/// the lock it holds.
-///
-/// - Input: committed shapes with a SPARQL constraint on `ex:C`; per round, a fresh private
-///   transaction (a cold memo) with 16,384 filler statements and 512 members of `ex:C`, each
-///   with a value of its own; validation in a 4-thread pool (more than one task of 32 nodes
-///   each, so checks run concurrently), 8 rounds.
-/// - Expected: each round reports its 512 results within the deadline. The deadline is a
-///   hang guard, not a bound on the work: the job's log records each round's time.
-#[test]
-fn parallel_sparql_validation_of_a_large_private_transaction_finishes() {
-    const ROUNDS: usize = 8;
-    const MEMBERS: usize = 512;
-    const FILLER: usize = 16 * 1024;
-    let deadline = std::time::Duration::from_secs(300);
-    let (done, outcome) = std::sync::mpsc::channel();
-    // Not scoped: a deadlocked validation must not keep the test from failing.
-    std::thread::spawn(move || {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .expect("pool");
-        let store = engine(
-            "",
-            r#"ex:S sh:targetClass ex:C ; sh:sparql [ sh:select
-            "SELECT $this ?value WHERE { $this <http://example.com/q> ?value FILTER NOT EXISTS { ?value <http://example.com/ok> true } }" ] ."#,
-        );
-        let snapshot = store.snapshot();
-        let iri = |local: String| NamedNode::new_unchecked(format!("http://example.com/{local}"));
-        let (rdf_type, class, q, filler) = (
-            NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
-            iri("C".to_owned()),
-            iri("q".to_owned()),
-            iri("filler".to_owned()),
-        );
-        for round in 0..ROUNDS {
-            let started = std::time::Instant::now();
-            let budget = std::sync::Arc::new(nrese_exec::Budget::unlimited());
-            let mut tx = store.speculative_over(&snapshot, budget).expect("private");
-            let mut insert =
-                |subject: &NamedNode, predicate: &NamedNode, object: nrese_rdf::Term| {
-                    tx.try_insert(QuadRef::new(
-                        subject,
-                        predicate,
-                        &object,
-                        GraphNameRef::DefaultGraph,
-                    ))
-                    .expect("room");
-                };
-            for n in 0..FILLER {
-                let value = nrese_rdf::Literal::new_simple_literal(format!("filler {n}"));
-                insert(&iri(format!("f{n}")), &filler, value.into());
-            }
-            for n in 0..MEMBERS {
-                let member = iri(format!("m{n}"));
-                insert(&member, &rdf_type, class.clone().into());
-                let value = nrese_rdf::Literal::new_simple_literal(format!("member {n}"));
-                insert(&member, &q, value.into());
-            }
-            let reads = std::sync::Arc::new(nrese_exec::Budget::unlimited());
-            let view = nrese_sparql::PendingRead::new(&tx, &reads);
-            let shapes = compile(&view, shapes_selection(&snapshot)).expect("shapes");
-            let results = pool
-                .install(|| validate(&view, &shapes, DEFAULT))
-                .results
-                .len();
-            eprintln!(
-                "round {round}: {results} results in {:?}",
-                started.elapsed()
-            );
-            if done.send(results).is_err() {
-                return;
-            }
-        }
-    });
-    for round in 0..ROUNDS {
-        match outcome.recv_timeout(deadline) {
-            Ok(results) => assert_eq!(results, MEMBERS, "round {round}"),
-            Err(_) => panic!(
-                "round {round}: validation didn't finish within {deadline:?}: a reader waits on \
-                 the private snapshot memo while its builder needs the pool (R1-C1)"
-            ),
-        }
     }
 }
 
@@ -1767,15 +1470,19 @@ fn a_stored_triple_term_is_the_same_value_from_select_or_ask() {
     );
 }
 
+pub(super) const FRESH_VALUE_SHAPES: &str =
+    "ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql ex:Check .
+     ex:Check sh:select '''
+        SELECT $this (BNODE() AS ?value) WHERE { $this <http://example.com/p> ?x }
+     ''' .";
+
 /// A blank node a constraint's query makes (`BNODE() AS ?value`) is the result's value
 /// (SHACL §5.3.2), and the same result found again is the same result: a change elsewhere
 /// introduces none, though the query makes a new blank node at each evaluation.
 #[test]
 fn a_blank_node_a_query_made_is_the_same_result_when_found_again() {
     let data = "ex:a ex:p ex:b .";
-    let shapes = "ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql [ sh:select '''
-        SELECT $this (BNODE() AS ?value) WHERE { $this <http://example.com/p> ?x }''' ] .";
-    let store = engine(data, shapes);
+    let store = engine(data, FRESH_VALUE_SHAPES);
     let before = store.snapshot();
     let compiled = compiled(&before);
     let report = validate(&before, &compiled, DEFAULT);
@@ -2274,4 +1981,430 @@ fn a_shapes_change_compares_results_without_copying_their_messages() {
     )
     .map(|report| (report.results.len(), report.failures.len()));
     assert!(matches!(outcome, Ok((0, 0))), "{outcome:?}");
+}
+
+/// Each result's focus node with its messages as N-Triples terms, sorted.
+fn messages_by_focus(report: &ValidationReport) -> Vec<(String, Vec<String>)> {
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let mut found: Vec<(String, Vec<String>)> = report
+        .results
+        .iter()
+        .map(|result| {
+            let mut messages: Vec<String> =
+                result.messages.iter().map(ToString::to_string).collect();
+            messages.sort();
+            (result.focus_node.to_string(), messages)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// SHACL 1.0 §5.3.2, `sh:resultMessage`: "The binding for the variable message", then "For
+/// SPARQL-based constraints: The values of sh:message of the SPARQL-based constraint"; "The
+/// rules are meant to be executed from top to bottom, so that the first bound value will be
+/// used." A row that binds `?message` has that message and not the constraint's; a row of
+/// the same query that leaves it unbound has the constraint's.
+#[test]
+fn a_message_the_query_binds_comes_before_the_constraint_s() {
+    let engine = engine(
+        "ex:a ex:p 1 ; ex:m \"from the row\" . ex:b ex:p 1 .",
+        "ex:S a sh:NodeShape ; sh:targetNode ex:a , ex:b ; sh:sparql ex:Q .
+         ex:Q sh:message \"declared\" ; sh:select '''SELECT $this ?message WHERE {
+             $this <http://example.com/p> ?o . OPTIONAL { $this <http://example.com/m> ?message } }''' .",
+    );
+    let snapshot = engine.snapshot();
+    let report = validate(&snapshot, &compiled(&snapshot), DEFAULT);
+    assert_eq!(
+        messages_by_focus(&report),
+        [
+            (ex("a"), vec!["\"from the row\"".to_owned()]),
+            (ex("b"), vec!["\"declared\"".to_owned()]),
+        ]
+    );
+}
+
+/// SHACL 1.0 §5.3.2, `sh:resultMessage` of a SPARQL-based constraint component: "The values
+/// of sh:message of the validator", which "may include the names of any SELECT result
+/// variables via {?varName} or {$varName}. If the constraint is based on a SPARQL-based
+/// constraint component, then the component's parameter names can also be used. These
+/// {?varName} and {$varName} blocks SHOULD be replaced with suitable string representations
+/// of the values of said variables." A literal is represented by its lexical form (as the
+/// SHACL test suite's `propertyValidator-select-001` expects). The validator's message comes
+/// before the component's.
+#[test]
+fn a_select_validator_s_message_is_filled_from_the_solution_and_the_parameters() {
+    let engine = engine(
+        "ex:a ex:label \"Munich\" .",
+        "ex:Lang a sh:ConstraintComponent ; sh:parameter [ sh:path ex:lang ] ;
+           sh:message \"the component's message\" ;
+           sh:propertyValidator [ a sh:SPARQLSelectValidator ;
+             sh:message \"{?value} has no language {$lang}\" ;
+             sh:select '''SELECT $this ?value WHERE {
+                 $this $PATH ?value . FILTER (!langMatches(lang(?value), $lang)) }''' ] .
+         ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+           sh:property [ sh:path ex:label ; ex:lang \"de\" ] .",
+    );
+    let snapshot = engine.snapshot();
+    let report = validate(&snapshot, &compiled(&snapshot), DEFAULT);
+    assert_eq!(
+        messages_by_focus(&report),
+        [(ex("a"), vec!["\"Munich has no language de\"".to_owned()])]
+    );
+}
+
+/// SHACL 1.0 §6.3: for an ASK-based validator, each value node the query answers false for
+/// is "one solution consisting of the bindings ($this, focus node) and ($value, v)", and "The
+/// production rules for the validation results are identical to those for SPARQL-based
+/// constraints" (§5.3.2): the validator's message has `{$value}` and the parameters filled in.
+#[test]
+fn an_ask_validator_s_message_is_filled_from_the_value_and_the_parameters() {
+    let engine = engine(
+        "ex:a ex:label \"Munich\" .",
+        "ex:Lang a sh:ConstraintComponent ; sh:parameter [ sh:path ex:lang ] ;
+           sh:validator [ a sh:SPARQLAskValidator ;
+             sh:message \"{$value} has no language {?lang}\" ;
+             sh:ask '''ASK { FILTER (langMatches(lang($value), $lang)) }''' ] .
+         ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+           sh:property [ sh:path ex:label ; ex:lang \"de\" ] .",
+    );
+    let snapshot = engine.snapshot();
+    let report = validate(&snapshot, &compiled(&snapshot), DEFAULT);
+    assert_eq!(
+        messages_by_focus(&report),
+        [(ex("a"), vec!["\"Munich has no language de\"".to_owned()])]
+    );
+}
+
+/// SHACL 1.0 §2.1.5: the values of `sh:message` are "xsd:string literals or literals with a
+/// language tag", and §3.6.2.7: `sh:resultMessage` "may have multiple values" with no two of
+/// one language tag. A message keeps its language tag: one the query binds, and each of a
+/// constraint's messages in several languages, each filled in (§5.3.2).
+#[test]
+fn a_message_keeps_its_language_tag() {
+    let engine = engine(
+        "ex:a ex:p 1 ; ex:m \"aus der Zeile\"@de . ex:b ex:p 2 .",
+        "ex:S a sh:NodeShape ; sh:targetNode ex:a , ex:b ; sh:sparql ex:Q .
+         ex:Q sh:message \"{?o} ist falsch\"@de , \"{?o} is wrong\"@en ;
+           sh:select '''SELECT $this ?o ?message WHERE {
+             $this <http://example.com/p> ?o . OPTIONAL { $this <http://example.com/m> ?message } }''' .",
+    );
+    let snapshot = engine.snapshot();
+    let report = validate(&snapshot, &compiled(&snapshot), DEFAULT);
+    assert_eq!(
+        messages_by_focus(&report),
+        [
+            (ex("a"), vec!["\"aus der Zeile\"@de".to_owned()]),
+            (
+                ex("b"),
+                vec![
+                    "\"2 is wrong\"@en".to_owned(),
+                    "\"2 ist falsch\"@de".to_owned()
+                ]
+            ),
+        ]
+    );
+}
+
+/// SHACL 1.0 §5.3.2 gives `sh:resultMessage` only from `?message` and the `sh:message`s of
+/// the constraint, validator or component; §3.6.2.7 says results "may" have messages. Where
+/// none of those exists (and the shape has no `sh:message`, §2.1.5), the result has no
+/// message: none is made up.
+#[test]
+fn a_constraint_without_messages_reports_none() {
+    let engine = engine(
+        "ex:a ex:label \"Munich\" .",
+        "ex:Lang a sh:ConstraintComponent ; sh:parameter [ sh:path ex:lang ] ;
+           sh:validator [ a sh:SPARQLAskValidator ;
+             sh:ask '''ASK { FILTER (langMatches(lang($value), $lang)) }''' ] .
+         ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+           sh:property [ sh:path ex:label ; ex:lang \"de\" ] ;
+           sh:sparql [ sh:select '''SELECT $this ?o WHERE { $this <http://example.com/label> ?o }''' ] .",
+    );
+    let snapshot = engine.snapshot();
+    let report = validate(&snapshot, &compiled(&snapshot), DEFAULT);
+    assert_eq!(
+        messages_by_focus(&report),
+        [(ex("a"), vec![]), (ex("a"), vec![])]
+    );
+}
+
+/// SHACL 1.0 §2.1.5 copies a shape's `sh:message`s into its results, and notes that "in
+/// SHACL-SPARQL, SPARQL-based constraints and SPARQL-based constraint components provide
+/// additional means to declare such messages"; §5.3.2 gives a SPARQL-based constraint's
+/// result "The values of sh:message of the SPARQL-based constraint". A result of a
+/// constraint with its own message has that message, filled in, and not the shape's.
+#[test]
+fn a_constraint_s_filled_message_comes_before_the_shape_s() {
+    let engine = engine(
+        "ex:a ex:p 1 .",
+        "ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:message \"the shape's\" ; sh:sparql ex:Q .
+         ex:Q sh:message \"{?o} is wrong\" ;
+           sh:select '''SELECT $this ?o WHERE { $this <http://example.com/p> ?o }''' .",
+    );
+    let snapshot = engine.snapshot();
+    let report = validate(&snapshot, &compiled(&snapshot), DEFAULT);
+    assert_eq!(
+        messages_by_focus(&report),
+        [(ex("a"), vec!["\"1 is wrong\"".to_owned()])]
+    );
+}
+
+/// SHACL 1.0 §5.3.2: message blocks name "SELECT result variables via {?varName} or
+/// {$varName}", and a variable's name is any SPARQL 1.1 `VARNAME`, which may hold `·`
+/// (U+00B7) and letters beyond ASCII. Such a block is filled in as any other.
+#[test]
+fn a_block_naming_any_sparql_variable_is_filled() {
+    let engine = engine(
+        "ex:a ex:p 1 .",
+        "ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql ex:Q .
+         ex:Q sh:message \"{?wert·größe} is wrong\" ;
+           sh:select '''SELECT $this ?wert·größe WHERE { $this <http://example.com/p> ?wert·größe }''' .",
+    );
+    let snapshot = engine.snapshot();
+    let report = validate(&snapshot, &compiled(&snapshot), DEFAULT);
+    assert_eq!(
+        messages_by_focus(&report),
+        [(ex("a"), vec!["\"1 is wrong\"".to_owned()])]
+    );
+}
+
+/// A change that leaves a result's messages in effect as they were introduces nothing: the
+/// messages are the same whether the shape gives them (§2.1.5) or the query binds the same
+/// literal as `?message` (§5.3.2). Before the change ex:a has no ex:m, so the result has the
+/// shape's message "same"; the change binds `?message` to "same".
+#[test]
+fn a_change_that_keeps_the_messages_in_effect_introduces_nothing() {
+    let store = engine(
+        "ex:a ex:p 1 .",
+        "ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:message \"same\" ;
+           sh:sparql [ sh:select '''SELECT $this ?message WHERE {
+             $this <http://example.com/p> ?o . OPTIONAL { $this <http://example.com/m> ?message } }''' ] .",
+    );
+    let (before, changed, after) = inserting(&store, "ex:a ex:m \"same\" .", None);
+    let introduced = nrese_shacl::validate_changes(
+        &before,
+        &after,
+        &compiled(&before),
+        DEFAULT,
+        &changed,
+        &Resources::default(),
+    )
+    .expect("nothing stops it");
+    assert!(
+        introduced.results.is_empty(),
+        "the same message, bound: {:?}",
+        introduced.results
+    );
+}
+
+/// The change of one transaction on `store` in `graph` (`None`: the default graph): `remove`
+/// then `insert` (turtle); the state before, the quads changed and the state after.
+fn changing(
+    store: &Engine,
+    remove: &str,
+    insert: &str,
+    graph: Option<&str>,
+) -> (Snapshot, Vec<nrese_engine::EncodedQuad>, Snapshot) {
+    let before = store.snapshot();
+    let graph = graph
+        .map(NamedNodeRef::new_unchecked)
+        .map_or(GraphNameRef::DefaultGraph, GraphNameRef::from);
+    let quads = |turtle: &str| -> Vec<nrese_rdf::Quad> {
+        RdfParser::from_format(RdfFormat::Turtle)
+            .for_slice(format!("{PREFIXES}{turtle}").as_bytes())
+            .map(|quad| quad.expect("turtle"))
+            .collect()
+    };
+    let mut tx = store.transaction();
+    for quad in quads(remove) {
+        tx.remove(QuadRef::new(
+            &quad.subject,
+            &quad.predicate,
+            &quad.object,
+            graph,
+        ));
+    }
+    for quad in quads(insert) {
+        tx.insert(QuadRef::new(
+            &quad.subject,
+            &quad.predicate,
+            &quad.object,
+            graph,
+        ));
+    }
+    let changed: Vec<_> = tx.inserted().chain(tx.deleted()).collect();
+    let after = tx.pending_snapshot();
+    (before, changed, after)
+}
+
+/// A result's messages are a set (SHACL 1.0 §3.6.2.7: `sh:resultMessage` "may have multiple
+/// values"): a data change that swaps the values two message templates name leaves the same
+/// messages, "1" and "2", on the same result, so nothing is introduced.
+#[test]
+fn a_data_change_that_swaps_two_filled_messages_introduces_nothing() {
+    let store = engine(
+        "ex:a ex:x \"1\" ; ex:y \"2\" .",
+        "ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql ex:Q .
+         ex:Q sh:message \"{?x}\" , \"{?y}\" ;
+           sh:select '''SELECT $this ?x ?y WHERE {
+             $this <http://example.com/x> ?x . $this <http://example.com/y> ?y }''' .",
+    );
+    let (before, changed, after) = changing(
+        &store,
+        "ex:a ex:x \"1\" ; ex:y \"2\" .",
+        "ex:a ex:x \"2\" ; ex:y \"1\" .",
+        None,
+    );
+    let introduced = nrese_shacl::validate_changes(
+        &before,
+        &after,
+        &compiled(&before),
+        DEFAULT,
+        &changed,
+        &Resources::default(),
+    )
+    .expect("nothing stops it");
+    assert!(
+        introduced.results.is_empty(),
+        "the same messages, swapped: {:?}",
+        introduced.results
+    );
+}
+
+/// As for a data change, a change of the shapes that swaps the values two message templates
+/// name leaves the same messages on the same result: nothing is introduced.
+#[test]
+fn a_shapes_change_that_swaps_two_filled_messages_introduces_nothing() {
+    let select = |x: &str, y: &str| {
+        format!(
+            "ex:Q sh:select '''SELECT $this ?x ?y WHERE {{
+               $this <http://example.com/p> ?o . BIND (\"{x}\" AS ?x) BIND (\"{y}\" AS ?y) }}''' ."
+        )
+    };
+    let store = engine(
+        "ex:a ex:p 1 .",
+        &format!(
+            "ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql ex:Q .
+             ex:Q sh:message \"{{?x}}\" , \"{{?y}}\" . {}",
+            select("1", "2")
+        ),
+    );
+    let (before, _, after) = changing(
+        &store,
+        &select("1", "2"),
+        &select("2", "1"),
+        Some(SHAPES_GRAPH),
+    );
+    let shapes_before = compiled(&before);
+    let shapes_after = compile(&after, shapes_selection(&before)).expect("shapes");
+    let introduced = nrese_shacl::validate_shapes_change(
+        &before,
+        Some(&shapes_before),
+        &after,
+        &shapes_after,
+        DEFAULT,
+        &Resources::default(),
+    )
+    .expect("nothing stops it");
+    assert!(
+        introduced.results.is_empty(),
+        "the same messages, swapped: {:?}",
+        introduced.results
+    );
+}
+
+/// A query's result as deep as triple-term nesting may go ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]),
+/// holding a fresh blank node at its innermost level, is keyed for comparison level by level:
+/// a change of the shapes that leaves the constraint as it was introduces nothing, on threads
+/// of 2 MiB and of 1 MiB of stack.
+#[test]
+fn a_result_at_the_nesting_ceiling_is_keyed_on_a_small_stack() {
+    for stack in [2 << 20, 1 << 20] {
+        keyed_on_a_stack_of(stack);
+    }
+}
+
+fn keyed_on_a_stack_of(stack: usize) {
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(|| {
+            let mut binds = String::from(
+                "BIND(TRIPLE(BNODE(), <http://example.com/p>, <http://example.com/o>) AS ?v1)",
+            );
+            for level in 2..=nrese_rdf::MAX_TRIPLE_TERM_DEPTH {
+                binds += &format!(
+                    " BIND(TRIPLE(<http://example.com/s>, <http://example.com/p>, ?v{}) AS ?v{level})",
+                    level - 1
+                );
+            }
+            let select = format!(
+                "SELECT $this (?v{} AS ?value) WHERE {{ {binds} }}",
+                nrese_rdf::MAX_TRIPLE_TERM_DEPTH
+            );
+            let shapes = format!(
+                "ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql ex:Q .
+                 ex:Q sh:select '''{select}''' ."
+            );
+            let store = engine("ex:b ex:q ex:c .", &shapes);
+            let before = store.snapshot();
+            let shapes_before = compiled(&before);
+            let mut tx = store.transaction();
+            // A change of the shapes that leaves the constraint as it was.
+            tx.insert(QuadRef::new(
+                NamedNodeRef::new_unchecked("http://example.com/S"),
+                NamedNodeRef::new_unchecked("http://www.w3.org/2000/01/rdf-schema#comment"),
+                nrese_rdf::LiteralRef::new_simple_literal("annotated"),
+                GraphNameRef::from(NamedNodeRef::new_unchecked(SHAPES_GRAPH)),
+            ));
+            let after = tx.pending_snapshot();
+            let shapes_after = compile(&after, shapes_selection(&before)).expect("shapes");
+            let report = nrese_shacl::validate_shapes_change(
+                &before,
+                Some(&shapes_before),
+                &after,
+                &shapes_after,
+                DEFAULT,
+                &Resources::default(),
+            )
+            .expect("nothing stops it");
+            assert!(report.failures.is_empty(), "{:?}", report.failures);
+            assert!(report.results.is_empty(), "{:?}", report.results);
+        })
+        .expect("a thread")
+        .join()
+        .unwrap_or_else(|_| panic!("the validation on {stack} bytes of stack ends"));
+}
+
+/// Spec: SHACL §4.4.3: the values of `sh:pattern` are valid patterns of SPARQL's REGEX, and
+/// one that isn't makes the shape ill-formed. A valid pattern past this engine's size limit is
+/// another matter: its shape is refused, and the error names the limit. One within it is
+/// matched.
+#[test]
+fn a_pattern_is_called_invalid_only_where_it_is() {
+    for (pattern, invalid, named) in [
+        ("(", true, "isn't a valid regular expression"),
+        (r"^\\w{1,30}$", false, "1 MiB"),
+        (r"^(\\w{100}){100}$", false, "1 MiB"),
+    ] {
+        let shape = format!("ex:S sh:targetNode ex:a ; sh:pattern \"{pattern}\" .");
+        let engine = engine("ex:a ex:p ex:b .", &shape);
+        let snapshot = engine.snapshot();
+        let errors = compile(&snapshot, shapes_selection(&snapshot)).expect_err(&shape);
+        let [error] = &errors[..] else {
+            panic!("one error: {errors:?}")
+        };
+        assert_eq!(
+            error.message.contains("isn't a valid"),
+            invalid,
+            "{pattern}: {error}"
+        );
+        assert!(error.message.contains("sh:pattern"), "{pattern}: {error}");
+        assert!(error.message.contains(named), "{pattern}: {error}");
+    }
+    let shape = "ex:S sh:targetObjectsOf ex:p ; sh:pattern \"^[A-Za-z0-9_]{1,255}$\" .";
+    let engine = engine("ex:a ex:p \"word\" , \"two words\" .", shape);
+    let snapshot = engine.snapshot();
+    let shapes = compile(&snapshot, shapes_selection(&snapshot)).expect(shape);
+    assert_eq!(validate(&snapshot, &shapes, DEFAULT).results.len(), 1);
 }

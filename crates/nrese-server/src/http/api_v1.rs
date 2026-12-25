@@ -5,12 +5,14 @@
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use nrese_store::jobs::JobFailure;
+use nrese_store::{LoadProgress, Publication, RecordPublication, WriteEffect};
 use serde::Serialize;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, PublicationEffect};
 use crate::http::guard;
 use crate::http::repository::Repository;
 use crate::repositories::DEFAULT_REPOSITORY;
@@ -53,9 +55,10 @@ pub async fn repositories(
         true => why.to_owned(),
         false => crate::state::UNAVAILABLE_UNTIL_RESTART.to_owned(),
     });
+    // The title its settings hold, also while it is unavailable (its own read answers 503).
     let mut entries: Vec<RepositoryEntry> = vec![entry(
         DEFAULT_REPOSITORY.to_owned(),
-        None,
+        catalog.title(DEFAULT_REPOSITORY),
         default_unavailable,
     )];
     entries.extend(
@@ -64,17 +67,22 @@ pub async fn repositories(
             .into_iter()
             .map(|(id, title)| entry(id, title, None)),
     );
-    entries.extend(catalog.unavailable_list().into_iter().map(|(id, why)| {
-        let why = match operator {
-            true => why,
-            false => crate::state::UNAVAILABLE.to_owned(),
-        };
-        entry(id, None, Some(why))
-    }));
+    entries.extend(
+        catalog
+            .unavailable_list()
+            .into_iter()
+            .map(|(id, why, title)| {
+                let why = match operator {
+                    true => why,
+                    false => crate::state::UNAVAILABLE.to_owned(),
+                };
+                entry(id, title, Some(why))
+            }),
+    );
     Ok(Json(entries).into_response())
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 struct RepositoryView {
     id: String,
     title: String,
@@ -103,9 +111,17 @@ pub async fn repository_get(
     let (settings, reasoning) = repository
         .observe_repository()
         .ok_or_else(|| ApiError::not_found(format!("no repository '{id}'")))?;
+    Ok(Json(repository_view(id, settings, reasoning)).into_response())
+}
+
+fn repository_view(
+    id: String,
+    settings: crate::repository_config::RepositorySettings,
+    reasoning: &'static str,
+) -> RepositoryView {
     let settings = Some(settings)
         .filter(|settings| *settings != crate::repository_config::RepositorySettings::default());
-    Ok(Json(RepositoryView {
+    RepositoryView {
         path: format!("/api/v1/repositories/{id}"),
         title: settings
             .as_ref()
@@ -115,8 +131,7 @@ pub async fn repository_get(
         reasoning,
         settings,
         id,
-    })
-    .into_response())
+    }
 }
 
 #[utoipa::path(put, path = "/api/v1/repositories/{id}", tag = "repositories", params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)")),
@@ -391,15 +406,15 @@ pub async fn session_commit(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,
     Path((_, session)): Path<(String, String)>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let access = guard::update_access(&state, &authenticated).await?;
     let request = state
         .store()
         .sessions()
         .take(&session, access.origin.as_deref())
         .ok_or_else(|| no_session(&session))?;
-    super::rdf4j::commit(&state, request.ops, &access).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let headers = super::rdf4j::commit(&state, request.ops, &access).await?;
+    Ok((StatusCode::NO_CONTENT, headers))
 }
 
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}/sessions/{session}", tag = "sessions",
@@ -483,16 +498,16 @@ impl From<nrese_store::dl::explain::DlExplanation> for DlJustified {
 
 #[derive(Serialize, utoipa::ToSchema)]
 struct ExplanationStep {
-    /// The statement's terms; left out for a `hidden` step.
+    /// The statement's terms.
     #[serde(skip_serializing_if = "String::is_empty")]
     subject: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     predicate: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     object: String,
-    /// `asserted`, `inferred`, or `hidden` (asserted in no graph the requester may read).
+    /// `asserted` or `inferred`.
     origin: &'static str,
-    /// The rule that derives it, for an inferred step.
+    /// The rule that derives it, for an inferred step. An axiom's rule is `axiom`.
     #[serde(skip_serializing_if = "Option::is_none")]
     rule: Option<String>,
     /// The steps (indexes) it is derived from.
@@ -506,21 +521,20 @@ struct ExplanationStep {
         ("k" = Option<usize>, Query, description = "For `justifications=top-k`: how many (default 3)")),
     responses((status = 200, description = "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`", body = Explanation),
         (status = 400, description = "An unknown `justifications` mode", body = crate::http::openapi::Problem),
-        (status = 403, description = "The requester doesn't see inferred statements", body = crate::http::openapi::Problem),
-        (status = 404, description = "The statement doesn't hold, or reasoning is off; under `owl2-dl`, a statement the rules don't derive is explained by `owl2_dl` (a minimal set of axioms) if OWL 2 DL entails it", body = crate::http::openapi::Problem)))]
+        (status = 403, description = "Statement explanations require a grant to read every graph (problem type `https://nrese.dev/problems/explanation-needs-every-graph`)", body = crate::http::openapi::Problem),
+        (status = 404, description = "The statement doesn't hold, or reasoning is off; under `owl2-dl`, a statement the rules don't derive is explained by `owl2_dl` (a minimal set of axioms) if OWL 2 DL entails it", body = crate::http::openapi::Problem),
+        (status = 422, description = "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)", body = crate::http::openapi::Problem)))]
 /// Why the statement `subj pred obj` (N-Triples terms, as RDF4J's parameters) holds: a
 /// derivation from asserted statements, the statement first. 404 if it doesn't hold or
-/// reasoning is off; 403 for users who don't see inferred statements.
+/// reasoning is off; 403 for users whose grant covers only some graphs.
 pub async fn explain(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,
     raw: axum::extract::RawQuery,
 ) -> Result<Response, ApiError> {
     let access = guard::query_access(&state, &authenticated).await?;
-    if !access.sees_inferred() {
-        return Err(ApiError::forbidden(
-            "explanations show inferred statements, which the requester doesn't see",
-        ));
+    if !access.reads_everything() {
+        return Err(ApiError::ExplanationNeedsEveryGraph);
     }
     let pairs = super::rdf4j::pairs(&raw)?;
     let get = |name: &str| -> Result<nrese_rdf::Term, ApiError> {
@@ -576,28 +590,28 @@ pub async fn explain(
         .map_err(|error| ApiError::internal(error.to_string()))?
         .map_err(|error| super::sparql::map_query_error(&state.policy(), error))?
         .ok_or_else(|| ApiError::not_found("the statement doesn't hold"))?;
-        return Ok(Json(Justified::from(answer)).into_response());
+        let claim = super::sparql::claim_header(&answer.claim);
+        let mut response = Json(Justified::from(answer)).into_response();
+        response
+            .headers_mut()
+            .insert(super::sparql::COMPLETENESS, claim);
+        return Ok(response);
     }
-    let dl = state.store().dl().active();
     let found = tokio::task::spawn_blocking(move || {
         let statement = [subject.as_ref(), predicate.as_ref(), object.as_ref()];
-        let steps =
-            store.explain_statement(program, &scope, statement[0], statement[1], statement[2])?;
-        match steps {
-            Some(steps) => Ok(Some((steps, None))),
-            // Not derived by the rules: under owl2-dl, why OWL 2 DL entails it, or an
-            // incomplete answer where that isn't decided.
-            None if dl => store
-                .explain_dl(&scope, statement)
-                .map(|found| found.map(|e| (Vec::new(), Some(DlJustified::from(e))))),
-            None => Ok(None),
-        }
+        store.explain_held(program, &scope, statement)
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(|error| super::sparql::map_query_error(&state.policy(), error))?
     .ok_or_else(|| ApiError::not_found("the statement doesn't hold"))?;
-    let (steps, owl2_dl) = found;
+    let (steps, owl2_dl) = match found {
+        nrese_store::dl::explain::HeldBecause::Rules(steps) => (steps, None),
+        nrese_store::dl::explain::HeldBecause::Dl(explanation) => (Vec::new(), Some(*explanation)),
+    };
+    let claim = owl2_dl
+        .as_ref()
+        .map(|explanation| super::sparql::claim_header(&explanation.claim));
     let steps: Vec<ExplanationStep> = steps
         .into_iter()
         .map(|step| ExplanationStep {
@@ -609,7 +623,17 @@ pub async fn explain(
             premises: step.premises,
         })
         .collect();
-    Ok(Json(Explanation { steps, owl2_dl }).into_response())
+    let mut response = Json(Explanation {
+        steps,
+        owl2_dl: owl2_dl.map(DlJustified::from),
+    })
+    .into_response();
+    if let Some(claim) = claim {
+        response
+            .headers_mut()
+            .insert(super::sparql::COMPLETENESS, claim);
+    }
+    Ok(response)
 }
 
 /// The justifications of a statement (`explain?justifications=...`).
@@ -632,19 +656,19 @@ struct Justified {
 
 #[derive(Serialize, utoipa::ToSchema)]
 struct JustifiedStatement {
-    /// The statement's terms; left out for a `hidden` statement.
+    /// The statement's terms.
     #[serde(skip_serializing_if = "String::is_empty")]
     subject: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     predicate: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     object: String,
-    /// `asserted`, or `hidden` (asserted in no graph the requester may read).
+    /// `asserted` or `inferred`.
     origin: &'static str,
 }
 
-impl From<nrese_store::reasoning::JustificationAnswer> for Justified {
-    fn from(answer: nrese_store::reasoning::JustificationAnswer) -> Self {
+impl From<nrese_store::service::StatementJustification> for Justified {
+    fn from(answer: nrese_store::service::StatementJustification) -> Self {
         use nrese_store::reasoning::JustificationMode;
         let convert =
             |set: Vec<nrese_store::reasoning::JustifiedStatement>| -> Vec<JustifiedStatement> {
@@ -673,19 +697,28 @@ impl From<nrese_store::reasoning::JustificationAnswer> for Justified {
             mode,
             statements: single.then(|| sets.pop().unwrap_or_default()),
             justifications: (!single).then_some(sets),
-            complete: answer.complete,
+            complete: answer.claim.complete,
             verified: answer.verified,
         }
     }
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
+struct ReasoningConsistency {
+    /// The consistency verdict of the published assertions.
+    verdict: &'static str,
+    /// Causes recorded by the assessment.
+    causes: Vec<&'static str>,
+}
+
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 struct ReasoningRun {
     ruleset: String,
     revision: u64,
     asserted: u64,
     inferred: u64,
-    /// The consistency violations found: 0 exactly when the data is consistent.
+    consistency: ReasoningConsistency,
+    /// Violations found by the materialisation rules. A count of zero means the rules found none.
     violations: usize,
     /// Their list stopped at its memory budget: `violations` is a lower bound.
     violations_at_least: bool,
@@ -699,6 +732,10 @@ impl From<&nrese_store::MaterialisationReport> for ReasoningRun {
             revision: report.revision,
             asserted: report.asserted,
             inferred: report.inferred,
+            consistency: ReasoningConsistency {
+                verdict: report.consistency.verdict,
+                causes: report.consistency.causes.clone(),
+            },
             violations: report.violations,
             violations_at_least: report.violations_at_least,
             elapsed_ms: report.elapsed.as_millis(),
@@ -716,30 +753,26 @@ pub async fn rematerialise(
     Repository(state): Repository,
 ) -> Result<Response, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
-    let report = rematerialised(&state)
-        .await?
-        .ok_or_else(|| ApiError::not_found("reasoning is off: nothing to materialise"))?;
-    Ok(Json(ReasoningRun::from(&report)).into_response())
-}
-
-/// The repository's inferences recomputed, if it reasons.
-async fn rematerialised(
-    state: &AppState,
-) -> Result<Option<nrese_store::MaterialisationReport>, ApiError> {
-    let Some(program) = state.pipeline().reasoner().config().materialised_program() else {
-        return Ok(None);
-    };
-    let store = state.store();
-    tokio::task::spawn_blocking(move || store.rematerialise(program))
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .map(Some)
-        .map_err(|error| ApiError::internal(error.to_string()))
+    Ok(admin_publication(state, move |state, publication| {
+        match state
+            .repositories()
+            .rebuild_registered(state.repository_id(), Some(publication))
+        {
+            Ok(Some(report)) => Ok(Json(ReasoningRun::from(&report))),
+            Ok(None) => Err(ApiError::not_found(
+                "reasoning is off: nothing to materialise",
+            )),
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await)
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
 struct ImportReport {
     revision: u64,
+    #[schema(value_type = ImportEffect)]
+    load_effect: WriteEffect,
     /// Statements parsed, duplicates included.
     parsed: u64,
     inserted: u64,
@@ -758,6 +791,34 @@ struct ImportReport {
     /// The inferences recomputed after the load, where the repository reasons.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<ReasoningRun>,
+}
+
+// The load and settle only use this subset of the publication receipt's wire format.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ImportEffect {
+    NothingPublished,
+    Published {
+        revision: u64,
+        receipt: ImportReceipt,
+    },
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code)]
+#[serde(tag = "kind", content = "cause", rename_all = "snake_case")]
+enum ImportReceipt {
+    Off,
+    Marked(ImportCause),
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code)]
+#[serde(rename_all = "kebab-case")]
+enum ImportCause {
+    Import,
+    Rebuild,
 }
 
 /// A quarantined statement as a load reports it.
@@ -804,7 +865,8 @@ fn invalid_statements(
         ("invalid" = Option<String>, Query, description = "Statements with syntax errors: `quarantine` (the rest loads) or `strict` (the load stops); the repository's setting without")),
     request_body(content = String, description = "An RDF document (`Content-Type` names its format)"),
     responses((status = 200, description = "Loaded, inferences recomputed", body = ImportReport),
-        (status = 400, description = "Unreadable data", body = crate::http::openapi::Problem)))]
+        (status = 400, description = "Unreadable data", body = crate::http::openapi::Problem),
+        (status = 500, description = "Server error during import", body = crate::http::openapi::Problem)))]
 /// Bulk-loads the RDF document in the body (its format from `Content-Type`): into the
 /// graph `graph` for triple formats (the default graph without), replacing the
 /// repository's statements with `replace=true`. Statements with syntax errors go into the
@@ -817,10 +879,18 @@ pub async fn import(
     Repository(state): Repository,
     raw: axum::extract::RawQuery,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Result<Response, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
     state.ensure_serving()?;
+    state
+        .store()
+        .check_bulk_load()
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let body = match Bytes::from_request(request, &()).await {
+        Ok(body) => body,
+        Err(error) => return Ok(error.into_response()),
+    };
     state.policy().enforce_rdf_upload_bytes(body.len())?;
     let pairs = super::rdf4j::pairs(&raw)?;
     let flag = |name: &str| {
@@ -848,26 +918,25 @@ pub async fn import(
         nrese_store::GraphResultFormat::JsonLd => "jsonld",
         nrese_store::GraphResultFormat::BinaryRdf => "brf",
     };
-    // The loader reads files: the body is one, for the load's duration.
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let file = std::env::temp_dir().join(format!(
-        "nrese-import-{}-{}.{extension}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    let invalid = invalid_statements(&pairs)?;
+    // Carry the temporary path with the load so unwinding or dropping the task removes it.
+    let file = tokio::task::spawn_blocking(move || {
+        let mut file = tempfile::Builder::new()
+            .prefix("nrese-import-")
+            .suffix(&format!(".{extension}"))
+            .tempfile()?;
+        std::io::Write::write_all(file.as_file_mut(), &body)?;
+        Ok::<_, std::io::Error>(file.into_temp_path())
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(|error| ApiError::internal(error.to_string()))?;
     let request = nrese_store::BulkLoadRequest {
-        files: vec![file.clone()],
+        files: vec![file.to_path_buf()],
         replace: flag("replace"),
         graph,
-        invalid: invalid_statements(&pairs)?,
+        invalid,
     };
-    {
-        let (file, body) = (file.clone(), body.clone());
-        tokio::task::spawn_blocking(move || std::fs::write(&file, &body))
-            .await
-            .map_err(|error| ApiError::internal(error.to_string()))?
-            .map_err(|error| ApiError::internal(error.to_string()))?;
-    }
     if flag("async") {
         let job = start_import(
             &state,
@@ -877,28 +946,140 @@ pub async fn import(
         );
         return Ok(job.into_response());
     }
-    let store = state.store();
-    let loaded = tokio::task::spawn_blocking(move || {
-        let report = store.bulk_load(&request);
-        let _ = std::fs::remove_file(&file);
-        report
+    let progress = std::sync::Arc::new(LoadProgress::default());
+    let worker = progress.clone();
+    let importing = state.clone();
+    let outcome = super::effect::untracked(state.repository_id(), move || {
+        Ok(
+            import_worker(&importing, &request, &worker, Some(file), || {})
+                .map_err(std::sync::Arc::new),
+        )
     })
-    .await
-    .map_err(|error| ApiError::internal(error.to_string()))?
-    .map_err(|error| match error {
-        nrese_store::StoreError::LoadPublished { .. } => ApiError::internal(error.to_string()),
-        _ => ApiError::bad_request(error.to_string()),
-    })?;
-    let reasoning = rematerialised(&state).await?;
-    Ok(Json(import_report(&loaded, reasoning.as_ref())).into_response())
+    .await;
+    let load = progress.load_effect();
+    let headers =
+        super::mutation::publication_headers(state.store().config().shacl_gate, true, load);
+    let response = match outcome {
+        Ok(Ok((loaded, reasoning))) => {
+            Json(import_report(&loaded, reasoning.as_ref(), load)).into_response()
+        }
+        Ok(Err(issue)) => {
+            let error = match issue.as_ref() {
+                ImportIssue::Load(nrese_store::StoreError::LoadQuarantineNotRecorded(error)) => {
+                    ApiError::internal(
+                        error.unpublished_message("send", Some(state.repositories().data_dir())),
+                    )
+                }
+                ImportIssue::Load(error @ nrese_store::StoreError::LoadPublished { .. }) => {
+                    ApiError::internal(error.to_string())
+                }
+                ImportIssue::Load(error) if error.is_term_too_deep() => {
+                    ApiError::bad_request(format!("{error} (rdf.max_triple_term_depth)"))
+                }
+                ImportIssue::Load(error) if error.is_request_error() => {
+                    ApiError::bad_request(error.to_string())
+                }
+                ImportIssue::Load(error) => {
+                    // The answer keeps the store's own failure private: only the log names it.
+                    let repository = state.repository_id();
+                    tracing::error!(%repository, %error, "the import's load failed on the server side");
+                    after_load(load, "send", None)
+                        .map_or_else(super::effect::unknown, ApiError::internal)
+                }
+                ImportIssue::Settle {
+                    revision,
+                    quarantined,
+                    error,
+                } => {
+                    match (
+                        load.revision(),
+                        quarantined,
+                        error
+                            .stop()
+                            .as_ref()
+                            .and_then(super::sparql::memory_stopped),
+                    ) {
+                        // A load that published and quarantined nothing, whose reasoning the
+                        // process's memory stopped: answered as the stop; the import may be
+                        // sent again.
+                        (None, None, Some(stopped)) => stopped,
+                        _ => ApiError::internal(format!(
+                            "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again."
+                        )),
+                    }
+                }
+            };
+            error.render(Some(PublicationEffect::Import(load)))
+        }
+        Err(error) => after_load(load, "send", None)
+            .map_or(error, ApiError::internal)
+            .render(Some(PublicationEffect::Import(load))),
+    };
+    Ok((headers, response).into_response())
+}
+
+fn after_load(
+    load: WriteEffect,
+    retry: &str,
+    issue: Option<&nrese_store::StoreError>,
+) -> Option<String> {
+    let revision = load.revision()?;
+    let detail = issue.map_or_else(String::new, |issue| format!("{issue}. "));
+    Some(format!(
+        "the load was published at revision {revision}, then the import stopped. {detail}Don't {retry} it again."
+    ))
+}
+
+enum ImportIssue {
+    Load(nrese_store::StoreError),
+    Settle {
+        revision: u64,
+        /// The load's quarantine, if it kept one.
+        quarantined: Option<String>,
+        error: crate::repositories::CatalogError,
+    },
+}
+
+fn import_worker(
+    state: &AppState,
+    request: &nrese_store::BulkLoadRequest,
+    progress: &LoadProgress,
+    remove: Option<tempfile::TempPath>,
+    settling: impl FnOnce(),
+) -> Result<
+    (
+        nrese_store::BulkLoadReport,
+        Option<nrese_store::MaterialisationReport>,
+    ),
+    ImportIssue,
+> {
+    let store = state.store();
+    let loaded = store
+        .bulk_load_with(request, progress)
+        .map_err(ImportIssue::Load)?;
+    #[cfg(feature = "fault-points")]
+    store.load_panic_point(nrese_store::LoadPanic::AfterReturn);
+    drop(remove);
+    settling();
+    let reasoning = state
+        .repositories()
+        .rebuild_registered(state.repository_id(), None)
+        .map_err(|error| ImportIssue::Settle {
+            revision: loaded.revision,
+            quarantined: loaded.load.clone(),
+            error,
+        })?;
+    Ok((loaded, reasoning))
 }
 
 fn import_report(
     loaded: &nrese_store::BulkLoadReport,
     reasoning: Option<&nrese_store::MaterialisationReport>,
+    load_effect: WriteEffect,
 ) -> ImportReport {
     ImportReport {
         revision: reasoning.map_or(loaded.revision, |r| r.revision),
+        load_effect,
         parsed: loaded.parsed,
         inserted: loaded.inserted,
         deleted: loaded.deleted,
@@ -934,41 +1115,58 @@ fn start_import(
     state: &AppState,
     request: nrese_store::BulkLoadRequest,
     description: String,
-    remove: Option<std::path::PathBuf>,
+    remove: Option<tempfile::TempPath>,
 ) -> (
     StatusCode,
     [(axum::http::HeaderName, String); 1],
     Json<JobStarted>,
 ) {
-    let job = state
+    // How the caller sends the data again: an upload, or the import directory's files.
+    let retry = if remove.is_some() { "send" } else { "load" };
+    // Made before the task is submitted: a task dropped before it runs ends its job too.
+    let mut job = state
         .jobs()
-        .start("import", state.repository_id(), &description);
+        .start("import", state.repository_id(), &description, retry);
     let id = job.id();
     let state = state.clone();
     tokio::task::spawn_blocking(move || {
+        job.running();
         job.phase("loading");
-        let store = state.store();
-        let loaded = store.bulk_load_with(&request, job.progress());
-        if let Some(file) = remove {
-            let _ = std::fs::remove_file(file);
-        }
-        if let Err(nrese_store::StoreError::LoadPublished { revision, reason }) = &loaded {
-            let warning = format!("the quarantine record couldn't be kept: {reason}");
-            let report = serde_json::json!({ "revision": revision, "warning": warning });
-            job.finish(Ok(report));
-            return;
-        }
-        let outcome = loaded
-            .map_err(|error| error.to_string())
-            .and_then(|loaded| {
-                job.phase("reasoning");
-                let reasoning = match state.pipeline().reasoner().config().materialised_program() {
-                    Some(program) => Some(store.rematerialise(program).map_err(|e| e.to_string())?),
-                    None => None,
-                };
-                serde_json::to_value(import_report(&loaded, reasoning.as_ref()))
-                    .map_err(|error| error.to_string())
-            });
+        let outcome = import_worker(&state, &request, job.progress(), remove, || {
+            job.phase("reasoning")
+        });
+        let load = job.progress().load_effect();
+        let outcome = match outcome {
+            Ok((loaded, reasoning)) => {
+                serde_json::to_value(import_report(&loaded, reasoning.as_ref(), load))
+                    .map_err(|error| JobFailure::Failed(error.to_string()))
+            }
+            Err(ImportIssue::Load(nrese_store::StoreError::LoadPublished { revision, reason })) => {
+                let warning = format!(
+                    "the quarantine record couldn't be kept: {reason}.{} Don't {retry} it again.",
+                    reason.published_note()
+                );
+                Ok(
+                    serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load }),
+                )
+            }
+            Err(ImportIssue::Load(error)) => Err(match after_load(load, retry, Some(&error)) {
+                Some(detail) => JobFailure::Failed(detail),
+                None => JobFailure::of_load(error, retry, Some(state.repositories().data_dir())),
+            }),
+            // A load that published and quarantined nothing is told by its reasoning's error
+            // alone: there is nothing it must not be sent again for.
+            Err(ImportIssue::Settle {
+                revision,
+                quarantined,
+                error,
+            }) => Err(JobFailure::Failed(match (load.revision(), quarantined) {
+                (None, None) => error.to_string(),
+                _ => format!(
+                    "the load completed at published revision {revision}. Reasoning failed: {error}. Don't {retry} it again."
+                ),
+            })),
+        };
         job.finish(outcome);
     });
     let path = format!("/api/v1/jobs/{id}");
@@ -1076,6 +1274,10 @@ pub async fn import_server_files(
 ) -> Result<Response, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
     state.ensure_serving()?;
+    state
+        .store()
+        .check_bulk_load()
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
     let request: ServerImport =
         serde_json::from_slice(&body).map_err(|error| ApiError::bad_request(error.to_string()))?;
     if request.files.is_empty() {
@@ -1263,8 +1465,13 @@ pub async fn repository_patch(
 ) -> Result<Response, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
     let repository = state.for_repository(&id)?;
-    let changes: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&body)
-        .map_err(|error| ApiError::bad_request(format!("repository settings: {error}")))?;
+    let refused =
+        |error: serde_json::Error| ApiError::bad_request(format!("repository settings: {error}"));
+    // Read through first, so that only a patch of settings of the right kind is read into
+    // a tree.
+    crate::http::settings_patch::check(&body).map_err(refused)?;
+    let changes: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&body).map_err(refused)?;
     // Merged into the settings current when the change applies, not into a copy read
     // here: a change made meanwhile stays (C-1001).
     let merge = move |current: &crate::repository_config::RepositorySettings| {
@@ -1286,11 +1493,45 @@ pub async fn repository_patch(
         }
         serde_json::from_value(merged).map_err(invalid)
     };
-    let changing = repository.clone();
-    tokio::task::spawn_blocking(move || changing.patch_repository_settings(merge))
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))??;
-    repository_get(authenticated, State(state), Path(id)).await
+    Ok(change_repository(repository, merge).await)
+}
+
+async fn change_repository(
+    repository: AppState,
+    edit: impl FnOnce(
+        &crate::repository_config::RepositorySettings,
+    ) -> Result<
+        crate::repository_config::RepositorySettings,
+        crate::repositories::CatalogError,
+    > + Send
+    + 'static,
+) -> Response {
+    admin_publication(repository, move |changing, publication| {
+        let (settings, reasoning) = changing.patch_repository_settings(publication, edit)?;
+        Ok(Json(repository_view(
+            changing.repository_id().to_owned(),
+            settings,
+            reasoning,
+        )))
+    })
+    .await
+}
+
+async fn admin_publication<T: IntoResponse + Clone + Send + Sync + 'static>(
+    repository: AppState,
+    work: impl FnOnce(&AppState, RecordPublication) -> Result<T, ApiError> + Send + 'static,
+) -> Response {
+    let gate = repository.store().config().shacl_gate;
+    let (answer, publication) = Publication::record();
+    let id = repository.repository_id().to_owned();
+    let outcome = super::effect::untracked(&id, move || work(&repository, publication)).await;
+    let effect = answer.effect();
+    let headers = super::mutation::publication_headers(gate, true, effect);
+    let response = match outcome {
+        Ok(body) => body.into_response(),
+        Err(error) => error.render(effect.revision().map(|_| PublicationEffect::Write(effect))),
+    };
+    (headers, response).into_response()
 }
 
 /// The Graph Store target of the repository's shapes graph (`?graph=`).
@@ -1329,7 +1570,7 @@ pub async fn shapes_put(
     Repository(state): Repository,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let target = shapes_target(&state)?;
     super::graph_store::put_graph(state, authenticated, target, headers, body).await
 }
@@ -1341,7 +1582,7 @@ pub async fn shapes_put(
 pub async fn shapes_delete(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let target = shapes_target(&state)?;
     super::graph_store::delete_graph(state, authenticated, target).await
 }
@@ -1404,23 +1645,19 @@ pub async fn rules_put(
     let text = String::from_utf8(body.to_vec())
         .map_err(|_| ApiError::bad_request("the rules are not UTF-8"))?;
     let changing = repository.clone();
-    tokio::task::spawn_blocking(move || {
-        changing.patch_repository_settings(|current| {
-            let mut settings = current.clone();
-            if settings.reasoning.is_none() {
-                // The mode in effect now, under the change's lock.
-                settings.reasoning = Some(match (format.as_str(), changing.reasoner_mode_name()) {
-                    ("pie", _) | (_, "disabled") => "custom".to_owned(),
-                    (_, mode) => mode.to_owned(),
-                });
-            }
-            settings.rules = Some(crate::repository_config::RepositoryRules { name, format, text });
-            Ok(settings)
-        })
+    Ok(change_repository(repository, move |current| {
+        let mut settings = current.clone();
+        if settings.reasoning.is_none() {
+            // The mode in effect now, under the change's lock.
+            settings.reasoning = Some(match (format.as_str(), changing.reasoner_mode_name()) {
+                ("pie", _) | (_, "disabled") => "custom".to_owned(),
+                (_, mode) => mode.to_owned(),
+            });
+        }
+        settings.rules = Some(crate::repository_config::RepositoryRules { name, format, text });
+        Ok(settings)
     })
-    .await
-    .map_err(|error| ApiError::internal(error.to_string()))??;
-    repository_get(authenticated, State(state), Path(id)).await
+    .await)
 }
 
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}/rules", tag = "reasoning",
@@ -1432,10 +1669,10 @@ pub async fn rules_put(
 pub async fn rules_delete(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
-    tokio::task::spawn_blocking(move || {
-        state.patch_repository_settings(|current| {
+    Ok(admin_publication(state, |changing, publication| {
+        changing.patch_repository_settings(publication, |current| {
             let mut settings = current.clone();
             if settings.rules.take().is_none() {
                 return Err(crate::repositories::CatalogError::NotFound(
@@ -1447,9 +1684,11 @@ pub async fn rules_delete(
                 settings.reasoning = None;
             }
             Ok(settings)
-        })
+        })?;
+        Ok(StatusCode::NO_CONTENT)
     })
-    .await
-    .map_err(|error| ApiError::internal(error.to_string()))??;
-    Ok(StatusCode::NO_CONTENT)
+    .await)
 }
+
+#[cfg(test)]
+mod import_job_tests;

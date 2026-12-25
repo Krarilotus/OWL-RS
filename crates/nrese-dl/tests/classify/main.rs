@@ -752,13 +752,19 @@ fn tests_with_individuals_start_from_their_model() {
 /// Guard: axioms every test would leave out (an irregular role hierarchy, `r1∘r2 ⊑ r3`
 /// beside `r3 ⊑ r1`, outside OWL 2 DL) are known before any test. The Horn lower bound is
 /// the answer at once, with every class incomplete, and no test runs (an EL ontology of
-/// 20,000 classes searched 600 s, 30 M nodes, to the same answer).
+/// 20,000 classes searched 600 s, 30 M nodes, to the same answer). The reasons name what
+/// the engine left out, the role automaton it could not build: the fixture is built in
+/// code and carries no reader finding, so nothing here says the hierarchy breaks OWL 2
+/// DL's global restrictions.
 #[test]
 fn left_out_axioms_answer_from_the_lower_bound_at_once() {
+    const LEFT_OUT: &str = "axioms left out: a role automaton the engine could not build";
     let t = classify::classify(&irregular(), &options());
     assert_eq!(t.profile.tests, 0, "{}", t.profile.line());
+    let messages = t.left_out.messages();
+    assert!(messages.iter().any(|m| m == LEFT_OUT), "{messages:?}");
     assert!(
-        t.incomplete.iter().any(|i| i.contains("irregular")),
+        t.incomplete.iter().any(|i| i.contains(LEFT_OUT)),
         "{:?}",
         t.incomplete
     );

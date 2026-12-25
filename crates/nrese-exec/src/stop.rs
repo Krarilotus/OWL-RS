@@ -22,8 +22,20 @@ use std::time::Instant;
 use crate::budget::BudgetExceeded;
 use crate::narrow::RepresentationLimit;
 
-/// The units of work between two polls of a ticker.
+/// The units of work between two polls of a ticker, of its stop and of the process's
+/// [`crate::memory::MemoryWatch`] where the stop reads one.
+///
+/// The rule every walk's poll keeps: between two polls the work is bounded by the size of
+/// one input structure (one axiom, expression, list or enumeration), never by the
+/// ontology, the ABox or a product of sizes.
 pub const POLL_UNITS: u32 = 4096;
+
+/// The size from which an allocation known before it is made is admitted against the
+/// process's room read then ([`crate::memory::MemoryWatch::room`]); a smaller one goes on the
+/// latest memory sample. So each admitted step goes less than this past that sample: a step
+/// bounded by one input structure, the rule [`POLL_UNITS`] keeps between two polls. Steps
+/// within one sampling interval add up, as any polled walk's work does.
+pub const ROOM_GRAIN: usize = 1 << 20;
 
 /// Why work stopped: a refused charge, a row limit, cancellation (a passed deadline too), or
 /// a value past what its representation can hold.
@@ -78,6 +90,11 @@ impl StopSource {
     /// Never stops.
     pub fn none() -> Self {
         Self::default()
+    }
+
+    /// The shared cancellation flag, if this source has one.
+    pub fn flag(&self) -> Option<Arc<AtomicBool>> {
+        self.flag.clone()
     }
 
     /// A ticker for one loop or task, after checking at once.
@@ -259,6 +276,7 @@ mod tests {
             used: 0,
             shared: false,
             unread: false,
+            for_held: false,
             rows: None,
         };
         assert_eq!(Stop::from(exceeded), Stop::Memory(exceeded));

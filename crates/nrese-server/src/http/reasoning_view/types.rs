@@ -34,6 +34,7 @@ pub struct MaterialisationView {
     pub ruleset: String,
     pub asserted: u64,
     pub inferred: u64,
+    pub consistency: nrese_store::service::ConsistencyReport,
     pub consistency_violations: usize,
     /// Their list stopped at its memory budget: `consistency_violations` is a lower bound.
     pub consistency_violations_at_least: bool,
@@ -68,12 +69,15 @@ pub struct LastReasoningRunView {
     pub inferred_triples: u64,
     pub inferred_inserted: u64,
     pub inferred_deleted: u64,
+    pub consistency: nrese_store::service::ConsistencyReport,
     pub consistency_violations: u64,
     /// Their list stopped at its memory budget: `consistency_violations` is a lower bound.
     pub consistency_violations_at_least: bool,
     pub rounds: usize,
     pub elapsed_micros: u64,
     pub primary_reject: Option<RejectExplanationView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_reject: Option<RejectExplanationView>,
     pub likely_commit_trigger: Option<(String, String, String)>,
     /// Ontology axioms this commit made unusable.
     pub ontology_diagnostics: Vec<OntologyDiagnosticView>,

@@ -52,6 +52,20 @@ pub enum QueryEvaluationError {
     TooLarge(#[from] nrese_exec::RepresentationLimit),
     #[error("{0}")]
     Unexpected(String),
+    /// A triple term nested deeper than the limit: one a query or an update would build
+    /// (`TRIPLE()`, a template's triple term), or a write would store (`INSERT DATA`, the
+    /// store's own check of a new term). The request is refused whole: no answer, nothing
+    /// of an update applied.
+    #[error(transparent)]
+    TermTooDeep(#[from] nrese_rdf::TermTooDeep),
+    /// A regular expression the request needs compiles to more than the size limit
+    /// ([`compile_regex`](crate::value::compile_regex)). The request is refused whole: no
+    /// answer, nothing of an update applied.
+    #[error(
+        "the pattern of a REGEX or REPLACE {}",
+        crate::value::RegexError::TooLarge
+    )]
+    RegexTooLarge,
 }
 
 impl From<nrese_engine::SearchRefused> for QueryEvaluationError {
@@ -68,6 +82,12 @@ impl From<nrese_engine::SearchRefused> for QueryEvaluationError {
 /// A flag a running query checks; cancelling it stops the query at its next check.
 #[derive(Debug, Clone, Default)]
 pub struct CancellationToken(Arc<AtomicBool>);
+
+impl From<Arc<AtomicBool>> for CancellationToken {
+    fn from(flag: Arc<AtomicBool>) -> Self {
+        Self(flag)
+    }
+}
 
 impl CancellationToken {
     pub fn new() -> Self {

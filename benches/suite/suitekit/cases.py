@@ -72,14 +72,17 @@ LEVELS = {"focused", "full"}
 NEEDS = {"docker", "java", "apptainer"}
 SCENARIOS = {"native", "matched", "frontier"}
 REWRITES = {"expressible", "per-query", "not-expressible"}
-PAGE_CACHE = {"warm", "cold"}
+PAGE_CACHE = {"warm", "cold", "store-cold"}
+# The modes that empty the page cache before a fresh process (benches/fast/fast.py). A case's first
+# process runs its setup and meets the cache warm, so a list with one of them starts with warm.
+EMPTIED_CACHE = ("cold", "store-cold")
 DATA = re.compile(r"^(none|volume:\S+|ore:\S+|concat:\S+|[a-z][a-z0-9-]*( \S+=\S+)*)$")
 KEYS = {
     # identity and what it measures
     "name", "area", "what", "group", "workload", "tier", "levels", "est_min", "needs", "scenario",
     # what NRESE computes and on what
     "semantics", "data", "data_alt", "extra", "setup", "queries", "tool", "args", "env", "repeat", "sweep",
-    "tool_loads", "page_cache", "timeout_s", "cap_gb", "metric", "counters",
+    "tool_loads", "fresh_scratch", "page_cache", "timeout_s", "cap_gb", "metric", "counters",
     # what a right answer and the right route are
     "check", "pinned", "route", "expect", "reference", "outcome", "known", "frontier",
     # the comparators
@@ -153,12 +156,18 @@ def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
         for key, allowed in (("levels", LEVELS), ("needs", NEEDS), ("page_cache", PAGE_CACHE)):
             if key in c and not set(c[key]) <= allowed:
                 out.append(f"{where}: {key} {sorted(set(c[key]) - allowed)} not in {', '.join(sorted(allowed))}")
+        if (modes := c.get("page_cache", [])) and any(m in EMPTIED_CACHE for m in modes) and modes[0] != "warm":
+            out.append(f"{where}: page_cache {modes}: a list with an emptied mode starts with warm "
+                       "(the first process runs the setup and meets the cache warm)")
         if not DATA.match(c["data"]):
             out.append(f"{where}: data {c['data']!r} is none, volume:FILE, ore:ID, concat:A+B or a generator spec")
         if datasets is not None and "full" in c.get("levels", []) and c["data"].startswith("volume:"):
             if c["data"][len("volume:"):] not in datasets:
                 out.append(f"{where}: a full-level case reads a frozen dataset: {c['data']} isn't in "
                            "benches/datasets.toml")
+        if "fresh_scratch" in c and (c["fresh_scratch"] is not True or "setup" in c):
+            out.append(f"{where}: fresh_scratch is true or left out, and never beside a setup (which every "
+                       "process after the first would find removed)")
         if c.get("outcome", "ok") != "ok" and not c.get("known"):
             out.append(f"{where}: an expected outcome ({c['outcome']}) names its issue in `known`")
         compared = set()

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use crate::error::{StoreError, StoreResult};
+use nrese_reasoner::{ReasonerConfig, RuleProgram};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StoreMode {
@@ -10,8 +11,15 @@ pub enum StoreMode {
 }
 
 /// Typed store configuration. Parsing from env/files lives in `nrese-server/src/config/`.
+/// Default data directory for an on-disk store (`store.data_dir`).
+pub const DEFAULT_DATA_DIR: &str = "./data";
 /// Support graph sets kept per inferred statement by default ([`StoreConfig::support_sets`]).
 pub const DEFAULT_SUPPORT_SETS: usize = 16;
+/// Minimum allowed support graph sets (`reasoner.support_sets`).
+pub const MIN_SUPPORT_SETS: usize = 1;
+pub const DEFAULT_QL_HUB_DEGREE: usize = 256;
+/// Minimum allowed QL hub degree (`reasoner.ql_hub_degree`).
+pub const MIN_QL_HUB_DEGREE: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreConfig {
@@ -89,6 +97,10 @@ pub struct StoreConfig {
     /// (`reasoner.ql_rewriting`, docs/design/ql-rewriting.md §4); a repository's settings
     /// may choose another.
     pub ql_rewriting: QlRewritingMode,
+    /// Full OWL 2 QL consistency assessment, selected when the store opens.
+    pub ql_consistency: QlConsistency,
+    /// Retain an OWL 2 QL source record above this incident-statement count.
+    pub ql_hub_degree: usize,
     /// Full materialisations with equality rules compute the closure over representatives
     /// of the `owl:sameAs` classes and expand it (`reasoner.equality = "representatives"`,
     /// the default) instead of copying every fact to every identity while computing it
@@ -100,11 +112,11 @@ pub struct StoreConfig {
     /// replication factor, reads of facts about identities pay the expansion.
     pub equality_compact: bool,
     /// With [`Self::equality_compact`]: queries answer with one identity per class, its
-    /// representative (`equality.answers = "canonical"`, stage C): for analytics, where
-    /// the identities are one thing. Off (`"strict"`): every identity, as if replicated.
+    /// representative (`reasoner.equality_answers = "canonical"`, stage C): for analytics,
+    /// where the identities are one thing. Off (`"strict"`): every identity, as if replicated.
     pub equality_canonical_answers: bool,
     /// With [`Self::equality_compact`]: queries expand the classes at every read (stage
-    /// B, `equality.expansion = "early"`) instead of after the joins where the answer
+    /// B, `reasoner.equality_expansion = "early"`) instead of after the joins where the answer
     /// can't tell (stage C, `"late"`, the default). The same answers.
     pub equality_early_expansion: bool,
     /// Support graph sets kept per inferred statement for `inferred = "supported"` in the
@@ -112,6 +124,11 @@ pub struct StoreConfig {
     /// memory and work, not on what readers see: a reader none of a statement's kept sets
     /// fits, where the cap left some out, is decided by the closure of its graphs.
     pub support_sets: usize,
+    /// How deep triple terms may nest in what the store is asked to write
+    /// (`rdf.max_triple_term_depth`): a write past it is refused, nothing of it applied. It
+    /// may only lower the ceiling [`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`], the default, which
+    /// every part of the store handles safely; lowering it makes no stored term unsafe.
+    pub max_triple_term_depth: usize,
     /// On disk: check the whole checkpoint when opening (see
     /// `nrese_engine::DurabilityConfig::verify_on_open`). Off: the checkpoint is used in
     /// place and opening reads only its structure.
@@ -128,6 +145,10 @@ pub struct StoreConfig {
     /// sorted in chunks spilled to the data directory (see
     /// `nrese_engine::DurabilityConfig::bulk_load_memory`).
     pub bulk_load_memory_bytes: u64,
+    /// What a merge of index runs may hold beside the run it builds, in bytes (`0`: no
+    /// limit; `budgets.compaction_memory`, see
+    /// `nrese_engine::EngineConfig::compaction_memory`).
+    pub compaction_memory_bytes: u64,
     /// What a bulk load does with a statement it can't read (`store.invalid_statements`):
     /// quarantine it and load the rest, or stop ([`crate::quarantine`]). A load may ask
     /// for either ([`crate::BulkLoadRequest::invalid`]).
@@ -147,15 +168,46 @@ pub struct StoreConfig {
     /// How checkpoints store the dictionary's keys (`store.vocabulary`): `Plain`, or `Fsst`
     /// (compressed to about half; a key costs a decode when read).
     pub vocabulary: nrese_engine::VocabularyEncoding,
+    /// How to handle a write whose consistency cannot be decided.
+    pub gates_undecided: crate::UndecidedPolicy,
     /// SHACL as a commit gate (design `docs/design/shacl.md` §7): what a commit's changes
     /// may introduce against the shapes graph.
     pub shacl_gate: ShaclGate,
+    /// How many results and how many validation failures a refusal lists. Ten fits
+    /// form-sized writes and keeps large batch refusals short. None or zero removes
+    /// the count limit. The write's memory budget still applies.
+    pub shacl_reject_results: Option<usize>,
     /// The `owl2-dl` mode's settings (`dl.*`), used when the reasoner runs that mode.
     pub dl: crate::dl::DlConfig,
     /// Opened as a read replica (`replication.mode = "replica"`), set before the open: its
     /// reasoned reads carry no certificate, from the open on, whatever marker the data
     /// directory holds; its primary's records carry no certificate either (until v1.6).
+    /// Its content comes only from its primary's log: a local write, bulk load,
+    /// rematerialisation or clearing of the inferences is refused (`EngineError::ReplicaWrite`),
+    /// a repository created, changed or removed too (`CatalogError::Conflict`), and its
+    /// ontology file isn't loaded.
     pub replica: bool,
+}
+
+/// Whether an OWL 2 QL primary runs the consistency assessment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QlConsistency {
+    /// Keep the closure's consistency rules and skip the full assessment.
+    #[default]
+    Off,
+    /// Run the OWL 2 QL consistency assessment.
+    On,
+}
+
+/// The assessment this store can run for the configured ruleset and role.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QlAssessmentMode {
+    /// The setting is off or this ruleset does not use the assessment.
+    Off,
+    /// The setting is on and this OWL 2 QL primary runs the assessment.
+    On,
+    /// The setting is on and this store is a replica, so the assessment runs only on its primary.
+    PrimaryOnly,
 }
 
 /// When queries get the OWL 2 QL answers through existentials (`reasoner.ql_rewriting`).
@@ -211,6 +263,25 @@ pub enum ShaclGate {
     Enforce(GateSeverity),
 }
 
+impl ShaclGate {
+    /// The policy as `shacl.gate` names it: `off`, `report` or `enforce`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Report => "report",
+            Self::Enforce(_) => "enforce",
+        }
+    }
+
+    /// Under `enforce`, the least severity it rejects for.
+    pub fn severity(self) -> Option<GateSeverity> {
+        match self {
+            Self::Enforce(severity) => Some(severity),
+            Self::Off | Self::Report => None,
+        }
+    }
+}
+
 /// The least severity the enforcing gate rejects for. A shape's own severity IRI counts
 /// as a violation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -218,6 +289,17 @@ pub enum GateSeverity {
     Info,
     Warning,
     Violation,
+}
+
+impl GateSeverity {
+    /// The severity as `shacl.gate_severity` names it: `info`, `warning` or `violation`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Violation => "violation",
+        }
+    }
 }
 
 /// SPARQL 1.1 Federated Query: the endpoints `SERVICE` may call, and how long and how much
@@ -233,12 +315,17 @@ pub struct FederationConfig {
     pub max_rows: usize,
 }
 
+/// Default per-request timeout for federated `SERVICE` calls (`federation.timeout`).
+pub const DEFAULT_FEDERATION_TIMEOUT_MS: u64 = 30_000;
+/// Default row cap for one federated `SERVICE` call (`federation.max_rows`).
+pub const DEFAULT_FEDERATION_MAX_ROWS: usize = 1_000_000;
+
 impl Default for FederationConfig {
     fn default() -> Self {
         Self {
             allow: Vec::new(),
-            timeout_ms: 30_000,
-            max_rows: 1_000_000,
+            timeout_ms: DEFAULT_FEDERATION_TIMEOUT_MS,
+            max_rows: DEFAULT_FEDERATION_MAX_ROWS,
         }
     }
 }
@@ -274,6 +361,8 @@ pub const DEFAULT_QUERY_CACHE_BYTES: usize = 64 << 20;
 /// The default shapes graph: the one RDF4J and GraphDB use, so their clients and
 /// documentation apply unchanged.
 pub const DEFAULT_SHAPES_GRAPH: &str = "http://rdf4j.org/schema/rdf4j#SHACLShapeGraph";
+
+pub const DEFAULT_SHACL_REJECT_RESULTS: usize = 10;
 
 impl Default for StoreConfig {
     fn default() -> Self {
@@ -355,7 +444,7 @@ impl StoreConfig {
     pub fn in_memory() -> Self {
         Self {
             mode: StoreMode::InMemory,
-            data_dir: PathBuf::from("./data"),
+            data_dir: PathBuf::from(DEFAULT_DATA_DIR),
             ontology_path: None,
             query_cache_bytes: DEFAULT_QUERY_CACHE_BYTES,
             pinned_queries: Vec::new(),
@@ -372,21 +461,27 @@ impl StoreConfig {
             federation: FederationConfig::default(),
             hide_unnamed_classes: false,
             ql_rewriting: QlRewritingMode::Auto,
+            ql_consistency: QlConsistency::Off,
+            ql_hub_degree: DEFAULT_QL_HUB_DEGREE,
             equality_by_representatives: true,
             equality_compact: false,
             equality_canonical_answers: false,
             equality_early_expansion: false,
             support_sets: DEFAULT_SUPPORT_SETS,
+            max_triple_term_depth: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
             verify_on_open: false,
             map_checkpoints: true,
             checkpoint_after_wal_bytes: DEFAULT_CHECKPOINT_AFTER_WAL_BYTES,
             bulk_load_memory_bytes: 0,
+            compaction_memory_bytes: 0,
             invalid_statements: crate::quarantine::InvalidStatements::Quarantine,
             wal_archive: false,
             wal_damage: nrese_engine::WalDamage::Refuse,
             index_encoding: nrese_engine::IndexEncoding::Fast,
             vocabulary: nrese_engine::VocabularyEncoding::Plain,
+            gates_undecided: crate::UndecidedPolicy::Mark,
             shacl_gate: ShaclGate::Off,
+            shacl_reject_results: Some(DEFAULT_SHACL_REJECT_RESULTS),
             dl: crate::dl::DlConfig::default(),
             replica: false,
         }
@@ -396,46 +491,56 @@ impl StoreConfig {
         Self {
             mode: StoreMode::OnDisk,
             data_dir: data_dir.into(),
-            ontology_path: None,
-            query_cache_bytes: DEFAULT_QUERY_CACHE_BYTES,
-            pinned_queries: Vec::new(),
-            shapes_graph: DEFAULT_SHAPES_GRAPH.to_owned(),
-            union_default_graph: false,
-            geosparql_stated_only: false,
-            search_scope: nrese_sparql::SearchScope::Global,
-            reader_corpus_bytes: nrese_engine::DEFAULT_READER_CORPUS_BYTES,
-            reader_corpus_tuning: nrese_engine::CorpusTuning::DEFAULT,
-            total_query_memory_bytes: 0,
-            process_memory_bytes: ProcessMemory::Default,
-            huge_pages: DEFAULT_HUGE_PAGES,
-            reasoning_release: DEFAULT_REASONING_RELEASE,
-            federation: FederationConfig::default(),
-            hide_unnamed_classes: false,
-            ql_rewriting: QlRewritingMode::Auto,
-            equality_by_representatives: true,
-            equality_compact: false,
-            equality_canonical_answers: false,
-            equality_early_expansion: false,
-            support_sets: DEFAULT_SUPPORT_SETS,
-            verify_on_open: false,
-            map_checkpoints: true,
-            checkpoint_after_wal_bytes: DEFAULT_CHECKPOINT_AFTER_WAL_BYTES,
-            bulk_load_memory_bytes: 0,
-            invalid_statements: crate::quarantine::InvalidStatements::Quarantine,
-            wal_archive: false,
-            wal_damage: nrese_engine::WalDamage::Refuse,
-            index_encoding: nrese_engine::IndexEncoding::Fast,
-            vocabulary: nrese_engine::VocabularyEncoding::Plain,
-            shacl_gate: ShaclGate::Off,
-            dl: crate::dl::DlConfig::default(),
-            replica: false,
+            ..Self::in_memory()
         }
+    }
+
+    /// [`Self::compaction_memory_bytes`] as the engine takes it: `None` for no limit.
+    pub fn compaction_memory(&self) -> Option<u64> {
+        (self.compaction_memory_bytes > 0).then_some(self.compaction_memory_bytes)
     }
 
     #[must_use]
     pub fn with_ontology(mut self, path: impl Into<PathBuf>) -> Self {
         self.ontology_path = Some(path.into());
         self
+    }
+
+    /// Selects the OWL 2 QL consistency setting before the store opens.
+    pub fn with_ql_consistency(mut self, setting: QlConsistency) -> Self {
+        self.ql_consistency = setting;
+        self
+    }
+
+    /// Whether this ruleset uses the assessment here or needs a primary to run it.
+    pub(crate) fn ql_assessment_mode(&self, ruleset: &str) -> QlAssessmentMode {
+        if self.ql_consistency == QlConsistency::Off
+            || crate::ql_consistency::QlAssessment::ruleset(ruleset).is_none()
+        {
+            QlAssessmentMode::Off
+        } else if self.replica {
+            QlAssessmentMode::PrimaryOnly
+        } else {
+            QlAssessmentMode::On
+        }
+    }
+
+    /// The closure's denial rules stay on with the assessment on too: the closure reads an
+    /// annotation property's domain, range and sub-properties, and the assessment, which
+    /// doesn't, would let a declaration in a graph a writer can't read decide its write.
+    pub(crate) fn program(&self, program: RuleProgram) -> RuleProgram {
+        program.with_closure_denials(true)
+    }
+
+    /// The reasoning identity a primary writes to its marker with this configuration.
+    pub fn reasoning_semantics(&self, reasoner: &ReasonerConfig) -> Option<String> {
+        let program = self.program(reasoner.materialised_program()?);
+        let fingerprint = crate::reasoning_state::fingerprint(
+            &program,
+            self.hide_unnamed_classes,
+            self.equality_compact,
+        );
+        Some(program.describe_semantics(fingerprint))
     }
 
     pub fn validate(&self) -> StoreResult<()> {
@@ -451,10 +556,22 @@ impl StoreConfig {
                 "dl.max_candidates and dl.timeout must be above 0; unset is unlimited".to_owned(),
             ));
         }
-        if self.support_sets == 0 {
-            return Err(StoreError::Configuration(
-                "support_sets must be at least 1".to_owned(),
-            ));
+        if self.support_sets < MIN_SUPPORT_SETS {
+            return Err(StoreError::Configuration(format!(
+                "support_sets must be at least {MIN_SUPPORT_SETS}"
+            )));
+        }
+        if self.ql_hub_degree < MIN_QL_HUB_DEGREE {
+            return Err(StoreError::Configuration(format!(
+                "ql_hub_degree must be at least {MIN_QL_HUB_DEGREE}"
+            )));
+        }
+        if self.max_triple_term_depth > nrese_rdf::MAX_TRIPLE_TERM_DEPTH {
+            return Err(StoreError::Configuration(format!(
+                "max_triple_term_depth may only lower the ceiling of {}, not raise it to {}",
+                nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
+                self.max_triple_term_depth
+            )));
         }
         if matches!(self.mode, StoreMode::OnDisk) && self.data_dir.as_os_str().is_empty() {
             return Err(StoreError::Configuration(

@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+READS = ("benches/fast/fast.py", "benches/hosts.toml", "benches/suite/suitekit/*", "rust-toolchain.toml")
+
 spec = importlib.util.spec_from_file_location(
     "fast_timeout_contract", Path(__file__).resolve().parents[2] / "fast" / "fast.py")
 fast = importlib.util.module_from_spec(spec)
@@ -16,8 +18,8 @@ spec.loader.exec_module(fast)
 
 class CaseTimeouts(unittest.TestCase):
     def measure(self, tool, timeout, runtime="docker", **extra):
-        case = dict(name="timeout-contract", data="none", args=[], queries="", metric="load_s",
-                    cap_gb=2, tool=tool, **extra)
+        case = {**dict(name="timeout-contract", data="none", args=[], queries="", metric="load_s",
+                       cap_gb=2, tool=tool), **extra}
         if timeout is not None:
             case["timeout_s"] = timeout
         with tempfile.TemporaryDirectory() as tmp:
@@ -59,6 +61,21 @@ class CaseTimeouts(unittest.TestCase):
         self.assertIn("--setup", calls[0].args[2][-1])
         self.assertNotIn("--setup", calls[1].args[2][-1])
         self.assertNotIn("timeout", calls[-1].kwargs)
+
+    def test_fresh_scratch_empties_the_scratch_before_every_process_and_removes_it_after(self):
+        # Spec (benches/cases/README.md, `fresh_scratch`): a case that loads into a new store in its
+        # scratch (`--store {scratch}/store`) starts each fresh process with an empty scratch, so a
+        # repetition never loads into the store an earlier one filled; the scratch goes once the case
+        # is measured.
+        _, calls = self.measure("perf_lab", 1800, args=["--store", "{scratch}/store"], fresh_scratch=True,
+                                repeat=3)
+        scratch = f"{fast.VOLUME_SCRATCH}/timeout-contract"
+        for call in calls[:3]:
+            shell = call.args[2][-1]
+            self.assertTrue(shell.startswith(f"rm -rf {scratch} && mkdir -p {scratch} && "), shell)
+            self.assertIn(f"'{scratch}/store'", shell)
+        self.assertEqual(len(calls), 4)  # three processes, then the scratch removed
+        self.assertEqual(calls[-1].args[2], ["rm", "-rf", scratch])
 
 
 class Repetitions(unittest.TestCase):
@@ -110,6 +127,68 @@ class FreshProcesses(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
         self.assertEqual(record["result"]["whole_ms"], 22.0)
         self.assertEqual(record["observations"][0]["samples"]["read"], [1.0, 1.0])
+
+    def test_a_tableau_run_keeps_each_file_s_whole_run_as_its_wall_series(self):
+        # Spec (release_gate.COVER, the below-resolution design): the tableau prints each
+        # file's whole_ms, its clock from reading the file to the answer; that is the case's `wall`
+        # series, one sample per file, beside its phases, the cover of a phase below the counter's
+        # step. A file printing no whole_ms adds no sample.
+        lines = iter(["none\tconsistent\tread_ms=0.101 blocking_ms=0.000 whole_ms=0.150\n",
+                      "none\tconsistent\tread_ms=0.100 blocking_ms=0.000 whole_ms=0.152\n",
+                      "none\tconsistent\tread_ms=0.102 blocking_ms=0.000\n"])
+
+        def tableau(*args, **kwargs):
+            return 0, next(lines), "", 1
+
+        case = dict(name="p", data="none", args=[], queries="", metric="whole_ms", cap_gb=2, tool="tableau",
+                    processes=3)
+        with patch.object(fast, "native", side_effect=lambda text: text), \
+                patch.object(fast, "container", side_effect=tableau):
+            record = fast.measure(case, "contract", 1, {}, {}, "none")
+        samples = record["observations"][0]["samples"]
+        self.assertEqual(samples.get("wall"), [0.150, 0.152])
+        self.assertEqual(samples["blocking"], [0.0, 0.0, 0.0])
+
+    def test_a_later_repeat_s_other_answer_fails_the_case_and_is_no_sample(self):
+        # Spec (the case's `check`, a timed run's answer is checked): every row the tableau prints
+        # is checked as the first is. A later repeat that gives up at its limit, or answers
+        # otherwise, while still printing its time, fails the case as a first row would (gave-up;
+        # wrong), and its time is no sample of any series. Either file's rows count (the second
+        # file, `alt`, as `alt.answer` checks it): a completed wrong answer in either is wrong even
+        # beside a stop at a limit, which never hides it; a stop in either, with no wrong answer, is
+        # gave-up. The result's figures are an accepted row's.
+        right = ["none\tconsistent\texpand_ms=0.001 whole_ms=0.150\n",
+                 "none\tconsistent\texpand_ms=0.001 whole_ms=0.152\n"]
+        stop = "none\tgave-up\texpand_ms=0.900 whole_ms=300.000\n"
+        wrong = "none\tinconsistent\texpand_ms=0.900 whole_ms=0.900\n"
+        alt_stop = "alt\tgave-up\texpand_ms=0.900 whole_ms=300.000\n"
+        alt_wrong = "alt\tconsistent\texpand_ms=0.900 whole_ms=0.900\n"
+        main_only, both = {"answer": "consistent"}, {"answer": "consistent", "alt.answer": "inconsistent"}
+        # Each subcase: the later rows, the case's checks, its status, and the checks that fail (each
+        # file's wrong answer shown by its own check).
+        for later, checks, status, failed in (([stop], main_only, "gave-up", []),
+                                              ([wrong], main_only, "wrong", ["answer"]),
+                                              ([stop, wrong], main_only, "wrong", ["answer"]),
+                                              ([stop, alt_wrong], both, "wrong", ["alt.answer"]),
+                                              ([wrong, alt_wrong], both, "wrong", ["answer", "alt.answer"]),
+                                              ([alt_stop], main_only, "gave-up", [])):
+            rows = " then ".join(":".join(line.split("\t")[:2]) for line in later)
+            lines = iter([*right, *later])
+
+            def tableau(*args, **kwargs):
+                return 0, next(lines), "", 1
+
+            case = dict(name="p", data="none", args=[], queries="", metric="whole_ms", cap_gb=2, tool="tableau",
+                        processes=2 + len(later), check=checks)
+            with self.subTest(later=rows), patch.object(fast, "native", side_effect=lambda text: text), \
+                    patch.object(fast, "container", side_effect=tableau):
+                record = fast.measure(case, "contract", 1, {}, {}, "none")
+                self.assertEqual(record["status"], status)
+                self.assertEqual([c["path"] for c in record["checks"] if c["ok"] is False], failed)
+                samples = record["observations"][0]["samples"]
+                self.assertEqual(samples.get("wall"), [0.150, 0.152])
+                self.assertEqual(samples.get("expand"), [0.001, 0.001])
+                self.assertEqual(record["result"].get("expand_ms"), 0.001)
 
 
 class RuntimeTimeouts(unittest.TestCase):

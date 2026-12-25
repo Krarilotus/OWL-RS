@@ -15,7 +15,7 @@
 #                                           every side's runs centred on the same time), on each
 #                                           side's build of layout LAYOUT (GATE_LAYOUTS), copied
 #                                           for the block; orientation and case order from GATE_SEED
-#   release-gate.sh report HARNESS SIDE=REV ...   the timed part's report (the first SIDE the candidate)
+#   release-gate.sh report HARNESS [--round-one FILE] SIDE=REV ...   the timed part's report
 #   release-gate.sh w3c                     the W3C suites with their data required, their counts checked
 #   release-gate.sh guards                  every guard docs/design/performance.md §0 names, run and passed
 #   release-gate.sh pack REV ...            the revisions' verified binaries as one tar (FLEET_OUT/binaries),
@@ -29,7 +29,10 @@
 #                                           runs it
 #   release-gate.sh verdict CAND TIMED_DIR... CHECKS_DIR   every part together, each host's rounds
 #                                           combined, every part bound to CAND's tree, under the
-#                                           policy CAND's tree holds (benches/release-tradeoffs.toml)
+#                                           policy CAND's tree holds (benches/release-tradeoffs.toml), its
+#                                           known open faults named (scripts/lib/known-faults.tsv); with
+#                                           GATE_FULL_CORRECTNESS=1, a cut that claims full correctness,
+#                                           it passes only with that list at CAND, empty
 #   release-gate.sh jobs CAND [OPTIONS]     the fleet jobs of a whole gate (release_gate.py jobs --help)
 #   release-gate.sh clean                   the gate's worktrees and build trees, and what dead invocations
 #                                           of its process space left (binaries and data stay; a live
@@ -81,6 +84,10 @@ GATE_HOST=${GATE_HOST:-${FLEET_HOST:-}}
 anchored() { case $1 in /* | [A-Za-z]:[/\\]*) printf '%s' "$1" ;; *) printf '%s/%s' "$PWD" "$1" ;; esac; }
 GATE=$(anchored "$GATE") GATE_BIN=$(anchored "$GATE_BIN") OUT=$(anchored "$OUT")
 SPARQL_DATA=$(anchored "$SPARQL_DATA") SHARED=$(anchored "$SHARED")
+if [ -n "${FLEET_HOST:-}${GATE_HOST:-}${NRESE_BENCH_PRIVATE:-}${BENCH_INPUTS_GIT:-}${NRESE_BENCH_HOSTS+x}${NRESE_BENCH_FLOORS+x}${NRESE_BENCH_OVERLAY_REV+x}" ]; then
+  GATE_HOST="$GATE_HOST" python3 -I benches/suite/suitekit/hosts.py evidence \
+    "$GATE" "$GATE_BIN" "$OUT" "$OUT/gate.log" "$SPARQL_DATA" "$SHARED" || exit 2
+fi
 mkdir -p "$GATE" "$GATE_BIN" "$OUT"
 # A desktop's file indexer (GNOME's localsearch on the timed host indexes all of $HOME) reads every
 # file the gate writes, during the passes: these directories are excluded from it (Tracker's
@@ -115,10 +122,12 @@ drop_checkout() {
   rm -rf "$1" && git worktree remove --force "$1" 2>/dev/null
   return 0
 }
+report_stage=
 finish() {
   local dir
   cd "$launch" 2>/dev/null || cd /
   for dir in "$RUN"/src-*; do [ ! -d "$dir" ] || drop_checkout "$dir"; done
+  [ -z "$report_stage" ] || rm -rf -- "$report_stage"
   rm -rf "$RUN"
 }
 trap finish EXIT
@@ -261,6 +270,11 @@ NS_SUITE=$CODE/benches/suite
 case ${1:-} in
 build)
   rev=$(git rev-parse "$2") || exit 2
+  # The server names the revision it is built for on /version and in --version (read at compile
+  # time): $rev, as the side's REVISION does. Not in build_identity: $at fixes $rev (it is $rev or
+  # its measurement commit), so one identity's binaries carry one string; a build published before
+  # this line was added is reused as it is and names none.
+  export NRESE_BUILD_REVISION=$rev
   # The commit built and timed for this side: the revision, or its measurement commit, a
   # reviewed commit on it that changes only its perf lab (benches/fast/measurement-sides.toml).
   # Any other is refused; the side's REVISION and pointer stay the revision's.
@@ -324,8 +338,9 @@ build)
   point "$rev" "$bin" 1
   fi
   cp "$bin/BUILD.txt" "$OUT/build-$(short "$rev").txt"
-  # Layouts 2..K: the timed tools linked with their functions in another order (seed L); the
-  # rest copied from layout 1. A linker that isn't LLD refuses the option: the build fails.
+  # Layouts 2..K: the timed tools and the server (a case times it: el-classify-endpoint) linked with
+  # their functions in another order (seed L); the rest copied from layout 1. A linker that isn't
+  # LLD refuses the option: the build fails.
   for L in "${todo[@]}"; do
     [ "$L" -gt 1 ] || continue
     lbin=$(identity_dir "$at" "$L")
@@ -337,15 +352,26 @@ build)
       (cd "$src" && RUSTFLAGS=$(layout_flags "$L") \
          bash scripts/cargo-guarded.sh build --release --locked --quiet -p "$crate" --example "$example") \
         || { log "build of $example, layout $L, failed at $rev"; exit 1; }
-      cp "$CARGO_TARGET_DIR/release/examples/$example" "$lpart/release/examples/"
+      cp "$CARGO_TARGET_DIR/release/examples/$example" "$lpart/release/examples/" \
+        || { log "build $rev, layout $L: $example not copied"; exit 1; }
     done
+    (cd "$src" && RUSTFLAGS=$(layout_flags "$L") bash scripts/cargo-guarded.sh build --release --locked --quiet -p nrese-server) \
+      || { log "build of nrese-server, layout $L, failed at $rev"; exit 1; }
+    cp "$CARGO_TARGET_DIR/release/nrese-server" "$lpart/release/" \
+      || { log "build $rev, layout $L: nrese-server not copied"; exit 1; }
     echo "$L" > "$lpart/LAYOUT"
     lld=$(lld_of "$lpart") || { log "build $rev, layout $L: not linked by the toolchain's LLD"; exit 1; }
     echo "layout $L: the timed tools linked with --shuffle-sections=.text*=$L" >> "$lpart/BUILD.txt"
     (cd "$lpart" && find release -type f | sort | xargs sha256sum > SHA256SUMS)
     { build_identity "$at" "$L"; echo "linker $lld"; } > "$lpart/IDENTITY"
-    cmp -s "$bin/release/examples/perf_lab" "$lpart/release/examples/perf_lab" \
-      && { log "layout $L of $rev is byte-identical to layout 1: the shuffle didn't take"; exit 1; }
+    # Every relinked tool: the perf lab and the server always, the DL examples where the revision has
+    # them (its layout 1 lacks them only then); only cmp's 1 says the files differ: 0 is the same
+    # file, 2 an unreadable or missing one.
+    for tool in examples/perf_lab examples/tableau_consistency examples/context_classify examples/classify nrese-server; do
+      case $tool in examples/perf_lab | nrese-server) ;; *) [ -e "$bin/release/$tool" ] || continue ;; esac
+      cmp -s "$bin/release/$tool" "$lpart/release/$tool"
+      [ $? -eq 1 ] || { log "layout $L of $rev: $tool is not shown to differ from layout 1's"; exit 1; }
+    done
     publish "$lpart" "$lbin" || { log "build $rev, layout $L: $lbin is there but doesn't verify"; exit 1; }
     point "$rev" "$lbin" "$L"
     log "built layout $L of $rev into $lbin"
@@ -495,6 +521,14 @@ block)
   fi
   shift 5
   tree=$(worktree "$harness") || exit 2
+  # The block's watch is its harness's fast.py's, from the timing guard on (quiet-watch.py's WATCH_VERSION
+  # 2): an older harness would time the whole block and only then fail for want of a verdict. Refused before.
+  grep -Eq '^WATCH_VERSION = ([2-9]|[1-9][0-9]+)([[:space:]#]|$)' "$tree/scripts/lib/quiet-watch.py" 2>/dev/null \
+    || { log "block $n: the harness $harness predates the timing guard (its quiet-watch.py's WATCH_VERSION is not 2 or later): use one from 8 Dec 2026 on"; exit 2; }
+  # A timed block runs only on a host in its declared state (fast.py's HOST_DECLARATION): an older harness
+  # would time a host in any state. Refused before.
+  grep -Eq '^HOST_DECLARATION = [1-9]' "$tree/benches/fast/fast.py" 2>/dev/null \
+    || { log "block $n: the harness $harness predates the declared-host check (its fast.py has no HOST_DECLARATION): use one from 14 Dec 2026 on"; exit 2; }
   # Each side: its build of this layout, verified, and what its perf lab can do (CAPABILITIES).
   # A main that is an earlier side's build (a confirmation job's main that is its base) is timed
   # once, as that one (the report treats it so); every other side always runs: an A-B-B-A's A'
@@ -592,43 +626,22 @@ if os.name != "nt":  # a directory is synced on POSIX; Windows can not open one 
   cases=$(planned "$plan") && [ -n "$cases" ] || { log "block $n: the plan $plan can't be read"; exit 2; }
   log "block $n: ${names[*]}, layout $layout, on the cases of $harness, plan $(basename "$plan")"
   attempt() {  # one run of the block, watched; its reports in $OUT/passes, its verdict beside them
-    local copies watcher=""
+    local copies
     # Every side timed from a copy of its build made for this attempt, removed after it (fast.py
     # block_copies(): a cached instance's offset is the block's, not the round's; lks-aa-20). The
     # directory is made here for it alone, and only it is removed, also if fast.py dies.
     mkdir -p "$GATE/instances" && copies=$(mktemp -d "$GATE/instances/block-$n-XXXXXX") || exit 2
     trap 'rm -rf "$copies"; finish' EXIT
-    # The host kept quiet while the block runs (scripts/lib/quiet-watch.py, as the measurement
-    # queue's timed chunks: the job's own other busy work suspended, anything else recorded as
-    # disturbing it); its verdict kept with the block. GATE_QUIET=0: unwatched.
-    if [ "${GATE_QUIET:-1}" != 0 ] && [ -d /proc ]; then
-      # What an earlier block's watcher left suspended (it died) is resumed before this block's
-      # state replaces its record; what can't be settled stops the block, never erased.
-      if [ -f "$GATE/quiet/frozen" ]; then
-        python3 "$tree/scripts/lib/quiet-watch.py" "$GATE/quiet" --resume \
-          || { log "block $n: an earlier watcher's suspensions couldn't be resumed ($GATE/quiet/frozen)"; exit 2; }
-      fi
-      rm -rf "$GATE/quiet" && mkdir -p "$GATE/quiet"
-      export NRESE_QUIET_TOKEN="gate-$n-$$"
-      python3 "$tree/scripts/lib/quiet-watch.py" "$GATE/quiet" $$ "$NRESE_QUIET_TOKEN" &
-      watcher=$!
-    fi
-    (cd "$tree" && py benches/fast/fast.py block --block "$n" --layout "$layout" --cases "$cases" \
-       --out "$OUT/passes" "${sides[@]}" "${opts[@]}" --fresh-copies "$copies") > "$OUT/passes/block-$n.log" 2>&1
+    # fast.py block watches the block (scripts/lib/quiet-watch.py, in $NRESE_QUIET_STATE: the job's
+    # own other busy work suspended, anything else recorded as disturbing it) and writes its verdict
+    # beside the passes, quiet-block-$n.json. GATE_QUIET=0 (passed on): unwatched.
+    (cd "$tree" && NRESE_QUIET_STATE=$GATE/quiet py benches/fast/fast.py block --block "$n" --layout "$layout" \
+       --cases "$cases" --out "$OUT/passes" "${sides[@]}" "${opts[@]}" --fresh-copies "$copies") > "$OUT/passes/block-$n.log" 2>&1
     code=$?
     rm -rf "$copies" && trap finish EXIT
-    if [ -n "$watcher" ]; then
-      kill -TERM "$watcher" 2>/dev/null
-      wait "$watcher"
-      watched=$?
-      cp "$GATE/quiet/watch.log" "$OUT/passes/quiet-block-$n.log" 2>/dev/null
-      cp "$GATE/quiet/verdict.json" "$OUT/passes/quiet-block-$n.json" 2>/dev/null
-      log "block $n: $(tail -1 "$GATE/quiet/watch.log" 2>/dev/null)"
-      # Something the watcher suspended stayed suspended: the block stops, its record kept.
-      [ "$watched" = 0 ] || { log "block $n: the watcher left suspensions ($GATE/quiet/frozen)"; exit 1; }
-    else
-      printf '{"verdict": "unwatched"}\n' > "$OUT/passes/quiet-block-$n.json"
-    fi
+    log "block $n: $(tail -1 "$GATE/quiet/watch.log" 2>/dev/null)"
+    # Something the watcher suspended stayed suspended: the block stops, its record kept.
+    [ ! -f "$GATE/quiet/frozen" ] || { log "block $n: the watcher left suspensions ($GATE/quiet/frozen)"; exit 1; }
     tail -1 "$OUT/passes/block-$n.log"
   }
   verdict() {  # the attempt's recorded verdict (quiet, disturbed, unwatched); empty when none is valid
@@ -658,8 +671,8 @@ print(v if v in ("quiet", "disturbed", "unwatched") else "")' "$OUT/passes/quiet
   }
   # A disturbed block (work not the job's own busy too often, quiet-watch.py) is left out of the
   # statistics, both sides (the disturbance is the host's, not a side's: dropping it is unbiased),
-  # its reports kept aside as disturbed-*; it runs once more. A repeat disturbed again is kept,
-  # and the report says so.
+  # its reports kept aside as disturbed-*; it runs once more. A repeat disturbed again is marked
+  # (repeat) and kept here; the report leaves it out too, and the round reads "disturbed: rerun".
   while :; do
     case $stage in
       start | running)
@@ -691,7 +704,7 @@ p = sys.argv[1]; v = json.load(open(p)); v["repeat"] = True; json.dump(v, open(p
           stage=archiving
           continue
         fi
-        [ "$found" = disturbed ] && log "block $n: its repeat disturbed too: kept, the report lists it"
+        [ "$found" = disturbed ] && log "block $n: its repeat disturbed too: the report leaves it out (disturbed: rerun)"
         set_state "$attempt" accepted
         log "block $n: done (attempt $attempt, $found, fast.py exit ${code:-before})"
         exit 0
@@ -709,8 +722,18 @@ p = sys.argv[1]; v = json.load(open(p)); v["repeat"] = True; json.dump(v, open(p
 report)
   harness=$(git rev-parse "$2") || exit 2
   shift 2
+  args=() candidate= round_one=
+  if [ "${1:-}" = --round-one ]; then
+    round_one=$(cd "$launch" && anchored "${2:?report --round-one needs a file}") || exit 2
+    [ -f "$round_one" ] || { echo "report: no first-round file ($round_one)" >&2; exit 2; }
+    if [ "$round_one" -ef "$OUT/release-gate.json" ] || [ "$round_one" -ef "$OUT/release-gate.md" ]; then
+      echo "report: the first-round input is also a report output ($round_one)" >&2
+      exit 2
+    fi
+    args+=(--round-one "$round_one")
+    shift 2
+  fi
   tree=$(worktree "$harness") || exit 2
-  args=() candidate=
   for spec in "$@"; do
     name=${spec%%=*}
     rev=$(git rev-parse "${spec#*=}") || exit 2
@@ -722,7 +745,10 @@ report)
   # the gate directory holds by now; a confirmation prepares nothing and reads
   # its part's (GATE_PLAN, the part's plan.json and inputs.txt).
   own_plan=$PLAN own_family=$GATE/plan.json own_inputs=$GATE/inputs.txt
-  if [ -z "${GATE_PLAN:-}" ] && [ -f "$OUT/plan.json" ] && [ -f "$OUT/inputs.txt" ]; then
+  if [ -n "$round_one" ]; then
+    first_out=$(dirname "$round_one")
+    own_family=$first_out/plan.json own_inputs=$first_out/inputs.txt
+  elif [ -z "${GATE_PLAN:-}" ] && [ -f "$OUT/plan.json" ] && [ -f "$OUT/inputs.txt" ]; then
     own_plan=$OUT/plan.json own_family=$OUT/plan.json own_inputs=$OUT/inputs.txt
   fi
   for key in not_run elsewhere; do
@@ -734,16 +760,44 @@ report)
   # writing left the earlier PASSED one, which the step and the verdict took for this run's).
   { rm -f "$OUT/release-gate.json" "$OUT/release-gate.md" && [ ! -e "$OUT/release-gate.json" ]; } \
     || { log "report: the earlier report $OUT/release-gate.json can't be removed: no report"; exit 1; }
+  report_out=$OUT
+  if [ -n "$round_one" ]; then
+    report_stage=$(mktemp -d "$OUT/.paired-report-XXXXXX") || exit 2
+    report_out=$report_stage
+  fi
   (cd "$tree" && py benches/fast/release_gate.py report --passes "$OUT/passes" --candidate "$candidate" "${args[@]}" \
      --require "$required" --harness-revision "$harness" --min-blocks "${GATE_MIN_BLOCKS:-2}" --family "$own_family" \
      --inputs "$own_inputs" \
      --context "host=${GATE_HOST:-}" --context "round=${GATE_ROUND:-0}" --context "prefix=${GATE_PREFIX:-}" \
      --context "gate_name=${GATE_NAME:-}" --context "max_gb=$MAX_GB" --context "ram_gb=${GATE_RAM_GB:-$MAX_GB}" \
-     --context "layouts=$LAYOUTS" \
-     --out "$OUT/release-gate.md" --json "$OUT/release-gate.json") > "$OUT/report.log" 2>&1
+     --context "layouts=$LAYOUTS" ${GATE_REVERSED:+--context "reversed=$GATE_REVERSED"} \
+     --out "$report_out/release-gate.md" --json "$report_out/release-gate.json") > "$OUT/report.log" 2>&1
   code=$?
-  log "timed part: $( [ $code -eq 0 ] && echo passed || echo 'not passed') ($OUT/release-gate.md)"
-  # The verdict is the gate's; this step only fails when no report could be written.
+  if [ -n "$round_one" ]; then
+    [ "$code" -eq 0 ] || exit "$code"
+    if ! [ -f "$report_out/release-gate.md" ] ||
+       ! py -c 'import json, sys; sys.exit(json.load(open(sys.argv[1], encoding="utf-8")).get("errors") != [])' \
+            "$report_out/release-gate.json" >> "$OUT/report.log" 2>&1; then
+      log "paired report: incomplete outputs or evidence errors ($OUT/report.log)"
+      exit 1
+    fi
+    # The JSON is the receipt that both files are ready, so it goes last.
+    if ! mv -- "$report_out/release-gate.md" "$OUT/release-gate.md" ||
+       ! mv -- "$report_out/release-gate.json" "$OUT/release-gate.json"; then
+      rm -f "$OUT/release-gate.json" "$OUT/release-gate.md"
+      exit 1
+    fi
+    log "paired report published ($OUT/release-gate.md)"
+  elif [ "$code" -gt 1 ]; then
+    rm -f "$OUT/release-gate.json" "$OUT/release-gate.md"
+    exit "$code"
+  else
+    # Its report's own timing word (release_gate.py round_timing): a round that blocks nothing is undecided.
+    round_word=$(py -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("timing") or "no timing word")' \
+                   "$OUT/release-gate.json" 2>> "$OUT/report.log") || round_word="no report"
+    log "timed part: $round_word ($OUT/release-gate.md)"
+  fi
+  # For an ordinary round, exit 1 with a completed report is a judged result.
   [ -f "$OUT/release-gate.json" ] || exit 1
   ;;
 
@@ -826,7 +880,7 @@ verdict)
   }
   w3c=$(one w3c.json "$1") && guards=$(one guards.json "$1") || exit 2
   py "$CODE/benches/fast/release_gate.py" verdict --checkout "$launch" --candidate "$candidate" "${args[@]}" \
-    --w3c "$w3c" --guards "$guards" --out "$OUT/verdict.md"
+    --w3c "$w3c" --guards "$guards" ${GATE_FULL_CORRECTNESS:+--full-correctness} --out "$OUT/verdict.md"
   ;;
 
 pack)

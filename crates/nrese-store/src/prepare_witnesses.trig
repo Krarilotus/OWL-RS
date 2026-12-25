@@ -1,0 +1,396 @@
+# Witnesses of the prepared-writes replay (prepare_equivalence_tests.rs): each one the first failing
+# step of the seeded test under one NRESE_FUZZ_SEED value (SEED-second: its next one, once the first
+# agrees; SEED-merge: its step that merges individuals which each had a violation; another name: a
+# case written by hand), shrunk to the store before and the edit that keep its verdicts. Graph
+# <urn:witness:NAME:before> holds the store before, :insert and :remove the edit, each in the order
+# it is loaded. The test's parser declares the prefixes ex:, owl:, rdfs: and rdf:.
+
+<urn:witness:700003:before> {
+    ex:C0 owl:disjointWith ex:C3 .
+    ex:C3 owl:equivalentClass ex:C1 .
+    ex:i3 ex:p1 ex:i3 .
+    ex:C0 owl:onProperty ex:p2 .
+    ex:C0 owl:someValuesFrom ex:C1 .
+    ex:i0 ex:p2 ex:i1 .
+    ex:i1 ex:p1 ex:i0 .
+    ex:C1 owl:onProperty ex:p1 .
+    ex:C1 owl:hasValue ex:i3 .
+    ex:i0 rdf:type ex:C1 .
+    ex:p1 rdf:type owl:FunctionalProperty .
+    ex:i1 rdf:type ex:C3 .
+}
+<urn:witness:700003:remove> {
+    ex:C1 owl:hasValue ex:i3 .
+}
+
+<urn:witness:700005:before> {
+    ex:p3 rdf:type owl:InverseFunctionalProperty .
+    ex:p0 rdf:type owl:AsymmetricProperty .
+    ex:i0 ex:p3 ex:i4 .
+    ex:i3 owl:sameAs ex:i5 .
+    ex:C0 owl:onProperty ex:p2 .
+    ex:C0 owl:hasValue ex:i1 .
+    ex:i1 ex:p2 ex:i3 .
+    ex:p3 owl:equivalentProperty ex:p0 .
+    ex:p2 owl:equivalentProperty ex:p0 .
+    ex:i0 ex:p2 ex:i5 .
+    ex:i1 rdf:type ex:C0 .
+}
+<urn:witness:700005:remove> {
+    ex:i3 owl:sameAs ex:i5 .
+}
+
+<urn:witness:700029:before> {
+    ex:i5 ex:p1 ex:i4 .
+    ex:p2 owl:equivalentProperty ex:p0 .
+    ex:p1 rdf:type owl:FunctionalProperty .
+    ex:i4 ex:p2 ex:i2 .
+    ex:p1 rdf:type owl:IrreflexiveProperty .
+    ex:p2 owl:inverseOf ex:p1 .
+    ex:p2 rdf:type owl:TransitiveProperty .
+    ex:p0 owl:inverseOf ex:p0 .
+}
+<urn:witness:700029:remove> {
+    ex:i5 ex:p1 ex:i4 .
+}
+
+<urn:witness:700047:before> {
+    ex:i0 rdf:type ex:C3 .
+    ex:i2 rdf:type ex:C2 .
+    ex:C3 owl:hasValue ex:i5 .
+    ex:C3 owl:onProperty ex:p1 .
+    ex:i5 owl:sameAs ex:i2 .
+    ex:C3 owl:maxCardinality "0"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> .
+}
+<urn:witness:700047:remove> {
+    ex:i5 owl:sameAs ex:i2 .
+}
+
+<urn:witness:700066:before> {
+    ex:i4 rdf:type ex:C0 .
+    ex:i1 ex:p1 ex:i2 .
+    ex:C0 owl:hasValue ex:i2 .
+    ex:p1 rdf:type owl:InverseFunctionalProperty .
+    ex:C0 owl:onProperty ex:p1 .
+    ex:C1 owl:disjointWith ex:C1 .
+    ex:i1 rdf:type ex:C1 .
+}
+<urn:witness:700066:remove> {
+    ex:i1 ex:p1 ex:i2 .
+}
+
+<urn:witness:700076:before> {
+    ex:i5 ex:p1 ex:i3 .
+    ex:i0 owl:sameAs ex:i5 .
+    ex:p0 owl:inverseOf ex:p0 .
+    ex:p1 owl:equivalentProperty ex:p0 .
+    ex:p0 rdf:type owl:AsymmetricProperty .
+}
+<urn:witness:700076:insert> {
+    ex:i3 ex:p1 ex:i0 .
+}
+<urn:witness:700076:remove> {
+    ex:i0 owl:sameAs ex:i5 .
+}
+
+<urn:witness:700083:before> {
+    ex:i3 rdf:type ex:C0 .
+    ex:C1 rdfs:subClassOf ex:C4 .
+    ex:i1 rdf:type ex:C1 .
+    ex:i4 ex:p0 ex:i3 .
+    ex:i4 ex:p0 ex:i1 .
+    ex:C4 owl:complementOf ex:C2 .
+    ex:p2 rdf:type owl:InverseFunctionalProperty .
+    ex:C2 owl:equivalentClass ex:C4 .
+    ex:p2 owl:inverseOf ex:p0 .
+}
+<urn:witness:700083:remove> {
+    ex:p2 owl:inverseOf ex:p0 .
+}
+
+<urn:witness:700094:before> {
+    ex:p0 rdf:type owl:InverseFunctionalProperty .
+    ex:p1 owl:equivalentProperty ex:p2 .
+    ex:p2 owl:equivalentProperty ex:p0 .
+    ex:p1 rdfs:domain ex:C2 .
+    ex:p1 owl:inverseOf ex:p1 .
+    ex:i5 ex:p0 ex:i3 .
+    ex:p2 rdf:type owl:TransitiveProperty .
+    ex:C2 owl:onProperty ex:p0 .
+    ex:C2 owl:maxCardinality "0"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> .
+}
+<urn:witness:700094:remove> {
+    ex:p2 rdf:type owl:TransitiveProperty .
+}
+
+<urn:witness:700102:before> {
+    ex:i1 ex:p3 ex:i4 .
+    ex:i0 ex:p3 ex:i1 .
+    ex:C1 owl:onProperty ex:p2 .
+    ex:C1 owl:maxCardinality "1"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> .
+    ex:i0 owl:differentFrom ex:i0 .
+    ex:p2 rdf:type owl:TransitiveProperty .
+    ex:i0 rdf:type ex:C0 .
+    ex:C0 owl:onProperty ex:p3 .
+    ex:C0 owl:allValuesFrom ex:C1 .
+    ex:p2 owl:inverseOf ex:p3 .
+}
+<urn:witness:700102:remove> {
+    ex:C1 owl:onProperty ex:p2 .
+}
+
+<urn:witness:700122:before> {
+    ex:C3 owl:maxCardinality "0"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> .
+    ex:i5 ex:p0 ex:i5 .
+    ex:p0 owl:inverseOf ex:p1 .
+    ex:i5 rdf:type ex:C3 .
+    ex:i2 owl:sameAs ex:i5 .
+    ex:C3 owl:onProperty ex:p1 .
+    ex:C3 owl:maxCardinality "1"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> .
+    ex:i2 ex:p1 ex:i0 .
+}
+<urn:witness:700122:remove> {
+    ex:i5 ex:p0 ex:i5 .
+}
+
+<urn:witness:700152:before> {
+    ex:p1 rdf:type owl:InverseFunctionalProperty .
+    ex:i2 ex:p1 ex:i2 .
+    ex:p2 rdfs:subPropertyOf ex:p1 .
+    ex:i1 ex:p2 ex:i4 .
+    ex:p1 owl:propertyDisjointWith ex:p2 .
+    ex:i4 ex:p2 ex:i2 .
+}
+<urn:witness:700152:remove> {
+    ex:i4 ex:p2 ex:i2 .
+}
+
+<urn:witness:700158:before> {
+    ex:p1 owl:propertyDisjointWith ex:p3 .
+    ex:C1 owl:maxCardinality "1"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> .
+    ex:i1 ex:p3 ex:i3 .
+    ex:p0 owl:inverseOf ex:p1 .
+    ex:i2 ex:p0 ex:i0 .
+    ex:C1 owl:onProperty ex:p0 .
+    ex:p3 owl:inverseOf ex:p1 .
+    ex:i3 ex:p3 ex:i5 .
+    ex:i3 rdf:type ex:C1 .
+    ex:i0 ex:p1 ex:i5 .
+    ex:p1 rdf:type owl:FunctionalProperty .
+    ex:i2 ex:p1 ex:i1 .
+}
+<urn:witness:700158:insert> {
+    ex:p3 rdfs:subPropertyOf ex:p1 .
+}
+<urn:witness:700158:remove> {
+    ex:i2 ex:p0 ex:i0 .
+}
+
+<urn:witness:700161:before> {
+    ex:C2 rdfs:subClassOf ex:C0 .
+    ex:C0 owl:onProperty ex:p2 .
+    ex:i2 ex:p3 ex:i2 .
+    ex:C3 owl:onProperty ex:p2 .
+    ex:C3 owl:hasValue ex:i4 .
+    ex:i2 rdf:type ex:C3 .
+    ex:p3 rdf:type owl:FunctionalProperty .
+    ex:p1 owl:propertyDisjointWith ex:p2 .
+    ex:i4 rdf:type ex:C2 .
+    ex:C0 owl:onProperty ex:p1 .
+    ex:C0 owl:hasValue ex:i0 .
+    ex:p3 owl:equivalentProperty ex:p2 .
+}
+<urn:witness:700161:remove> {
+    ex:p3 owl:equivalentProperty ex:p2 .
+}
+
+<urn:witness:700173:before> {
+    ex:C2 owl:hasValue ex:i5 .
+    ex:i2 rdf:type ex:C4 .
+    ex:i2 ex:p0 ex:i1 .
+    ex:C0 owl:complementOf ex:C4 .
+    ex:C2 owl:hasValue ex:i2 .
+    ex:i3 rdf:type ex:C2 .
+    ex:C2 owl:onProperty ex:p1 .
+    ex:C2 owl:maxCardinality "1"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> .
+    ex:p0 rdfs:domain ex:C0 .
+}
+<urn:witness:700173:remove> {
+    ex:i3 rdf:type ex:C2 .
+}
+
+<urn:witness:700184:before> {
+    ex:p3 rdf:type owl:TransitiveProperty .
+    ex:p3 rdfs:subPropertyOf ex:p1 .
+    ex:p1 owl:propertyDisjointWith ex:p1 .
+    ex:p3 rdf:type owl:SymmetricProperty .
+    ex:p1 rdf:type owl:FunctionalProperty .
+    ex:i0 ex:p3 ex:i3 .
+}
+<urn:witness:700184:remove> {
+    ex:p3 rdf:type owl:TransitiveProperty .
+}
+
+<urn:witness:700198:before> {
+    ex:p3 rdfs:domain ex:C1 .
+    ex:p0 rdfs:range ex:C0 .
+    ex:i2 ex:p2 ex:i2 .
+    ex:p2 rdf:type owl:FunctionalProperty .
+    ex:C1 owl:disjointWith ex:C0 .
+    ex:p3 rdfs:subPropertyOf ex:p2 .
+    ex:i2 ex:p0 ex:i1 .
+    ex:p0 rdfs:subPropertyOf ex:p3 .
+}
+<urn:witness:700198:insert> {
+    ex:i1 ex:p3 ex:i4 .
+}
+<urn:witness:700198:remove> {
+    ex:p0 rdfs:subPropertyOf ex:p3 .
+}
+
+<urn:witness:700022:before> {
+    ex:p1 owl:propertyDisjointWith ex:p1 .
+    ex:i4 ex:p1 ex:i3 .
+}
+<urn:witness:700022:insert> {
+    ex:i4 owl:sameAs ex:i0 .
+}
+
+<urn:witness:700034:before> {
+    ex:p1 rdfs:subPropertyOf ex:p0 .
+    ex:i3 ex:p1 ex:i1 .
+    ex:p0 owl:propertyDisjointWith ex:p0 .
+}
+<urn:witness:700034:insert> {
+    ex:i2 owl:sameAs ex:i3 .
+}
+
+<urn:witness:700036:before> {
+    ex:i4 rdf:type ex:C2 .
+    ex:C1 owl:complementOf ex:C1 .
+    ex:p3 rdfs:range ex:C3 .
+    ex:C2 owl:equivalentClass ex:C1 .
+}
+<urn:witness:700036:insert> {
+    ex:i4 ex:p3 ex:i4 .
+    ex:p3 rdf:type owl:InverseFunctionalProperty .
+    ex:C3 owl:onProperty ex:p3 .
+    ex:C3 owl:hasValue ex:i5 .
+}
+
+<urn:witness:700050:before> {
+    ex:i5 ex:p1 ex:i5 .
+    ex:C3 owl:complementOf ex:C4 .
+    ex:p1 rdfs:domain ex:C4 .
+    _:l15a rdf:first ex:C4 .
+    _:l15a rdf:rest _:l15b .
+    _:l15b rdf:first ex:C3 .
+    _:l15b rdf:rest rdf:nil .
+    ex:C3 owl:unionOf _:l15a .
+}
+<urn:witness:700050:insert> {
+    ex:i5 owl:sameAs ex:i1 .
+}
+
+<urn:witness:700085:before> {
+    ex:i2 ex:p2 ex:i4 .
+    ex:p2 owl:propertyDisjointWith ex:p2 .
+}
+<urn:witness:700085:insert> {
+    ex:i4 owl:sameAs ex:i5 .
+}
+
+<urn:witness:700131:before> {
+    ex:p3 rdf:type owl:FunctionalProperty .
+    ex:i3 ex:p1 ex:i2 .
+    ex:p1 rdfs:subPropertyOf ex:p3 .
+    ex:p1 rdf:type owl:IrreflexiveProperty .
+    ex:i3 ex:p3 ex:i3 .
+}
+<urn:witness:700131:insert> {
+    ex:i2 ex:p1 ex:i5 .
+}
+
+<urn:witness:700138:before> {
+    ex:i2 rdf:type ex:C4 .
+    ex:C4 owl:equivalentClass ex:C0 .
+    ex:C0 owl:complementOf ex:C4 .
+}
+<urn:witness:700138:insert> {
+    ex:i1 owl:sameAs ex:i2 .
+}
+
+<urn:witness:700166:before> {
+    ex:p1 owl:propertyDisjointWith ex:p1 .
+    ex:i4 ex:p1 ex:i0 .
+}
+<urn:witness:700166:insert> {
+    ex:i3 owl:sameAs ex:i4 .
+}
+
+<urn:witness:700193:before> {
+    ex:i1 ex:p0 ex:i1 .
+    ex:p0 rdf:type owl:AsymmetricProperty .
+}
+<urn:witness:700193:insert> {
+    ex:i0 owl:sameAs ex:i1 .
+}
+
+<urn:witness:700195:before> {
+    ex:C4 owl:disjointWith ex:C2 .
+    ex:i3 ex:p0 ex:i5 .
+    ex:i3 rdf:type ex:C2 .
+    ex:i0 ex:p0 ex:i3 .
+    ex:p1 rdf:type owl:TransitiveProperty .
+    ex:p0 rdfs:range ex:C4 .
+    ex:p1 rdf:type owl:FunctionalProperty .
+}
+<urn:witness:700195:insert> {
+    ex:p3 rdfs:subPropertyOf ex:p1 .
+    ex:p3 owl:equivalentProperty ex:p0 .
+}
+
+<urn:witness:700066-second:before> {
+    ex:p3 rdf:type owl:AsymmetricProperty .
+    ex:i3 ex:p3 ex:i3 .
+    ex:C2 owl:onProperty ex:p3 .
+    ex:p3 rdfs:range ex:C2 .
+}
+<urn:witness:700066-second:insert> {
+    ex:p3 rdf:type owl:FunctionalProperty .
+    ex:C2 owl:hasValue ex:i1 .
+}
+
+<urn:witness:self-disjoint-merge:before> {
+    ex:p owl:propertyDisjointWith ex:p .
+    ex:a ex:p ex:a .
+}
+<urn:witness:self-disjoint-merge:insert> {
+    ex:b ex:p ex:b .
+    ex:a owl:sameAs ex:b .
+}
+
+<urn:witness:700092-merge:before> {
+    ex:C1 rdfs:subClassOf ex:C4 .
+    ex:p0 rdfs:domain ex:C0 .
+    ex:i3 rdf:type ex:C0 .
+    ex:C4 owl:disjointWith ex:C0 .
+    ex:i3 rdf:type ex:C1 .
+    ex:i1 rdf:type ex:C1 .
+    ex:i1 ex:p0 ex:i0 .
+}
+<urn:witness:700092-merge:insert> {
+    ex:i3 owl:sameAs ex:i1 .
+}
+
+<urn:witness:700133-merge:before> {
+    ex:C3 rdfs:subClassOf ex:C0 .
+    ex:C0 owl:complementOf ex:C0 .
+    ex:i1 ex:p2 ex:i5 .
+    ex:i1 rdf:type ex:C3 .
+    ex:C0 owl:onProperty ex:p2 .
+    ex:C0 owl:allValuesFrom ex:C3 .
+}
+<urn:witness:700133-merge:insert> {
+    ex:i5 owl:sameAs ex:i1 .
+}

@@ -29,9 +29,10 @@ use hashbrown::HashMap;
 
 use super::graph::NONE;
 use crate::datatypes::Ranges;
+use nrese_exec::Stop;
 use nrese_owl::{
     Axiom, BodyAtom, Characteristic, Clause, Concept, DataRange, Filler as OwlFiller, HeadAtom,
-    Normalised, ObjProp, Ontology, RangeId, SafeRule, Term, Unsupported, Var,
+    Normalised, ObjProp, Ontology, Poll, RangeId, SafeRule, Term, Unsupported, Var,
 };
 
 /// A dense concept id.
@@ -242,7 +243,18 @@ pub(crate) fn leaves_out(cause: Unsupported) -> bool {
         | Unsupported::UniversalObjectProperty
         | Unsupported::UncountedNegation
         | Unsupported::TooWide
-        | Unsupported::IrregularRoleHierarchy => true,
+        | Unsupported::IrregularRoleHierarchy
+        | Unsupported::RoleAutomatonOutsideRegularClass => true,
+    }
+}
+
+/// A cause the DL engines left out, as their reports name it: the normalisation's own text,
+/// except for an automaton it could not build, named as the engine's (whether the hierarchy
+/// is outside OWL 2 DL is the reader's finding, [`Omissions::irregular_hierarchy`]).
+pub fn left_out_label(cause: Unsupported) -> &'static str {
+    match cause {
+        Unsupported::IrregularRoleHierarchy => "a role automaton the engine could not build",
+        other => other.as_str(),
     }
 }
 
@@ -254,6 +266,9 @@ pub struct Omissions {
     /// Each cause once, in the order first met.
     causes: Vec<Unsupported>,
     fatal: usize,
+    role_regularity: usize,
+    /// Its caller's: why what is found may not hold, names of two kinds read as one.
+    pub joined_kinds: Option<String>,
 }
 
 impl Omissions {
@@ -267,10 +282,35 @@ impl Omissions {
         self.fatal == 0 && self.causes == [cause]
     }
 
+    /// The normalisation's causes that leave answers a lower bound, each once, in the order
+    /// first met.
+    pub fn causes(&self) -> &[Unsupported] {
+        &self.causes
+    }
+
+    /// Whether the reader found the role hierarchy outside OWL 2 DL's global restrictions
+    /// (*Structural Specification* §11.2): its `IrregularPropertyHierarchy` diagnostics.
+    pub fn irregular_hierarchy(&self) -> bool {
+        self.role_regularity > 0
+    }
+
+    /// The EL fallback can cover role automata and literal role regularity omissions.
+    pub fn only_role_automata_and_regularity(&self) -> bool {
+        use Unsupported::{IrregularRoleHierarchy, RoleAutomatonOutsideRegularClass};
+        // EL completion needs no regularity.
+        self.joined_kinds.is_none()
+            && self.fatal == self.role_regularity
+            && (self.role_regularity > 0 || !self.causes.is_empty())
+            && self
+                .causes
+                .iter()
+                .all(|c| matches!(c, IrregularRoleHierarchy | RoleAutomatonOutsideRegularClass))
+    }
+
     /// What is left out, in words: a line per cause, ordered by its text, then the reader's
     /// diagnostics.
     pub fn messages(&self) -> Vec<String> {
-        let reasons: BTreeSet<&str> = self.causes.iter().map(|c| c.as_str()).collect();
+        let reasons: BTreeSet<&str> = self.causes.iter().map(|&c| left_out_label(c)).collect();
         let mut why: Vec<String> = reasons
             .into_iter()
             .map(|reason| format!("axioms left out: {reason}"))
@@ -287,17 +327,43 @@ impl Omissions {
 
 /// The axioms any program of `normalised` leaves out, and why: those the normalisation
 /// reports unsupported where that leaves answers a lower bound (`leaves_out`), and those
-/// the reader couldn't take as OWL 2 DL. Known before any test: with one, no test can show
-/// a class satisfiable or a subsumption absent.
+/// the reader couldn't take as OWL 2 DL, a name of two kinds read as one among them
+/// (`joins_kinds`, whatever its treatment). Known before any test: with one, no test can show
+/// a class satisfiable or a subsumption absent. An undefined datatype isn't one
+/// (`denies_model`): a model that needs its values says so itself (`answer_of`).
 pub fn left_out(ontology: &Ontology, normalised: &Normalised) -> Omissions {
+    left_out_within(ontology, normalised, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`left_out`], each unsupported axiom and diagnostic a unit of `poll`'s.
+pub fn left_out_within(
+    ontology: &Ontology,
+    normalised: &Normalised,
+    poll: &mut Poll<'_>,
+) -> Result<Omissions, Stop> {
     let mut causes = Vec::new();
     for &(_, cause) in &normalised.unsupported {
+        poll.tick(1)?;
         if leaves_out(cause) && !causes.contains(&cause) {
             causes.push(cause);
         }
     }
-    let fatal = ontology.diagnostics.iter().filter(|d| d.is_fatal()).count();
-    Omissions { causes, fatal }
+    let mut fatal = 0;
+    let mut role_regularity = 0;
+    for d in &ontology.diagnostics {
+        poll.tick(1)?;
+        fatal += usize::from(d.denies_model() || d.joins_kinds());
+        role_regularity += usize::from(matches!(
+            d,
+            nrese_owl::Diagnostic::IrregularPropertyHierarchy { .. }
+        ));
+    }
+    Ok(Omissions {
+        causes,
+        fatal,
+        role_regularity,
+        joined_kinds: None,
+    })
 }
 
 impl Program {
@@ -368,32 +434,47 @@ impl Program {
             + maps.iter().sum::<usize>()
     }
 
-    /// The program of `normalised` (the normalisation of `ontology`).
-    pub fn compile(ontology: &Ontology, normalised: &Normalised) -> Self {
+    /// The program of `normalised` (the normalisation of `ontology`), each clause, fact,
+    /// key, individual and plan a unit of `poll`'s
+    /// before it is compiled, and so is the work of each stage before them (the left-out
+    /// causes, the numbers' refutation, the data ranges' copy and evaluation, the named
+    /// individuals): [`nrese_exec::POLL_UNITS`]'s rule. A stop ends it.
+    pub fn compile_within(
+        ontology: &Ontology,
+        normalised: &Normalised,
+        poll: &mut Poll<'_>,
+    ) -> Result<Self, Stop> {
         let mut p = Program {
             simple: true,
             ..Program::default()
         };
-        p.weakened = left_out(ontology, normalised).messages();
-        p.refuted = crate::numbers::refute(ontology).map(|r| r.why);
+        p.weakened = left_out_within(ontology, normalised, poll)?.messages();
+        p.refuted = crate::numbers::refute(ontology, poll)?.map(|r| r.why);
         let facts = &normalised.facts;
-        if normalised.clauses.iter().any(|c| c.flags.datatype)
-            || !facts.data.is_empty()
-            || !facts.not_data.is_empty()
-        {
+        let mut datatype = !facts.data.is_empty() || !facts.not_data.is_empty();
+        for c in &normalised.clauses {
+            if datatype {
+                break;
+            }
+            poll.tick(1)?;
+            datatype = c.flags.datatype;
+        }
+        if datatype {
             p.data = Some(Box::new(DataProgram {
-                ranges: Ranges::new(ontology, normalised),
+                ranges: Ranges::new_within(ontology, normalised, poll)?,
                 ..DataProgram::default()
             }));
         }
         for (index, clause) in normalised.clauses.iter().enumerate() {
+            poll.tick(1)?;
             match p.clause(clause, index as u32) {
                 Ok(ht) => p.clauses.push(ht),
                 Err(why) => p.weakened.push(format!("clause {index} left out: {why}")),
             }
         }
-        p.facts(ontology, normalised);
+        p.facts(ontology, normalised, poll)?;
         for rule in &normalised.rules {
+            poll.tick(1)?;
             match p.key(rule) {
                 Ok(key) => p.keys.push(key),
                 Err(why) => p
@@ -405,21 +486,23 @@ impl Program {
         // too (a key of no property left, `owl:topObjectProperty`'s, makes them one: the
         // small-scope case 1267640, 12 October 2026).
         if !p.keys.is_empty() {
-            for t in ontology.named_individuals() {
+            for t in ontology.named_individuals_within(&|_| true, poll)? {
+                poll.tick(1)?;
                 p.individual(t);
             }
         }
-        p.anonymous = p
-            .individuals
-            .iter()
-            .map(|t| ontology.anonymous.contains(t))
-            .collect();
-        if let Some(data) = &mut p.data {
-            data.ranges.finish();
+        let mut anonymous = Vec::with_capacity(p.individuals.len());
+        for t in &p.individuals {
+            poll.tick(1)?;
+            anonymous.push(ontology.anonymous.contains(t));
         }
-        p.data_roles.resize(p.roles.len(), false);
-        p.plans();
-        p
+        p.anonymous = anonymous;
+        if let Some(data) = &mut p.data {
+            data.ranges.finish_within(poll)?;
+        }
+        grown(&mut p.data_roles, p.roles.len(), poll)?;
+        p.plans(poll)?;
+        Ok(p)
     }
 
     /// A data property's role id.
@@ -875,26 +958,36 @@ impl Program {
         })
     }
 
-    /// The assertions, and the clauses for negative assertions.
-    fn facts(&mut self, ontology: &Ontology, normalised: &Normalised) {
+    /// The assertions, and the clauses for negative assertions, each a unit of `poll`'s.
+    fn facts(
+        &mut self,
+        ontology: &Ontology,
+        normalised: &Normalised,
+        poll: &mut Poll<'_>,
+    ) -> Result<(), Stop> {
         let facts = &normalised.facts;
         for &(c, a, _) in &facts.concepts {
+            poll.tick(1)?;
             let (c, a) = (self.concept(ConceptName::Clause(c)), self.individual(a));
             self.assertions.concepts.push((c, a));
         }
         for &(r, a, b, _) in &facts.roles {
+            poll.tick(1)?;
             let (r, a, b) = (self.role(r), self.individual(a), self.individual(b));
             self.assertions.roles.push((r, a, b));
         }
         for &(a, b, _) in &facts.same {
+            poll.tick(1)?;
             let (a, b) = (self.individual(a), self.individual(b));
             self.assertions.same.push((a, b));
         }
         for &(a, b, _) in &facts.different {
+            poll.tick(1)?;
             let (a, b) = (self.individual(a), self.individual(b));
             self.assertions.different.push((a, b));
         }
         for &(p, a, v, _) in &facts.data {
+            poll.tick(1)?;
             let (role, a) = (self.data_role(p), self.individual(a));
             match self.literal(v) {
                 Ok(l) => self.assertions.data.push((role, a, l)),
@@ -904,6 +997,7 @@ impl Program {
             }
         }
         for &(p, a, v, source) in &facts.not_data {
+            poll.tick(1)?;
             // ¬p(a, v): p(x, w) ∧ O_a(x) → ¬{v}(w).
             let (role, a) = (self.data_role(p), self.individual(a));
             let ga = self.guard(a);
@@ -919,8 +1013,9 @@ impl Program {
                 annotation: NONE,
             });
         }
-        let non_simple = non_simple(ontology);
+        let non_simple = non_simple_within(ontology, poll)?;
         for &(r, a, b, source) in &facts.not_roles {
+            poll.tick(1)?;
             if non_simple.contains(&r) {
                 self.weakened
                     .push("a negative assertion over a non-simple property left out".into());
@@ -942,15 +1037,18 @@ impl Program {
         }
         // Every individual's guard holds at it.
         for i in 0..self.individuals.len() as u32 {
+            poll.tick(1)?;
             if let Some(g) = self.find_concept(ConceptName::Guard(i)) {
                 self.assertions.concepts.push((g, i));
             }
         }
+        Ok(())
     }
 
-    /// The join plans, one per body atom.
-    fn plans(&mut self) {
+    /// The join plans, one per body atom, each clause a unit of `poll`'s.
+    fn plans(&mut self, poll: &mut Poll<'_>) -> Result<(), Stop> {
         for clause in &self.clauses {
+            poll.tick(1)?;
             if !clause.head.is_empty() {
                 continue;
             }
@@ -965,11 +1063,10 @@ impl Program {
                 _ => {}
             }
         }
-        self.by_concept = vec![Vec::new(); self.concepts.len()];
-        self.by_role = vec![Vec::new(); self.roles.len()];
-        self.keyed = vec![Vec::new(); self.roles.len()];
+        self.ensure_tables_within(poll)?;
         self.keyed_by.clear();
         for (index, clause) in self.clauses.iter().enumerate() {
+            poll.tick(1)?;
             if clause.body.is_empty() {
                 self.everywhere.push(index as u32);
                 continue;
@@ -1006,14 +1103,29 @@ impl Program {
                 }
             }
         }
+        Ok(())
     }
 
-    /// The program grows concepts after compiling (a class to test): its plan table too.
-    pub fn ensure_tables(&mut self) {
-        self.by_concept.resize(self.concepts.len(), Vec::new());
-        self.by_role.resize(self.roles.len(), Vec::new());
-        self.keyed.resize(self.roles.len(), Vec::new());
+    /// The program grows concepts after compiling (a class to test): its plan table too,
+    /// each entry a table grows by a unit of `poll`'s.
+    pub fn ensure_tables_within(&mut self, poll: &mut Poll<'_>) -> Result<(), Stop> {
+        let (concepts, roles) = (self.concepts.len(), self.roles.len());
+        grown(&mut self.by_concept, concepts, poll)?;
+        grown(&mut self.by_role, roles, poll)?;
+        grown(&mut self.keyed, roles, poll)
     }
+}
+
+/// `table` at `len` entries, those it gains empty and added a chunk of at most
+/// [`nrese_exec::POLL_UNITS`] at a time, each counted before it is added.
+fn grown<T: Default>(table: &mut Vec<T>, len: usize, poll: &mut Poll<'_>) -> Result<(), Stop> {
+    table.truncate(len);
+    while table.len() < len {
+        let chunk = (len - table.len()).min(nrese_exec::POLL_UNITS as usize);
+        poll.tick(chunk)?;
+        table.extend((0..chunk).map(|_| T::default()));
+    }
+    Ok(())
 }
 
 /// The index of the clause variable `v`, added if new.
@@ -1131,11 +1243,17 @@ fn plan(clause: &HtClause, trigger: usize) -> Vec<Step> {
 /// The non-simple object properties of `ontology`: superproperties of chains and
 /// transitive properties, up the hierarchy (with inverses read as their property).
 pub fn non_simple(ontology: &Ontology) -> BTreeSet<Term> {
+    non_simple_within(ontology, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`non_simple`], each axiom, inclusion and property reached a unit of `poll`'s.
+pub fn non_simple_within(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<BTreeSet<Term>, Stop> {
     let mut subs: Vec<(Term, Term)> = Vec::new();
     // `owl:topObjectProperty` is composite (OWL 2 Structural Specification §11.1): a
     // property above it is universal through the hub's chain.
     let mut seeds: Vec<Term> = ontology.builtin.top_object.into_iter().collect();
     for axiom in &ontology.axioms {
+        poll.tick(1)?;
         match axiom {
             Axiom::SubObjectPropertyOf(chain, sup) if chain.len() > 1 => seeds.push(sup.named()),
             Axiom::SubObjectPropertyOf(chain, sup) => subs.push((chain[0].named(), sup.named())),
@@ -1143,6 +1261,7 @@ pub fn non_simple(ontology: &Ontology) -> BTreeSet<Term> {
             Axiom::EquivalentObjectProperties(ps) => {
                 for a in ps {
                     for b in ps {
+                        poll.tick(1)?;
                         subs.push((a.named(), b.named()));
                     }
                 }
@@ -1154,11 +1273,17 @@ pub fn non_simple(ontology: &Ontology) -> BTreeSet<Term> {
             _ => {}
         }
     }
+    let mut ups: HashMap<Term, Vec<Term>> = HashMap::new();
+    for &(sub, sup) in &subs {
+        poll.tick(1)?;
+        ups.entry(sub).or_default().push(sup);
+    }
     let mut out = BTreeSet::new();
     while let Some(r) = seeds.pop() {
+        poll.tick(1)?;
         if out.insert(r) {
-            seeds.extend(subs.iter().filter(|(s, _)| *s == r).map(|&(_, sup)| sup));
+            seeds.extend(ups.get(&r).into_iter().flatten());
         }
     }
-    out
+    Ok(out)
 }

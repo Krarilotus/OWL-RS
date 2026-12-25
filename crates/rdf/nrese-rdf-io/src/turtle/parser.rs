@@ -14,6 +14,9 @@
 //! - **RDF 1.2** triple terms (`<<( s p o )>>`), reified triples (`<< s p o ~ r >>`) and
 //!   annotations (`s p o ~ r {| … |}`) are terms of the statement's table of triple terms;
 //!   the statement's triples borrow owned copies of them, built once per statement.
+//!   `max_depth` bounds what is written; the term an annotation builds wraps its
+//!   statement's object, a level deeper than that object, and is passed on unchecked (see
+//!   [`crate::RdfParser`]).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -1457,6 +1460,22 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         Ok(depth + 1)
     }
 
+    /// [`Self::deeper`] for a triple term: past the limit, the typed refusal a store gives
+    /// for a term nested too deep ([`RdfSyntaxError::too_deep`]), which a quarantining load
+    /// refuses and never skips.
+    fn deeper_term(&self, depth: usize, at: usize) -> Step<usize> {
+        let limit = self.settings.max_depth;
+        if depth >= limit {
+            let position = self.input.position_at(at);
+            let refused = nrese_rdf::TermTooDeep {
+                depth: limit + 1,
+                limit,
+            };
+            return Err(RdfSyntaxError::too_deep(refused, position..position).into());
+        }
+        Ok(depth + 1)
+    }
+
     /// `verb`: `a` or an IRI.
     fn verb(&mut self) -> Step<Term> {
         let verb = self.take()?;
@@ -1500,7 +1519,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                 return Ok(head);
             }
             Kind::TripleTermOpen => self.within(Kind::TripleTermOpen, |p| {
-                let depth = p.deeper(depth, token.start)?;
+                let depth = p.deeper_term(depth, token.start)?;
                 p.triple_term(depth)
             })?,
             Kind::ReifiedOpen => self.within(Kind::ReifiedOpen, |p| {
@@ -1564,7 +1583,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         let token = self.take()?;
         let object = match token.kind {
             Kind::TripleTermOpen => self.within(Kind::TripleTermOpen, |p| {
-                let depth = p.deeper(depth, token.start)?;
+                let depth = p.deeper_term(depth, token.start)?;
                 p.triple_term(depth)
             })?,
             kind if Self::starts_literal(kind) => self.literal(&token)?,
@@ -1602,7 +1621,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                 p.reified_triple(depth)
             })?,
             Kind::TripleTermOpen => self.within(Kind::TripleTermOpen, |p| {
-                let depth = p.deeper(depth, token.start)?;
+                let depth = p.deeper_term(depth, token.start)?;
                 p.triple_term(depth)
             })?,
             kind if Self::starts_literal(kind) => self.literal(&token)?,

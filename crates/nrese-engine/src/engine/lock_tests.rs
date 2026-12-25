@@ -75,6 +75,7 @@ fn the_fallible_writer_forms_on_a_pool_thread_are_refused_only_while_it_is_held(
                         after: 0,
                         records: 0,
                         last: 0,
+                        terms: None,
                     },
                     &nrese_exec::stop::StopSource::none(),
                 )
@@ -135,7 +136,7 @@ fn a_compaction_on_a_pool_thread_defers_to_a_running_merge() {
     assert_eq!(engine.stats().compactions, 0);
 
     drop(merging);
-    engine.settle();
+    engine.settle().unwrap();
     assert!(
         engine.stats().compactions > 0,
         "the waiting merge ran once the claim ended"

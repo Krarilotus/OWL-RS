@@ -3,7 +3,7 @@
 //! native one's functions, so the differential tests can't catch them.
 
 use nrese_engine::{Engine, EngineConfig};
-use nrese_sparql::{QueryOptions, QueryResults, evaluate_query};
+use nrese_sparql::{QueryOptions, QueryResults, UpdateOptions, apply_update, evaluate_query};
 use nrese_sparql_syntax::SparqlParser;
 
 /// The value of `expression` (its lexical form, or `None` where it is an error and the
@@ -99,4 +99,86 @@ fn a_long_group_reference_is_read_in_one_pass() {
     let expression = format!(r#"REPLACE("x", "(x)", "${digits}")"#);
     let expected = format!("x{}", "1".repeat(299_999));
     assert_eq!(value(&expression), Some(expected));
+}
+
+/// How many of the two resources labelled "word" and "two words" `condition` keeps, a FILTER
+/// over their label `?l`; or the query's error.
+fn labels_kept(condition: &str) -> Result<usize, String> {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    let iri =
+        |local: &str| nrese_rdf::NamedNode::new_unchecked(format!("http://example.org/{local}"));
+    for (subject, label) in [("a", "word"), ("b", "two words")] {
+        let label = nrese_rdf::Literal::new_simple_literal(label);
+        let graph = nrese_rdf::GraphName::DefaultGraph;
+        tx.insert(nrese_rdf::Quad::new(iri(subject), iri("label"), label, graph).as_ref());
+    }
+    tx.commit().unwrap();
+    let text = format!("SELECT ?s {{ ?s <http://example.org/label> ?l FILTER({condition}) }}");
+    let query = SparqlParser::new()
+        .parse_query(&text)
+        .unwrap_or_else(|e| panic!("{e}: {text}"));
+    let snapshot = engine.snapshot();
+    match evaluate_query(&snapshot, &query, &QueryOptions::default()) {
+        Ok(QueryResults::Solutions(solutions)) => {
+            let rows: Result<Vec<_>, _> = solutions.collect();
+            rows.map(|rows| rows.len()).map_err(|e| e.to_string())
+        }
+        Ok(_) => panic!("solutions: {text}"),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Spec: this engine compiles a regular expression up to a limit, and a request that needs a
+/// larger one is refused with an error that names the limit: a valid pattern has an answer,
+/// which is never made up. In a FILTER over a stored and over a computed text, under a
+/// negation, in REPLACE, and in an update.
+#[test]
+fn a_pattern_past_the_size_limit_refuses_the_request_by_name() {
+    let mut wrong = Vec::new();
+    for pattern in [r"^\\w{1,30}$", r"^(\\w{100}){100}$"] {
+        for condition in [
+            format!("REGEX(?l, \"{pattern}\")"),
+            format!("REGEX(CONCAT(?l, ?l), \"{pattern}\")"),
+            format!("!REGEX(?l, \"{pattern}\")"),
+            format!("REPLACE(?l, \"{pattern}\", \"x\") = \"x\""),
+        ] {
+            let got = labels_kept(&condition);
+            if !got.as_ref().is_err_and(|error| error.contains("1 MiB")) {
+                wrong.push(format!("{condition}: {got:?}"));
+            }
+        }
+        let text = format!(
+            "INSERT {{ <urn:a> <urn:p> ?l }} \
+             WHERE {{ VALUES ?l {{ \"word\" }} FILTER REGEX(?l, \"{pattern}\") }}"
+        );
+        let update = SparqlParser::new().parse_update(&text).unwrap();
+        let engine = Engine::new(EngineConfig::default()).unwrap();
+        let mut tx = engine.transaction();
+        let got = apply_update(&mut tx, &update, &UpdateOptions::default());
+        if !got.is_err_and(|error| error.to_string().contains("1 MiB")) {
+            wrong.push(format!("{text}: applied"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §17.4.3.14 and §17.4.3.15: a pattern within the limit is matched
+/// (`fn:matches`) and replaced (`fn:replace`), a counted one too; an invalid one is an
+/// expression error, which a FILTER drops its row for, negated or not (§17.2). "word" is one
+/// word, "two words" isn't.
+#[test]
+fn a_pattern_within_the_size_limit_is_matched_and_an_invalid_one_is_an_error() {
+    for (condition, kept) in [
+        (r#"REGEX(?l, "^\\w{1,20}$")"#, 1),
+        (r#"!REGEX(?l, "^\\w{1,20}$")"#, 1),
+        (r#"REGEX(?l, "^[A-Za-z0-9_]{1,30}$")"#, 1),
+        (r#"REGEX(CONCAT(?l, ""), "^[A-Za-z0-9_]{1,255}$")"#, 1),
+        (r#"REPLACE(?l, "^[A-Za-z0-9_]{1,255}$", "x") = "x""#, 1),
+        (r#"REGEX(?l, "(")"#, 0),
+        (r#"!REGEX(?l, "(")"#, 0),
+        (r#"REPLACE(?l, "(", "x") != "y""#, 0),
+    ] {
+        assert_eq!(labels_kept(condition), Ok(kept), "{condition}");
+    }
 }

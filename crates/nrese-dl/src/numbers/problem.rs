@@ -14,7 +14,8 @@
 //! axioms the reader left out.
 
 use hashbrown::{HashMap, HashSet};
-use nrese_owl::{Axiom, Characteristic, ClassExpr, ExprId, ObjProp, Ontology, Term};
+use nrese_exec::Stop;
+use nrese_owl::{Axiom, Characteristic, ClassExpr, ExprId, ObjProp, Ontology, Poll, Term};
 
 /// A property in a direction: the property and whether it is read inverted, named inverse
 /// pairs folded onto the smaller term.
@@ -108,13 +109,23 @@ impl NumberProblem {
 
 /// `ontology` as a [`NumberProblem`].
 pub fn extract(o: &Ontology) -> NumberProblem {
+    extract_within(o, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`extract`], each diagnostic and axiom a unit of `poll`'s, an equivalence's list as many.
+pub fn extract_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<NumberProblem, Stop> {
     let mut p = NumberProblem::default();
-    if o.diagnostics.iter().any(|d| d.is_fatal()) {
-        p.outside.push((usize::MAX, "axioms the reader left out"));
+    for d in &o.diagnostics {
+        poll.tick(1)?;
+        if d.is_fatal() {
+            p.outside.push((usize::MAX, "axioms the reader left out"));
+            break;
+        }
     }
     // The inverse pairs first: every direction is folded by them. One partner per
     // property: a pair overlapping an earlier one is outside (below).
     for axiom in &o.axioms {
+        poll.tick(1)?;
         if let Axiom::InverseObjectProperties(ObjProp::Named(a), ObjProp::Named(b)) = *axiom
             && a != b
             && !p.inverse.contains_key(&a)
@@ -131,6 +142,7 @@ pub fn extract(o: &Ontology) -> NumberProblem {
         o.builtin.bottom_data,
     ];
     for (i, axiom) in o.axioms.iter().enumerate() {
+        poll.tick(1)?;
         if builtin
             .iter()
             .flatten()
@@ -152,6 +164,7 @@ pub fn extract(o: &Ontology) -> NumberProblem {
                 _ => out(&mut p, "a class expression outside the fragment"),
             },
             Axiom::EquivalentClasses(xs) => {
+                poll.tick(xs.len())?;
                 let es: Option<Vec<Expr>> = xs.iter().map(|&x| p.expr(o, x)).collect();
                 match es {
                     Some(es) => {
@@ -197,7 +210,7 @@ pub fn extract(o: &Ontology) -> NumberProblem {
             _ => out(&mut p, "an axiom kind outside the fragment"),
         }
     }
-    p
+    Ok(p)
 }
 
 /// Whether `axiom` uses the property `t` (the built-in ones are outside the fragment).

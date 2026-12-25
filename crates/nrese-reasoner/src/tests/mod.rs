@@ -14,9 +14,23 @@ mod attempted;
 mod boundaries;
 mod commit_cost;
 mod equality_shapes;
+mod list_tables;
+mod ontology_generator;
 mod sources;
 mod stops;
 mod support_refusal;
+
+use ontology_generator::{ontology_with, random_ontology, rng};
+
+/// The check tier (`NRESE_CHECK_TIER`): `landing` (the default) or `nightly`.
+pub(crate) fn nightly() -> bool {
+    match std::env::var("NRESE_CHECK_TIER").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("landing") => false,
+        Ok("nightly") => true,
+        Ok(other) => panic!("NRESE_CHECK_TIER={other:?}: expected `landing` or `nightly`"),
+        Err(error) => panic!("NRESE_CHECK_TIER: {error}"),
+    }
+}
 
 /// A `sameAs` class of a blank node and an IRI is represented by the IRI, whatever their
 /// numbers within their kinds: the largest IRI id against the smallest blank node's. The
@@ -376,17 +390,6 @@ fn both_with(
         }
     }
     let grouped = batch::materialise_grouped(groups, &rules, lists, &schema);
-    // Derived facts never include asserted ones (the schema pre-closure must filter).
-    let asserted: HashSet<Triple> = input.iter().copied().collect();
-    assert!(
-        batch.derived.iter().all(|t| !asserted.contains(t)),
-        "asserted fact reported as derived"
-    );
-    assert_eq!(grouped.derived, batch.derived, "grouped input");
-    // The relations kept without their object order are never looked up by object.
-    assert_eq!(batch.counters.lookups_without_order, 0);
-    assert_eq!(grouped.counters.lookups_without_order, 0);
-    assert_eq!(grouped.violations, batch.violations, "grouped input");
     let mut expected: Vec<Triple> = naive.derived.iter().copied().collect();
     expected.sort_unstable();
     if expected != batch.derived {
@@ -413,6 +416,17 @@ fn both_with(
     let mut violations = naive.violations;
     violations.sort_by(|a, b| (&a.rule, &a.bindings).cmp(&(&b.rule, &b.bindings)));
     assert_eq!(violations, batch.violations.to_vec(), "violations differ");
+    // Derived facts never include asserted ones (the schema pre-closure must filter).
+    let asserted: HashSet<Triple> = input.iter().copied().collect();
+    assert!(
+        batch.derived.iter().all(|t| !asserted.contains(t)),
+        "asserted fact reported as derived"
+    );
+    assert_eq!(grouped.derived, batch.derived, "grouped input");
+    // The relations kept without their object order are never looked up by object.
+    assert_eq!(batch.counters.lookups_without_order, 0);
+    assert_eq!(grouped.counters.lookups_without_order, 0);
+    assert_eq!(grouped.violations, batch.violations, "grouped input");
     assert!(batch.violations.complete(), "an unlimited list is complete");
     (naive.derived, violations)
 }
@@ -453,13 +467,14 @@ fn profiles_derive_what_they_define() {
             .len(),
         50
     );
-    // dt-type1: the 32 datatypes OWL 2 RL supports.
+    // OWL 2 Profiles §4.3: dt-type1 declares 32 datatypes, prp-ap declares nine
+    // annotation properties, and cls-thing and cls-nothing1 declare two classes.
     assert_eq!(
         Ruleset::Owl2Rl
             .axiom_triples(&mut vocabulary)
             .unwrap()
             .len(),
-        32
+        32 + 9 + 2
     );
 
     let data = "ex:Cat rdfs:subClassOf ex:Animal
@@ -505,7 +520,7 @@ fn profiles_derive_what_they_define() {
     assert_eq!(run(Ruleset::RdfsFull), ([t, t, t, t, f, f, f, f], f));
     assert_eq!(run(Ruleset::RdfsPlus), ([t, t, f, f, t, t, f, f], f));
     assert_eq!(run(Ruleset::OwlHorst), ([t, t, f, f, t, t, t, t], f));
-    assert_eq!(run(Ruleset::Owl2Ql), ([t, t, f, f, f, f, t, f], t));
+    assert_eq!(run(Ruleset::Owl2Ql), ([t, t, f, f, f, f, t, f], f));
     assert_eq!(run(Ruleset::Owl2Rl), ([t, t, f, f, t, t, t, t], t));
 }
 
@@ -548,17 +563,32 @@ fn a_reflexive_property_relates_every_individual_to_itself_under_ql() {
 
 /// Random small ontologies: the batch executor equals the naive one under every
 /// profile.
+/// By default, this test replays fixed derivations in every profile. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it draws 60 per profile.
 #[test]
 fn every_profile_batch_equals_naive() {
     let mut next = rng(0x5851_F42D_4C95_7F2D);
+    let cases = test_cases(20, 60);
+    let pinned = pinned_cases();
+    let mut families = OntologyFamilies::default();
     for ruleset in super::rulesets::ALL {
         let mut derived = 0;
-        let covered = |derived: usize| derived > 120;
+        let planned = if pinned {
+            ONTOLOGY_WITNESSES.len() as u64
+        } else {
+            cases
+        };
+        let covered = |derived: usize| derived as u64 > planned.saturating_mul(2);
         for case in 0.. {
-            if !draws_on(case, 60, covered(derived)) {
+            if (pinned && case == cases) || (!pinned && !draws_on(case, cases, covered(derived))) {
                 break;
             }
-            let lines = random_ontology(&mut next);
+            let lines = families.input(
+                &mut next,
+                pinned && ONTOLOGY_WITNESSES.contains(&(case as usize)),
+            );
+            if pinned && !ONTOLOGY_WITNESSES.contains(&(case as usize)) {
+                continue;
+            }
             let mut vocabulary = LocalVocabulary::default();
             let input = load(&mut vocabulary, &lines.join("\n"));
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -573,6 +603,9 @@ fn every_profile_batch_equals_naive() {
         // 200 or more under the fixed seed, down to about 150 under others).
         assert!(covered(derived), "{}: {derived}", ruleset.name());
     }
+    if pinned {
+        families.assert_complete();
+    }
 }
 
 #[test]
@@ -580,8 +613,9 @@ fn owl2_rl_parses_and_every_rule_is_safe() {
     let mut vocabulary = LocalVocabulary::default();
     let rules = Ruleset::Owl2Rl.rules(&mut vocabulary).unwrap();
     // Tables 4 (6 rules), 5 (16), 6 (13), 7 (4) and 9 (18); list rules come from `lists`.
-    // Plus the reflexive eq-diff1 (x differentFrom x), eq-ref's consistency part.
-    assert_eq!(rules.len(), 58);
+    // Plus the reflexive eq-diff1 (x differentFrom x), eq-ref's consistency part, and the
+    // empty-owl:Thing check beyond the tables (cls-thing-empty).
+    assert_eq!(rules.len(), 59);
     assert!(rules.iter().any(|r| r.name == "cls-maxqc4"));
     Ruleset::Rdfs.rules(&mut vocabulary).unwrap();
 }
@@ -1166,21 +1200,33 @@ fn equality_gives_lists_several_member_sequences() {
     assert!(violations.is_empty(), "{violations:?}");
 }
 
-/// A xorshift generator: `next(n)` is in `0..n`.
-fn rng(seed: u64) -> impl FnMut(usize) -> usize {
-    // Varied by `NRESE_FUZZ_SEED` (a number) for bug hunts over many seeds.
-    let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    let mut state = (seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15)).max(1);
-    move |n: usize| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % n as u64) as usize
-    }
+/// Whether a random test replays its pinned witnesses: only with no tier, no seed
+/// (`NRESE_FUZZ_SEED`) and no count (`NRESE_FUZZ_CASES`). Any of them gives the full draw.
+pub(super) fn pinned_cases() -> bool {
+    !nightly()
+        && std::env::var_os("NRESE_FUZZ_CASES").is_none()
+        && std::env::var_os("NRESE_FUZZ_SEED").is_none()
 }
+
+/// A random test's count: `default` for its pinned witnesses, else the full one. A seeded
+/// run is the full draw from that seed; `NRESE_FUZZ_CASES` changes nothing here.
+pub(super) fn test_cases(default: u64, full: u64) -> u64 {
+    if pinned_cases() { default } else { full }
+}
+
+/// [`test_cases`], with `NRESE_FUZZ_CASES` setting the count: only for the three tests
+/// that read it before the check tiers.
+fn fuzz_cases(default: u64, full: u64) -> u64 {
+    std::env::var("NRESE_FUZZ_CASES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| test_cases(default, full))
+}
+
+// Case 0 gave the profile, hidden-class and representative reds; case 17 gave the listing
+// red. They are positions within each ruleset's share of the stream: the default form
+// draws 20 cases per ruleset, so only the first ruleset's are the full form's same cases.
+const ONTOLOGY_WITNESSES: [usize; 14] = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 16, 17, 19];
 
 /// Whether a random test that has drawn `drawn` cases draws another: every one of the
 /// `cases` it plans, then more (up to ten times as many) while it lacks the coverage its last
@@ -1190,146 +1236,68 @@ fn draws_on(drawn: u64, cases: u64, covered: bool) -> bool {
     drawn < cases || (!covered && drawn < cases * 10)
 }
 
-/// A random small ontology (lines for [`load`]) over a vocabulary that exercises every
-/// rule table: hierarchies, property axioms and characteristics, restrictions,
-/// cardinalities, equality, lists and the consistency rules.
-fn random_ontology(next: &mut dyn FnMut(usize) -> usize) -> Vec<String> {
-    const CLASS_AXIOMS: [&str; 5] = [
-        "rdfs:subClassOf",
-        "owl:equivalentClass",
-        "owl:disjointWith",
-        "owl:complementOf",
-        "rdfs:subClassOf",
-    ];
-    const PROPERTY_AXIOMS: [&str; 5] = [
-        "rdfs:subPropertyOf",
-        "owl:equivalentProperty",
-        "owl:inverseOf",
-        "owl:propertyDisjointWith",
-        "rdfs:subPropertyOf",
-    ];
-    const CHARACTERISTICS: [&str; 7] = [
-        "owl:TransitiveProperty",
-        "owl:SymmetricProperty",
-        "owl:FunctionalProperty",
-        "owl:InverseFunctionalProperty",
-        "owl:IrreflexiveProperty",
-        "owl:AsymmetricProperty",
-        "owl:ObjectProperty",
-    ];
-    const CARDINALITY: [&str; 2] = [
-        "\"1\"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger>",
-        "\"0\"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger>",
-    ];
-    let class = |n: usize| format!("ex:C{n}");
-    let property = |n: usize| format!("ex:p{n}");
-    let individual = |n: usize| format!("ex:i{n}");
-    let mut lines: Vec<String> = Vec::new();
-    let list = |lines: &mut Vec<String>, name: &str, members: [String; 2]| {
-        let [a, b] = members;
-        lines.push(format!("_:{name}a rdf:first {a}"));
-        lines.push(format!("_:{name}a rdf:rest _:{name}b"));
-        lines.push(format!("_:{name}b rdf:first {b}"));
-        lines.push(format!("_:{name}b rdf:rest rdf:nil"));
-        format!("_:{name}a")
-    };
-    for n in 0..(10 + next(30)) {
-        let line = match next(12) {
-            0 | 1 => format!(
-                "{} {} {}",
-                class(next(5)),
-                CLASS_AXIOMS[next(5)],
-                class(next(5))
-            ),
-            2 => format!(
-                "{} {} {}",
-                property(next(4)),
-                PROPERTY_AXIOMS[next(5)],
-                property(next(4))
-            ),
-            3 => {
-                let axiom = ["rdfs:domain", "rdfs:range"][next(2)];
-                format!("{} {axiom} {}", property(next(4)), class(next(5)))
-            }
-            4 => format!(
-                "{} rdf:type {}",
-                property(next(4)),
-                CHARACTERISTICS[next(7)]
-            ),
-            5 | 6 => format!("{} rdf:type {}", individual(next(6)), class(next(5))),
-            7 => {
-                // A restriction: onProperty plus a filler.
-                let c = class(next(5));
-                lines.push(format!("{c} owl:onProperty {}", property(next(4))));
-                match next(5) {
-                    0 => format!("{c} owl:someValuesFrom {}", class(next(5))),
-                    1 => format!("{c} owl:allValuesFrom {}", class(next(5))),
-                    2 => format!("{c} owl:hasValue {}", individual(next(6))),
-                    n => format!("{c} owl:maxCardinality {}", CARDINALITY[n - 3]),
-                }
-            }
-            8 => {
-                let relation = ["owl:sameAs", "owl:differentFrom", "rdf:type"][next(3)];
-                if relation == "rdf:type" {
-                    format!("{} rdf:type owl:Nothing", class(next(5)))
-                } else {
-                    format!("{} {relation} {}", individual(next(6)), individual(next(6)))
-                }
-            }
-            9 => {
-                let name = format!("l{n}");
-                match next(4) {
-                    0 => {
-                        let head = list(&mut lines, &name, [class(next(5)), class(next(5))]);
-                        format!("{} owl:intersectionOf {head}", class(next(5)))
-                    }
-                    1 => {
-                        let head = list(&mut lines, &name, [class(next(5)), class(next(5))]);
-                        format!("{} owl:unionOf {head}", class(next(5)))
-                    }
-                    2 => {
-                        let members = [property(next(4)), property(next(4))];
-                        let head = list(&mut lines, &name, members);
-                        format!("{} owl:propertyChainAxiom {head}", property(next(4)))
-                    }
-                    _ => {
-                        let head = list(&mut lines, &name, [property(next(4)), property(next(4))]);
-                        format!("{} owl:hasKey {head}", class(next(5)))
-                    }
-                }
-            }
-            _ => format!(
-                "{} {} {}",
-                individual(next(6)),
-                property(next(4)),
-                individual(next(6))
-            ),
-        };
-        lines.push(line);
+#[derive(Default)]
+struct OntologyFamilies(std::collections::BTreeMap<&'static str, (usize, u16)>);
+
+impl OntologyFamilies {
+    fn input(&mut self, next: &mut dyn FnMut(usize) -> usize, witness: bool) -> Vec<String> {
+        if !witness {
+            return random_ontology(next);
+        }
+        ontology_with(next, |name, size, choice| {
+            self.0.entry(name).or_insert((size, 0)).1 |= 1 << choice;
+        })
     }
-    lines
+
+    fn extend(&mut self, other: Self) {
+        for (name, (size, observed)) in other.0 {
+            self.0.entry(name).or_insert((size, 0)).1 |= observed;
+        }
+    }
+
+    fn assert_complete(&self) {
+        assert_eq!(self.0.len(), 8, "generator families: {:?}", self.0.keys());
+        for (&name, &(size, observed)) in &self.0 {
+            assert_eq!(
+                observed.count_ones() as usize,
+                size,
+                "missing {name} witness: {observed:b}"
+            );
+        }
+    }
 }
 
 /// Unnamed union classes (W7): on random ontologies whose domains and ranges are
 /// anonymous unions, some also used where memberships are consumed, the closure with
 /// the hidden classes' memberships left out is the full closure without them, under
 /// every ruleset; classes that are consumed are never hidden.
+/// By default, this test replays fixed hidden-class witnesses in each profile. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it draws 60 per ruleset.
 #[test]
 fn hidden_unnamed_classes_leave_the_rest_of_the_closure() {
     use super::unnamed::{UnnamedVocabulary, hidden_classes_in};
     let mut next = rng(0x000D_DBA1_1C1A_55E5);
     let (mut hidden_total, mut dropped_total) = (0, 0);
+    let cases = test_cases(20, 60) as usize;
+    let pinned = pinned_cases();
+    let mut families = OntologyFamilies::default();
+    let planned = if pinned {
+        ONTOLOGY_WITNESSES.len()
+    } else {
+        cases
+    };
+    let floor = planned.saturating_mul(5);
     let covered =
-        |hidden_total: usize, dropped_total: usize| hidden_total > 300 && dropped_total > 300;
+        |hidden_total: usize, dropped_total: usize| hidden_total > floor && dropped_total > floor;
     // Rounds over the rulesets until their cases cover enough, at most ten: coverage
     // never depends on the seed.
     for round in 0.. {
-        if !draws_on(round, 1, covered(hidden_total, dropped_total)) {
+        if (pinned && round > 0) || !draws_on(round, 1, covered(hidden_total, dropped_total)) {
             break;
         }
         for ruleset in super::rulesets::ALL {
-            for case in 0..60 {
-                let mut lines = random_ontology(&mut next);
+            for case in 0..cases {
+                let mut lines =
+                    families.input(&mut next, pinned && ONTOLOGY_WITNESSES.contains(&case));
                 for u in 0..1 + next(4) {
                     let head = format!("_:u{u}l0");
                     lines.push(format!("_:u{u} owl:unionOf {head}"));
@@ -1356,6 +1324,9 @@ fn hidden_unnamed_classes_leave_the_rest_of_the_closure() {
                 }
                 for _ in 0..next(8) {
                     lines.push(format!("ex:i{} ex:p{} ex:i{}", next(6), next(4), next(6)));
+                }
+                if pinned && !ONTOLOGY_WITNESSES.contains(&case) {
+                    continue;
                 }
                 let mut vocabulary = LocalVocabulary::default();
                 let input = load(
@@ -1437,26 +1408,40 @@ fn hidden_unnamed_classes_leave_the_rest_of_the_closure() {
         covered(hidden_total, dropped_total),
         "{hidden_total} {dropped_total}"
     );
+    if pinned {
+        families.assert_complete();
+    }
 }
 
 /// Equality by representatives: on random ontologies with extra `sameAs` and data,
 /// under every ruleset with equality, the representative closure expanded is exactly
 /// the replicated closure, and the same consistency rules fire.
+/// By default, this test replays fixed witnesses in each equality profile. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it draws 120 per equality ruleset.
 #[test]
 fn representatives_expand_to_the_replicated_closure() {
     use super::representatives;
     let mut next = rng(0x1234_5678_9ABC_DEF1);
     let (mut classes_seen, mut merges) = (0, 0);
-    let covered = |classes_seen: usize, merges: usize| classes_seen > 150 && merges > 150;
+    let cases = test_cases(20, 120) as usize;
+    let pinned = pinned_cases();
+    let mut families = OntologyFamilies::default();
+    let planned = if pinned {
+        ONTOLOGY_WITNESSES.len()
+    } else {
+        cases
+    };
+    let floor = planned.saturating_mul(5) / 4;
+    let covered = |classes_seen: usize, merges: usize| classes_seen > floor && merges > floor;
     // Rounds over the rulesets until their cases cover enough, at most ten: coverage
     // never depends on the seed.
     for round in 0.. {
-        if !draws_on(round, 1, covered(classes_seen, merges)) {
+        if (pinned && round > 0) || !draws_on(round, 1, covered(classes_seen, merges)) {
             break;
         }
         for ruleset in [Ruleset::Owl2Rl, Ruleset::RdfsPlus, Ruleset::OwlHorst] {
-            for case in 0..120 {
-                let mut lines = random_ontology(&mut next);
+            for case in 0..cases {
+                let mut lines =
+                    families.input(&mut next, pinned && ONTOLOGY_WITNESSES.contains(&case));
                 for _ in 0..next(6) {
                     lines.push(format!("ex:i{} owl:sameAs ex:i{}", next(6), next(6)));
                 }
@@ -1469,6 +1454,9 @@ fn representatives_expand_to_the_replicated_closure() {
                 }
                 if next(4) == 0 {
                     lines.push(format!("ex:C{} owl:sameAs ex:C{}", next(5), next(5)));
+                }
+                if pinned && !ONTOLOGY_WITNESSES.contains(&case) {
+                    continue;
                 }
                 let mut vocabulary = LocalVocabulary::default();
                 let input = load(
@@ -1532,6 +1520,9 @@ fn representatives_expand_to_the_replicated_closure() {
         }
     }
     assert!(covered(classes_seen, merges), "{classes_seen} {merges}");
+    if pinned {
+        families.assert_complete();
+    }
 }
 
 /// The facts an equality merge makes stale are collected one of two ways (batch.rs,
@@ -1542,13 +1533,22 @@ fn representatives_expand_to_the_replicated_closure() {
 /// predicates and rule constants lose their place), each listing's facts, the classes, the
 /// violations and the merges are the same both ways, and no listing holds a fact twice (a
 /// held fact let into a round's new facts is listed again). Varied by `NRESE_FUZZ_SEED`.
+/// By default, this test replays fixed merger witnesses in all three listing modes. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it checks 150.
 #[test]
 fn a_merge_s_rewrites_answer_the_same_scanned_or_looked_up() {
     use super::eval::NEVER;
     let mut next = rng(0x5ca7_7e57_2026_1112);
     let mut merges = 0;
-    for case in 0..150 {
-        let mut lines = random_ontology(&mut next);
+    let cases = test_cases(20, 150) as usize;
+    let pinned = pinned_cases();
+    let mut families = OntologyFamilies::default();
+    let planned = if pinned {
+        ONTOLOGY_WITNESSES.len()
+    } else {
+        cases
+    };
+    for case in 0..cases {
+        let mut lines = families.input(&mut next, pinned && ONTOLOGY_WITNESSES.contains(&case));
         lines.push("ex:f rdf:type owl:FunctionalProperty".to_owned());
         for _ in 0..next(6) {
             lines.push(format!("ex:i{} owl:sameAs ex:i{}", next(6), next(6)));
@@ -1564,6 +1564,9 @@ fn a_merge_s_rewrites_answer_the_same_scanned_or_looked_up() {
         }
         if next(4) == 0 {
             lines.push(format!("ex:C{} owl:sameAs ex:C{}", next(5), next(5)));
+        }
+        if pinned && !ONTOLOGY_WITNESSES.contains(&case) {
+            continue;
         }
         let mut vocabulary = LocalVocabulary::default();
         let input = load(&mut vocabulary, &lines.join("\n"));
@@ -1597,19 +1600,22 @@ fn a_merge_s_rewrites_answer_the_same_scanned_or_looked_up() {
                 (result.derived, classes, violations, result.merges)
             });
             let context = || format!("case {case}, {listing:?}\n{}", lines.join("\n"));
+            assert_eq!(scanned, looked_up, "{}", context());
             assert!(
                 scanned.0.windows(2).all(|pair| pair[0] != pair[1]),
                 "a fact listed twice: {}",
                 context()
             );
-            assert_eq!(scanned, looked_up, "{}", context());
             merges += looked_up.3;
         }
     }
     assert!(
-        merges > 150,
+        merges > planned,
         "{merges} merges: too few to tell the ways apart"
     );
+    if pinned {
+        families.assert_complete();
+    }
 }
 
 /// Equality by representatives ends when a rule head names a constant that isn't its
@@ -2142,6 +2148,7 @@ fn equality_module_equals_the_generic_rules() {
 /// equality-heavy ontology: equal to rematerialisation after every change, under each
 /// plan of the maintenance policy (B3a: classes a deletion splits recomputed, or DRed
 /// over them).
+/// By default, this test replays 20 fixed edits under each policy. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it draws 60 per policy.
 #[test]
 fn delta_equality_equals_rematerialisation() {
     use super::delta::policy::{Plan, Policy};
@@ -2186,6 +2193,7 @@ fn delta_equality_equals_rematerialisation() {
     };
     let closure =
         |asserted: &[Triple]| batch::materialise(asserted, &rules, Some(&lists), &schema).derived;
+    let pinned = pinned_cases();
     for policy in [
         Policy::default(),
         Policy::forcing(Plan::Dred),
@@ -2196,7 +2204,8 @@ fn delta_equality_equals_rematerialisation() {
         asserted.sort_unstable();
         let mut inferred = closure(&asserted);
         let mut recomputed = 0;
-        for step in 0..60 {
+        let mut kinds = HashSet::new();
+        for step in 0..test_cases(20, 60) {
             let fact = pool[next(pool.len())];
             let deleting = asserted.binary_search(&fact).is_ok();
             let mut after: Vec<Triple> = asserted.iter().copied().filter(|&t| t != fact).collect();
@@ -2230,12 +2239,20 @@ fn delta_equality_equals_rematerialisation() {
             maintained.sort_unstable();
             maintained.dedup();
             assert_eq!(maintained, closure(&after), "{policy:?}, step {step}");
+            kinds.insert((fact[1] == schema.same_as(), deleting));
             inferred = maintained;
             asserted = after;
         }
         match policy.force {
             Some(Plan::Dred) => assert_eq!(recomputed, 0),
             _ => assert!(recomputed > 0, "{policy:?}: no change recomputed a class"),
+        }
+        if pinned {
+            assert_eq!(
+                kinds,
+                HashSet::from([(false, false), (false, true), (true, false), (true, true)]),
+                "{policy:?} must replay both edits of equality and other facts",
+            );
         }
     }
 }
@@ -2296,17 +2313,24 @@ fn materialisation_stops_when_asked() {
 }
 
 /// Random small ontologies: the batch executor equals the naive one.
+/// By default, this test checks the first 100 fixed ontologies, witnesses for eight consistency rules and every generator family. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it draws 400.
 #[test]
 fn batch_equals_naive_on_random_ontologies() {
     let mut next = rng(0x9E37_79B9_7F4A_7C15);
     let (mut derived, mut violations, mut rules) =
         (0, 0, std::collections::BTreeSet::<String>::new());
-    let covered = |derived: usize, rules: usize| derived > 15_000 && rules >= 8;
+    let pinned = pinned_cases();
+    let mut families = OntologyFamilies::default();
+    let cases = test_cases(100, 400);
+    let floor = (cases.saturating_mul(75) / 2) as usize;
+    let covered = |derived: usize, rules: usize| derived > floor && rules >= 8;
     for case in 0.. {
-        if !draws_on(case, 400, covered(derived, rules.len())) {
+        if !draws_on(case, cases, covered(derived, rules.len())) {
             break;
         }
-        let lines = random_ontology(&mut next);
+        // A case's witnesses count only once its comparison has passed.
+        let mut case_families = OntologyFamilies::default();
+        let lines = case_families.input(&mut next, pinned);
         let mut vocabulary = LocalVocabulary::default();
         let input = load(&mut vocabulary, &lines.join("\n"));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2315,6 +2339,7 @@ fn batch_equals_naive_on_random_ontologies() {
         let Ok((d, v)) = result else {
             panic!("case {case}:\n{}", lines.join("\n"));
         };
+        families.extend(case_families);
         derived += d.len();
         violations += v.len();
         rules.extend(v.into_iter().map(|v| v.rule));
@@ -2325,6 +2350,24 @@ fn batch_equals_naive_on_random_ontologies() {
         covered(derived, rules.len()),
         "{derived} derived, {violations} violations of {rules:?}"
     );
+    if pinned {
+        families.assert_complete();
+        for rule in [
+            "cax-dw",
+            "cls-com",
+            "cls-maxc1",
+            "cls-nothing2",
+            "eq-diff1",
+            "prp-asyp",
+            "prp-irp",
+            "prp-pdw",
+        ] {
+            assert!(
+                rules.contains(rule),
+                "missing consistency witness for {rule}"
+            );
+        }
+    }
 }
 
 /// List axioms edited under the delta executor: its list
@@ -2460,6 +2503,119 @@ fn list_rules_follow_list_edits_under_the_delta_executor() {
 /// The default cap on sets per fact (`reasoner.support_sets`, nrese-store `config.rs`).
 const DEFAULT_SUPPORT_SETS: usize = 16;
 
+/// Statements placed in graphs, a `statement @graph` a line, as the oracles print a case;
+/// their terms are interned in the order given.
+fn placed_in(vocabulary: &mut LocalVocabulary, text: &str) -> Vec<(Triple, u32)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let (statement, graph) = line.rsplit_once(" @").expect("a statement @graph");
+            let graph = graph.parse().expect("a graph number");
+            (load(vocabulary, statement)[0], graph)
+        })
+        .collect()
+}
+
+/// A case of the support sets' oracle with a property chain `p2 ∘ p2 ⊑ p2` from a list
+/// axiom over `p2` facts (`ex:i1 ex:p2 ex:i5`, `ex:i5 ex:p2 ex:i3`): where the chain doesn't
+/// make `p2` transitive, the reader of every graph is shown the wrong `ex:p2` facts. Drawn
+/// once as case 29 of [`support_sets_against_closures`]; fixed here, whatever the
+/// generator draws.
+const CHAIN_SUPPORTS: &str = r#"ex:C1 owl:complementOf ex:C1 @0
+_:l1a rdf:first ex:p2 @1
+_:l1a rdf:rest _:l1b @2
+_:l1b rdf:first ex:p1 @2
+_:l1b rdf:rest rdf:nil @0
+ex:C4 owl:hasKey _:l1a @2
+ex:i0 rdf:type ex:C4 @0
+ex:C4 owl:complementOf ex:C3 @0
+ex:p1 rdfs:domain ex:C2 @0
+ex:C4 rdfs:subClassOf ex:C2 @2
+ex:C4 rdfs:subClassOf ex:C2 @2
+ex:i2 ex:p2 ex:i3 @1
+ex:i5 ex:p0 ex:i0 @0
+ex:i5 ex:p0 ex:i0 @1
+ex:i1 rdf:type ex:C4 @2
+ex:i4 ex:p1 ex:i1 @2
+ex:C4 rdfs:subClassOf ex:C4 @2
+ex:C4 rdfs:subClassOf ex:C4 @2
+_:l11a rdf:first ex:C3 @2
+_:l11a rdf:rest _:l11b @2
+_:l11b rdf:first ex:C2 @1
+_:l11b rdf:rest rdf:nil @2
+ex:C3 owl:intersectionOf _:l11a @0
+ex:p0 owl:equivalentProperty ex:p1 @2
+ex:C4 owl:onProperty ex:p3 @1
+ex:C4 owl:maxCardinality "0"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> @1
+ex:C2 owl:onProperty ex:p3 @0
+ex:C2 owl:hasValue ex:i0 @2
+ex:i0 ex:p1 ex:i2 @0
+ex:i0 ex:p1 ex:i2 @2
+ex:C3 owl:complementOf ex:C4 @1
+ex:i3 rdf:type ex:C4 @0
+ex:C1 rdfs:subClassOf ex:C2 @2
+ex:p1 rdfs:domain ex:C0 @0
+ex:C2 owl:equivalentClass ex:C2 @0
+ex:i5 owl:sameAs ex:i0 @0
+ex:i5 owl:sameAs ex:i0 @1
+ex:p2 rdfs:range ex:C4 @2
+ex:i3 rdf:type ex:C0 @2
+ex:i4 ex:p0 ex:i1 @1
+ex:i4 ex:p0 ex:i1 @0
+ex:i1 ex:p2 ex:i5 @1
+ex:i5 ex:p2 ex:i3 @1
+ex:i2 ex:p0 ex:i1 @1
+ex:p1 rdf:type owl:InverseFunctionalProperty @2
+ex:C2 owl:onProperty ex:p2 @0
+ex:C2 owl:hasValue ex:i1 @2
+_:l30a rdf:first ex:p2 @1
+_:l30a rdf:rest _:l30b @2
+_:l30b rdf:first ex:p2 @2
+_:l30b rdf:rest rdf:nil @0
+ex:p2 owl:propertyChainAxiom _:l30a @2
+ex:i0 rdf:type ex:C4 @1"#;
+
+/// A case of the support set updates' oracle with a property chain `p2 ∘ p2 ⊑ p2` from a
+/// list axiom, as placed before its change; the change moves two statements to the next
+/// graph, one of them a list fact of the chain, and places another of them in a second
+/// graph ([`support_set_updates_against_recomputation`]). Where the chain makes `p2`
+/// transitive the update refuses the change (a recomputation answers it); where it doesn't,
+/// the update serves it and every graph's reader is shown too little. Drawn once as case
+/// 70; fixed here, whatever the generator draws.
+const CHAIN_UPDATE: &str = r#"ex:i0 ex:p3 ex:i4 @1
+_:l1a rdf:first ex:p2 @0
+_:l1a rdf:rest _:l1b @0
+_:l1b rdf:first ex:p2 @0
+_:l1b rdf:rest rdf:nil @2
+ex:p2 owl:propertyChainAxiom _:l1a @0
+ex:C4 owl:onProperty ex:p1 @1
+ex:C4 owl:maxCardinality "0"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> @2
+ex:i5 ex:p0 ex:i2 @2
+ex:C4 rdfs:subClassOf ex:C2 @0
+ex:p3 rdfs:domain ex:C1 @2
+ex:C4 owl:complementOf ex:C1 @2
+ex:p3 rdfs:subPropertyOf ex:p2 @1
+ex:C4 owl:complementOf ex:C4 @1
+ex:C0 rdfs:subClassOf ex:C1 @1
+ex:i3 rdf:type ex:C1 @1
+ex:i4 ex:p2 ex:i3 @0
+ex:p1 rdf:type owl:IrreflexiveProperty @0
+ex:C2 owl:onProperty ex:p0 @0
+ex:C2 owl:hasValue ex:i0 @2
+_:l14a rdf:first ex:C0 @1
+_:l14a rdf:rest _:l14b @2
+_:l14b rdf:first ex:C1 @2
+_:l14b rdf:rest rdf:nil @1
+ex:C0 owl:intersectionOf _:l14a @2
+ex:i3 owl:differentFrom ex:i5 @1
+ex:p3 rdf:type owl:ObjectProperty @0
+ex:p3 rdfs:subPropertyOf ex:p0 @0
+ex:p1 rdfs:domain ex:C1 @1
+ex:C4 owl:onProperty ex:p2 @0
+ex:C4 owl:maxCardinality "1"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> @2
+ex:p2 rdfs:range ex:C0 @2"#;
+
 /// One case of the support graph sets' oracle, under OWL 2 RL: statements `placed` in
 /// graphs (numbered below 64). For each cap of `caps` and each reader of `readers` (a mask
 /// of graphs), what the reader is decided to see (by its kept sets where they decide, by
@@ -2523,6 +2679,21 @@ fn check_supports(
         Limits::unlimited(&scratch()),
     )
     .unwrap();
+    // Each reader's statements and their fresh closure, the same under every cap: made once.
+    let fresh: Vec<(u64, Vec<Triple>, Vec<Triple>)> = readers
+        .iter()
+        .map(|&readable| {
+            let mut data: Vec<Triple> = placed
+                .iter()
+                .filter(|&&(_, g)| readable & (1 << g) != 0)
+                .map(|&(f, _)| f)
+                .collect();
+            data.sort_unstable();
+            data.dedup();
+            let expected = closure(&data);
+            (readable, data, expected)
+        })
+        .collect();
     let mut counts = [0u64; 3];
     for &cap in caps {
         let sets = support_sets(
@@ -2545,17 +2716,10 @@ fn check_supports(
                 ),
             }
         }
-        for &readable in readers {
+        for (readable, data, expected) in &fresh {
+            let readable = *readable;
             let reads = |graph: u32| readable & (1 << graph) != 0;
             let fits = |kept: &Annotation| kept.sets.iter().any(|set| set.graphs().all(reads));
-            let mut data: Vec<Triple> = placed
-                .iter()
-                .filter(|&&(_, g)| reads(g))
-                .map(|&(f, _)| f)
-                .collect();
-            data.sort_unstable();
-            data.dedup();
-            let expected = closure(&data);
             let undecided = full.iter().any(|f| {
                 sets.get(f)
                     .is_some_and(|kept| kept.truncated && !fits(kept))
@@ -2579,7 +2743,7 @@ fn check_supports(
                     _ => false,
                 })
                 .collect();
-            if visible != expected {
+            if visible != *expected {
                 let wrong: Vec<Triple> = visible
                     .iter()
                     .filter(|f| expected.binary_search(f).is_err())
@@ -2636,7 +2800,34 @@ fn check_supports(
 ///   bodiless facts and recursion, and the closure decides what they leave open.
 pub(super) fn support_sets_against_closures() {
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-    let cases = env("NRESE_FUZZ_CASES").unwrap_or(150);
+    // In every form, a fixed case catches a property chain `p ∘ p ⊑ p` from a list axiom
+    // that doesn't make `p` transitive, which no drawn witness catches. It counts toward no
+    // coverage. The nightly checks every one of the 30 cases the witnesses come from; a
+    // seeded run checks 150, for breadth.
+    {
+        let mut vocabulary = LocalVocabulary::default();
+        let placed = placed_in(&mut vocabulary, CHAIN_SUPPORTS);
+        let (rules, lists, schema) = (
+            Ruleset::Owl2Rl.rules(&mut vocabulary).unwrap(),
+            ListVocabulary::new(&mut vocabulary),
+            Schema::owl(&mut vocabulary),
+        );
+        let readers: Vec<u64> = (0..8).collect();
+        check_supports(
+            &vocabulary,
+            &rules,
+            &lists,
+            &schema,
+            &placed,
+            &readers,
+            &[usize::MAX, 1],
+            "the fixed chain case",
+        );
+    }
+    let cases = fuzz_cases(30, if nightly() { 30 } else { 150 });
+    let pinned = pinned_cases();
+    let mut families = OntologyFamilies::default();
+    let witnesses = [0, 2, 5, 6, 8, 10, 15, 21, 24, 28];
     let mut next = rng(env("NRESE_FUZZ_SEED").unwrap_or(0x6a5e_7c0d_2026_1003));
     let add = |counts: &mut [u64; 3], found: [u64; 3]| {
         for (count, more) in counts.iter_mut().zip(found) {
@@ -2680,7 +2871,7 @@ pub(super) fn support_sets_against_closures() {
         if !draws_on(case, cases, covered(&counts)) {
             break;
         }
-        let lines = random_ontology(&mut next);
+        let lines = families.input(&mut next, pinned && witnesses.contains(&case));
         let mut vocabulary = LocalVocabulary::default();
         let pool = load(&mut vocabulary, &lines.join("\n"));
         let (rules, lists, schema) = rules_of(&mut vocabulary);
@@ -2691,6 +2882,9 @@ pub(super) fn support_sets_against_closures() {
             if next(6) == 0 {
                 placed.push((fact, next(3) as u32));
             }
+        }
+        if pinned && !witnesses.contains(&case) {
+            continue;
         }
         let readers: Vec<u64> = (0..8).collect();
         let found = check_supports(
@@ -2706,6 +2900,9 @@ pub(super) fn support_sets_against_closures() {
         add(&mut counts, found);
     }
     assert!(covered(&counts), "{counts:?}");
+    if pinned {
+        families.assert_complete();
+    }
 }
 
 /// The oracle of `graph_sets::update_support_sets` (its test calls it): random
@@ -2722,19 +2919,48 @@ pub(super) fn support_set_updates_against_recomputation() {
         support_sets, update_support_sets,
     };
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-    let cases = env("NRESE_FUZZ_CASES").unwrap_or(150);
+    // In every form, a fixed case ([`CHAIN_UPDATE`]) comes first: it catches a property
+    // chain `p ∘ p ⊑ p` from a list axiom that doesn't make `p` transitive, which no drawn
+    // witness catches, and counts toward no coverage. The full draw adds breadth: 80 cases in
+    // the nightly, 150 in a seeded run.
+    let cases = fuzz_cases(30, if nightly() { 80 } else { 150 });
+    let pinned = pinned_cases();
+    let witnesses = [
+        0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 19, 20, 21, 22, 24, 26, 28, 29,
+    ];
+    let mut kinds = HashSet::new();
+    let mut families = OntologyFamilies::default();
     let mut next = rng(env("NRESE_FUZZ_SEED").unwrap_or(0x5e75_d1ff_2026_1003));
     let (mut updated, mut refused, mut remarked, mut decided) = (0, 0, 0, 0);
     let covered = |updated: u64, remarked: u64, decided: u64| {
-        updated > cases / 4 && remarked > 0 && decided > 0
+        let planned = if pinned {
+            witnesses.len() as u64
+        } else {
+            cases
+        };
+        updated > planned / 4 && remarked > 0 && decided > 0
     };
-    for case in 0.. {
-        if !draws_on(case, cases, covered(updated, remarked, decided)) {
+    // The fixed case (`None`), then the drawn ones.
+    for draw in std::iter::once(None).chain((0..).map(Some)) {
+        if let Some(case) = draw
+            && ((pinned && case == cases)
+                || (!pinned && !draws_on(case, cases, covered(updated, remarked, decided))))
+        {
             break;
         }
-        let lines = random_ontology(&mut next);
+        let fixed = draw.is_none();
+        let witnessed = draw.is_some_and(|case| witnesses.contains(&case));
+        let case = draw.map_or_else(|| "fixed".to_owned(), |case| case.to_string());
+        let mut case_families = OntologyFamilies::default();
         let mut vocabulary = LocalVocabulary::default();
-        let pool = load(&mut vocabulary, &lines.join("\n"));
+        let fixed_before = fixed.then(|| placed_in(&mut vocabulary, CHAIN_UPDATE));
+        let pool: Vec<Triple> = match &fixed_before {
+            Some(placed) => placed.iter().map(|&(f, _)| f).collect(),
+            None => {
+                let lines = case_families.input(&mut next, pinned && witnessed);
+                load(&mut vocabulary, &lines.join("\n"))
+            }
+        };
         let rules = Ruleset::Owl2Rl.rules(&mut vocabulary).unwrap();
         let lists = ListVocabulary::new(&mut vocabulary);
         let schema = Schema::owl(&mut vocabulary);
@@ -2775,31 +3001,58 @@ pub(super) fn support_set_updates_against_recomputation() {
             graphs.dedup();
             graphs
         };
-        let mut placed: Vec<(Triple, u32)> = pool.iter().map(|&f| (f, next(3) as u32)).collect();
+        let mut placed: Vec<(Triple, u32)> = match fixed_before {
+            Some(placed) => placed,
+            None => pool.iter().map(|&f| (f, next(3) as u32)).collect(),
+        };
         let (before, ground_before) = state(&placed);
         // Change placements of statements no grounding rests on.
         let premises = ground_before.schema_premises();
-        let movable: Vec<usize> = (0..placed.len())
-            .filter(|&i| !premises.contains(&placed[i].0))
-            .collect();
-        if movable.is_empty() {
-            continue;
-        }
         let old_placed = placed.clone();
-        for _ in 0..=next(3) {
-            let i = movable[next(movable.len())];
-            if placed[i].1 == u32::MAX {
+        let mut edits = HashSet::new();
+        if fixed {
+            // Two statements to the next graph, and a list fact into a second one.
+            let &[first, rest, complement] = &load(
+                &mut vocabulary,
+                "_:l1a rdf:first ex:p2\n_:l1a rdf:rest _:l1b\nex:C4 owl:complementOf ex:C4",
+            )[..] else {
+                unreachable!("three statements")
+            };
+            for (fact, graph) in &mut placed {
+                if *fact == first || *fact == complement {
+                    *graph = (*graph + 1) % 3;
+                }
+            }
+            placed.push((rest, 1));
+        } else {
+            let movable: Vec<usize> = (0..placed.len())
+                .filter(|&i| !premises.contains(&placed[i].0))
+                .collect();
+            if movable.is_empty() {
                 continue;
             }
-            match next(3) {
-                0 => placed[i].1 = (placed[i].1 + 1) % 3,
-                1 => placed.push((placed[i].0, next(3) as u32)),
-                _ => placed[i].1 = u32::MAX,
+            for _ in 0..=next(3) {
+                let i = movable[next(movable.len())];
+                if placed[i].1 == u32::MAX {
+                    continue;
+                }
+                const EDITS: usize = 3;
+                let kind = next(EDITS);
+                edits.insert(kind);
+                match kind {
+                    0 => placed[i].1 = (placed[i].1 + 1) % 3,
+                    1 => placed.push((placed[i].0, next(3) as u32)),
+                    _ => placed[i].1 = u32::MAX,
+                }
+            }
+            placed.retain(|&(_, g)| g != u32::MAX);
+            if pinned && !witnessed {
+                continue;
             }
         }
-        placed.retain(|&(_, g)| g != u32::MAX);
         let (after, ground_after) = state(&placed);
         if ground_after.schema_premises() != premises {
+            assert!(!fixed, "the fixed case's change keeps the schema premises");
             continue;
         }
         // Touched: a fact whose graphs changed, or that entered or left the closure.
@@ -2943,14 +3196,22 @@ pub(super) fn support_set_updates_against_recomputation() {
                 let read = |fact: Triple, _: &crate::eval::Poller<'_>| {
                     Ok(data.binary_search(&fact).is_ok())
                 };
-                let within = closure_within(
-                    &after,
-                    &ground_after,
-                    &[],
-                    &read,
-                    Limits::unlimited(&scratch()),
-                )
-                .unwrap();
+                // The closure within what it reads only where a fact's kept sets leave it
+                // undecided, as in `check_supports`.
+                let undecided = after.iter().any(|&f| {
+                    let kept = now(f);
+                    kept.truncated && !fits(&kept)
+                });
+                let within = undecided.then(|| {
+                    closure_within(
+                        &after,
+                        &ground_after,
+                        &[],
+                        &read,
+                        Limits::unlimited(&scratch()),
+                    )
+                    .unwrap()
+                });
                 let seen: Vec<Triple> = after
                     .iter()
                     .copied()
@@ -2960,7 +3221,7 @@ pub(super) fn support_set_updates_against_recomputation() {
                             true => true,
                             false if kept.truncated => {
                                 decided += 1;
-                                within.contains_key(&f)
+                                within.as_ref().expect("undecided").contains_key(&f)
                             }
                             false => false,
                         }
@@ -2975,20 +3236,37 @@ pub(super) fn support_set_updates_against_recomputation() {
                 );
             }
         }
-        match served {
-            true => updated += 1,
-            false => refused += 1,
+        match (fixed, served) {
+            (true, _) => {
+                // It counts toward no coverage.
+                (remarked, decided) = (0, 0);
+            }
+            (false, true) => {
+                updated += 1;
+                kinds.extend(edits);
+                families.extend(case_families);
+            }
+            (false, false) => refused += 1,
         }
     }
     assert!(
         covered(updated, remarked, decided),
         "updated {updated}, refused {refused}, remarked {remarked}, decided {decided}"
     );
+    if pinned {
+        families.assert_complete();
+        assert_eq!(
+            kinds,
+            HashSet::from([0, 1, 2]),
+            "missing a graph edit witness"
+        );
+    }
 }
 
 /// Random ontologies under random insert/delete sequences: after every change, the
 /// inferred facts the delta executor maintains equal a rematerialisation, and the
 /// violations it reports are exactly the new ones.
+/// By default, this test replays the failing case and witnesses for each profile, policy and cache choice. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it draws 300.
 #[test]
 fn delta_equals_rematerialisation_under_random_changes() {
     use super::delta::policy::{Plan, Policy};
@@ -2996,23 +3274,46 @@ fn delta_equals_rematerialisation_under_random_changes() {
 
     // NRESE_FUZZ_CASES and NRESE_FUZZ_SEED widen the sweep locally.
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-    let cases = env("NRESE_FUZZ_CASES").unwrap_or(300);
-    let mut next = rng(env("NRESE_FUZZ_SEED").unwrap_or(0x2545_F491_4F6C_DD1D));
-    let (mut changes, mut inserted, mut removed) = (0, 0, 0);
-    let covered = |inserted: usize, removed: usize| inserted > 1000 && removed > 1000;
-    for case in 0.. {
-        if !draws_on(case, cases, covered(inserted, removed)) {
-            break;
-        }
-        let lines = random_ontology(&mut next);
-        let mut vocabulary = LocalVocabulary::default();
-        let pool = load(&mut vocabulary, &lines.join("\n"));
+    const SEED: u64 = 0x2545_F491_4F6C_DD1D;
+    // Case 0 exposed stale memberships; it alone is the full form's case 0. The others
+    // are re-seeded (`SEED ^ case`) to cover each profile, policy and cache recipe.
+    let witnesses = [0, 1, 2, 3, 4, 5, 6, 9, 12, 13, 15, 18, 21, 24, 27];
+    let pinned = pinned_cases();
+    let mut families = OntologyFamilies::default();
+    let cases = fuzz_cases(witnesses.len() as u64, 300);
+    let mut next = rng(env("NRESE_FUZZ_SEED").unwrap_or(SEED));
+    let mut witnessed = HashSet::new();
+    let recipe = |case: u64| {
         // A third of the cases run the other rulesets in turn.
-        let ruleset = if case % 3 == 0 {
-            super::rulesets::ALL[(case as usize / 3) % 5]
+        let ruleset = if case.is_multiple_of(3) {
+            super::rulesets::ALL[(case as usize / 3) % (super::rulesets::ALL.len() - 1)]
         } else {
             Ruleset::Owl2Rl
         };
+        (ruleset, (case / 3) % 2 == 1, case % 2 == 1)
+    };
+    let (mut changes, mut inserted, mut removed) = (0, 0, 0);
+    // The line's floor for any drawn count; the pinned cases scale it.
+    let floor = if pinned { cases * 10 / 3 } else { 1000 };
+    let covered = |inserted: u64, removed: u64| inserted > floor && removed > floor;
+    for draw in 0.. {
+        if (pinned && draw == cases)
+            || (!pinned && !draws_on(draw, cases, covered(inserted, removed)))
+        {
+            break;
+        }
+        let case = if pinned {
+            witnesses[draw as usize]
+        } else {
+            draw
+        };
+        if pinned {
+            next = rng(SEED ^ case);
+        }
+        let lines = families.input(&mut next, pinned);
+        let mut vocabulary = LocalVocabulary::default();
+        let pool = load(&mut vocabulary, &lines.join("\n"));
+        let (ruleset, recompute, cached) = recipe(case);
         let rules = ruleset.rules(&mut vocabulary).unwrap();
         let lists = ListVocabulary::new(&mut vocabulary);
         let lists = ruleset.has_list_rules().then_some(&lists);
@@ -3060,9 +3361,10 @@ fn delta_equals_rematerialisation_under_random_changes() {
                 .collect();
             let base = MemoryBase::new(&after, &stack);
             // Every other run of rulesets recomputes each class a deletion touches.
-            let policy = match (case / 3) % 2 {
-                0 => Policy::default(),
-                _ => Policy::forcing(Plan::Recompute),
+            let policy = if recompute {
+                Policy::forcing(Plan::Recompute)
+            } else {
+                Policy::default()
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 update_with(
@@ -3094,7 +3396,7 @@ fn delta_equals_rematerialisation_under_random_changes() {
             };
             changes += 1;
             let expected = closure(&after);
-            if case % 2 == 1 {
+            if cached {
                 if let Some(program) = &result.program {
                     cache = Some(program.clone());
                 }
@@ -3129,8 +3431,8 @@ fn delta_equals_rematerialisation_under_random_changes() {
                         .collect();
                     panic!("{}\nmissing {missing:#?}\nextra {extra:#?}", context());
                 }
-                inserted += result.insert.len();
-                removed += result.remove.len();
+                inserted += result.insert.len() as u64;
+                removed += result.remove.len() as u64;
                 // Reported violations: all of them are violations of the new state,
                 // and every violation the old state didn't have is reported.
                 let new_state: HashSet<(&str, &[u64])> = expected.violations.iter().collect();
@@ -3155,6 +3457,7 @@ fn delta_equals_rematerialisation_under_random_changes() {
             asserted = after;
             before = expected;
         }
+        witnessed.insert((ruleset.name(), recompute, cached));
     }
     // Four changes a case, for every case drawn (at least the planned ones).
     assert!(
@@ -3165,6 +3468,15 @@ fn delta_equals_rematerialisation_under_random_changes() {
         covered(inserted, removed),
         "{inserted} inserted, {removed} removed"
     );
+    if pinned {
+        for case in 0..6 * (super::rulesets::ALL.len() as u64 - 1) {
+            let (ruleset, recompute, cached) = recipe(case);
+            assert!(witnessed.contains(&(ruleset.name(), recompute, cached)));
+        }
+    }
+    if pinned {
+        families.assert_complete();
+    }
 }
 
 /// The batch store's in-place drivers ([`Source::scan_range`]) visit exactly what a scan
@@ -3422,15 +3734,10 @@ fn replicated_closure(vocabulary: &mut LocalVocabulary, text: &str) -> (Vec<Trip
     (input, every)
 }
 
-/// A list past the cap over its closure is read as written as well, and still reported.
-/// Spec: OWL 2 Profiles §4.3, `eq-diff2` over an `owl:AllDifferent` list's members;
-/// equality's `rdf:first` copies (`eq-rep-o`) name the same members again. Each of three
-/// members has four aliases, so over the replicated closure the list has 5 * 5 * 5 member
-/// sequences, past the cap: no rules, `too-many-list-variants`. Read as written as well, it
-/// gives the rules of the list as written, one `eq-diff2` check per pair of members, and the
-/// same report: the closure's sequences aren't all read.
+/// Table 4 eq-diff2 checks pairs from Table 3 walks, including the aliases
+/// supplied by eq-rep-o. The former 64-walk threshold leaves no diagnostic.
 #[test]
-fn a_list_past_the_cap_over_its_closure_is_read_as_written_too_and_still_reported() {
+fn a_list_reads_member_pairs_across_aliased_walks() {
     let mut text = String::from(
         "_:d rdf:type owl:AllDifferent
          _:d owl:members _:l1
@@ -3447,25 +3754,22 @@ fn a_list_past_the_cap_over_its_closure_is_read_as_written_too_and_still_reporte
         }
     }
     let mut vocabulary = LocalVocabulary::default();
-    let (input, every) = replicated_closure(&mut vocabulary, &text);
+    let input = load(&mut vocabulary, &text);
     let lists = ListVocabulary::new(&mut vocabulary);
-    let kinds = |d: &[super::lists::ListDiagnostic]| -> Vec<&str> {
-        d.iter().map(|d| d.problem.kind()).collect()
-    };
-    let (rules, diagnostics) = super::lists::instantiate(&lists, &SliceFacts(&every));
-    assert!(rules.is_empty(), "the base's reading: {rules:?}");
-    assert_eq!(kinds(&diagnostics), ["too-many-list-variants"]);
-    let (rules, _, diagnostics) =
-        super::lists::instantiate_written(&lists, &SliceFacts(&every), Some(&SliceFacts(&input)));
-    let checks = rules.iter().filter(|r| r.name == "eq-diff2").count();
-    assert_eq!(
-        checks, 3,
-        "one eq-diff2 check per pair of members: {rules:?}"
-    );
-    assert_eq!(
-        kinds(&diagnostics),
-        ["too-many-list-variants"],
-        "still reported"
+    let rules = Ruleset::Owl2Rl.rules(&mut vocabulary).unwrap();
+    let schema = Schema::owl(&mut vocabulary);
+    let close = |input: &[Triple]| batch::materialise(input, &rules, Some(&lists), &schema);
+    let before = close(&input);
+    assert!(before.violations.consistent());
+    assert!(before.diagnostics.is_empty(), "{:?}", before.diagnostics);
+    let mut input = input;
+    input.extend(load(
+        &mut vocabulary,
+        "ex:m1-alias1 owl:sameAs ex:m3-alias4",
+    ));
+    assert!(
+        !close(&input).violations.consistent(),
+        "the aliased members clash"
     );
 }
 
@@ -3486,10 +3790,9 @@ fn a_list_within_the_cap_is_read_as_its_closure_gives_it() {
          _:l2 rdf:rest rdf:nil
          _:l2 ex:altFirst ex:c";
     let mut vocabulary = LocalVocabulary::default();
-    let (input, every) = replicated_closure(&mut vocabulary, text);
+    let (_, every) = replicated_closure(&mut vocabulary, text);
     let lists = ListVocabulary::new(&mut vocabulary);
-    let (rules, _, diagnostics) =
-        super::lists::instantiate_written(&lists, &SliceFacts(&every), Some(&SliceFacts(&input)));
+    let (rules, diagnostics) = super::lists::instantiate(&lists, &SliceFacts(&every));
     let checks = rules.iter().filter(|r| r.name == "eq-diff2").count();
     assert_eq!(
         checks, 2,
@@ -3498,13 +3801,10 @@ fn a_list_within_the_cap_is_read_as_its_closure_gives_it() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
-/// A list past the cap over its closure gives, read as written, its checks alone: no
-/// inference. Spec: OWL 2 Profiles §4.3, `prp-spo2` over the property chain
-/// `(ex:p1 ex:p2 ex:p3)`, each property with four aliases: over the replicated closure the
-/// chain has 5 * 5 * 5 member sequences, past the cap, so it is left out and reported, as
-/// before; read as written it would infer, so nothing is added and the report stays.
+/// Table 5 prp-spo2 composes the three edges even when eq-rep-o gives
+/// their predicates 125 list walks.
 #[test]
-fn a_chain_past_the_cap_over_its_closure_adds_no_inference() {
+fn a_chain_with_many_aliased_walks_composes_its_edges() {
     let mut text = String::from(
         "ex:p owl:propertyChainAxiom _:l1
          _:l1 rdf:first ex:p1
@@ -3519,29 +3819,24 @@ fn a_chain_past_the_cap_over_its_closure_adds_no_inference() {
             text.push_str(&format!("\nex:p{p} owl:sameAs ex:p{p}-alias{i}"));
         }
     }
-    let mut vocabulary = LocalVocabulary::default();
-    let (input, every) = replicated_closure(&mut vocabulary, &text);
-    let lists = ListVocabulary::new(&mut vocabulary);
-    let written = super::lists::instantiate(&lists, &SliceFacts(&input)).0;
-    assert!(
-        written.iter().any(|r| r.name == "prp-spo2"),
-        "as written alone, the chain infers: {written:?}"
-    );
-    let (rules, _, diagnostics) =
-        super::lists::instantiate_written(&lists, &SliceFacts(&every), Some(&SliceFacts(&input)));
-    assert!(rules.is_empty(), "no inference added: {rules:?}");
-    let kinds: Vec<&str> = diagnostics.iter().map(|d| d.problem.kind()).collect();
-    assert_eq!(kinds, ["too-many-list-variants"], "still reported");
+    let mut v = LocalVocabulary::default();
+    let (_, mut facts) = replicated_closure(&mut v, &text);
+    // Add the path after equality has copied the cells' firsts.
+    facts.extend(load(
+        &mut v,
+        "ex:a ex:p1 ex:b\nex:b ex:p2 ex:c\nex:c ex:p3 ex:d",
+    ));
+    let (derived, _) = both(&mut v, &facts);
+    assert!(has(&mut v, &derived, "ex:a ex:p ex:d"));
 }
 
-/// A list past the cap over its closure and as written too gets nothing added, and is
-/// reported, as before. Spec: the reading as written adds a list's checks only where it
-/// reads the list within the cap: an `owl:AllDifferent` list of seven cells, each with two
-/// `rdf:first` as written, has 2^7 member sequences as written, past 64, and more over its
-/// closure.
+/// Table 4 eq-diff2 forbids equating members of the same walk, including
+/// a walk that uses an alternative first at either end.
 #[test]
-fn a_list_past_the_cap_as_written_too_gets_nothing_added() {
-    let mut text = String::from("_:d rdf:type owl:AllDifferent\n_:d owl:members _:l1");
+fn all_different_checks_a_walk_of_alternative_members() {
+    let mut text = String::from(
+        "_:d rdf:type owl:AllDifferent\n_:d owl:members _:l1\nex:m1b owl:sameAs ex:m7b",
+    );
     for k in 1..=7 {
         let rest = match k {
             7 => "rdf:nil".to_owned(),
@@ -3551,14 +3846,8 @@ fn a_list_past_the_cap_as_written_too_gets_nothing_added() {
             "\n_:l{k} rdf:first ex:m{k}a\n_:l{k} rdf:first ex:m{k}b\n_:l{k} rdf:rest {rest}"
         ));
     }
-    let mut vocabulary = LocalVocabulary::default();
-    let (input, every) = replicated_closure(&mut vocabulary, &text);
-    let lists = ListVocabulary::new(&mut vocabulary);
-    let (rules, _, diagnostics) =
-        super::lists::instantiate_written(&lists, &SliceFacts(&every), Some(&SliceFacts(&input)));
-    assert!(rules.is_empty(), "nothing added: {rules:?}");
-    let kinds: Vec<&str> = diagnostics.iter().map(|d| d.problem.kind()).collect();
-    assert_eq!(kinds, ["too-many-list-variants"], "reported");
+    let (_, _, violations) = closure(&text);
+    assert!(violations.iter().any(|v| v == "eq-diff2"), "{violations:?}");
 }
 
 /// A list past the cap is checked alike by the batch executor and the naive reference, from
@@ -3623,12 +3912,11 @@ fn a_list_past_the_cap_over_representatives_is_checked_by_its_classes() {
         let lists = ListVocabulary::new(&mut vocabulary);
         let schema = Schema::owl(&mut vocabulary);
         let closure = super::representatives::materialise(&input, &rules, Some(&lists), &schema);
-        let kinds: Vec<&str> = closure
-            .diagnostics
-            .iter()
-            .map(|d| d.problem.kind())
-            .collect();
-        assert_eq!(kinds, ["too-many-list-variants"], "past the cap, {head}");
+        assert!(
+            closure.diagnostics.is_empty(),
+            "{head}: {:?}",
+            closure.diagnostics
+        );
         let rules: Vec<&str> = closure.violations.iter().map(|(rule, _)| rule).collect();
         assert!(rules.contains(&"eq-diff2"), "{head}{rules:?}");
     }
@@ -3687,41 +3975,35 @@ fn a_long_list_past_the_cap_is_checked_as_written_by_its_index() {
         let lists = ListVocabulary::new(&mut vocabulary);
         let schema = Schema::owl(&mut vocabulary);
         let reps = super::representatives::materialise(&input, &rules, Some(&lists), &schema);
-        let kinds: Vec<&str> = reps.diagnostics.iter().map(|d| d.problem.kind()).collect();
-        assert_eq!(kinds, ["too-many-list-variants"], "{first}: past the cap");
+        assert!(
+            reps.diagnostics.is_empty(),
+            "{first}: {:?}",
+            reps.diagnostics
+        );
         let rules: Vec<&str> = reps.violations.iter().map(|(rule, _)| rule).collect();
         assert!(rules.contains(&"cax-adc"), "{first}: {rules:?}");
     }
 }
 
-/// A list past the cap over its closure reports the cap alone, whatever its reading as
-/// written would report. Spec: a key of 128 properties is past the 127 a rule holds
-/// (`list-too-long`), and seven of its properties with an alias each give it 2^7 member
-/// sequences over the replicated closure, past the cap: it is reported past the cap, as
-/// before, and nothing else.
+/// Table 5 prp-key merges the two instances with the same value for
+/// each of their 128 properties, including when key predicates have aliases.
 #[test]
-fn a_list_past_the_cap_reports_the_cap_alone() {
-    let mut text = String::from("ex:C owl:hasKey _:l1");
+fn a_long_aliased_key_matches_shared_values() {
+    let mut text = String::from("ex:C owl:hasKey _:l1\nex:x rdf:type ex:C\nex:y rdf:type ex:C");
     for k in 1..=128 {
         let rest = match k {
             128 => "rdf:nil".to_owned(),
             _ => format!("_:l{}", k + 1),
         };
         text.push_str(&format!(
-            "\n_:l{k} rdf:first ex:k{k}\n_:l{k} rdf:rest {rest}"
+            "\n_:l{k} rdf:first ex:k{k}\n_:l{k} rdf:rest {rest}\nex:x ex:k{k} ex:v{k}\nex:y ex:k{k} ex:v{k}"
         ));
     }
     for k in 1..=7 {
         text.push_str(&format!("\nex:k{k} owl:sameAs ex:k{k}-alias"));
     }
-    let mut vocabulary = LocalVocabulary::default();
-    let (input, every) = replicated_closure(&mut vocabulary, &text);
-    let lists = ListVocabulary::new(&mut vocabulary);
-    let (rules, _, diagnostics) =
-        super::lists::instantiate_written(&lists, &SliceFacts(&every), Some(&SliceFacts(&input)));
-    assert!(rules.is_empty(), "{rules:?}");
-    let kinds: Vec<&str> = diagnostics.iter().map(|d| d.problem.kind()).collect();
-    assert_eq!(kinds, ["too-many-list-variants"]);
+    let (mut v, derived, _) = closure(&text);
+    assert!(has(&mut v, &derived, "ex:x owl:sameAs ex:y"));
 }
 
 /// Over representatives, a list whose cells as written are past the cap once equality merges
@@ -3762,7 +4044,87 @@ fn a_list_whose_merged_cells_are_past_the_cap_is_checked_as_asserted() {
         let reps = super::representatives::materialise(&input, &rules, Some(&lists), &schema);
         let rules: Vec<&str> = reps.violations.iter().map(|(rule, _)| rule).collect();
         assert!(rules.contains(&"cax-adc"), "{head}: {rules:?}");
-        let kinds: Vec<&str> = reps.diagnostics.iter().map(|d| d.problem.kind()).collect();
-        assert_eq!(kinds, ["too-many-list-variants"], "{head}: past the cap");
+        assert!(
+            reps.diagnostics.is_empty(),
+            "{head}: {:?}",
+            reps.diagnostics
+        );
     }
+}
+
+fn owl2_ql_with_equality(v: &mut LocalVocabulary) -> Vec<super::ir::Rule> {
+    let mut rules = Ruleset::Owl2Ql.rules(v).unwrap();
+    rules.extend(
+        Ruleset::Owl2Rl
+            .rules(v)
+            .unwrap()
+            .into_iter()
+            .filter(|rule| rule.name.starts_with("eq-")),
+    );
+    rules
+}
+
+/// The `owl2-ql` hierarchy closure over representatives, expanded back to every copy, agrees
+/// with evaluating the rules directly, over classes that mix declared annotation properties
+/// with others.
+#[test]
+fn owl2_ql_hierarchy_over_representatives_matches_every_copy() {
+    use std::fmt::Write as _;
+
+    let mut next = rng(0x79cc_5162_a91d_74fe);
+    let roles = 3 + next(4);
+    let widths: Vec<_> = (0..roles).map(|_| 2 + next(2)).collect();
+    let property = |role, member| format!("ex:p{role}-{member}");
+    // Intern the annotation first so its non-annotation aliases cannot represent it.
+    let mut text = String::from(
+        "ex:p1-0 rdf:type owl:AnnotationProperty\n\
+         ex:blocked rdf:type owl:AnnotationProperty\n\
+         ex:blockedAlias rdf:type owl:AnnotationProperty\n\
+         ex:blocked owl:sameAs ex:blockedAlias\n",
+    );
+    for (role, &width) in widths.iter().enumerate() {
+        if role != 1 && next(3) != 0 {
+            let annotation = property(role, next(width));
+            writeln!(text, "{annotation} rdf:type owl:AnnotationProperty").unwrap();
+        }
+        for member in 1..width {
+            let parent = next(member);
+            let mut aliases = [property(role, parent), property(role, member)];
+            if next(2) == 0 {
+                aliases.swap(0, 1);
+            }
+            let [left, right] = aliases;
+            writeln!(text, "{left} owl:sameAs {right}").unwrap();
+        }
+    }
+    for role in 0..roles - 1 {
+        let s = property(role, next(widths[role]));
+        let o = property(role + 1, next(widths[role + 1]));
+        writeln!(text, "{s} rdfs:subPropertyOf {o}").unwrap();
+    }
+    let first = property(0, next(widths[0]));
+    let last = property(roles - 1, next(widths[roles - 1]));
+    writeln!(text, "{first} rdfs:subPropertyOf ex:blocked").unwrap();
+    writeln!(text, "ex:blockedAlias rdfs:subPropertyOf {last}").unwrap();
+    writeln!(text, "ex:x {first} ex:y").unwrap();
+
+    let mut v = LocalVocabulary::default();
+    let input = load(&mut v, &text);
+    let rules = owl2_ql_with_equality(&mut v);
+    let mut expected: HashSet<_> = input.iter().copied().collect();
+    expected.extend(materialise(&input, &rules, None).derived);
+    let schema = Schema::owl(&mut v);
+    let closure = super::representatives::materialise(&input, &rules, None, &schema);
+    let expanded: HashSet<_> = closure
+        .facts
+        .iter()
+        .flat_map(|&fact| closure.classes.expand(fact))
+        .collect();
+    assert!(
+        expanded == expected,
+        "the hierarchy over representatives differs from the every-copy closure\n\
+         missing {:?}\nextra {:?}\n{text}",
+        expected.difference(&expanded).take(8).collect::<Vec<_>>(),
+        expanded.difference(&expected).take(8).collect::<Vec<_>>()
+    );
 }

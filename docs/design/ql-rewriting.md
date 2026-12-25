@@ -36,9 +36,14 @@ known through a source read; *ours* = measured or tested here).
 - **On the algebra, before planning.** `nrese-sparql` rewrites each basic graph pattern
   of the query (`native/ql.rs`) before the optimiser's passes run, also under
   `as_written` (it changes the answers, not just the plan). EXPLAIN lists it as the rewrite
-  `ql-tree-witness`, and the plan shows the union it made.
+  `ql-tree-witness`, and the plan shows the union it made. An atom over a property that
+  the TBox makes universal (one equivalent to, above, or inverse to a top property) is
+  dropped instead where the Direct Semantics makes it hold, so the plan shows the query
+  without it. A read that would have to list such a property's pairs, or that reads the top
+  property itself, is told it isn't `complete`.
 - **The schema at the snapshot.** The TBox is read from the snapshot the query reads
-  (asserted schema statements, every graph), mapped by
+  (asserted schema statements of every graph, or, for a reader of some graphs by support,
+  of the graphs it may read alone: §1, "Graph access"), mapped by
   `nrese-owl`'s reverse RDF mapping, and compiled (`nrese-owl::ql`). It is cached per store
   and rebuilt when a compiler input changes. Its fast key is the engine's
   `SnapshotIdentity`, including pending changes and visibility masks, alongside the
@@ -71,7 +76,10 @@ known through a source read; *ours* = measured or tested here).
 - **Graph access, as the RL path has it.** A rewritten query reads data through the
   reader's access like any other. The schema it is rewritten with matches the closure the
   reader sees: with `inferred = "supported"` (inferences only where the reader's graphs
-  support them) the existentials of readable graphs only, compiled per reader; with
+  support them) the schema of readable graphs only, compiled per reader: every statement
+  the schema read takes in, a list's cells and a class expression's members included, comes
+  from a graph the reader may read, so a graph it can't read changes neither the axioms nor
+  their hazards, whichever statements were loaded first; with
   `"visible"` (every inference, whatever graphs it came from) the whole schema, so schema
   graphs are exempt exactly as they are for the RL inferences that reader already sees;
   with `"hidden"` no rewriting and no QL report, while the answer still carries its
@@ -166,12 +174,17 @@ concept). If so, every branch that folds it gives only what the same branch with
 gives, so the witness goes, as a witness the rest of the query implies does (§2,
 Ontop's CQ subsumption, decided here by the data instead of the TBox). Where no witness is
 left the pattern runs as written. The answer is cached per snapshot revision and question
-in the store's rewriting (the first query after a commit asks again), asked only for a
+in the rewriting the publication carries (the first query after a commit asks again; a
+publication that starts the rewriting anew, a rebuild, the rewriting switched on, the
+`owl2-dl` mode switched off or the registered rules vouching for the stack again, keeps the
+compiled schema and asks again), asked only for a
 reader of every graph (a restricted reader keeps the whole rewriting), and EXPLAIN counts
 the witnesses left out (`ql.realised`) and the questions asked (`ql.checks`). Bounded like
 the rewriting (§5), counted, not timed: at most 16 questions per query and 1,000,000
 statements per question (the concept's and the tree's predicates', counted before it
-runs); past them a witness is folded unasked. A question runs under the query's own
+runs); past them a witness is folded unasked. Within one snapshot a later query can finish
+`complete` where a first one says `sound-only`, because answers kept from earlier queries
+are neither counted nor asked again; both are sound. A question runs under the query's own
 options (cancellation, memory budget). The printer doesn't ask: its queries hold for any
 data. On NPD's data 9 of the 12 rewritten queries have their witness in the data and run
 as written (`benches/reasoning/queries/npd-stress/README.md`); the random cases of the
@@ -253,9 +266,11 @@ Tree witnesses can be exponential in the query: k independent ones give 2^k bran
   more seeds on 5 October with 571 answers found only through the rewriting: no
   difference).
 - The W3C OWL 2 test cases of the QL profile under the Direct Semantics, query-shaped
-  conclusions as `ASK` (`nrese-store/tests/w3c_owl2_ql`): 51 pass, 9 fail as listed with
-  their causes (difference without equality rules, class expressions without an axiom,
-  two inconsistencies the `owl2-ql` ruleset doesn't detect), 2 import other ontologies. No
+  conclusions as `ASK` (`nrese-store/tests/w3c_owl2_ql`). With assessment off by
+  default, 53 pass and 7 fail. With assessment on, 55 pass and 5 fail.
+  `WebOnt-Thing-003` and `WebOnt-description-logic-104` pass only with assessment on.
+  Two cases pass through `owl2-dl` in either setting, and two are skipped because they import
+  other ontologies. No
   conclusion of the suite goes through an anonymous individual, so the suite checks that
   the rewriting breaks nothing; the differential test checks what it adds.
 - NPD (Lanti et al., EDBT 2015; ontology and queries at a pinned commit,
@@ -301,7 +316,9 @@ conservatively:
   individuals asserted to be in an existential restriction (the schema read includes the
   `rdf:type` statements whose object is a class expression's blank node), whose anonymous
   successors count also where the schema has nothing to rewrite, and are in the
-  expression's classes;
+  expression's classes. Only whether an expression has a member reaches the compiler, never
+  which one: one stand-in individual per expression with members, so no answer or reason
+  depends on which member a scan met first;
 - an individual asserted to be in a class expression, which OWL 2 QL doesn't allow there
   (only a named class, OWL 2 Profiles §3.2.5), unless the closure's rules apply it (under
   `owl2-rl`: a `superClassExpression` of OWL 2 RL, §4.2.3, such as an intersection of such,
@@ -327,14 +344,33 @@ conservatively:
 **Per query:** `sound-only` when an atom reads an affected term, when a pattern reached a
 bound (§5), when a predicate or class is a variable, or when a pattern the rewriting doesn't
 enter (`SERVICE`, a property path, an aggregate's `EXISTS`) reads a term the rewriting
-would change or an affected term; otherwise `complete`. Under a negation each of these is `unsound` instead
-(§1). Each reason names the term and the hazard.
+would change or an affected term. Under a negation each of these is `unsound` instead
+(§1). Each reason names the term and the hazard. Where several hazards or terms could be
+named, the reason takes the least by the text a reader is told of the term, then by the
+hazard's kind, never the first by the store's ids, so it is the same whatever order the
+statements were loaded in, for a store whose dictionary decodes every id. A blank node is
+never named by its label: a hazard on one is told "… on an anonymous individual" (a
+construct the rules don't read on one, "… a blank node …"), and a blank node inside a
+statement the reader left out is written "a blank node". An axiom outside the profile that
+can equate individuals is always told as one that equates individuals. A hazard that
+affects every term reaches a query's predicate only where the predicate occurs in an
+asserted statement (as predicate, subject or object) of a graph the schema was read from,
+or is of the reserved vocabulary: no axiom and no rule concludes a statement of a property
+no statement holds, and equality equates only terms statements hold. A property path
+that can match zero steps (`p*`, `p?`) reaches it whatever its properties hold, since a
+match of zero steps needs no statement of them. Under `owl2-ql`,
+with the default `reasoner.ql_consistency = "off"`, an otherwise complete inference result
+is capped at `sound-only` with `consistency-not-assessed` (or `unsound` if a missing row can
+make a returned row wrong). With `reasoner.ql_consistency = "on"`, a successful assessment
+allows `complete` where the query has no independent reason for incompleteness.
 
 **Reported** in EXPLAIN (`ql.completeness`, `ql.sound`, `ql.complete`, `ql.reasons`, both
 forms), in the store's results, and with every answer over HTTP: the header
-`NRESE-Completeness: complete; regime=owl2-ql` or `sound-only; regime=owl2-ql; reasons="ql: …"`
-(`owl2-rl` over the RL closure), computed on the snapshot
-the query reads before its first byte.
+is computed on the snapshot the query reads before its first byte. Examples under `owl2-ql`
+include `NRESE-Completeness: complete; regime=owl2-ql`,
+`NRESE-Completeness: sound-only; regime=owl2-ql; reasons="ql: …"`, and, with assessment off,
+`NRESE-Completeness: sound-only; regime=owl2-ql; reasons="consistency: consistency-not-assessed"`.
+The regime is `owl2-rl` over the RL closure.
 
 **One status for every engine.** The status is `nrese_sparql::Completeness`, the shape the
 DL design gives every answer (owl2-dl.md, "Every answer carries its status"): `sound`,

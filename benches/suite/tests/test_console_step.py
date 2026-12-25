@@ -18,6 +18,8 @@ import unittest
 
 import isolation  # the suite's git environment policy (inherit())
 
+READS = ("scripts/check.sh", "scripts/lib/target_list.py")
+
 ROOT = Path(__file__).resolve().parents[3]
 BASH = shutil.which("bash")
 # A caller's gate, slot, fleet or cargo variables would make the tier behave as its caller's does.
@@ -33,6 +35,7 @@ exit 0
 STUBS = {
     "scripts/cargo-guarded.sh": '#!/bin/sh\necho "guarded $*" >> "$FAKE/calls"\nexit 0\n',
     "scripts/fetch-w3c-tests.sh": '#!/bin/sh\necho "w3c" >> "$FAKE/calls"\nexit 0\n',
+    "scripts/lib/source-scans.txt": "",  # no test reads a file outside its crate (check.sh source_scans)
     "benches/suite/tests/isolation.py": 'import os\nopen(os.environ["FAKE"] + "/calls", "a").write("suite\\n")\n',
 }
 NPM = """#!/bin/sh
@@ -77,6 +80,7 @@ class ConsoleStep(unittest.TestCase):
                           "apps/nrese-console/package-lock.json": "{}\n", CONSOLE_FILE: "export {};\n"}.items():
             (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / rel).write_text(text, newline="\n")
+        shutil.copy(ROOT / "scripts/lib/target_list.py", self.repo / "scripts/lib/target_list.py")
         (self.repo / "scripts/cargo-guarded.sh").chmod(0o755)  # check.sh runs it, as the tree's is
         self.git(self.repo, "add", "-A")
         self.git(self.repo, "commit", "-q", "-m", "base")

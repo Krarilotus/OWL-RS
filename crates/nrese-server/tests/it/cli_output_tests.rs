@@ -8,6 +8,84 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+/// An enforcing gate configured to refuse unchecked writes rejects an offline import
+/// before opening its RDF file and explains how to opt into unchecked publication.
+#[test]
+fn shacl_receipt_cli_refuses_an_unchecked_import_before_opening_rdf()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let ontology = dir.path().join("ontology.nt");
+    std::fs::write(&ontology, "<urn:preload> <urn:p> <urn:o> .\n")?;
+    let output = run(nrese(dir.path(), &data)
+        .env("NRESE_SHACL_GATE", "enforce")
+        .env("NRESE_GATES_UNDECIDED", "refuse")
+        .env("NRESE_ONTOLOGY_PATH", &ontology)
+        .arg("load")
+        .arg(dir.path().join("absent.nt")))?;
+    assert!(!output.status.success());
+    for expected in [
+        "gates.undecided = mark",
+        "NRESE_GATES_UNDECIDED=mark",
+        "not validated",
+    ] {
+        assert!(output.stderr.contains(expected), "{}", output.stderr);
+    }
+    assert!(!data.exists(), "a refused load opened its configured store");
+    Ok(())
+}
+
+/// `nrese-server --version` prints the server's name and version, and the source revision
+/// the build was given (`NRESE_BUILD_REVISION`, trimmed) when it was given one, and exits.
+#[test]
+fn version_prints_the_version_and_the_revision_the_build_was_given()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let output = run(nrese(dir.path(), &dir.path().join("data")).arg("--version"))?;
+    let expected = match option_env!("NRESE_BUILD_REVISION").map(str::trim) {
+        Some(revision) if !revision.is_empty() => {
+            format!("nrese-server {} {revision}", env!("CARGO_PKG_VERSION"))
+        }
+        _ => format!("nrese-server {}", env!("CARGO_PKG_VERSION")),
+    };
+    println!("--version: {:?}", output.stdout);
+    assert_eq!(output.stdout.trim_end(), expected, "{}", output.stderr);
+    assert!(output.status.success(), "{}", output.stderr);
+    Ok(())
+}
+
+/// `--version` takes no other argument: one after it is refused (status 1, its name on
+/// standard error) and nothing is printed on standard output.
+#[test]
+fn version_with_a_further_argument_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let output = run(nrese(dir.path(), &dir.path().join("data")).args(["--version", "--bogus"]))?;
+    assert_eq!(output.status.code(), Some(1), "{}", output.stderr);
+    assert_eq!(output.stdout, "");
+    assert!(output.stderr.contains("--bogus"), "{}", output.stderr);
+    Ok(())
+}
+
+/// `--version` whose standard output can't be written (a full device) fails with status 1
+/// and an error on standard error, not a panic.
+#[cfg(target_os = "linux")]
+#[test]
+fn version_on_an_unwritable_output_fails_with_an_error() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let full = std::fs::OpenOptions::new().write(true).open("/dev/full")?;
+    let output = nrese(dir.path(), &dir.path().join("data"))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(full)
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.starts_with("Error: "), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    Ok(())
+}
+
 /// The longest one command on an empty store may take.
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -74,6 +152,254 @@ fn run(command: &mut Command) -> Result<Output, Box<dyn std::error::Error>> {
     })
 }
 
+#[test]
+fn ql_load_exits_with_its_owl_verdict() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("empty-domain.nt");
+    std::fs::write(
+        &source,
+        "<http://www.w3.org/2002/07/owl#Thing> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://www.w3.org/2002/07/owl#Nothing> .\n",
+    )?;
+    let output = run(nrese(dir.path(), &dir.path().join("data"))
+        .env("NRESE_REASONING_MODE", "owl2-ql")
+        .env("NRESE_QL_CONSISTENCY", "on")
+        .arg("load")
+        .arg(source))?;
+    assert!(!output.status.success(), "{}", output.stdout);
+    assert!(output.stderr.contains("inconsistent"), "{}", output.stderr);
+    Ok(())
+}
+
+/// Spec: a replica's one-shot query can read either OWL 2 QL marker produced
+/// by its primary. A different ruleset or changed user rules cannot use that marker.
+#[test]
+fn ql_replica_query_checks_the_retained_primary_marker() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("facts.nt");
+    let rules = dir.path().join("rules.n3");
+    std::fs::write(&source, "<urn:x> <urn:p> <urn:y> .\n")?;
+    let p_to_q = "{ ?x <urn:p> ?y } => { ?x <urn:q> ?y } .\n";
+    for (primary, replica) in [("off", "on"), ("on", "off")] {
+        let data = dir.path().join(primary);
+        std::fs::write(&rules, p_to_q)?;
+        let loaded = run(nrese(dir.path(), &data)
+            .env("NRESE_REASONING_MODE", "owl2-ql")
+            .env("NRESE_REASONING_RULES", &rules)
+            .env("NRESE_QL_CONSISTENCY", primary)
+            .arg("load")
+            .arg(&source))?;
+        assert!(loaded.status.success(), "{}", loaded.stderr);
+        let query = |mode: &str| {
+            run(nrese(dir.path(), &data)
+                .env("NRESE_REASONING_MODE", mode)
+                .env("NRESE_REASONING_RULES", &rules)
+                .env("NRESE_QL_CONSISTENCY", replica)
+                .env("NRESE_REPLICATION_MODE", "replica")
+                .env("NRESE_REPLICATION_PRIMARY", "http://127.0.0.1:1")
+                .args([
+                    "query",
+                    "--format",
+                    "json",
+                    "ASK { <urn:x> <urn:q> <urn:y> }",
+                ]))
+        };
+        let accepted = query("owl2-ql")?;
+        assert!(accepted.status.success(), "{}", accepted.stderr);
+        let result: serde_json::Value = serde_json::from_str(&accepted.stdout)?;
+        assert_eq!(result["boolean"], true);
+        let other_ruleset = query("owl2-rl")?;
+        assert!(!other_ruleset.status.success());
+        assert!(
+            other_ruleset.stderr.contains("other rules or semantics"),
+            "{}",
+            other_ruleset.stderr
+        );
+        std::fs::write(&rules, "{ ?x <urn:p> ?y } => { ?x <urn:r> ?y } .\n")?;
+        let changed_rules = query("owl2-ql")?;
+        assert!(!changed_rules.status.success());
+        assert!(
+            changed_rules.stderr.contains("other rules or semantics"),
+            "{}",
+            changed_rules.stderr
+        );
+    }
+    Ok(())
+}
+
+/// Spec: printing a query reports its OWL 2 QL answer status when a basis
+/// exists, and withholds certification on a store that has never been reasoned.
+#[test]
+fn ql_print_query_uses_the_stored_basis() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let query = "ASK { <urn:x> a <urn:B> }";
+    let cli = |setting| {
+        let mut command = nrese(dir.path(), &data);
+        command
+            .env("NRESE_REASONING_MODE", "owl2-ql")
+            .env("NRESE_QL_CONSISTENCY", setting);
+        command
+    };
+    let empty = run(cli("off").args(["print-query", query]))?;
+    assert!(empty.status.success(), "{}", empty.stderr);
+    assert_eq!(
+        empty.stdout.lines().next(),
+        Some("# NRESE completeness: not-certified"),
+    );
+    let source = dir.path().join("facts.nt");
+    std::fs::write(
+        &source,
+        "<urn:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> .\n\
+         <urn:x> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:A> .\n",
+    )?;
+    for (setting, expected) in [("off", "sound-only"), ("on", "complete")] {
+        let load = run(cli(setting).args(["load", "--replace"]).arg(&source))?;
+        assert!(load.status.success(), "{}", load.stderr);
+        let printed = run(cli(setting).args(["print-query", query]))?;
+        assert!(printed.status.success(), "{}", printed.stderr);
+        let header = printed.stdout.lines().next().unwrap();
+        assert!(
+            header.starts_with(&format!("# NRESE completeness: {expected}; regime=owl2-ql")),
+            "{header}"
+        );
+        assert_eq!(
+            header.contains("consistency-not-assessed"),
+            setting == "off"
+        );
+    }
+    Ok(())
+}
+
+/// Spec: the printed query uses OWL 2 RL semantics over a non-QL store,
+/// including inverse properties that the RDFS closure does not derive.
+#[test]
+fn ql_print_query_over_rdfs_reports_owl2_rl() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let source = dir.path().join("facts.nt");
+    std::fs::write(
+        &source,
+        "<urn:p> <http://www.w3.org/2002/07/owl#inverseOf> <urn:q> .\n\
+         <urn:a> <urn:p> <urn:b> .\n",
+    )?;
+    let cli = || {
+        let mut command = nrese(dir.path(), &data);
+        command.env("NRESE_REASONING_MODE", "rdfs");
+        command
+    };
+    let loaded = run(cli().arg("load").arg(source))?;
+    assert!(loaded.status.success(), "{}", loaded.stderr);
+    let printed = run(cli().args(["print-query", "ASK { <urn:b> <urn:q> <urn:a> }"]))?;
+    assert!(printed.status.success(), "{}", printed.stderr);
+    let header = printed.stdout.lines().next().unwrap();
+    assert!(header.contains("; regime=owl2-rl"), "{header}");
+    Ok(())
+}
+
+/// Spec (`nrese_sparql::ql::print`'s module doc: "Where several axioms each give a reason for
+/// one choice …, the reason given is … the same in every load order"): two functional
+/// properties, each making equality inexpressible, loaded in either order into a store of
+/// their own, give `print-query` the same reasons on standard error.
+#[test]
+fn print_query_reasons_are_the_same_in_every_load_order() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let functional = |p: &str| {
+        format!(
+            "<{p}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#ObjectProperty> .\n\
+             <{p}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#FunctionalProperty> .\n"
+        )
+    };
+    let (f, g) = (functional("urn:ex:f"), functional("urn:ex:g"));
+    let mut reasons = Vec::new();
+    for (name, text) in [("fg", format!("{f}{g}")), ("gf", format!("{g}{f}"))] {
+        let source = dir.path().join(format!("{name}.nt"));
+        std::fs::write(&source, text)?;
+        let data = dir.path().join(name);
+        let cli = || {
+            let mut command = nrese(dir.path(), &data);
+            command.env("NRESE_REASONING_MODE", "rdfs");
+            command
+        };
+        let loaded = run(cli().arg("load").arg(&source))?;
+        assert!(loaded.status.success(), "{}", loaded.stderr);
+        let printed = run(cli().args(["print-query", "ASK { <urn:ex:a> <urn:ex:f> ?o }"]))?;
+        assert_eq!(printed.status.code(), Some(2), "{name}: {}", printed.stdout);
+        // The reasons follow their heading; the log lines before it name the store's path.
+        let told: Vec<String> = (printed.stderr.lines())
+            .skip_while(|line| !line.starts_with("not expressible"))
+            .map(str::to_owned)
+            .collect();
+        assert!(!told.is_empty(), "{name}: {}", printed.stderr);
+        reasons.push(told);
+    }
+    assert_eq!(reasons[0], reasons[1]);
+    Ok(())
+}
+
+/// Spec: the Owl 2 QL startup setting takes its value from the file,
+/// then the environment, then the command line, and rejects invalid input.
+#[test]
+fn ql_consistency_startup_setting_precedence() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("clash.nt");
+    std::fs::write(
+        &source,
+        "<http://www.w3.org/2002/07/owl#Thing> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://www.w3.org/2002/07/owl#Nothing> .\n",
+    )?;
+    let config = dir.path().join("server.toml");
+    std::fs::write(&config, "[reasoner]\nql_consistency = \"on\"\n")?;
+    for (name, env, overrides, succeeds, message) in [
+        ("file", None, None, false, "inconsistent"),
+        ("env", Some("off"), None, true, "not-assessed"),
+        (
+            "cli",
+            Some("off"),
+            Some("reasoner.ql_consistency=on"),
+            false,
+            "inconsistent",
+        ),
+        (
+            "invalid",
+            None,
+            Some("reasoner.ql_consistency=sometimes"),
+            false,
+            "sometimes",
+        ),
+    ] {
+        let mut command = nrese(dir.path(), &dir.path().join(name));
+        command
+            .env("NRESE_REASONING_MODE", "owl2-ql")
+            .env_remove("NRESE_QL_CONSISTENCY")
+            .arg("load")
+            .arg("--config")
+            .arg(&config);
+        if let Some(value) = env {
+            command.env("NRESE_QL_CONSISTENCY", value);
+        }
+        if let Some(value) = overrides {
+            command.args(["--set", value]);
+        }
+        if succeeds {
+            command.env("NRESE_TEST_REQUIRE_SKIPPED_QL", "1");
+        }
+        let output = run(command.arg(&source))?;
+        assert_eq!(
+            output.status.success(),
+            succeeds,
+            "{name}: {}",
+            output.stderr
+        );
+        let text = if succeeds {
+            output.stdout
+        } else {
+            output.stderr
+        };
+        assert!(text.contains(message), "{name}: {text}");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "fault-points")]
 #[test]
 fn published_answer_followup_cli_reports_quarantine_failure()
@@ -91,6 +417,117 @@ fn published_answer_followup_cli_reports_quarantine_failure()
     let output = run(&mut command)?;
     eprintln!("{}\n{}", output.status, output.stderr);
     let detail = "Error: the load completed at published revision 1. Its quarantine record couldn't be kept: simulated failure. Don't load it again.";
+    assert!(
+        output.stderr.lines().any(|line| line == detail),
+        "{}",
+        output.stderr
+    );
+    assert!(!output.status.success(), "{}", output.status);
+    Ok(())
+}
+
+#[cfg(feature = "fault-points")]
+#[test]
+fn quarantine_failure_without_publication_says_load_again() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("invalid.nt");
+    std::fs::write(&file, "this is not a statement\n")?;
+    let mut command = nrese(dir.path(), &dir.path().join("data"));
+    command
+        .env("NRESE_TEST_FAIL_QUARANTINE_COMMIT", "1")
+        .arg("load")
+        .arg(&file);
+    let output = run(&mut command)?;
+    let detail = "Error: the load published nothing. The quarantine record couldn't be kept: simulated failure. It's safe to load it again once the cause is resolved.";
+    assert_eq!(
+        output
+            .stderr
+            .lines()
+            .filter(|line| line.contains("simulated failure"))
+            .collect::<Vec<_>>(),
+        [detail],
+        "{}",
+        output.stderr
+    );
+    assert!(!output.status.success(), "{}", output.status);
+    Ok(())
+}
+
+/// The load whose file the store kept in the quarantine of the data directory `data`, the
+/// only file there; a run's `stderr` is shown if there isn't exactly one.
+#[cfg(feature = "fault-points")]
+fn kept_load(data: &std::path::Path, stderr: &str) -> std::io::Result<String> {
+    let kept = std::fs::read_dir(data.join("quarantine"))?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let loads = kept
+        .iter()
+        .filter_map(|name| name.strip_prefix("load-")?.strip_suffix(".jsonl"))
+        .collect::<Vec<_>>();
+    let [load] = loads[..] else {
+        panic!("{kept:?}\n{stderr}");
+    };
+    Ok(load.to_owned())
+}
+
+/// A load that published nothing, whose quarantine file was placed but couldn't be made
+/// durable or taken back: the error names the load and says when loading it again is safe.
+#[cfg(feature = "fault-points")]
+#[test]
+fn kept_quarantine_without_publication_says_when_to_load_again()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("invalid.nt");
+    std::fs::write(&file, "this is not a statement\n")?;
+    let data = dir.path().join("data");
+    let mut command = nrese(dir.path(), &data);
+    command
+        .env("NRESE_TEST_FAIL_QUARANTINE_REMOVAL", "1")
+        .arg("load")
+        .arg(&file);
+    let output = run(&mut command)?;
+    let load = kept_load(&data, &output.stderr)?;
+    let lines = output
+        .stderr
+        .lines()
+        .filter(|line| line.starts_with("Error:"))
+        .collect::<Vec<_>>();
+    let [line] = lines[..] else {
+        panic!("{}", output.stderr);
+    };
+    assert_eq!(
+        line,
+        format!(
+            "Error: the load published nothing. The quarantine record couldn't be kept: the quarantine's directory sync failed (a test's). This load's quarantine may have been kept as quarantine/load-{load}.jsonl in the server's data directory. If that file is there, don't load it again. If it isn't, loading it again is safe. If the server restarts before you load it again, check again."
+        )
+    );
+    assert!(!output.status.success(), "{}", output.status);
+    Ok(())
+}
+
+/// A load that published, whose quarantine file was placed but not made durable: the error
+/// names the load whose records stay listed, the one whose file the store kept.
+#[cfg(feature = "fault-points")]
+#[test]
+fn published_load_names_its_kept_quarantine() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("mixed.nt");
+    std::fs::write(
+        &file,
+        "<urn:a> <urn:p> \"one\" .\nthis is not a statement\n",
+    )?;
+    let data = dir.path().join("data");
+    let mut command = nrese(dir.path(), &data);
+    command
+        .env("NRESE_TEST_FAIL_QUARANTINE_SYNC", "1")
+        .arg("load")
+        .arg(&file);
+    let output = run(&mut command)?;
+    let load = kept_load(&data, &output.stderr)?;
+    let detail = format!(
+        "Error: the load completed at published revision 1. Its quarantine record couldn't be kept: the quarantine's directory sync failed (a test's). This load's records are listed under load ID {load}, but a power loss may lose them. Don't load it again."
+    );
     assert!(
         output.stderr.lines().any(|line| line == detail),
         "{}",
@@ -187,5 +624,20 @@ fn load_of_a_clash_owl2_dl_reads_differently_fails_as_undecided()
         output.stdout,
         output.stderr
     );
+    Ok(())
+}
+
+/// Pins the current `--help` output and exit status byte-for-byte before config refactors.
+#[test]
+fn help_output_is_pinned() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let output = run(Command::new(env!("CARGO_BIN_EXE_nrese-server"))
+        .current_dir(dir.path())
+        .env_remove("RUST_LOG")
+        .env("NO_COLOR", "1")
+        .arg("--help"))?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, "");
+    assert_eq!(output.stderr, "Error: unsupported argument: \"--help\"\n");
     Ok(())
 }

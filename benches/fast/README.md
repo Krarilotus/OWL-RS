@@ -37,7 +37,7 @@ python benches/fast/fast.py clean [--build] [--data]     this checkout's scratch
 | `queries/` | the cases' SPARQL (LUBM's and OWL2Bench's come from `../reasoning/queries`) |
 | `rules/`, `shapes/` | the user-rules case's N3 and Datalog programs; the SHACL case's shapes |
 | `crates/nrese-store/examples/perf_lab/` | the measuring tool: `generate.rs` (the data), `modes.rs` (commits with readers, clients, canonicalisation, the store's classification), `main.rs` (with `--routes`: each query's rewrites, operators and, under `owl2-dl`, its status and path) |
-| `../baselines/fast/` | NRESE's runs, one compact record each (`<date>-<label>.json`; "What is kept") |
+| `../baselines/fast/` | NRESE's runs, one compact record each (`<date>-<label>.json`; "What is kept"); our hosts' in the private overlay's `baselines/fast/` |
 
 ## A case
 
@@ -84,11 +84,19 @@ timeout) to run once more past it, so that its record says what it needs.
   data goes to `NRESE_FAST_DATA` (default `~/nrese-bench/fast-data`), seeded from the
   verified fast inputs. The peak is the scope's `memory.peak`, the same kind (`cgroup`)
   as a container's. It builds nothing and converts no ontology.
-- Page cache warm and cold: a cold-start case (`page_cache = ["warm", "cold"]`:
-  `open-first-query`, `reopen-dbpedia`) alternates fresh processes that meet the page cache
-  warm and emptied (the host's `cold_cache` command in [hosts.toml](../hosts.toml), run
-  before each cold one); each mode is a series of its own and the metric is the sum of
-  their medians. A host without the command runs warm only and notes it.
+- Page cache warm, cold and store-cold: a cold-start case (`page_cache = ["warm", "cold",
+  "store-cold"]`: `open-first-query`, `reopen-dbpedia`) alternates fresh processes that meet
+  the page cache warm, emptied (the host's `cold_cache` command in [hosts.toml](../hosts.toml),
+  run before each cold one), and emptied with the binary and its libraries read back in
+  (store-cold: the store cold, the code warm; native runtime only). Each mode is a series of
+  its own; the metric is the sum of the warm and cold medians (store-cold stays out of it, so
+  it compares with earlier reports). A host without the command runs warm only and notes it.
+  A list with an emptied mode starts with warm: the first process runs the setup. Each mode
+  costs the case's fresh processes once more per pass and side (`open-first-query` 20,
+  `reopen-dbpedia` 3), and its series join the release gate's comparison family (9 and 27 per
+  baseline), which tightens the family's thresholds a little. A fast compare of a report from
+  before store-cold against one after it says "not comparable" for these two cases: their
+  series differ, which is expected and not a fault.
 - A quiet slot per case: each case's timed repetitions, and each comparison's runs, hold
   the machine's quiet slot (`scripts/quiet-slot.sh`: one timing at a time, no build running,
   new builds waiting), taken per case so other builds wait minutes, not the whole run.
@@ -97,6 +105,12 @@ timeout) to run once more past it, so that its record says what it needs.
   does not start the measurement; the driver fails that slot acquisition. Zero checks
   without waiting. Process-inspection failures also abort (exit 2). `NRESE_QUIET_SLOT=0`
   skips the slot for counts; it is not a way to accept timings under compiler contention.
+- `watch`, in every `pass-*.json` of `fast.py block` (one watch per block) and in each record
+  of a run (`scope` case: the slot's watcher, or with `NRESE_QUIET_SLOT=0` the case's own):
+  `{"verdict": "quiet" | "disturbed" | "unwatched", "watcher": 2, "scope", "samples",
+  "unowned_share", "why"}` (`why` only when unwatched: not Linux, the Docker runtime,
+  `GATE_QUIET=0`, no samples, the watcher failed). Only a quiet watch counts in a verdict
+  (`release_gate.watched()`, benches/PROTOCOL.md, the disturbed block).
 - Memory: the case's peak is the process's since it started (`peak_mib`, kind
   `lifetime`), each phase's its own (`VmHWM` from the phase's start, `phases`). The cgroup's
   peak (the container's or, natively, the scope's `memory.peak`, `cgroup_peak_mib`) is
@@ -182,7 +196,7 @@ Every block times copies of the builds made for it ([PROTOCOL.md §5, "the unit"
 - Catalog cases, through the gate's steps: `release-gate.sh build REV` for each side, then `prepare HARNESS` with `GATE_BASELINES=base GATE_CASES=...`. Then `block N HARNESS 1 - base=REV cand=REV` for N = 1..k (four reports a block), and `report HARNESS cand=REV base=REV`.
 - Directly: `fast.py block --block N --cases C --side base:BINDIR:REV --side cand:BINDIR:REV --seed S --fresh-copies DIR --out PASSES`. This needs the native runtime and prepared data, and a BINDIR laid out like a gate build (`release/examples/perf_lab`, REVISION, SHA256SUMS).
 - A hand-rolled `perf_lab` loop (no catalog case): at each block's start run `cp -a "$BIN" "$W/copy-$k-$side" && sync` for each side, time from the copy, and `rm -rf` it at the block's end. Never time one file in two blocks.
-- The verdict: `release_gate.py report` takes the host's A-A' floor from `noise-floor/HOST.toml` (`release_gate.py floor`), or says the host has none.
+- Each pass saves the host's A-A' floor and the overlay digest. `release_gate.py report` uses those readings, and confirmation requires the same floor and overlay. `jobs` and `confirm` default to the overlay's `jobs/` directory and require output outside the public checkout.
 
 ## What is kept
 
@@ -190,7 +204,8 @@ A run writes two files:
 - **The full report**, outside git: `~/nrese-bench/reports/fast/<date>-<label>.json`
   (`NRESE_BENCH_REPORTS` moves it). It holds
   every sample and each case's raw result, 1-3 MB a run.
-- **The compact record**, committed: `../baselines/fast/<date>-<label>.json`, 0.1-0.3 MB. It
+- **The compact record**, committed: `../baselines/fast/<date>-<label>.json` (the private
+  overlay's `baselines/fast/` when `NRESE_BENCH_PRIVATE` is set), 0.1-0.3 MB. It
   holds the run's commit, machine and configuration. Per case and repetition it holds the
   status, the checks and routes (long values shortened), the work counters, the metric, the
   peaks and the case's time. Each series is kept as 41 order statistics. It names the full

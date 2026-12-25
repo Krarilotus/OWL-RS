@@ -7,16 +7,17 @@ the §0 guards green and the W3C suites' counts what they must be?
         the cases a host giving GB can run at their declared caps; the others, with why
     release_gate.py report --passes DIR --candidate NAME --side NAME=REV ... --require NAME,...
                            --harness-revision REV [--min-passes 4] [--diagnostic]
-                           [--not-run CASE=WHY] [--out MD] [--json JSON]
+                           [--not-run CASE=WHY] [--round-one JSON] [--out MD] [--json JSON]
         the timed part: DIR holds the passes, pass-N-SIDE.json, each a full `fast.py run
         --reps 1 --prepared` report of one side's binaries over the same harness and data
     release_gate.py w3c LOGDIR --expected benches/fast/w3c-expected.toml [--run --identity ID] [--json JSON]
         the declared kits (--run: launched here first), each one's outcome and its suites' counts
     release_gate.py guards [--names NAMES] --log LOG [--run --identity ID] [--json JSON]
     release_gate.py verdict --candidate REV [--checkout DIR] --timed JSON [--timed JSON] --w3c JSON
-                            --guards JSON [--out MD]
+                            --guards JSON [--full-correctness] [--out MD]
         every part, each bound to REV's tree (a check by its receipt), under the policy at REV
-        (benches/release-tradeoffs.toml)
+        (benches/release-tradeoffs.toml), the known open faults at REV named
+        (scripts/lib/known-faults.tsv); --full-correctness: a cut that claims it needs that list, empty
 
 Each subcommand exits 0 only when its part passes; `verdict` only when every part does.
 """
@@ -51,6 +52,15 @@ from suitekit.hosts import run_identity  # noqa: E402
 from suitekit.checkout import STORED_OBJECTS, checkout_differs  # noqa: E402,F401
 
 CAMPAIGN_BLOCKS = 2  # blocks a round at least (each: every case on every side, twice, as a palindrome)
+LANDING_BLOCKS = 8
+# A complete pair exits zero even when it records a release verdict failure (1); the first report says
+# whether its pair is due, `pair_due`, which schedules it (2); its words say what the rounds showed,
+# "nothing screened" or "screened, not confirmed", never "cleared" (3). Mode C plans only with a harness of
+# this one.
+PAIRED_REPORT_VERSION = 3
+LANDING_CASES = ("load-entities", "load-threads", "q-snowflake", "q-star", "op-group", "commits-plain",
+                 "commits-rdfs", "custom-tc", "rl-single-thread", "rl-clique", "ql-lubm10", "dl-pipeline",
+                 "shacl-lubm", "deletes-tail", "writes-under-readers")
 PASS_FILE = re.compile(r"pass-(\d+)-([A-Za-z0-9_.-]+)\.json$")
 
 
@@ -84,9 +94,60 @@ def load_passes(directory: Path) -> list[dict]:
     for path in sorted(directory.glob("pass-*.json")):
         match = PASS_FILE.search(path.name)
         if match:
+            report = json.loads(path.read_text(encoding="utf-8"))
             passes.append({"n": int(match.group(1)), "side": match.group(2), "path": path.name,
-                           "report": json.loads(path.read_text(encoding="utf-8"))})
+                           "report": report, "sidecar": sidecar(directory, report)})
     return passes
+
+
+def sidecar(directory: Path, report: dict) -> dict | None:
+    """The quiet-block-<n>.json beside a block's pass: its block's watch (release-gate.sh's watcher,
+    version 1, before 8 Dec 2026; fast.py block's since), or None."""
+    path = directory / f"quiet-block-{report.get('block')}.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
+def unwatched_why(p: dict) -> str | None:
+    """Why a pass doesn't count as watched (None: it does). Its own `watch` (fast.py block, watcher
+    version 2 or later), else its block's sidecar (load_passes()), whose version 1 counts."""
+    w = p["report"].get("watch")
+    if w is None and (w := p.get("sidecar")) is None:
+        return "no watch record and no quiet-block sidecar"
+    if "watch" in p["report"] and w.get("watcher", 1) < 2:
+        return f"watcher version {w.get('watcher', 1)}"
+    if w.get("verdict") not in ("quiet", "disturbed"):
+        return w.get("why") or f"verdict {w.get('verdict')!r}"
+    return None if w.get("samples") else "no samples"
+
+
+def watched(passes: list[dict]) -> tuple[list[dict], dict]:
+    """The passes a verdict may use, and the round's watch reading (benches/PROTOCOL.md, the
+    disturbed block): a pass counts only when watched and found quiet. A block with a disturbed
+    pass is left out, all its sides together (they shared one watcher), a repeat disturbed again
+    too. The reading: "disturbed: rerun" when fewer blocks are left than ran, "unwatched" when a
+    pass has no valid watch, else "quiet"; either of the first two blocks the round."""
+    unwatched: dict = {}
+    disturbed: dict = {}
+    for p in passes:
+        block = p["report"].get("block")
+        w = p["report"].get("watch") or p.get("sidecar")
+        if why := unwatched_why(p):
+            unwatched.setdefault(block, why)
+        elif w["verdict"] == "disturbed":
+            disturbed.setdefault(block, (w, (p.get("sidecar") or {}).get("repeat")))
+    kept = [p for p in passes if p["report"].get("block") not in disturbed and not unwatched_why(p)]
+    ran, left = {p["report"].get("block") for p in passes}, {p["report"].get("block") for p in kept}
+    problems = [f"block {b}: {'its repeat ' if repeat else ''}disturbed (work not the job's above a core in "
+                f"{w.get('unowned_share', 0):.0%} of {w.get('samples', 0)} samples): left out, all its sides"
+                for b, (w, repeat) in sorted(disturbed.items(), key=lambda x: str(x[0]))]
+    problems += [f"block {b}: unwatched ({why})" for b, why in sorted(unwatched.items(), key=lambda x: str(x[0]))]
+    verdict = "disturbed: rerun" if disturbed else "unwatched" if unwatched else "quiet"
+    if verdict != "quiet":
+        problems.insert(0, f"{verdict}: {len(left)} of {len(ran)} blocks watched and quiet")
+    return kept, {"verdict": verdict, "problems": problems}
 
 
 
@@ -176,11 +237,14 @@ def fleet_host_errors(passes: list[dict], host: str) -> list[str]:
     return out
 
 
-def provenance_errors(passes: list[dict], sides: dict[str, str], harness: str, planned: list[str]) -> list[str]:
+def provenance_errors(passes: list[dict], sides: dict[str, str], harness: str, planned: list[str],
+                      *, host_errors: list[str] | None = None, verified_binaries: dict | None = None) -> list[str]:
     """What each pass must say about itself: complete, one repetition of exactly the planned
     cases, the clean harness revision at start and end, its side's verified binaries (the same
     in every pass of the side), the same prepared data unchanged, one host and configuration."""
     errors, binaries, prepared, identities, options, layouts = [], {}, set(), set(), {}, {}
+    all_verified = True
+    registry = hosts_registry.public_registry() if passes else {}
     for p in passes:
         r, name = p["report"], p["path"]
         if r.get("reps") != 1:
@@ -201,17 +265,22 @@ def provenance_errors(passes: list[dict], sides: dict[str, str], harness: str, p
         for key in ("binaries", "binaries_finished"):
             b = r.get(key) or {}
             if not b.get("verified") or b.get("revision") != rev:
+                all_verified = False
                 errors.append(f"{name}: {key}: revision {b.get('revision')} verified {b.get('verified')}, "
                               f"expected {rev} verified")
-        if (r.get("binaries") or {}).get("sha256") != (r.get("binaries_finished") or {}).get("sha256"):
+        built = r.get("binaries") or {}
+        hashes = built.get("sha256")
+        if hashes != (r.get("binaries_finished") or {}).get("sha256"):
+            all_verified = False
             errors.append(f"{name}: binaries changed during the pass")
+        if not isinstance(hashes, dict) or not hashes:
+            all_verified = False
         if not (r.get("instance") or {}).get("built"):
             # Blocks timing one cached instance of a build share its offset (lks-aa-20): no
             # independent units (fast.py block --fresh-copies).
             errors.append(f"{name}: timed its side's build in place, not a copy made for its block")
-        layout = (r.get("binaries") or {}).get("layout", 1)
-        binaries.setdefault((p["side"], layout), set()).add(
-            json.dumps((r.get("binaries") or {}).get("sha256"), sort_keys=True))
+        layout = built.get("layout", 1)
+        binaries.setdefault((p["side"], layout), set()).add(json.dumps(hashes, sort_keys=True))
         layouts.setdefault(p["side"], Counter())[layout] += 1
         info = r.get("prepared") or {}
         if not info:
@@ -220,10 +289,13 @@ def provenance_errors(passes: list[dict], sides: dict[str, str], harness: str, p
             errors.append(f"{name}: prepared data changed during the pass: {info['changed'][:3]}")
         prepared.add(info.get("manifest_sha256"))
         options.setdefault(p["side"], set()).add(json.dumps(r.get("options"), sort_keys=True))
-        identities.add(json.dumps({**run_identity(r.get("machine") or {}, r.get("started", "")),
+        identities.add(json.dumps({**run_identity(r.get("machine") or {}, r.get("started", ""), registry),
                                    "runtime": r.get("runtime")}, sort_keys=True))
     errors += [f"{side}: different binaries in its passes" + (f" of layout {layout}" if layout > 1 else "")
                for (side, layout), shas in binaries.items() if len(shas) > 1]
+    if verified_binaries is not None and all_verified and all(len(shas) == 1 for shas in binaries.values()):
+        for (side, layout), shas in binaries.items():
+            verified_binaries.setdefault(side, {})[str(layout)] = json.loads(next(iter(shas)))
     # Builds of several layouts (release-gate.sh GATE_LAYOUTS): every side the same layouts as
     # often, so that a layout's luck falls on all alike.
     if len({json.dumps(sorted(c.items())) for c in layouts.values()}) > 1:
@@ -242,7 +314,10 @@ def provenance_errors(passes: list[dict], sides: dict[str, str], harness: str, p
     if len(prepared) > 1:
         errors.append("the passes read different prepared data")
     if len(identities) > 1:
-        errors.append("not one host and configuration: " + " | ".join(sorted(identities)))
+        error = "not one host and configuration: " + " | ".join(sorted(identities))
+        errors.append(error)
+        if host_errors is not None:
+            host_errors.append(error)
     return errors
 
 
@@ -596,6 +671,8 @@ def block_contrasts(base: list[list[float]], base_blocks: list, new: list[list[f
 # doesn't reject is `unresolved`, never neutral): times to the reported step (quantum(), batches
 # dividing it), peaks in bytes where reported, else whole MiB.
 COUNTER_STEP = {"ms": 0.001, "MiB": 1.0, "bytes": 1.0, "qps": 0.0}
+# `verdict`'s exit when nothing else blocks and a timed row is neither confirmed nor bounded (verdict()): no pass.
+UNDECIDED_EXIT = 6
 # Verdicts below the counter's resolution, decided by the readings themselves and kept out of the
 # Holm family (an untestable hypothesis there would only lower every other's alpha / m), each
 # reported (the below-resolution design, 14 Nov 2026): every block below one step on both sides,
@@ -649,9 +726,9 @@ def dimension(base: list[list[float]], base_blocks: list, new: list[list[float]]
     elif r["p"] <= gatestats.ALPHA * gatestats.PAIR_WEIGHTS[0]:
         out["status"] = "loss shown"         # this round: a confirmation is due (rounds_needed)
     elif r.get("below_resolution") or below:
-        out["status"] = "unresolved"         # within the counter's step, no loss shown
+        out["status"] = "unresolved"         # within the counter's step: undecided below it
     else:
-        out["status"] = "no loss shown"
+        out["status"] = "undecided"          # not screened, and this gate bounds no loss: never "no loss"
     return out
 
 
@@ -684,11 +761,11 @@ def family_of(catalog: list[dict], cases: list[str], baselines: tuple[str, ...] 
         if case.get("outcome", "ok") != "ok":
             continue
         tool = case.get("tool", "perf_lab")
-        # A classifier's phases and its process's whole run, their cover (COVER).
-        series = manifest_["series"].get(name) or (list(fast.DL_PHASES) if tool == "tableau" else
-                                                   list(case.get("phases") or (
-                                                       [*DL_TOOL_PHASES[tool], cases_registry.WHOLE_RUN]
-                                                       if tool in DL_TOOL_PHASES else ["_"])))
+        # A DL tool's phases and its whole run, their cover (COVER): the tableau's each file's, a
+        # classifier's its process's.
+        phases = fast.DL_PHASES if tool == "tableau" else DL_TOOL_PHASES.get(tool)
+        series = manifest_["series"].get(name) or (
+            list(case.get("phases") or ([*phases, cases_registry.WHOLE_RUN] if phases else ["_"])))
         dims = [f"time/{s}" for s in series]
         dims += [f"qps/{n}" for n in manifest_["clients"].get(name, [])]
         dims.append("memory/anon_kernel")
@@ -731,8 +808,9 @@ def decide(parts: list[list[dict]]) -> dict:
     (blocks unless an approved trade-off covers it); `pending`: a round that could still reject it
     hasn't run (round 2 for a round-1 p within 0.9 alpha; round 3 for one measured in round 2 that
     round 3 could still get rejected, whether or not round 1 flagged it: a loss first seen while
-    confirming another is confirmed too, not dropped); everything else passes at the end of its
-    budget."""
+    confirming another is confirmed too, not dropped); `undecided`: every other row compared and not
+    rejected. This gate bounds no loss, so none of them is shown to be no loss: a timed part with
+    one is undecided, never passed (the owner's bar: no word says "no loss" without a bound)."""
     family, rounds_p, where, untested, resolution = [], {}, {}, {}, {}
     for rounds in parts:
         declared = rounds[0].get("family") or list(rounds[0].get("pvalues", {}))
@@ -776,8 +854,9 @@ def decide(parts: list[list[dict]]) -> dict:
             pending.append(h)
         elif h in third and h in best:
             pending.append(h)
+    undecided = [h for h in family if h not in rejected and h not in pending and h not in untested]
     return {"family": family, "m": len(family), "combined": combined, "rounds": rounds_p,
-            "losses": sorted(rejected, key=lambda h: combined[h]), "pending": pending,
+            "losses": sorted(rejected, key=lambda h: combined[h]), "pending": pending, "undecided": undecided,
             "not_compared": {h: untested[h] for h in family if h in untested}, "outside": outside}
 
 
@@ -1057,11 +1136,65 @@ def read_floor(path: Path) -> dict | None:
     """A host's floor (noise-floor/<host>.toml), or None where none was measured."""
     if not path.is_file():
         return None
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
-    return {"source": f"{path.name}: {data.get('source', '?')}", "cases": data.get("cases", {})}
+    return as_floor(path.name, tomllib.loads(path.read_text(encoding="utf-8")))
 
 
-FLOORS = ROOT / "benches" / "fast" / "noise-floor"
+def host_floor(host: str) -> dict | None:
+    """Host `host`'s floor where this process finds it: in a fleet job, the floors the job carries;
+    else the private overlay's noise-floor/ where one is set, else here (suitekit/hosts.py floor())."""
+    found = hosts_registry.floor(host)
+    return as_floor(*found) if found else None
+
+
+def as_floor(name: str, data: dict) -> dict:
+    return {"source": f"{name}: {data.get('source', '?')}", "cases": data.get("cases", {})}
+
+
+def round_inputs(host: str, environ: dict | None = None) -> dict:
+    """Snapshot the timing inputs before the round is measured."""
+    overlay = hosts_registry.resolve_overlay(environ)
+    found = (overlay.floor(host) if overlay else hosts_registry.public_floor(host)) if host else None
+    return {"overlay": overlay.identity if overlay else None, "floor": as_floor(*found) if found else None}
+
+
+def valid_round_inputs(inputs: object) -> bool:
+    if not isinstance(inputs, dict) or set(inputs) != {"overlay", "floor"}:
+        return False
+    floor = inputs["floor"]
+    return hosts_registry.valid_identity(inputs["overlay"]) and (floor is None or (
+        isinstance(floor, dict) and isinstance(floor.get("source"), str) and isinstance(floor.get("cases"), dict)
+        and all(isinstance(dims, dict) and all(type(value) in (float, int) and math.isfinite(value) and value >= 0
+                                             for value in dims.values()) for dims in floor["cases"].values())))
+
+
+def pass_inputs(passes: list[dict], expected: dict | None = None) -> tuple[dict | None, list[str]]:
+    if not passes:
+        return None, ["no passes with recorded timing inputs"]
+    inputs = passes[0]["report"].get("timing_inputs")
+    if not valid_round_inputs(inputs):
+        return None, ["the passes do not record a recoverable timing floor and overlay"]
+    if (expected is not None and inputs != expected) or any(
+            p["report"].get("timing_inputs") != inputs or
+            (p["report"].get("machine") or {}).get("overlay") != inputs["overlay"] for p in passes):
+        return None, ["the round's timing floor or overlay differs between its evidence"]
+    return inputs, []
+
+
+def private_report(report: dict) -> bool:
+    return (hosts_registry.private_run(report.get("machine") or {})
+            or (report.get("timing_inputs") or {}).get("overlay") is not None
+            or bool((report.get("context") or {}).get("host")))
+
+
+def round_input_errors(parts: list[list[dict]]) -> list[str]:
+    readings = [[report.get("timing_inputs") for report in rounds] for rounds in parts]
+    if any(not valid_round_inputs(inputs) for rounds in readings for inputs in rounds):
+        return ["a round has no recoverable timing floor and overlay"]
+    if len({inputs["overlay"] for rounds in readings for inputs in rounds}) > 1:
+        return ["the rounds used different private overlays"]
+    if any(any(inputs["floor"] != rounds[0]["floor"] for inputs in rounds[1:]) for rounds in readings):
+        return ["the rounds of a timed part used different floors"]
+    return []
 
 
 def quiet_verdicts(directory: Path) -> tuple[dict, list[str]]:
@@ -1070,7 +1203,7 @@ def quiet_verdicts(directory: Path) -> tuple[dict, list[str]]:
     suspends only the job's own: other work is left running and its load recorded), or whose
     suspensions weren't all resumed. A disturbed block was left out and run once more
     (quiet-block-<n>-disturbed-<t>.json, its reports disturbed-*); a repeat disturbed again
-    was kept ("repeat")."""
+    ("repeat") is left out too, since 8 Dec 2026 (watched())."""
     verdicts, notes = {}, []
     for n in sorted({int(m.group(1)) for p in directory.glob("quiet-block-*-disturbed-*.json")
                      if (m := re.search(r"quiet-block-(\d+)-disturbed-\d+\.json$", p.name))}):
@@ -1087,7 +1220,7 @@ def quiet_verdicts(directory: Path) -> tuple[dict, list[str]]:
         verdicts[n] = v
         if v.get("verdict") == "disturbed":
             notes.append(f"block {n}: {'its repeat ' if v.get('repeat') else ''}disturbed"
-                         f"{', kept' if v.get('repeat') else ''}: work that isn't this job's used more than a core in "
+                         f"{', left out' if v.get('repeat') else ''}: work that isn't this job's used more than a core in "
                          f"{v.get('unowned_share', 0):.0%} of {v.get('samples', 0)} samples (left running, never suspended)")
         if v.get("not_resumed"):
             notes.append(f"block {n}: suspensions not resumed: {v['not_resumed']}")
@@ -1100,16 +1233,153 @@ def fmt(x) -> str:
 
 # --- the timed part ----------------------------------------------------------------------------
 
+def confirmation_layout_errors(context: dict, verified_binaries: dict) -> list[str]:
+    """Why a confirmation round of a one-layout gate (context round 1 or later, layouts 1) is not
+    shown to have run every side's layout-2 build (CONFIRM_LAYOUT), decided by the builds the passes
+    verified (their recorded layout and hashes), not by when they ran. release-gate.sh refuses a
+    layout-2 build byte-identical to layout 1, so such a build is other code placement than round
+    1's. Round 1 (round 0) and a gate of several layouts, which rotates them, need nothing here."""
+    try:
+        round_, layouts = int(context.get("round", 0) or 0), int(context.get("layouts", 1) or 1)
+    except (TypeError, ValueError):
+        return [f"the round's context names no round and layout count ({context.get('round')!r}, "
+                f"{context.get('layouts')!r})"]
+    if round_ < 1 or layouts > 1:
+        return []
+    want = str(CONFIRM_LAYOUT)
+    if not verified_binaries:
+        return [f"confirmation round {round_}: no verified builds, so none shown to be layout {want}"]
+    return [f"confirmation round {round_}: {side} ran its builds of layout {', '.join(sorted(by_layout))}, "
+            f"not its layout-{want} build"
+            for side, by_layout in sorted(verified_binaries.items()) if set(by_layout) != {want}]
+
+
+# The timed binaries a layout shuffles (release-gate.sh build, layouts 2..K), as release paths.
+PLACED_TOOLS = tuple(f"release/examples/{t}" for t in ("perf_lab", "tableau_consistency", "context_classify",
+                                                       "classify")) + ("release/nrese-server",)
+
+
+def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
+    """For every confirmation report of a release gate, before any round is combined, decided from the
+    builds the reports recorded, whatever harness or build script wrote them: confirmation_layout_errors();
+    the same candidate and baselines as round 1, whose timed sides (the candidate, and each baseline that
+    isn't an earlier one's build) must all be present; and each side's timed binaries (PLACED_TOOLS) other
+    files than its round-1 build's. A report its own check refused, one from a harness that records no
+    builds, one that folded a side round 1 timed, or a layout 2 holding one of round 1's binaries (a build
+    script that copied it) confirms nothing. Landing rounds keep the plain build."""
+    def sides_of(report: dict) -> tuple:
+        return (report.get("candidate") or {}).get("revision"), report.get("baselines") or {}
+
+    def layouts_of(report: dict):
+        try:
+            return int((report.get("context") or {}).get("layouts", 1) or 1)
+        except (TypeError, ValueError):
+            return None
+
+    errors = []
+    for rounds in parts:
+        first = rounds[0].get("verified_binary_hashes") or {}
+        for report in rounds:
+            if report.get("landing"):
+                continue
+            ctx = report.get("context") or {}
+            built = report.get("verified_binary_hashes") or {}
+            found = confirmation_layout_errors(ctx, built)
+            errors += found
+            if found or int(ctx.get("round", 0) or 0) < 1:
+                continue
+            # The gate's mode is round 1's: a confirmation that declares another layout count is no confirmation.
+            mode = layouts_of(rounds[0])
+            if mode is None or mode < 1:
+                errors.append(f"confirmation round {ctx['round']}: round 1 names no layout count of 1 or more")
+                continue
+            if layouts_of(report) != mode:
+                errors.append(f"confirmation round {ctx['round']}: its layout count is not round 1's")
+                continue
+            if mode > 1:  # several layouts rotate; nothing is asked of a confirmation here
+                continue
+            if sides_of(report) != sides_of(rounds[0]):
+                errors.append(f"confirmation round {ctx['round']}: its candidate and baselines are not round 1's")
+                continue
+            timed, seen = ["cand"], set()
+            for side, rev in (rounds[0].get("baselines") or {}).items():
+                if rev not in seen:
+                    timed.append(side)
+                    seen.add(rev)
+            for side in timed:
+                now, before = (built.get(side) or {}).get(str(CONFIRM_LAYOUT)), (first.get(side) or {}).get("1")
+                if not now or not before:
+                    errors.append(f"confirmation round {ctx['round']}: {side} has no recorded "
+                                  f"{'layout-2' if not now else 'round-1'} build to compare")
+                    continue
+                errors += [f"confirmation round {ctx['round']}: {side}'s {tool} is round 1's build, not one placed elsewhere"
+                           for tool in PLACED_TOOLS if tool in before and now.get(tool) in (None, before[tool])]
+    return errors
+
+
+def sweep_orders(passes: list[dict], candidate: str, baselines: list[str]) -> list[dict]:
+    """The gate's named cases beside their rows (fast.py block, GATE_REVERSED): per case, series and baseline, the
+    candidate against the baseline in the block's order and with the case's sweep reversed, each the median over
+    the blocks where both sides read (a run that failed on one side leaves its block out on both) of the block's
+    ratio, each side's block value the median of its passes' medians there; `blocks`, how many the reversed ratio
+    rests on; `unread`, the two sides' reversed runs that read nothing, by status. Every named series keeps its rows
+    against every timed baseline, read or not: a reading that failed shows as failed, never vanishes. Medians, no
+    test: no hypothesis, never in the family or the floor. A ratio that holds reversed is the case's; one that
+    follows its place is the sequence's."""
+    named = {r.get("case") for p in passes for r in p["report"].get("beside", []) if r.get("order") == "reversed"}
+    unread: dict = {}
+    for p in passes:
+        for r in p["report"].get("beside", []):
+            if r.get("case") in named and r.get("status") != "ok":
+                counts = unread.setdefault(r["case"], {}).setdefault(p["side"], {})
+                counts[r.get("status") or "?"] = counts.get(r.get("status") or "?", 0) + 1
+
+    def by_block(key: str) -> dict:
+        found: dict = {}
+        for p in passes:
+            for r in p["report"].get(key, []):
+                if r.get("case") in named and r.get("status") == "ok":
+                    for series, values in (r.get("samples") or {}).items():
+                        if values := [v for v in values if v is not None]:
+                            found.setdefault((r["case"], series), {}).setdefault(p["side"], {}).setdefault(
+                                p["report"].get("block"), []).append(statistics.median(values))
+        return {k: {side: {b: statistics.median(v) for b, v in blocks.items()} for side, blocks in sides.items()}
+                for k, sides in found.items()}
+
+    def ratios(values: dict, baseline: str) -> list[float]:
+        a, b = values.get(candidate, {}), values.get(baseline, {})
+        return [a[k] / b[k] for k in sorted(set(a) & set(b), key=str) if b[k]]
+    in_sequence, reversed_ = by_block("records"), by_block("beside")
+    # Every series a named case's runs carry, read or not: one null throughout, in both orders, has no block value.
+    carried = {(r.get("case"), s) for p in passes for key in ("records", "beside") for r in p["report"].get(key, [])
+               if r.get("case") in named for s in (r.get("samples") or {})}
+    rows = []
+    for case in sorted(named, key=str):
+        series = sorted({s for c, s in carried if c == case}) or ["-"]
+        for s in series:
+            for b in baselines:
+                seq, rev = ratios(in_sequence.get((case, s), {}), b), ratios(reversed_.get((case, s), {}), b)
+                rows.append({"case": case, "series": s, "baseline": b,
+                             "in_sequence": statistics.median(seq) if seq else None,
+                             "reversed": statistics.median(rev) if rev else None, "blocks": len(rev),
+                             "unread": {side: v for side, v in unread.get(case, {}).items() if side in (candidate, b)}})
+    return rows
+
+
 def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: list[str], harness: str,
          min_blocks: int = CAMPAIGN_BLOCKS, diagnostic: bool = False, not_run: dict | None = None,
          catalog: list[dict] | None = None, elsewhere: dict | None = None,
          context: dict | None = None, family: list[str] | None = None, floor: dict | None = None,
-         baseline_candidate: bool = False) -> dict:
+         baseline_candidate: bool = False, timing_errors: list[str] | None = None,
+         *, require_valid_passes: bool = False, confirm_layout: bool = False) -> dict:
     """One round of one timed part: the schedule and provenance checked, every comparison's
     blocks tested; each declared hypothesis's p-value (untested: 1). The decision over the family
     and the rounds is verdict()'s, which alone applies the owner's policy (load_policy()), read
     at the candidate's commit. `floor`: the host's A-A' noise floor (read_floor()).
-    `baseline_candidate`: an A-A' control's candidate is a baseline, with its own optimizer route."""
+    `baseline_candidate`: an A-A' control's candidate is a baseline, with its own optimizer route.
+    `confirm_layout`: a release gate's round (release-gate.sh report), whose confirmation rounds must
+    have run the layout-2 builds (confirmation_layout_errors()); a landing timing's (mode C) and an
+    A-B-B-A's rounds run the plain build in every round, and don't ask it."""
     not_run, elsewhere = dict(not_run or {}), dict(elsewhere or {})
     if candidate not in sides:
         raise ValueError(f"the candidate {candidate} is no declared side")
@@ -1123,6 +1393,7 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
         if same is not None:
             aliases[s] = same
     context = dict(context or {})
+    ordered_passes = sorted(passes, key=lambda p: p["n"])
     summary = {"candidate": {"name": candidate, "revision": sides[candidate]},
                "baselines": {s: sides[s] for s in baselines}, "harness": harness,
                "policy": {"alpha": gatestats.ALPHA, "pair_weights": gatestats.PAIR_WEIGHTS,
@@ -1131,10 +1402,10 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
                           "floor": (floor or {}).get("source")},
                "passes": [{"n": p["n"], "side": p["side"], "file": p["path"], "block": p["report"].get("block"),
                            "run": p["report"].get("run"), "layout": p["report"].get("layout")}
-                          for p in sorted(passes, key=lambda p: p["n"])],
+                          for p in ordered_passes],
                "diagnostic": diagnostic or min_blocks < CAMPAIGN_BLOCKS, "required": required,
                "context": context, "flagged": [], "other_blocking": [], "pvalues": {}, "resolution": {}, "emerged": [],
-               "not_run": not_run, "elsewhere": elsewhere, "errors": [],
+               "not_run": not_run, "elsewhere": elsewhere, "errors": list(timing_errors or ()),
                "candidate_failures": {}, "known_issues": {}, "fixed": {}, "comparisons": {}, "blocking": []}
     if missing := [s for s in required if s not in baselines]:
         summary["errors"].append(f"required baselines missing: {', '.join(missing)}")
@@ -1142,6 +1413,7 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
         summary["errors"].append("no baseline")
     status_only = {c["name"] for c in (catalog or []) if c.get("outcome", "ok") != "ok"}
     summary["aliases"] = aliases
+    summary["sweep_orders"] = sweep_orders(ordered_passes, candidate, [b for b in baselines if b not in aliases])
     summary["errors"] += schedule_errors(passes, [s for s in sides if s not in aliases], min_blocks, status_only,
                                          int(context.get("layouts", 1) or 1))
     planned = sorted({c for p in passes for c in p["report"].get("planned_cases", [])})
@@ -1149,7 +1421,14 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
     # Fail closed: a part that timed nothing (no pass, or none that planned a case) passes nothing.
     if not planned:
         summary["errors"].append(f"nothing timed: {len(passes)} passes, none planned a case")
-    summary["errors"] += provenance_errors(passes, sides, harness, planned)
+    host_provenance: list[str] = []
+    verified_binaries: dict = {}
+    summary["errors"] += provenance_errors(passes, sides, harness, planned, host_errors=host_provenance,
+                                           verified_binaries=verified_binaries)
+    # Kept in every report: verdict() and the next confirmation decide a confirmation's layout from it again.
+    summary["verified_binary_hashes"] = verified_binaries
+    if confirm_layout:
+        summary["errors"] += confirmation_layout_errors(context or {}, verified_binaries)
     # Sides that ran one build compare nothing (D16-593): a round of a build against itself reads "no
     # loss". Sides of one revision are declared identical (an A-A' control; a confirmation's main that
     # is its base); any other two must differ, layout by layout. Per build, not per case: a case one
@@ -1162,9 +1441,12 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
                 hashes.setdefault(p["side"], built.get("sha256"))
         identical = {frozenset((s, t)) for s in hashes for t in hashes if s != t and sides.get(s) == sides.get(t)}
         summary["errors"] += [f"layout {layout}: {e}" if layout > 1 else e for e in manifest.one_binary(hashes, identical)]
-    summary["errors"] += fleet_host_errors(passes, str(context.get("host") or ""))
+    fleet_errors = fleet_host_errors(passes, str(context.get("host") or ""))
+    summary["errors"] += fleet_errors
+    host_provenance += fleet_errors
     host_errors, summary["host_notes"] = host_states(passes)
     summary["errors"] += host_errors
+    host_provenance += host_errors
     summary["host"] = sorted({(p["report"].get("machine") or {}).get("host") for p in passes}, key=str)
     by_side = {s: sorted([p for p in passes if p["side"] == s], key=lambda p: p["n"]) for s in sides}
     checks = {c["name"]: {path.split(".")[1] for path in c.get("check", {}) if path.startswith("q.")}
@@ -1187,7 +1469,7 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
                 # The baseline's product lacks it (the catalogue): no hypothesis, named (verdict()).
                 summary.setdefault("absent", {}).setdefault(side, {})[case] = absent[case][side]
                 continue
-            if cand_state == "failed" or side in aliases:
+            if cand_state == "failed" or side in aliases or timing_errors:
                 continue
             row = compare_case(cand, evidence(by_side[side], case), side, checks.get(case, set()),
                                ((floor or {}).get("cases") or {}).get(case))
@@ -1245,6 +1527,8 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
             summary["not_compared"][h] = row["not_compared"][d]
         else:
             summary["errors"].append(f"{h}: declared, but no evidence from the candidate and no reason")
+    if require_valid_passes and summary["errors"]:
+        raise ValueError("round 2 evidence doesn't qualify: " + "; ".join(summary["errors"]))
     summary["other_blocking"] = list(summary["blocking"])
     summary["counts"] = {side: dict(Counter(r["status"] for row in rows.values() for r in row["dimensions"].values()))
                          for side, rows in summary["comparisons"].items()}
@@ -1254,15 +1538,109 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
     summary["passed"] = (not summary["diagnostic"] and not summary["errors"] and not summary["blocking"]
                          and not summary["flagged"] and not summary["emerged"]
                          and not any(set(v.split(", ")) & BAR_OUTCOMES for v in summary["known_issues"].values()))
+    landing_family = family
+    if landing_family is None and planned:
+        selected = [c for c in catalog or [] if c["name"] in planned and "metric" in c]
+        if {c["name"] for c in selected} == set(planned):
+            landing_family = family_of(selected, planned, tuple(baselines))
+    if landing_family is not None:
+        summary["lines"] = {h: landing_dimension(summary, h, len(landing_family)) for h in landing_family}
+        summary.update(gatestats.landing_words(landing_family, landing_pvalues(summary)))
+        summary["host_provenance_errors"] = host_provenance
+        summary["verified_binary_hashes"] = verified_binaries
+        for entry, p in zip(summary["passes"], ordered_passes):
+            # The same pass keeps its identity if copied, renamed, or re-encoded as JSON.
+            content = json.dumps(p["report"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+            entry["sha256"] = hashlib.sha256(content).hexdigest()
     return summary
 
 
-def render(summary: dict) -> str:
+def landing_dimension(summary: dict, h: str, m: int) -> dict:
+    reading = dimension_in(summary, *h.split("|", 2))
+    if reading is None or reading["status"] == "incomplete":
+        return gatestats.landing_lines(None, m, None)
+    return gatestats.landing_lines(reading, m, summary["pvalues"].get(h),
+                                   below_step=reading["status"] in OUTSIDE_FAMILY)
+
+
+def landing_pvalues(summary: dict) -> dict[str, float]:
+    return {h: entry["p"] for h, entry in summary["lines"].items()}
+
+
+def landing_pass_hashes(summary: dict, round_number: int) -> set[str]:
+    hashes = [p.get("sha256") for p in summary.get("passes") or []]
+    if not hashes or any(not isinstance(h, str) or not re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes):
+        raise ValueError(f"round {round_number} has no complete pass identities")
+    return set(hashes)
+
+
+def landing_pair(first: dict, second: dict) -> dict:
+    """Combine the landing-timing words only, using the first report's frozen family."""
+    first_context, second_context = first.get("context") or {}, second["context"]
+    if first_context.get("round", 0) not in (0, "0") or second_context.get("round") != 1:
+        raise ValueError("round 1 report must be paired with round 2")
+    for key in ("candidate", "baselines", "host"):
+        if first.get(key) != second[key]:
+            raise ValueError(f"round 1 report: {key} does not match round 2")
+    first_host, second_host = first_context.get("host") or "", second_context.get("host") or ""
+    if first_host != second_host or (not second_host and not any(second["host"])):
+        raise ValueError("round 1 report: host does not match round 2 or is unknown")
+    try:
+        first_p = landing_pvalues(first)
+        second_p = landing_pvalues(second)
+    except (AttributeError, KeyError, TypeError) as error:
+        raise ValueError("the two reports need landing timing readings from a planned family") from error
+    if first_p.keys() != second_p.keys():
+        raise ValueError("round 1 report: planned family does not match round 2")
+    if any(not number(p) or not 0 <= p <= 1 for p in first_p.values()):
+        raise ValueError("round 1 report has invalid landing timing p-values")
+    for k, report in enumerate((first, second), 1):
+        if report.get("host_provenance_errors") != []:
+            raise ValueError(f"round {k} has a host provenance error or no host provenance record")
+    if landing_pass_hashes(first, 1) & landing_pass_hashes(second, 2):
+        raise ValueError("the rounds share a pass")
+    hashes = first.get("verified_binary_hashes")
+    if not hashes or hashes != second.get("verified_binary_hashes"):
+        raise ValueError("the rounds' verified binary hashes are missing or differ")
+    return gatestats.landing_words(list(second_p), first_p, second_p)
+
+
+def landing_opening(summary: dict, first: dict | None) -> list[str]:
+    lines = [summary["word"], ""]
+    for h in summary["confirmed"] or summary["screened"]:
+        estimates = []
+        for k, report in enumerate([first, summary] if first is not None else [summary], 1):
+            reading = dimension_in(report, *h.split("|", 2)) or {}
+            ci = reading.get("ci")
+            interval = f"{fmt(ci[0])}–{fmt(ci[1])}" if ci else "unavailable"
+            label = f"round {k}" if first is not None else "this round"
+            estimates.append(f"{label} ratio {fmt(reading.get('ratio'))}, interval {interval}")
+        lines.append(f"- **{h}** — " + " / ".join(estimates))
+    if summary["screened"]:
+        lines.append("")
+    lines += ["## Per-dimension resolution", ""]
+    for h, reading in summary["lines"].items():
+        lines += [f"- **{h}**", f"  - {reading['clearance']}",
+                  f"  - Sensitivity: {reading['sensitivity'] or 'unavailable'}"]
+    return [*lines, ""]
+
+
+def round_timing(summary: dict) -> str:
+    """A round's timing word, its Markdown's and its JSON's (`timing`) alike. `passed` says only that nothing
+    blocks the round, so its report stands for the verdict and a confirmation; this gate bounds no loss, so
+    such a round is undecided, never passed (the verdict combines the rounds)."""
+    return "undecided" if summary["passed"] else "diagnostic" if summary["diagnostic"] else "not passed"
+
+
+def render(summary: dict, first: dict | None = None) -> str:
     c = summary["candidate"]
-    verdict_ = "PASSED" if summary["passed"] else ("DIAGNOSTIC ONLY, not a release verdict" if summary["diagnostic"]
-                                                   else "NOT PASSED on its own (verdict combines the rounds)")
+    verdict_ = {"undecided": "UNDECIDED: nothing blocks, and no row is bounded (verdict combines the rounds)",
+                "diagnostic": "DIAGNOSTIC ONLY, not a release verdict",
+                "not passed": "NOT PASSED on its own (verdict combines the rounds)"}[round_timing(summary)]
     blocks = sorted({p["block"] for p in summary["passes"] if p.get("block") is not None}, key=str)
-    lines = [f"# Release gate round {summary['context'].get('round', 0)}: {c['name']} {c['revision']}", "",
+    landing = "word" in summary
+    lines = landing_opening(summary, first) if landing else []
+    lines += [f"# Release gate round {summary['context'].get('round', 0)}: {c['name']} {c['revision']}", "",
              f"Against {', '.join(f'{s} {r}' for s, r in summary['baselines'].items())}; harness {summary['harness']}; "
              f"host {', '.join(map(str, summary['host']))}; {len(blocks)} blocks, {len(summary['passes'])} side-runs."
              + "".join(f" {s} is {t}'s build (one revision): timed once, as {t}; its hypotheses are {t}'s."
@@ -1270,7 +1648,7 @@ def render(summary: dict) -> str:
              f"**{verdict_}.** Each declared hypothesis (case x series or metric x baseline: {len(summary['family'])}) "
              "gets a one-sided p-value of a loss from its block contrasts (layouts the outer unit); a loss counts "
              f"when two consecutive rounds show it and Holm over the family rejects at {gatestats.ALPHA} "
-             "(benches/PROTOCOL.md §5). Flagged here: due for confirmation.", ""]
+             "(benches/PROTOCOL.md §5)." + ("" if landing else " Flagged here: due for confirmation."), ""]
     if summary["errors"]:
         lines += ["## The passes don't qualify", ""] + [f"- {e}" for e in summary["errors"]] + [""]
     floor = summary["policy"].get("floor")
@@ -1283,13 +1661,25 @@ def render(summary: dict) -> str:
         lines += [f"- {line}" for line in summary.get("inputs", [])] + [""]
     lines += ["## Blocking (not statistical)", ""] + ([f"- {b}" for b in summary["blocking"]] or ["- nothing"]) + [""]
     if summary["flagged"]:
-        lines += ["## Flagged: a loss shown this round, a confirmation due", "",
+        heading = "nominal p below 0.05: not findings" if landing else "Flagged: a loss shown this round, a confirmation due"
+        lines += [f"## {heading}", "",
                   "| baseline | case / dimension | ratio | interval | p | units |", "|---|---|---|---|---|---|"]
         for f in sorted(summary["flagged"], key=lambda f: f["p"]):
             ci = f"{f['ci'][0]:.4f}-{f['ci'][1]:.4f}" if f.get("ci") else "-"
             lines.append(f"| {f['side']} | {f['case']} / {f['dimension']} | {fmt(f['ratio'])} | {ci} | {f['p']:.3g} | "
                          f"{f['units']} |")
         lines.append("")
+    if summary.get("sweep_orders"):
+        lines += ["## Beside: the named cases with their sweep reversed (medians, no test, not in the family)", "",
+                  "Each row is read in the block's order; the case ran once more per side at the block's end with "
+                  "its sweep entries reversed. A ratio that holds reversed is the case's; one that follows the place "
+                  "is the sequence's. Each ratio is the median over the blocks where both sides read.", "",
+                  "| case | series | against | in sequence | reversed | blocks reversed | runs that read nothing |",
+                  "|---|---|---|---|---|---|---|"]
+        lines += [f"| {r['case']} | {r['series']} | {r['baseline']} | {fmt(r['in_sequence'])} | {fmt(r['reversed'])} | "
+                  f"{r['blocks']} | " + ("; ".join(f"{side}: " + ", ".join(f"{k} {n}" for k, n in sorted(v.items()))
+                                                   for side, v in sorted(r["unread"].items())) or "-") + " |"
+                  for r in summary["sweep_orders"]] + [""]
     if summary.get("host_notes"):
         lines += ["## The host as the passes met it (scripts/hosts/hygiene.py)", ""] + \
                  [f"- {n}" for n in summary["host_notes"]] + [""]
@@ -1312,7 +1702,7 @@ def render(summary: dict) -> str:
         unresolved = [f"{case} {d}" for case, row in rows.items() for d, r in row["dimensions"].items()
                       if r["status"] == "unresolved"]
         if unresolved:
-            lines += [f"Unresolved (within the counter's step, no loss shown): {', '.join(unresolved)}", ""]
+            lines += [f"Unresolved (within the counter's step, undecided): {', '.join(unresolved)}", ""]
         for status, what in (("below resolution", f"below the counter's step on both sides; {COVER} covers each, or it blocks"),
                              ("vanished", "below the counter's step on the candidate alone, a gain"),
                              ("emerged", "below the counter's step on the baseline alone: blocks unless the owner "
@@ -1357,8 +1747,9 @@ def load_w3c_expected(text: str) -> tuple[dict, list[Kit], list[str]]:
     suites, kits, errors, owners = data.get("suite", {}), [], [], {}
     for name, entry in data.get("kit", {}).items():
         names = entry.get("suites")
-        if name.count(":") != 1 or not isinstance(names, list):
-            errors.append(f'kit {name!r}: [kit."CRATE:TEST"] with suites = [...]')
+        if name.count(":") != 1 or not isinstance(names, list) or not names:
+            # A kit without a suite would pass on its exit code alone: every kit's log has a count.
+            errors.append(f'kit {name!r}: [kit."CRATE:TEST"] with suites = [...], at least one')
             continue
         for suite in names:
             if suite in owners:
@@ -1367,6 +1758,10 @@ def load_w3c_expected(text: str) -> tuple[dict, list[Kit], list[str]]:
         kits.append(Kit(name, tuple(names), entry.get("table")))
     errors += [f"{suite}: no kit reports it" for suite in suites if suite not in owners]
     errors += [f"{suite}: {owners[suite]}'s, with no expectation" for suite in owners if suite not in suites]
+    # A floor of 0 would pass a run that read nothing (`0 of 0 passed`).
+    errors += [f"{suite}: no passed or checked count above 0" for suite, want in suites.items()
+               if not (isinstance(want.get("passed", want.get("checked")), int)
+                       and want.get("passed", want.get("checked")) > 0)]
     if not kits:
         errors.append("no kit declared")
     return suites, kits, errors
@@ -1391,23 +1786,77 @@ def kit_counts(logs: Path, kits: list[Kit]) -> dict[str, dict]:
 
 
 def log_counts(text: str) -> dict[str, dict]:
-    """The suites' counts one kit's log reports, and its libtest summaries' sums ("test results")."""
+    """The suites' counts one kit's log reports, and its libtest summaries' sums ("test results").
+    `known` is a runner's listed failures (its expected-failures list), counted apart from `failed`;
+    a runner that reports per manifest is summed under its suite, with how many manifests (`groups`).
+    Each pattern takes a whole line. A suite whose summary contradicts itself (a part larger than its
+    whole, parts that don't add up) or names one manifest twice is `unreadable`, which w3c_check
+    fails; a manifest line missing leaves `groups` short of its stated number."""
     out: dict[str, dict] = {}
-    title = None
-    for line in text.splitlines():
-        if m := re.match(r"W3C (.+) on engine v2: passed / failed / skipped", line):
+    title, section, seen = None, None, set()
+
+    def put(suite: str, group: str, **got: int) -> None:
+        """One summary line's counts, summed under `suite`; `group` is the line's own name in it."""
+        if "unreadable" in out.get(suite, {}):
+            return
+        if (suite, group) in seen or min(got.values()) < 0:
+            why = f"{group} reported twice" if (suite, group) in seen else f"{group}: a part larger than its whole"
+            out[suite] = {"unreadable": why}
+            return
+        seen.add((suite, group))
+        if group not in ("summary", "total"):
+            got = {**got, "groups": 1}
+        for key, n in got.items():
+            out.setdefault(suite, {})[key] = out.get(suite, {}).get(key, 0) + n
+
+    for raw in text.splitlines():
+        # A test run serially (RUST_TEST_THREADS=1) prints `test NAME ... ` before its first output line.
+        line = re.sub(r"^test \S+ \.\.\. ", "", raw)
+        if m := re.match(r"W3C (.+) on engine v2: passed / failed / skipped(?: \(.*\))?$", line):
             title = m.group(1)
-        elif (m := re.match(r"\s+total: (\d+) / (\d+) / (\d+)", line)) and title:
-            out[title] = {"passed": int(m[1]), "failed": int(m[2]), "skipped": int(m[3])}
+        elif (m := re.match(r"\s+total: (\d+) / (\d+) / (\d+) \(\d+\)$", line)) and title:
+            put(title, "total", passed=int(m[1]), failed=int(m[2]), skipped=int(m[3]))
             title = None
-        elif m := re.match(r"(W3C SHACL[^:]*): (\d+) of (\d+) pass", line):
-            out[m[1].removeprefix("W3C ")] = {"passed": int(m[2]), "failed": int(m[3]) - int(m[2]), "skipped": 0}
-        elif m := re.match(r"W3C (OWL 2 RL)[^:]*: (\d+) passed, (\d+) failed \((\d+) expected\), (\d+) skipped", line):
-            out[m[1]] = {"passed": int(m[2]), "failed": int(m[3]) - int(m[4]), "skipped": int(m[5])}
+        elif m := re.match(r"(W3C SHACL[^:]*): (\d+) of (\d+) pass$", line):
+            put(m[1].removeprefix("W3C "), "summary", passed=int(m[2]), failed=int(m[3]) - int(m[2]), skipped=0)
+        elif m := re.match(r"W3C (OWL 2 (?:RL|QL))[^:,]*(?:, assessment (Off|On))?: (\d+) passed, (\d+) failed \((\d+) expected\), (\d+) skipped"
+                           r"(?:; \d+ conclusions asked as queries, \d+ through anonymous individuals)?$", line):
+            suite = f"{m[1]} ({m[2]})" if m[2] else m[1]
+            put(suite, "summary", passed=int(m[3]), failed=int(m[4]) - int(m[5]), known=int(m[5]), skipped=int(m[6]))
+        elif m := re.match(r"W3C RDFC-1\.0: (\d+) of (\d+) passed$", line):
+            put("RDFC-1.0", "summary", passed=int(m[1]), failed=int(m[2]) - int(m[1]))
+        elif m := re.match(r"N3 reasoner tests: (\d+) in scope, (\d+) passed; (\d+) out of scope:$", line):
+            put("N3 reasoner", "summary", passed=int(m[2]), failed=int(m[1]) - int(m[2]), skipped=int(m[3]))
+        # The runner fails on any failure its list doesn't name, so what it counts as failed is listed.
+        elif m := re.match(r"(sparql1\d (?:Positive|Negative)(?:Query|Update)): (\d+)/(\d+)$", line):
+            put("SPARQL syntax", m[1], passed=int(m[2]), known=int(m[3]) - int(m[2]))
+        elif m := re.match(r"(\d+) ontologies of species DL checked$", line):
+            put("OWL 2 RDF/XML round trip", "summary", checked=int(m[1]))
+        elif m := re.match(r"(\d+) test cases compared$", line):
+            put("OWL 2 profiles", "summary", checked=int(m[1]))
+        elif m := re.match(r"(\d+) ontologies in both syntaxes compared, \d+ axioms$", line):
+            put("OWL 2 functional syntax", "summary", checked=int(m[1]))
+        elif re.match(r"W3C RDF syntax suites: passed / failed$", line):
+            section = "rdf"
+        elif re.match(r"W3C JSON-LD 1\.1 suites: passed / failed / not run$", line):
+            section = "jsonld"
+        elif re.match(r"W3C N3 parser suites: passed / failed \(expected failures\)$", line):
+            section = "n3"
+        elif section == "rdf" and (m := re.match(r"  (rdf1([12])/\S+): (\d+) / (\d+)$", line)):
+            # As above: the runner fails on an unlisted failure.
+            put(f"RDF 1.{m[2]} syntax", m[1], passed=int(m[3]), known=int(m[4]))
+        elif section == "jsonld" and (m := re.match(r"  (\S+\.jsonld): (\d+) / (\d+) / (\d+)$", line)):
+            put("JSON-LD 1.1", m[1], passed=int(m[2]), failed=int(m[3]), skipped=int(m[4]))
+        elif section == "n3" and (m := re.match(r"  (\S+\.ttl): (\d+) / (\d+) \((\d+)\)$", line)):
+            put("N3 parser", m[1], passed=int(m[2]), failed=int(m[3]) - int(m[4]), known=int(m[4]))
         elif m := re.match(r"GeoSPARQL compliance benchmark: (\d+) of (\d+) queries match the reference, "
-                           r"(\d+) don't \((\d+) disputed\)", line):
-            out["GeoSPARQL"] = {"passed": int(m[1]), "failed": int(m[3]) - int(m[4]), "disputed": int(m[4])}
-        elif m := re.match(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed", line):
+                           r"(\d+) don't \((\d+) disputed\)$", line):
+            if int(m[1]) + int(m[3]) != int(m[2]):  # those that match and those that don't are every query
+                out["GeoSPARQL"] = {"unreadable": "summary: the parts don't add up to the whole"}
+            else:
+                put("GeoSPARQL", "summary", passed=int(m[1]), failed=int(m[3]) - int(m[4]), disputed=int(m[4]))
+        elif m := re.match(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; \d+ ignored; \d+ measured; "
+                           r"\d+ filtered out; finished in \d+(?:\.\d+)?s$", line):
             out.setdefault("test results", {"passed": 0, "failed": 0})
             out["test results"]["passed"] += int(m[2])
             out["test results"]["failed"] += int(m[3])
@@ -1425,20 +1874,31 @@ def table_counts(text: str) -> dict[str, dict]:
 
 def w3c_check(counts: dict, expected: dict) -> list[str]:
     """Every expected suite present (its data was there: a suite without it fails, never
-    skips), no failure, at least its passes, at most its known skips and disputes."""
+    skips), no failure, at least its passes (or, for a runner that counts only what it checked,
+    its checks), at most its known skips and disputes, and exactly its listed failures (`known`):
+    a list that grows or shrinks changes the count here in the same commit."""
     errors = []
     for suite, want in expected.items():
         got = counts.get(suite)
         if got is None:
             errors.append(f"{suite}: no counts (its kit didn't run, or its data was missing)")
             continue
+        if "unreadable" in got:
+            errors.append(f"{suite}: its summary can't be read ({got['unreadable']})")
+            continue
         if got.get("failed", 0) > want.get("failed", 0):
             errors.append(f"{suite}: {got['failed']} failed")
-        if got.get("passed", 0) < want["passed"]:
-            errors.append(f"{suite}: {got.get('passed', 0)} passed, at least {want['passed']} required")
+        for key in ("passed", "checked"):
+            if key in want and got.get(key, 0) < want[key]:
+                errors.append(f"{suite}: {got.get(key, 0)} {key}, at least {want[key]} required")
         for key in ("skipped", "disputed", "open"):
             if got.get(key, 0) > want.get(key, 0):
                 errors.append(f"{suite}: {got[key]} {key}, at most {want.get(key, 0)} known")
+        if "groups" in want and got.get("groups", 0) != want["groups"]:
+            errors.append(f"{suite}: {got.get('groups', 0)} manifests reported, {want['groups']} stated")
+        if got.get("known", 0) != want.get("known", 0):
+            errors.append(f"{suite}: {got.get('known', 0)} listed failures, {want.get('known', 0)} stated "
+                          "(w3c-expected.toml changes with the list)")
     if counts.get("test results", {}).get("failed"):
         errors.append(f"{counts['test results']['failed']} W3C test functions failed")
     return errors
@@ -1527,8 +1987,8 @@ def run_unit(unit: str, argv: list[str], log: Path, env: dict | None = None) -> 
     if argv[0] == "bash":
         argv = [driver.bash(), *argv[1:]]
     log.parent.mkdir(parents=True, exist_ok=True)
-    with open(log, "wb") as out:
-        code = subprocess.run(argv, stdout=out, stderr=subprocess.STDOUT, env=env).returncode
+    with open(hosts_registry.evidence_path(log), "wb") as out:
+        code = hosts_registry.launch(subprocess.run, argv, stdout=out, stderr=subprocess.STDOUT, environ=env).returncode
     data = log.read_bytes()
     summaries = SUMMARY.findall(data.decode("utf-8", errors="replace"))
     return Outcome(unit, code, hashlib.sha256(data).hexdigest(), bool(summaries) and set(summaries) == {"ok"})
@@ -1623,7 +2083,8 @@ def attempt_record(kind: str, where: Path) -> str:
     first = 1 + max(attempt_records(where, kind).sequences, default=0)
     for sequence in range(first, first + ATTEMPT_TRIES):
         try:
-            fd = os.open(where / f"{kind}.attempt.{sequence:09d}.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            fd = os.open(hosts_registry.evidence_path(where / f"{kind}.attempt.{sequence:09d}.json"),
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         except FileExistsError:
             continue  # another attempt holds it: the next
         with os.fdopen(fd, "w", encoding="utf-8") as out:
@@ -1664,12 +2125,23 @@ CANT_INVALIDATE = 3
 def publish(path: Path, data: dict) -> None:
     """DATA as PATH's JSON, whole or not at all: written beside it, then renamed over it."""
     part = path.with_name(path.name + ".partial")
-    part.write_text(json.dumps(data, indent=1), encoding="utf-8")
-    os.replace(part, path)
+    private = hosts_registry.private_session()
+    path = hosts_registry.evidence_path(path, private)
+    hosts_registry.evidence_path(part, private).write_text(json.dumps(data, indent=1), encoding="utf-8")
+    os.replace(hosts_registry.evidence_path(part, private), hosts_registry.evidence_path(path, private))
 
 
 def run_w3c(logs: Path, kits: list[Kit], identity: str, attempt: str) -> CheckReceipt:
-    """Every declared kit, in order, through this checkout's scripts/cargo-guarded.sh; each kit's log
+    """launch_kits(), with the receipt that binds the outcomes to this checkout's tree and build."""
+    return checkout_receipt("w3c", identity, attempt, launch_kits(logs, kits))
+
+
+# The file a local W3C check (`w3c --local`) leaves in its directory, which the gate refuses.
+LOCAL_MARK = "local-check.txt"
+
+
+def launch_kits(logs: Path, kits: list[Kit]) -> list[Outcome]:
+    """Every kit of `kits`, in order, through this checkout's scripts/cargo-guarded.sh; each kit's log
     and table its own, an earlier attempt's removed first."""
     outcomes = []
     for kit in kits:
@@ -1681,7 +2153,7 @@ def run_w3c(logs: Path, kits: list[Kit], identity: str, attempt: str) -> CheckRe
                                 "--test", kit.test, "--", "--nocapture"], logs / f"{kit.test}.log", env)
         print(f"w3c {kit.name}: exit {o.exit}{'' if o.summary else ', no passing summary'}", file=sys.stderr)
         outcomes.append(o)
-    return checkout_receipt("w3c", identity, attempt, outcomes)
+    return outcomes
 
 
 # --- the host each pass met --------------------------------------------------------------------
@@ -1691,23 +2163,39 @@ POLICY_KEYS = ("driver", "governor", "epp", "boost", "amd_pstate")
 
 def host_states(passes: list[dict]) -> tuple[list[str], list[str]]:
     """What the passes' host states (fast.py `host_state`, scripts/hosts/hygiene.py) say: errors
-    (the CPU frequency policy changed between passes: the passes aren't one configuration) and
-    notes (each problem a pass met at its start or end, with the passes that met it)."""
-    policies, problems = {}, {}
+    (the CPU frequency policy changed between passes: the passes aren't one configuration; a pass
+    met the host out of its declared state, hosts.toml `config`, at its start or end, or its state
+    wasn't checked against that declaration) and notes (each problem a pass met at its start or end,
+    with the passes that met it). A host that is wrong throughout passes the between-passes check:
+    only its declaration catches it. A native pass is checked at both ends: a reading that failed or
+    is absent fails closed, never as a host in its declared state."""
+    policies, problems, undeclared, unchecked = {}, {}, {}, set()
     for p in sorted(passes, key=lambda p: p["n"]):
+        native = p["report"].get("runtime") == "native"
         for key in ("host_state", "host_state_finished"):
             state = p["report"].get(key)
+            if native and "undeclared" not in (state or {}):
+                unchecked.add(p["n"])
             if not state:
                 continue
             if state.get("frequency"):
                 policies.setdefault(json.dumps({k: state["frequency"].get(k) for k in POLICY_KEYS},
                                                sort_keys=True), []).append(p["n"])
+                if "undeclared" not in state:
+                    unchecked.add(p["n"])
+            for why in state.get("undeclared", []):
+                undeclared.setdefault(why, set()).add(p["n"])
             for problem in state.get("problems", []):
                 # Load figures vary by the second; the problem's kind is what's reported.
                 problems.setdefault(re.sub(r" [\d.]+(?=,|$)", "", problem), set()).add(p["n"])
     errors = ([] if len(policies) <= 1 else
               ["the CPU frequency policy changed between passes: " +
                " | ".join(f"{k} (passes {sorted(set(v))})" for k, v in policies.items())])
+    errors += [f"the host was not in its declared state: {why} (passes {', '.join(map(str, sorted(ns)))})"
+               for why, ns in sorted(undeclared.items())]
+    if unchecked:
+        errors.append("the host's state was not checked against its declaration (passes "
+                      f"{', '.join(map(str, sorted(unchecked)))}): a harness before the check")
     notes = [f"{problem} (passes {', '.join(map(str, sorted(ns)))})" for problem, ns in sorted(problems.items())]
     return errors, notes + stall_notes(passes)
 
@@ -2073,7 +2561,7 @@ def measured_at(repo: str, rev: str, sides: dict[str, str] | None = None) -> str
 
 
 def stop_tree(process) -> str | None:
-    """Stops `process` and everything it started, at once (benches/suite/measurement_queue.py's stop, without its
+    """Stops `process` and everything it started, at once (the pre-fleet measurement queue's stop, without its
     grace): on Windows taskkill /T, elsewhere its process group, which it must lead; then the
     process itself, whatever the tree's stop did. What may still run, or None."""
     import subprocess
@@ -2579,7 +3067,7 @@ def rdfc_hash(binary: str | None):
         return None
 
     def run(path: Path) -> str:
-        done = subprocess.run([binary, str(path)], capture_output=True, timeout=3600)
+        done = hosts_registry.launch(subprocess.run, [binary, str(path)], capture_output=True, timeout=3600)
         if done.returncode != 0:
             return f"rdfc failed (exit {done.returncode}): {done.stderr.decode(errors='replace').strip()[-120:]}"
         return hashlib.sha256(done.stdout).hexdigest()
@@ -2694,7 +3182,7 @@ def make_dataset(name: str, entry: dict, root: Path, cache: Path, asides: dict[s
             lines.append(f"FAILED making `{key}`: no perf_lab here (NRESE_PERF_LAB)")
         else:
             start = time.monotonic()
-            done = subprocess.run(argv, cwd=root, env={**os.environ, "NRESE_DATASET_DIR": aside.as_posix()})
+            done = hosts_registry.launch(subprocess.run, argv, cwd=root, environ={**os.environ, "NRESE_DATASET_DIR": aside.as_posix()})
             lines.append(f"ran `{key}` aside: exit {done.returncode}, {time.monotonic() - start:.0f} s")
     made = asides[key] / name
     if not made.is_file():
@@ -2718,7 +3206,7 @@ def probe_dataset(name: str, entry: dict, found: Path | None, make: bool, cache:
     ok = True
     if found is None and make and SPARQL_PREPARE in entry.get("made_by", ""):
         dataset = entry["made_by"].split(SPARQL_PREPARE, 1)[1].split()
-        done = subprocess.run(["bash", str(root / SPARQL_PREPARE), *dataset, "--out", str(cache)], cwd=root)
+        done = hosts_registry.launch(subprocess.run, ["bash", str(root / SPARQL_PREPARE), *dataset, "--out", str(cache)], cwd=root)
         lines.append(f"made {name} ({' '.join(dataset)}): exit {done.returncode}")
         if done.returncode != 0:
             ok = False
@@ -2823,16 +3311,40 @@ def bench_inputs(cases: list[dict]) -> list[dict]:
     return [{"name": BENCH_INPUTS_INPUT, "source": {"git": Path(repo).as_posix(), "rev": rev.stdout.strip()}}]
 
 
+def overlay_job(job: dict, overlay: dict | None = None) -> dict:
+    """A timed job reading the private overlay on its host: its hosts.toml and commit in the job's
+    environment (`overlay`, else hosts.overlay_env(); hosts.overlay_job()). Stops the writer where
+    the overlay isn't here."""
+    return hosts_registry.overlay_job(job, overlay or hosts_registry.overlay_env())
+
+
 def case_seconds(measure: dict | None, case: str) -> float | None:
     """A case's seconds a pass by the calibration, None where it has none."""
     value = (measure or {}).get(case, {}).get("seconds")
     return float(value) if value else None
 
 
+def product_changed(checkout: str, base: str, candidate: str) -> bool:
+    argv = ["git", "-C", checkout, "diff", "--name-only", "-z", "--no-renames", base, candidate, "--"]
+    diff = hosts_registry.launch(subprocess.run, argv, capture_output=True, timeout=60)
+    if diff.returncode:
+        raise SystemExit(f"landing timing could not diff {base} against {candidate}")
+    source_dirs = (b"src", b"examples")
+    for path in diff.stdout.split(b"\0"):
+        parts = path.split(b"/")
+        if parts[-1] == b"Cargo.toml" or path == b"Cargo.lock":
+            return True
+        if parts[0] == b"crates" and (len(parts) > 3 and parts[2] in source_dirs
+                                    or len(parts) > 4 and parts[1] == b"rdf" and parts[3] in source_dirs):
+            return True
+    return False
+
+
 def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_round: int, cases: str | None,
-         base: str = BASE, main: str = MAIN, max_gb: float = 24, checks: bool = True,
+         base: str = BASE, main: str | None = None, max_gb: float = 24, checks: bool = True,
          big_gb: float | None = 28, measure: dict | None = None, batch: bool = False,
-         layouts: int = 1, catalog: list[dict] | None = None) -> dict[str, dict]:
+         layouts: int = 1, catalog: list[dict] | None = None, *, mode: str | None = None,
+         reversed_cases: str | None = None) -> dict[str, dict]:
     """The gate's fleet jobs, one set: its timed part (the cases up to `max_gb`) and its big part
     (those up to `big_gb`), each one owlrs.timed job on a timing host the fleet picks by capability
     (TIMING_ROLES, Linux: ELF binaries, never native Windows; the memory; the data its cases read):
@@ -2840,42 +3352,81 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
     blocks alone and reports; and the W3C suites and the guards on any test host. With `measure` the
     k-th block runs the cases needing k blocks; blocks rotate through `layouts` builds. Each job's
     `est_min` is its planned minutes (plan_minutes())."""
+    if blocks_per_round < 1:
+        raise SystemExit("the number of blocks must be positive")
+    if mode not in (None, "C"):
+        raise SystemExit("the landing timing mode is C")
+    landing = mode == "C"
+    main = main or (base if landing else MAIN)
+    if landing:
+        if cases or main != base or layouts != 1:
+            raise SystemExit("mode C uses the landing cases, one baseline and layout 1")
+        cases = ",".join(LANDING_CASES)
+        blocks_per_round = LANDING_BLOCKS
+    if layouts < 1:
+        raise SystemExit("the number of layouts must be positive")
     catalog = cases_registry.load() if catalog is None else catalog
     selection = cases.split(",") if cases else None
     run, _, elsewhere = plan(catalog, max_gb, selection, 0, big_gb)
+    if landing and (missing := set(LANDING_CASES) - set(run)):
+        raise SystemExit(f"landing cases must fit one timed part: {', '.join(sorted(missing))} unavailable "
+                         f"or above --max-gb {max_gb:g}")
     by_name = {c["name"]: c for c in catalog}
+    # The cases each block runs once more per side with their sweep reversed (fast.py block): a name the
+    # catalogue lacks is a mistake, never a case of another block.
+    if unknown := [c for c in (reversed_cases or "").split(",") if c and c not in by_name]:
+        raise SystemExit(f"--reversed names no case of the catalogue: {', '.join(unknown)}")
+    if single := [c for c in (reversed_cases or "").split(",") if c and len(by_name[c].get("sweep", [[]])) < 2]:
+        raise SystemExit(f"--reversed: {', '.join(single)}: one sweep entry, nothing to reverse")
     # Each part's mutable gate state (release-gate.sh GATE: its plan, data view, passes) is the
     # request's and the part's own: placed by capability, two requests at one candidate, or a part and
     # the checks, may meet on one host. The shared binaries and data caches stay
     # shared (GATE_BIN, SPARQL_DATA).
     request = json.dumps([candidate, harness, base, main, cases, blocks_per_round, max_gb, big_gb, layouts, batch,
-                          prefix])
+                          prefix] + ([mode] if landing else []) + ([reversed_cases] if reversed_cases else []))
     gate_name = f"gate-v2-{candidate[:8]}-{hashlib.sha256(request.encode()).hexdigest()[:8]}"
     env = {"GATE_NAME": gate_name, "GATE_MAX_GB": str(max_gb), "NRESE_QUIET_SLOT": "0",
            "GATE_MIN_BLOCKS": str(blocks_per_round), **({"GATE_CASES": cases} if cases else {}),
            **({"GATE_BIG_GB": str(big_gb)} if big_gb else {}),
-           **({"GATE_BATCH": "1"} if batch else {}), **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {})}
-    source = [{"name": "checkout", "source": {"git": checkout, "rev": checkout_rev(checkout, candidate, harness)}}]
+           **({"GATE_BATCH": "1"} if batch else {}), **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {}),
+           **({"GATE_REVERSED": reversed_cases} if reversed_cases else {})}
+    source =[{"name": "checkout", "source": {"git": checkout, "rev": checkout_rev(checkout, candidate, harness)}}]
     gate_ = ["bash", "scripts/release-gate.sh"]
     revs = {"base": base, "main": main, "cand": candidate}
-    revisions = list(dict.fromkeys([base, main, candidate, harness]))
+    timed_revisions = list(dict.fromkeys([base, main, candidate]))
+    revisions = list(dict.fromkeys([*timed_revisions, harness]))
     inputs = source + side_inputs(checkout, source[0]["source"]["rev"], revisions)
     # Every build and the data's preparation in one first step, exclusive like every step: the fleet
     # keeps an exclusive job's host only before an exclusive step and while the host takes exclusive
     # work, so the part starts only where it can time and every step runs where these binaries are
     # (an untimed first step built on a host outside its timing window).
+    harness_build = 'GATE_LAYOUTS=1 bash scripts/release-gate.sh build "$harness"; ' if harness not in timed_revisions else ""
     builds = [["bash", "-c", 'set -e; harness=$1; shift; bash scripts/release-gate.sh begin; '
                'for rev in "$@"; do bash scripts/release-gate.sh build "$rev"; '
-               'done; bash scripts/release-gate.sh prepare "$harness"', "prepare", harness, *revisions]]
+               'done; ' + harness_build + 'bash scripts/release-gate.sh prepare "$harness"',
+               "prepare", harness, *timed_revisions]]
     # the sides timed (a main that is the base isn't timed again)
     sides = 2 + (main != base)
     # Whole Latin squares (whole_squares()): every timed side opens a case's blocks alike.
     env["GATE_SQUARE"] = str(sides)
     blocks_per_round = whole_squares(blocks_per_round, sides)
     env["GATE_MIN_BLOCKS"] = str(blocks_per_round)
-    need = {c: whole_squares(int(e.get("blocks", blocks_per_round)), sides) for c, e in (measure or {}).items()}
-    count = max([blocks_per_round, *need.values()]) if measure else blocks_per_round
-    report = [[*gate_, "report", harness, f"cand={candidate}", f"base={base}", f"main={main}"], [*gate_, "clean"]]
+    calibrated = measure if not landing else None
+    need = {c: whole_squares(int(e.get("blocks", blocks_per_round)), sides) for c, e in (calibrated or {}).items()}
+    count = max([blocks_per_round, *need.values()])
+    layout_plan = None
+    if layouts > 1:
+        checked = {c for c in run if by_name[c].get("outcome", "ok") != "ok"}
+        layout_plan = (blocks(run, calibrated, blocks_per_round, square=sides, checked=checked)
+                       if calibrated else [run] * blocks_per_round)
+        count = len(layout_plan)
+        visits = Counter(c for row in layout_plan for c in row if c not in checked)
+        if (not visits or count % layouts or any(n % layouts for n in visits.values())
+                or (elsewhere and blocks_per_round % layouts)):
+            raise SystemExit("planned timed blocks must be a multiple of the layouts after rounding for side order")
+    finish = ["python3", "benches/fast/release_gate.py", "landing-round-two"] if landing else [*gate_, "clean"]
+    report = [[*gate_, "report", harness, f"cand={candidate}", f"base={base}", f"main={main}"], finish]
+    overlay = hosts_registry.overlay_env()  # one overlay commit for every part
 
     def part(job_id: str, part_env: dict, planned: list[str], timed_steps: list[list[str]], ram_gb: float,
              block_cases: list[list[str]]) -> dict:
@@ -2893,22 +3444,26 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
         fetched = bench_inputs(mine)
         if fetched:
             part_env = {**part_env, "BENCH_INPUTS_REV": fetched[0]["source"]["rev"]}
-        est = plan_minutes(len(revisions), sides, block_cases, measure)
-        return {"id": job_id, "group": "release", "kind": "owlrs.timed", "class": "exclusive", **data_fields,
+        est = plan_minutes(len(revisions), sides, block_cases, measure,
+                           [c for c in (reversed_cases or "").split(",") if c])
+        if landing:
+            part_env["GATE_LANDING"] = "1"
+            est["landing"] = True
+        return overlay_job({"id": job_id, "group": "release", "kind": "owlrs.timed", "class": "exclusive", **data_fields,
                 "priority_class": "merge-gate", "env": part_env, "stall_after_min": 90,
                 "est_min": round(est["total_min"]), "_plan": est,
                 "steps": steps,
                 # Builds ask the part's whole memory: a host too small for its blocks would end the hold
                 # after them.
                 "step_deadline_min": BUILD_MIN * len(revisions) + 120,
-                "requires": requires, "inputs": inputs + fetched}
+                "requires": requires, "inputs": inputs + fetched}, overlay)
 
-    timed_steps = [[*gate_, "plan-blocks", harness]] if measure else []
-    block_cases = []
+    timed_steps = [[*gate_, "plan-blocks", harness]] if calibrated else []
     for k in range(1, count + 1):
         timed_steps.append(block_step(gate_, k, harness, block_layout(k, layouts),
-                                      f"plan-block-{k}.json" if measure else None, revs))
-        block_cases.append([c for c in run if not measure or k == 1 or need.get(c, blocks_per_round) >= k])
+                                      f"plan-block-{k}.json" if calibrated else None, revs))
+    block_cases = layout_plan if layout_plan is not None else [
+        [c for c in run if not calibrated or k == 1 or need.get(c, blocks_per_round) >= k] for k in range(1, count + 1)]
     out = {f"{prefix}-timed": part(f"{prefix}-timed", {**env, "GATE_NAME": f"{gate_name}-timed", "GATE_PREFIX": prefix,
                                                            "GATE_RAM_GB": str(max_gb)},
                                    run, timed_steps, max_gb, block_cases)}
@@ -2933,13 +3488,16 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
     return out
 
 
-def plan_minutes(revisions: int, sides: int, block_cases: list[list[str]], measure: dict | None) -> dict:
+def plan_minutes(revisions: int, sides: int, block_cases: list[list[str]], measure: dict | None,
+                 reversed_cases: list[str] = ()) -> dict:
     """A timed part's minutes: its builds and data (at most BUILD_MIN a revision, shareable), and
     its blocks alone on its host, each every timed side twice over the block's cases (their
-    calibrated seconds a pass, else a minute) plus a pass's own overhead. `guessed`: the cases
-    without a calibration."""
+    calibrated seconds a pass, else a minute) plus a pass's own overhead, and once more over its
+    named cases (`reversed_cases`, fast.py block's reversed runs). `guessed`: the cases without a
+    calibration."""
     guessed = sorted({c for cases in block_cases for c in cases if case_seconds(measure, c) is None})
-    timed = sum(2 * sides * (sum(case_seconds(measure, c) or 60.0 for c in cases) + PASS_OVERHEAD_S) / 60
+    timed = sum((2 * sides * (sum(case_seconds(measure, c) or 60.0 for c in cases) + PASS_OVERHEAD_S)
+                 + sides * sum(case_seconds(measure, c) or 60.0 for c in cases if c in reversed_cases)) / 60
                 for cases in block_cases)
     built = BUILD_MIN * revisions + 10
     return {"build_min": built, "timed_min": round(timed, 1), "total_min": built + timed + 3, "guessed": guessed}
@@ -2958,7 +3516,7 @@ def fleet_call(*args: str) -> tuple[int, str]:
     if not binary:
         return -1, "fleet: not on PATH (set FLEET_BIN)"
     try:
-        done = subprocess.run([binary, *args], capture_output=True, text=True, encoding="utf-8",
+        done = hosts_registry.launch(subprocess.run, [binary, *args], capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=FLEET_DEADLINE_S)
     except subprocess.TimeoutExpired:
         return -1, f"fleet {args[0]}: no answer in {FLEET_DEADLINE_S} s (stopped)"
@@ -2980,6 +3538,11 @@ def set_plan(found: dict[str, dict], prefix: str, candidate: str, harness: str, 
                      + f"; asks {job['kind']}" + (f", roles {'+'.join(asks['roles'])}" if asks.get("roles") else "")
                      + f", {asks.get('os', 'any OS')}, {asks['cores']} cores, {asks['ram_gb']} GB"
                      + (f", has {'+'.join(asks['has'])}" if asks.get("has") else ""))
+        est = job.get("_plan", {})
+        if est.get("landing"):
+            seconds = sum(case_seconds(measure, c) or 60 for c in LANDING_CASES)
+            lines.append(f"    mode C, {seconds:g} s a pass: {', '.join(LANDING_CASES)}")
+            lines.append(f"    a second round adds up to {est['timed_min']:g} timed min, only if a dimension screens")
         total += job["est_min"]
         exclusive += job["est_min"] if timed else 0  # a timed part holds its host from its first step
     guessed = sorted({c for job in found.values() for c in (job.get("_plan") or {}).get("guessed", [])})
@@ -3024,11 +3587,62 @@ def latest(parts: list, side: str, case: str, dimension: str) -> dict | None:
 
 
 CONFIRM_BLOCKS = (2, 30)  # blocks of a confirmation round: its cases' calibrated blocks, within these
+# A gate of one layout (GATE_LAYOUTS = 1) times round 1 on the plain build and its confirmation rounds on
+# every side's layout-2 build (release-gate.sh layout_flags: the timed tools linked in another order), so a
+# row is flagged twice only when its loss shows on both, never on one build's code placement alone
+# (benches/PROTOCOL.md §5).
+CONFIRM_LAYOUT = 2
+
+
+def landing_screen_cases(report: dict) -> list[str]:
+    return sorted({h.split("|", 2)[1] for h in report["screened"]})
+
+
+def landing_round_two(out: Path) -> None:
+    """Continue the current attempt on its host using the original gate and binary cache."""
+    output = hosts_registry.evidence_path(out / "release-gate.json")
+    first = json.loads(output.read_text(encoding="utf-8"))
+    attempt, error = newest_attempt(out, "timed")
+    if not attempt or first.get("attempt") != attempt["attempt"] or not first.get("landing"):
+        raise SystemExit(f"landing round 2 needs the current attempt's landing report: {error or output}")
+    # Its field schedules the pair, never its word (a word may change; gatestats.landing_words).
+    if not isinstance(first.get("pair_due"), bool):
+        raise SystemExit(f"landing round 2 needs a report that says whether its pair is due (pair_due): {output}")
+    if not first["pair_due"]:
+        return
+    cases = landing_screen_cases(first)
+    if not cases or not set(cases) <= set(first["planned"]):
+        raise SystemExit("landing round 2 needs screened cases from round 1")
+
+    # The block runner stores its seed, passes and resume state beside its output.
+    # Use a fresh directory per original attempt and leave the first-round input there.
+    second = hosts_registry.evidence_path(out / "round-two" / attempt["attempt"])
+    second.mkdir(parents=True, exist_ok=True)
+    publish(second / "round-one.json", first)
+    env = {**os.environ, "FLEET_OUT": str(second), "GATE_ROUND": "1", "GATE_PLAN": "plan-landing-round-two.json"}
+    gate_ = ["bash", "scripts/release-gate.sh"]
+    revs = {"cand": first["candidate"]["revision"], **first["baselines"]}
+    harness = first["harness"]
+    hosts_registry.launch(subprocess.run, [*gate_, "plan-cases", ",".join(cases)], environ=env, check=True)
+    for n in range(1, LANDING_BLOCKS + 1):
+        hosts_registry.launch(subprocess.run, block_step(gate_, n, harness, 1, None, revs), environ=env, check=True)
+
+    hosts_registry.launch(subprocess.run, [*gate_, "report", harness, "--round-one", str(output),
+                                         *(f"{side}={rev}" for side, rev in revs.items())], environ=env, check=True)
+    paired = json.loads((second / "release-gate.json").read_text(encoding="utf-8"))
+    # A compatible harness can predate the completed-evidence check in its reporter.
+    if paired["errors"]:
+        raise ValueError("round 2 evidence doesn't qualify: " + "; ".join(paired["errors"]))
+    paired["attempt"] = attempt["attempt"]
+    (second / "release-gate.md").replace(hosts_registry.evidence_path(out / "release-gate.md"))
+    publish(output, paired)
 
 
 def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) -> dict | None:
     """The next round's fleet job for one timed part: the cases of its pending hypotheses, each
     for its calibrated blocks (measure.toml), layouts rotating; None when nothing is pending."""
+    if errors := round_input_errors([rounds]) + confirmation_round_errors([rounds]):
+        raise SystemExit("confirmation refused: " + ", ".join(errors))
     pending = decide([rounds])["pending"]
     if not pending:
         return None
@@ -3037,6 +3651,9 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
     if not ctx.get("host"):
         raise SystemExit(f"{ctx.get('prefix') or 'a timed part'}: its report names no host (GATE_HOST, else FLEET_HOST): "
                          "a confirmation runs where round 1 ran (its binaries, its floor), so none is written")
+    overlay = hosts_registry.overlay_env()
+    if round_inputs(ctx["host"], overlay) != first["timing_inputs"]:
+        raise SystemExit("confirmation refused: its overlay or floor differs from round 1")
     cases = sorted({h.split("|")[1] for h in pending})
     low, high = CONFIRM_BLOCKS
     revs = {"cand": first["candidate"]["revision"], **first["baselines"]}
@@ -3049,25 +3666,41 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
     k = len(rounds)
     prefix = ctx.get("prefix") or f"rg-{revs['cand'][:8]}"
     name = f"{prefix}-confirm" if k == 1 else f"{prefix}-confirm{k}"
-    seconds = sum(first.get("case_seconds", {}).get(c, {}).get(side, 60) for c in cases for side in revs) * 2
+    named = [c for c in (ctx.get("reversed") or "").split(",") if c]
+    # Each block: every side twice over the cases, and once more over the named ones on each timed side (fast.py
+    # block's reversed runs; a main that is an earlier side's build runs nothing).
+    timed_sides = ["cand", *{r: s for s, r in reversed(list(first["baselines"].items()))}.values()]
+    seconds = (sum(first.get("case_seconds", {}).get(c, {}).get(side, 60) for c in cases for side in revs) * 2
+               + sum(first.get("case_seconds", {}).get(c, {}).get(side, 60) for c in cases if c in named
+                     for side in timed_sides))
     gate_ = ["bash", "scripts/release-gate.sh"]
     layouts = int(ctx.get("layouts", 1) or 1)
+    # One layout in round 1: this round builds each timed revision's layout 2 there (layout 1 is there from
+    # round 1, so only layout 2 is built) and times every block on it. Several layouts: they keep rotating.
+    timed_revs = list(dict.fromkeys(revs.values()))
+    rev = checkout_rev(checkout, revs["cand"], harness)
+    builds =([["bash", "-c", f'GATE_LAYOUTS={CONFIRM_LAYOUT} bash scripts/release-gate.sh build "$1"',
+                f"build-layout-{CONFIRM_LAYOUT}", rev] for rev in timed_revs] if layouts == 1 else [])
+    layout_of = (lambda b: CONFIRM_LAYOUT) if layouts == 1 else (lambda b: block_layout(b, layouts))
     env = {"GATE_NAME": ctx.get("gate_name") or f"gate-v2-{revs['cand'][:8]}", "GATE_HOST": ctx.get("host", ""),
            "GATE_ROUND": str(k), "GATE_PREFIX": prefix, "GATE_MIN_BLOCKS": str(n), "NRESE_QUIET_SLOT": "0",
            "GATE_PLAN": f"plan-confirm{k}.json", "GATE_MAX_GB": str(ctx.get("max_gb", 24)),
-           **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {})}
-    return {"id": name, "group": "release", "kind": "owlrs.timed", "class": "exclusive",
+           **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {}),
+           # Round 1's named cases (release-gate.sh report --context): reversed beside their rows in every round.
+           **({"GATE_REVERSED": ctx["reversed"]} if ctx.get("reversed") else {})}
+    return overlay_job({"id": name, "group": "release", "kind": "owlrs.timed", "class": "exclusive",
             "priority_class": "merge-gate", "env": env,
-            "est_min": round(n * (seconds / 60 + 2) + 5), "stall_after_min": 60,
-            "steps": [[*gate_, "plan-cases", ",".join(cases)]]
-            + [block_step(gate_, b, harness, block_layout(b, layouts), None, revs) for b in range(1, n + 1)]
+            "est_min": round(n * (seconds / 60 + 2) + 5 + BUILD_MIN * len(builds)), "stall_after_min": 60,
+            "steps": [[*gate_, "plan-cases", ",".join(cases)]] + builds
+            + [block_step(gate_, b, harness, layout_of(b), None, revs) for b in range(1, n + 1)]
             + [[*gate_, "report", harness, f"cand={revs['cand']}", *(f"{s}={r}" for s, r in first["baselines"].items())],
                [*gate_, "clean"]],
             "requires": {"hosts": [ctx["host"]], "roles": TIMING_ROLES, "os": "linux", "cores": 16,
                          "ram_gb": ctx.get("ram_gb", 24)},
             "pin_reason": "a confirmation round runs on its first round's host: its builds there, its floor, its rounds combined",
-            "inputs": [{"name": "checkout", "source": {"git": checkout,
-                                                       "rev": checkout_rev(checkout, revs["cand"], harness)}}]}
+            # Its builds need every timed revision and measurement commit, as round 1's did (side_inputs()).
+            "inputs": [{"name": "checkout", "source": {"git": checkout, "rev": rev}}]
+            + (side_inputs(checkout, rev, timed_revs) if builds else [])}, overlay)
 
 
 def known_lines(timed: list[dict], policy: Policy) -> tuple[list[str], list[str]]:
@@ -3096,13 +3729,33 @@ def known_lines(timed: list[dict], policy: Policy) -> tuple[list[str], list[str]
     return lines, blocking
 
 
+KNOWN_FAULTS = "scripts/lib/known-faults.tsv"
+
+
+def known_faults(text: str | None) -> list[tuple[str, str]] | None:
+    """The known open faults a tree lists (KNOWN_FAULTS, its TEXT; None: the tree has no list): each
+    test's id and what is wrong."""
+    if text is None:
+        return None
+    return [tuple(line.split("\t", 1)) for line in text.splitlines() if line.strip() and not line.startswith("#")]
+
+
 def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLICY,
-            evidence: list[str] | None = None) -> tuple[bool, str]:
+            evidence: list[str] | None = None, open_faults: list[tuple[str, str]] | None = (),
+            full_correctness: bool = False) -> tuple[bool | None, str]:
     """Every part together: the family over every timed part decided (decide()), the other blocks
     of every round, the cases one part left to another, the W3C counts and the guards, under the
     owner's POLICY (none: nothing the bar forbids is accepted). EVIDENCE: what binding the parts to
-    the candidate found (release_verdict(), the command's only way here)."""
+    the candidate found (release_verdict(), the command's only way here). OPEN_FAULTS: the candidate's
+    known open faults (known_faults(); None: it lists none, not even an empty list), named for the cut's
+    notes; a cut that claims FULL_CORRECTNESS needs a list, and an empty one. Its word: True PASSED;
+    None UNDECIDED, nothing else blocks and a timed row is neither confirmed nor bounded (decide()'s
+    `undecided`; this gate bounds none); False NOT PASSED."""
     parts = rounds_of(timed)
+    if errors := round_input_errors(parts) + confirmation_round_errors(parts):
+        # What binding found is named too: a round that differs from round 1 may be another candidate's.
+        lines = [f"- {e}" for e in errors] + [f"- **not the candidate's**: {e}" for e in evidence or []]
+        return False, "# Release verdict\n\n" + "\n".join(lines) + "\n\n**NOT PASSED**\n"
     d = decide(parts)
     lines = ["# Release verdict", "",
              f"Family: {d['m']} hypotheses declared (case x series or metric x baseline, every timed part); "
@@ -3155,6 +3808,9 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
             blocking_emerged.append(text)
     lines += [f"- **emerged**: {t}" for t in blocking_emerged]
     lines += [f"- **pending** (a round that could reject it hasn't run): {h}" for h in d["pending"]]
+    if d["undecided"]:
+        lines.append(f"- **undecided**: {len(d['undecided'])} of {d['m']} timed rows neither confirmed nor bounded "
+                     "(this gate bounds no loss: none of them is shown to be no loss)")
     # A baseline absent by product (the harness's catalogue, in each report) declared no hypothesis;
     # one the owner's absence entry names (the candidate's policy) is not compared by his decision;
     # any other hypothesis not compared blocks.
@@ -3202,12 +3858,20 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
                  f"({'; '.join(map(str, w3c.get('errors') or [])) or 'every suite as required'})")
     lines.append(f"- §0 guards: {'passed' if guards_ok else 'NOT passed'} "
                  f"({'; '.join(map(str, (guards.get('errors') or [])[:5])) or str(guards.get('guards')) + ' guards ran and passed'})")
-    passed = (not blocking_losses and not blocking_emerged and not d["pending"] and not not_compared and not other
+    unclaimed = full_correctness and (open_faults is None or len(open_faults) > 0)
+    mark = "**known open fault**" if unclaimed else "known open fault"
+    lines += [f"- {mark}: {test}: {about}" for test, about in open_faults or []]
+    lines.append("- known open faults: "
+                 + (f"no list ({KNOWN_FAULTS})" if open_faults is None else str(len(open_faults)))
+                 + ("; a cut that claims full correctness needs a list, and an empty one" if unclaimed else ""))
+    passed = (not unclaimed
+              and not blocking_losses and not blocking_emerged and not d["pending"] and not not_compared and not other
               and not errors
               and not diagnostic and not missing and not empty and w3c_ok and guards_ok
               and not evidence and not policy.errors and not wrong)
-    lines += ["", f"**{'PASSED' if passed else 'NOT PASSED'}**"]
-    return passed, "\n".join(lines) + "\n"
+    word = (None if passed and d["undecided"] else passed)
+    lines += ["", f"**{ {True: 'PASSED', None: 'UNDECIDED', False: 'NOT PASSED'}[word] }**"]
+    return word, "\n".join(lines) + "\n"
 
 
 class Candidate(NamedTuple):
@@ -3319,18 +3983,73 @@ def timed_attempt_errors(report: dict, newest: tuple[dict | None, str | None]) -
     return []
 
 
+GATE_PASSED = "nrese-gate-passed"  # in the git common dir: the fleet gates' passes (scripts/lib/gate-key.sh)
+# Where a pass ran, whole, as scripts/check.sh records it after scripts/lib/fleet-gate.sh: the commit
+# checked, the fleet job, its host and CPU (empty where the job found none: it binds nothing), and after
+# a re-check the run it re-checked.
+STACK_WHERE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})? fleet:[^\s@]+@\S+ cpu=\S*"
+                         r"(?: re-checking fleet:[^\s@]+@\S+ \(failed there\))?")
+
+
+def stack_pass(passed: str | None, tree: str) -> str | None:
+    """The stack guard's latest fleet pass of TREE in the gate's pass record (GATE_PASSED's text; None:
+    there is none), as scripts/check.sh stack records it: `stack <tree> ... fleet | <where>`, WHERE whole
+    (STACK_WHERE). Its WHERE, None when there is none. The tree and `fleet` bind it; the key's toolchain is
+    not compared."""
+    found = None
+    for line in (passed or "").splitlines():
+        key, _, where = line.partition(" | ")
+        words = key.split()
+        if STACK_WHERE.fullmatch(where) and words[:2] == ["stack", tree] and words[-1] == "fleet":
+            found = where
+    return found
+
+
+def stack_evidence(checkout: str, commit: str, tree: str) -> tuple[bool, str | None, str | None]:
+    """The stack guard's evidence for the candidate COMMIT of TREE, named in CHECKOUT: whether its own
+    scripts/check.sh has the tier (an exact `  stack)` line, as check.sh stack tests it); if it has, its
+    fleet pass (stack_pass()) from the pass record of CHECKOUT's repository; and what couldn't be read. A
+    reading that fails never waives or grants the pass: a check.sh in the tree that can't be read, or a record
+    that exists but can't be read, is required and unread."""
+    # The path from the tree's root, whatever directory of the repository CHECKOUT names.
+    entry = git_line(checkout, "ls-tree", "--full-tree", commit, "--", "scripts/check.sh")
+    if entry == "":
+        return False, None, None
+    text = git_line(checkout, "cat-file", "blob", entry.split()[2]) if entry else None
+    if text is None:
+        return True, None, f"scripts/check.sh at {commit[:12]} can't be read, so whether it needs a pass is unknown"
+    if "  stack)" not in text.splitlines():
+        return False, None, None
+    # Git names the common dir absolute or relative to the directory it ran in, CHECKOUT.
+    record = Path(checkout, git_line(checkout, "rev-parse", "--git-common-dir") or ".git", GATE_PASSED)
+    try:
+        passed = record.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        passed = None
+    except (OSError, UnicodeError) as error:
+        return True, None, f"the gate's pass record can't be read ({error})"
+    return True, stack_pass(passed, tree), None
+
+
 def evidence_errors(timed: list[dict], checks: dict[str, dict | None], candidate: Candidate,
                     contract: Contract, attempts: dict[str, tuple[dict | None, str | None]],
-                    timed_attempts: list[tuple[dict | None, str | None]]) -> list[str]:
+                    timed_attempts: list[tuple[dict | None, str | None]],
+                    stack: tuple[bool, str | None, str | None]) -> list[str]:
     """What isn't evidence of the candidate's tree: a timed part that timed another tree, a check
     without a receipt (one from before receipts, or not the gate's), with a receipt of another tree,
     of a checkout with changes, or whose commit isn't of the tree it names; a check that isn't its
     step's latest attempt (ATTEMPTS: each kind's record, attempt_errors()); a timed part's report that
-    isn't its part's latest attempt (TIMED_ATTEMPTS, one a part, timed_attempt_errors()); and a check that isn't
-    the run the candidate's CONTRACT requires (its own `passed` decides nothing). A tree, not a
-    commit: the same tree under a merge commit is
+    isn't its part's latest attempt (TIMED_ATTEMPTS, one a part, timed_attempt_errors()); a check that isn't
+    the run the candidate's CONTRACT requires (its own `passed` decides nothing); and no fleet pass of the
+    stack guard for the tree where the candidate's check.sh has the tier, or what of it couldn't be read
+    (STACK, stack_evidence()). A tree, not a commit: the same tree under a merge commit is
     the same candidate."""
     errors = [f"the candidate's contract: {e}" for e in contract.errors]
+    if stack[2]:
+        errors.append(f"stack guard (Windows): {stack[2]}: no pass is taken")
+    elif stack[0] and stack[1] is None:
+        errors.append(f"stack guard (Windows): no fleet pass for tree {candidate.tree} in the gate's pass record "
+                      f"({GATE_PASSED}); its fleet job makes one: bash scripts/check.sh stack {candidate.commit}")
     for kind, result in checks.items():
         errors += attempt_errors(kind, result, attempts.get(kind, (None, None)), candidate)
     checks = {kind: result for kind, result in checks.items() if result is not None}
@@ -3368,15 +4087,25 @@ def evidence_errors(timed: list[dict], checks: dict[str, dict | None], candidate
 def release_verdict(timed: list[dict], w3c: dict | None, guards: dict | None, candidate: Candidate,
                     policy: Policy, contract: Contract,
                     attempts: dict[str, tuple[dict | None, str | None]],
-                    timed_attempts: list[tuple[dict | None, str | None]]) -> tuple[bool, str]:
+                    timed_attempts: list[tuple[dict | None, str | None]],
+                    stack: tuple[bool, str | None, str | None],
+                    open_faults: list[tuple[str, str]] | None = (),
+                    full_correctness: bool = False) -> tuple[bool | None, str]:
     """`verdict`: the parts bound to the candidate, each check to its step's latest attempt (ATTEMPTS)
     and each timed part's report to its part's (TIMED_ATTEMPTS)
-    and to its tree's contract (evidence_errors()), under its tree's policy. A check without a result
-    (None) is no pass."""
-    evidence = evidence_errors(timed, {"w3c": w3c, "guards": guards}, candidate, contract, attempts, timed_attempts)
-    passed, text = verdict(timed, w3c or {}, guards or {}, policy, evidence)
+    and to its tree's contract, and the stack guard's fleet pass (STACK) (evidence_errors()), under its
+    tree's policy. A check without a result (None) is no pass. OPEN_FAULTS, FULL_CORRECTNESS: as verdict()'s."""
+    evidence = evidence_errors(timed, {"w3c": w3c, "guards": guards}, candidate, contract, attempts, timed_attempts,
+                               stack)
+    passed, text = verdict(timed, w3c or {}, guards or {}, policy, evidence, open_faults, full_correctness)
     head, rest = text.split("\n", 1)
-    return passed, f"{head}\n\nCandidate: {candidate.commit} (tree {candidate.tree})\n{rest}"
+    required, where, _ = stack
+    commit, _, run = (where or "").partition(" ")
+    stack_line = ("Stack guard (Windows): not required (the candidate's scripts/check.sh has no stack tier)\n"
+                  if not required else
+                  f"Stack guard (Windows): passed on the fleet, {run}, checked at {commit[:12]} (a commit of the "
+                  f"candidate's tree, not necessarily the candidate)\n" if where else "")
+    return passed, f"{head}\n\nCandidate: {candidate.commit} (tree {candidate.tree})\n{stack_line}{rest}"
 
 
 def git_line(checkout: str, *args: str) -> str | None:
@@ -3425,10 +4154,11 @@ def main() -> int:
     s.add_argument("--context", action="append", default=[], metavar="KEY=VALUE",
                    help="the job: host (fleet's name), round (0 the first run), prefix, gate_name, max_gb, ram_gb, "
                         "layouts")
-    s.add_argument("--floor", type=Path, help="the host's A-A' noise floor (default noise-floor/HOST.toml, "
-                                               "HOST the context's)")
+    s.add_argument("--floor", type=Path, help="check that this file supplies the floor recorded by the passes")
+    s.add_argument("--round-one", type=Path, help="the first round's release-gate.json, for the landing timing word")
     s.add_argument("--out", type=Path)
     s.add_argument("--json", type=Path)
+    sub.add_parser("landing-round-two", help="finish screened landing timing cases in this fleet job")
     s = sub.add_parser("floor", help="a host's noise floor (noise-floor/HOST.toml) from an A-A' gate's report")
     s.add_argument("report", type=Path, help="its release-gate.json (every side one revision)")
     s.add_argument("--host", required=True, help="fleet's name of the host")
@@ -3440,6 +4170,9 @@ def main() -> int:
                                                       "outcome recorded in LOGS/receipt.json")
     s.add_argument("--identity", help="with --run: the build identity (scripts/lib/gate-key.sh gate_identity)")
     s.add_argument("--attempt", help="with --run: its step's attempt (release_gate.py attempt), in result and receipt")
+    s.add_argument("--local", action="store_true", help="launch the kits in this checkout and check every count, "
+                                                        "writing no receipt or result: no verdict")
+    s.add_argument("--kits", help="with --local: only these kits (CRATE:TEST,...) and their suites")
     s.add_argument("--json", type=Path)
     s = sub.add_parser("guards", help="the §0 guards, run (release-gate.sh guards)")
     s.add_argument("--names", type=Path, help="one guard per line; default: performance.md §0's")
@@ -3461,7 +4194,8 @@ def main() -> int:
     s.add_argument("--blocks", type=int, default=CAMPAIGN_BLOCKS, help="blocks of round 1 at least (fewer than 2: diagnostic)")
     s.add_argument("--cases", help="a selection: a dry run, diagnostic only")
     s.add_argument("--base", default=BASE)
-    s.add_argument("--main", default=MAIN)
+    s.add_argument("--main", help="second baseline for the release gate (default: recorded main)")
+    s.add_argument("--mode", choices=("C",), help="after-landing timing of all landing cases after a product change")
     s.add_argument("--max-gb", type=float, default=24)
     s.add_argument("--no-checks", action="store_true", help="without the W3C and guards job")
     s.add_argument("--big-gb", type=float, default=28,
@@ -3470,7 +4204,10 @@ def main() -> int:
     s.add_argument("--plan", action="store_true", help="the plan and fleet's check of the set only: nothing queued")
     s.add_argument("--submit", action="store_true", help="submit the set (fleet submit) once fleet's check takes it")
     s.add_argument("--layouts", type=int, default=1, help="builds a side in different layouts (GATE_LAYOUTS)")
-    s.add_argument("--out", type=Path, default=Path("."))
+    s.add_argument("--reversed", metavar="CASES",
+                   help="cases each block runs once more per side with their sweep reversed, beside their rows "
+                        "(GATE_REVERSED; untested, outside the family)")
+    s.add_argument("--out", type=Path, help="private plan directory (default: overlay/jobs)")
     s = sub.add_parser("data", help="what this host holds of the cases' frozen inputs (exit 1: something missing)")
     s.add_argument("--cases", help="comma-separated; default every registry case")
     s.add_argument("--make", action="store_true", help="make what benches/sparql/prepare.sh can into SPARQL_DATA first")
@@ -3482,7 +4219,7 @@ def main() -> int:
     s.add_argument("--no-batch", action="store_true", help="no batched timing for the microsecond cases")
     s.add_argument("--keep", type=Path, help="the calibration the passes ran with: its runs stay, only blocks are new")
     s.add_argument("--sides", type=Path, help="a real gate's passes: each case's time on every side, for the budget")
-    s.add_argument("--out", type=Path, default=ROOT / "benches" / "fast" / "measure.toml")
+    s.add_argument("--out", type=Path, help="destination for the calibration")
     s = sub.add_parser("blocks", help="each block's plan of a gate (release-gate.sh plan-blocks)")
     s.add_argument("--plan", type=Path, required=True)
     s.add_argument("--measure", type=Path, required=True)
@@ -3492,7 +4229,7 @@ def main() -> int:
     s = sub.add_parser("confirm", help="the confirmation job of each host whose run flagged a loss or an undecided case")
     s.add_argument("--reports", type=Path, nargs="+", required=True, help="every timed report so far (release-gate.json)")
     s.add_argument("--checkout", default=ROOT.as_posix())
-    s.add_argument("--out", type=Path, default=Path("."))
+    s.add_argument("--out", type=Path, help="private plan directory (default: overlay/jobs)")
     s = sub.add_parser("verdict", help="every part together, for one candidate (release-gate.sh verdict)")
     s.add_argument("--candidate", required=True, help="the candidate: a revision of --checkout; every part must "
                                                       "be its tree's, and its tree's policy applies")
@@ -3500,6 +4237,8 @@ def main() -> int:
     s.add_argument("--timed", type=Path, action="append", required=True)
     s.add_argument("--w3c", type=Path, required=True)
     s.add_argument("--guards", type=Path, required=True)
+    s.add_argument("--full-correctness", action="store_true",
+                   help=f"a cut that claims full correctness: it needs {KNOWN_FAULTS} at the candidate, empty")
     s.add_argument("--out", type=Path)
     s = sub.add_parser("measured-at", help="the commit a side is built and timed from (release-gate.sh build)")
     s.add_argument("rev")
@@ -3525,49 +4264,141 @@ def main() -> int:
         catalog = cases_registry.load()
         run, not_run, elsewhere = plan(catalog, args.max_gb, args.cases.split(",") if args.cases else None,
                                        args.min_gb, args.big_gb, args.big_host)
-        family = family_of(catalog, run, tuple(b for b in args.baselines.split(",") if b))
+        baselines = ("base",) if os.environ.get("GATE_LANDING") else tuple(filter(None, args.baselines.split(",")))
+        family = family_of(catalog, run, baselines)
         print(json.dumps({"run": run, "not_run": not_run, "elsewhere": elsewhere, "family": family}, indent=1))
         return 0
+    if args.command == "landing-round-two":
+        if not os.environ.get("FLEET_OUT"):
+            p.error("landing-round-two needs FLEET_OUT")
+        try:
+            landing_round_two(Path(os.environ["FLEET_OUT"]).resolve())
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            p.error(f"landing round 2: {error}")
+        finally:
+            cleanup = hosts_registry.launch(subprocess.run, ["bash", "scripts/release-gate.sh", "clean"], check=False)
+        return cleanup.returncode
     if args.command == "report":
         sides = pairs(args.side, "--side")
-        passes = load_passes(args.passes)
+        # Only the watched, quiet passes are judged; the reading's problems block the round.
+        loaded = load_passes(args.passes)
+        passes, watch = watched(loaded)
         family = json.loads(args.family.read_text(encoding="utf-8")).get("family") if args.family else None
         context = {k: v for k, v in pairs(args.context, "--context").items()}
-        floor_file = args.floor or (FLOORS / f"{context['host']}.toml" if context.get("host") else None)
-        summary = gate(passes, sides, args.candidate, [s for s in args.require.split(",") if s], args.harness_revision,
-                       args.min_blocks, args.diagnostic, pairs(args.not_run, "--not-run"),
-                       cases_registry.load(), pairs(args.elsewhere, "--elsewhere"), context, family,
-                       read_floor(floor_file) if floor_file else None)
+        first = None
+        if args.round_one:
+            try:
+                first = json.loads(args.round_one.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                p.error(f"cannot read round 1 report: {error}")
+            if not isinstance(first, dict):
+                p.error("round 1 report must be a JSON object")
+            context.setdefault("round", "1")
+        private = bool(context.get("host")) or any(private_report(p["report"]) for p in loaded)
+        private = private or (first is not None and private_report(first))
+        output = hosts_registry.evidence_path(args.out, private) if args.out else None
+        json_output = hosts_registry.evidence_path(args.json, private) if args.json else None
+        timing, errors = pass_inputs(passes)
+        errors += watch["problems"]
+        floor = timing["floor"] if timing else None
+        if args.floor and (not args.floor.is_file() or read_floor(args.floor) != floor):
+            errors.append("the requested floor differs from the floor recorded by the passes")
+        landing_pairing = first is not None and bool(first.get("landing"))
+        landing = bool(os.environ.get("GATE_LANDING")) or landing_pairing
+        try:
+            summary = gate(passes, sides, args.candidate, [s for s in args.require.split(",") if s], args.harness_revision,
+                           args.min_blocks, args.diagnostic, pairs(args.not_run, "--not-run"),
+                           cases_registry.load(), pairs(args.elsewhere, "--elsewhere"), context, family, floor,
+                           timing_errors=errors, require_valid_passes=landing_pairing, confirm_layout=not landing)
+        except ValueError as error:
+            p.error(str(error))
+        summary["timing_inputs"], summary["watch"] = timing, watch["verdict"]
+        if landing:
+            summary["landing"] = True
         for key in ("round", "max_gb", "ram_gb", "layouts"):
             if key in summary["context"]:
                 summary["context"][key] = float(summary["context"][key]) if "gb" in key else int(summary["context"][key])
+        if first is not None:
+            try:
+                # A saved round one from before the watch could hold a block disturbed twice: only
+                # its passes, read again here, say whether it was watched and quiet.
+                if (seen := first.get("watch")) != "quiet":
+                    raise ValueError("round 1 report: " + (f"its watch reads {seen}" if seen and seen != "unwatched"
+                                                           else "unwatched: regenerate it from its passes"))
+                if landing_pairing:
+                    different = round_input_errors([[first, summary]])
+                    screened = landing_screen_cases(first)
+                    incomplete = (set(summary["planned"]) != set(screened) or
+                                  len({p["block"] for p in summary["passes"]}) != LANDING_BLOCKS)
+                    if different or incomplete:
+                        raise ValueError(", ".join(different) if different else
+                                         "round 2 did not time the screened cases in eight blocks")
+                summary.update(landing_pair(first, summary))
+            except ValueError as error:
+                p.error(str(error))
+            if landing_pairing:
+                omitted = set(first["planned"]) - set(summary["planned"])
+                summary["candidate_failures"].update(
+                    (case, why) for case, why in first["candidate_failures"].items() if case in omitted)
+                for key in ("blocking", "other_blocking"):
+                    summary[key].extend(line for line in first[key]
+                                        if line.split(":", 1)[0].split(" against ", 1)[0] in omitted)
+                summary["passed"] = summary["passed"] and not summary["blocking"]
         if args.inputs and args.inputs.is_file():
             summary["inputs"] = args.inputs.read_text(encoding="utf-8").splitlines()
         summary["quiet"], notes = quiet_verdicts(args.passes)
         summary["host_notes"] = [*summary.get("host_notes", []), *notes]
         prepared = {(p["report"].get("prepared") or {}).get("manifest_sha256") for p in passes}
         summary["prepared_manifest"] = sorted(map(str, prepared))
-        # The part's run this report is of: the newest attempt record beside the report.
-        record, _ = newest_attempt(args.json.parent, "timed") if args.json else (None, None)
-        summary["attempt"] = record["attempt"] if record else None
-        text = render(summary)
-        print(text)
-        if args.out:
-            args.out.write_text(text, encoding="utf-8")
+        record = None
         if args.json:
-            args.json.write_text(json.dumps(summary, indent=1, default=str), encoding="utf-8")
-        return 0 if summary["passed"] else 1
+            # A paired report is staged away from its results and their attempt records.
+            results = args.passes.parent if first is not None else args.json.parent
+            record, _ = newest_attempt(results, "timed")
+        summary["attempt"] = record["attempt"] if record else None
+        summary["timing"] = round_timing(summary)
+        text = render(summary, first)
+        print(text)
+        if output:
+            hosts_registry.evidence_path(output, private).write_text(text, encoding="utf-8")
+        if json_output:
+            if landing:
+                publish(json_output, summary)
+            else:
+                hosts_registry.evidence_path(json_output, private).write_text(
+                    json.dumps(summary, indent=1, default=str), encoding="utf-8")
+        # A completed pair can record a timing loss or an earlier correctness failure.
+        return 0 if summary["passed"] or (first is not None and not summary["errors"]) else 1
     if args.command == "floor":
         summary = json.loads(args.report.read_text(encoding="utf-8"))
         floor = noise_floor(summary)
-        FLOORS.mkdir(exist_ok=True)
-        out = FLOORS / f"{args.host}.toml"
+        private = hosts_registry.private_dir()
+        floors = (private or ROOT / "benches" / "fast") / "noise-floor"
+        out = floors / f"{args.host}.toml"
+        private_floor = private_report(summary) or private is not None
+        if private_floor:
+            if private is None:
+                raise SystemExit("a private floor needs a private overlay checkout")
+            out = hosts_registry.private_output(out)
+        out.parent.mkdir(exist_ok=True)
         source = f"{summary['context'].get('gate_name') or args.report.parent.name} round {summary['context'].get('round', 0)}"
-        out.write_text(write_floor(floor, source), encoding="utf-8")
+        hosts_registry.evidence_path(out, private_floor).write_text(write_floor(floor, source), encoding="utf-8")
         print(f"{out}: {sum(len(d) for d in floor['cases'].values())} dimensions of {len(floor['cases'])} cases, "
               f"{floor['blocks']} blocks")
         return 0
+    if args.command == "w3c" and args.local and (args.run or any(v is not None for v in
+                                                                 (args.json, args.identity, args.attempt))):
+        # Before anything below removes a gate's earlier result: a local check touches none.
+        p.error("w3c --local: LOGDIR for the kits' logs, without --run, --identity, --attempt or --json")
+    if args.command == "w3c" and not args.local and args.logs and (args.logs / LOCAL_MARK).exists():
+        # A local check's directory is never a gate's: its logs and tables were never receipted.
+        p.error(f"w3c: {args.logs} is a local check's directory ({LOCAL_MARK}); the gate uses its own")
     if args.command in ("w3c", "guards") and args.run:
+        if hosts_registry.private_session():
+            log = args.logs if args.command == "w3c" else args.log
+            for output in (log, args.json):
+                if output:
+                    hosts_registry.private_output(output)
         # A run's earlier result (and the W3C receipt) goes before anything that can fail, its setup
         # included: a run stopped at any point leaves none, never one that speaks for what it didn't run.
         # Its own is published only once it is whole (publish()).
@@ -3593,6 +4424,33 @@ def main() -> int:
         if args.list_kits:
             print("\n".join(kit.name for kit in kits))
             return 0
+        if args.local:
+            # Every count the gate checks, here, after scripts/fetch-w3c-tests.sh: no receipt, no result
+            # file, so nothing the gate's verdict could ever read.
+            if args.logs is None:
+                p.error("w3c --local: LOGDIR for the kits' logs")
+            # Never a gate's logs, done or running (a run removes its receipt first): a re-check there would
+            # read the tables this run writes. A local check's directory is new, empty, or one it marked.
+            if (args.logs / "receipt.json").exists() or (
+                    args.logs.is_dir() and any(args.logs.iterdir()) and not (args.logs / LOCAL_MARK).exists()):
+                p.error(f"w3c --local: {args.logs} holds files no local check wrote; give a new or empty directory")
+            args.logs.mkdir(parents=True, exist_ok=True)
+            (args.logs / LOCAL_MARK).write_text("Written by release_gate.py w3c --local: not a verdict; the gate "
+                                                "refuses this directory.\n", encoding="utf-8")
+            names = args.kits.split(",") if args.kits else [kit.name for kit in kits]
+            if unknown := sorted(set(names) - {kit.name for kit in kits}):
+                p.error(f"w3c --local --kits: {', '.join(unknown)} not declared in {args.expected}")
+            chosen = [kit for kit in kits if kit.name in names]
+            os.environ["NRESE_W3C_REQUIRED"] = "1"  # as release-gate.sh w3c: missing data fails
+            outcomes = launch_kits(args.logs, chosen)
+            counts = kit_counts(args.logs, chosen)
+            errors = (outcome_errors(tuple(outcomes), [kit.name for kit in chosen])
+                      + w3c_check(counts, {suite: expected[suite] for kit in chosen for suite in kit.suites}))
+            print(json.dumps(counts, indent=1))
+            print("\n".join(errors) if errors else "every count as w3c-expected.toml states")
+            print("w3c --local: a local check, not a verdict: no receipt binds it to a tree or a build, and "
+                  "the release gate never reads it")
+            return 0 if not errors else 1
         if args.logs is None or (args.run and not (args.identity and args.attempt)):
             p.error("w3c: LOGDIR, and with --run its --identity and --attempt")
         recorded = args.logs / "receipt.json"
@@ -3639,11 +4497,22 @@ def main() -> int:
     if args.command == "calibrate":
         files = [f for p in args.passes for f in
                  ((sorted(p.glob("**/pass-*.json")) or sorted(p.glob("*.json"))) if p.is_dir() else [p])]
-        found = []
+        found, problems = [], []
         for i, f in enumerate(files):
             m = PASS_FILE.search(f.name)
+            report = json.loads(f.read_text(encoding="utf-8"))
             found.append({"n": int(m.group(1)) if m else i, "side": m.group(2) if m else "?", "path": f.name,
-                          "report": json.loads(f.read_text(encoding="utf-8"))})
+                          "report": report, "sidecar": sidecar(f.parent, report), "dir": f.parent})
+        # A disturbed pass would inflate the noise, and so the blocks: every pass watched and quiet,
+        # each directory's blocks read as one round (watched()), or no calibration.
+        for d in dict.fromkeys(p["dir"] for p in found):
+            problems += [f"{d}: {line}" for line in watched([p for p in found if p["dir"] == d])[1]["problems"]]
+        if problems:
+            print("calibrate refuses these passes:\n" + "\n".join(problems), file=sys.stderr)
+            return 1
+        private = any(private_report(p["report"]) for p in found)
+        home = hosts_registry.private_home() if private else ROOT / "benches" / "fast"
+        out = hosts_registry.evidence_path(args.out or home / "measure.toml", private)
         result = calibrate(cases_registry.load(), found, args.budget_min, args.max_blocks, m=args.family_size,
                            batch=not args.no_batch,
                            keep=read_measure(args.keep.read_text(encoding="utf-8")) if args.keep else None,
@@ -3653,7 +4522,8 @@ def main() -> int:
                                for i, f in enumerate(sorted(args.sides.glob("*.json")))]) if args.sides else None)
         hosts_ = sorted({str((p["report"].get("machine") or {}).get("host")) for p in found})
         source = f"{len(found)} passes on {', '.join(hosts_)} ({', '.join(sorted({p['path'] for p in found})[:2])} ...)"
-        args.out.write_text(write_measure(result, source), encoding="utf-8")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        hosts_registry.evidence_path(out, private).write_text(write_measure(result, source), encoding="utf-8")
         under = {c: e for c, e in result["cases"].items() if e.get("power", 1) < TARGET_POWER}
         print(f"{len(result['cases'])} cases, family m = {result['m']}; timed part {result['minutes']} min; "
               f"blocks at most {result['cap']}; "
@@ -3666,49 +4536,62 @@ def main() -> int:
                        if args.measure.is_file() else {}, args.min_blocks, square=args.square,
                        checked={c["name"] for c in cases_registry.load() if c.get("outcome", "ok") != "ok"})
         for k, cases in enumerate(found, start=1):
-            (args.out / f"plan-block-{k}.json").write_text(json.dumps({"run": cases, "not_run": {}, "elsewhere": {}},
-                                                                      indent=1), encoding="utf-8")
+            hosts_registry.evidence_path(args.out / f"plan-block-{k}.json").write_text(
+                json.dumps({"run": cases, "not_run": {}, "elsewhere": {}}, indent=1), encoding="utf-8")
         print("blocks: " + ", ".join(f"{k} {len(c)} cases" for k, c in enumerate(found, start=1)))
         return 0
     if args.command == "confirm":
         reports = [json.loads(path.read_text(encoding="utf-8")) for path in args.reports]
-        args.out.mkdir(parents=True, exist_ok=True)
-        written = 0
+        parts = rounds_of(reports)
+        if errors := round_input_errors(parts):
+            raise SystemExit("confirmation refused: " + ", ".join(errors))
         shown = (ROOT / "benches" / "fast" / "measure.toml")
         measure = read_measure(shown.read_text(encoding="utf-8")) if shown.is_file() else {}
-        for rounds in rounds_of(reports):
+        for rounds in parts:
             job = confirm_job(rounds, args.checkout, measure)
             d = decide([rounds])
             print(f"{(rounds[0].get('context') or {}).get('host')}: {len(d['losses'])} losses, "
                   f"{len(d['pending'])} pending of {d['m']}" + (": " + ", ".join(d["pending"][:20]) if d["pending"] else ""))
             if job:
-                (args.out / f"{job['id']}.toml").write_text(toml_job(job), encoding="utf-8")
-                print(f"  {args.out / (job['id'] + '.toml')}: {len(job['steps']) - 3} blocks, est {job['est_min']} min")
-                written += 1
+                out = args.out or hosts_registry.jobs_dir()
+                path = hosts_registry.write_job(out / f"{job['id']}.toml", toml_job(job), args.checkout, [job])
+                print(f"  {path}: {sum(s[2] == 'block' for s in job['steps'])} blocks, est {job['est_min']} min")
         return 0
     if args.command == "jobs":
-        import subprocess
         rev = lambda r: subprocess.run(["git", "-C", args.checkout, "rev-parse", r], capture_output=True,  # noqa: E731
                                        text=True, check=True).stdout.strip()
         candidate = rev(args.candidate)
+        base = rev(args.base)
+        if args.blocks < 1:
+            p.error("the number of blocks must be positive")
+        if args.mode == "C" and not product_changed(args.checkout, base, candidate):
+            print("no product change: nothing to time")
+            return 0
         harness = rev(args.harness or candidate)
+        if args.mode == "C" and git_line(args.checkout, "grep", "-qE", "-e",
+                                         f"^PAIRED_REPORT_VERSION = {PAIRED_REPORT_VERSION}$",
+                                         harness, "--", "benches/fast/release_gate.py") is None:
+            p.error(f"mode C requires a harness with paired report version {PAIRED_REPORT_VERSION}: {harness}")
+        main_side = rev(args.main or (args.base if args.mode else MAIN))
         # The harness's calibration, and batched timing only where every side's perf lab batches.
         shown = subprocess.run(["git", "-C", args.checkout, "show", f"{harness}:benches/fast/measure.toml"],
                                capture_output=True, text=True)
         measure = read_measure(shown.stdout if shown.returncode == 0 else None)
         batch = all(subprocess.run(["git", "-C", args.checkout, "grep", "-q", "-e", '"--batch"', r, "--",
                                     "crates/nrese-store/examples"], capture_output=True).returncode == 0
-                    for r in {candidate, rev(args.base), rev(args.main)})
+                    for r in {candidate, base, main_side})
         prefix = args.id or f"rg-{candidate[:8]}"
         found = jobs(candidate, harness, args.checkout, prefix,
-                     args.blocks, args.cases, rev(args.base), rev(args.main), max_gb=args.max_gb,
+                     args.blocks, args.cases, base, main_side, max_gb=args.max_gb,
                      checks=not args.no_checks, big_gb=None if args.no_big else args.big_gb,
                      measure=measure, batch=batch, layouts=args.layouts,
-                     catalog=cases_registry.load_at(args.checkout, harness))
-        args.out.mkdir(parents=True, exist_ok=True)
-        path = args.out / f"{prefix}.set.toml"
-        path.write_bytes(toml_set({"id": prefix, "fail": "continue"}, list(found.values())).encode("utf-8"))
-        print(set_plan(found, prefix, candidate, harness, rev(args.base), rev(args.main), measure))
+                     catalog=cases_registry.load_at(args.checkout, harness), mode=args.mode,
+                     reversed_cases=args.reversed)
+        out = args.out or hosts_registry.jobs_dir()
+        path = hosts_registry.write_job(out / f"{prefix}.set.toml",
+                                        toml_set({"id": prefix, "fail": "continue"}, list(found.values())),
+                                        args.checkout, found.values())
+        print(set_plan(found, prefix, candidate, harness, base, main_side, measure))
         print(f"  set file: {path}")
         if not (args.plan or args.submit):
             print(f"  not checked or submitted: --plan asks fleet where it can run, --submit submits it")
@@ -3748,12 +4631,19 @@ def main() -> int:
         attempts[kind] = newest_attempt(path.parent, kind)
     if not all(isinstance(part, dict) for part in [*timed, *(c for c in checks.values() if c is not None)]):
         p.error("verdict: every part is a JSON object (release-gate.json, w3c.json, guards.json)")
+    # The known open faults as the candidate's tree lists them (None: it has no list).
+    open_faults = known_faults(git_line(args.checkout, "show", f"{commit}:{KNOWN_FAULTS}"))
+    # The stack guard's fleet pass, required where the candidate's own check.sh has the tier.
+    stack = stack_evidence(args.checkout, commit, candidate.tree)
     passed, text = release_verdict(timed, checks["w3c"], checks["guards"], candidate, policy, contract, attempts,
-                                   [newest_attempt(path.parent, "timed") for path in args.timed])
+                                   [newest_attempt(path.parent, "timed") for path in args.timed], stack,
+                                   open_faults, args.full_correctness)
     print(text)
     if args.out:
-        args.out.write_text(text, encoding="utf-8")
-    return 0 if passed else 1
+        hosts_registry.evidence_path(args.out, any(private_report(report) for report in timed),
+                                     args.checkout).write_text(text, encoding="utf-8")
+    # Undecided is its own exit, never a pass's: nothing else blocks, a timed row is neither confirmed nor bounded.
+    return 0 if passed else UNDECIDED_EXIT if passed is None else 1
 
 
 if __name__ == "__main__":

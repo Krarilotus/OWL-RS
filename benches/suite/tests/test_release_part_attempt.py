@@ -21,11 +21,24 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import isolation
 import test_release_acceptance as acceptance
+
+READS = ("benches/cases/core.toml", "benches/cases/sparql.toml", "benches/datasets.toml",
+         "benches/fast/fast.py", "benches/fast/measurement-sides.toml", "benches/fast/release_gate.py",
+         "benches/fast/w3c-expected.toml", "benches/hosts.toml", "benches/reasoning/prepare-lubm.sh",
+         "benches/reasoning/prepare-owl2bench.sh", "benches/sparql/prepare.sh", "benches/suite/suitekit/*",
+         "benches/suite/tests/test_release_acceptance.py", "benches/suite/tests/test_release_gate.py",
+         "docs/design/performance.md", "scripts/lib/ns.sh", "scripts/release-gate.sh")
 
 ROOT = acceptance.ROOT
 gate_module = acceptance.gate_module
 A, B = "a1" * 16, "b2" * 16  # two runs' attempt ids (release_gate.py attempt: 32 hex digits)
+
+
+def setUpModule():  # noqa: N802
+    """The job writers stop without the private bench overlay: this module's own."""
+    isolation.writers_overlay()
 
 
 class PartAttempt(acceptance.Scratch):
@@ -46,7 +59,7 @@ class PartAttempt(acceptance.Scratch):
             acceptance.write_attempts(self.tmp, kind, [acceptance.attempt_record(kind, acceptance.ATTEMPT, tree)])
         first, confirmation = acceptance.rounds(a)
         for name, records, expected in (
-                ("this run's report", [A], 0),
+                ("this run's report", [A], acceptance.UNDECIDED),  # taken; its rows undecided
                 ("a report an earlier run left, this run stopped before its report", [A, B], 1),
                 ("a report beside no attempt record", [], 1)):
             with self.subTest(name):
@@ -54,7 +67,7 @@ class PartAttempt(acceptance.Scratch):
                          self.part(f"confirmation-{len(records)}", confirmation, A, records)]
                 done = acceptance.verdict_on(self.repo.path, a, self.tmp, parts, w3c, guards)
                 self.assertEqual(done.returncode, expected, f"SPEC {name}\n{done.stdout}{done.stderr}")
-                if expected:
+                if expected == 1:  # refused
                     self.assertIn("stale report from an earlier attempt" if records else "no attempt record",
                                   done.stdout)
 

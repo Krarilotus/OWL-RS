@@ -10,10 +10,15 @@
 //! only layer 4's validator may turn a candidate into "consistent", and a construction that
 //! fails falls back to the search, never to "inconsistent".
 
-use hashbrown::HashMap;
-use nrese_owl::Term;
+use std::collections::BTreeSet;
 
+use hashbrown::{HashMap, HashSet};
+use nrese_exec::Stop;
+use nrese_owl::{Poll, Term};
+
+use super::Ticks;
 use super::closure::Counts;
+use super::edges::Edges;
 use super::problem::{Dir, Expr, NumberProblem};
 
 /// Elements that agree on every class and every block.
@@ -52,62 +57,94 @@ impl CompressedModelCandidate {
 
 /// A candidate for `p`'s counts, if one can be built.
 pub fn construct(p: &NumberProblem, counts: &Counts) -> Option<CompressedModelCandidate> {
+    construct_within(p, counts, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`construct`], each inclusion, assertion, count, proxy, domain and block a unit of
+/// `poll`'s, and in the labels' fixpoint each inclusion's proxy: a stop is the `Err`.
+pub fn construct_within(
+    p: &NumberProblem,
+    counts: &Counts,
+    poll: &mut Poll<'_>,
+) -> Result<Option<CompressedModelCandidate>, Stop> {
+    let mut ticks = Ticks::new(poll);
+    let candidate = built(p, counts, &mut ticks);
+    ticks.end(candidate)
+}
+
+/// [`construct_within`]'s work, counted by `ticks`: a stop ends it with `None`.
+fn built(
+    p: &NumberProblem,
+    counts: &Counts,
+    ticks: &mut Ticks<'_, '_>,
+) -> Option<CompressedModelCandidate> {
     if !p.complete() {
         return None;
     }
     // Singleton classes and their individuals.
-    let singleton: HashMap<Term, Term> = p
-        .inclusions
-        .iter()
-        .filter_map(|i| match (i.sub, i.sup) {
-            (Expr::Class(c), Expr::Nominal(a)) => Some((c, a)),
-            _ => None,
-        })
-        .collect();
+    let mut singleton: HashMap<Term, Term> = HashMap::new();
+    let mut singles: HashSet<Term> = HashSet::new();
+    for i in &p.inclusions {
+        ticks.tick(1)?;
+        if let (Expr::Class(c), Expr::Nominal(a)) = (i.sub, i.sup) {
+            singleton.insert(c, a);
+        }
+    }
+    for &a in singleton.values() {
+        ticks.tick(1)?;
+        singles.insert(a);
+    }
     // Every asserted individual must be a singleton class's: an individual of its own
     // would need its own proxy, and its successors.
-    if p.assertions
-        .iter()
-        .any(|&(_, a, _)| !singleton.values().any(|&b| b == a))
-    {
-        return None;
+    for &(_, a, _) in &p.assertions {
+        ticks.tick(1)?;
+        if !singles.contains(&a) {
+            return None;
+        }
     }
     let mut proxies: Vec<Proxy> = Vec::new();
+    let mut labels = Vec::new();
     let mut of_class: HashMap<Term, usize> = HashMap::new();
-    let mut sized: Vec<(Term, u64)> = counts
-        .values
-        .iter()
-        .filter_map(|(u, &v)| match u {
-            super::closure::Unknown::Size(c) if v > 0 => Some((*c, v)),
-            _ => None,
-        })
-        .collect();
-    sized.sort_unstable();
+    let mut sized: Vec<(Term, u64)> = Vec::new();
+    for (u, &v) in &counts.values {
+        ticks.tick(1)?;
+        if let super::closure::Unknown::Size(c) = u
+            && v > 0
+        {
+            sized.push((*c, v));
+        }
+    }
+    ticks.sort(&mut sized)?;
     for (c, v) in sized {
+        ticks.tick(1)?;
         of_class.insert(c, proxies.len());
+        labels.push(BTreeSet::from([c]));
         proxies.push(Proxy {
-            classes: vec![c],
+            classes: Vec::new(),
             individual: singleton.get(&c).copied().filter(|_| v == 1),
             multiplicity: v,
         });
     }
     // One block per property with known edges, domain and range.
-    let domain: HashMap<Dir, Term> = p
-        .domains
-        .iter()
-        .filter_map(|&(d, c, _)| c.map(|c| (d, c)))
-        .collect();
+    let mut domain: HashMap<Dir, Term> = HashMap::new();
+    for &(d, c, _) in &p.domains {
+        ticks.tick(1)?;
+        domain.extend(c.map(|c| (d, c)));
+    }
     let mut blocks = Vec::new();
-    let mut properties: Vec<(Term, u64)> = counts
-        .values
-        .iter()
-        .filter_map(|(u, &v)| match u {
-            super::closure::Unknown::Edges(t) if v > 0 => Some((*t, v)),
-            _ => None,
-        })
-        .collect();
-    properties.sort_unstable();
+    let mut index = Edges::default();
+    let mut properties: Vec<(Term, u64)> = Vec::new();
+    for (u, &v) in &counts.values {
+        ticks.tick(1)?;
+        if let super::closure::Unknown::Edges(t) = u
+            && v > 0
+        {
+            properties.push((*t, v));
+        }
+    }
+    ticks.sort(&mut properties)?;
     for (t, edges) in properties {
+        ticks.tick(1)?;
         let (Some(from), Some(to)) = (domain.get(&(t, false)), domain.get(&(t, true))) else {
             return None;
         };
@@ -116,70 +153,61 @@ pub fn construct(p: &NumberProblem, counts: &Counts) -> Option<CompressedModelCa
         if edges % fm != 0 || edges % tm != 0 {
             return None;
         }
-        blocks.push(Block {
+        let block = Block {
             property: t,
             from,
             to,
             out_degree: edges / fm,
             in_degree: edges / tm,
-        });
+        };
+        index.add(block);
+        blocks.push(block);
     }
-    let mut candidate = CompressedModelCandidate { proxies, blocks };
     // Labels: a class wherever an inclusion's left side holds, to a fixpoint.
     loop {
         let mut changed = false;
         for i in &p.inclusions {
+            ticks.tick(1)?;
             let Expr::Class(d) = i.sup else {
                 continue;
             };
-            for x in 0..candidate.proxies.len() {
-                if !candidate.proxies[x].classes.contains(&d) && holds(&candidate, x, i.sub) {
-                    candidate.proxies[x].classes.push(d);
-                    candidate.proxies[x].classes.sort_unstable();
-                    changed = true;
+            for x in 0..proxies.len() {
+                ticks.tick(1)?;
+                if !labels[x].contains(&d) && holds(&proxies, &labels, &index, x, i.sub) {
+                    changed |= labels[x].insert(d);
                 }
             }
         }
         if !changed {
-            return Some(candidate);
+            break;
         }
     }
-}
-
-/// The degree of `x`'s elements in direction `d` (layer 3's own reading).
-fn degree(c: &CompressedModelCandidate, x: usize, (t, inverted): Dir) -> u64 {
-    c.blocks
-        .iter()
-        .filter(|b| b.property == t)
-        .map(|b| match inverted {
-            false if b.from == x => b.out_degree,
-            true if b.to == x => b.in_degree,
-            _ => 0,
-        })
-        .sum()
+    for (p, classes) in proxies.iter_mut().zip(labels) {
+        for class in classes {
+            ticks.tick(1)?;
+            p.classes.push(class);
+        }
+    }
+    Some(CompressedModelCandidate { proxies, blocks })
 }
 
 /// Whether `e` holds of `x`'s elements, as the construction reads it.
-fn holds(c: &CompressedModelCandidate, x: usize, e: Expr) -> bool {
-    let proxy = &c.proxies[x];
+fn holds(proxies: &[Proxy], labels: &[BTreeSet<Term>], edges: &Edges, x: usize, e: Expr) -> bool {
+    let proxy = &proxies[x];
+    let degree = |d| edges.neighbours(d, x).map_or(0, |ns| ns.degree);
     match e {
         Expr::Thing => true,
-        Expr::Class(a) => proxy.classes.contains(&a),
+        Expr::Class(a) => labels[x].contains(&a),
         Expr::Nominal(a) => proxy.individual == Some(a) && proxy.multiplicity == 1,
-        Expr::Some((t, inverted), filler) => c.blocks.iter().any(|b| {
-            let (here, there, d) = if inverted {
-                (b.to, b.from, b.in_degree)
-            } else {
-                (b.from, b.to, b.out_degree)
-            };
-            b.property == t
-                && here == x
-                && d > 0
-                && filler.is_none_or(|f| c.proxies[there].classes.contains(&f))
+        // Construction emits exactly one block for a property.
+        Expr::Some(d, filler) => edges.neighbours(d, x).is_some_and(|ns| {
+            ns.targets
+                .iter()
+                .any(|&(y, n)| n > 0 && filler.is_none_or(|f| labels[y].contains(&f)))
         }),
-        Expr::AtLeast(n, d) => degree(c, x, d) >= u64::from(n),
-        Expr::AtMost(n, d) => degree(c, x, d) <= u64::from(n),
-        Expr::Exact(n, d) => degree(c, x, d) == u64::from(n),
+        Expr::AtLeast(n, d) => degree(d) >= u64::from(n),
+        Expr::AtMost(n, d) => degree(d) <= u64::from(n),
+        Expr::Exact(n, d) => degree(d) == u64::from(n),
     }
 }
 

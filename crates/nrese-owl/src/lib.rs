@@ -8,6 +8,7 @@
 //! store or an engine.
 
 mod automata;
+pub mod bytes;
 pub mod clauses;
 mod complements;
 mod definitions;
@@ -15,35 +16,46 @@ pub mod diagnostics;
 pub mod functional;
 pub mod fuzz;
 pub mod mapping;
+mod membership;
 pub mod model;
 pub mod normalise;
 pub mod ofn;
+pub mod poll;
 pub mod profile;
 pub mod proof;
 mod properties;
 pub mod ql;
 pub mod rules;
 pub mod scope;
+#[cfg(test)]
+pub(crate) mod test_table;
+pub mod typing;
 mod universal;
 mod unsupported;
 pub mod vocab;
+mod walk;
 pub mod write;
 
 pub use clauses::{
-    BodyAtom, Clause, Concept, Facts, Filler, FreshOf, HeadAtom, Normalised, SafeRule, Var,
+    BodyAtom, Clause, Concept, Facts, Filler, FoldedNormalised, FreshOf, HeadAtom, Normalised,
+    NormalisedData, SafeRule, Var,
 };
-pub use diagnostics::Diagnostic;
-pub use functional::{iri_text, literal_text};
+pub use diagnostics::{Diagnostic, Strict, Treatment, Treatments};
+pub use functional::{FunctionalKeys, iri_text, literal_text};
 pub use mapping::{
-    BUILTIN_ANNOTATIONS, BuiltinProperties, DECLARATION_KINDS, Ontology, Source, Statement,
-    TermKind, Terms, is_shacl_property, may_name_annotation, read, read_beside, shacl_properties,
+    AssertionEvidence, BLANK_NODE, BUILTIN_ANNOTATIONS, BuiltinProperties, DECLARATION_KINDS,
+    Folded, FoldedAssertions, FoldedRead, Ontology, OntologyData, QlTerms, ReadView, Source,
+    Statement, TermKind, Terms, UNREADABLE, is_shacl_property, may_name_annotation, read,
+    read_beside, read_folded, read_with_disjoint_reading, read_within, shacl_properties,
 };
+pub use membership::{membership, membership_within};
 pub use model::{
-    Axiom, Characteristic, ClassExpr, DataRange, DataTerms, EntityKind, ExprId, Interner, Literal,
-    ObjProp, RangeId, Term,
+    Axiom, Characteristic, ClassExpr, DataRange, DataTerms, DisjointReading, EntityKind, ExprId,
+    Interner, Literal, ObjProp, RangeId, Term,
 };
-pub use normalise::{Options, normalise, normalise_with};
+pub use normalise::{Options, normalise, normalise_with, normalise_within};
 pub use ofn::{Document, FunctionalReader, Intern, read_functional};
+pub use poll::Poll;
 pub use profile::Profiles;
 pub use proof::{Inference, Justifications, Proof, ProofError, ProofGraph};
 pub use rules::Rule;

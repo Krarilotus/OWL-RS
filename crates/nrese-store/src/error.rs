@@ -6,13 +6,15 @@ use nrese_sparql::{QueryEvaluationError, UpdateError};
 use nrese_sparql_syntax::SparqlSyntaxError;
 use thiserror::Error;
 
+use crate::shacl::SHAPES_DIAGNOSTIC_BYTES;
+
 pub type StoreResult<T> = Result<T, StoreError>;
 
 /// Exact answers that can't be proven complete ([`StoreError::Incomplete`]): their status,
 /// and the first candidates neither proved nor refuted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncompleteAnswer {
-    pub status: nrese_sparql::Completeness,
+    pub status: crate::Claim,
     /// Unresolved candidates as `?x=<…> ?y=<…>` (`ASK` for a boolean query), at most
     /// [`crate::dl::UNRESOLVED_SHOWN`]; the status's bounds count them all.
     pub unresolved: Vec<String>,
@@ -40,6 +42,10 @@ pub enum StoreError {
     /// (`From<EngineError>`).
     #[error("storage engine error: {0}")]
     Engine(#[source] EngineError),
+    /// A write would store a triple term nested deeper than the store's limit
+    /// (`rdf.max_triple_term_depth`): the request's error, nothing of it applied.
+    #[error(transparent)]
+    TermTooDeep(#[from] nrese_rdf::TermTooDeep),
     #[error("SPARQL syntax error: {0}")]
     SparqlSyntax(#[from] SparqlSyntaxError),
     #[error("SPARQL evaluation error: {0}")]
@@ -51,7 +57,7 @@ pub enum StoreError {
     #[error("RDF parse error: {0}")]
     RdfParse(#[from] RdfParseError),
     /// The shapes graph is ill-formed; one message per problem.
-    #[error("ill-formed SHACL shapes: {}", .0.join("; "))]
+    #[error("{}", shacl_shapes_message(.0))]
     ShaclShapes(Vec<String>),
     #[error("RDF parse error in {}: {source}; nothing was loaded", path.display())]
     FileParse {
@@ -66,7 +72,7 @@ pub enum StoreError {
     /// A recomputation published its inferred statements, then couldn't record them (the
     /// reasoning state file): the store holds the new inferences, unrecorded.
     #[error("the inferences were recomputed and published, but not recorded: {0}")]
-    InferencesNotRecorded(Box<StoreError>),
+    InferencesNotRecorded(#[source] Box<StoreError>),
     /// A long operation stopped because the process reached its memory limit
     /// ([`crate::StoreConfig::process_memory_bytes`]); nothing of it was applied.
     #[error(
@@ -88,13 +94,21 @@ pub enum StoreError {
     #[error("the load was cancelled; nothing of it was committed")]
     LoadCancelled,
     #[error(
-        "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}. Don't send it again."
+        "the enforcing SHACL gate cannot check a bulk load. Load with gates.undecided = mark (NRESE_GATES_UNDECIDED=mark) to publish it as not validated."
+    )]
+    ShaclImportRefused,
+    #[error(
+        "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't send it again.",
+        .reason.published_note()
     )]
     LoadPublished {
         revision: u64,
         #[source]
-        reason: std::io::Error,
+        reason: crate::quarantine::QuarantineCommitError,
     },
+    /// The quarantine record could not be kept and the load published no changes.
+    #[error("{}", .0.unpublished_message("send", None))]
+    LoadQuarantineNotRecorded(#[source] crate::quarantine::QuarantineCommitError),
     /// A classification or realisation request gave up waiting for the computation under
     /// way for its revision, which runs on and is kept.
     #[error("the classification request was cancelled while it waited")]
@@ -113,21 +127,26 @@ pub enum StoreError {
     #[error("a primary under `reasoner.equality = \"compact\"` serves no replica in this release")]
     CompactPrimary,
     /// Under `owl2-dl` with exact answers asked for (`dl.answers = exact`), or for an OWL 2
-    /// DL explanation that wasn't decided: the store can't prove the answers complete, for
-    /// the reasons given.
-    #[error("the answers can't be proven complete under OWL 2 DL: {0}")]
+    /// DL explanation that wasn't decided, or for a statement the rules' search found no
+    /// derivation of within its limit: the store can't prove the answers complete, for the
+    /// reasons given.
+    #[error("the answers can't be proven complete: {0}")]
     Incomplete(Box<IncompleteAnswer>),
     /// Graph-level access control refused the request; nothing of it is applied.
     #[error(transparent)]
     Forbidden(#[from] Refusal),
+    /// Statement explanation requires a grant to read every graph.
+    #[error("an explanation reads every graph, and the requester may read only some")]
+    ExplanationNeedsEveryGraph,
     /// A query's memory refusal as a reader of some graphs is told it
-    /// (`Self::without_amounts`): the limit, not the bytes held and asked for.
+    /// (`Self::without_amounts`): the limit, not the bytes held and asked for. Its view's
+    /// refusal, no limit either (`None`, `shared`: `crate::support::Reading::committed`).
     #[error(
-        "{}: limit {} (what the query held and asked for is not reported to a reader of some graphs)",
+        "{}{} (what the query held and asked for is not reported to a reader of some graphs)",
         memory_refusal(.shared),
-        nrese_exec::limit_text(*.limit)
+        limit_told(.limit)
     )]
-    MemoryLimitWithoutAmounts { limit: usize, shared: bool },
+    MemoryLimitWithoutAmounts { limit: Option<usize>, shared: bool },
     /// A reader of some graphs who sees inferences, refused while nothing vouches that the
     /// inferred statements are the closure of the rules in place: until the store is
     /// rematerialised, which a read replica isn't (`replica`).
@@ -161,11 +180,13 @@ impl From<nrese_exec::BudgetExceeded> for StoreError {
 /// The engine refusing for memory is the request's memory error, as a query's or an update's
 /// is, so every transport answers it alike ([`StoreError::is_memory_limit`]): the pending
 /// changes' growth past the request's envelope (D16-039), and a private transaction's own
-/// terms past its budget (dictionary lifecycle V1). Any other engine error is the store's.
+/// terms past its budget (dictionary lifecycle V1). A term nested past the limit is the
+/// request's refusal too. Any other engine error is the store's.
 impl From<EngineError> for StoreError {
     fn from(error: EngineError) -> Self {
         match error {
             EngineError::MemoryLimit(exceeded) => exceeded.into(),
+            EngineError::TermTooDeep(refused) => Self::TermTooDeep(refused),
             error => Self::Engine(error),
         }
     }
@@ -194,8 +215,14 @@ impl StoreError {
                 .into();
             }
             Some(QueryEvaluationError::MemoryLimit(exceeded)) => {
-                Some((exceeded.limit, exceeded.shared))
+                Some((Some(exceeded.limit), exceeded.shared))
             }
+            // A view's refusal, which an update's `WHERE` carries as its dataset's failure
+            // (`crate::support::as_evaluation`): told as it is.
+            Some(QueryEvaluationError::Dataset(error)) => match error.downcast_ref::<Self>() {
+                Some(&Self::MemoryLimitWithoutAmounts { limit, shared }) => Some((limit, shared)),
+                _ => None,
+            },
             _ => None,
         };
         match refused {
@@ -218,6 +245,21 @@ impl StoreError {
         replica.map_or(self, |replica| Self::NotRematerialised { replica })
     }
 
+    /// The process's memory stop ([`Self::ProcessMemoryLimit`], [`Self::MemoryUnreadable`])
+    /// this error is, or the one an update's `WHERE` met, which its evaluation carries as
+    /// its dataset's failure (`crate::support::as_evaluation`); `None` for any other error.
+    pub fn process_memory_stop(&self) -> Option<&Self> {
+        let stop = match self.evaluation() {
+            Some(QueryEvaluationError::Dataset(error)) => error.downcast_ref::<Self>()?,
+            _ => self,
+        };
+        matches!(
+            stop,
+            Self::ProcessMemoryLimit { .. } | Self::MemoryUnreadable { .. }
+        )
+        .then_some(stop)
+    }
+
     /// The evaluation error, of a query or of an update's pattern: both are classified
     /// alike (the review of 3 October 2026, A6).
     fn evaluation(&self) -> Option<&QueryEvaluationError> {
@@ -225,6 +267,30 @@ impl StoreError {
             Self::SparqlEvaluation(error)
             | Self::SparqlUpdate(nrese_sparql::UpdateError::Evaluation(error)) => Some(error),
             _ => None,
+        }
+    }
+
+    /// A read replica's refusal of a local change of its content
+    /// ([`EngineError::ReplicaWrite`]): neither the request's fault nor the store's, but the
+    /// server's role; transports answer it as a conflict.
+    pub fn is_replica_write(&self) -> bool {
+        matches!(self, Self::Engine(EngineError::ReplicaWrite))
+    }
+
+    /// The request would store or build a triple term nested deeper than the limit: refused
+    /// by the store, by a query or update, or by the reader of its input. A request error.
+    pub fn is_term_too_deep(&self) -> bool {
+        match self {
+            Self::TermTooDeep(_) => true,
+            Self::RdfParse(RdfParseError::Syntax(syntax))
+            | Self::FileParse {
+                source: RdfParseError::Syntax(syntax),
+                ..
+            } => syntax.term_too_deep().is_some(),
+            _ => matches!(
+                self.evaluation(),
+                Some(QueryEvaluationError::TermTooDeep(_))
+            ),
         }
     }
 
@@ -252,6 +318,16 @@ impl StoreError {
             )
     }
 
+    /// The budget's refusal this error is, with its amounts and its cause as the budget
+    /// judged it ([`nrese_exec::BudgetExceeded::for_held`]); `None` for any other error, and
+    /// for a refusal told without its amounts ([`Self::MemoryLimitWithoutAmounts`]).
+    pub fn memory_refusal(&self) -> Option<&nrese_exec::BudgetExceeded> {
+        match self.evaluation() {
+            Some(QueryEvaluationError::MemoryLimit(exceeded)) => Some(exceeded),
+            _ => None,
+        }
+    }
+
     /// True if the request is at fault (syntax, invalid IRIs or payloads, unsupported query
     /// features) rather than the store. Transports map these to client errors. A cancelled
     /// evaluation is neither: the transport decides what cancelled it.
@@ -271,13 +347,18 @@ impl StoreError {
             Self::SparqlSyntax(_)
             | Self::SparqlUpdate(_)
             | Self::InvalidGraphIri(_)
-            | Self::RdfParse(_)
+            | Self::TermTooDeep(_)
+            | Self::RdfParse(RdfParseError::Syntax(_))
             | Self::ShaclShapes(_)
+            | Self::ShaclImportRefused
             | Self::Forbidden(_)
+            | Self::ExplanationNeedsEveryGraph
             | Self::Quarantine(_)
-            | Self::FileParse { .. } => true,
+            | Self::FileParse { source: RdfParseError::Syntax(_), .. } => true,
             Self::SparqlEvaluation(_) => unreachable!("classified above"),
             Self::Configuration(_)
+            | Self::RdfParse(RdfParseError::Io(_))
+            | Self::FileParse { source: RdfParseError::Io(_), .. }
             | Self::Io(_)
             | Self::Engine(_)
             | Self::OntologyFileNotFound { .. }
@@ -288,6 +369,7 @@ impl StoreError {
             | Self::MemoryLimitWithoutAmounts { .. }
             | Self::LoadCancelled
             | Self::LoadPublished { .. }
+            | Self::LoadQuarantineNotRecorded(_)
             | Self::Undecided(_)
             | Self::ClassificationCancelled
             | Self::NotRematerialised { .. }
@@ -308,6 +390,51 @@ fn memory_refusal(shared: &bool) -> &'static str {
     }
 }
 
+/// A memory refusal's limit as a reader of some graphs is told it, after its class; none
+/// where the class alone is told.
+fn limit_told(limit: &Option<usize>) -> String {
+    limit.map_or_else(String::new, |limit| {
+        format!(": limit {}", nrese_exec::limit_text(limit))
+    })
+}
+
+pub(crate) fn shacl_shapes_message(problems: &[String]) -> impl std::fmt::Display + '_ {
+    std::fmt::from_fn(move |f| write!(f, "ill-formed SHACL shapes: {}", problems.join("; ")))
+}
+
+/// [`shacl_shapes_message`] for the log: the first ten problems, each [`on_a_log_line`], and
+/// how many more there are. Every write the shapes refuse logs it.
+pub(crate) fn shacl_shapes_logged(problems: &[String]) -> impl std::fmt::Display + '_ {
+    const NAMED: usize = 10;
+    let (named, more) = problems.split_at(problems.len().min(NAMED));
+    let named: Vec<String> = named.iter().map(|problem| on_a_log_line(problem)).collect();
+    std::fmt::from_fn(move |f| {
+        write!(f, "{}", shacl_shapes_message(&named))?;
+        match more.len() {
+            0 => Ok(()),
+            more => write!(f, "; and {more} more"),
+        }
+    })
+}
+
+/// A shape's `problem` as part of a log line: it holds what the shapes' author wrote, so its
+/// control characters (a line break) are escaped, and past [`SHAPES_DIAGNOSTIC_BYTES`] it is
+/// cut and marked with `…`.
+fn on_a_log_line(problem: &str) -> String {
+    let shown = &problem[..problem.floor_char_boundary(SHAPES_DIAGNOSTIC_BYTES)];
+    let mut line = String::with_capacity(shown.len());
+    for c in shown.chars() {
+        match c.is_control() {
+            true => line.extend(c.escape_default()),
+            false => line.push(c),
+        }
+    }
+    if shown.len() < problem.len() {
+        line.push('…');
+    }
+    line
+}
+
 /// What a refusal before rematerialisation says, on a primary and on a read replica.
 fn not_rematerialised(replica: &bool) -> &'static str {
     match replica {
@@ -324,6 +451,25 @@ mod tests {
     use nrese_sparql::UpdateError;
 
     use super::*;
+
+    // Spec R2: a parser's I/O failure is a server error, including for a staged upload.
+    #[test]
+    fn parser_io_is_not_a_request_error() {
+        let io = || RdfParseError::Io(std::io::Error::other("simulated failure reading RDF"));
+        let errors = [
+            StoreError::FileParse {
+                path: PathBuf::from("upload.jsonld"),
+                source: io(),
+            },
+            StoreError::RdfParse(io()),
+        ];
+        for error in errors {
+            assert!(
+                !error.is_request_error(),
+                "parser I/O was misclassified: {error}"
+            );
+        }
+    }
 
     #[test]
     fn an_update_s_evaluation_error_is_classified_as_a_query_s() {
@@ -361,6 +507,7 @@ mod unread_tests {
             used: 1 << 20,
             shared: true,
             unread: true,
+            for_held: false,
             rows: None,
         });
         assert!(!unread.is_memory_limit());

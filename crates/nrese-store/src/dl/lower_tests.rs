@@ -71,7 +71,8 @@ fn by_point_reads(snapshot: &Snapshot, taxonomy: &Taxonomy, rdf_type: u64) -> Ve
 fn both(store: &StoreService) -> (Snapshot, u64, Vec<Triple>, Vec<Triple>) {
     let snapshot = store.engine().snapshot();
     let budget = Arc::new(nrese_exec::Budget::unlimited());
-    let ontology = super::super::source::read_snapshot(&snapshot, Arc::clone(&budget)).unwrap();
+    let treatments = Default::default();
+    let ontology = super::super::source::read_snapshot(&snapshot, &treatments, &|| false).unwrap();
     let taxonomy = tbox_taxonomy(store, &ontology);
     let rdf_type = id(&snapshot, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
     let scanned = memberships(&snapshot, &taxonomy, rdf_type, &budget)
@@ -172,21 +173,81 @@ fn memberships_by_scan_equal_the_point_reads() {
     }
 }
 
-/// The member lists are charged as they grow (SYN-61): on a chain, where the output needs no
-/// room, a budget with none refuses the memberships at the first member read.
+/// The member lists are charged as they grow (SYN-61): on a non-RL union subsumption whose
+/// subclass member is already asserted in the superclass (so the output needs no room, while
+/// the subsumption still must be scanned), a budget with none refuses the memberships at the
+/// first member read.
 #[test]
 fn member_lists_past_the_budget_refuse_the_memberships() {
-    let store = store_with(
-        StoreConfig::in_memory(),
-        ":C0 rdfs:subClassOf :C1 . :a a :C0 .",
-    );
+    let store = store_with(StoreConfig::in_memory(), &format!("{UNION} :x a :E ."));
     let (snapshot, rdf_type, scanned, _) = both(&store);
-    let c0 = typed(&snapshot, rdf_type, None, id(&snapshot, "C0"));
-    assert!(scanned.is_empty() && !c0.is_empty(), "{scanned:?}, {c0:?}");
-    let unlimited = Arc::new(nrese_exec::Budget::unlimited());
-    let ontology = super::super::source::read_snapshot(&snapshot, unlimited).unwrap();
+    let b = typed(&snapshot, rdf_type, None, id(&snapshot, "B"));
+    assert!(scanned.is_empty() && !b.is_empty(), "{scanned:?}, {b:?}");
+    let treatments = Default::default();
+    let ontology = super::super::source::read_snapshot(&snapshot, &treatments, &|| false).unwrap();
     let taxonomy = tbox_taxonomy(&store, &ontology);
     let none = Arc::new(nrese_exec::Budget::new(0));
     assert!(memberships(&snapshot, &taxonomy, rdf_type, &none).is_err());
     assert!(none.refused());
+}
+
+/// On an exact, unheld RL-closed snapshot, subsumptions already present as `rdfs:subClassOf`
+/// in the materialised closure and subclasses with no members skip full member scans.
+#[cfg(debug_assertions)]
+#[test]
+fn rl_closed_subsumptions_and_empty_subclasses_skip_member_scans() {
+    use nrese_engine::witness::{Site, get};
+
+    let mut data = String::from(
+        ":C0 rdfs:subClassOf :C1 . :C1 rdfs:subClassOf :C2 .
+         :Empty rdfs:subClassOf [ owl:unionOf ( :U1 :U2 ) ] .
+         :U1 rdfs:subClassOf :C2 . :U2 rdfs:subClassOf :C2 .",
+    );
+    for i in 0..200 {
+        data.push_str(&format!(" :a{i} a :C0 ."));
+    }
+    let store = store_with(StoreConfig::in_memory(), &data);
+    let snapshot = store.engine().snapshot();
+    let treatments = Default::default();
+    let ontology = super::super::source::read_snapshot(&snapshot, &treatments, &|| false).unwrap();
+    let taxonomy = tbox_taxonomy(&store, &ontology);
+    let rdf_type = id(&snapshot, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let budget = Arc::new(nrese_exec::Budget::unlimited());
+
+    let before = get(Site::ScanSteps);
+    let scanned = memberships(&snapshot, &taxonomy, rdf_type, &budget)
+        .unwrap()
+        .to_vec();
+    let steps = get(Site::ScanSteps).saturating_sub(before);
+
+    assert!(scanned.is_empty(), "{scanned:?}");
+    assert!(
+        steps < 50,
+        "expected RL-closed subsumptions and empty subclasses to avoid scanning 200 members per class, got {steps} scan steps"
+    );
+}
+
+/// Without an exact, unheld RL certificate (ungated writes or a quarantined clash), `memberships`
+/// still scans every taxonomy subsumption and matches point reads.
+#[test]
+fn memberships_match_point_reads_for_unreasoned_and_quarantined_snapshots() {
+    let ungated = StoreService::new(StoreConfig::in_memory()).unwrap();
+    ungated
+        .update_str_ungated(&format!(
+            "{PREFIXES} INSERT DATA {{ :C0 rdfs:subClassOf :C1 . :a a :C0 . }}"
+        ))
+        .unwrap();
+    let (snapshot, rdf_type, scanned, expected) = both(&ungated);
+    assert_eq!(
+        expected,
+        vec![[id(&snapshot, "a"), rdf_type, id(&snapshot, "C1")]]
+    );
+    assert_eq!(scanned, expected, "unreasoned snapshot");
+
+    let quarantined = store_with(
+        StoreConfig::in_memory(),
+        ":C0 rdfs:subClassOf :C1 . :C0 owl:disjointWith :C2 . :a a :C0 , :C2 .",
+    );
+    let (_, _, scanned, expected) = both(&quarantined);
+    assert_eq!(scanned, expected, "quarantined snapshot");
 }

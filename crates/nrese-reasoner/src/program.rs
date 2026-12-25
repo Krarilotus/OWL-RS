@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use super::equality_rules;
-use super::ir::{OWL, ParseError, Rule, Vocabulary};
+use super::ir::{Head, OWL, ParseError, Rule, Term, Vocabulary};
 use super::n3::{self, N3Program};
 use super::rulesets::{Ruleset, SEMANTICS_VERSION, SemanticPart};
 use super::vocabulary::LocalVocabulary;
@@ -26,6 +26,8 @@ pub struct UserRules {
     context_relations: Vec<String>,
     /// The semantic parts the rules use, from the same compile: part of the fingerprint.
     parts: Vec<SemanticPart>,
+    /// User rules that could conclude an equality, independently of the built-in rules.
+    may_equate_literals: bool,
 }
 
 /// The languages user rules are read in.
@@ -59,6 +61,7 @@ impl UserRules {
             format,
             context_relations: Vec::new(),
             parts: Vec::new(),
+            may_equate_literals: false,
         };
         let mut vocabulary = LocalVocabulary::default();
         let compiled = rules.compile(&mut vocabulary)?;
@@ -69,8 +72,20 @@ impl UserRules {
         if compiled.rules.iter().any(|rule| !rule.guards.is_empty()) {
             rules.parts.push(SemanticPart::GuardsOverClasses);
         }
-        // Where a build before the part read equality from the rules' names.
         let same_as = vocabulary.iri(&format!("{OWL}sameAs"));
+        // equality_rules::of enables equality only with all five eq-* rules.
+        // Its atoms() accepts only owl:sameAs as a constant, so a user rule that
+        // completes the set has a variable or owl:sameAs as its head predicate.
+        rules.may_equate_literals = compiled.rules.iter().any(|rule| {
+            let Head::Facts(head) = &rule.head else {
+                return false;
+            };
+            head.iter().any(|atom| {
+                let predicate = atom.0[1];
+                predicate == Term::Const(same_as) || matches!(predicate, Term::Var(_))
+            })
+        }) || compiled.facts.iter().any(|fact| fact[1] == same_as);
+        // Where a build before the part read equality from the rules' names.
         let named = compiled
             .rules
             .iter()
@@ -106,6 +121,7 @@ impl UserRules {
 pub struct RuleProgram {
     base: Option<Ruleset>,
     user: Option<Arc<UserRules>>,
+    closure_denials: bool,
     /// Keys bind named individuals only, as under the Direct Semantics (`owl2-dl`).
     pub(crate) named_keys: bool,
 }
@@ -116,6 +132,7 @@ impl RuleProgram {
         (base.is_some() || user.is_some()).then_some(Self {
             base,
             user,
+            closure_denials: false,
             named_keys: false,
         })
     }
@@ -124,6 +141,7 @@ impl RuleProgram {
         Self {
             base: Some(ruleset),
             user: None,
+            closure_denials: false,
             named_keys: false,
         }
     }
@@ -137,6 +155,16 @@ impl RuleProgram {
 
     pub fn base(&self) -> Option<Ruleset> {
         self.base
+    }
+
+    /// Selects the closure's denial rules for a built-in OWL 2 QL base.
+    pub fn with_closure_denials(mut self, enabled: bool) -> Self {
+        self.closure_denials = enabled && self.base == Some(Ruleset::Owl2Ql);
+        self
+    }
+
+    pub(crate) fn has_closure_denials(&self) -> bool {
+        self.closure_denials
     }
 
     pub fn user(&self) -> Option<&UserRules> {
@@ -153,23 +181,33 @@ impl RuleProgram {
         }
     }
 
+    /// The program and semantics version, with the supplied closure fingerprint.
+    pub fn describe_semantics(&self, fingerprint: u64) -> String {
+        format!("{} v{SEMANTICS_VERSION} {fingerprint:016x}", self.name())
+    }
+
     /// Identifies what the program derives: the built-in ruleset's fingerprint, and
     /// FNV-1a over [`SEMANTICS_VERSION`], the user rules' text, the relations their
-    /// contexts compile to and the versions of the semantic parts they use, and whether
-    /// keys bind named individuals only. Stable across builds and platforms.
+    /// contexts compile to and the versions of the semantic parts they use, and the
+    /// Direct Semantics of lists. Stable across builds and platforms.
     pub fn fingerprint(&self) -> u64 {
-        const NAMED_KEYS: u64 = 0x4e4d_ed4b_e75b_0001;
-        self.rules_fingerprint() ^ if self.named_keys { NAMED_KEYS } else { 0 }
+        const DIRECT_LISTS: u64 = 0x4e4d_ed4b_e75b_0002;
+        self.rules_fingerprint() ^ if self.named_keys { DIRECT_LISTS } else { 0 }
     }
 
     /// [`Self::fingerprint`] of the rules alone.
     fn rules_fingerprint(&self) -> u64 {
+        let base = self.base.map(|ruleset| {
+            if self.closure_denials {
+                ruleset.fingerprint_with_denials()
+            } else {
+                ruleset.fingerprint()
+            }
+        });
         let Some(user) = &self.user else {
-            return self.base.map_or(0, Ruleset::fingerprint);
+            return base.unwrap_or(0);
         };
-        let mut hash: u64 = self
-            .base
-            .map_or(0xcbf2_9ce4_8422_2325, Ruleset::fingerprint);
+        let mut hash: u64 = base.unwrap_or(0xcbf2_9ce4_8422_2325);
         let mut feed = |bytes: &[u8]| {
             for &byte in bytes {
                 hash ^= u64::from(byte);
@@ -197,14 +235,23 @@ impl RuleProgram {
 
     /// The rules: the built-in ruleset's, then the user's.
     pub fn rules(&self, vocabulary: &mut impl Vocabulary) -> Result<Vec<Rule>, ParseError> {
+        self.rules_by_origin(vocabulary).map(|(rules, _)| rules)
+    }
+
+    /// [`Self::rules`], with how many of them, first, are the built-in ruleset's.
+    pub(crate) fn rules_by_origin(
+        &self,
+        vocabulary: &mut impl Vocabulary,
+    ) -> Result<(Vec<Rule>, usize), ParseError> {
         let mut rules = match self.base {
-            Some(base) => base.rules(vocabulary)?,
+            Some(base) => base.rules_with_denials(vocabulary, self.closure_denials)?,
             None => Vec::new(),
         };
+        let built_in = rules.len();
         if let Some(user) = &self.user {
             rules.extend(user.compile(vocabulary)?.rules);
         }
-        Ok(rules)
+        Ok((rules, built_in))
     }
 
     /// The statements that hold whatever the data: the built-in ruleset's axioms and the
@@ -228,17 +275,18 @@ impl RuleProgram {
         self.base.is_some_and(Ruleset::has_list_rules)
     }
 
+    /// Whether this program may equate literals. The built-in part follows the
+    /// engine's equality switch. User rules may add a conclusion of their own.
+    pub fn may_equate_literals(&self) -> bool {
+        self.base.is_some_and(Ruleset::may_equate_literals)
+            || self.user().is_some_and(|user| user.may_equate_literals)
+    }
+
     /// Whether the program named `name` closes the data under `owl:sameAs` (its built-in
     /// part has the equality rules), so queries may rely on it.
     pub fn closes_equality(name: &str) -> bool {
         let base = name.split('+').next().unwrap_or(name);
-        Ruleset::from_name(base).is_some_and(|ruleset| {
-            ruleset
-                .owl_rules()
-                .map_or(ruleset == Ruleset::Owl2Rl, |rules| {
-                    rules.contains(&"eq-rep-s")
-                })
-        })
+        Ruleset::from_name(base).is_some_and(Ruleset::may_equate_literals)
     }
 }
 
@@ -255,12 +303,37 @@ impl From<&RuleProgram> for RuleProgram {
 }
 
 #[cfg(test)]
+pub(crate) const EQUALITY_RULES_N3: &str = "@prefix owl: <http://www.w3.org/2002/07/owl#> .
+    { ?a owl:sameAs ?b } => { ?b owl:sameAs ?a } .
+    { ?a owl:sameAs ?b . ?b owl:sameAs ?c } => { ?a owl:sameAs ?c } .
+    { ?s owl:sameAs ?t . ?s ?p ?o } => { ?t ?p ?o } .
+    { ?p owl:sameAs ?q . ?s ?p ?o } => { ?s ?q ?o } .
+    { ?o owl:sameAs ?t . ?s ?p ?o } => { ?s ?p ?t } .";
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     const RULES: &str = "@prefix : <http://e/> .
         { ?x :parent ?y . ?y :parent ?z } => { ?x :grandparent ?z } .
         :parent :is :relation .";
+
+    #[test]
+    fn rdfs_with_user_rules_can_equate_when_their_head_can_be_same_as() {
+        for (conclusion, expected) in [
+            ("?x owl:sameAs ?y", true),
+            ("?x ?p ?y", true),
+            ("?x :other ?y", false),
+        ] {
+            let text = format!(
+                "@prefix : <http://e/> . @prefix owl: <{OWL}> . \
+                 {{ ?x ?p ?y }} => {{ {conclusion} }} ."
+            );
+            let user = Arc::new(UserRules::n3("rules.n3", text).unwrap());
+            let program = RuleProgram::new(Some(Ruleset::Rdfs), Some(user)).unwrap();
+            assert_eq!(program.may_equate_literals(), expected, "{conclusion}");
+        }
+    }
 
     /// What a build stored for a user ruleset before its context names and semantic parts
     /// entered the fingerprint.
@@ -353,12 +426,6 @@ Id: eq-rep-s
   y <e:knows> x
 }
 ";
-        let shaped = "@prefix owl: <http://www.w3.org/2002/07/owl#> .
-            { ?a owl:sameAs ?b } => { ?b owl:sameAs ?a } .
-            { ?a owl:sameAs ?b . ?b owl:sameAs ?c } => { ?a owl:sameAs ?c } .
-            { ?s owl:sameAs ?t . ?s ?p ?o } => { ?t ?p ?o } .
-            { ?p owl:sameAs ?q . ?s ?p ?o } => { ?s ?q ?o } .
-            { ?o owl:sameAs ?t . ?s ?p ?o } => { ?s ?p ?t } .";
         let mut wrong = Vec::new();
         for (case, user, text, rebuilds) in [
             (
@@ -369,8 +436,8 @@ Id: eq-rep-s
             ),
             (
                 "the five under other names",
-                UserRules::n3("r.n3", shaped),
-                shaped,
+                UserRules::n3("r.n3", EQUALITY_RULES_N3),
+                EQUALITY_RULES_N3,
                 true,
             ),
             ("other rules", UserRules::n3("r.n3", RULES), RULES, false),

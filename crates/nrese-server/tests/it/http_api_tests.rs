@@ -19,6 +19,32 @@ async fn version_endpoint_exposes_capabilities() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// `/version` names the source revision the build was given (`NRESE_BUILD_REVISION` in the
+/// build's environment, trimmed), and `null` when it was given none or an empty one: never a
+/// guessed value.
+#[tokio::test]
+async fn version_names_the_revision_the_build_was_given() -> Result<(), Box<dyn std::error::Error>>
+{
+    let given = option_env!("NRESE_BUILD_REVISION")
+        .map(str::trim)
+        .filter(|revision| !revision.is_empty());
+    let response = test_app()?
+        .oneshot(Request::builder().uri("/version").body(Body::empty())?)
+        .await?;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    println!(
+        "build given {given:?}; /version build_revision {}",
+        json["build_revision"]
+    );
+    assert!(
+        json.get("build_revision").is_some(),
+        "no build_revision in {json}"
+    );
+    assert_eq!(json["build_revision"], serde_json::json!(given));
+    Ok(())
+}
+
 /// SYN-72 C-1105: every query answer carries `NRESE-Completeness`, `complete` where no
 /// reasoning path can leave answers out (reasoning off, or `infer=false`), so a client can
 /// read a missing header as a status it was not told, never as "complete".
@@ -88,6 +114,34 @@ async fn version_endpoint_names_the_reasoning_semantics() -> Result<(), Box<dyn 
             None => assert!(json["reasoning_semantics"].is_null()),
         }
     }
+    Ok(())
+}
+
+/// Spec: the OWL 2 QL program that /version identifies also makes the store's
+/// reasoning marker when the default consistency setting is off.
+#[tokio::test]
+async fn ql_version_endpoint_matches_the_reasoning_marker() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let state = crate::support::test_state_with_store_config(
+        nrese_store::StoreConfig::on_disk(dir.path()),
+        PolicyConfig::default(),
+        ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
+    )?;
+    let marker = state.store().reasoning_state().expect("reasoning marker");
+    let response = nrese_server::build_app(state)
+        .oneshot(Request::builder().uri("/version").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    let expected = format!(
+        "{} v{} {:016x}",
+        marker.ruleset,
+        nrese_reasoner::rulesets::SEMANTICS_VERSION,
+        marker.fingerprint
+    );
+    assert_eq!(json["reasoning_semantics"], expected);
     Ok(())
 }
 
@@ -742,7 +796,8 @@ async fn the_console_is_served_from_the_binary() -> Result<(), Box<dyn std::erro
 async fn query_answers_say_whether_answers_through_existentials_are_complete()
 -> Result<(), Box<dyn std::error::Error>> {
     // `auto`, the default: on under owl2-ql.
-    let app = test_app_with_settings(
+    let app = crate::support::test_app_with_store_config(
+        nrese_store::StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On),
         PolicyConfig::default(),
         ReasonerConfig::for_mode(nrese_reasoner::ReasoningMode::Owl2Ql),
     )?;
@@ -779,12 +834,8 @@ async fn query_answers_say_whether_answers_through_existentials_are_complete()
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     let response = app.clone().oneshot(query()?).await?;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()["nrese-completeness"],
-        "complete; regime=owl2-ql",
-        "{:?}",
-        response.headers()
-    );
+    let completeness = response.headers()["nrese-completeness"].to_str()?;
+    assert_eq!(completeness, "complete; regime=owl2-ql");
     // Exposed to a console on another origin (CORS hides unexposed response headers).
     assert_eq!(
         response.headers()["access-control-expose-headers"],

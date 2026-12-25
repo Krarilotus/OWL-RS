@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?c (GROUP_CONCAT(STR(?n); SEPARATOR=" | ") AS ?names) WHERE { ?u e:city ?c ; e:name ?n } GROUP BY ?c

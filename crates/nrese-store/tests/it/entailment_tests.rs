@@ -79,21 +79,22 @@ fn difference_is_decided_by_refutation() {
         entails(&store, ":b owl:differentFrom :a ."),
         Entailment::Entailed
     );
-    assert_eq!(
-        entails(&store, ":a owl:differentFrom :m1 ."),
-        Entailment::NotEntailed
-    );
+    // Spec: read-boundary contract §4.5. Failure to refute the opposite is undecided.
+    assert!(matches!(
+        store.entails(Ruleset::Owl2Rl, &turtle(":a owl:differentFrom :m1 .")),
+        Err(nrese_store::StoreError::Undecided(why)) if why.contains("did not refute")
+    ));
     assert_eq!(
         entails(&store, "[] a owl:AllDifferent ; owl:members ( :a :b ) ."),
         Entailment::Entailed
     );
-    assert_eq!(
-        entails(
-            &store,
-            "[] a owl:AllDifferent ; owl:members ( :a :b :m1 ) ."
+    assert!(matches!(
+        store.entails(
+            Ruleset::Owl2Rl,
+            &turtle("[] a owl:AllDifferent ; owl:members ( :a :b :m1 ) .")
         ),
-        Entailment::NotEntailed
-    );
+        Err(nrese_store::StoreError::Undecided(why)) if why.contains("did not refute")
+    ));
 }
 
 #[test]
@@ -106,10 +107,14 @@ fn complements_and_negative_assertions_are_decided_by_refutation() {
         entails(&store, ":stewie a [ owl:complementOf :Girl ] ."),
         Entailment::Entailed
     );
-    assert_eq!(
-        entails(&store, ":stewie a [ owl:complementOf :Boy ] ."),
-        Entailment::NotEntailed
-    );
+    // Spec: read-boundary contract §4.5. Failure to refute the opposite is undecided.
+    assert!(matches!(
+        store.entails(
+            Ruleset::Owl2Rl,
+            &turtle(":stewie a [ owl:complementOf :Boy ] .")
+        ),
+        Err(nrese_store::StoreError::Undecided(why)) if why.contains("did not refute")
+    ));
     assert_eq!(
         entails(
             &store,
@@ -123,6 +128,30 @@ fn complements_and_negative_assertions_are_decided_by_refutation() {
         entails(&store, ":stewie a :Girl ."),
         Entailment::NotEntailed
     );
+}
+
+/// Spec: OWL 2 Profiles §4.3, Table 5, `prp-inv2` and `prp-pdw`: with `_:inv owl:inverseOf :p`
+/// and `:a :p :b`, `:b` relates to `:a` by the inverse, which is disjoint with `:s`; so `:b :s
+/// :a` is inconsistent with the data, and its negative assertion is entailed. `:a :s :b` brings
+/// no clash: its negative assertion stays unrefuted (read-boundary contract §4.5).
+#[test]
+fn a_negative_assertion_is_refuted_through_an_inverse_property_expression() {
+    let store = store("_:inv owl:inverseOf :p ; owl:propertyDisjointWith :s . :a :p :b .");
+    let negative = |source: &str, target: &str| {
+        turtle(&format!(
+            "[] a owl:NegativePropertyAssertion ; owl:sourceIndividual {source} ;
+                owl:assertionProperty :s ; owl:targetIndividual {target} ."
+        ))
+    };
+    let answer = store.entails(Ruleset::Owl2Rl, &negative(":b", ":a"));
+    assert!(
+        matches!(answer, Ok(Entailment::Entailed)),
+        "NegativePropertyAssertion(:s :b :a): {answer:?}"
+    );
+    assert!(matches!(
+        store.entails(Ruleset::Owl2Rl, &negative(":a", ":b")),
+        Err(nrese_store::StoreError::Undecided(why)) if why.contains("did not refute")
+    ));
 }
 
 #[test]

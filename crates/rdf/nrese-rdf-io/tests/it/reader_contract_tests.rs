@@ -702,19 +702,24 @@ fn recovery_knows_every_bracket_open_wherever_a_statement_fails() {
 /// The escaped quotes are fewer: before, each was searched to the end again, so the parent's
 /// red run would take quadratic time on them. Their string never closes, so the document
 /// ends inside it and the error ends the document; before, the read went on after it.
+/// By default, the bracket document spans the 64 KiB reader buffer, with 1,000 string bytes and 100 quotes for the other documents. With `NRESE_CHECK_TIER=nightly`, it uses 100,000 brackets of each kind or string bytes and 5,000 quotes.
 #[test]
 fn recovery_over_large_malformed_input() {
     let after = triple("urn:after", "urn:p", iri("urn:o"));
-    let n = 100_000;
-    let quotes = 5_000;
+    let (brackets, string_bytes, quotes) = if crate::support::nightly() {
+        (100_000, 100_000, 5_000)
+    } else {
+        // Three runs of brackets. Their combined length exceeds the initial reader buffer.
+        ((64_usize * 1024).div_ceil(3), 1_000, 100)
+    };
     let documents: [(&str, Vec<u8>); 3] = [
         (
             "unmatched closers",
             [
                 b"<urn:s> % ".to_vec(),
-                b"[".repeat(n),
-                b")".repeat(n),
-                b"]".repeat(n),
+                b"[".repeat(brackets),
+                b")".repeat(brackets),
+                b"]".repeat(brackets),
                 b" . <urn:after> <urn:p> <urn:o> .".to_vec(),
             ]
             .concat(),
@@ -732,7 +737,7 @@ fn recovery_over_large_malformed_input() {
             "a long malformed string",
             [
                 b"<urn:s> <urn:p> [ <urn:q> \"\n".to_vec(),
-                b"a".repeat(n),
+                b"a".repeat(string_bytes),
                 b"\"] . <urn:after> <urn:p> <urn:o> .".to_vec(),
             ]
             .concat(),
@@ -1063,6 +1068,72 @@ fn a_binary_value_id_beyond_32_bits_is_an_error() {
         let outcome =
             shaped(&items, &[true, false]).and_then(|()| same(items[0].as_ref().ok(), Some(&a)));
         table.row(false, ("reader", reader), outcome);
+    }
+    table.done();
+}
+
+/// A Binary RDF document that ends early is an error where the field it ends in, or before,
+/// begins: from a slice, a reader, and a reader that gives one byte at a time and is interrupted
+/// before each.
+#[test]
+fn a_binary_document_cut_short_is_an_error_at_the_field_it_ends_in() {
+    // The header, then a statement: a type byte before each value, a length before each text.
+    let fields: [&[u8]; 18] = [
+        b"BRDF",
+        &[0, 0, 0, 2],
+        &[5],
+        b"UTF-8",
+        &[1],
+        &[1],
+        &[5],
+        b"urn:s",
+        &[1],
+        &[5],
+        b"urn:p",
+        &[5],
+        &[1],
+        b"7",
+        &[5],
+        b"urn:d",
+        &[0],
+        &[127],
+    ];
+    let document: &'static [u8] = fields.concat().leak();
+    let mut table = Table::default();
+    for end in 0..document.len() {
+        let mut begins = 0;
+        for field in fields {
+            if begins + field.len() > end {
+                break;
+            }
+            begins += field.len();
+        }
+        let cut = &document[..end];
+        let bytes = cut
+            .chunks(1)
+            .flat_map(|b| [Err(io::ErrorKind::Interrupted), Ok(b)]);
+        let parser = || RdfParser::from_format(RdfFormat::BinaryRdf);
+        let errors = [
+            parser().for_slice(cut).filter_map(Result::err).collect(),
+            parser().for_reader(cut).filter_map(Result::err).collect(),
+            parser()
+                .for_reader(Pieces(bytes.collect()))
+                .filter_map(Result::err)
+                .collect(),
+        ];
+        for (way, errors) in ["slice", "reader", "byte reader"].iter().zip(errors) {
+            let errors: Vec<RdfParseError> = errors;
+            let got = errors.iter().map(|error| match error {
+                RdfParseError::Syntax(e) => (e.message().to_owned(), e.location().start.offset),
+                RdfParseError::Io(error) => (error.to_string(), u64::MAX),
+            });
+            let ended = "the document ends in the middle of a record".to_owned();
+            table.row(
+                true,
+                (way, end),
+                same(got.collect(), vec![(ended, begins as u64)]),
+            );
+        }
     }
     table.done();
 }

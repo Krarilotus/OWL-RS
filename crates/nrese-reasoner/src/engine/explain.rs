@@ -1,11 +1,14 @@
 //! Explanations over the engine: violations for reject reports, why a statement holds,
 //! its justifications ([`super::explain_fact`], [`super::justify_fact`]).
 
+use std::{borrow::Cow, cell::OnceCell};
+
 use nrese_engine::{GraphSelector, ReadModel, Snapshot, TermId, Transaction};
 
 use super::{Program, decoded, pattern, triple};
-use crate::delta::VisitsBase;
-use crate::eval::{Probe, Stopped, Visit};
+use crate::delta::{Base, VisitsBase};
+use crate::eval::{GroundProgram, NEVER, Poller, Probe, Stop, Stopped, Visit};
+use crate::explain::Exhausted;
 use crate::ir::{Triple, Violation};
 
 /// What an OWL 2 RL consistency rule's violation means, for reject reports.
@@ -15,11 +18,19 @@ fn describe(rule: &str) -> &'static str {
         "cax-adc" => "an instance of two classes of an owl:AllDisjointClasses axiom",
         "cls-com" => "an instance of a class and of its complement",
         "cls-nothing2" => "an instance of owl:Nothing",
+        "cls-thing-empty" => "owl:Thing is a subclass of owl:Nothing, so nothing can exist",
         "cls-maxc1" | "cls-maxqc1" | "cls-maxqc2" => "a maximum cardinality of 0 is exceeded",
         "prp-irp" => "an irreflexive property relates a resource to itself",
         "prp-asyp" => "an asymmetric property holds in both directions",
         "prp-pdw" => "two disjoint properties relate the same pair",
         "prp-adp" => "two properties of an owl:AllDisjointProperties axiom relate the same pair",
+        "prp-pdw-value" => {
+            "two disjoint data properties give one subject the same data value, written two ways"
+        }
+        "prp-adp-value" => {
+            "two data properties of an owl:AllDisjointProperties axiom give one subject the same \
+             data value, written two ways"
+        }
         "prp-npa1" | "prp-npa2" => "a negative property assertion is contradicted",
         "eq-diff1" | "eq-diff2" | "eq-diff3" => "resources declared different are the same",
         "dt-not-type" => "a literal is typed with a datatype whose value space doesn't contain it",
@@ -42,6 +53,19 @@ pub fn explain_violation(
     tx: &Transaction<'_>,
     readable: Option<&dyn Fn(Triple) -> bool>,
 ) -> crate::RejectExplanation {
+    explain_violation_until(program, violation, tx, readable, None, NEVER)
+}
+
+/// The refusal under the operation's stop, with its prospective ground program
+/// where already available. If enrichment is stopped, the clash still stands.
+pub fn explain_violation_until(
+    program: &Program,
+    violation: &Violation,
+    tx: &Transaction<'_>,
+    readable: Option<&dyn Fn(Triple) -> bool>,
+    ground: Option<&GroundProgram>,
+    stop: Stop<'_>,
+) -> crate::RejectExplanation {
     use crate::ir::{Head, Term};
     let decode = |id: u64| decoded(tx.decode(TermId::from_raw(id)), id);
     let value = |term: Term| match term {
@@ -50,15 +74,44 @@ pub fn explain_violation(
     };
     let mut withheld = 0usize;
     let mut evidence: Vec<crate::RejectEvidence> = Vec::new();
-    if let Some(rule) = program
+    let mut list_evidence = Vec::new();
+    let mut via = Vec::new();
+    let proof = OnceCell::new();
+    let rule = program
         .rules
         .iter()
-        .find(|r| r.name == violation.rule && r.head == Head::Inconsistent)
+        .find(|r| r.name == violation.rule && r.head == Head::Inconsistent);
+    // Two disjoint properties' facts that give one subject one value have no rule of their
+    // own: their bindings are the two facts ([`super::datatypes::disjoint_values_within`]).
+    let mut value_clash = Vec::new();
+    // prp-pdw's declaration too, in the direction the state holds it: before the two facts,
+    // as a rule lists its schema premise first, so the instance stays the focus.
+    if let ("prp-pdw-value", &[_, p, _, q, _], Some(pdw)) = (
+        violation.rule.as_str(),
+        violation.bindings.as_slice(),
+        program.property_disjoint_with,
+    ) {
+        let holds = |[s, d, o]: Triple| {
+            let bound = pattern([Some(s), Some(d), Some(o)], GraphSelector::Any);
+            tx.quads_for_pattern_in(ReadModel::Materialised, &bound)
+                .next()
+                .is_some()
+        };
+        value_clash.extend(
+            [[p, pdw, q], [q, pdw, p]]
+                .into_iter()
+                .find(|&fact| holds(fact)),
+        );
+    }
+    if let ("prp-pdw-value" | "prp-adp-value", &[x, p, y, q, z]) =
+        (violation.rule.as_str(), violation.bindings.as_slice())
     {
-        for atom in &rule.body {
-            let (Some(s), Some(p), Some(o)) =
-                (value(atom.0[0]), value(atom.0[1]), value(atom.0[2]))
-            else {
+        value_clash.extend([[x, p, y], [x, q, z]]);
+    }
+    if rule.is_some() || !value_clash.is_empty() {
+        let body = (rule.into_iter().flat_map(|rule| &rule.body)).map(|atom| atom.0.map(value));
+        for fact in body.chain(value_clash.into_iter().map(|fact| fact.map(Some))) {
+            let [Some(s), Some(p), Some(o)] = fact else {
                 continue;
             };
             let asserted = tx
@@ -79,6 +132,57 @@ pub fn explain_violation(
                 object: decode(o),
                 origin: if asserted { "asserted" } else { "inferred" }.to_owned(),
             });
+            if !asserted
+                && readable.is_none()
+                && let Some(vocabulary) = &program.lists
+                && !stop()
+                && vocabulary.may_derive([s, p, o], |bound| {
+                    tx.quads_for_pattern_in(
+                        ReadModel::Materialised,
+                        &pattern(bound, GraphSelector::Any),
+                    )
+                    .next()
+                    .is_some()
+                })
+                && let Some((snapshot, ground)) = proof.get_or_init(|| {
+                    let snapshot = tx.pending_snapshot();
+                    let ground = match ground {
+                        Some(ground) => Cow::Borrowed(ground),
+                        None => Cow::Owned(program.ground_program_until(&snapshot, stop).ok()?),
+                    };
+                    Some((snapshot, ground))
+                })
+                && let Some(poll) = Poller::new(stop)
+                && let Some(Ok(explanation)) = crate::explain::explain_with_until(
+                    &SnapshotBase {
+                        snapshot,
+                        axioms: &program.axioms,
+                    },
+                    ground,
+                    [s, p, o],
+                    EXPLANATION_BUDGET,
+                    &poll,
+                )
+                && let Some(name @ ("prp-spo2" | "prp-key" | "cls-int1")) =
+                    explanation.steps[0].rule.as_deref()
+            {
+                via.push(name.to_owned());
+                for step in explanation
+                    .steps
+                    .iter()
+                    .skip(1)
+                    .filter(|step| step.rule.is_none())
+                {
+                    let [subject, predicate, object] = step.fact.map(decode);
+                    list_evidence.push(crate::RejectEvidence {
+                        role: "premise",
+                        subject,
+                        predicate,
+                        object,
+                        origin: "asserted".to_owned(),
+                    });
+                }
+            }
         }
     }
     // The instance the violation is about: the subject of the last premise shown (OWL 2
@@ -93,6 +197,7 @@ pub fn explain_violation(
                 .flatten()
         })
         .unwrap_or_default();
+    evidence.extend(list_evidence);
     let premises: Vec<String> = evidence
         .iter()
         .map(|e| format!("{} {} {} ({})", e.subject, e.predicate, e.object, e.origin))
@@ -100,6 +205,13 @@ pub fn explain_violation(
     let hidden = match withheld {
         0 => String::new(),
         n => format!(" ({n} premise(s) not shown: inferred, or asserted in graphs you can't read)"),
+    };
+    via.sort_unstable();
+    via.dedup();
+    let via = if via.is_empty() {
+        String::new()
+    } else {
+        format!(" via {}", via.join(", "))
     };
     let summary = if premises.is_empty() && withheld == 0 {
         let bindings: Vec<String> = violation.bindings.iter().map(|&id| decode(id)).collect();
@@ -111,7 +223,7 @@ pub fn explain_violation(
         )
     } else {
         format!(
-            "{} ({}): {}{hidden}",
+            "{} ({}): {}{via}{hidden}",
             violation.rule,
             describe(&violation.rule),
             premises.join("; ")
@@ -145,8 +257,8 @@ pub struct InferenceStep {
 const EXPLANATION_BUDGET: usize = 4096;
 
 /// Why the fact `[s, p, o]` holds in `snapshot` under `program`: a derivation of it from
-/// asserted facts ([`crate::explain`]), the fact first. `None` if it doesn't
-/// hold, or no derivation is found within the budget.
+/// asserted facts ([`crate::explain`]), the fact first. `None` if it doesn't hold;
+/// [`Exhausted`] if it holds and no derivation is found within the budget.
 ///
 /// `readable`, where the requester may not read every graph, tells whether an asserted
 /// statement is in a graph it may read: steps on others are `hidden`.
@@ -155,44 +267,58 @@ pub fn explain_fact(
     snapshot: &Snapshot,
     fact: Triple,
     readable: Option<&dyn Fn(Triple) -> bool>,
-) -> Option<Vec<InferenceStep>> {
+) -> Option<Result<Vec<InferenceStep>, Exhausted>> {
+    explain_fact_until(program, snapshot, fact, readable, NEVER)
+}
+
+/// [`explain_fact`] under the caller's stop.
+pub fn explain_fact_until(
+    program: &Program,
+    snapshot: &Snapshot,
+    fact: Triple,
+    readable: Option<&dyn Fn(Triple) -> bool>,
+    stop: Stop<'_>,
+) -> Option<Result<Vec<InferenceStep>, Exhausted>> {
     let base = SnapshotBase {
         snapshot,
         axioms: &program.axioms,
     };
-    let explanation = crate::explain::explain(&base, program.rules(), fact, EXPLANATION_BUDGET)?;
+    let rules = program.rules();
+    let explanation =
+        match crate::explain::explain_until(&base, rules, fact, EXPLANATION_BUDGET, stop)? {
+            Ok(explanation) => explanation,
+            Err(exhausted) => return Some(Err(exhausted)),
+        };
     let decode = |id: u64| decoded(snapshot.decode(TermId::from_raw(id)), id);
-    Some(
-        explanation
-            .steps
-            .into_iter()
-            .map(|step| {
-                let [s, p, o] = step.fact;
-                if step.rule.is_none() && readable.is_some_and(|readable| !readable(step.fact)) {
-                    return InferenceStep {
-                        subject: String::new(),
-                        predicate: String::new(),
-                        object: String::new(),
-                        origin: "hidden",
-                        rule: None,
-                        premises: step.premises,
-                    };
-                }
-                InferenceStep {
-                    subject: decode(s),
-                    predicate: decode(p),
-                    object: decode(o),
-                    origin: if step.rule.is_some() {
-                        "inferred"
-                    } else {
-                        "asserted"
-                    },
-                    rule: step.rule,
+    Some(Ok(explanation
+        .steps
+        .into_iter()
+        .map(|step| {
+            let [s, p, o] = step.fact;
+            if step.rule.is_none() && readable.is_some_and(|readable| !readable(step.fact)) {
+                return InferenceStep {
+                    subject: String::new(),
+                    predicate: String::new(),
+                    object: String::new(),
+                    origin: "hidden",
+                    rule: None,
                     premises: step.premises,
-                }
-            })
-            .collect(),
-    )
+                };
+            }
+            InferenceStep {
+                subject: decode(s),
+                predicate: decode(p),
+                object: decode(o),
+                origin: if step.rule.is_some() {
+                    "inferred"
+                } else {
+                    "asserted"
+                },
+                rule: step.rule,
+                premises: step.premises,
+            }
+        })
+        .collect()))
 }
 
 /// Which justifications of an inferred statement to compute ([`justify_fact`]), in order
@@ -255,12 +381,28 @@ pub fn justify_fact(
     mode: JustificationMode,
     readable: Option<&dyn Fn(Triple) -> bool>,
 ) -> Option<JustificationAnswer> {
+    justify_fact_until(program, snapshot, fact, mode, readable, NEVER)
+}
+
+/// [`justify_fact`] under the caller's stop.
+pub fn justify_fact_until(
+    program: &Program,
+    snapshot: &Snapshot,
+    fact: Triple,
+    mode: JustificationMode,
+    readable: Option<&dyn Fn(Triple) -> bool>,
+    stop: Stop<'_>,
+) -> Option<JustificationAnswer> {
     let base = SnapshotBase {
         snapshot,
         axioms: &program.axioms,
     };
-    let ground = crate::delta::program(&base, program.rules());
-    let graph = crate::explain::proof_graph(&base, &ground, fact, EXPLANATION_BUDGET)?;
+    let poll = Poller::new(stop)?;
+    if !base.contains(fact, &poll).ok()? {
+        return None;
+    }
+    let ground = program.ground_program_until(snapshot, stop).ok()?;
+    let graph = crate::explain::proof_graph(&base, &ground, fact, EXPLANATION_BUDGET, &poll)?;
     let (sets, complete) = match mode {
         JustificationMode::One => (graph.one().into_iter().collect(), graph.complete),
         JustificationMode::Core => (vec![graph.core()], graph.complete),
@@ -287,11 +429,14 @@ pub fn justify_fact(
                 .proof_from(&|a| set.binary_search(a).is_ok())
                 .is_some_and(|proof| {
                     proof
-                        .check(&|step| crate::explain::valid_step(&base, &ground, step))
+                        .check(&|step| crate::explain::valid_step(&base, &ground, step, &poll))
                         .is_ok()
                 })
         })),
     };
+    if poll.stopped() || stop() {
+        return None;
+    }
     let decode = |id: u64| decoded(snapshot.decode(TermId::from_raw(id)), id);
     let statement = |fact: Triple| {
         if readable.is_some_and(|readable| !readable(fact)) {
@@ -342,7 +487,6 @@ impl VisitsBase for SnapshotBase<'_> {
         }
     }
 
-    // Explanations read to their end (`Poller::never()`).
     fn size(&self, bound: [Option<u64>; 3], _: Probe<'_, '_>) -> Result<usize, Stopped> {
         let count = self
             .snapshot

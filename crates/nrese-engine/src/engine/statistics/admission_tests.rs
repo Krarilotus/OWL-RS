@@ -223,6 +223,45 @@ fn an_unpublished_snapshot_builds_no_sets() {
     assert_eq!(statistics.scans(), 1);
 }
 
+/// An unpublished snapshot gets the kept sets without counting its default graph.
+///
+/// - Spec: the sets kept are an unpublished snapshot's answer, drifted or not, so its size is
+///   never measured: a pending snapshot's count reads its delta (each tombstone word of a large
+///   one), before the planner's next check.
+/// - Input: sets kept at 600 quads (300 subjects); every unpublished snapshot of
+///   [`unpublished`] asks for them.
+/// - Expected: none reads a search, scan step or tombstone word; a writer's pending snapshot
+///   gets the kept sets themselves (as in T3; a speculative or view-based one reads statistics
+///   of its own).
+#[test]
+fn an_unpublished_snapshot_counts_nothing_for_the_sets() {
+    use crate::witness::{self, Site};
+    let engine = Engine::new(config()).unwrap();
+    add(&engine, 0..300);
+    let kept = engine
+        .snapshot()
+        .characteristic_sets_in(MODEL)
+        .expect("built");
+    let sites = [
+        Site::SearchWork,
+        Site::RunProbes,
+        Site::ScanSteps,
+        Site::TombstoneWords,
+    ];
+    for (name, snapshot) in unpublished(&engine) {
+        let before = sites.map(witness::get);
+        let sets = snapshot.characteristic_sets_in(MODEL);
+        let after = sites.map(witness::get);
+        assert_eq!(
+            after, before,
+            "{name}: searches, probes, scan steps, tombstone words read for the sets"
+        );
+        if name.starts_with("writer") && !name.contains("over") {
+            assert!(sets.is_some_and(|sets| Arc::ptr_eq(&sets, &kept)), "{name}");
+        }
+    }
+}
+
 /// T3: an unpublished snapshot reads drifted kept sets and starts no rebuild.
 ///
 /// - Spec: without a token, kept sets are read "whether they fit the size or
@@ -641,4 +680,126 @@ fn a_snapshot_that_outlives_its_store_touches_no_later_file() {
         theirs,
         "the later open's file, untouched"
     );
+}
+
+/// `s0 owl:sameAs s{i}` for `i` in `identities`, inserted or (`remove`) deleted.
+fn equate(engine: &Engine, identities: std::ops::Range<u32>, remove: bool) {
+    let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+    let mut tx = engine.transaction();
+    for i in identities {
+        let quad = Quad::new(
+            iri("s0"),
+            same_as.clone(),
+            iri(&format!("s{i}")),
+            GraphName::DefaultGraph,
+        );
+        match remove {
+            true => tx.remove(quad.as_ref()),
+            false => tx.insert(quad.as_ref()),
+        };
+    }
+    tx.commit().unwrap();
+}
+
+/// While a class stands the sets are left as they are; once it goes they drift with the stored
+/// size.
+///
+/// - Spec: a view whose default graph is read expanded gets no sets and touches nothing: a
+///   lookup, a preparation and a lookup past the drift (which would start a rebuild) leave the
+///   sets kept and their file byte for byte as they were. Once the last class goes, a lookup
+///   gets the last eligible build's sets, and a rebuild comes once the stored size moves by more
+///   than a quarter from theirs.
+/// - Input: a durable store of 300 subjects (600 quads), its sets built and saved; 20 more
+///   subjects (639, a fit); `s0 owl:sameAs s{i}` for 299 identities with equality installed
+///   (938 stored, a drift); the equalities deleted (639 again); 160 more subjects (960, a
+///   drift).
+/// - Expected: one scan through the class, the same sets kept at 600 and the same file, no
+///   rebuild under way; after it, those sets (300 subjects) with no scan at 639, then one
+///   rebuild, kept at 960.
+#[test]
+fn a_view_read_expanded_leaves_the_sets_and_their_file_as_they_were() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    let statistics = statistics(&engine);
+    add(&engine, 0..300);
+    let built = engine
+        .snapshot()
+        .characteristic_sets_in(MODEL)
+        .expect("built");
+    add(&engine, 300..320);
+    let file = std::fs::read(sets_file(dir.path())).expect("saved");
+    let (scans, entries) = (statistics.scans(), statistics.sets.lock().len());
+    let unchanged = |what: &str| {
+        let sets = statistics.sets.lock();
+        let kept = sets.get(&MODEL).expect("kept");
+        assert_eq!(
+            (kept.at, kept.rebuilding),
+            (600, false),
+            "{what}: the entry"
+        );
+        let same = kept.sets().is_some_and(|sets| Arc::ptr_eq(&sets, &built));
+        assert!(same, "{what}: the same sets");
+        assert_eq!(sets.len(), entries, "{what}: no other entry");
+        drop(sets);
+        assert_eq!(statistics.scans(), scans, "{what}: no scan");
+        assert!(statistics.building.is_idle(), "{what}: no build");
+        let now = std::fs::read(sets_file(dir.path())).expect("saved");
+        assert!(now == file, "{what}: the file");
+    };
+    equate(&engine, 1..300, false);
+    let same_as = engine.snapshot().lookup(
+        NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs")
+            .as_ref()
+            .into(),
+    );
+    engine.transaction().install(same_as, None);
+    assert!(engine.snapshot().characteristic_sets_in(MODEL).is_none());
+    unchanged("a lookup");
+    engine.prepare_statistics();
+    unchanged("a preparation");
+    equate(&engine, 1..300, true);
+    let sets = engine.snapshot().characteristic_sets_in(MODEL);
+    assert!(sets.is_some_and(|sets| Arc::ptr_eq(&sets, &built)));
+    unchanged("the first lookup without the class, at a fit");
+    add(&engine, 320..480);
+    let _ = engine.snapshot().characteristic_sets_in(MODEL);
+    until(&statistics, "the rebuild past a quarter", |s| {
+        s.scans() == scans + 1 && kept_at(s) == Some(960)
+    });
+}
+
+/// A file a store without classes saved is read and used.
+///
+/// - Spec: wherever sets exist the saved size is the stored size (without classes the
+///   default graph's expanded and stored sizes are one number, and a view read expanded builds
+///   and loads none), so the file keeps the layout it was saved in before: its size, then its
+///   sets.
+/// - Input: a durable store of 300 subjects (600 quads), its sets prepared and saved; the
+///   store reopened and its sets asked for.
+/// - Expected: the file holds the size 600 first, then its sets; the reopened store reads
+///   them (300 subjects) and scans nothing.
+#[test]
+fn a_file_saved_without_classes_is_read_and_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    add(&engine, 0..300);
+    engine.prepare_statistics();
+    drop(engine);
+    let reopened = Engine::open(dir.path(), config()).unwrap();
+    let statistics = statistics(&reopened);
+    let snapshot = reopened.snapshot();
+    let dictionary = snapshot.shared_dictionary().expect("published");
+    let derived = dir.path().join("derived");
+    let (_, saved) = crate::term::derived::load(&derived, &Statistics::sets_name(MODEL), |n| {
+        dictionary.fingerprint(n)
+    })
+    .expect("the saved file");
+    let mut reader = saved.reader();
+    assert_eq!(reader.u64(), Some(600), "its size first");
+    assert_eq!(reader.u32(), Some(1), "then its sets");
+    let sets = snapshot
+        .characteristic_sets_in(MODEL)
+        .expect("the saved sets");
+    assert_eq!(sets.subjects(), 300);
+    assert_eq!(statistics.scans(), 0, "read from the file, not built");
 }

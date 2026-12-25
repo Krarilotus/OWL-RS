@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use nrese_dl::limits::{Deadline, Limit};
 use nrese_dl::tableau;
 use nrese_engine::{EncodedQuad, PendingView, QuadPattern, ReadModel, TermId, TermKind};
+use nrese_exec::Stop;
 use nrese_exec::workers::Workers;
-use nrese_owl::Ontology;
+use nrese_owl::{Ontology, Poll, ReadView};
 
 /// What a consistency check found: the DL engines' one verdict, which classification
 /// states too.
@@ -66,24 +67,56 @@ impl Budget {
 }
 
 /// Why a model of `ontology` says nothing for the source: parts of the source weren't
-/// read (fatal diagnostics), so they may have no model. An inconsistency found stands.
+/// read (`Diagnostic::denies_model`), so they may have no model. An inconsistency found stands.
 /// Names nothing ([`nameless`]).
 pub fn left_out(ontology: &Ontology) -> Option<String> {
-    left_out_by(ontology, nrese_owl::Diagnostic::is_fatal, &nameless)
+    left_out_within(ontology, &mut Poll::unstopped()).expect("never stops")
 }
 
-/// [`left_out`]'s sentence, of the diagnostics `which` picks, its terms as `name` writes them.
+/// [`left_out`], each diagnostic a unit of `poll`'s.
+pub fn left_out_within(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Option<String>, Stop> {
+    left_out_by(
+        ontology,
+        nrese_owl::Diagnostic::denies_model,
+        &nameless,
+        poll,
+    )
+}
+
+/// [`left_out`]'s sentence, of the diagnostics `which` picks, its terms as `name` writes them;
+/// each diagnostic a unit of `poll`'s.
 pub(crate) fn left_out_by(
-    ontology: &Ontology,
+    ontology: &ReadView,
     which: fn(&nrese_owl::Diagnostic) -> bool,
     name: &dyn Fn(u64) -> String,
-) -> Option<String> {
-    let found: Vec<_> = ontology.diagnostics.iter().filter(|d| which(d)).collect();
-    let first = found.first()?.describe(name);
-    Some(format!(
-        "{} part(s) of the data aren't OWL 2 DL and were left out; first: {first}",
-        found.len()
-    ))
+    poll: &mut Poll<'_>,
+) -> Result<Option<String>, Stop> {
+    let Some((first, n)) = first_of(ontology, which, poll)? else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "{n} part(s) of the data aren't OWL 2 DL and were left out; first: {}",
+        first.describe(name)
+    )))
+}
+
+/// The first of `ontology`'s diagnostics `which` picks, and how many it picks; each
+/// diagnostic a unit of `poll`'s.
+pub(crate) fn first_of<'o>(
+    ontology: &'o ReadView,
+    which: impl Fn(&nrese_owl::Diagnostic) -> bool,
+    poll: &mut Poll<'_>,
+) -> Result<Option<(&'o nrese_owl::Diagnostic, usize)>, Stop> {
+    let mut found = None;
+    let mut n = 0;
+    for d in &ontology.diagnostics {
+        poll.tick(1)?;
+        if which(d) {
+            found = found.or(Some(d));
+            n += 1;
+        }
+    }
+    Ok(found.map(|d| (d, n)))
 }
 
 /// Names no term: what a read writes, which decodes none.
@@ -122,9 +155,17 @@ pub(crate) fn named(tx: &impl PendingView, term: u64) -> String {
 
 /// Whether `ontology` is consistent: the context core's Horn stage where it takes the
 /// ontology, else the hypertableau within `budget`. `Consistent` only if nothing of the
-/// source was left out ([`left_out`]), else `Unknown` says so; an inconsistency stands.
+/// source was left out ([`left_out`]), else `Unknown` says so; an inconsistency stands. Where
+/// an axiom reads a name as two kinds, which the engines read as one name ([`joined_kinds`]),
+/// every verdict is `Unknown`, saying so.
 pub fn check(ontology: &Ontology, budget: &Budget) -> Checked {
     check_naming(ontology, budget, &nameless)
+}
+
+/// [`check`] stopped at a caller's `deadline`, begun before it: no engine starts past it,
+/// and each stops at it, not at a time of its own counted from its start.
+pub(crate) fn check_before(ontology: &Ontology, budget: &Budget, deadline: Deadline) -> Checked {
+    naming_before(ontology, budget, deadline, &nameless)
 }
 
 /// [`check`], its reason naming what was left out as `name` writes it.
@@ -133,15 +174,82 @@ pub(crate) fn check_naming(
     budget: &Budget,
     name: &dyn Fn(u64) -> String,
 ) -> Checked {
+    naming_before(ontology, budget, Deadline::after(budget.timeout), name)
+}
+
+/// [`check_naming`] stopped at `deadline` ([`check_before`]).
+fn naming_before(
+    ontology: &Ontology,
+    budget: &Budget,
+    deadline: Deadline,
+    name: &dyn Fn(u64) -> String,
+) -> Checked {
     let started = Instant::now();
-    let mut checked = check_read(ontology, budget);
+    let mut checked = check_using(ontology, budget, deadline, normalisation());
     checked.elapsed = started.elapsed();
-    if checked.verdict != Verdict::Inconsistent
-        && let Some(why) = left_out_by(ontology, nrese_owl::Diagnostic::is_fatal, name)
-    {
+    // A name an axiom reads as two kinds is one name to the engines, so no verdict of theirs
+    // speaks of the source; a part left out can't make the rest inconsistent, so an
+    // inconsistency found stands.
+    let why = joined_kinds(ontology, name).or_else(|| match checked.verdict {
+        Verdict::Inconsistent => None,
+        Verdict::Consistent | Verdict::Unknown(_) => {
+            let mut unpolled = Poll::unstopped();
+            left_out_by(
+                ontology,
+                nrese_owl::Diagnostic::denies_model,
+                name,
+                &mut unpolled,
+            )
+            .expect("never stops")
+        }
+    });
+    if let Some(why) = why {
         checked.verdict = Verdict::Unknown(why);
     }
     checked
+}
+
+/// Whether `d` is a restriction of OWL 2 DL the source breaks where the engines reason from a
+/// part of the source still, so that what they prove holds: of two definitions of a datatype
+/// they read one, and an axiom over a misplaced `owl:topDataProperty` not at all.
+pub(crate) fn aside(d: &nrese_owl::Diagnostic) -> bool {
+    d.denies_model() && matches!(d, nrese_owl::Diagnostic::GlobalRestriction { .. })
+}
+
+/// Takes the findings [`aside`] out of `ontology`, so that the engines start. That they find a
+/// model says nothing for the source then, for the reason returned, its terms as `at` has them.
+pub(crate) fn set_aside(ontology: &mut Ontology, at: &nrese_engine::Snapshot) -> Option<String> {
+    let mut unpolled = Poll::unstopped();
+    let why = left_out_by(ontology, aside, &naming(at), &mut unpolled).expect("never stops");
+    ontology.diagnostics.retain(|d| !aside(d));
+    why
+}
+
+/// [`set_aside`] for names of two kinds, which the engines then read as one: what they find may
+/// not hold for the source, for the reason returned.
+pub(crate) fn join_kinds(ontology: &mut Ontology, at: &nrese_engine::Snapshot) -> Option<String> {
+    let why = joined_kinds(ontology, &naming(at));
+    ontology.diagnostics.retain(|d| !d.joins_kinds());
+    why
+}
+
+fn naming(at: &nrese_engine::Snapshot) -> impl Fn(u64) -> String + '_ {
+    move |t| (at.decode(TermId::from_raw(t)).and_then(as_written)).unwrap_or_else(|| nameless(t))
+}
+
+/// Why no verdict of the engines on `ontology` speaks of the source, whatever the
+/// treatment: names an axiom reads as two kinds, which they read as one
+/// ([`nrese_owl::Diagnostic::joins_kinds`]); its terms as `name` writes them.
+fn joined_kinds(ontology: &Ontology, name: &dyn Fn(u64) -> String) -> Option<String> {
+    let found: Vec<_> = (ontology.diagnostics.iter())
+        .filter(|d| d.joins_kinds())
+        .collect();
+    let first = found.first()?.describe(name);
+    Some(format!(
+        "{} name(s) of the data are used as two kinds, which OWL 2 DL keeps apart and the DL \
+         engines read as one name; first: {first}",
+        found.len()
+    ))
 }
 
 /// Whether `ontology` is consistent, given that it was before a change that removed
@@ -155,7 +263,7 @@ pub(crate) fn check_after_assertions(
     budget: &Budget,
 ) -> Option<Checked> {
     let started = Instant::now();
-    if left_out(ontology).is_some() {
+    if left_out(ontology).is_some() || joined_kinds(ontology, &nameless).is_some() {
         return None;
     }
     let outcome = nrese_dl::islands::after_assertions(ontology, touched, &tableau_config(budget))?;
@@ -190,10 +298,6 @@ fn verdict(answer: tableau::Answer) -> Verdict {
     }
 }
 
-fn check_read(ontology: &Ontology, budget: &Budget) -> Checked {
-    check_using(ontology, budget, normalisation())
-}
-
 fn normalisation() -> nrese_owl::Options {
     // This check consumes only the verdict, never clause proofs or justifications.
     nrese_owl::Options {
@@ -202,10 +306,14 @@ fn normalisation() -> nrese_owl::Options {
     }
 }
 
-fn check_using(ontology: &Ontology, budget: &Budget, normalise: nrese_owl::Options) -> Checked {
+fn check_using(
+    ontology: &Ontology,
+    budget: &Budget,
+    deadline: Deadline,
+    normalise: nrese_owl::Options,
+) -> Checked {
     let started = Instant::now();
-    let deadline = Deadline::after(budget.timeout);
-    if budget.spent() {
+    if budget.spent() || deadline.passed() {
         return Checked {
             verdict: Verdict::Unknown(Limit::Time.reached("no time left")),
             engine: "none",
@@ -235,11 +343,14 @@ fn check_using(ontology: &Ontology, budget: &Budget, normalise: nrese_owl::Optio
             true => Verdict::Consistent,
             false => Verdict::Inconsistent,
         };
-        return Checked {
+        let checked = Checked {
             verdict,
             engine: "context-core",
             elapsed: started.elapsed(),
         };
+        #[cfg(test)]
+        after_engine_verdict();
+        return checked;
     }
     if budget
         .cancel
@@ -252,13 +363,39 @@ fn check_using(ontology: &Ontology, budget: &Budget, normalise: nrese_owl::Optio
             elapsed: started.elapsed(),
         };
     }
+    // The hypertableau starts only before the deadline, with what is left of it.
+    if deadline.passed() {
+        return Checked {
+            verdict: Verdict::Unknown(Limit::Time.reached("no time left")),
+            engine: "context-core",
+            elapsed: started.elapsed(),
+        };
+    }
     let config = tableau_config(&budget.remaining(deadline));
     // Island by island where the ABox splits (`nrese_dl::islands`).
     let outcome = nrese_dl::islands::consistency(ontology, &config);
-    Checked {
+    let checked = Checked {
         verdict: verdict(outcome.answer),
         engine: "hypertableau",
         elapsed: started.elapsed(),
+    };
+    #[cfg(test)]
+    after_engine_verdict();
+    checked
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once a check has its engine's verdict, before the engine's state is let go.
+    pub(crate) static AFTER_ENGINE_VERDICT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs [`AFTER_ENGINE_VERDICT`]'s hook, once.
+#[cfg(test)]
+fn after_engine_verdict() {
+    if let Some(hook) = AFTER_ENGINE_VERDICT.take() {
+        hook();
     }
 }
 
@@ -366,7 +503,12 @@ mod tests {
         ];
         let mut wrong = Vec::new();
         for (name, ontology, budget, expected) in rows {
-            let exact = check_using(&ontology, &budget, nrese_owl::Options::default());
+            let exact = check_using(
+                &ontology,
+                &budget,
+                Deadline::after(budget.timeout),
+                Default::default(),
+            );
             let actual = check(&ontology, &budget);
             eprintln!(
                 "guard {name}: exact={:?}, consistency={:?} ({})",

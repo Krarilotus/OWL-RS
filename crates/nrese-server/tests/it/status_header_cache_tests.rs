@@ -75,7 +75,7 @@ fn server(cache_bytes: usize) -> Result<(axum::Router, AppState), Box<dyn std::e
     let state = test_state_with_store_config(
         StoreConfig {
             query_cache_bytes: cache_bytes,
-            ..StoreConfig::default()
+            ..StoreConfig::default().with_ql_consistency(nrese_store::QlConsistency::On)
         },
         policy,
         ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
@@ -219,7 +219,8 @@ async fn an_answer_from_the_cache_says_the_status_its_request_is_told_without_it
     // Each kind the server writes is among them.
     let first =
         |label: &str| text(&cached.iter().find(|(l, _, _)| *l == label).expect(label).1[0].0);
-    assert_eq!(first("complete"), "complete; regime=owl2-ql");
+    let clean = first("complete");
+    assert_eq!(clean, "complete; regime=owl2-ql");
     assert_eq!(first("not-certified"), "not-certified");
     for kind in ["sound-only", "unsound"] {
         let told = first(kind);

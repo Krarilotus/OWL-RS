@@ -5,15 +5,16 @@
 //! route's proof where its statements keep the kinds the route was decided on, else read.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use nrese_rdf::Triple;
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, RuleProgram};
 use nrese_sparql::GraphAccess;
 use nrese_store::{
-    ConsistencyStatus, DlAnswers, MutationCommand, MutationError, MutationPipeline, MutationTicket,
-    ReadScope, RejectKind, Requester, SparqlUpdateRequest, StoreConfig, StoreError, StoreService,
-    WhyUndecided, WriteScope,
+    ConsistencyStatus, DlAnswers, DlConfig, MutationCommand, MutationError, MutationPipeline,
+    MutationTicket, ReadScope, RejectKind, Requester, SparqlUpdateRequest, StoreConfig, StoreError,
+    StoreService, WhyUndecided, WriteScope,
 };
 
 use super::{PREFIXES, insert, update};
@@ -98,7 +99,10 @@ fn an_undecided_store_leaves_quarantine_at_the_commit_that_repairs_it() {
 #[test]
 fn a_detection_refused_at_its_budget_leaves_the_clash_undecided() {
     let config = StoreConfig {
-        total_query_memory_bytes: 1,
+        dl: DlConfig {
+            timeout: Some(Duration::from_nanos(1)),
+            ..DlConfig::default()
+        },
         ..StoreConfig::in_memory()
     };
     let dl = store(config, ReasoningMode::Owl2Dl);
@@ -115,8 +119,8 @@ fn a_detection_refused_at_its_budget_leaves_the_clash_undecided() {
     );
 }
 
-/// The reason is derived, never stored: a store opened again finds it again under
-/// `owl2-dl`, and not under `owl2-rl`, whose promise is the rules' reading.
+/// The reason is derived at reopen under the matching `owl2-dl` program. Opening with
+/// the different `owl2-rl` program carries only the hold until it rebuilds.
 #[test]
 fn the_reason_is_derived_again_at_open_under_the_mode_opened_with() {
     let dir = tempfile::tempdir().unwrap();
@@ -124,11 +128,8 @@ fn the_reason_is_derived_again_at_open_under_the_mode_opened_with() {
     loaded(&dl, ANNOTATION_CLASH);
     drop(dl);
     let rl = store(StoreConfig::on_disk(dir.path()), ReasoningMode::Owl2Rl);
-    let consistency = rl.store().consistency();
-    assert!(
-        matches!(consistency, ConsistencyStatus::Inconsistent { .. }),
-        "{consistency:?}"
-    );
+    assert_eq!(rl.store().consistency(), ConsistencyStatus::Unknown);
+    assert!(rl.store().is_quarantined());
     drop(rl);
     let dl = store(StoreConfig::on_disk(dir.path()), ReasoningMode::Owl2Dl);
     let consistency = dl.store().consistency();
@@ -230,7 +231,9 @@ fn a_commit_in_quarantine_records_no_verdict_and_reads_stay_told_inconsistent() 
 
 /// Spec: an ill-typed literal under a range is a clash the rules find (dt-not-type), and the
 /// full check has no value for it (`dl/datatypes.rs`): a read is told the consistency isn't
-/// known, never `complete` on the rules' claim.
+/// known, never `complete` on the rules' claim; and, as OWL 2 admits no ill-typed literal, that
+/// the store holds one (it::ill_typed_literal_status_tests). The quarantine is disclosed
+/// independently of the DL verdict.
 #[test]
 fn an_ill_typed_literal_in_quarantine_is_told_its_consistency_is_not_known() {
     let dl = quarantined(
@@ -242,8 +245,11 @@ fn an_ill_typed_literal_in_quarantine_is_told_its_consistency_is_not_known() {
     let reasons = status.reasons();
     assert_eq!(header.split(';').next(), Some("sound-only"), "{header}");
     assert!(
-        reasons.len() == 1
-            && reasons[0].starts_with("the data's consistency under OWL 2 DL isn't known ("),
+        reasons.len() == 3
+            && reasons[0].starts_with("the data's consistency under OWL 2 DL isn't known (")
+            && reasons[1]
+                == "the store is in quarantine after the materialisation rules found consistency violations"
+            && reasons[2].contains("ill-typed"),
         "{header}"
     );
     assert!(rows.is_empty(), "{rows:?}");
@@ -408,7 +414,7 @@ const ROUTED: &str = ":A a owl:Class ; owl:disjointWith :B . :B a owl:Class .";
 /// The statements the grown store holds beside [`ROUTED`], committed `BATCH` at a time, and the
 /// memory its requests share.
 /// - A full read of the ontology holds one 32-byte `nrese_owl::Statement` (four term ids) per
-///   asserted statement, so reading `GROWN` needs at least ten times `SHARED`: it is refused.
+///   asserted statement, which would cost ten times `SHARED`. The folded read streams it.
 /// - A commit holds one encoded quad of 32 bytes at least per statement it writes in its
 ///   pending changes (`update_memory_tests`): a batch takes at most a tenth of `SHARED`. The
 ///   first commit reads [`ROUTED`]'s three statements, a few hundred bytes. The commits fit.
@@ -484,11 +490,10 @@ const REFUSED: &str = "INSERT DATA { :x a :A , :B }";
 /// - Input: [`grown`], whose read [`SHARED`] refuses; then [`REFUSED`], whose statements keep
 ///   the kinds; and, as the control, the clash with a class declared (`:N a owl:Class`), which
 ///   doesn't keep them.
-/// - Expected: the clash is inconsistent, with the detail a full read gives
-///   ([`read_in_full`] of [`ROUTED`]: no kinds kept, the read completes). The control is read,
-///   and its read refused: undecided, unchecked. The store is on the rules' route.
+/// - Expected: both clashes are inconsistent. The first keeps the kinds, the second needs
+///   a read of the asserted union. The folded read can decide it within the configured budget.
 #[test]
-fn a_kind_keeping_refusal_on_the_rules_route_is_decided_past_the_reads_budget() {
+fn a_refusal_with_or_without_kept_kinds_is_decided_on_a_large_asserted_union() {
     let dl = grown();
     let (kind, detail) = refused(&dl, &Requester::all(), REFUSED);
     let control = refused(
@@ -499,12 +504,7 @@ fn a_kind_keeping_refusal_on_the_rules_route_is_decided_past_the_reads_budget() 
     assert_eq!(dl.store().dl_bounds().last, "rules", "the store's route");
     assert_eq!(
         control.0,
-        RejectKind::Undecided,
-        "the control: {}",
-        control.1
-    );
-    assert!(
-        control.1.contains("did not finish within its budget"),
+        RejectKind::Inconsistent,
         "the control: {}",
         control.1
     );
@@ -577,7 +577,12 @@ fn a_refusal_that_puns_a_name_stays_undecided() {
     let write = "INSERT DATA { GRAPH :open { :x a :A , :B . :y :p :A } }";
     let with = refused(&kept(BASE), &Requester::all(), write);
     let without = refused(&read_in_full(BASE), &Requester::all(), write);
-    assert_eq!(with.0, RejectKind::Undecided, "{}", with.1);
+    assert_eq!(
+        with.0,
+        RejectKind::Undecided(nrese_store::UndecidedCause::ReadsDifferently),
+        "{}",
+        with.1
+    );
     assert!(
         with.1
             .contains("annotation-property axioms or a punned name")
@@ -594,11 +599,24 @@ fn a_refusal_that_puns_a_name_stays_undecided() {
 /// - Expected: the refusal reads, and its read is refused: undecided, unchecked.
 #[test]
 fn a_refusal_with_no_kinds_kept_reads_as_before() {
-    let dl = tight();
+    let dl = store(
+        StoreConfig {
+            dl: DlConfig {
+                timeout: Some(Duration::from_nanos(1)),
+                ..DlConfig::default()
+            },
+            ..StoreConfig::in_memory()
+        },
+        ReasoningMode::Owl2Dl,
+    );
     let data = format!("{ROUTED} {}", members(0..GROWN));
     assert_eq!(loaded(&dl, &data), ConsistencyStatus::Consistent);
     let (kind, detail) = refused(&dl, &Requester::all(), REFUSED);
-    assert_eq!(kind, RejectKind::Undecided, "{detail}");
+    assert_eq!(
+        kind,
+        RejectKind::Undecided(nrese_store::UndecidedCause::ReadsDifferently),
+        "{detail}"
+    );
     assert!(
         detail.contains("did not finish within its budget"),
         "{detail}"

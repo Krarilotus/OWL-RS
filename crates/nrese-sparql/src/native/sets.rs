@@ -46,11 +46,12 @@ use nrese_rdf::Variable;
 use nrese_sparql_syntax::algebra::{
     AggregateExpression, AggregateFunction, Expression, GraphPattern,
 };
-use nrese_sparql_syntax::term::TriplePattern;
+use nrese_sparql_syntax::internal;
+use nrese_sparql_syntax::term::{TermPattern, TriplePattern};
 
 use super::{
     Context, NativeResult, Solutions, as_path, bound_variables, expression_variables, pushdown,
-    triple_variables,
+    search, triple_variables,
 };
 use crate::QueryEvaluationError;
 
@@ -90,10 +91,74 @@ pub(super) fn joins(pattern: &GraphPattern) -> bool {
     }
 }
 
+/// The variables whose columns `pattern`'s solutions carry: those in scope (SPARQL 1.1
+/// §18.2.1), and the blank nodes of its triple patterns and path ends, which the executor
+/// evaluates as variables ([`triple_variables`]). Inputs of a join share a blank node where
+/// the parser split one group's triples (around a path, `[ ]` or a `FILTER`); it is then a
+/// join key like a shared variable. Walks the shapes the in-scope walk walks, and stops
+/// where it stops: the blank nodes under a subquery, a `GROUP BY` or `VALUES` stay theirs.
+/// It also stops at `SERVICE`: the endpoint answers the variables in scope, and a blank
+/// node of the remote pattern comes back as no column.
+pub(super) fn scope_with_blank_nodes(pattern: &GraphPattern) -> Vec<Variable> {
+    let mut variables = in_scope(pattern);
+    add_blank_nodes(pattern, &mut variables);
+    variables
+}
+
+/// The variables in scope (SPARQL 1.1 §18.2.1), blank nodes left out. Every choice of a
+/// route takes this set; only the columns a join keeps take [`scope_with_blank_nodes`].
 pub(super) fn in_scope(pattern: &GraphPattern) -> Vec<Variable> {
     let mut variables = Vec::new();
     bound_variables(pattern, &mut variables);
     variables
+}
+
+fn add_blank_nodes(pattern: &GraphPattern, to: &mut Vec<Variable>) {
+    fn term(t: &TermPattern, to: &mut Vec<Variable>) {
+        match t {
+            TermPattern::BlankNode(b) => add(to, [internal::blank_variable(b)]),
+            TermPattern::Triple(triple) => {
+                term(&triple.subject, to);
+                term(&triple.object, to);
+            }
+            TermPattern::NamedNode(_) | TermPattern::Literal(_) | TermPattern::Variable(_) => {}
+        }
+    }
+    match pattern {
+        GraphPattern::Bgp { patterns } => {
+            for triple in patterns {
+                term(&triple.subject, to);
+                term(&triple.object, to);
+            }
+        }
+        GraphPattern::Path {
+            subject, object, ..
+        } => {
+            term(subject, to);
+            term(object, to);
+        }
+        GraphPattern::Join { inputs } | GraphPattern::Union { inputs } => {
+            for input in inputs {
+                add_blank_nodes(input, to);
+            }
+        }
+        GraphPattern::LeftJoin { left, right, .. } | GraphPattern::Lateral { left, right } => {
+            add_blank_nodes(left, to);
+            add_blank_nodes(right, to);
+        }
+        GraphPattern::Minus { left, .. } => add_blank_nodes(left, to),
+        GraphPattern::Graph { inner, .. }
+        | GraphPattern::Extend { inner, .. }
+        | GraphPattern::Filter { inner, .. }
+        | GraphPattern::OrderBy { inner, .. }
+        | GraphPattern::Distinct { inner }
+        | GraphPattern::Reduced { inner }
+        | GraphPattern::Slice { inner, .. } => add_blank_nodes(inner, to),
+        GraphPattern::Group { .. }
+        | GraphPattern::Values { .. }
+        | GraphPattern::Project { .. }
+        | GraphPattern::Service { .. } => {}
+    }
 }
 
 fn add(to: &mut Vec<Variable>, variables: impl IntoIterator<Item = Variable>) {
@@ -157,63 +222,53 @@ impl Context<'_> {
                 self.eval(pattern)?
             }
             GraphPattern::Join { inputs } => {
-                // Each input keeps what the consumer reads and what it shares with another
-                // input (a fold of binary joins keeps the same: at each step, what the
-                // two sides share).
-                let scopes: Vec<Vec<Variable>> = inputs.iter().map(in_scope).collect();
+                // Each input keeps what the consumer reads and what it shares with any other
+                // input: the order the inputs are joined in isn't known in advance.
+                let scopes: Vec<Vec<Variable>> =
+                    inputs.iter().map(scope_with_blank_nodes).collect();
                 let mut keep = needed.to_vec();
                 for (i, scope) in scopes.iter().enumerate() {
-                    add(
-                        &mut keep,
-                        scope
-                            .iter()
-                            .filter(|v| scopes[i + 1..].iter().any(|later| later.contains(v)))
-                            .cloned(),
-                    );
+                    let other = |v: &&Variable| {
+                        (scopes.iter().enumerate()).any(|(j, s)| j != i && s.contains(*v))
+                    };
+                    add(&mut keep, scope.iter().filter(other).cloned());
                 }
-                // From the left; a path is followed from the rows before it, paths before
-                // the first other input from what that input binds.
-                let first_bound = inputs
+                // The first input that isn't a path, with the paths before it followed from
+                // what it binds; the rest by the join rule (`fold_inputs`), a path from the
+                // rows so far.
+                let first = inputs
                     .iter()
                     .position(|input| as_path(input).is_none())
                     .unwrap_or(0);
-                let mut leading = Vec::new();
-                let mut joined: Option<Solutions> = None;
-                for (i, input) in inputs.iter().enumerate() {
-                    let path = (i != first_bound).then(|| as_path(input)).flatten();
-                    joined = Some(match (path, joined.take()) {
-                        (Some(path), Some(bound)) => {
-                            let reached = self.path_from(&bound, &path)?;
-                            self.join(bound, reached)?
-                        }
-                        (Some(path), None) => {
-                            leading.push(path);
-                            continue;
-                        }
-                        (None, bound) => {
-                            let mut rows = self.eval_set(input, &keep)?;
-                            for path in leading.drain(..) {
-                                let reached = self.path_from(&rows, &path)?;
-                                rows = self.join(reached, rows)?;
-                            }
-                            match bound {
-                                Some(bound) => self.join(bound, rows)?,
-                                None => rows,
-                            }
-                        }
-                    });
-                }
-                match joined {
-                    Some(joined) => joined,
+                let mut rows = match inputs.get(first) {
+                    Some(input) => self.eval_set(input, &keep)?,
                     None => self.unit()?,
+                };
+                for path in inputs[..first].iter().filter_map(as_path) {
+                    let reached = self.path_from(&rows, &path)?;
+                    rows = self.join(reached, rows)?;
                 }
+                let waiting = (first + 1..inputs.len()).collect();
+                let step = |rows: Solutions, input: &GraphPattern| match as_path(input) {
+                    Some(path) => {
+                        let reached = self.path_from(&rows, &path)?;
+                        self.join(rows, reached)
+                    }
+                    None => {
+                        let other = self.eval_set(input, &keep)?;
+                        self.join(rows, other)
+                    }
+                };
+                let alone = |part: &GraphPattern| self.eval_set(part, &keep);
+                self.fold_inputs(rows, inputs, waiting, self.fixed(inputs), step, alone)?
             }
             GraphPattern::LeftJoin {
                 left,
                 right,
                 expression,
             } if !expression.as_ref().is_some_and(pushdown::per_solution) => {
-                let (left_scope, right_scope) = (in_scope(left), in_scope(right));
+                let (left_scope, right_scope) =
+                    (scope_with_blank_nodes(left), scope_with_blank_nodes(right));
                 let mut keep = needed.to_vec();
                 add(
                     &mut keep,
@@ -287,7 +342,8 @@ impl Context<'_> {
     /// A BGP as a set over `needed`, from one triple pattern that has exactly one variable
     /// something else reads, in the place its index lists next: that pattern gives the
     /// distinct values of the variable by a group walk, and the other patterns join to
-    /// them (as matches or as probes). `None` where no pattern qualifies.
+    /// them (as matches or as probes). `None` where no pattern qualifies. Not a text search
+    /// or a GeoSPARQL relation computed from geometries: their matches aren't in the index.
     pub(super) fn bgp_set(
         &self,
         patterns: &[TriplePattern],
@@ -302,6 +358,9 @@ impl Context<'_> {
                 + usize::from(needed.contains(v))
         };
         for (i, triple) in patterns.iter().enumerate() {
+            if search::is_search(triple, patterns) || self.is_spatial(triple) {
+                continue;
+            }
             let Some(scan) = self.scan_pattern(triple) else {
                 continue;
             };

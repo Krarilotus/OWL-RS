@@ -10,7 +10,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 
-use nrese_owl::{Axiom, ClassExpr, EntityKind, Normalised, ObjProp, Ontology, Term};
+use nrese_owl::{Axiom, ClassExpr, EntityKind, NormalisedData, ObjProp, ReadView, Term};
 
 /// A position of an atom: a rule variable (numbered densely from 0) or a term id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -166,11 +166,20 @@ pub struct Signature {
 
 impl Signature {
     /// The named entities of the ontology and its clauses.
-    pub(crate) fn of(ontology: &Ontology, n: &Normalised) -> Self {
+    pub(crate) fn of<A>(
+        ontology: &ReadView,
+        n: &NormalisedData<A>,
+        poll: &mut nrese_owl::Poll<'_>,
+    ) -> Result<Self, nrese_exec::Stop> {
         let mut classes = BTreeSet::new();
         let mut roles = BTreeSet::new();
         let mut data = BTreeSet::new();
         let mut individuals = BTreeSet::new();
+        if let Some(folded) = ontology.folded_assertions() {
+            individuals = poll.collect(folded.individuals())?;
+            roles = poll.collect(folded.object_properties())?;
+            data = poll.collect(folded.data_properties())?;
+        }
         for id in 0..n.classes.len() as u32 {
             match n.classes.get(id) {
                 ClassExpr::Class(t) => {
@@ -253,14 +262,18 @@ impl Signature {
                 _ => {}
             }
         }
-        Self {
-            classes: classes.into_iter().collect(),
-            object_properties: roles.into_iter().collect(),
-            data_properties: data.into_iter().collect(),
-            individuals: individuals.into_iter().collect(),
-        }
+        Ok(Self {
+            classes: poll.collect(classes)?,
+            object_properties: poll.collect(roles)?,
+            data_properties: poll.collect(data)?,
+            individuals: poll.collect(individuals)?,
+        })
     }
 }
+
+/// Why a data existential's axioms are in [`Program::incomplete`] where U1 invents its value.
+pub const INVENTED_VALUE: &str = "a data value the upper bound invents may be fixed by a data \
+    range, an equality or exclusion of data values, a cardinality or a key";
 
 /// The upper-bound program U1 (PAGOdA's datalog strengthening `str(K)`, §5.1).
 #[derive(Debug, Clone, Default)]
@@ -277,11 +290,14 @@ pub struct Program {
     pub incomplete: Vec<(usize, &'static str)>,
     /// Clauses (by index into [`nrese_owl::Normalised::clauses`]) whose datatype
     /// conditions U1 doesn't check, and why: U1 has no theory of data ranges, so a
-    /// contradiction they hold derives no clash. Their answers are all in U1; only
-    /// [`Program::proves_consistency`] depends on this.
-    pub unchecked: Vec<(usize, &'static str)>,
-    /// Whether the reader left part of the source out (a fatal diagnostic): U1 is of
-    /// what is left, so it proves nothing about the source's consistency.
+    /// contradiction they hold derives no clash. Only [`Program::proves_consistency`]
+    /// depends on this. The answers U1 misses where a dropped head fixes a value U1 invents
+    /// are covered by the clause that invents it: its axioms are in [`Program::incomplete`].
+    /// With a property whose value the body reads, if it does: without one it says nothing.
+    pub unchecked: Vec<(usize, &'static str, Option<Term>)>,
+    /// Whether the reader left part of the source out (a fatal diagnostic), or read a name
+    /// of two kinds as one (`Diagnostic::joins_kinds`): U1 is of what was read, so it proves
+    /// nothing about the source's consistency.
     pub left_out: bool,
     /// U1's own terms, for [`Program::is_internal`].
     internal: HashSet<Term>,
@@ -376,9 +392,14 @@ impl Program {
     }
 
     /// Whether a clash-free U1 proves the ontology consistent (PAGOdA, Theorem 5.5 (i)):
-    /// U1 covers every axiom and checks every clause's `⊥`, and nothing was left out.
-    pub fn proves_consistency(&self) -> bool {
-        self.incomplete.is_empty() && self.unchecked.is_empty() && !self.left_out
+    /// U1 covers every axiom but for the values it invents ([`INVENTED_VALUE`]), checks
+    /// every clause's `⊥`, and nothing was left out.
+    /// U1 holds a statement of a property only where `holds` says so: a model needs no other.
+    pub fn proves_consistency(&self, holds: impl Fn(Term) -> bool) -> bool {
+        // An invented value removes no atom, and what could fix it is in `unchecked`.
+        let invented = |&(_, why): &(usize, &str)| why == INVENTED_VALUE;
+        let vacuous = |&(.., read): &(usize, &str, Option<Term>)| read.is_some_and(|p| !holds(p));
+        self.incomplete.iter().all(invented) && self.unchecked.iter().all(vacuous) && !self.left_out
     }
 
     /// The rules of an origin.

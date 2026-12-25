@@ -19,14 +19,16 @@ pub struct ReadyResponse {
     /// `ready`, `starting`, or `quarantined` (inconsistent data under the configured
     /// reasoning).
     pub status: &'static str,
-    /// `consistent`, `inconsistent`, `undecided` (the rules' violations, which `owl2-dl`
-    /// doesn't decide: see `consistency_reason`) or `unknown` (no current reasoning state).
+    /// `consistent`, `inconsistent`, `undecided` or `unknown` (no current assessment).
     pub consistency: &'static str,
-    /// Consistency violations in the materialised data, when inconsistent or undecided.
+    /// Violations found by the materialisation rules, when reported.
     pub violations: Option<usize>,
     /// When undecided: why, and the ways out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consistency_reason: Option<String>,
+    /// The causes of an undecided OWL 2 QL assessment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undecided: Option<nrese_store::service::UndecidedReport>,
     pub revision: u64,
     pub quad_count: u64,
     pub named_graph_count: usize,
@@ -40,10 +42,67 @@ pub struct ReadyResponse {
     pub reasoning_semantic_tier: &'static str,
     /// Under `owl2-dl`: the data's consistency under OWL 2 DL, as last checked.
     pub dl: Option<DlReady>,
-    /// The repositories that can't serve (`id: unavailable`): the server stays ready for
-    /// the others, so that a load balancer keeps it.
+    /// The SHACL commit gate and the shapes it checks against, as the store keeps them
+    /// (the repository's info and summary; health checks leave it out).
+    pub shacl: ShaclReady,
+    /// Unavailable repositories and stopped maintenance workers. The server stays ready
+    /// for stores that can serve.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub degraded: Vec<String>,
+    /// Where a merge of index runs since the start found `budgets.compaction_memory` below
+    /// its floor: that floor and the setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<String>,
+}
+
+/// `compaction` of the status document: where a merge of index runs since the start (in a
+/// commit, in the background or asked for) found `budgets.compaction_memory` below its
+/// floor, the latest one's floor and the setting.
+fn compaction_status(stats: &nrese_store::EngineStats) -> Option<String> {
+    let memory = stats.compaction_memory?;
+    let floor = match stats.compaction_floor_bytes {
+        u64::MAX => "more than can be stated".to_owned(),
+        floor => format!("{floor} bytes"),
+    };
+    (stats.compactions_below_floor > 0).then(|| {
+        format!(
+            "below the floor (one order needs {floor} by a conservative planning bound; \
+             budgets.compaction_memory is {memory} bytes)"
+        )
+    })
+}
+
+/// The SHACL commit gate's state (`shacl.gate`, `shacl.gate_severity`) and the shapes it
+/// checks commits against ([`nrese_store::ShaclGateState`]).
+#[derive(Debug, Serialize)]
+pub struct ShaclReady {
+    /// `off`, `report` or `enforce`.
+    pub gate: &'static str,
+    /// Under `enforce`: the least severity it refuses (`info`, `warning`, `violation`).
+    pub severity: Option<&'static str>,
+    /// The revision the shapes were compiled at.
+    pub revision: u64,
+    /// The shapes in the shapes graph, nested ones included; null where they don't compile.
+    pub shapes: Option<usize>,
+    /// Whether there is no shape and no `sh:entailment` (an enforcing gate then accepts
+    /// every write); null where they don't compile.
+    pub vacuous: Option<bool>,
+    /// Why the shapes weren't counted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_counted: Option<String>,
+}
+
+impl From<nrese_store::ShaclGateState> for ShaclReady {
+    fn from(state: nrese_store::ShaclGateState) -> Self {
+        Self {
+            gate: state.gate.name(),
+            severity: state.gate.severity().map(nrese_store::GateSeverity::name),
+            revision: state.revision,
+            shapes: state.shapes,
+            vacuous: state.vacuous,
+            not_counted: state.not_counted,
+        }
+    }
 }
 
 /// The `owl2-dl` mode's status.
@@ -55,8 +114,7 @@ pub struct DlReady {
     pub reason: Option<String>,
     /// The engine that decided: `context-core`, `hypertableau`, or `none`.
     pub engine: &'static str,
-    /// The revision it was checked at (older than `revision` after a write past the
-    /// pipeline).
+    /// The publication's revision where the check ran.
     pub revision: Option<u64>,
 }
 
@@ -64,6 +122,8 @@ pub struct DlReady {
 pub struct VersionResponse {
     pub service: &'static str,
     pub version: &'static str,
+    /// The source revision the build was given ([`crate::build_revision`]); `null` without one.
+    pub build_revision: Option<&'static str>,
     pub rust_edition: &'static str,
     pub deployment_posture: &'static str,
     pub store_mode: &'static str,
@@ -73,8 +133,9 @@ pub struct VersionResponse {
     pub reasoning_profile: &'static str,
     pub reasoning_read_model: &'static str,
     pub reasoning_semantic_tier: &'static str,
-    /// Ruleset, semantics version and fingerprint; changes exactly when this build's
-    /// closure differs. The contract: `docs/spec/reasoning-semantics.md`.
+    /// Ruleset, semantics version and configured reasoning fingerprint from the same
+    /// program and store settings that determine the primary's marker.
+    /// A replica reports the OWL 2 QL identity with consistency assessment off.
     pub reasoning_semantics: Option<String>,
     /// What a query without a dataset reads: `default` (the default graph) or `union`
     /// (the merge of all graphs).
@@ -163,6 +224,8 @@ pub struct ExtendedHealthResponse {
     pub reasoning_mode: &'static str,
     pub reasoning_profile: &'static str,
     pub ontology_path: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -179,14 +242,27 @@ pub struct AdminRestoreResponse {
 
 /// Public readiness has no dataset diagnostics, even when authentication is off.
 pub fn build_readiness_response(state: &AppState) -> StatusResponse {
+    let diverged = state.replication().is_diverged();
     StatusResponse {
-        status: if !state.is_started() {
-            "starting"
-        } else if state.is_quarantined() {
-            "quarantined"
-        } else {
-            "ready"
-        },
+        status: readiness_status(state, || state.is_quarantined(), diverged),
+    }
+}
+
+/// `starting`, `quarantined`, `diverged` (a replica that stopped following its primary) or
+/// `ready`: ready exactly where [`AppState::is_ready`] is.
+fn readiness_status(
+    state: &AppState,
+    quarantined: impl FnOnce() -> bool,
+    diverged: bool,
+) -> &'static str {
+    if !state.is_started() {
+        "starting"
+    } else if quarantined() {
+        "quarantined"
+    } else if diverged {
+        "diverged"
+    } else {
+        "ready"
     }
 }
 
@@ -196,30 +272,29 @@ pub fn build_ready_response(
     identity: &crate::auth::Identity,
 ) -> Result<ReadyResponse, ApiError> {
     super::guard::whole_read_scope(state.access_view(identity))?;
-    let stats = state
-        .store()
-        .stats()
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let publication = state.store().publication_report();
+    let consistency = publication.claim.consistency();
     let posture = state.runtime_posture();
-
-    let consistency = state.store().consistency();
+    // One reading of the replication verdict for the status and what's degraded.
+    let diverged = state.replication().diverged();
     Ok(ReadyResponse {
-        status: build_readiness_response(state).status,
+        status: readiness_status(state, || publication.quarantined, diverged.is_some()),
         consistency: consistency.as_str(),
-        violations: match consistency {
-            nrese_store::ConsistencyStatus::Inconsistent { violations }
-            | nrese_store::ConsistencyStatus::Undecided { violations, .. } => Some(violations),
-            _ => None,
-        },
-        consistency_reason: match consistency {
-            nrese_store::ConsistencyStatus::Undecided { violations, why } => {
-                Some(why.text(violations))
+        violations: publication.violations,
+        consistency_reason: if publication.rule_policy_held {
+            Some("the asserted data violate the user rule policy".to_owned())
+        } else {
+            match consistency {
+                nrese_store::ConsistencyStatus::Undecided { violations, why } => {
+                    Some(why.text(violations))
+                }
+                _ => publication.claim.consistency_reason().map(str::to_owned),
             }
-            _ => None,
         },
-        revision: state.store().current_revision(),
-        quad_count: stats.quad_count as u64,
-        named_graph_count: stats.named_graph_count,
+        undecided: publication.undecided,
+        revision: publication.revision,
+        quad_count: publication.stats.quad_count as u64,
+        named_graph_count: publication.stats.named_graph_count,
         ontology_path: state
             .store()
             .preloaded_ontology_path()
@@ -231,16 +306,14 @@ pub fn build_ready_response(
         reasoning_profile: posture.reasoning_profile,
         reasoning_read_model: posture.reasoning_read_model,
         reasoning_semantic_tier: posture.reasoning_semantic_tier,
-        dl: state
-            .store()
-            .dl()
-            .active()
-            .then(|| match state.store().dl().status() {
-                Some(status) => DlReady {
-                    consistency: status.consistency.verdict.as_str(),
-                    reason: status.consistency.verdict.reason().map(str::to_owned),
-                    engine: status.consistency.engine,
-                    revision: Some(status.revision),
+        dl: publication
+            .dl_mode
+            .then(|| match publication.claim.dl_verdict() {
+                Some(verdict) => DlReady {
+                    consistency: verdict.as_str(),
+                    reason: verdict.reason().map(str::to_owned),
+                    engine: publication.dl_engine,
+                    revision: Some(publication.revision),
                 },
                 None => DlReady {
                     consistency: "unknown",
@@ -249,15 +322,20 @@ pub fn build_ready_response(
                     revision: None,
                 },
             }),
-        degraded: state.degraded(),
+        shacl: publication.shacl.into(),
+        degraded: state.degraded(diverged.as_deref()),
+        compaction: compaction_status(&state.store().engine_stats()),
     })
 }
 
 pub fn build_version_response(state: &AppState) -> VersionResponse {
     let posture = state.runtime_posture();
+    let pipeline = state.pipeline();
+    let store = pipeline.store().config();
     VersionResponse {
         service: "nrese-server",
         version: env!("CARGO_PKG_VERSION"),
+        build_revision: crate::build_revision(),
         rust_edition: "2024",
         deployment_posture: posture.deployment_posture,
         store_mode: state.store_mode_name(),
@@ -267,8 +345,8 @@ pub fn build_version_response(state: &AppState) -> VersionResponse {
         reasoning_profile: posture.reasoning_profile,
         reasoning_read_model: posture.reasoning_read_model,
         reasoning_semantic_tier: posture.reasoning_semantic_tier,
-        reasoning_semantics: state.reasoner().semantics(),
-        default_graph: if state.store().config().union_default_graph {
+        reasoning_semantics: store.reasoning_semantics(pipeline.reasoner().config()),
+        default_graph: if store.union_default_graph {
             "union"
         } else {
             "default"
@@ -348,15 +426,13 @@ pub fn build_operator_capabilities_response(state: &AppState) -> OperatorCapabil
     }
 }
 
-pub fn build_extended_health_response(
-    state: &AppState,
-    ready: ReadyResponse,
-) -> ExtendedHealthResponse {
+pub fn build_extended_health_response(ready: ReadyResponse) -> ExtendedHealthResponse {
     ExtendedHealthResponse {
         service: "nrese-server",
         version: env!("CARGO_PKG_VERSION"),
         status: ready.status,
-        ready: state.is_ready(),
+        // The body's own reading of readiness, not a second one.
+        ready: ready.status == "ready",
         revision: ready.revision,
         quad_count: ready.quad_count,
         named_graph_count: ready.named_graph_count,
@@ -366,6 +442,7 @@ pub fn build_extended_health_response(
         reasoning_mode: ready.reasoning_mode,
         reasoning_profile: ready.reasoning_profile,
         ontology_path: ready.ontology_path,
+        degraded: ready.degraded,
     }
 }
 
@@ -387,4 +464,98 @@ pub fn build_admin_restore_response(
 /// capabilities API for existing clients.
 pub const fn durable_storage_available() -> bool {
     true
+}
+
+#[cfg(test)]
+mod compaction_status_tests {
+    use super::compaction_status;
+
+    /// Spec: http-api.md, `/dataset/info`: `compaction` is there only where a merge since
+    /// the start found `budgets.compaction_memory` below its floor, and it names that floor
+    /// (or that it can't be stated) and the setting.
+    #[test]
+    fn the_status_names_a_merge_below_the_floor_and_nothing_else() {
+        let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
+        let mut stats = engine.stats();
+        assert_eq!(compaction_status(&stats), None, "unset");
+        stats.compaction_memory = Some(1 << 20);
+        assert_eq!(compaction_status(&stats), None, "no merge below the floor");
+        stats.compactions_below_floor = 2;
+        stats.compaction_floor_bytes = 18_000_000;
+        assert_eq!(
+            compaction_status(&stats).as_deref(),
+            Some(
+                "below the floor (one order needs 18000000 bytes by a conservative planning \
+                 bound; budgets.compaction_memory is 1048576 bytes)"
+            )
+        );
+        stats.compaction_floor_bytes = u64::MAX;
+        assert_eq!(
+            compaction_status(&stats).as_deref(),
+            Some(
+                "below the floor (one order needs more than can be stated by a conservative \
+                 planning bound; budgets.compaction_memory is 1048576 bytes)"
+            )
+        );
+    }
+
+    /// Spec: http-api.md, `/dataset/info`: after a store's merges found
+    /// `budgets.compaction_memory` (1 byte) below their floor, the document the server builds
+    /// has `compaction`, and the floor it names is more than a byte: a merge's, never the 0 of
+    /// before the first.
+    #[test]
+    fn the_dataset_info_names_the_floor_of_a_merge_below_it() {
+        use crate::ai::AiSuggestionService;
+        use crate::policy::PolicyConfig;
+        use crate::runtime_posture::DeploymentPosture;
+        use crate::state::AppState;
+        use nrese_reasoner::{ReasonerConfig, ReasonerService};
+        use nrese_store::{
+            MutationCommand, MutationTicket, Requester, SparqlUpdateRequest, StoreConfig,
+            StoreService,
+        };
+
+        let store = StoreService::new(StoreConfig {
+            compaction_memory_bytes: 1,
+            ..StoreConfig::in_memory()
+        })
+        .unwrap();
+        let state = AppState::new(
+            store,
+            ReasonerService::new(ReasonerConfig::default()),
+            PolicyConfig::default(),
+            AiSuggestionService::disabled(),
+            DeploymentPosture::OpenWorkbench,
+        );
+        state.mark_ready();
+        // One statement a commit, through the server's pipeline: each adds a run, and small
+        // runs merge inline.
+        for n in 0..64 {
+            let update =
+                format!("INSERT DATA {{ <http://example.com/s{n}> <http://example.com/p> {n} }}");
+            state
+                .pipeline()
+                .apply(
+                    MutationCommand::Update(SparqlUpdateRequest::new(update)),
+                    &Requester::all(),
+                    &MutationTicket::new(),
+                )
+                .unwrap();
+        }
+        let admin = crate::auth::Identity {
+            admin: true,
+            ..Default::default()
+        };
+        let ready = super::build_ready_response(&state, &admin).unwrap();
+        let compaction = ready
+            .compaction
+            .expect("no `compaction` after merges below the floor");
+        let floor: u64 = compaction
+            .split("one order needs ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|bytes| bytes.parse().ok())
+            .unwrap_or_else(|| panic!("no floor in bytes in {compaction:?}"));
+        assert!(floor > 1, "{compaction}");
+    }
 }

@@ -68,6 +68,31 @@ pub enum ClassExpr {
     DataExact(u32, Term, RangeId),
 }
 
+impl ClassExpr {
+    /// The units of work visiting it takes: one, and one per element it holds (an
+    /// operand, a member of an enumeration), each cloned, hashed or sorted with it. The
+    /// task's stop is polled by these units (`crate::poll::Poll`).
+    pub fn units(&self) -> usize {
+        1 + match self {
+            Self::And(xs) | Self::Or(xs) => xs.len(),
+            Self::OneOf(xs) => xs.len(),
+            _ => 0,
+        }
+    }
+}
+
+impl DataRange {
+    /// [`ClassExpr::units`] of a data range.
+    pub fn units(&self) -> usize {
+        1 + match self {
+            Self::And(rs) | Self::Or(rs) => rs.len(),
+            Self::OneOf(vs) => vs.len(),
+            Self::Restriction(_, facets) => facets.len(),
+            _ => 0,
+        }
+    }
+}
+
 /// A data range; operands are interned.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DataRange {
@@ -111,6 +136,14 @@ impl DataTerms {
         for (t, i) in &other.iris {
             self.iris.entry(*t).or_insert_with(|| i.clone());
         }
+    }
+
+    /// A copy, each term a unit of `poll`'s.
+    pub fn cloned_within(&self, poll: &mut crate::Poll<'_>) -> Result<Self, nrese_exec::Stop> {
+        Ok(Self {
+            literals: poll.collect(self.literals.iter().map(|(t, l)| (*t, l.clone())))?,
+            iris: poll.collect(self.iris.iter().map(|(t, i)| (*t, i.clone())))?,
+        })
     }
 }
 
@@ -207,15 +240,22 @@ impl<T> Default for Interner<T> {
 }
 
 impl<T: Clone + Eq + Hash> Interner<T> {
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.values.capacity() * size_of::<T>()
+            + crate::bytes::hash_capacity::<(T, u32)>(self.ids.capacity())
+    }
+
     /// The id of `value`, added if new.
     pub fn intern(&mut self, value: T) -> u32 {
-        if let Some(&id) = self.ids.get(&value) {
-            return id;
+        use std::collections::hash_map::Entry;
+        match self.ids.entry(value) {
+            Entry::Occupied(at) => *at.get(),
+            Entry::Vacant(at) => {
+                let id = self.values.len() as u32;
+                self.values.push(at.key().clone());
+                *at.insert(id)
+            }
         }
-        let id = self.values.len() as u32;
-        self.values.push(value.clone());
-        self.ids.insert(value, id);
-        id
     }
 
     pub fn get(&self, id: u32) -> &T {
@@ -234,6 +274,24 @@ impl<T: Clone + Eq + Hash> Interner<T> {
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
+
+    /// A copy, each value a unit of `poll`'s, twice (its slot and its id).
+    pub fn cloned_within(&self, poll: &mut crate::Poll<'_>) -> Result<Self, nrese_exec::Stop> {
+        Ok(Self {
+            values: poll.cloned(&self.values)?,
+            ids: poll.collect(self.ids.iter().map(|(v, &id)| (v.clone(), id)))?,
+        })
+    }
+}
+
+/// How repeated operands of disjointness and distinctness are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisjointReading {
+    /// Use the distinct operands if at least two remain. A repeat with one
+    /// distinct operand expresses self-disjointness.
+    Canonical,
+    /// Every repeated operand expresses self-disjointness.
+    RdfBased,
 }
 
 /// The operands of a disjointness as read: classes, a class's disjoint union, object or
@@ -248,54 +306,60 @@ pub(crate) enum Disjoint {
 }
 
 impl Disjoint {
-    /// The axioms it stands for, and whether an operand was repeated: the n-ary axiom over
-    /// its operands without repeats (where two or more remain) and, per repeated operand,
-    /// what being disjoint from itself says (the meaning OWL 2's RDF-Based Semantics gives
-    /// `x owl:disjointWith x`, `p owl:propertyDisjointWith p`, `a owl:differentFrom a`):
-    /// a class or property is empty, an individual contradicts.
+    /// The axioms it stands for, and whether an operand was repeated. With at least
+    /// two distinct operands, emit the n-ary axiom. Where the reading calls for
+    /// self-disjointness, a repeated class or property is empty and a repeated
+    /// individual contradicts.
     pub(crate) fn axioms(
         self,
         classes: &mut Interner<ClassExpr>,
         ranges: &mut Interner<DataRange>,
+        reading: DisjointReading,
     ) -> (Vec<Axiom>, bool) {
-        fn split<T: Ord + Clone>(mut items: Vec<T>) -> (Vec<T>, Vec<T>) {
+        fn split<T: Ord + Clone>(
+            mut items: Vec<T>,
+            reading: DisjointReading,
+            repeated: &mut bool,
+        ) -> (Vec<T>, Vec<T>) {
+            let len = items.len();
             items.sort();
-            let mut repeated: Vec<T> = Vec::new();
-            for w in items.windows(2) {
-                if w[0] == w[1] && repeated.last() != Some(&w[0]) {
-                    repeated.push(w[0].clone());
+            let mut self_disjoint: Vec<T> = Vec::new();
+            if reading == DisjointReading::RdfBased || items.first() == items.last() {
+                for w in items.windows(2) {
+                    if w[0] == w[1] && self_disjoint.last() != Some(&w[0]) {
+                        self_disjoint.push(w[0].clone());
+                    }
                 }
             }
             items.dedup();
-            (items, repeated)
+            *repeated = items.len() < len;
+            (items, self_disjoint)
         }
         let nothing = ExprId(classes.intern(ClassExpr::Nothing));
         let thing = ExprId(classes.intern(ClassExpr::Thing));
         let mut out = Vec::new();
-        let repeated = match self {
+        let mut repeated = false;
+        match self {
             Disjoint::Classes(xs) => {
-                let (xs, rep) = split(xs);
+                let (xs, rep) = split(xs, reading, &mut repeated);
                 if xs.len() > 1 {
                     out.push(Axiom::DisjointClasses(xs));
                 }
                 out.extend(rep.iter().map(|&x| Axiom::SubClassOf(x, nothing)));
-                !rep.is_empty()
             }
-            // The class is the union of its operands, which are pairwise disjoint: a repeated
-            // one is empty, as in `Disjoint::Classes`; of one left without repeats the class
-            // is equal to it.
+            // The class is the union of its pairwise disjoint operands. If one
+            // distinct operand remains, the class is equivalent to it.
             Disjoint::Union(class, xs) => {
-                let (xs, rep) = split(xs);
+                let (xs, rep) = split(xs, reading, &mut repeated);
                 match xs[..] {
                     [x] if x == class => {}
                     [x] => out.push(Axiom::EquivalentClasses(canonical(vec![class, x]))),
                     _ => out.push(Axiom::DisjointUnion(class, xs)),
                 }
                 out.extend(rep.iter().map(|&x| Axiom::SubClassOf(x, nothing)));
-                !rep.is_empty()
             }
             Disjoint::Objects(ps) => {
-                let (ps, rep) = split(ps);
+                let (ps, rep) = split(ps, reading, &mut repeated);
                 if ps.len() > 1 {
                     out.push(Axiom::DisjointObjectProperties(ps));
                 }
@@ -303,10 +367,9 @@ impl Disjoint {
                     let some = ExprId(classes.intern(ClassExpr::Some(p, thing)));
                     out.push(Axiom::SubClassOf(some, nothing));
                 }
-                !rep.is_empty()
             }
             Disjoint::Data(ps) => {
-                let (ps, rep) = split(ps);
+                let (ps, rep) = split(ps, reading, &mut repeated);
                 if ps.len() > 1 {
                     out.push(Axiom::DisjointDataProperties(ps));
                 }
@@ -315,17 +378,15 @@ impl Disjoint {
                     let some = ExprId(classes.intern(ClassExpr::DataSome(p, literal)));
                     out.push(Axiom::SubClassOf(some, nothing));
                 }
-                !rep.is_empty()
             }
             Disjoint::Individuals(xs) => {
-                let (xs, rep) = split(xs);
+                let (xs, rep) = split(xs, reading, &mut repeated);
                 if xs.len() > 1 {
                     out.push(Axiom::DifferentIndividuals(xs));
                 }
                 out.extend(rep.iter().map(|&a| Axiom::ClassAssertion(nothing, a)));
-                !rep.is_empty()
             }
-        };
+        }
         (out, repeated)
     }
 }

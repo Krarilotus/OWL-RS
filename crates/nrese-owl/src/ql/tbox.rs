@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use super::hazards::Hazard;
 use super::witness::Work;
 use super::{Atom, Cq};
-use crate::mapping::Ontology;
+use crate::mapping::{BuiltinProperties, Ontology};
 use crate::model::{Axiom, Characteristic, ClassExpr, EntityKind, ExprId, ObjProp, Term};
 
 /// A role: a property, or an object property's inverse.
@@ -81,6 +81,8 @@ pub struct Tbox {
     base_sup: HashMap<Role, HashSet<Role>>,
     reflexive: HashSet<Term>,
     data: HashSet<Term>,
+    /// Each universal property, with whether its target domain is data.
+    universal: HashMap<Term, bool>,
     pub(crate) generators: Vec<Generator>,
     pub(crate) types: Vec<Type>,
     /// Per role, the types whose incoming role is included in it: the elements an edge of
@@ -134,6 +136,14 @@ struct Builder {
     current: usize,
 }
 
+/// What [`Builder::superclass`] has still to do: read `left ⊑ expr` (with whether the
+/// materialisation applies it), or record that `left` generates successors over a role in a
+/// filler.
+enum Superclass {
+    Read(u32, ExprId, bool),
+    Generated(u32, Role, Option<u32>),
+}
+
 impl Tbox {
     /// Compiles the QL part of `ontology` for rewriting over data closed under `closure`.
     /// `thing` is the source's id of `owl:Thing`, if it has one.
@@ -150,7 +160,7 @@ impl Tbox {
         }
         let unread = std::mem::take(&mut b.unread);
         let partial = std::mem::take(&mut b.partial);
-        let mut tbox = b.finish();
+        let mut tbox = b.finish(ontology.builtin);
         let read = super::hazards::Read {
             unread: &unread,
             partial: &partial,
@@ -161,39 +171,52 @@ impl Tbox {
         // An axiom the reader leaves out or alters supports no claim: any term may miss its
         // conclusions (I24c-2). Which diagnostics are one is the reader's rule
         // (`Diagnostic::alters_axioms`), never a list here. An existing global hazard's
-        // reason is the more specific.
-        if tbox.hazards.global.is_none() {
-            tbox.hazards.global = (ontology.diagnostics.iter())
-                .find(|d| d.alters_axioms())
-                .map(|&d| Hazard::LeftOut(d));
+        // reason is the more specific; else the least by value (`hazards::least_of`).
+        let mut left_out = None;
+        for &diagnostic in ontology.diagnostics.iter().filter(|d| d.alters_axioms()) {
+            let hazard = Hazard::LeftOut(diagnostic);
+            tbox.hazards.constructs.insert(hazard);
+            left_out = super::hazards::least_of(ontology, left_out, Some(hazard));
         }
+        tbox.hazards.global = tbox.hazards.global.or(left_out);
         // Over RL's closure, an axiom that compares data values: its conclusions may be
         // missing for any term, named individuals included. The Tbox reads no assertions, so
         // it can't see a property's use: a key or a disjointness on a property not declared
         // an object property counts as one on data values. So does a cardinality the rules
         // don't read: spelled otherwise than the mapping writes it.
-        if closure.lists && tbox.hazards.global.is_none() {
+        if closure.lists {
             let undeclared = |p: &&ObjProp| {
                 let declared = Axiom::Declaration(EntityKind::ObjectProperty, p.named());
                 matches!(p, ObjProp::Named(_)) && ontology.axioms.binary_search(&declared).is_err()
             };
-            let by_use = ontology.axioms.iter().find_map(|axiom| match axiom {
+            // The least such property by value ([`Ontology::least`]).
+            let by_use = ontology.least(ontology.axioms.iter().flat_map(|axiom| match axiom {
                 Axiom::HasKey(_, ps, _) | Axiom::DisjointObjectProperties(ps) => {
-                    ps.iter().find(undeclared).map(|p| p.named())
+                    ps.iter().filter(undeclared).map(|p| p.named()).collect()
                 }
-                _ => None,
-            });
-            tbox.hazards.global = super::hazards::reads_data_values(ontology)
+                _ => Vec::new(),
+            }));
+            let values = super::hazards::reads_data_values(ontology)
                 .or(by_use)
-                .map(Hazard::DataValues)
-                .or(ontology.noncanonical_cardinality.map(Hazard::Unread));
+                .map(Hazard::DataValues);
+            let cardinality = (ontology.noncanonical_cardinality)
+                .map(|t| super::hazards::unread_hazard(ontology, t));
+            tbox.hazards.constructs.extend(values);
+            tbox.hazards.constructs.extend(cardinality);
+            tbox.hazards.global = tbox.hazards.global.or(values).or(cardinality);
         }
         // Over either closure: an empty intersection or union, where the rules name
         // `owl:Thing` and `owl:Nothing` themselves (cls-svf2, cls-nothing2).
-        let empty = ontology.empty_list.map(Hazard::Unread);
+        let empty = (ontology.empty_list).map(|t| super::hazards::unread_hazard(ontology, t));
+        tbox.hazards.constructs.extend(empty);
         tbox.hazards.global = tbox.hazards.global.or(empty);
         tbox.rewritable = tbox.rewritable_terms();
         tbox
+    }
+
+    /// Constructs recorded before choosing per-query reasons.
+    pub fn constructs(&self) -> impl Iterator<Item = Hazard> + '_ {
+        self.hazards.constructs.iter().copied()
     }
 
     /// The source holds an equality of individuals (`owl:sameAs`) that isn't among the
@@ -239,16 +262,27 @@ impl Tbox {
             .or_else(|| self.hazards.affected.get(&term).copied())
     }
 
-    /// Whether some answer through anonymous individuals may be missing: a term has a
-    /// [`Self::concern`].
+    /// Whether a query may need a completeness warning even without tree witnesses.
     pub fn has_concerns(&self) -> bool {
-        self.hazards.global.is_some() || !self.hazards.affected.is_empty()
+        self.hazards.global.is_some()
+            || !self.hazards.affected.is_empty()
+            || self.has_universal_roles()
+    }
+
+    /// Whether any property in the schema relates its entire pair of domains.
+    pub fn has_universal_roles(&self) -> bool {
+        !self.universal.is_empty()
+    }
+
+    /// The kind of a universal property's target, if the property is universal.
+    pub fn universal_role_is_data(&self, property: Term) -> Option<bool> {
+        self.universal.get(&property).copied()
     }
 
     /// Whether the rewriting may change an atom on `term` (a class or property): for the
     /// patterns it doesn't enter, which then may miss answers.
     pub fn rewrites_term(&self, term: Term) -> bool {
-        !self.is_empty() && self.rewritable.contains(&term)
+        self.universal.contains_key(&term) || (!self.is_empty() && self.rewritable.contains(&term))
     }
 
     /// The hazard that reaches every term, if there is one.
@@ -375,12 +409,17 @@ impl Tbox {
     ///
     /// The walks it takes are paid from `work`, the same steps whether the class's
     /// alternatives were memoised or not (so a query's outcome doesn't depend on the ones
-    /// before it); `Err(())` once there are none left, and then nothing is memoised.
+    /// before it); `Err(())` once there are none left, and then nothing is memoised. A class
+    /// it doesn't know has none, at no step, and isn't memoised: a TBox kept across writes
+    /// keeps answers for its own classes only, whatever later data names.
     pub(crate) fn class_alternatives(
         &self,
         class: Term,
         work: &Work,
     ) -> Result<Option<Vec<Basic>>, ()> {
+        if self.id(Basic::Class(class)).is_none() {
+            return Ok(None);
+        }
         let known = self.alternatives.read().unwrap_or_else(|p| p.into_inner());
         if let Some((alternatives, steps)) = known.get(&class) {
             return if work.take(*steps) {
@@ -397,6 +436,15 @@ impl Tbox {
             .unwrap_or_else(|p| p.into_inner())
             .insert(class, (alternatives.clone(), before - work.left()));
         Ok(alternatives)
+    }
+
+    /// The classes [`Self::class_alternatives`] keeps an answer for.
+    #[cfg(test)]
+    pub(crate) fn memoised(&self) -> usize {
+        self.alternatives
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     fn compute_class_alternatives(
@@ -702,77 +750,110 @@ impl Builder {
     /// The basic concepts a subclass expression is read as, each with whether the
     /// materialisation applies an inclusion from it (`cax-sco`, `cls-svf2`, `cls-uni`).
     /// `whole` is cleared where some part of it isn't read: no basic concept, or a union's
-    /// branch without one.
+    /// branch without one. A union's branches are read from the left with a stack of its
+    /// own (the nesting depth is no call depth).
     fn lefts(&mut self, o: &Ontology, expr: ExprId, whole: &mut bool) -> Vec<(u32, bool)> {
-        match o.class(expr) {
-            ClassExpr::Class(a) => vec![(self.basic(Basic::Class(*a)), true)],
-            ClassExpr::Thing => vec![(self.basic(Basic::Thing), false)],
-            ClassExpr::Some(property, filler) if matches!(o.class(*filler), ClassExpr::Thing) => {
-                vec![(self.basic(Basic::Exists(*property)), true)]
-            }
-            // `≥ 1 R.⊤` is `∃R`, `≥ 0 R.C` is `⊤`. `≥ n R` for n ≥ 2 is no basic concept, and
-            // `∃R` would say more than the axiom: nothing (the hazards mark it).
-            ClassExpr::Min(1, property, filler) if matches!(o.class(*filler), ClassExpr::Thing) => {
-                vec![(self.basic(Basic::Exists(*property)), false)]
-            }
-            ClassExpr::Min(0, ..) => vec![(self.basic(Basic::Thing), false)],
-            // OWL 2 QL allows a data existential on the left over `rdfs:Literal` only: with
-            // another range, having some value isn't enough.
-            ClassExpr::DataSome(property, range)
-                if matches!(o.range(*range), crate::model::DataRange::Literal) =>
-            {
-                self.tbox.data.insert(*property);
-                vec![(self.basic(Basic::Exists(ObjProp::Named(*property))), false)]
-            }
-            ClassExpr::Or(parts) => {
-                let lists = self.lists;
-                parts
-                    .clone()
-                    .into_iter()
-                    .flat_map(|part| self.lefts(o, part, whole))
-                    .map(|(left, base)| (left, base && lists))
-                    .collect()
-            }
-            _ => {
-                *whole = false;
-                Vec::new()
-            }
+        let mut out = Vec::new();
+        // Each expression with whether it is a union's branch, whose inclusion the
+        // materialisation applies only with the lists read.
+        let mut stack = vec![(expr, false)];
+        while let Some((expr, branch)) = stack.pop() {
+            let (left, base) = match o.class(expr) {
+                ClassExpr::Class(a) => (self.basic(Basic::Class(*a)), true),
+                ClassExpr::Thing => (self.basic(Basic::Thing), false),
+                ClassExpr::Some(property, filler)
+                    if matches!(o.class(*filler), ClassExpr::Thing) =>
+                {
+                    (self.basic(Basic::Exists(*property)), true)
+                }
+                // `≥ 1 R.⊤` is `∃R`, `≥ 0 R.C` is `⊤`. `≥ n R` for n ≥ 2 is no basic concept,
+                // and `∃R` would say more than the axiom: nothing (the hazards mark it).
+                ClassExpr::Min(1, property, filler)
+                    if matches!(o.class(*filler), ClassExpr::Thing) =>
+                {
+                    (self.basic(Basic::Exists(*property)), false)
+                }
+                ClassExpr::Min(0, ..) => (self.basic(Basic::Thing), false),
+                // OWL 2 QL allows a data existential on the left over `rdfs:Literal` only:
+                // with another range, having some value isn't enough.
+                ClassExpr::DataSome(property, range)
+                    if matches!(o.range(*range), crate::model::DataRange::Literal) =>
+                {
+                    self.tbox.data.insert(*property);
+                    (self.basic(Basic::Exists(ObjProp::Named(*property))), false)
+                }
+                ClassExpr::Or(parts) => {
+                    stack.extend(parts.iter().rev().map(|&part| (part, true)));
+                    continue;
+                }
+                _ => {
+                    *whole = false;
+                    continue;
+                }
+            };
+            out.push((left, base && (!branch || self.lists)));
         }
+        out
     }
 
-    /// `left ⊑ expr` for a superclass expression.
+    /// `left ⊑ expr` for a superclass expression. An intersection's parts are read from the
+    /// left, and a filler read as a fresh concept is read as its own superclass expression
+    /// before the existential that generates it is recorded, with a stack of its own (the
+    /// nesting depth is no call depth).
     fn superclass(&mut self, o: &Ontology, left: u32, expr: ExprId, base: bool) {
-        match o.class(expr) {
-            ClassExpr::Class(a) => {
-                let sup = self.basic(Basic::Class(*a));
-                self.include(left, sup, base);
-            }
-            ClassExpr::And(parts) => {
-                let base = base && self.lists;
-                for part in parts.clone() {
-                    self.superclass(o, left, part, base);
+        let mut stack = vec![Superclass::Read(left, expr, base)];
+        while let Some(task) = stack.pop() {
+            let (left, expr, base) = match task {
+                Superclass::Read(left, expr, base) => (left, expr, base),
+                Superclass::Generated(left, role, filler) => {
+                    self.generating.push((left, role, filler, false));
+                    continue;
+                }
+            };
+            match o.class(expr) {
+                ClassExpr::Class(a) => {
+                    let sup = self.basic(Basic::Class(*a));
+                    self.include(left, sup, base);
+                }
+                ClassExpr::And(parts) => {
+                    let base = base && self.lists;
+                    stack.extend(
+                        (parts.iter().rev()).map(|&part| Superclass::Read(left, part, base)),
+                    );
+                }
+                ClassExpr::Some(property, filler) => {
+                    self.generates(o, left, *property, *filler, &mut stack)
+                }
+                ClassExpr::Min(n, property, filler) | ClassExpr::Exact(n, property, filler)
+                    if *n >= 1 =>
+                {
+                    self.generates(o, left, *property, *filler, &mut stack);
+                }
+                ClassExpr::DataSome(property, _) => self.generates_data(left, *property),
+                ClassExpr::DataMin(n, property, _) | ClassExpr::DataExact(n, property, _)
+                    if *n >= 1 =>
+                {
+                    self.generates_data(left, *property);
+                }
+                _ => {
+                    self.unread.insert((expr, true));
+                    self.mark_partial();
                 }
             }
-            ClassExpr::Some(property, filler) => self.generates(o, left, *property, *filler),
-            ClassExpr::Min(n, property, filler) | ClassExpr::Exact(n, property, filler)
-                if *n >= 1 =>
-            {
-                self.generates(o, left, *property, *filler);
-            }
-            ClassExpr::DataSome(property, _) => self.generates_data(left, *property),
-            ClassExpr::DataMin(n, property, _) | ClassExpr::DataExact(n, property, _)
-                if *n >= 1 =>
-            {
-                self.generates_data(left, *property);
-            }
-            _ => {
-                self.unread.insert((expr, true));
-                self.mark_partial();
-            }
         }
     }
 
-    fn generates(&mut self, o: &Ontology, left: u32, role: Role, filler: ExprId) {
+    /// `left` generates `role` successors in `filler`: recorded once a fresh filler is read
+    /// ([`Self::superclass`]'s `stack`).
+    fn generates(
+        &mut self,
+        o: &Ontology,
+        left: u32,
+        role: Role,
+        filler: ExprId,
+        stack: &mut Vec<Superclass>,
+    ) {
+        let mut read = None;
         let filler = match o.class(filler) {
             ClassExpr::Thing => None,
             ClassExpr::Class(a) => Some(self.basic(Basic::Class(*a))),
@@ -781,12 +862,13 @@ impl Builder {
                 None => {
                     let id = self.basic(Basic::Fresh(self.fresh.len() as u32));
                     self.fresh.insert(filler, id);
-                    self.superclass(o, id, filler, false);
+                    read = Some(Superclass::Read(id, filler, false));
                     id
                 }
             }),
         };
-        self.generating.push((left, role, filler, false));
+        stack.push(Superclass::Generated(left, role, filler));
+        stack.extend(read);
     }
 
     fn generates_data(&mut self, left: u32, property: Term) {
@@ -795,7 +877,7 @@ impl Builder {
             .push((left, ObjProp::Named(property), None, true));
     }
 
-    fn finish(mut self) -> Tbox {
+    fn finish(mut self, builtin: BuiltinProperties) -> Tbox {
         let data = self.tbox.data.clone();
         let object = |r: &Role| !data.contains(&r.named());
         // Role inclusions hold between the inverses too.
@@ -849,6 +931,32 @@ impl Builder {
             self.tbox.sup.insert(rho, sup);
             self.tbox.base_sup.insert(rho, base_sup);
         }
+        // Every individual has an edge of each top role and each role above it.
+        // A stored edge is still required for the base domain and range rules.
+        let thing = self.basic(Basic::Thing);
+        let mut universal = Vec::new();
+        for (top, is_data) in [
+            (builtin.top_object.map(ObjProp::Named), false),
+            (builtin.top_object.map(ObjProp::Inverse), false),
+            (builtin.top_data.map(ObjProp::Named), true),
+        ] {
+            let Some(top) = top else { continue };
+            for &role in self.tbox.sup.get(&top).into_iter().flatten() {
+                let property = role.named();
+                universal.push(self.tbox.ids[&Basic::Exists(role)]);
+                if object(&role) != is_data
+                    && Some(property) != builtin.top_object
+                    && Some(property) != builtin.top_data
+                {
+                    self.tbox.universal.insert(property, is_data);
+                }
+            }
+        }
+        universal.sort_unstable();
+        universal.dedup();
+        for target in universal {
+            self.include(thing, target, false);
+        }
         // Generating axioms: `B ⊑ ∃ρ`, never applied by the materialisation.
         let mut types: HashMap<TypeKey, usize> = HashMap::new();
         let generating = std::mem::take(&mut self.generating);
@@ -864,7 +972,6 @@ impl Builder {
         }
         let mut keyed: Vec<(TypeKey, usize)> = types.into_iter().collect();
         keyed.sort_by_key(|&(_, ty)| ty);
-        let thing = self.basic(Basic::Thing);
         let reflexive: Vec<u32> = {
             let mut r: Vec<Term> = self.tbox.reflexive.iter().copied().collect();
             r.sort();

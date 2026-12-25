@@ -10,7 +10,7 @@ use parking_lot::MutexGuard;
 mod pending;
 
 pub(super) use self::pending::{Pending, SnapshotChanges};
-use super::{Inner, ReadModel, Snapshot, Version};
+use super::{Inner, ReadModel, Snapshot, Version, VersionData, Watch};
 use crate::durability::codec::CommitRecord;
 use crate::error::EngineResult;
 use crate::index::Layout;
@@ -63,11 +63,13 @@ pub struct Transaction<'e> {
     after: OnceLock<super::AssertedIdentity>,
     /// The commit's note in a journal of the caller's ([`Self::note_commit`]).
     note: Option<super::CommitNote<'e>>,
+    publication: Option<super::CommitPublication<'e>>,
     /// The reading the commit installs with its stack ([`Self::read_equality_as`]); `None`
     /// keeps the base's.
     reading: Option<Option<TermId>>,
     /// What the commit publishes as its certificate ([`Self::vouch`]); `None` by default.
     vouched: Option<super::Certificate>,
+    watched_value: Option<super::Certificate>,
 }
 
 impl<'e> Transaction<'e> {
@@ -78,8 +80,10 @@ impl<'e> Transaction<'e> {
             _slot: slot,
             after: OnceLock::new(),
             note: None,
+            publication: None,
             reading: None,
             vouched: None,
+            watched_value: None,
         }
     }
 
@@ -88,7 +92,7 @@ impl<'e> Transaction<'e> {
         self._slot.as_ref().map(|_| super::WriterHeld::new())
     }
 
-    /// The stack this commit publishes is read with `same_as` ([`Version::reading`]): its
+    /// The stack this commit publishes is read with `same_as` ([`VersionData::reading`]): its
     /// inferred stack holds the closure over representatives of `same_as` classes, or with
     /// `None` is read as stored. Installed with the commit's changes, in one install; a commit
     /// without changes installs nothing.
@@ -101,9 +105,26 @@ impl<'e> Transaction<'e> {
     /// time unchanged, nothing logged or checkpointed. A store's open, whose reading and
     /// certificate aren't on disk. Nothing for a speculative transaction.
     pub fn install(&self, same_as: Option<TermId>, certificate: Option<super::Certificate>) {
+        self.install_noted(same_as, certificate, None);
+    }
+
+    /// Installs the certificate and notes the revision before notifying readers.
+    pub fn install_noted(
+        &self,
+        same_as: Option<TermId>,
+        certificate: Option<super::Certificate>,
+        publication: Option<super::CommitPublication<'_>>,
+    ) {
         if self._slot.is_some() {
-            self.engine.shared.install(same_as, certificate);
+            self.engine
+                .shared
+                .install(same_as, certificate, publication);
         }
+    }
+
+    /// Replaces the version's certificate without changing its equality reading.
+    pub fn install_certificate(&self, certificate: super::Certificate) {
+        self.install(self.reading(), Some(certificate));
     }
 
     /// The commit publishes `certificate` with its version, for statements whose closure
@@ -112,9 +133,15 @@ impl<'e> Transaction<'e> {
         self.vouched = Some(certificate);
     }
 
+    /// Prefills the observation carried by this commit if it changes the watched graph.
+    /// The caller's value must describe the graph after this transaction's final changes.
+    pub fn keep_watched(&mut self, value: super::Certificate) {
+        self.watched_value = Some(value);
+    }
+
     /// The reading the commit installs: the one given, or the installed version's (the base's,
     /// or one [`Self::install`] installed since: under the slot nothing else does).
-    fn reading(&self) -> Option<TermId> {
+    pub fn reading(&self) -> Option<TermId> {
         let installed = || self.engine.shared.versions.load().reading;
         self.reading.unwrap_or_else(installed)
     }
@@ -139,6 +166,17 @@ impl<'e> Transaction<'e> {
     pub fn note_commit(&mut self, note: super::CommitNote<'e>) {
         debug_assert!(self.note.is_none(), "one note per commit");
         self.note = Some(note);
+    }
+
+    /// Records the visible revision under the writer slot, after the version lock is released.
+    /// As with the note, the WAL and conversion's compaction slot may still be held. A no-op
+    /// records the unchanged revision under the writer slot alone. One report per commit.
+    pub fn note_publication(&mut self, publication: super::CommitPublication<'e>) {
+        debug_assert!(
+            self.publication.is_none(),
+            "one publication report per commit"
+        );
+        self.publication = Some(publication);
     }
 
     /// The asserted identity the commit will publish
@@ -229,22 +267,25 @@ impl<'e> Transaction<'e> {
             [&inferred_inserts[..], &inferred_deletes[..]],
             &self.engine.shared.forms,
             budget,
-            |asserted, inferred| Version {
-                content,
-                // Pending: its own, even without asserted changes (staged terms).
-                asserted_content: super::AssertedIdentity::fresh(),
-                asserted,
-                inferred,
-                revision: seen.revision,
-                committed_micros: seen.committed_micros,
-                dictionary_len: self.engine.shared.dictionary.len(),
-                equality,
-                reading: seen.reading,
-                certificate: seen.certificate.clone(),
-                canonical: Default::default(),
-                // Empty, as every new version's: what this pending version's readers keep
-                // (its memo's hits share it, as they share the version).
-                own: Default::default(),
+            |asserted, inferred| {
+                let data = VersionData {
+                    content,
+                    // Pending: its own, even without asserted changes (staged terms).
+                    asserted_content: super::AssertedIdentity::fresh(),
+                    asserted,
+                    inferred,
+                    revision: seen.revision,
+                    committed_micros: seen.committed_micros,
+                    dictionary_len: self.engine.shared.dictionary.len(),
+                    equality,
+                    reading: seen.reading,
+                    certificate: seen.certificate.clone(),
+                    canonical: Default::default(),
+                    // Empty, as every new version's: what this pending version's readers keep
+                    // (its memo's hits share it, as they share the version).
+                    own: Default::default(),
+                };
+                Version::new(Watch::unwatched(), data)
             },
         )?;
         // Recorded once nothing can be refused any more (a refusal records nothing).
@@ -308,21 +349,24 @@ impl<'e> Transaction<'e> {
             [&[][..], &gone[..]],
             &self.engine.shared.forms,
             budget,
-            |asserted, inferred| Version {
-                content,
-                // Pending: its own, even without asserted changes (staged terms).
-                asserted_content: super::AssertedIdentity::fresh(),
-                asserted,
-                inferred,
-                revision: seen.revision,
-                committed_micros: seen.committed_micros,
-                dictionary_len: self.engine.shared.dictionary.len(),
-                equality,
-                reading: seen.reading,
-                certificate: seen.certificate.clone(),
-                canonical: Default::default(),
-                // Empty, as every new version's: what this pending version's readers keep.
-                own: Default::default(),
+            |asserted, inferred| {
+                let data = VersionData {
+                    content,
+                    // Pending: its own, even without asserted changes (staged terms).
+                    asserted_content: super::AssertedIdentity::fresh(),
+                    asserted,
+                    inferred,
+                    revision: seen.revision,
+                    committed_micros: seen.committed_micros,
+                    dictionary_len: self.engine.shared.dictionary.len(),
+                    equality,
+                    reading: seen.reading,
+                    certificate: seen.certificate.clone(),
+                    canonical: Default::default(),
+                    // Empty, as every new version's: what this pending version's readers keep.
+                    own: Default::default(),
+                };
+                Version::new(Watch::unwatched(), data)
             },
         )?;
         if let Some(corpora) = self.engine.shared.statistics.corpora.get() {
@@ -340,6 +384,13 @@ impl<'e> Transaction<'e> {
         Ok(snapshot)
     }
 
+    /// The pending snapshot for a commit gate that compares it with the base.
+    /// A gated write keeps the base's equality reading.
+    pub fn pending_snapshot_for_validation(&self) -> Snapshot {
+        debug_assert_eq!(self.reading(), self.base().identity().equality);
+        self.pending_snapshot()
+    }
+
     /// The state the transaction would commit, as a snapshot: the base with the pending
     /// changes of each stack as one more run, as a commit publishes them, but not
     /// published. It sees the terms the transaction interned. Costs O(d log d) for d
@@ -354,7 +405,7 @@ impl<'e> Transaction<'e> {
         } = self.pending.snapshot_changes();
         let base = self.pending.base().version();
         let content = super::Content::fresh();
-        let version = Version {
+        let data = VersionData {
             content,
             // Pending: its own, even without asserted changes (staged terms).
             asserted_content: super::AssertedIdentity::fresh(),
@@ -378,7 +429,9 @@ impl<'e> Transaction<'e> {
             canonical: Default::default(),
             own: Default::default(),
         };
-        self.pending.base().with_version(version)
+        self.pending
+            .base()
+            .with_version(Version::new(Watch::unwatched(), data))
     }
 
     /// [`Self::pending_snapshot`] as a reader of `view` reads it: `view` is a restricted
@@ -396,7 +449,7 @@ impl<'e> Transaction<'e> {
         let asserted_inserts: Vec<EncodedQuad> = asserted.inserts.iter().copied().collect();
         let asserted_deletes: Vec<EncodedQuad> = asserted.deletes.iter().copied().collect();
         let content = super::Content::fresh();
-        let version = Version {
+        let data = VersionData {
             content,
             // Pending: its own, even without asserted changes (staged terms).
             asserted_content: super::AssertedIdentity::fresh(),
@@ -418,7 +471,7 @@ impl<'e> Transaction<'e> {
             canonical: Default::default(),
             own: Default::default(),
         };
-        view.with_version(version)
+        view.with_version(Version::new(Watch::unwatched(), data))
     }
 
     /// Whether the pending changes touch an `owl:sameAs` statement while reads expand
@@ -492,6 +545,16 @@ impl<'e> Transaction<'e> {
         self.pending.quads_for_pattern_in(model, pattern)
     }
 
+    /// Asserted quads matching `pattern`, stopping before matching further candidates.
+    pub fn asserted_quads_for_pattern_until<'a, F: Fn() -> bool + Copy + 'a>(
+        &'a self,
+        pattern: &QuadPattern,
+        stop: F,
+    ) -> impl Iterator<Item = EncodedQuad> + use<'a, 'e, F> {
+        self.pending
+            .quads_for_pattern_until(ReadModel::Asserted, pattern, stop)
+    }
+
     /// True if the named graph `graph` contains at least one quad, including pending changes.
     pub fn contains_named_graph(&self, graph: TermId) -> bool {
         self.pending.contains_named_graph(graph)
@@ -502,9 +565,25 @@ impl<'e> Transaction<'e> {
         self.pending.named_graphs()
     }
 
-    /// Returns the id of `term`, adding it to the dictionary if needed.
+    /// Returns the id of `term`, adding it to the dictionary if needed. Invariant: `term` nests
+    /// within the engine's triple-term limit; past it is the caller's error
+    /// ([`crate::Dictionary::intern`]).
     pub fn intern(&self, term: TermRef<'_>) -> TermId {
         self.engine.shared.dictionary.intern(term)
+    }
+
+    /// [`Self::intern`] for a term from a request: one nesting a triple term past the
+    /// engine's limit is refused ([`crate::EngineError::TermTooDeep`]), nothing interned.
+    pub fn try_intern(&self, term: TermRef<'_>) -> EngineResult<TermId> {
+        self.engine.shared.dictionary.check_term(term)?;
+        Ok(self.intern(term))
+    }
+
+    /// Whether this transaction takes `term` ([`Self::try_insert`]), or the refusal of a
+    /// term nested too deep ([`crate::Dictionary::check_term`]), before anything of it is
+    /// interned.
+    pub fn check_term(&self, term: TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
+        self.engine.shared.dictionary.check_term(term)
     }
 
     /// Id of `term` if it is known. Includes terms interned by this transaction.
@@ -522,6 +601,10 @@ impl<'e> Transaction<'e> {
 
     /// Asserts `quad`; returns `false` if it was already asserted. Its growth is uncharged
     /// ([`Self::try_insert`] charges it).
+    ///
+    /// Invariant: its object nests within the engine's triple-term limit
+    /// ([`crate::EngineConfig::max_triple_term_depth`]); past it is the caller's error, a panic
+    /// before anything is interned. A request's quads go through [`Self::try_insert`].
     pub fn insert(&mut self, quad: QuadRef<'_>) -> bool {
         let encoded = self.engine.shared.dictionary.intern_quad(quad);
         self.insert_encoded(encoded)
@@ -530,8 +613,11 @@ impl<'e> Transaction<'e> {
     /// [`Self::insert`], the pending changes' growth charged to the attached budget
     /// ([`Self::charge_pending_to`]) before it happens, and before `quad`'s terms are interned:
     /// refused ([`crate::EngineError::MemoryLimit`]), nothing changes and nothing is interned.
-    /// Without a budget attached it is [`Self::insert`].
+    /// Without a budget attached it is [`Self::insert`]. A quad whose object nests past the
+    /// engine's triple-term limit is refused ([`crate::EngineError::TermTooDeep`]) first:
+    /// nothing changes and nothing of it is interned.
     pub fn try_insert(&mut self, quad: QuadRef<'_>) -> EngineResult<bool> {
+        self.engine.shared.dictionary.check_term(quad.object)?;
         if self.pending.insert_may_grow() {
             let dictionary = &self.engine.shared.dictionary;
             match dictionary.lookup_quad_bounded(quad, u64::MAX) {
@@ -678,11 +764,14 @@ impl<'e> Transaction<'e> {
     /// O(d log d) for a delta of d quads plus bounded inline compaction; independent of the
     /// dataset size.
     ///
-    /// On error nothing is published and the transaction is discarded.
+    /// On error nothing is published and the transaction is discarded. On a read replica's
+    /// engine every commit is refused ([`crate::EngineError::ReplicaWrite`]), one with no
+    /// change too.
     pub fn commit(mut self) -> EngineResult<CommitSummary> {
         if self._slot.is_none() {
             return Err(crate::EngineError::Speculative);
         }
+        self.engine.refuse_local_content()?;
         self.take_over_inferred();
         let changes_equality = self.changes_equality();
         let reading = self.reading();
@@ -698,7 +787,9 @@ impl<'e> Transaction<'e> {
             pending,
             after,
             note,
+            publication,
             vouched,
+            watched_value,
             ..
         } = self;
         // The pending changes' charge, bound first so it drops last: after the sets are freed,
@@ -723,7 +814,12 @@ impl<'e> Transaction<'e> {
         };
         if asserted.is_empty() && inferred.is_empty() {
             // Nothing published: the note isn't called ([`Self::note_commit`]).
-            return Ok(checked(summary(base.revision(), base.asserted_identity())));
+            engine.shared.acknowledge_unchanged()?;
+            let summary = checked(summary(base.revision(), base.asserted_identity()));
+            if let Some(publication) = publication {
+                publication(summary.revision);
+            }
+            return Ok(summary);
         }
         let mut summary = summary(base.revision() + 1, base.asserted_identity());
         let shared = &engine.shared;
@@ -757,7 +853,9 @@ impl<'e> Transaction<'e> {
             changes_equality,
             reading,
             vouched,
+            watched_value,
             note,
+            publication,
         )? {
             summary.asserted = new;
         }
@@ -791,7 +889,9 @@ impl Inner {
         changes_equality: bool,
         reading: Option<TermId>,
         certificate: Option<super::Certificate>,
+        watched_value: Option<super::Certificate>,
         note: Option<super::CommitNote<'_>>,
+        publication: Option<super::CommitPublication<'_>>,
     ) -> EngineResult<Option<super::AssertedIdentity>> {
         // New where the record changes asserted statements; kept for an inferred-only one.
         // Chosen once, for the durable and the in-memory path alike.
@@ -813,7 +913,16 @@ impl Inner {
         // that, in the layout the stack will have (no holder of the compaction slot runs
         // parallel work; only commits, under the writer slot, change the layout).
         let latest = shared.versions.load();
-        let converting = latest.asserted.layout() == Layout::DefaultGraph && record.names_a_graph();
+        let watched_graph = if changes_asserted {
+            shared.watched_id()
+        } else {
+            None
+        };
+        let (converting, changes_watched) = super::watched::record_changes(
+            record,
+            watched_graph,
+            latest.asserted.layout() == Layout::DefaultGraph,
+        );
         let asserted_layout = match converting {
             true => Layout::Quads,
             false => latest.asserted.layout(),
@@ -839,10 +948,19 @@ impl Inner {
         let published_to = &published;
         let publish = move |current: &Version, committed: Option<u64>| {
             debug_assert_eq!(current.revision + 1, revision, "single writer");
+            #[cfg(test)]
+            if crate::durability::fault::PANIC_IN_COMMIT_PUBLISH.replace(false) {
+                panic!("{}", crate::durability::fault::COMMIT_PUBLISH_PANIC);
+            }
             let asserted = converted.as_ref().unwrap_or(&current.asserted);
             let content = super::Content::fresh();
             published_to.set(Some((current.content, content)));
-            Version {
+            let watch = if changes_watched {
+                Watch::renew(watched_value)
+            } else {
+                Watch::Keep(current)
+            };
+            let data = VersionData {
                 content,
                 asserted_content: asserted_identity.unwrap_or(current.asserted_content),
                 asserted: asserted.with_run(asserted_run),
@@ -865,7 +983,8 @@ impl Inner {
                 certificate: certificate.clone(),
                 canonical: Default::default(),
                 own: Default::default(),
-            }
+            };
+            Version::new(watch, data)
         };
         let wal_bytes = match &shared.durable {
             Some(durable) => {
@@ -875,6 +994,8 @@ impl Inner {
                     true => Some(&mut stamp),
                     false => None,
                 };
+                // The log stays poisoned from the append's write until the version is
+                // installed: no exit in between leaves a later commit to take this revision.
                 let committed = wal.append(record, stamp, note)?;
                 if !local {
                     shared
@@ -884,6 +1005,10 @@ impl Inner {
                 shared
                     .versions
                     .publish(|current| publish(current, committed));
+                wal.installed();
+                if let Some(publication) = publication {
+                    publication(revision);
+                }
                 wal.bytes_since_checkpoint()
             }
             None => {
@@ -910,9 +1035,13 @@ impl Inner {
                 shared
                     .versions
                     .publish(|current| publish(current, committed));
+                if let Some(publication) = publication {
+                    publication(revision);
+                }
                 0
             }
         };
+        shared.versions.notify();
         // What the commit touched, where reader-scoped searches keep corpora: under the
         // writer slot (steps are recorded in commit order), after the publication's locks.
         // A search of the new version meanwhile finds no step and walks.
@@ -934,6 +1063,10 @@ impl Inner {
         }
         // After the commit's own compaction slot (a conversion's): compacting takes it.
         drop(_compaction);
+        #[cfg(test)]
+        if let Some(tail) = crate::durability::fault::COMMIT_TAIL.take() {
+            tail()?;
+        }
         self.after_commit(wal_bytes);
         Ok(asserted_identity)
     }

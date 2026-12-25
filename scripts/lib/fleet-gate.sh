@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The push tier of a pushed commit, or the merge check's Windows part, as a fleet job
-# (scripts/check.sh push, scripts/check.sh windows).
+# The push tier of a pushed commit, the quick check, the merge check's Windows part, or the nightly
+# run, as a fleet job (scripts/check.sh push, quick, windows, nightly).
 #
 #   scripts/lib/fleet-gate.sh MODE LIST TREE LIST_HASH IDENTITY WHERE COMMIT [BASE]
 #
@@ -8,9 +8,20 @@
 # COMMIT (its tree TREE) with the changed files of LIST. The job yields to timed work: never
 # started beside it, stopped when a timed job of higher priority wants its host. It runs on a
 # Linux host with the test role.
-# MODE windows (LIST empty): a job of kind owlrs.any on any Windows host with what the tier uses
-# there (below, `has`, in the fleet config's names), which runs the commit's own
-# scripts/lib/windows-job.ps1 and through it its scripts/check.sh windows.
+# MODE quick: the same, for scripts/check.sh quick: gate-job.sh mode quick, which keeps a worktree,
+# target and lock of its own on the host, so it never waits behind a push gate. Sized by measurement
+# (1 to 5 minutes a changed crate on a warm target): est_min 10, a step deadline of 30 minutes. Never
+# a merge gate: it lands nothing.
+# MODE nightly (LIST empty): first a job of its own for the outside check (below), then the same, for
+# scripts/check.sh nightly: gate-job.sh mode nightly, every
+# test in its full form, in push's worktree, target and lock on the host (one build for both; a push
+# gate there waits for it), of push's fleet kind, placed by the fleet as push's is. Sized by measurement
+# (below). Never a merge gate: it lands nothing.
+# MODE windows (LIST: the suite contracts it runs, none listed for all): a job of kind owlrs.any on
+# any Windows host with what the tier uses there (below, `has`, in the fleet config's names), which
+# runs the commit's own scripts/lib/windows-job.ps1 and through it its scripts/check.sh windows.
+# MODE stack (LIST empty): the same job on the same hosts, running scripts/check.sh stack (the stack
+# guard in the release profile) in place of windows (windows-job.ps1's TIER argument). Never a merge gate.
 # NRESE_GATE_HOSTS: only these hosts. It follows the job and reads its result: valid only when it
 # is for TREE, LIST_HASH, this tier and IDENTITY (the toolchain and the flags,
 # scripts/lib/gate-key.sh) and left no tracked file changed; for windows also only when the suite
@@ -19,22 +30,25 @@
 # evidence. The fleet refuses a failed job's rerun without it, and escalates the same failure again.
 #
 # The merge check's jobs are the fleet's merge gates (`priority_class = "merge-gate"`, a class its
-# config ranks): either tier's job when COMMIT is for refactor/engine-v2, i.e. NRESE_PUSH_REF, the
-# ref it goes to, is refs/heads/refactor/engine-v2: the pre-push hook's, or by hand the caller's
+# config ranks): either tier's job when COMMIT lands, i.e. NRESE_PUSH_REF, the ref it goes to, is
+# refs/heads/refactor/engine-v2 or a release branch, refs/heads/release/<name> (gate-key.sh
+# landing_ref): the pre-push hook's, or by hand the caller's
 # word (a merge check run before its push states it for both tiers). A package's push or Windows
 # check isn't one, a merge among its commits or not (PR #69), nor a
 # check by hand that names no ref.
 #
 # A failure on a host whose failures don't count alone (NRESE_GATE_UNCONFIRMED_HOSTS, default
-# the development machine and its WSL VM: its RAM never formally verified) is reported
-# as unconfirmed and the gate runs again on another host (NRESE_GATE_CONFIRM_HOSTS, default
-# the shared host, the timed host, the checks host; for windows the Windows host). The tree fails only if that run
-# fails too; if it passes, the pass counts and both jobs are named as a possible fault of the
-# first host.
+# the private overlay's [fleet] gate_unconfirmed: the development machine and its WSL VM, its RAM
+# never formally verified) is reported as unconfirmed and the gate runs again on another host
+# (NRESE_GATE_CONFIRM_HOSTS, default its gate_confirm, for windows gate_confirm_windows;
+# benches/suite/suitekit/hosts.py fleet). The tree fails only if that run fails too; if it
+# passes, the pass counts and both jobs are named as a possible fault of the first host.
+# Without a configured unconfirmed-host list or an explicit override there is no verdict.
 #
 # Exit: 0 passed (WHERE then names the job, its host and the CPU), 1 failed (its log is shown),
 # 75 no verdict: no FLEET_OWNER, the fleet refused or didn't answer, no host started it within
-# NRESE_GATE_START_S (default 180 s; again after a host stopped it), it ran past NRESE_GATE_MAX_S
+# NRESE_GATE_START_S (default 180 s; again after a host stopped it; longer while the fleet expects it
+# to start in time for the tier's estimate to end within the limit), it ran past NRESE_GATE_MAX_S
 # (default 10800 s), or its result is missing or for something else. The job is cancelled then,
 # and nothing runs here instead: no verdict, no push. For windows the start window is 1800 s and
 # the ask 4 cores, measured: a 4-core run took 899 s and started within 11 min, where a 6-core
@@ -50,29 +64,46 @@ fleet_label="fleet gate"
 . scripts/lib/fleet-job.sh
 start_s=${NRESE_GATE_START_S:-180}
 max_s=${NRESE_GATE_MAX_S:-10800}
-unconfirmed=" ${NRESE_GATE_UNCONFIRMED_HOSTS:-khaleesi khaleesi-wsl} "
+# fleet_hosts NAME: a configured [fleet] list, space-separated. An absent list fails.
+fleet_hosts() { python -I benches/suite/suitekit/hosts.py fleet "$1"; }
 no_verdict() {
   fleet_say "$*: no verdict, so no pass"
   fleet_cancel
   exit 75
 }
 
+unconfirmed=${NRESE_GATE_UNCONFIRMED_HOSTS:-$(fleet_hosts gate_unconfirmed)} || no_verdict "can't read unconfirmed hosts"
+unconfirmed=" $unconfirmed "
 fleet_ready || no_verdict "no fleet to ask"
 [ "$(git rev-parse "$commit^{tree}" 2> /dev/null)" = "$tree" ] || no_verdict "commit $commit isn't tree $tree"
 # shellcheck source=gate-key.sh
 . scripts/lib/gate-key.sh
 runtime=""
-if [ "$mode" = windows ]; then
+if [ "$mode" = windows ] || [ "$mode" = stack ]; then
   runtime=$(gate_runtime "$commit") || no_verdict "commit $commit declares no Python runtime for the suite"
 fi
 
 # What a tier asks for (cores also bound its compilers; the step's slice caps its memory on
 # Linux, scripts/cargo-guarded.sh's job object on Windows).
-os=linux kind=owlrs.gate confirm="office-pc phuoc-yu gamergrill"
+os=linux kind=owlrs.gate confirm_list=gate_confirm
 reason="the $mode gate of a pushed commit (scripts/check.sh); no push without it"
+deadline=""
 case $mode in
   push) cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-40} ;;
-  windows)
+  quick)
+    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-10} deadline=30
+    max_s=${NRESE_GATE_MAX_S:-2400}
+    reason="the quick check of a commit before its review (scripts/check.sh quick); it lands nothing" ;;
+  nightly)
+    # Measured (21 Nov 2026, 8 cores, a warm target): 651 s whole, the tests 511 s, and the memory at
+    # 13.2 GB, the cap of a 12 GB ask: 16 GB. est twice the measured run for a cold build, the step
+    # deadline three times est. The start window four hours: an 8-core ask once waited past one. The
+    # whole wait a start window and a step deadline, so a run started late in its window ends by its
+    # own deadline.
+    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-16} est=${NRESE_GATE_EST_MIN:-25} deadline=75
+    start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-$((start_s + deadline * 60))}
+    reason="the nightly run: every test in its full form (scripts/check.sh nightly); it lands nothing" ;;
+  windows | stack)
     # 9 GB: the suite's measured peak is 7.5 GB (five runs on the Windows host). The fleet admits a job
     # there only with 16 GB available and its ask within available less the 6.3 GB headroom, so a
     # 9 GB job admitted at 16 GB that peaks at 7.5 GB still leaves 8.5 GB, clear of the 4 GB
@@ -80,20 +111,27 @@ case $mode in
     # was free.
     # est: the slowest whole 4-core run, 1,547 s, x 1.5 (others took 1,011-1,073 s).
     cores=${NRESE_GATE_CORES:-4} ram=${NRESE_GATE_RAM_GB:-9} est=${NRESE_GATE_EST_MIN:-39}
-    os=windows kind=owlrs.any confirm=kraris-gptler start_s=${NRESE_GATE_START_S:-1800}
+    os=windows kind=owlrs.any confirm_list=gate_confirm_windows start_s=${NRESE_GATE_START_S:-1800}
     # What the tier uses there, in the fleet config's names: `rust`, rustup with its MSVC toolchain
     # and linker (scripts/lib/windows-job.sh installs the tree's pinned release). The rest comes with
     # every Windows host of the fleet, unnamed: Git Bash, a stdlib `python` on PATH (the cache's
     # lock), long paths, PowerShell 5.1 with Add-Type, outbound HTTPS.
     # The suite's Python and packages the job brings itself (scripts/lib/suite-python.sh).
     has='["rust"]'
-    reason="the merge check's Windows part (scripts/check.sh windows); no merge without it" ;;
+    reason="the merge check's Windows part (scripts/check.sh windows); no merge without it"
+    # The stack guard on Windows (scripts/check.sh stack), through the same job: its release build and
+    # four tests estimated at 16 min, x 1.5. 9 GB: the same release build of nrese-server and its `it`
+    # tests at 4 build jobs, with these tests run, is expected at 6.3 GB on the Windows host (the
+    # fleet's record of five runs). Its tier is a step argument (windows-job.ps1), so the fleet
+    # measures it apart from the Windows part's test-profile build.
+    [ "$mode" = windows ] || { est=${NRESE_GATE_EST_MIN:-24}; reason="the stack guard on Windows (scripts/check.sh stack)"; } ;;
   *) cores=${NRESE_GATE_CORES:-2} ram=${NRESE_GATE_RAM_GB:-4} est=${NRESE_GATE_EST_MIN:-10} ;;
 esac
 priority=${NRESE_GATE_PRIORITY:-600}
-# The merge check's jobs (above): either tier's, for a commit that goes to engine-v2.
+# The merge check's jobs (above): either tier's, for a commit that lands (gate-key.sh landing_ref:
+# engine-v2 or a release branch).
 class=""
-if [ "${NRESE_PUSH_REF:-}" = refs/heads/refactor/engine-v2 ]; then
+if { [ "$mode" = push ] || [ "$mode" = windows ]; } && landing_ref "${NRESE_PUSH_REF:-}"; then
   class=merge-gate
 fi
 # A list longer than a step carries well within the fleet's 64 KB request is made on the host from
@@ -104,7 +142,7 @@ if [ "$mode" != windows ] && [ "$(wc -c < "$list")" -gt 16384 ]; then
   long=1
   [ -n "$base" ] && base=$(git rev-parse -q --verify "$base^{commit}") || no_verdict "a list this long needs its base"
 fi
-from_git='l=$(git -c diff.renames=true -c diff.renameLimit=1000 -c core.quotePath=true diff -O/dev/null --name-only "$4" "$5") || exit 3
+from_git='l=$(git -c core.quotePath=false diff --no-renames -O/dev/null --name-only "$4" "$5") || exit 3
 IFS="
 "; set -f; set -- "$1" "$2" "$3" -- $l; exec bash scripts/lib/gate-job.sh "$@"'
 job=$(mktemp)
@@ -113,7 +151,9 @@ trap 'rm -f "$job"' EXIT
 # gate HOSTS: one gate job (on one of HOSTS, if any), followed to its end; sets verdict, log, host.
 gate() {
   {
-    echo "id = $(q "gate-$mode-${tree:0:10}-$(date +%s)")"
+    # The first job's id at the outside check's second (below); a re-check's at its own.
+    echo "id = $(q "gate-$mode-${tree:0:10}-${stamp:-$(date +%s)}")"
+    stamp=""
     echo 'group = "gate"'
     # The fleet refuses the same job again after a failure it diagnosed as the job's own. A rerun
     # for a cause outside the tree says what was repaired, with its evidence (NRESE_GATE_REPAIR).
@@ -127,8 +167,12 @@ gate() {
     echo "priority_reason = $(q "${NRESE_GATE_REASON:-$reason}")"
     [ -z "$class" ] || echo "priority_class = $(q "$class")"
     echo "est_min = $est"
+    [ -z "$deadline" ] || echo "step_deadline_min = $deadline"
     if [ "$mode" = windows ]; then
       printf 'steps = [["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", %s, %s]]\n' \
+        '"scripts/lib/windows-job.ps1"' "$(q "$tree")"
+    elif [ "$mode" = stack ]; then
+      printf 'steps = [["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", %s, %s, "stack"]]\n' \
         '"scripts/lib/windows-job.ps1"' "$(q "$tree")"
     elif [ -n "$long" ]; then
       printf 'steps = [["bash", "-c", %s, "gate-list", %s, %s, %s, %s, %s]]\n' "$(q "$from_git")" \
@@ -145,7 +189,9 @@ gate() {
     echo "NEXTEST_TEST_THREADS = $(q "${NEXTEST_TEST_THREADS:-$cores}")"
     echo "RUST_TEST_THREADS = $(q "$cores")"
     # Windows has no slice: the build's own job object holds it to the ask.
-    [ "$mode" != windows ] || echo "NRESE_MEMORY_CAP_GB = $(q "$ram")"
+    [ "$mode" != windows ] && [ "$mode" != stack ] || echo "NRESE_MEMORY_CAP_GB = $(q "$ram")"
+    # The suite contracts the Windows part runs: LIST's (scripts/check.sh windows_contracts); none, all.
+    [ "$mode" != windows ] || [ ! -s "$list" ] || echo "NRESE_CONTRACTS = $(q "$(paste -sd ' ' "$list")")"
     for var in NRESE_TARGET_CPU RUSTFLAGS NRESE_W3C_OPTIONAL NRESE_GATE_BUDGET_GB; do
       [ -z "${!var:-}" ] || echo "$var = $(q "${!var}")"
     done
@@ -153,7 +199,7 @@ gate() {
     echo "os = $(q "$os")"
     echo "cores = $cores"
     echo "ram_gb = $ram"
-    [ "$mode" != windows ] || echo "has = $has"
+    [ "$mode" != windows ] && [ "$mode" != stack ] || echo "has = $has"
     if [ -n "$1" ]; then
       printf 'hosts = ['
       local h sep=""
@@ -165,8 +211,11 @@ gate() {
     echo "source = { git = $(q "$(fleet_repo)"), rev = $(q "$commit") }"
   } > "$job"
   fleet_submit "$job" || no_verdict "the fleet refused the job"
-  fleet_say "submitted (priority $priority, asks $cores cores and $ram GB${1:+, on $1})"
-  fleet_follow "$start_s" "$max_s" || no_verdict "no result"
+  fleet_say "submitted (priority $priority, asks $cores cores and $ram GB${1:+, on $1}; a start within $start_s s," \
+    "a verdict within $max_s s${deadline:+, a step deadline of $deadline min})"
+  # The tier's estimate in seconds: a start the fleet expects holds the window open only if a run
+  # that long still ends within the limit (fleet-job.sh).
+  fleet_follow "$start_s" "$max_s" "$(awk -v m="$est" 'BEGIN { printf "%d", m * 60 }')" || no_verdict "no result"
   host=$fleet_host
   local results out
   results=$(fleet_results)
@@ -207,13 +256,79 @@ EOF
   case $verdict in passed* | failed*) ;; *) no_verdict "its result doesn't count: ${verdict#invalid }" ;; esac
 }
 
+# The nightly run's outside check (scripts/check.sh nightly-outside), a job of its own: it starts
+# containers, which the gate's own job never may. Submitted before the nightly run, and never followed:
+# its verdict and counts are its own results (gate.json, tier nightly-outside, as a gate job's; check.log;
+# outside/outside.json), and the nightly run's doesn't wait for them. Its id is the nightly run's with
+# -outside after the tier, at the same second. Its hosts: the private overlay's [fleet] gate_outside
+# (benches/suite/suitekit/hosts.py fleet), or NRESE_GATE_OUTSIDE_HOSTS; with neither it isn't submitted,
+# and the run says so. NRESE_GATE_NO_OUTSIDE: not submitted.
+stamp=$(date +%s)
+outside_hosts=""
+if [ "$mode" = nightly ] && [ -z "${NRESE_GATE_NO_OUTSIDE:-}" ]; then
+  outside_hosts=${NRESE_GATE_OUTSIDE_HOSTS:-$(fleet_hosts gate_outside 2> /dev/null)}
+  for target in $outside_hosts; do
+    [[ $target =~ ^[A-Za-z0-9_.-]+$ ]] || no_verdict "invalid outside check host"
+  done
+  [ -n "$outside_hosts" ] || fleet_say "the outside check wasn't submitted: no hosts for it (the private" \
+    "overlay's [fleet] gate_outside, or NRESE_GATE_OUTSIDE_HOSTS); the nightly run goes on without it"
+fi
+if [ -n "$outside_hosts" ]; then
+  {
+    echo "id = $(q "gate-nightly-outside-${tree:0:10}-$stamp")"
+    echo 'group = "gate"'
+    echo 'kind = "owlrs.any"'
+    echo "priority = $priority"
+    echo 'priority_reason = "the nightly run'"'"'s outside check (scripts/check.sh nightly-outside); it lands nothing"'
+    # Measured over the fourteen runs of 3 to 7 Dec 2026 on its host: both blocks 995 to 1,542 s, a cold
+    # release build included, about 1,765 s under a presence cap. The step's own ends are
+    # 30 minutes for the fixed block and 45 for both (scripts/check.sh); its deadline leaves 10 more.
+    echo 'est_min = 20'
+    echo 'step_deadline_min = 55'
+    # Pinned, as the fleet allows nothing else: its containers start inside outside.sh, out of the
+    # fleet's sight, which a host with a memory envelope never admits (a container there must show its
+    # cap in the step itself). A host joins gate_outside once it has Docker, can build images and has no
+    # envelope.
+    echo 'pin_reason = "Docker containers the fleet cannot see: only hosts without a memory envelope admit them"'
+    printf 'steps = [["bash", "scripts/lib/outside-job.sh", %s, %s, %s]]\n' \
+      "$(q "$tree")" "$(q "$list_hash")" "$(q "$identity")"
+    echo '[env]'
+    echo 'NRESE_ON_BUILD_HOST = "1"'
+    echo 'CARGO_BUILD_JOBS = "6"'
+    echo '[requires]'
+    echo 'os = "linux"'
+    echo 'roles = ["test"]'
+    echo 'has = ["docker", "docker-build"]'
+    echo 'cores = 6'
+    echo 'ram_gb = 12'
+    printf 'hosts = [%s]\n' "$(for target in $outside_hosts; do printf '%s, ' "$(q "$target")"; done | sed 's/, $//')"
+    echo '[[inputs]]'
+    echo 'name = "checkout"'
+    echo "source = { git = $(q "$(fleet_repo)"), rev = $(q "$commit") }"
+  } > "$job"
+  if fleet_submit "$job"; then
+    fleet_say "submitted, the nightly run's outside check; its verdict is its own (fleet results $fleet_id)"
+  else
+    fleet_say "the outside check wasn't submitted: the nightly run goes on without it"
+  fi
+  fleet_id=""
+fi
+
 gate "${NRESE_GATE_HOSTS:-}"
 first=$fleet_id first_host=$host recheck=""
 if [[ $verdict == failed* && $unconfirmed == *" $host "* ]]; then
   sed -n '/^=== summary/,$p' "$log"
+  confirm=${NRESE_GATE_CONFIRM_HOSTS:-$(fleet_hosts "$confirm_list")} || no_verdict "can't read confirmation hosts"
+  eligible=""
+  for target in $confirm; do
+    [[ $target =~ ^[A-Za-z0-9_.-]+$ ]] || no_verdict "invalid confirmation host"
+    [[ $unconfirmed == *" $target "* ]] || eligible="${eligible:+$eligible }$target"
+  done
+  [ -n "$eligible" ] || no_verdict "no confirmation host for $host"
   fleet_say "failed on $host: unconfirmed ($host); running it again on another host (log: $log)"
   fleet_id=""
-  gate "${NRESE_GATE_CONFIRM_HOSTS:-$confirm}"
+  gate "$eligible"
+  [[ " $eligible " == *" $host "* ]] || no_verdict "confirmation ran on an ineligible host"
   case $verdict in
     passed*)
       recheck="fleet:$first@$first_host (failed there)"

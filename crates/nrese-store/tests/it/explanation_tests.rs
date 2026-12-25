@@ -100,12 +100,10 @@ fn inferences_are_explained_by_their_derivations() {
     assert!(explain("w", "ancestor", "x").is_none());
 }
 
-/// An explanation shows only what the requester may read (graph access): asserted
-/// premises in no readable graph are `hidden` steps; a statement the requester doesn't
-/// see is answered as one that doesn't hold, so `explain` tells nothing about hidden
-/// statements' existence.
+/// Spec: the explanation access rule in docs/limits.md. A scoped grant is refused for
+/// visible inferences and for assertions outside its grant.
 #[test]
-fn explanations_stay_within_the_readers_graphs() {
+fn explanation_refusal_applies_to_inferences_and_assertions() {
     use std::sync::Arc;
     let store = StoreService::new(in_memory_store_config()).unwrap();
     store
@@ -125,33 +123,28 @@ fn explanations_stay_within_the_readers_graphs() {
         }))
     };
     let explain = |scope: &nrese_store::ReadScope, s: &str, p: &str, o: &str| {
-        store
-            .explain_statement(
-                Ruleset::Owl2Rl,
-                scope,
-                iri(s).as_ref(),
-                iri(p).as_ref(),
-                iri(o).as_ref(),
-            )
-            .unwrap()
+        store.explain_statement(
+            Ruleset::Owl2Rl,
+            scope,
+            iri(s).as_ref(),
+            iri(p).as_ref(),
+            iri(o).as_ref(),
+        )
     };
-    // `a` is a D: the open premise shown, the secret one hidden.
-    let steps =
-        explain(&scope(true), "a", TYPE, "D").expect("a is a D, and inferences are visible");
-    let origins: Vec<&str> = steps.iter().map(|s| s.origin).collect();
-    assert_eq!(origins[0], "inferred");
-    assert!(
-        origins.contains(&"asserted") && origins.contains(&"hidden"),
-        "{origins:?}"
-    );
-    let hidden = steps.iter().find(|s| s.origin == "hidden").unwrap();
-    assert!(hidden.subject.is_empty() && hidden.object.is_empty());
-    // Inferences not visible: as if it didn't hold.
-    assert!(explain(&scope(false), "a", TYPE, "D").is_none());
-    // A statement asserted only in the secret graph: as if it didn't hold.
-    assert!(explain(&scope(true), "s", "p", "o").is_none());
+    for (inferred, s, p, o) in [
+        (true, "a", TYPE, "D"),
+        (false, "a", TYPE, "D"),
+        (true, "s", "p", "o"),
+    ] {
+        assert_eq!(
+            explain(&scope(inferred), s, p, o).unwrap_err().to_string(),
+            super::explanation_refusal_tests::DETAIL,
+        );
+    }
     // Unrestricted, everything is shown.
-    let all = explain(&nrese_store::ReadScope::All, "a", TYPE, "D").unwrap();
+    let all = explain(&nrese_store::ReadScope::All, "a", TYPE, "D")
+        .unwrap()
+        .unwrap();
     assert!(all.iter().all(|s| s.origin != "hidden"));
 }
 

@@ -33,7 +33,14 @@ repository's image into `DIR`.
 
 To restore, stop the server and run `nrese-server restore DIR` with the target's configuration.
 It checks the image against its manifest and places it in the data directory, which must hold no
-store. The server then opens at the image's revision.
+store: no checkpoint file (`*.nck`), nothing in `wal/`, and no `reasoning.state` of a removed
+store. The server then opens at the image's revision. Other files in the directory stay,
+except `*.tmp` files, which are deleted. Before you restore into a server's own directory, move an
+old `wal-archive/` out of it: left there, it would come to hold the logs of the old history and the
+new one together, and a later restore from it could fail or bring back old commits.
+
+With `--wal`, `--until-revision` or `--until-time` the directory must be
+[empty](#point-in-time-restore).
 
 ## N-Quads exports
 
@@ -75,13 +82,23 @@ nrese-server restore DIR --wal DATA/wal-archive --wal DATA/wal --until-time 2026
   current one to whole-dataset readers and administrators.
 - `--until-time T` replays the commits made up to `T`, an RFC 3339 time with a zone, read by the
   `xsd:dateTime` calendar: no leap second `:60`, offsets within ±14:00, `24:00:00` the next day's
-  midnight, and digits past the microsecond cut off. It doesn't check that the log reaches
-  `T`: the `restored` log line names the revision reached, so compare it with the one you expect.
+  midnight, and digits past the microsecond cut off. It stops at the first record past `T`,
+  and doesn't check that the log reaches `T`. The `restored` log line reports the last
+  revision kept and the latest commit time it holds (`latest_commit_micros`), in microseconds
+  since 1970, if known. `stopped_at=PastTime` means recovery found a record past `T`, and
+  `stopped_at=EndOfLog` means the supplied log ended.
 - With both, it stops at `N`, and fails if a commit after `T` comes before `N`.
 - Without either, it replays as far as the log goes.
 
-A restore by time refuses an image whose last commit was made after `T` (take an older image),
-and an image with no commit time (restore it by revision). These have none:
+The `--wal` directories hold one history of the store: one segment name, one history. A segment
+found in two of them is replayed once, from the longer copy, when the shorter is its beginning
+(a live segment that grew after it was copied). Copies that differ are refused, and so is a
+segment that isn't a regular file; a refusal leaves the target directory as it was.
+
+A restore by time refuses an image holding a commit made after `T` (take an older image). It
+also refuses an image with no commit time, or a log record with none that comes before the
+first record past `T` (restore by revision).
+These images have none:
 
 - images written before 7 November 2026 (checkpoint format 11);
 - every image, a bulk replacement's included, of a store upgraded from such a checkpoint, or
@@ -91,8 +108,8 @@ and an image with no commit time (restore it by revision). These have none:
 To get restore by time for such a store, export it as N-Quads and `nrese-server load` the export
 into a new, empty data directory. That store's images have commit times.
 
-The target data directory must hold no store. After a failed restore, try again into a fresh,
-empty directory: a refusal can come before the image is placed, with the directory as it was.
+The target data directory must be empty apart from `LOCK` and an empty `wal/`. If the store
+reports an unfinished restore, empty the directory and restore again.
 
 `nrese-server prune-archive R` removes the archived segments whose records all come before
 revision `R`, so after an image at revision `R - 1` or later. It is safe while the server runs.
@@ -115,6 +132,11 @@ From an image (`backups/<seconds>/` of the data directory, or a copy elsewhere):
    the restored directory, check `/readyz` again and switch the traffic. The image brings the
    default repository's statements only: users, other repositories, stored settings and
    namespaces come back from a copy of the data directory, or are set up again.
+6. From here on, the restored directory's log is a history of its own. Take an
+   [image](#image-backups) of it once it serves. If you copy its log archive elsewhere
+   ([`store.wal_archive`](config-reference.md#store.wal_archive)), copy it to a new place, and
+   keep the old directory's copy apart. A later restore of this server takes one of its images and
+   its own log: its `wal-archive/` and `wal/`, or their copy, without the old directory's.
 
 ## A complete drill
 

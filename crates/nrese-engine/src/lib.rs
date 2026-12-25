@@ -21,11 +21,14 @@
 #[global_allocator]
 static MEASURED: nrese_exec::measure::Measured<std::alloc::System> =
     nrese_exec::measure::Measured(std::alloc::System);
+#[cfg(test)]
+#[path = "../tests/it/support.rs"]
+mod check_tier;
 pub mod cpu;
 mod durability;
 pub mod engine;
 pub mod error;
-#[cfg(feature = "fault-points")]
+#[cfg(any(test, feature = "fault-points"))]
 pub mod fault_points;
 mod index;
 mod mapped;
@@ -37,20 +40,23 @@ pub mod visit;
 pub mod witness;
 
 pub use durability::checkpoint::image_revision;
-pub use durability::{DurabilityConfig, SyncPolicy, WalDamage, place};
+pub use durability::{
+    DurabilityConfig, RESTORE_PENDING, RestoreReport, RestoreStop, StoreLock, SyncPolicy,
+    WalDamage, check_unfinished_restore, place,
+};
 pub use engine::Certificate;
 pub use engine::{
-    Admission, Applied, AssertedIdentity, BulkLoad, BulkMode, CommitNote, CommitSummary, Content,
-    CorpusTuning, Count, CountedSnapshot, DEFAULT_READER_CORPUS_BYTES, Engine, EngineConfig,
-    EngineStats, EqualityClasses, Finished, GroupCounts, HeavyGroups, ImageInfo, InferredMask,
-    InferredSubset, LogBatch, LogExpectation, NoteError, OwnState, PendingView, PendingWrite,
-    PrivateTransaction, ProbeCursor, ReadModel, Rematerialisation, ScanColumns, SearchRefused,
-    Seek, SharedState, Snapshot, SnapshotIdentity, TextCorpusStats, TextScope, Transaction,
-    WriterHeld,
+    Admission, Applied, AssertedIdentity, BulkLoad, BulkMode, CommitNote, CommitPublication,
+    CommitSummary, Content, CorpusTuning, Count, CountedSnapshot, DEFAULT_READER_CORPUS_BYTES,
+    Engine, EngineConfig, EngineStats, EqualityClasses, Finished, GroupCounts, HeavyGroups,
+    ImageInfo, InferredMask, InferredSubset, LogBatch, LogCounts, LogExpectation, NoteError,
+    OwnState, PendingView, PendingWrite, Prepared, PrivateTransaction, ProbeCursor, ReadModel,
+    Rematerialisation, ScanColumns, SearchRefused, Seek, SharedState, Snapshot, SnapshotIdentity,
+    TextCorpusStats, TextScope, Transaction, WatchedRef, WriterHeld,
 };
 pub use error::{EngineError, EngineResult};
 pub use index::cursor::SeekStats;
-pub use index::{CompactionPolicy, IndexEncoding, set_index_encoding};
+pub use index::{CompactionPolicy, IndexEncoding, TripleVersion, set_index_encoding};
 /// Vector literals, metrics and indexes ([`Snapshot::vector_search`]).
 pub use nrese_vector as vector;
 pub use quad::{EncodedQuad, EncodedTriple, GraphSelector, QuadPattern};

@@ -11,6 +11,8 @@
 //! Reads that expand equality classes, or that ask for the named graphs only, are
 //! answered by the snapshot's own scans (each counted as a search from the root).
 
+use std::ops::ControlFlow;
+
 use super::Snapshot;
 use crate::engine::{ReadModel, Stack, Version};
 use crate::index::cursor::{SeekStats, StackCursor};
@@ -29,6 +31,14 @@ pub enum Seek {
     Exhausted,
     /// It doesn't; no next value is known (no index order ends with the component).
     Missing,
+}
+
+/// A read the cursors can't answer ([`ProbeCursor::unseekable`]).
+enum Unseekable {
+    /// It expands equality classes: its copies are made and charged as it goes.
+    Expanding,
+    /// It asks for the named graphs only: it expands nothing and charges nothing.
+    Named,
 }
 
 /// Which positions of a pattern are bound (subject, predicate, object, graph), and the
@@ -73,7 +83,20 @@ impl Snapshot {
 impl<'a> ProbeCursor<'a> {
     /// Calls `f` with each quad matching `pattern`: what
     /// [`Snapshot::quads_for_pattern_in`] yields, asserted matches first.
-    pub fn for_each(&mut self, pattern: &QuadPattern, mut f: impl FnMut(EncodedQuad)) {
+    pub fn for_each(&mut self, pattern: &QuadPattern, f: impl FnMut(EncodedQuad)) {
+        self.for_each_until(pattern, f, || false);
+    }
+
+    /// [`Self::for_each`], where a read that expands equality classes ends once `stop` holds
+    /// after a quad: its copies are made and charged as it goes, so nothing it would make after
+    /// that quad is made or charged. Any other read, one of the named graphs only included,
+    /// charges nothing and visits every match whatever `stop` says.
+    pub fn for_each_until(
+        &mut self,
+        pattern: &QuadPattern,
+        mut f: impl FnMut(EncodedQuad),
+        stop: impl Fn() -> bool,
+    ) {
         let normalised;
         let pattern = match self.canonical {
             true => {
@@ -82,11 +105,27 @@ impl<'a> ProbeCursor<'a> {
             }
             false => pattern,
         };
-        if self.unseekable(pattern) {
-            self.snapshot
-                .quads_for_pattern_in(self.model, pattern)
-                .for_each(f);
-            return;
+        match self.unseekable_read(pattern) {
+            Some(Unseekable::Expanding) => {
+                let _ = self
+                    .snapshot
+                    .quads_for_pattern_in(self.model, pattern)
+                    .try_for_each(|quad| {
+                        f(quad);
+                        match stop() {
+                            true => ControlFlow::Break(()),
+                            false => ControlFlow::Continue(()),
+                        }
+                    });
+                return;
+            }
+            Some(Unseekable::Named) => {
+                self.snapshot
+                    .quads_for_pattern_in(self.model, pattern)
+                    .for_each(f);
+                return;
+            }
+            None => {}
         }
         let plan = AccessPlan::for_pattern(pattern);
         self.scan(&plan, |quad| {
@@ -215,7 +254,12 @@ impl<'a> ProbeCursor<'a> {
     /// predicate 1, object 2) is bound in it; if not, the next value `component` takes
     /// among the matches with every other bound position as in `pattern`. Read in an
     /// index order whose bound prefix ends with `component`, where the layout has one.
+    /// The graph's step is [`Self::seek_graph`].
     pub fn seek(&mut self, pattern: &QuadPattern, component: usize) -> Seek {
+        debug_assert!(
+            component < 3,
+            "seek steps on subject, predicate or object; the graph's step is seek_graph"
+        );
         let normalised;
         let pattern = match self.canonical {
             true => {
@@ -257,6 +301,71 @@ impl<'a> ProbeCursor<'a> {
                 next = Some(next.map_or(value, |n| n.min(value)));
             }
         });
+        match (found, next) {
+            (true, _) => Seek::Found,
+            (false, Some(value)) => Seek::Next(value),
+            (false, None) => Seek::Exhausted,
+        }
+    }
+
+    /// The leapfrog step on the graph: whether `pattern` matches, its graph bound; if not,
+    /// the next graph among the matches with every other bound position as in `pattern`.
+    /// Read in an order whose bound prefix ends with the graph: graph-first where the graph
+    /// alone is bound, subject-predicate-object-graph where every position is; any other
+    /// pattern is answered as found or missing. The range runs from the pattern's key
+    /// through the last graph, widened in the plan's order before a layout reads it, so it
+    /// keeps whole-graph ends ([`AccessPlan`]). Joins step on subject, predicate and
+    /// object ([`Self::seek`]); this step is off their path.
+    pub fn seek_graph(&mut self, pattern: &QuadPattern) -> Seek {
+        let normalised;
+        let pattern = match self.canonical {
+            true => {
+                normalised = self.snapshot.read_pattern(self.model, pattern).into_owned();
+                &normalised
+            }
+            false => pattern,
+        };
+        let plan = match self.unseekable(pattern) {
+            true => None,
+            false => graph_seek_plan(pattern),
+        };
+        let Some(plan) = plan else {
+            return match self.exists(pattern) {
+                true => Seek::Found,
+                false => Seek::Missing,
+            };
+        };
+        let graph = |permutation: Permutation| {
+            permutation
+                .order()
+                .iter()
+                .position(|&c| c == 3)
+                .expect("the graph has a key position")
+        };
+        let mut reach = plan;
+        reach.high[graph(plan.permutation)..].fill(u64::MAX);
+        let (mut found, mut next) = (false, None::<u64>);
+        for (k, stack) in Stack::ALL.into_iter().enumerate() {
+            if !self.model.includes(stack) {
+                continue;
+            }
+            let index = self.data.stack(stack);
+            let layout = index.layout();
+            let (Some(adapted), Some(reach)) = (layout.adapt(&plan), layout.adapt(&reach)) else {
+                continue;
+            };
+            debug_assert_eq!(adapted.permutation, reach.permutation, "one order read");
+            let cursor = cursor(&mut self.stacks[k], index, reach.permutation);
+            let Some(key) = cursor.first(&reach.low, &reach.high, &mut self.stats) else {
+                continue;
+            };
+            if key <= adapted.high {
+                found = true;
+            } else {
+                let value = key[graph(reach.permutation)];
+                next = Some(next.map_or(value, |n| n.min(value)));
+            }
+        }
         match (found, next) {
             (true, _) => Seek::Found,
             (false, Some(value)) => Seek::Next(value),
@@ -318,9 +427,19 @@ impl<'a> ProbeCursor<'a> {
 
     /// Reads the cursors can't answer: equality expanded, or the named graphs only.
     fn unseekable(&mut self, pattern: &QuadPattern) -> bool {
-        let unseekable = pattern.graph == GraphSelector::AnyNamed
-            || self.snapshot.expanding(self.model, pattern).is_some();
-        if unseekable {
+        self.unseekable_read(pattern).is_some()
+    }
+
+    /// [`Self::unseekable`], with which of the two the read is.
+    fn unseekable_read(&mut self, pattern: &QuadPattern) -> Option<Unseekable> {
+        let unseekable = match pattern.graph == GraphSelector::AnyNamed {
+            true => Some(Unseekable::Named),
+            false => self
+                .snapshot
+                .expanding(self.model, pattern)
+                .map(|_| Unseekable::Expanding),
+        };
+        if unseekable.is_some() {
             self.stats.seeks += 1;
             self.stats.root_searches += 1;
         }
@@ -368,6 +487,21 @@ fn cursor<'a, 'c>(
         *slot = Some(StackCursor::new(index, permutation));
     }
     slot.as_mut().expect("set above")
+}
+
+/// The plan of a leapfrog step on the graph of `pattern` ([`ProbeCursor::seek_graph`]),
+/// where an order's bound prefix ends with the graph: GSPO for a pattern binding the graph
+/// alone, SPOG for one binding every position.
+fn graph_seek_plan(pattern: &QuadPattern) -> Option<AccessPlan> {
+    let GraphSelector::Exact(_) = pattern.graph else {
+        return None;
+    };
+    let permutation = match [pattern.subject, pattern.predicate, pattern.object] {
+        [None, None, None] => Permutation::Gspo,
+        [Some(_), Some(_), Some(_)] => Permutation::Spog,
+        _ => return None,
+    };
+    AccessPlan::in_permutation(pattern, permutation)
 }
 
 /// An access plan for `pattern` in an order whose bound prefix ends with `component`

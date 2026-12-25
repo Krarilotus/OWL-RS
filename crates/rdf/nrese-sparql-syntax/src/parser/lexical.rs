@@ -1,10 +1,14 @@
 //! The terminals of the grammar (SPARQL 1.1 §19.8, with the SPARQL 1.2 additions): IRIs,
 //! prefixed names, variables, blank nodes, strings, numbers, language tags.
 
+use std::borrow::Cow;
+
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{BaseDirection, BlankNode, Iri, Literal, NamedNode, Variable};
 
 use super::{ParseResult, Parser};
+use crate::term::REFUSED_TERM_BYTES;
+use crate::writer::excerpt;
 
 impl<'a> Parser<'a> {
     /// `PathMod`, with longest-token precedence over its single-byte terminals.
@@ -54,7 +58,7 @@ impl<'a> Parser<'a> {
     }
 
     /// The content of an `IRIREF`, escapes decoded, not yet resolved.
-    pub(super) fn iriref_text(&mut self) -> ParseResult<String> {
+    fn iriref_text(&mut self) -> ParseResult<Cow<'a, str>> {
         self.ws();
         let start = self.pos;
         if self.byte_at(start) != Some(b'<') {
@@ -69,9 +73,12 @@ impl<'a> Parser<'a> {
             };
             match b {
                 b'>' => {
-                    out.push_str(&self.text[run..i]);
                     self.pos = i + 1;
-                    return Ok(out);
+                    if out.is_empty() {
+                        return Ok(Cow::Borrowed(&self.text[run..i]));
+                    }
+                    out.push_str(&self.text[run..i]);
+                    return Ok(Cow::Owned(out));
                 }
                 b'\\' => {
                     out.push_str(&self.text[run..i]);
@@ -91,26 +98,36 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// An `IRIREF`, resolved against the base IRI.
+    /// An `IRIREF`: kept as written when it has a scheme, otherwise resolved against the
+    /// base IRI.
     pub(super) fn iriref(&mut self) -> ParseResult<NamedNode> {
         let start = self.peek_offset();
         let text = self.iriref_text()?;
-        self.resolve(&text, start)
+        self.resolve(text, start)
     }
 
-    pub(super) fn resolve(&self, iri: &str, at: usize) -> ParseResult<NamedNode> {
-        let resolved = match &self.base {
-            Some(base) => base.resolve(iri),
-            None => Iri::parse(iri.to_owned()),
+    /// Resolves `iri` (SPARQL 1.1 §4.1.1): an IRI with a scheme is kept as written; a
+    /// reference without a scheme is resolved against the base IRI in scope (RFC 3986 §5.2).
+    fn resolve(&self, iri: Cow<'_, str>, at: usize) -> ParseResult<NamedNode> {
+        let error = match &self.base {
+            Some(base) if !has_scheme(&iri) => {
+                self.charge(base.as_str().len() + iri.len())?;
+                match base.resolve(&iri) {
+                    Ok(node) => return Ok(NamedNode::new_from_iri(node)),
+                    Err(error) => error,
+                }
+            }
+            _ => match Iri::parse(iri.as_ref()) {
+                Ok(_) => return Ok(NamedNode::new_unchecked(iri.into_owned())),
+                Err(error) => error,
+            },
         };
-        match resolved {
-            Ok(iri) => Ok(NamedNode::new_from_iri(iri)),
-            Err(error) if self.base.is_none() => Err(self.error_at(
-                at,
-                format!("<{iri}> is not an absolute IRI and there is no base IRI: {error}"),
-            )),
-            Err(error) => Err(self.error_at(at, format!("an invalid IRI <{iri}>: {error}"))),
-        }
+        let message = if self.base.is_none() {
+            format!("<{iri}> is not an absolute IRI and there is no base IRI: {error}")
+        } else {
+            format!("an invalid IRI <{iri}>: {error}")
+        };
+        Err(self.error_at(at, message))
     }
 
     /// Whether an `IRIREF` token starts at `at` (the longest-token rule: `<a>` is an IRI
@@ -195,34 +212,45 @@ impl<'a> Parser<'a> {
         Ok(&self.text[start..i])
     }
 
-    /// `PNAME_LN` or `PNAME_NS` as an IRI.
+    /// `PNAME_LN` or `PNAME_NS` as an IRI: its namespace looked up once, and its bytes charged
+    /// before anything of the name is copied, then one buffer of their exact length.
     fn prefixed_name(&mut self) -> ParseResult<NamedNode> {
         let start = self.peek_offset();
         let prefix = self.pname_ns()?;
         let Some(namespace) = self.prefixes.get(prefix) else {
             return Err(self.error_at(start, format!("the prefix '{prefix}:' is not declared")));
         };
-        let extendable = namespace.extendable;
-        let namespace_len = namespace.iri.len();
-        let mut iri = namespace.iri.clone();
-        self.pn_local(&mut iri)?;
-        let plain = iri.as_bytes()[namespace_len..]
+        let local = self.pn_local()?;
+        self.pos = local.end;
+        self.charge(namespace.iri.len() + local.len)?;
+        let mut iri = String::with_capacity(namespace.iri.len() + local.len);
+        iri.push_str(&namespace.iri);
+        let text = &self.text[local.start..local.end];
+        match local.escaped {
+            false => iri.push_str(text),
+            true => unescape_local(text, &mut iri),
+        }
+        let plain = iri.as_bytes()[namespace.iri.len()..]
             .iter()
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
-        if extendable && plain {
+        if namespace.extendable && plain {
             return Ok(NamedNode::new_unchecked(iri));
         }
         NamedNode::new(iri)
             .map_err(|e| self.error_at(start, format!("the prefixed name is no IRI: {e}")))
     }
 
-    /// `PN_LOCAL`, appended to `out` with its `\` escapes removed (percent escapes stay).
-    fn pn_local(&mut self, out: &mut String) -> ParseResult<()> {
-        let mut i = self.pos;
+    /// `PN_LOCAL` at the position: where its text is, and its length with its `\` escapes
+    /// removed (percent escapes stay). Nothing is copied ([`unescape_local`] does, after the
+    /// charge).
+    fn pn_local(&self) -> ParseResult<Local> {
+        let start = self.pos;
+        let mut i = start;
         let mut first = true;
-        // Where the name ends if what follows the last accepted character are dots.
-        let mut end = i;
-        let mut accepted_len = out.len();
+        let mut escaped = false;
+        // Where the name ends if what follows the last accepted character are dots, and its
+        // length there.
+        let (mut end, mut len, mut accepted_len) = (i, 0, 0);
         while let Some(c) = self.char_at(i) {
             match c {
                 '%' => {
@@ -230,36 +258,40 @@ impl<'a> Parser<'a> {
                     if !hex.is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
                         return Err(self.error_at(i, "'%' must be followed by two hex digits"));
                     }
-                    out.push_str(&self.text[i..i + 3]);
+                    len += 3;
                     i += 3;
                 }
                 '\\' => {
                     let Some(e) = self.char_at(i + 1).filter(|&e| is_local_escape(e)) else {
                         return Err(self.error_at(i, "an invalid escape in a local name"));
                     };
-                    out.push(e);
+                    escaped = true;
+                    len += e.len_utf8();
                     i += 2;
                 }
                 '.' if !first => {
-                    out.push('.');
+                    len += 1;
                     i += 1;
                     continue; // a dot only counts if a name character follows
                 }
                 c if (first && (is_pn_chars_u(c) || c == ':' || c.is_ascii_digit()))
                     || (!first && (is_pn_chars(c) || c == ':')) =>
                 {
-                    out.push(c);
+                    len += c.len_utf8();
                     i += c.len_utf8();
                 }
                 _ => break,
             }
             first = false;
             end = i;
-            accepted_len = out.len();
+            accepted_len = len;
         }
-        out.truncate(accepted_len);
-        self.pos = end;
-        Ok(())
+        Ok(Local {
+            start,
+            end,
+            len: accepted_len,
+            escaped,
+        })
     }
 
     fn char_at(&self, offset: usize) -> Option<char> {
@@ -323,7 +355,7 @@ impl<'a> Parser<'a> {
                 let save = self.pos;
                 self.pos += 1;
                 if self.eat("]") {
-                    return Ok(Some(self.fresh_blank_node()));
+                    return Ok(Some(self.fresh_blank_node()?));
                 }
                 self.pos = save;
                 return Ok(None);
@@ -355,9 +387,10 @@ impl<'a> Parser<'a> {
         self.pos = end;
         self.note_name(label);
         if self.used_blank_nodes.contains(label) {
+            let label = excerpt(REFUSED_TERM_BYTES, |f| write!(f, "_:{label}"));
             return Err(self.error_at(
                 at,
-                format!("the blank node _:{label} is already used in another group"),
+                format!("the blank node {label} is already used in another group"),
             ));
         }
         self.current_blank_nodes.insert(label.to_owned());
@@ -643,4 +676,33 @@ fn is_local_escape(c: char) -> bool {
             | '@'
             | '%'
     )
+}
+
+/// A `PN_LOCAL` in the text ([`Parser::pn_local`]): its bytes, its length once its `\` escapes
+/// are removed, and whether it has any.
+struct Local {
+    start: usize,
+    end: usize,
+    len: usize,
+    escaped: bool,
+}
+
+/// `text`, a `PN_LOCAL` [`Parser::pn_local`] read, appended to `out` with its `\` escapes
+/// removed (percent escapes stay).
+fn unescape_local(text: &str, out: &mut String) {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+}
+
+/// Whether `iri` begins with a scheme followed by `:` (RFC 3986 §3.1, §4.1).
+fn has_scheme(iri: &str) -> bool {
+    let mut bytes = iri.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.find(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+            == Some(b':')
 }

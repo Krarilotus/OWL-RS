@@ -32,13 +32,13 @@ its manual.
 | What | Where |
 |---|---|
 | Build, test, format, land: the gate's tiers | `scripts/check.sh commit\|push\|windows\|all`, [CONTRIBUTING.md](../CONTRIBUTING.md#checks), and the hooks in `.githooks/` |
-| Builds and tests on other machines | fleet jobs, which the push hook and `scripts/check.sh windows` submit ([CONTRIBUTING.md](../CONTRIBUTING.md#building-and-measuring)), through `scripts/lib/fleet-job.sh` and `scripts/lib/gate-job.sh` |
+| Builds and tests on other machines | fleet jobs, which the push hook and `scripts/check.sh windows` submit ([CONTRIBUTING.md](../CONTRIBUTING.md#what-runs-only-on-the-projects-machines)), through `scripts/lib/fleet-job.sh` and `scripts/lib/gate-job.sh` |
 | The release gate | `scripts/release-gate.sh` (its header), the checklist §4 in [plan/2026-10-05-v2-merge-checklist.md](plan/2026-10-05-v2-merge-checklist.md), and the approved trade-offs and exceptions in `benches/release-tradeoffs.toml` |
 | Benchmarks: cases, workloads, systems, results | [benches/README.md](../benches/README.md), with the cases in `benches/cases/`, the catalogue [benches/CATALOG.md](../benches/CATALOG.md), the generated [STATUS](../benches/STATUS.md) and [STANDINGS](../benches/STANDINGS.md), and the runner `benches/suite/suite.py` |
 | Timing a change against its base, or bisecting a slowdown (one family per candidate commit) | `benches/suite/abba.py` on the fleet, [benches/abba/README.md](../benches/abba/README.md), and the rules in [benches/PROTOCOL.md](../benches/PROTOCOL.md) |
 | Proving HTTP behaviour on a real server | [scripts/verify/README.md](../scripts/verify/README.md), with [which scenario to run](../scripts/verify/README.md#choose-a-scenario) |
 | W3C and other conformance suites | `scripts/fetch-w3c-tests.sh`, and each suite's runner and expected failures in its crate's `tests/` |
-| Fuzzing, seed sweeps, Miri | [fuzz/README.md](../fuzz/README.md) and `scripts/fuzz-campaign.sh`, `scripts/seed-sweep.py` with `benches/seed-sweeps.toml`, and `scripts/miri.sh` |
+| Fuzzing, seed sweeps, Miri | [fuzz/README.md](../fuzz/README.md) and `scripts/fuzz-campaign.sh`, `scripts/seed-sweep.py`, both reading `scripts/lib/fuzz-targets.txt` through its one parser, `scripts/lib/target_list.py` (the sweep's `--targets` takes that list format, no longer TOML; each reader assumes a checkout nothing else edits and an output directory of its own), and `scripts/miri.sh` |
 | Checked files and lints | `scripts/check-locks.sh` (Cargo lock files current), `scripts/check-names.sh` (Docker names), `scripts/check-doc-paths.py` (paths the docs name exist) |
 | Client compatibility | [tests/compat/README.md](../tests/compat/README.md) |
 | Plan and state | [ROADMAP.md](ROADMAP.md), [STATUS.md](STATUS.md), the merge checklist above |
@@ -67,7 +67,8 @@ its manual.
 [config-reference.md](ops/config-reference.md) every setting and
 [http-api.md](ops/http-api.md) every endpoint, and there are
 [replication.md](ops/replication.md) and [backups.md](ops/backups.md).
-The integration with [ResearchSpace](integration/researchspace.md) has its own page.
+The integration with [ResearchSpace](integration/researchspace.md) has its own page, and so do
+[RDF4J and GraphDB clients](integration/rdf4j-and-graphdb-clients.md).
 To contribute, there are [CONTRIBUTING.md](../CONTRIBUTING.md), [AGENTS.md](../AGENTS.md) for
 agents and the [code rules](dev/code-structure-guidelines.md), and for the console the
 [frontend contract](dev/frontend-backend-contract.md) and [extending it](dev/frontend-extension-guide.md).

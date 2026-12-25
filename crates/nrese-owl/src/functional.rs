@@ -3,6 +3,8 @@
 //! one ontology compare equal by their text, whatever ids they interned), and whole
 //! documents that [`crate::read_functional`] reads back.
 
+use std::collections::HashMap;
+
 use crate::mapping::Ontology;
 use crate::model::{
     Axiom, Characteristic, ClassExpr, DataRange, EntityKind, ExprId, ObjProp, RangeId, Term,
@@ -86,6 +88,82 @@ struct Functional<'a> {
     name: &'a dyn Fn(Term) -> String,
 }
 
+/// A class expression or a data range, as [`Functional::print`] prints it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Part {
+    Class(ExprId),
+    Range(RangeId),
+}
+
+/// A part's text ([`Functional::shape`]): whole; up to its one operand; or up to its set of
+/// operands, which print in text order.
+enum Shape {
+    Text(String),
+    Unary(String, Part),
+    Set(&'static str, Vec<Part>),
+}
+
+/// Memoised structural keys for one ontology and term naming function.
+#[derive(Default)]
+pub struct FunctionalKeys(HashMap<Part, [u8; 32]>);
+
+impl FunctionalKeys {
+    /// Hash a class without expanding its subexpressions into repeated text. The caller
+    /// supplies the digest, and the same digest and term naming must be used for this memo.
+    pub fn class(
+        &mut self,
+        ontology: &Ontology,
+        id: ExprId,
+        name: &dyn Fn(Term) -> String,
+        digest: fn(&[u8]) -> [u8; 32],
+        stop: &dyn Fn() -> bool,
+    ) -> Option<[u8; 32]> {
+        enum Task {
+            Visit(Part),
+            Finish(Part, Shape),
+        }
+        let functional = Functional { ontology, name };
+        let root = Part::Class(id);
+        let mut work = vec![Task::Visit(root)];
+        while let Some(task) = work.pop() {
+            if stop() {
+                return None;
+            }
+            match task {
+                Task::Visit(part) if self.0.contains_key(&part) => {}
+                Task::Visit(part) => {
+                    let shape = functional.key_shape(part);
+                    let children = match &shape {
+                        Shape::Text(_) => Vec::new(),
+                        Shape::Unary(_, child) => vec![Task::Visit(*child)],
+                        Shape::Set(_, parts) => parts.iter().copied().map(Task::Visit).collect(),
+                    };
+                    work.push(Task::Finish(part, shape));
+                    work.extend(children);
+                }
+                Task::Finish(part, shape) => {
+                    let (tag, text, children) = match shape {
+                        Shape::Text(text) => (0, text, Vec::new()),
+                        Shape::Unary(text, child) => (1, text, vec![self.0[&child]]),
+                        Shape::Set(text, parts) => {
+                            let mut keys: Vec<_> = parts.iter().map(|part| self.0[part]).collect();
+                            keys.sort_unstable();
+                            (2, text.to_owned(), keys)
+                        }
+                    };
+                    let mut bytes = Vec::with_capacity(9 + text.len() + 32 * children.len());
+                    bytes.push(tag);
+                    bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
+                    bytes.extend_from_slice(text.as_bytes());
+                    bytes.extend(children.into_iter().flatten());
+                    self.0.insert(part, digest(&bytes));
+                }
+            }
+        }
+        self.0.get(&root).copied()
+    }
+}
+
 impl Functional<'_> {
     fn n(&self, term: Term) -> String {
         (self.name)(term)
@@ -97,6 +175,36 @@ impl Functional<'_> {
             .map(|&t| self.n(t))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    fn key_shape(&self, part: Part) -> Shape {
+        let sorted = |terms: &[Term]| {
+            let mut names: Vec<_> = terms.iter().map(|&term| self.n(term)).collect();
+            names.sort_unstable();
+            names.join(" ")
+        };
+        match part {
+            Part::Class(id) => match self.ontology.class(id) {
+                ClassExpr::OneOf(terms) => Shape::Text(format!("ObjectOneOf({})", sorted(terms))),
+                _ => self.shape(part),
+            },
+            Part::Range(id) => match self.ontology.range(id) {
+                DataRange::OneOf(terms) => Shape::Text(format!("DataOneOf({})", sorted(terms))),
+                DataRange::Restriction(datatype, facets) => {
+                    let mut pairs: Vec<_> = facets
+                        .iter()
+                        .map(|&(facet, value)| format!("{} {}", self.n(facet), self.n(value)))
+                        .collect();
+                    pairs.sort_unstable();
+                    Shape::Text(format!(
+                        "DatatypeRestriction({} {})",
+                        self.n(*datatype),
+                        pairs.join(" ")
+                    ))
+                }
+                _ => self.shape(part),
+            },
+        }
     }
 
     fn p(&self, property: ObjProp) -> String {
@@ -115,42 +223,7 @@ impl Functional<'_> {
     }
 
     fn c(&self, id: ExprId) -> String {
-        match self.ontology.class(id) {
-            ClassExpr::Class(t) => self.n(*t),
-            ClassExpr::Thing => "owl:Thing".to_owned(),
-            ClassExpr::Nothing => "owl:Nothing".to_owned(),
-            ClassExpr::And(xs) => format!("ObjectIntersectionOf({})", self.cs(xs)),
-            ClassExpr::Or(xs) => format!("ObjectUnionOf({})", self.cs(xs)),
-            ClassExpr::Not(x) => format!("ObjectComplementOf({})", self.c(*x)),
-            ClassExpr::OneOf(xs) => format!("ObjectOneOf({})", self.terms(xs)),
-            ClassExpr::Some(p, x) => format!("ObjectSomeValuesFrom({} {})", self.p(*p), self.c(*x)),
-            ClassExpr::All(p, x) => format!("ObjectAllValuesFrom({} {})", self.p(*p), self.c(*x)),
-            ClassExpr::HasValue(p, a) => format!("ObjectHasValue({} {})", self.p(*p), self.n(*a)),
-            ClassExpr::HasSelf(p) => format!("ObjectHasSelf({})", self.p(*p)),
-            ClassExpr::Min(n, p, x) => {
-                format!("ObjectMinCardinality({n} {} {})", self.p(*p), self.c(*x))
-            }
-            ClassExpr::Max(n, p, x) => {
-                format!("ObjectMaxCardinality({n} {} {})", self.p(*p), self.c(*x))
-            }
-            ClassExpr::Exact(n, p, x) => {
-                format!("ObjectExactCardinality({n} {} {})", self.p(*p), self.c(*x))
-            }
-            ClassExpr::DataSome(p, r) => {
-                format!("DataSomeValuesFrom({} {})", self.n(*p), self.r(*r))
-            }
-            ClassExpr::DataAll(p, r) => format!("DataAllValuesFrom({} {})", self.n(*p), self.r(*r)),
-            ClassExpr::DataHasValue(p, v) => format!("DataHasValue({} {})", self.n(*p), self.n(*v)),
-            ClassExpr::DataMin(n, p, r) => {
-                format!("DataMinCardinality({n} {} {})", self.n(*p), self.r(*r))
-            }
-            ClassExpr::DataMax(n, p, r) => {
-                format!("DataMaxCardinality({n} {} {})", self.n(*p), self.r(*r))
-            }
-            ClassExpr::DataExact(n, p, r) => {
-                format!("DataExactCardinality({n} {} {})", self.n(*p), self.r(*r))
-            }
-        }
+        self.print(Part::Class(id))
     }
 
     /// Operands in a stable order: by their text (ids differ between readings).
@@ -161,14 +234,121 @@ impl Functional<'_> {
     }
 
     fn r(&self, id: RangeId) -> String {
+        self.print(Part::Range(id))
+    }
+
+    /// `part` printed with a stack of its own (the nesting depth is no call depth): a single
+    /// operand straight into its parent's text, each operand of a set into a text of its
+    /// own, the set's in text order once all are printed ([`Self::cs`]).
+    fn print(&self, part: Part) -> String {
+        enum Task {
+            Print(Part),
+            Text(&'static str),
+            Member(Part),
+            Join(usize),
+        }
+        let mut texts = vec![String::new()];
+        let mut tasks = vec![Task::Print(part)];
+        while let Some(task) = tasks.pop() {
+            let text = texts.last_mut().expect("a text to print into");
+            match task {
+                Task::Print(part) => match self.shape(part) {
+                    Shape::Text(t) => text.push_str(&t),
+                    Shape::Unary(before, operand) => {
+                        text.push_str(&before);
+                        tasks.extend([Task::Text(")"), Task::Print(operand)]);
+                    }
+                    Shape::Set(before, operands) => {
+                        text.push_str(before);
+                        tasks.extend([Task::Text(")"), Task::Join(operands.len())]);
+                        tasks.extend(operands.into_iter().rev().map(Task::Member));
+                    }
+                },
+                Task::Text(t) => text.push_str(t),
+                Task::Member(part) => {
+                    texts.push(String::new());
+                    tasks.push(Task::Print(part));
+                }
+                Task::Join(n) => {
+                    let mut members = texts.split_off(texts.len() - n);
+                    members.sort();
+                    let text = texts.last_mut().expect("the set's text");
+                    text.push_str(&members.join(" "));
+                }
+            }
+        }
+        texts.pop().expect("the printed text")
+    }
+
+    /// How `part` prints: whole, or up to its class or range operands, each closed by `)`.
+    fn shape(&self, part: Part) -> Shape {
+        let (c, r) = (Part::Class, Part::Range);
+        let id = match part {
+            Part::Class(id) => id,
+            Part::Range(id) => return self.range_shape(id),
+        };
+        match self.ontology.class(id) {
+            ClassExpr::Class(t) => Shape::Text(self.n(*t)),
+            ClassExpr::Thing => Shape::Text("owl:Thing".to_owned()),
+            ClassExpr::Nothing => Shape::Text("owl:Nothing".to_owned()),
+            ClassExpr::And(xs) => {
+                Shape::Set("ObjectIntersectionOf(", xs.iter().map(|&x| c(x)).collect())
+            }
+            ClassExpr::Or(xs) => Shape::Set("ObjectUnionOf(", xs.iter().map(|&x| c(x)).collect()),
+            ClassExpr::Not(x) => Shape::Unary("ObjectComplementOf(".to_owned(), c(*x)),
+            ClassExpr::OneOf(xs) => Shape::Text(format!("ObjectOneOf({})", self.terms(xs))),
+            ClassExpr::Some(p, x) => {
+                Shape::Unary(format!("ObjectSomeValuesFrom({} ", self.p(*p)), c(*x))
+            }
+            ClassExpr::All(p, x) => {
+                Shape::Unary(format!("ObjectAllValuesFrom({} ", self.p(*p)), c(*x))
+            }
+            ClassExpr::HasValue(p, a) => {
+                Shape::Text(format!("ObjectHasValue({} {})", self.p(*p), self.n(*a)))
+            }
+            ClassExpr::HasSelf(p) => Shape::Text(format!("ObjectHasSelf({})", self.p(*p))),
+            ClassExpr::Min(n, p, x) => {
+                Shape::Unary(format!("ObjectMinCardinality({n} {} ", self.p(*p)), c(*x))
+            }
+            ClassExpr::Max(n, p, x) => {
+                Shape::Unary(format!("ObjectMaxCardinality({n} {} ", self.p(*p)), c(*x))
+            }
+            ClassExpr::Exact(n, p, x) => {
+                Shape::Unary(format!("ObjectExactCardinality({n} {} ", self.p(*p)), c(*x))
+            }
+            ClassExpr::DataSome(p, x) => {
+                Shape::Unary(format!("DataSomeValuesFrom({} ", self.n(*p)), r(*x))
+            }
+            ClassExpr::DataAll(p, x) => {
+                Shape::Unary(format!("DataAllValuesFrom({} ", self.n(*p)), r(*x))
+            }
+            ClassExpr::DataHasValue(p, v) => {
+                Shape::Text(format!("DataHasValue({} {})", self.n(*p), self.n(*v)))
+            }
+            ClassExpr::DataMin(n, p, x) => {
+                Shape::Unary(format!("DataMinCardinality({n} {} ", self.n(*p)), r(*x))
+            }
+            ClassExpr::DataMax(n, p, x) => {
+                Shape::Unary(format!("DataMaxCardinality({n} {} ", self.n(*p)), r(*x))
+            }
+            ClassExpr::DataExact(n, p, x) => {
+                Shape::Unary(format!("DataExactCardinality({n} {} ", self.n(*p)), r(*x))
+            }
+        }
+    }
+
+    fn range_shape(&self, id: RangeId) -> Shape {
+        let r = Part::Range;
         match self.ontology.range(id) {
-            DataRange::Literal => "rdfs:Literal".to_owned(),
-            DataRange::Datatype(t) => self.n(*t),
-            DataRange::And(xs) => format!("DataIntersectionOf({})", self.rs(xs)),
-            DataRange::Or(xs) => format!("DataUnionOf({})", self.rs(xs)),
-            DataRange::Not(x) => format!("DataComplementOf({})", self.r(*x)),
-            DataRange::OneOf(xs) => format!("DataOneOf({})", self.terms(xs)),
-            DataRange::Restriction(d, facets) => format!(
+            DataRange::Literal => Shape::Text("rdfs:Literal".to_owned()),
+            DataRange::Datatype(t) => Shape::Text(self.n(*t)),
+            DataRange::And(xs) => {
+                Shape::Set("DataIntersectionOf(", xs.iter().map(|&x| r(x)).collect())
+            }
+            DataRange::Or(xs) => Shape::Set("DataUnionOf(", xs.iter().map(|&x| r(x)).collect()),
+            DataRange::Not(x) => Shape::Unary("DataComplementOf(".to_owned(), r(*x)),
+            DataRange::OneOf(xs) => Shape::Text(format!("DataOneOf({})", self.terms(xs))),
+            DataRange::Restriction(d, facets) => Shape::Text(format!(
                 "DatatypeRestriction({} {})",
                 self.n(*d),
                 facets
@@ -176,14 +356,8 @@ impl Functional<'_> {
                     .map(|&(f, v)| format!("{} {}", self.n(f), self.n(v)))
                     .collect::<Vec<_>>()
                     .join(" ")
-            ),
+            )),
         }
-    }
-
-    fn rs(&self, xs: &[RangeId]) -> String {
-        let mut parts: Vec<String> = xs.iter().map(|&x| self.r(x)).collect();
-        parts.sort();
-        parts.join(" ")
     }
 
     fn rule(&self, rule: &crate::rules::Rule) -> String {

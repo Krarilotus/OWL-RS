@@ -19,6 +19,8 @@ mod env_values;
 mod file_config;
 #[cfg(test)]
 mod percent_budget_tests;
+#[cfg(test)]
+mod pinning_tests;
 mod policy_env;
 mod reasoner_env;
 mod replication_env;
@@ -60,7 +62,7 @@ impl ServerConfig {
         let limit = self.store.process_memory_bytes.resolve().map_err(|error| {
             anyhow::anyhow!(
                 "budgets.process_memory ({}) can't be installed: {error}",
-                names::PROCESS_MEMORY_BYTES
+                settings::PROCESS_MEMORY_BYTES.env
             )
         })?;
         nrese_exec::memory::set_process_limit(limit);
@@ -150,6 +152,7 @@ impl ServerConfig {
                 },
             ),
             ("shacl.shapes_graph", store.shapes_graph.clone()),
+            ("gates.undecided", store.gates_undecided.as_str().to_owned()),
             ("shacl.gate", format!("{:?}", store.shacl_gate)),
             ("reasoner.mode", self.reasoner.mode().as_str().to_owned()),
             (
@@ -172,11 +175,16 @@ impl ServerConfig {
                 "reasoner.ql_rewriting",
                 store.ql_rewriting.name().to_owned(),
             ),
+            ("reasoner.ql_hub_degree", store.ql_hub_degree.to_string()),
             ("reasoner.support_sets", store.support_sets.to_string()),
             (
+                "rdf.max_triple_term_depth",
+                store.max_triple_term_depth.to_string(),
+            ),
+            (
                 "reasoner.semantics",
-                nrese_reasoner::ReasonerService::new(self.reasoner.clone())
-                    .semantics()
+                store
+                    .reasoning_semantics(&self.reasoner)
                     .unwrap_or_else(|| "(none)".to_owned()),
             ),
             ("policy.auth.mode", self.policy.auth.mode_name().to_owned()),
@@ -188,6 +196,10 @@ impl ServerConfig {
             (
                 "budgets.bulk_load_memory",
                 size(store.bulk_load_memory_bytes as usize),
+            ),
+            (
+                "budgets.compaction_memory",
+                size(store.compaction_memory_bytes as usize),
             ),
             ("budgets.query_timeout", format!("{:?}", timeouts.query)),
             ("budgets.update_timeout", format!("{:?}", timeouts.update)),
@@ -265,21 +277,19 @@ impl ServerConfig {
     }
 
     fn from_source(source: &dyn ConfigSource) -> Result<Self> {
-        let bind_address_raw = source
-            .get(names::BIND_ADDR)
-            .unwrap_or_else(|| "127.0.0.1:8080".to_owned());
+        let bind_address_raw = settings::BIND_ADDR.read_text(source);
         let bind_address = bind_address_raw
             .parse()
             .context("failed to parse bind address")?;
-        let deployment_posture =
-            parse_deployment_posture(source.get(names::DEPLOYMENT_POSTURE).as_deref())?;
+        let deployment_posture = parse_deployment_posture(source)?;
         // Resolve all memory shares against one reading of the process's capacity.
         let machine = units::machine_memory_bytes();
-        let store = parse_store_config(source, machine)?;
+        let mut store = parse_store_config(source, machine)?;
         let reasoner = parse_reasoner_config(source)?;
         let policy = parse_policy_config(source, machine)?;
         let ai = parse_ai_config(source)?;
         let replication = replication_env::parse_replication_config(source)?;
+        store.replica = replication.mode == crate::replication::ReplicationMode::Replica;
         if replication.mode != crate::replication::ReplicationMode::Off
             && store.mode != nrese_store::StoreMode::OnDisk
         {
@@ -291,8 +301,8 @@ impl ServerConfig {
 
         Ok(Self {
             bind_address,
-            public_url: source
-                .get(names::PUBLIC_URL)
+            public_url: settings::PUBLIC_URL
+                .raw(source)
                 .map(parse_public_url)
                 .transpose()?,
             deployment_posture,
@@ -321,29 +331,37 @@ fn parse_public_url(value: String) -> Result<String> {
     Ok(url.to_string())
 }
 
-fn parse_deployment_posture(input: Option<&str>) -> Result<DeploymentPosture> {
-    let Some(raw) = input.map(str::trim).filter(|value| !value.is_empty()) else {
+fn parse_deployment_posture(source: &dyn ConfigSource) -> Result<DeploymentPosture> {
+    if settings::DEPLOYMENT_POSTURE
+        .raw(source)
+        .is_none_or(|value| value.trim().is_empty())
+    {
         return Ok(DeploymentPosture::OpenWorkbench);
-    };
-
-    match raw.to_ascii_lowercase().as_str() {
-        "open-workbench" | "open_workbench" | "development" | "dev" => {
-            Ok(DeploymentPosture::OpenWorkbench)
-        }
-        "read-only-demo" | "read_only_demo" | "readonlydemo" | "demo" => {
-            Ok(DeploymentPosture::ReadOnlyDemo)
-        }
-        "internal-authenticated" | "internal_authenticated" | "internal" => {
-            Ok(DeploymentPosture::InternalAuthenticated)
-        }
-        "replacement-grade" | "replacement_grade" | "replacement" => {
-            Ok(DeploymentPosture::ReplacementGrade)
-        }
-        unknown => anyhow::bail!(
-            "unsupported value '{unknown}' in {}",
-            names::DEPLOYMENT_POSTURE
-        ),
     }
+    settings::DEPLOYMENT_POSTURE.read_choice_with_aliases(
+        source,
+        &[
+            DeploymentPosture::OpenWorkbench,
+            DeploymentPosture::ReadOnlyDemo,
+            DeploymentPosture::InternalAuthenticated,
+            DeploymentPosture::ReplacementGrade,
+        ],
+        &[
+            ("open_workbench", DeploymentPosture::OpenWorkbench),
+            ("development", DeploymentPosture::OpenWorkbench),
+            ("dev", DeploymentPosture::OpenWorkbench),
+            ("read_only_demo", DeploymentPosture::ReadOnlyDemo),
+            ("readonlydemo", DeploymentPosture::ReadOnlyDemo),
+            ("demo", DeploymentPosture::ReadOnlyDemo),
+            (
+                "internal_authenticated",
+                DeploymentPosture::InternalAuthenticated,
+            ),
+            ("internal", DeploymentPosture::InternalAuthenticated),
+            ("replacement_grade", DeploymentPosture::ReplacementGrade),
+            ("replacement", DeploymentPosture::ReplacementGrade),
+        ],
+    )
 }
 
 fn resolve_config_path(
@@ -372,6 +390,27 @@ mod tests {
             source.insert(*key, *value);
         }
         source
+    }
+
+    /// Spec (docs/ops/http-api.md, docs/design/shacl.md, docs/ops/config-reference.md):
+    /// the SHACL refusal limit takes a count or an unlimited value from the file or env.
+    #[test]
+    fn shacl_refusal_limit_accepts_counts_zero_and_unlimited() {
+        for (value, toml_value, expected) in [
+            ("3", "3", Some(3)),
+            ("0", "0", None),
+            ("unlimited", "\"unlimited\"", None),
+        ] {
+            let document = format!("[shacl]\nreject_results = {toml_value}")
+                .parse::<toml::Table>()
+                .expect("setting");
+            let file = super::settings::from_file(&document).expect("recognised setting");
+            let environment = env(&[("NRESE_SHACL_REJECT_RESULTS", value)]);
+            for source in [&file, &environment] {
+                let config = ServerConfig::from_source(source).expect("server config");
+                assert_eq!(config.store.shacl_reject_results, expected, "{value}");
+            }
+        }
     }
 
     #[test]
@@ -428,8 +467,8 @@ mode = "none"
     #[test]
     fn env_overrides_file_values() {
         let environment = env(&[
-            (names::BIND_ADDR, "127.0.0.1:9898"),
-            (names::REASONING_MODE, "disabled"),
+            (super::settings::BIND_ADDR.env, "127.0.0.1:9898"),
+            (super::settings::REASONING_MODE.env, "disabled"),
         ]);
         let temp_dir = tempdir().expect("temp dir");
         let path = temp_dir.path().join("config.toml");
@@ -486,8 +525,11 @@ mode = "none"
     #[test]
     fn deployment_posture_rejects_unauthenticated_internal_mode() {
         let environment = env(&[
-            (names::DEPLOYMENT_POSTURE, "internal-authenticated"),
-            (names::AUTH_MODE, "none"),
+            (
+                super::settings::DEPLOYMENT_POSTURE.env,
+                "internal-authenticated",
+            ),
+            (super::settings::AUTH_MODE.env, "none"),
         ]);
 
         assert!(ServerConfig::from_source(&environment).is_err());

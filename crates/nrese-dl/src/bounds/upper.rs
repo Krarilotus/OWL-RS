@@ -38,6 +38,9 @@
 //! - **`owl:Thing`** is axiomatised as in §2.2, and binds head variables a clause's body
 //!   doesn't (`⊤ ⊑ C` becomes `Thing(x) → C(x)`).
 //!
+//! These hold of the clauses U1 compiles; a clause too wide for a rule, an axiom U1 doesn't
+//! support and an invented data value (below) are listed in [`Program::incomplete`].
+//!
 //! Where the clauses and PAGOdA's construction don't meet, the choice made:
 //! - The clauses leave role chains and transitivity to automata, which are exact only on
 //!   interpretations closed under the role inclusions. U1 adds the chains and
@@ -46,15 +49,16 @@
 //!   (more equalities: still an upper bound).
 //! - Data values have no theory here: what a range surely holds is the datatype theory's
 //!   evaluation (`datatypes::Ranges`). Head atoms over values (`DataIn`, data equality,
-//!   data at-most) are dropped: no body reads them, so no class, role or data property
-//!   atom is lost. A data existential derives its value if that is one literal, else a
-//!   Skolem constant. A contradiction among data values the evaluation doesn't rule out
+//!   data at-most) are dropped. A data existential derives its values if its range is an
+//!   enumeration, else a Skolem constant, which a dropped head (or a key) may fix to a
+//!   literal U1 then lacks: its axioms are listed in [`Program::incomplete`]. Without such a
+//!   constant, dropping those heads loses no named atom. A contradiction among data values the evaluation doesn't rule out
 //!   then derives no clash: such clauses are listed in [`Program::unchecked`], and a
 //!   clash-free U1 proves consistency only without them ([`Program::proves_consistency`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use nrese_owl::{Axiom, Characteristic, ClassExpr, Normalised, ObjProp, Ontology, Term};
+use nrese_owl::{Axiom, Characteristic, ClassExpr, NormalisedData, ObjProp, ReadView, Term};
 
 use super::program::{
     Approximations, Atom, Names, Origin, Program, Provenance, Rule, Signature, Slot,
@@ -89,9 +93,9 @@ impl Default for Options {
 }
 
 /// U1 for `ontology` and its clauses with the default [`Options`].
-pub fn compile(
-    ontology: &Ontology,
-    normalised: &Normalised,
+pub fn compile<A>(
+    ontology: &ReadView,
+    normalised: &NormalisedData<A>,
     iri: &mut dyn FnMut(&str) -> Term,
 ) -> Program {
     compile_with(ontology, normalised, Options::default(), iri)
@@ -100,12 +104,30 @@ pub fn compile(
 /// U1 for `ontology` and its clauses (`normalised` must be `ontology`'s). `iri` interns
 /// an IRI into the term ids the ontology was read with: the store's dictionary, or a
 /// test's table.
-pub fn compile_with(
-    ontology: &Ontology,
-    normalised: &Normalised,
+pub fn compile_with<A>(
+    ontology: &ReadView,
+    normalised: &NormalisedData<A>,
     options: Options,
     iri: &mut dyn FnMut(&str) -> Term,
 ) -> Program {
+    compile_within(
+        ontology,
+        normalised,
+        options,
+        iri,
+        &mut nrese_owl::Poll::unstopped(),
+    )
+    .expect("the poll never stops")
+}
+
+/// Compiles U1, polling while collecting its entity signature.
+pub fn compile_within<A>(
+    ontology: &ReadView,
+    normalised: &NormalisedData<A>,
+    options: Options,
+    iri: &mut dyn FnMut(&str) -> Term,
+    poll: &mut nrese_owl::Poll<'_>,
+) -> Result<Program, nrese_exec::Stop> {
     let names = Names {
         rdf_type: iri(&format!("{RDF}type")),
         same_as: iri(&format!("{OWL}sameAs")),
@@ -118,7 +140,7 @@ pub fn compile_with(
         projections: Vec::new(),
     };
     let named_individual = iri(&format!("{OWL}NamedIndividual"));
-    let mut ranges = Ranges::of_ranges(ontology, normalised);
+    let mut ranges = Ranges::of_ranges(&ontology.data, normalised);
     ranges.finish();
     let [top_object, top_data, bottom_object, bottom_data] = [
         "topObjectProperty",
@@ -128,7 +150,7 @@ pub fn compile_with(
     ]
     .map(|local| iri(&format!("{OWL}{local}")));
     let mut c = Compiler {
-        program: Program::new(names, Signature::of(ontology, normalised)),
+        program: Program::new(names, Signature::of(ontology, normalised, poll)?),
         normalised,
         iri,
         nominals: HashMap::new(),
@@ -138,7 +160,7 @@ pub fn compile_with(
         top_object,
         top_data,
     };
-    c.program.left_out = ontology.diagnostics.iter().any(|d| d.is_fatal());
+    c.program.left_out = (ontology.diagnostics.iter()).any(|d| d.denies_model() || d.joins_kinds());
     // Datatype definitions only refine data ranges, which `ranges` evaluates; keys are
     // rules here (`axiom`), which the clauses leave to the engines that apply them.
     c.program.incomplete = normalised
@@ -154,19 +176,19 @@ pub fn compile_with(
         c.axiom(index, axiom);
     }
     c.assertions(ontology);
-    c.thing(named_individual);
+    c.thing(named_individual, poll)?;
     c.bottom([bottom_object, bottom_data]);
     c.equality();
     c.compared_values();
     c.program.incomplete.sort_unstable();
     c.program.incomplete.dedup();
-    c.program
+    Ok(c.program)
 }
 
 /// The compiler's state: the program so far, the clauses' expressions, and the interner.
-pub(super) struct Compiler<'a> {
+pub(super) struct Compiler<'a, A> {
     pub(super) program: Program,
-    pub(super) normalised: &'a Normalised,
+    pub(super) normalised: &'a NormalisedData<A>,
     pub(super) iri: &'a mut dyn FnMut(&str) -> Term,
     /// The class `{a}` of each individual a rule body names.
     nominals: HashMap<Term, Term>,
@@ -182,7 +204,7 @@ pub(super) struct Compiler<'a> {
     pub(super) top_data: Term,
 }
 
-impl Compiler<'_> {
+impl<A> Compiler<'_, A> {
     /// The class `{a}`, with the fact `a ∈ {a}`. Rule bodies test it instead of naming
     /// `a`: an engine that does equality by representatives (the store's) rewrites facts
     /// to them, not the constants of rules, so a body naming `a` would miss a fact about
@@ -377,7 +399,7 @@ impl Compiler<'_> {
     }
 
     /// The ABox axioms whose meaning the input triples don't state in U1's vocabulary.
-    fn assertions(&mut self, ontology: &Ontology) {
+    fn assertions(&mut self, ontology: &ReadView) {
         let facts = &self.normalised.facts;
         let bottom = |source: usize| Provenance {
             origin: Origin::Assertion,
@@ -479,7 +501,11 @@ impl Compiler<'_> {
     /// property, the subject of a data property, and every declared individual; and one
     /// element of U1's own, since the domain is never empty (Direct Semantics, §2.2): a
     /// TBox alone (`⊤ ⊑ A`, `A ⊑ ⊥`) clashes at it.
-    fn thing(&mut self, named_individual: Term) {
+    fn thing(
+        &mut self,
+        named_individual: Term,
+        poll: &mut nrese_owl::Poll<'_>,
+    ) -> Result<(), nrese_exec::Stop> {
         let (x, y) = (Slot::Var(0), Slot::Var(1));
         let thing = self.program.names.thing;
         let provenance = Provenance {
@@ -490,7 +516,7 @@ impl Compiler<'_> {
         let domain = self.skolem(&u1("domain"));
         let fact = [domain, self.program.names.rdf_type, thing];
         self.program.facts.push((fact, provenance.clone()));
-        let sig = self.program.signature.clone();
+        let sig = std::mem::take(&mut self.program.signature);
         let classes = sig
             .classes
             .iter()
@@ -505,15 +531,19 @@ impl Compiler<'_> {
             self.push(format!("u1-thing-c{c}"), body, head, provenance.clone());
         }
         for &p in &sig.object_properties {
+            poll.tick(1)?;
             let body = vec![Atom([x, Slot::Const(p), y])];
             let head = vec![self.type_atom(x, thing), self.type_atom(y, thing)];
             self.push(format!("u1-thing-p{p}"), body, head, provenance.clone());
         }
         for &d in &sig.data_properties {
+            poll.tick(1)?;
             let body = vec![Atom([x, Slot::Const(d), y])];
             let head = vec![self.type_atom(x, thing)];
             self.push(format!("u1-thing-d{d}"), body, head, provenance.clone());
         }
+        self.program.signature = sig;
+        Ok(())
     }
 
     /// `owl:bottomObjectProperty` and `owl:bottomDataProperty` hold for no pair (Direct
@@ -522,7 +552,10 @@ impl Compiler<'_> {
         let sig = &self.program.signature;
         let named: Vec<Term> = properties
             .into_iter()
-            .filter(|p| sig.object_properties.contains(p) || sig.data_properties.contains(p))
+            .filter(|p| {
+                sig.object_properties.binary_search(p).is_ok()
+                    || sig.data_properties.binary_search(p).is_ok()
+            })
             .collect();
         for p in named {
             let (x, y) = (Slot::Var(0), Slot::Var(1));
@@ -618,12 +651,10 @@ impl Compiler<'_> {
         let unchecked = &mut self.program.unchecked;
         for &(clause, property) in &self.skolem_data {
             if read.contains(&property)
-                && let Err(at) = unchecked.binary_search_by_key(&clause, |&(c, _)| c)
+                && let Err(at) = unchecked.binary_search_by_key(&clause, |&(c, ..)| c)
             {
-                unchecked.insert(
-                    at,
-                    (clause, "a data existential's value a comparison reads"),
-                );
+                let why = "a data existential's value a comparison reads";
+                unchecked.insert(at, (clause, why, None));
             }
         }
     }

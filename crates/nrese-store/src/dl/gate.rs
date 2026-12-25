@@ -38,10 +38,17 @@ use crate::{RejectKind, StoreService};
 pub(crate) struct Gate {
     pub checked: Checked,
     pub reject: Option<crate::MutationReject>,
+    pub record_verdict: bool,
+    /// The certificate's witness if the gate searched, including an unfinished search.
+    pub ill_typed: Option<crate::service::IllTyped>,
+    /// Set when the consistency check itself (not an engine budget, deadline, `dl.consistency
+    /// = off`, or the ill-typed search) was cut short by the process-memory watch, leaving
+    /// the commit unjudged.
+    pub memory_stop: Option<crate::StoreError>,
 }
 
 /// Runs `check` with a [`Cancel`] that fires when `cancelled` does (a cancelled commit).
-pub(super) fn cancellable<T>(
+pub(crate) fn cancellable<T>(
     cancelled: &(dyn Fn() -> bool + Sync),
     check: impl FnOnce(Cancel) -> T,
 ) -> T {
@@ -75,6 +82,8 @@ pub(super) fn cancellable<T>(
         let finished = Done(&done);
         let checked = check(cancel);
         drop(finished);
+        #[cfg(test)]
+        crate::service::hooks::run(&crate::service::hooks::BEFORE_WATCHER_JOIN);
         let _ = watcher.join();
         checked
     })
@@ -110,10 +119,14 @@ fn budget_of(
     }
 }
 
+/// Why a proof with no clash still leaves consistency unknown when an ill-typed literal is held.
+pub(crate) const ILL_TYPED: &str =
+    "no clash is found, but the data hold an ill-typed literal, which OWL 2 doesn't admit";
+
 /// Checks the state `tx` would commit. Where U1 after the commit proves it consistent
-/// ([`super::bounds::Preparation`]), nothing more runs: the cost of the U1's change.
-/// Otherwise O(asserted statements) for reading the ontology (unless the preparation
-/// read it), plus the engine's work.
+/// ([`super::bounds::Preparation`]), the cost is U1's change and the ill-typed witness search.
+/// Otherwise O(asserted statements) for reading the stored ontology, plus the engine's work.
+#[cfg(test)]
 pub(crate) fn check_commit(
     store: &StoreService,
     tx: &Transaction<'_>,
@@ -123,7 +136,39 @@ pub(crate) fn check_commit(
     then: &Then<'_>,
     memory: &nrese_exec::Envelope,
 ) -> Gate {
+    let commit_memory = store.memory_stop();
+    check_commit_with_memory(
+        store,
+        tx,
+        cancelled,
+        &commit_memory,
+        preparation,
+        view,
+        then,
+        memory,
+    )
+}
+
+/// Checks the state `tx` would commit while sharing the commit's existing process-memory
+/// watch (`commit_memory`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shares the commit's memory watch across the gate's checks"
+)]
+pub(crate) fn check_commit_with_memory(
+    store: &StoreService,
+    tx: &Transaction<'_>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    commit_memory: &crate::service::MemoryStop,
+    preparation: &mut super::bounds::Preparation,
+    view: &crate::mutation::evidence::EvidenceView<'_, '_>,
+    then: &Then<'_>,
+    memory: &nrese_exec::Envelope,
+) -> Gate {
     let deadline = Deadline::after(store.config().dl.timeout);
+    let stop = || cancelled() || deadline.passed();
+    let gate_stop = || stop() || commit_memory.exceeded();
+    let rules = matches!(preparation.prepared, super::bounds::Prepared::Rules(_));
     if store.config().dl.consistency == DlConsistency::Off {
         return Gate {
             checked: Checked {
@@ -132,49 +177,68 @@ pub(crate) fn check_commit(
                 elapsed: Duration::ZERO,
             },
             reject: None,
+            record_verdict: !rules || preparation.proves_consistency,
+            ill_typed: None,
+            memory_stop: None,
         };
     }
     // On the RL route in quarantine, or on a base nobody vouched for, the rules prove nothing,
     // and their gate has admitted the commit on its own facts, as off the route: no DL check.
-    let rules = matches!(preparation.prepared, super::bounds::Prepared::Rules(_));
-    if preparation.proves_consistency || rules {
+    let mut gate = if preparation.proves_consistency || rules {
         let verdict = match preparation.proves_consistency {
             true => Verdict::Consistent,
             false => Verdict::Unknown("the rules assessed no clean closure at the base".to_owned()),
         };
-        return Gate {
+        Gate {
             checked: Checked {
                 verdict,
                 engine: preparation.decided_by,
                 elapsed: Duration::ZERO,
             },
             reject: None,
+            record_verdict: preparation.proves_consistency,
+            ill_typed: None,
+            memory_stop: None,
+        }
+    } else {
+        let mut gate = cancellable(&gate_stop, |cancel| {
+            let budget = budget(store, Some(cancel), memory);
+            check_with_budget(
+                store,
+                tx,
+                commit_memory,
+                preparation,
+                view,
+                then,
+                &budget,
+                deadline,
+            )
+        });
+        if matches!(gate.checked.verdict, Verdict::Unknown(_)) {
+            gate.memory_stop = commit_memory.error(Default::default());
+        }
+        gate
+    };
+    if gate.checked.verdict == Verdict::Consistent {
+        let found = super::bounds::find_ill_typed_after(tx, &stop, commit_memory);
+        gate.ill_typed = Some(found);
+        gate.checked.verdict = match found {
+            Some(None) => Verdict::Consistent,
+            Some(Some(_)) => Verdict::Unknown(ILL_TYPED.to_owned()),
+            None => Verdict::Unknown(super::query::UNCHECKED.to_owned()),
         };
+        // An unfinished search leaves the verdict for the next read.
+        gate.record_verdict = found.is_some();
     }
-    cancellable(&|| cancelled() || deadline.passed(), |cancel| {
-        check_with_budget(
-            store,
-            tx,
-            preparation,
-            view,
-            then,
-            &budget(store, Some(cancel), memory),
-            deadline,
-        )
-    })
+    gate
 }
 
 /// What the commit changes, where the revision before was consistent and it changes
 /// assertions only: the individuals its added statements mention (empty: it only
 /// removes). `None` otherwise.
-fn assertion_change(store: &StoreService, tx: &Transaction<'_>) -> Option<HashSet<u64>> {
-    let before = tx.base().revision();
-    match store.dl().status() {
-        Some(DlStatus {
-            revision,
-            consistency,
-            ..
-        }) if revision == before && consistency.verdict == Verdict::Consistent => {}
+fn assertion_change(tx: &Transaction<'_>) -> Option<HashSet<u64>> {
+    match crate::service::PublicationBasis::dl_status(tx.base()) {
+        Some(DlStatus { consistency, .. }) if consistency.verdict == Verdict::Consistent => {}
         _ => return None,
     }
     let mut touched = HashSet::new();
@@ -197,9 +261,14 @@ fn assertion_change(store: &StoreService, tx: &Transaction<'_>) -> Option<HashSe
     Some(touched)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shares the commit's memory watch across the gate's checks"
+)]
 fn check_with_budget(
     store: &StoreService,
     tx: &Transaction<'_>,
+    commit_memory: &crate::service::MemoryStop,
     preparation: &mut super::bounds::Preparation,
     view: &crate::mutation::evidence::EvidenceView<'_, '_>,
     then: &Then<'_>,
@@ -210,7 +279,7 @@ fn check_with_budget(
     // Only where U1's delta found every property's kind kept is the schema the reading gives
     // as it was, which both of `assertion_change`'s uses assume.
     let delta = matches!(preparation.prepared, super::bounds::Prepared::Delta(_));
-    let change = delta.then(|| assertion_change(store, tx)).flatten();
+    let change = delta.then(|| assertion_change(tx)).flatten();
     if change.as_ref().is_some_and(HashSet::is_empty) {
         return Gate {
             checked: Checked {
@@ -219,53 +288,81 @@ fn check_with_budget(
                 elapsed: started.elapsed(),
             },
             reject: None,
+            record_verdict: true,
+            ill_typed: None,
+            memory_stop: None,
         };
     }
-    // The check's memory: the request's envelope, its reading of the ontology included.
-    let memory = operation.memory.clone().unwrap_or_default();
-    let ontology = match preparation.ontology.take() {
-        Some(ontology) => ontology,
-        None => {
-            source::intern_vocabulary(tx);
-            match source::read_pending(tx, memory.clone()) {
-                Ok(ontology) => ontology,
-                // Unknown, never consistent: the check didn't run.
-                Err(_) => {
-                    return Gate {
-                        checked: Checked {
-                            verdict: Verdict::Unknown(source::refused("the commit")),
-                            engine: "none",
-                            elapsed: started.elapsed(),
-                        },
-                        reject: None,
-                    };
-                }
-            }
-        }
+    let stop = || {
+        deadline.passed()
+            || commit_memory.exceeded()
+            || operation
+                .cancel
+                .as_ref()
+                .is_some_and(nrese_dl::Cancel::is_cancelled)
     };
-    let ontology = &*preparation.ontology.insert(ontology);
+    source::intern_vocabulary(tx);
+    let read =
+        source::read_pending(tx, &store.config().dl.treatments, &stop).and_then(|ontology| {
+            let mut poll = nrese_owl::Poll::new(&stop)?;
+            let left_out = super::query::left_out_within(
+                &ontology,
+                &|t| consistency::named(tx, t),
+                &mut poll,
+            )?;
+            Ok((ontology, left_out))
+        });
+    let Ok((ontology, left_out)) = read else {
+        return Gate {
+            checked: Checked {
+                verdict: Verdict::Unknown(source::stopped_on(
+                    "the commit",
+                    deadline,
+                    commit_memory,
+                )),
+                engine: "none",
+                elapsed: started.elapsed(),
+            },
+            reject: None,
+            // A cancelled or memory-stopped reading can be retried on this revision.
+            record_verdict: deadline.passed(),
+            ill_typed: None,
+            memory_stop: None,
+        };
+    };
+    preparation.record_gate_read(&ontology, left_out);
+    let ontology = &ontology;
     let budget = operation.remaining(deadline);
     let checked = change
         .and_then(|touched| consistency::check_after_assertions(ontology, &touched, &budget))
         .unwrap_or_else(|| {
             consistency::check_naming(ontology, &budget, &|t| consistency::named(tx, t))
         });
+    #[cfg(test)]
+    let checked = if TABLEAU_FINDS_MODEL.replace(false) {
+        assert_eq!(checked.engine, "hypertableau", "{checked:?}");
+        Checked {
+            verdict: Verdict::Consistent,
+            ..checked
+        }
+    } else {
+        checked
+    };
     if checked.verdict != Verdict::Inconsistent {
         return Gate {
             checked,
             reject: None,
+            record_verdict: true,
+            ill_typed: None,
+            memory_stop: None,
         };
     }
     // Inconsistent after the commit: rejected unless it was so before (quarantine).
-    let before = tx.base().revision();
-    let was_inconsistent = match store.dl().status() {
-        Some(DlStatus {
-            revision,
-            consistency,
-            ..
-        }) if revision == before => consistency.verdict == Verdict::Inconsistent,
+    let treatments = &store.config().dl.treatments;
+    let was_inconsistent = match crate::service::PublicationBasis::dl_status(tx.base()) {
+        Some(DlStatus { consistency, .. }) => consistency.verdict == Verdict::Inconsistent,
         // Unread, as undecided: not known to have been inconsistent, so rejected.
-        _ => source::read_snapshot(tx.base(), memory).is_ok_and(|ontology| {
+        _ => source::read_snapshot(tx.base(), treatments, &stop).is_ok_and(|ontology| {
             let checked = consistency::check(&ontology, &operation.remaining(deadline));
             checked.verdict == Verdict::Inconsistent
         }),
@@ -274,9 +371,19 @@ fn check_with_budget(
         return Gate {
             checked,
             reject: None,
+            record_verdict: true,
+            ill_typed: None,
+            memory_stop: None,
         };
     }
-    rejection(ontology, view, then, checked, operation, deadline)
+    rejection(
+        ontology, view, then, checked, operation, deadline, treatments,
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TABLEAU_FINDS_MODEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What a restricted committer is told of a rejection ([`crate::mutation::evidence`]),
@@ -298,6 +405,7 @@ fn rejection(
     checked: Checked,
     operation: &Budget,
     deadline: Deadline,
+    treatments: &nrese_owl::Treatments,
 ) -> Gate {
     let full = || {
         // Why: a minimal set of axioms that has no model, each by its source triples. One
@@ -339,20 +447,26 @@ fn rejection(
             }),
             detail,
             attribution: None,
+            shacl: None,
         }
     };
     let reject = view.reject(full, |view| {
-        then(view, &|view| view_reason(view, operation, deadline))
+        then(view, &|view| {
+            view_reason(view, operation, deadline, treatments)
+        })
     });
     Gate {
         checked,
         reject: Some(reject),
+        record_verdict: true,
+        ill_typed: None,
+        memory_stop: None,
     }
 }
 
 const CONSTRAINT: &str = "owl2-dl-consistency";
 
-/// A justification's axioms, each by its source triples.
+/// A justification's axioms, each by its source triples, each triple once.
 fn axiom_evidence(
     tx: &Transaction<'_>,
     ontology: &nrese_owl::Ontology,
@@ -362,11 +476,14 @@ fn axiom_evidence(
         tx.decode(nrese_engine::TermId::from_raw(t))
             .map_or_else(|| format!("#{t}"), |term| term.to_string())
     };
+    let mut seen = std::collections::HashSet::new();
     justification
         .axioms
         .iter()
         .flat_map(|&i| &ontology.sources[i])
-        .flat_map(|source| source.triples.iter().map(|t| t.map(decode)))
+        .flat_map(|source| source.triples.iter().copied())
+        .filter(|&t| seen.insert(t))
+        .map(|t| t.map(decode))
         .map(|[s, p, o]| nrese_reasoner::RejectEvidence {
             role: "axiom",
             subject: s,
@@ -455,15 +572,23 @@ fn decoded_bytes(triple: &DecodedTriple) -> usize {
 /// asserted in graphs it may read has no model by itself; a minimal set of its axioms, each
 /// by its source triples (every one of them from those graphs, whatever graph an axiom's
 /// `Source` names). `None` if it has a model, or that isn't known within `operation`.
-/// Reading the ontology is charged to the operation's memory, as the gate's own is.
+/// The read polls the deadline and the operation's cancellation, including its memory watch.
 fn view_reason(
     view: &EvidenceView<'_, '_>,
     operation: &Budget,
     deadline: Deadline,
+    treatments: &nrese_owl::Treatments,
 ) -> Option<Draft> {
     let memory = operation.memory.clone().unwrap_or_default();
-    let ontology =
-        source::read_pending_where(view.tx(), memory.clone(), |graph| view.graph(graph)).ok()?;
+    let readable = |graph| view.graph(graph);
+    let stop = || {
+        deadline.passed()
+            || operation
+                .cancel
+                .as_ref()
+                .is_some_and(nrese_dl::Cancel::is_cancelled)
+    };
+    let ontology = source::read_pending_where(view.tx(), readable, treatments, &stop).ok()?;
     let candidates = canonical_candidates(view.tx(), &ontology, memory, deadline)?;
     let justification = super::explain::justify_among(
         &ontology,
@@ -530,7 +655,8 @@ pub(crate) fn view_reason_on_its_budget(
     source::intern_vocabulary(view.tx());
     let deadline = Deadline::after(dl.timeout);
     cancellable(&|| cancelled() || deadline.passed(), |cancel| {
-        view_reason(view, &budget_of(dl, Some(cancel), memory), deadline)
+        let budget = budget_of(dl, Some(cancel), memory);
+        view_reason(view, &budget, deadline, &dl.treatments)
     })
 }
 
@@ -569,12 +695,10 @@ mod tests {
         assert_eq!(base.remaining(Deadline::NONE).timeout, None);
     }
 
-    /// A commit's check reads its ontology within the request's envelope (SYN-61): where it
-    /// can't hold the commit's statements (half of them), its verdict is unknown for memory,
-    /// never consistent. The commit touches one small island, so the check itself fits: with
-    /// the reading outside the envelope, the touched-islands check answered consistent there.
+    /// Spec: reasoning-semantics.md § budgets. A commit whose exact read is stopped by its
+    /// deadline has an unknown consistency verdict. With time, the same island is consistent.
     #[test]
-    fn a_gate_that_cannot_read_the_ontology_is_unknown_never_consistent() {
+    fn a_gate_whose_ontology_read_reaches_its_deadline_is_unknown() {
         use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
         use std::sync::Arc;
         let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
@@ -613,30 +737,35 @@ mod tests {
             )
             .as_ref(),
         );
-        let check = |memory: &nrese_exec::Envelope| {
+        let check = |deadline| {
             let mut prepared =
                 super::super::bounds::prepare(&store, &tx, nrese_reasoner::eval::NEVER, false);
             assert!(!prepared.proves_consistency, "U1 clashes: the gate decides");
-            assert!(prepared.ontology.is_none(), "the gate reads the ontology");
+            assert!(prepared.left_out.is_none(), "the gate reads the ontology");
             let reader = crate::ReadScope::All;
             let view = EvidenceView::new(&reader, &tx);
             let then: &Then<'_> = &|_, _| crate::mutation::evidence::nothing_shown();
-            check_commit(&store, &tx, &|| false, &mut prepared, &view, then, memory).checked
+            let operation = budget(&store, None, &nrese_exec::Envelope::unlimited());
+            let commit_memory = store.memory_stop();
+            check_with_budget(
+                &store,
+                &tx,
+                &commit_memory,
+                &mut prepared,
+                &view,
+                then,
+                &operation,
+                deadline,
+            )
+            .checked
         };
         // Guard: with room, the commit is consistent (Ann is a man or a woman).
-        let roomy = check(&nrese_exec::Envelope::unlimited());
+        let roomy = check(Deadline::NONE);
         assert_eq!(roomy.verdict, Verdict::Consistent, "{roomy:?}");
-        let asserted = tx
-            .quads_for_pattern_in(
-                nrese_engine::ReadModel::Asserted,
-                &nrese_engine::QuadPattern::all(),
-            )
-            .count();
-        let limit = asserted * std::mem::size_of::<nrese_owl::Statement>() / 2;
-        let tight = check(&store.envelope(Some(limit)));
+        let expired = check(Deadline::at(Instant::now()));
         assert!(
-            matches!(&tight.verdict, Verdict::Unknown(_)),
-            "{limit} bytes for {asserted} statements: {tight:?}"
+            matches!(&expired.verdict, Verdict::Unknown(why) if why.contains("dl.timeout")),
+            "{expired:?}"
         );
     }
 
@@ -658,7 +787,7 @@ mod tests {
             nrese_rdf::GraphName::DefaultGraph,
         );
         tx.insert(quad.as_ref());
-        let ontology = source::read_pending(&tx, nrese_exec::Envelope::unlimited()).unwrap();
+        let ontology = source::read_pending(&tx, &Default::default(), &|| false).unwrap();
         for stop in ["deadline", "cancelled", "running"] {
             let cancel = Cancel::default();
             if stop == "cancelled" {
@@ -682,6 +811,7 @@ mod tests {
                 },
                 &operation,
                 deadline,
+                &Default::default(),
             );
             assert_eq!(gate.checked.verdict, Verdict::Inconsistent);
             let reject = gate.reject.expect("rejected");

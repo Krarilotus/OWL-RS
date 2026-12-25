@@ -161,7 +161,7 @@ const OWL: &str = "http://www.w3.org/2002/07/owl#";
 /// equality rule's name. As ordinary rules they entail, over `a sameAs b`, `a a Dog`, `c a Dog`
 /// and `Dog subClassOf Animal`: `b` an Animal, `b sameAs a`, `a sameAs a` and `b sameAs b`; and
 /// nothing reflexive for `c` or `Dog`, which are the same as nothing (no `eq-ref`).
-const EQUALITY_N3: &str = "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+pub(super) const EQUALITY_N3: &str = "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix owl: <http://www.w3.org/2002/07/owl#> .
 { ?x rdf:type ?c . ?c rdfs:subClassOf ?d } => { ?x rdf:type ?d } .

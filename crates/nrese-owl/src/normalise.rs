@@ -27,14 +27,18 @@
 
 use std::collections::{HashMap, HashSet};
 
+use nrese_exec::Stop;
+
 use crate::automata::Nfa;
 use crate::clauses::{
-    BodyAtom, Clause, Concept, Filler, FreshOf, HeadAtom, Normalised, SafeRule, Var,
+    BodyAtom, Clause, Concept, Filler, FreshOf, HeadAtom, Normalised, NormalisedData, SafeRule, Var,
 };
-use crate::mapping::Ontology;
+use crate::mapping::{AssertionEvidence, Ontology, OntologyData};
 use crate::model::{
     Axiom, Characteristic, ClassExpr, DataRange, ExprId, Interner, ObjProp, RangeId, Term,
 };
+use crate::poll::Poll;
+use crate::properties::{BOTTOM_DATA, BOTTOM_OBJECT, Mentions, TOP_DATA, TOP_OBJECT};
 use crate::unsupported::Unsupported;
 
 /// How the normalisation encodes what has more than one encoding.
@@ -59,6 +63,11 @@ pub struct Options {
     /// hierarchies, with sources that may name more than needed, and a shared definition
     /// names only the axiom that first made it. On by default.
     pub exact_provenance: bool,
+    /// The most variables an engine compiles into one clause. A universal disjunct whose
+    /// successor would pass it stands for a fresh name `Q ⊑ ∀R.C`, whose clause has one
+    /// successor: structural naming of a positive occurrence, which keeps satisfiability
+    /// (Motik, Shearer and Horrocks, JAIR 2009, Lemma 2). Unbounded by default.
+    pub max_clause_variables: usize,
 }
 
 impl Options {
@@ -72,6 +81,7 @@ impl Default for Options {
             lazy_definitions: false,
             complements: false,
             exact_provenance: true,
+            max_clause_variables: usize::MAX,
         }
     }
 }
@@ -83,23 +93,23 @@ pub fn normalise(ontology: &Ontology) -> Normalised {
 
 /// The clauses and facts of `ontology`.
 pub fn normalise_with(ontology: &Ontology, options: Options) -> Normalised {
-    // The universal object property through a hub (`universal.rs`), axiom for axiom.
-    let rewritten = ontology.builtin.top_object.and_then(|top| {
-        let used = ontology
-            .axioms
-            .iter()
-            .any(|a| crate::properties::mentions(ontology, a, &|t| t == top));
-        used.then(|| {
-            let mut r = crate::universal::rewrite(ontology, top);
-            r.ontology.builtin.top_object = None;
-            r
-        })
-    });
+    normalise_within(ontology, options, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// The clauses and facts of `ontology` within a task's limits: `poll`'s stop is polled
+/// every [`nrese_exec::POLL_UNITS`] units of work ([`nrese_exec::POLL_UNITS`] says what
+/// may lie between two polls). Stopped, it is that stop, never a partial normalisation.
+pub fn normalise_within<A: AssertionEvidence + Default>(
+    ontology: &OntologyData<A>,
+    options: Options,
+    poll: &mut Poll<'_>,
+) -> Result<NormalisedData<A>, Stop> {
+    let rewritten = rewrite_universal(ontology, poll)?;
     let ontology = rewritten.as_ref().map_or(ontology, |r| &r.ontology);
-    let complemented = options
-        .complements
-        .then(|| crate::complements::rewrite(ontology))
-        .flatten();
+    let complemented = match options.complements {
+        true => crate::complements::rewrite(ontology, poll)?,
+        false => None,
+    };
     let ontology = complemented.as_ref().unwrap_or(ontology);
     // `u ∘ u⁻ ⊑ R` for each role an axiom makes universal beyond its rewritten form.
     let universal: Vec<(Vec<ObjProp>, ObjProp, usize)> =
@@ -110,31 +120,45 @@ pub fn normalise_with(ontology: &Ontology, options: Options) -> Normalised {
                 .map(|&(role, index)| (hub.to_vec(), role, index))
                 .collect()
         });
-    let mut n = Normaliser::new(ontology, &universal);
+    let mentions = Mentions::of(ontology, poll)?;
+    let copies = (
+        ontology.classes.cloned_within(poll)?,
+        ontology.ranges.cloned_within(poll)?,
+    );
+    let mut n = Normaliser::<A>::new(ontology, &universal, poll, mentions, copies);
     n.expand_up_to = options.expand_at_most_up_to.min(Options::MAX_EXPANSION);
     n.exact_provenance = options.exact_provenance;
+    n.max_clause_variables = options.max_clause_variables;
     if options.lazy_definitions {
-        n.unfolded = crate::definitions::unfolded(ontology);
-        n.out.unfolded = n.unfolded.by_axiom.len();
+        match crate::definitions::unfolded(ontology, n.poll) {
+            Ok(unfolded) => {
+                n.out.unfolded = unfolded.by_axiom.len();
+                n.unfolded = unfolded;
+            }
+            Err(stop) => n.stopped = Some(stop),
+        }
     }
     if let Some(r) = &rewritten {
         for &index in &r.unsupported {
-            n.out
-                .unsupported
-                .push((index, Unsupported::UniversalObjectProperty));
+            n.leave_out(index, Unsupported::UniversalObjectProperty);
         }
     }
     for (index, axiom) in ontology.axioms.iter().enumerate() {
+        if !n.work(1) {
+            break;
+        }
         if n.tautology(axiom) {
             continue;
         }
         if n.uses_top(axiom) {
-            n.out
-                .unsupported
-                .push((index, Unsupported::UniversalDataProperty));
+            n.leave_out(index, Unsupported::UniversalDataProperty);
             continue;
         }
         n.axiom(index, axiom);
+    }
+    // Stopped in an axiom (a key's reach names, say): nothing after it is made.
+    if let Some(stop) = n.stopped {
+        return Err(stop);
     }
     if let Some(r) = &rewritten {
         // ⊤ ⊑ ∃u.{h}, from every axiom whose encoding goes through the hub.
@@ -146,11 +170,50 @@ pub fn normalise_with(ontology: &Ontology, options: Options) -> Normalised {
     }
     n.bottom_properties();
     n.drain();
-    n.finish()
+    if n.stopped.is_none() {
+        n.shared_sources();
+    }
+    match n.stopped {
+        Some(stop) => Err(stop),
+        None => Ok(n.finish()),
+    }
+}
+
+/// The universal object property through a hub (`universal.rs`), axiom for axiom: `None`
+/// where no axiom mentions it (each axiom a unit of `poll`'s, its expressions asked of one
+/// pass over them), else the rewrite.
+fn rewrite_universal<A: AssertionEvidence>(
+    ontology: &OntologyData<A>,
+    poll: &mut Poll<'_>,
+) -> Result<Option<crate::universal::Rewritten<A>>, Stop> {
+    let Some(top) = ontology.builtin.top_object else {
+        return Ok(None);
+    };
+    let mentions = Mentions::of(ontology, poll)?;
+    let mut used = false;
+    for axiom in &ontology.axioms {
+        poll.tick(1)?;
+        if mentions.in_axiom(axiom, TOP_OBJECT) {
+            used = true;
+            break;
+        }
+    }
+    if !used {
+        return Ok(None);
+    }
+    let mut r = crate::universal::rewrite(ontology, top, &mentions, poll)?;
+    r.ontology.builtin.top_object = None;
+    Ok(Some(r))
 }
 
 /// The most GCIs one GCI is distributed into over its conjunctions.
 const MAX_DISTRIBUTED: usize = 16;
+
+/// The most GCIs one axiom's conjunctions are split into, over every GCI split from it in
+/// turn: a GCI distributed into [`MAX_DISTRIBUTED`] at most splits into fewer than twice
+/// as many on its way; past them, a conjunction takes a fresh name, whose definition is
+/// split on its own.
+const MAX_DESCENT: usize = 2 * MAX_DISTRIBUTED;
 
 /// `count` clause variables numbered from `*next` on; `next` moves past them. `None` where
 /// a `u16` doesn't number them all: two would be one.
@@ -167,6 +230,12 @@ fn variables(next: &mut u32, count: usize) -> Option<Vec<u16>> {
 /// The roles equivalent to one, each with the inclusions that make it a subrole of it.
 type Members = Vec<(ObjProp, Vec<usize>)>;
 
+/// No negation normal form recorded yet ([`Normaliser::forms`]).
+const NO_FORM: u32 = u32::MAX;
+
+/// A GCI split from a conjunction: its body, disjuncts, axiom and taker.
+type SplitKey = (Vec<BodyAtom>, Vec<Item>, usize, Taker);
+
 /// A disjunct of a GCI being clausified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Item {
@@ -178,7 +247,7 @@ enum Item {
 
 /// What takes a shared name from the caches (a fresh name, or an automaton's start state):
 /// an axiom, or the definition of another shared name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Taker {
     Axiom(usize),
     Name(u32),
@@ -193,11 +262,73 @@ struct Gci {
     taker: Taker,
 }
 
-struct Normaliser<'a> {
-    ontology: &'a Ontology,
+/// A step of [`Normaliser::normal_form`].
+enum Step {
+    /// The form, interned.
+    Done(ExprId),
+    /// The form is that of an expression (negated, or not): nothing waits for it.
+    Then(ExprId, bool),
+    /// An operand's form (negated, or not) is needed first, for what waits.
+    Operand(ExprId, bool, Waiting),
+}
+
+/// What an expression of [`Normaliser::normal_form`] builds once its operand's form is known.
+enum Waiting {
+    /// An intersection (`or`: a union) of the forms of the operands of `of`, all negated or
+    /// none; those from `next` on still to normalise, each read in place.
+    Set {
+        negated: bool,
+        or: bool,
+        of: ExprId,
+        next: usize,
+        done: Vec<ExprId>,
+    },
+    Wrap(fn(ObjProp, ExprId) -> ClassExpr, ObjProp),
+    Count(fn(u32, ObjProp, ExprId) -> ClassExpr, u32, ObjProp),
+    /// `= n R.C`: `≥ n R.C ⊓ ≤ n R.C`.
+    Exact(u32, ObjProp),
+    /// `¬= n R.C`: `≤ n-1 R.C ⊔ ≥ n+1 R.C`.
+    NotExact(u32, ObjProp),
+}
+
+impl Step {
+    fn wrap(x: ExprId, negated: bool, make: fn(ObjProp, ExprId) -> ClassExpr, r: ObjProp) -> Self {
+        Self::Operand(x, negated, Waiting::Wrap(make, r))
+    }
+
+    fn count(
+        x: ExprId,
+        negated: bool,
+        make: fn(u32, ObjProp, ExprId) -> ClassExpr,
+        n: u32,
+        r: ObjProp,
+    ) -> Self {
+        Self::Operand(x, negated, Waiting::Count(make, n, r))
+    }
+}
+
+struct Normaliser<'a, 's, A> {
+    ontology: &'a OntologyData<A>,
+    /// The task's stop, polled by units of work.
+    poll: &'a mut Poll<'s>,
+    /// Why the normalisation stopped, once it has: every walk then ends at its next step.
+    stopped: Option<Stop>,
+    /// Each expression's negation normal form, by its id and polarity (`true`: of its
+    /// complement), within the unfolding context, which is fixed before the axioms are read.
+    /// By id, dense: `[of it, of its complement]`, [`NO_FORM`] where not yet normalised.
+    forms: Vec<[u32; 2]>,
+    /// The unions `flatten` has expanded in its current call: each is expanded once.
+    flattened: HashSet<ExprId, foldhash::fast::RandomState>,
+    /// The GCIs split from a conjunction so far, with their provenance: an equal split
+    /// (the same body, disjuncts, axiom and taker) gives the same clause, and is queued once.
+    split: HashSet<SplitKey>,
+    /// The GCIs split from each axiom's conjunctions so far, across its whole descent: at
+    /// most [`MAX_DESCENT`], so splitting stops however often a flattening exposes a
+    /// shared conjunction again.
+    distributed: HashMap<usize, usize>,
     classes: Interner<ClassExpr>,
     ranges: Interner<DataRange>,
-    out: Normalised,
+    out: NormalisedData<A>,
     queue: Vec<Gci>,
     positive: HashMap<ExprId, u32>,
     negative: HashMap<ExprId, u32>,
@@ -219,30 +350,58 @@ struct Normaliser<'a> {
     down: HashMap<ObjProp, Vec<(ObjProp, usize)>>,
     /// The roles equivalent to a role, as [`Normaliser::equivalents`] computes them.
     equivalent: std::cell::RefCell<HashMap<ObjProp, Members>>,
+    /// The classes of roles equivalent by the single-role inclusions ([`role_classes`]),
+    /// made at the first automaton: `None` before it, and after a stop in it.
+    role_classes: Option<RoleClasses>,
+    /// The named roles whose automata are outside the regular class ([`irregular_roles`]),
+    /// made with the role classes.
+    irregular_roles: Option<HashSet<Term>>,
     clause_index: HashMap<(Vec<BodyAtom>, Vec<HeadAtom>), usize, foldhash::fast::RandomState>,
     expand_up_to: u32,
+    /// [`Options::max_clause_variables`].
+    max_clause_variables: usize,
     /// Definitions unfolded lazily (`Options::lazy_definitions`).
     unfolded: crate::definitions::Unfolded,
     /// What is being read (an axiom, or a queued GCI's taker): what takes a shared name now.
     taker: Taker,
     /// Per shared name, what took it.
     takers: HashMap<u32, Vec<Taker>>,
-    /// The shared names whose definitions can't be read in full, with why.
-    failed: HashMap<u32, Unsupported>,
+    /// The shared names whose definitions can't be read in full, with each cause.
+    failed: HashMap<u32, Vec<Unsupported>>,
+    /// The pairs on the output's unsupported list, so `leave_out` asks whether a pair is
+    /// listed in expected constant time (amortised over the set's growth), however long the
+    /// list.
+    listed: HashSet<(usize, Unsupported), foldhash::fast::RandomState>,
     /// With exact provenance: each clause of a shared name's definition, with the name and
     /// what else the clause needs besides the definition's axiom (a transition's role
     /// inclusions). `finish` gives it a source set per axiom that takes the name.
     defined: Vec<(usize, u32, Vec<usize>)>,
+    /// Which built-in properties each of the ontology's expressions mentions.
+    mentions: Mentions,
 }
 
-impl<'a> Normaliser<'a> {
-    /// `extra`: role inclusions beside the ontology's, each with its axiom.
-    fn new(ontology: &'a Ontology, extra: &[(Vec<ObjProp>, ObjProp, usize)]) -> Self {
+impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
+    /// `extra`: role inclusions beside the ontology's, each with its axiom; `mentions`: the
+    /// ontology's; `copies`: its classes and ranges, copied to intern into.
+    fn new(
+        ontology: &'a OntologyData<A>,
+        extra: &[(Vec<ObjProp>, ObjProp, usize)],
+        poll: &'a mut Poll<'s>,
+        mentions: Mentions,
+        copies: (Interner<ClassExpr>, Interner<DataRange>),
+    ) -> Self {
         let mut n = Self {
             ontology,
-            classes: ontology.classes.clone(),
-            ranges: ontology.ranges.clone(),
-            out: Normalised::default(),
+            mentions,
+            poll,
+            stopped: None,
+            forms: Vec::new(),
+            flattened: HashSet::default(),
+            split: HashSet::new(),
+            distributed: HashMap::new(),
+            classes: copies.0,
+            ranges: copies.1,
+            out: NormalisedData::default(),
             queue: Vec::new(),
             positive: HashMap::new(),
             negative: HashMap::new(),
@@ -255,55 +414,213 @@ impl<'a> Normaliser<'a> {
             up: HashMap::new(),
             down: HashMap::new(),
             equivalent: std::cell::RefCell::new(HashMap::new()),
+            role_classes: None,
+            irregular_roles: None,
             clause_index: HashMap::default(),
             expand_up_to: Options::default().expand_at_most_up_to,
+            max_clause_variables: Options::default().max_clause_variables,
             unfolded: Default::default(),
             taker: Taker::Axiom(0),
             takers: HashMap::new(),
             failed: HashMap::new(),
+            listed: HashSet::default(),
             defined: Vec::new(),
         };
         n.role_inclusions(extra);
         n
     }
 
+    // Limits ---------------------------------------------------------------------------
+
+    /// Counts `units` of work: false once the task is stopped (the stop kept for the
+    /// result), and every walk then ends at its next step.
+    fn work(&mut self, units: usize) -> bool {
+        if self.stopped.is_none()
+            && let Err(stop) = self.poll.tick(units)
+        {
+            self.stopped = Some(stop);
+        }
+        self.stopped.is_none()
+    }
+
+    /// The negation normal form of `e` (`true`: of its complement), if it is made.
+    fn form(&self, (e, negated): (ExprId, bool)) -> Option<ExprId> {
+        let form = self.forms.get(e.0 as usize)?[usize::from(negated)];
+        (form != NO_FORM).then_some(ExprId(form))
+    }
+
+    /// Records `form` as the negation normal form of each of `keys`, the table grown to the
+    /// next power of two of the interner, so it grows rarely.
+    fn set_forms(&mut self, keys: impl IntoIterator<Item = (ExprId, bool)>, form: ExprId) {
+        for (e, negated) in keys {
+            let at = e.0 as usize;
+            if at >= self.forms.len() {
+                let len = (at + 1).max(self.classes.len()).next_power_of_two();
+                self.forms.resize(len, [NO_FORM; 2]);
+            }
+            self.forms[at][usize::from(negated)] = form.0;
+        }
+    }
+
+    /// `item` onto one of the output's lists.
+    fn put<T>(&mut self, list: fn(&mut NormalisedData<A>) -> &mut Vec<T>, item: T) {
+        list(&mut self.out).push(item);
+    }
+
+    /// Axiom `index` onto the output's unsupported list for `why`, once per pair, in the
+    /// order first left out.
+    fn leave_out(&mut self, index: usize, why: Unsupported) {
+        if self.listed.insert((index, why)) {
+            self.out.unsupported.push((index, why));
+        }
+    }
+
     // Expressions ----------------------------------------------------------------------
 
+    /// `expr` interned: hashed (and, new, cloned) as one unit per element.
     fn e(&mut self, expr: ClassExpr) -> ExprId {
+        self.work(expr.units());
         ExprId(self.classes.intern(expr))
     }
 
-    fn get(&self, id: ExprId) -> ClassExpr {
-        self.classes.get(id.0).clone()
+    /// `id`'s expression, read in place: a wide one is never copied to be looked at.
+    fn get(&self, id: ExprId) -> &ClassExpr {
+        self.classes.get(id.0)
+    }
+
+    /// The operands of `id`'s intersection or union (none for any other expression).
+    fn operands(&self, id: ExprId) -> &[ExprId] {
+        match self.get(id) {
+            ClassExpr::And(xs) | ClassExpr::Or(xs) => xs,
+            _ => &[],
+        }
+    }
+
+    /// Keeps the stop of bulk work done on the task's poll: false once stopped.
+    fn keep(&mut self, done: Result<(), Stop>) -> bool {
+        if let Err(stop) = done {
+            self.stopped.get_or_insert(stop);
+        }
+        self.stopped.is_none()
+    }
+
+    /// `items` sorted and deduplicated ([`Poll::canonical`]): false once stopped.
+    fn canonical<T: Ord + Copy>(&mut self, items: &mut Vec<T>) -> bool {
+        if self.stopped.is_some() {
+            return false;
+        }
+        let done = self.poll.canonical(items);
+        self.keep(done)
     }
 
     fn range_not(&mut self, r: RangeId) -> RangeId {
-        RangeId(self.ranges.intern(DataRange::Not(r)))
+        self.range(DataRange::Not(r))
+    }
+
+    /// `range` interned, as [`Self::e`] interns an expression.
+    fn range(&mut self, range: DataRange) -> RangeId {
+        self.work(range.units());
+        RangeId(self.ranges.intern(range))
     }
 
     /// The negation normal form of `id`; `None` where it needs `≥ n + 1` past a `u32`
     /// count (`nnf_not`).
     fn nnf(&mut self, id: ExprId) -> Option<ExprId> {
-        let expr = self.get(id);
-        let out = match expr {
-            ClassExpr::Not(x) => return self.nnf_not(x),
-            ClassExpr::And(xs) => {
-                let xs: Option<Vec<ExprId>> = xs.iter().map(|&x| self.nnf(x)).collect();
-                ClassExpr::And(crate::model::canonical(xs?))
+        self.normal_form(id, false)
+    }
+
+    /// The negation normal form of `¬id`; `None` where it needs `≥ n + 1` for `≤ n` or
+    /// `= n` past a `u32` count, which nothing can stand for: the caller emits nothing of
+    /// it, and its axiom is unsupported.
+    fn nnf_not(&mut self, id: ExprId) -> Option<ExprId> {
+        self.normal_form(id, true)
+    }
+
+    /// The negation normal form of `id`, or of `¬id` where `negated`, with its own stack:
+    /// the nesting depth of an expression is no call depth. Operands are normalised in
+    /// order and each expression is interned once its operands are, as a recursive
+    /// descent would; the first `None` ends the whole form, interning nothing more. Each
+    /// (expression, polarity) is normalised once ([`Self::forms`]): a shared operand's form
+    /// is looked up, so the walk is linear in the expressions, not in their paths. A stop
+    /// also ends it with `None`; the normalisation then answers the stop, never this `None`.
+    fn normal_form(&mut self, id: ExprId, negated: bool) -> Option<ExprId> {
+        // The (expression, polarity) pairs met, one stack: from `start`, those whose form is
+        // that of `next`; below it, each waiting step's from where it was pushed.
+        let mut pairs: Vec<(ExprId, bool)> = Vec::new();
+        let mut start = 0;
+        let mut waiting: Vec<(usize, Waiting)> = Vec::new();
+        let mut next = (id, negated);
+        loop {
+            let mut found = loop {
+                if !self.work(1) {
+                    return None;
+                }
+                if let Some(form) = self.form(next) {
+                    break form;
+                }
+                pairs.push(next);
+                match self.nnf_step(next.0, next.1)? {
+                    Step::Done(x) => break x,
+                    Step::Then(x, negated) => next = (x, negated),
+                    Step::Operand(x, negated, then) => {
+                        waiting.push((start, then));
+                        start = pairs.len();
+                        next = (x, negated);
+                    }
+                }
+            };
+            self.set_forms(pairs.drain(start..), found);
+            loop {
+                let Some((from, then)) = waiting.pop() else {
+                    return Some(found);
+                };
+                match self.nnf_resume(then, found)? {
+                    Step::Done(x) => {
+                        found = x;
+                        self.set_forms(pairs.drain(from..), x);
+                    }
+                    Step::Then(x, negated) => {
+                        start = from;
+                        next = (x, negated);
+                        break;
+                    }
+                    Step::Operand(x, negated, then) => {
+                        waiting.push((from, then));
+                        start = pairs.len();
+                        next = (x, negated);
+                        break;
+                    }
+                }
             }
-            ClassExpr::Or(xs) => {
-                let xs: Option<Vec<ExprId>> = xs.iter().map(|&x| self.nnf(x)).collect();
-                ClassExpr::Or(crate::model::canonical(xs?))
-            }
-            ClassExpr::Some(r, x) => ClassExpr::Some(r, self.nnf(x)?),
-            ClassExpr::All(r, x) => ClassExpr::All(r, self.nnf(x)?),
-            ClassExpr::Min(n, r, x) => ClassExpr::Min(n, r, self.nnf(x)?),
-            ClassExpr::Max(n, r, x) => ClassExpr::Max(n, r, self.nnf(x)?),
+        }
+    }
+
+    /// One expression of [`Self::normal_form`]: its form, or the operand to normalise first.
+    fn nnf_step(&mut self, id: ExprId, negated: bool) -> Option<Step> {
+        if !self.work(1) {
+            return None;
+        }
+        // An intersection or a union is read in place, an operand a step: its operands are
+        // never copied whole. `¬(A ⊓ B)` is `¬A ⊔ ¬B`.
+        let set = match self.get(id) {
+            ClassExpr::And(xs) => Some((false, xs.first().copied())),
+            ClassExpr::Or(xs) => Some((true, xs.first().copied())),
+            _ => None,
+        };
+        if let Some((or, first)) = set {
+            return Some(self.nnf_set(id, first, negated, or != negated));
+        }
+        if negated {
+            return self.nnf_not_step(id);
+        }
+        let out = match *self.get(id) {
+            ClassExpr::Not(x) => return Some(Step::Then(x, true)),
+            ClassExpr::Some(r, x) => return Some(Step::wrap(x, false, ClassExpr::Some, r)),
+            ClassExpr::All(r, x) => return Some(Step::wrap(x, false, ClassExpr::All, r)),
+            ClassExpr::Min(n, r, x) => return Some(Step::count(x, false, ClassExpr::Min, n, r)),
+            ClassExpr::Max(n, r, x) => return Some(Step::count(x, false, ClassExpr::Max, n, r)),
             ClassExpr::Exact(n, r, x) => {
-                let x = self.nnf(x)?;
-                let min = self.e(ClassExpr::Min(n, r, x));
-                let max = self.e(ClassExpr::Max(n, r, x));
-                ClassExpr::And(crate::model::canonical(vec![min, max]))
+                return Some(Step::Operand(x, false, Waiting::Exact(n, r)));
             }
             ClassExpr::HasValue(r, a) => {
                 let nominal = self.e(ClassExpr::OneOf(vec![a]));
@@ -315,66 +632,65 @@ impl<'a> Normaliser<'a> {
                 ClassExpr::And(crate::model::canonical(vec![min, max]))
             }
             ClassExpr::DataHasValue(d, v) => {
-                let r = RangeId(self.ranges.intern(DataRange::OneOf(vec![v])));
+                let r = self.range(DataRange::OneOf(vec![v]));
                 ClassExpr::DataSome(d, r)
             }
-            other => other,
+            // In negation normal form already: its own form.
+            _ => return Some(Step::Done(id)),
         };
-        Some(self.e(out))
+        Some(Step::Done(self.e(out)))
     }
 
-    /// The negation normal form of `¬id`; `None` where it needs `≥ n + 1` for `≤ n` or
-    /// `= n` past a `u32` count, which nothing can stand for: the caller emits nothing of
-    /// it, and its axiom is unsupported.
-    fn nnf_not(&mut self, id: ExprId) -> Option<ExprId> {
-        let expr = self.get(id);
-        let out = match expr {
+    /// [`Self::nnf_step`] of `¬id`, `id` no intersection or union.
+    fn nnf_not_step(&mut self, id: ExprId) -> Option<Step> {
+        let out = match *self.get(id) {
             ClassExpr::Class(a) if self.unfolded.by_class.contains_key(&a) => {
-                let d = self.unfolded.by_class[&a];
-                return self.nnf_not(d);
+                return Some(Step::Then(self.unfolded.by_class[&a], true));
             }
             ClassExpr::Class(_) | ClassExpr::HasSelf(_) => ClassExpr::Not(id),
-            ClassExpr::OneOf(xs) => {
-                // ¬{a, b} = ¬{a} ⊓ ¬{b}: each a literal of its own.
-                let parts: Vec<ExprId> = xs
-                    .iter()
-                    .map(|&a| {
-                        let one = self.e(ClassExpr::OneOf(vec![a]));
-                        self.e(ClassExpr::Not(one))
-                    })
-                    .collect();
-                if parts.len() == 1 {
-                    return Some(parts[0]);
+            ClassExpr::OneOf(ref xs) => {
+                // ¬{a, b} = ¬{a} ⊓ ¬{b}: each a literal of its own, its members read in place.
+                let n = xs.len();
+                let mut parts = Vec::with_capacity(n);
+                for at in 0..n {
+                    let ClassExpr::OneOf(xs) = self.get(id) else {
+                        unreachable!("an enumeration")
+                    };
+                    let a = xs[at];
+                    let one = self.e(ClassExpr::OneOf(vec![a]));
+                    parts.push(self.e(ClassExpr::Not(one)));
+                    if self.stopped.is_some() {
+                        return None;
+                    }
                 }
-                ClassExpr::And(crate::model::canonical(parts))
+                if parts.len() == 1 {
+                    return Some(Step::Done(parts[0]));
+                }
+                if !self.canonical(&mut parts) {
+                    return None;
+                }
+                ClassExpr::And(parts)
             }
             ClassExpr::Thing => ClassExpr::Nothing,
             ClassExpr::Nothing => ClassExpr::Thing,
-            ClassExpr::Not(x) => return self.nnf(x),
-            ClassExpr::And(xs) => {
-                let xs: Option<Vec<ExprId>> = xs.iter().map(|&x| self.nnf_not(x)).collect();
-                ClassExpr::Or(crate::model::canonical(xs?))
-            }
-            ClassExpr::Or(xs) => {
-                let xs: Option<Vec<ExprId>> = xs.iter().map(|&x| self.nnf_not(x)).collect();
-                ClassExpr::And(crate::model::canonical(xs?))
-            }
-            ClassExpr::Some(r, x) => ClassExpr::All(r, self.nnf_not(x)?),
-            ClassExpr::All(r, x) => ClassExpr::Some(r, self.nnf_not(x)?),
+            ClassExpr::Not(x) => return Some(Step::Then(x, false)),
+            ClassExpr::And(_) | ClassExpr::Or(_) => unreachable!("read in place"),
+            ClassExpr::Some(r, x) => return Some(Step::wrap(x, true, ClassExpr::All, r)),
+            ClassExpr::All(r, x) => return Some(Step::wrap(x, true, ClassExpr::Some, r)),
             ClassExpr::Min(0, _, _) => ClassExpr::Nothing,
-            ClassExpr::Min(n, r, x) => ClassExpr::Max(n - 1, r, self.nnf(x)?),
-            ClassExpr::Max(n, r, x) => ClassExpr::Min(n.checked_add(1)?, r, self.nnf(x)?),
+            ClassExpr::Min(n, r, x) => {
+                return Some(Step::count(x, false, ClassExpr::Max, n - 1, r));
+            }
+            ClassExpr::Max(n, r, x) => {
+                let n = n.checked_add(1)?;
+                return Some(Step::count(x, false, ClassExpr::Min, n, r));
+            }
             ClassExpr::Exact(n, r, x) => {
-                let x = self.nnf(x)?;
-                let more = self.e(ClassExpr::Min(n.checked_add(1)?, r, x));
-                if n == 0 {
-                    return Some(more);
-                }
-                let fewer = self.e(ClassExpr::Max(n - 1, r, x));
-                ClassExpr::Or(crate::model::canonical(vec![fewer, more]))
+                return Some(Step::Operand(x, false, Waiting::NotExact(n, r)));
             }
             ClassExpr::HasValue(r, a) => {
                 let nominal = self.e(ClassExpr::OneOf(vec![a]));
+                // A nominal's complement is read at once: no operand to wait for.
                 let not = self.nnf_not(nominal)?;
                 ClassExpr::All(r, not)
             }
@@ -386,17 +702,86 @@ impl<'a> Normaliser<'a> {
             ClassExpr::DataExact(n, d, r) => {
                 let more = self.e(ClassExpr::DataMin(n.checked_add(1)?, d, r));
                 if n == 0 {
-                    return Some(more);
+                    return Some(Step::Done(more));
                 }
                 let fewer = self.e(ClassExpr::DataMax(n - 1, d, r));
                 ClassExpr::Or(crate::model::canonical(vec![fewer, more]))
             }
             ClassExpr::DataHasValue(d, v) => {
-                let one = RangeId(self.ranges.intern(DataRange::OneOf(vec![v])));
+                let one = self.range(DataRange::OneOf(vec![v]));
                 ClassExpr::DataAll(d, self.range_not(one))
             }
         };
-        Some(self.e(out))
+        Some(Step::Done(self.e(out)))
+    }
+
+    /// The intersection (`or`: the union) of the forms of the operands of `of`, `first` the
+    /// first, each negated or none: its first operand to normalise, or the empty one.
+    fn nnf_set(&mut self, of: ExprId, first: Option<ExprId>, negated: bool, or: bool) -> Step {
+        let Some(first) = first else {
+            return Step::Done(self.e(if or {
+                ClassExpr::Or(Vec::new())
+            } else {
+                ClassExpr::And(Vec::new())
+            }));
+        };
+        let then = Waiting::Set {
+            negated,
+            or,
+            of,
+            next: 1,
+            done: Vec::new(),
+        };
+        Step::Operand(first, negated, then)
+    }
+
+    /// What `then` builds of its operand's form `x`.
+    fn nnf_resume(&mut self, then: Waiting, x: ExprId) -> Option<Step> {
+        let out = match then {
+            Waiting::Set {
+                negated,
+                or,
+                of,
+                next,
+                mut done,
+            } => {
+                done.push(x);
+                if let Some(&operand) = self.operands(of).get(next) {
+                    let then = Waiting::Set {
+                        negated,
+                        or,
+                        of,
+                        next: next + 1,
+                        done,
+                    };
+                    return Some(Step::Operand(operand, negated, then));
+                }
+                if !self.canonical(&mut done) {
+                    return None;
+                }
+                if or {
+                    ClassExpr::Or(done)
+                } else {
+                    ClassExpr::And(done)
+                }
+            }
+            Waiting::Wrap(make, r) => make(r, x),
+            Waiting::Count(make, n, r) => make(n, r, x),
+            Waiting::Exact(n, r) => {
+                let min = self.e(ClassExpr::Min(n, r, x));
+                let max = self.e(ClassExpr::Max(n, r, x));
+                ClassExpr::And(crate::model::canonical(vec![min, max]))
+            }
+            Waiting::NotExact(n, r) => {
+                let more = self.e(ClassExpr::Min(n.checked_add(1)?, r, x));
+                if n == 0 {
+                    return Some(Step::Done(more));
+                }
+                let fewer = self.e(ClassExpr::Max(n - 1, r, x));
+                ClassExpr::Or(crate::model::canonical(vec![fewer, more]))
+            }
+        };
+        Some(Step::Done(self.e(out)))
     }
 
     // Axioms ---------------------------------------------------------------------------
@@ -421,19 +806,20 @@ impl<'a> Normaliser<'a> {
         });
     }
 
-    fn sub(&mut self, sub: ExprId, sup: ExprId, source: usize) {
+    fn sub(&mut self, mut sub: ExprId, mut sup: ExprId, source: usize) {
         // `∃R.D ⊑ E` over a non-simple R as the equivalent `D ⊑ ∀R⁻.E`, as `fresh_negative`
         // does for nested occurrences: Horn through R⁻'s automaton where E is a literal.
         // Read as `∀R.¬D ⊔ E`, R's start state stands beside E in a head with an empty
         // body, a disjunction at every node (ore_ont_10212: definitions `C ≡ ∃has_part.D`
         // over the transitive has_part grew the model without end; HermiT 0.2 s).
-        // Only the shape is read here: `sub` itself goes in negated, below.
-        if let Some(nnf_sub) = self.nnf(sub)
-            && let ClassExpr::Some(r, d) = self.get(nnf_sub)
+        // Only the shape is read here: `sub` itself goes in negated, below. Each such
+        // existential in turn, in a loop (their nesting depth is no call depth).
+        while let Some(nnf_sub) = self.nnf(sub)
+            && let ClassExpr::Some(r, d) = *self.get(nnf_sub)
             && self.non_simple.contains(&r.named())
         {
-            let all = self.e(ClassExpr::All(r.inverse(), sup));
-            return self.sub(d, all, source);
+            sup = self.e(ClassExpr::All(r.inverse(), sup));
+            sub = d;
         }
         let (Some(a), Some(b)) = (self.nnf_not(sub), self.nnf(sup)) else {
             return self.uncounted(source);
@@ -448,28 +834,34 @@ impl<'a> Normaliser<'a> {
     }
 
     /// The current taker takes the shared name `name` from the caches; if `name`'s
-    /// definition can't be read in full, neither can the taker.
+    /// definition can't be read in full, neither can the taker, for each of its causes.
     fn take(&mut self, name: u32) {
         self.takers.entry(name).or_default().push(self.taker);
-        if let Some(&why) = self.failed.get(&name) {
-            self.fail(self.taker, why);
+        if let Some(causes) = self.failed.get(&name) {
+            for why in causes.clone() {
+                self.fail(self.taker, why);
+            }
         }
     }
 
     /// `taker` can't be read in full (`why`): what it gave until then holds, the rest is
     /// left out. An axiom is unsupported; a shared name's definition fails, and so does
     /// everything that took the name, then or later (`take`): each is weaker without it.
+    /// Each cause of a name's goes to its takers once, so every taker has every cause,
+    /// whatever order the names were taken and failed in. Once the task is stopped nothing
+    /// is recorded: the normalisation ends with that stop.
     fn fail(&mut self, taker: Taker, why: Unsupported) {
+        if self.stopped.is_some() {
+            return;
+        }
         let mut todo = vec![taker];
         while let Some(taker) = todo.pop() {
             match taker {
-                Taker::Axiom(index) => {
-                    if !self.out.unsupported.contains(&(index, why)) {
-                        self.out.unsupported.push((index, why));
-                    }
-                }
+                Taker::Axiom(index) => self.leave_out(index, why),
                 Taker::Name(name) => {
-                    if self.failed.insert(name, why).is_none() {
+                    let causes = self.failed.entry(name).or_default();
+                    if !causes.contains(&why) {
+                        causes.push(why);
                         todo.extend(self.takers.get(&name).into_iter().flatten());
                     }
                 }
@@ -503,28 +895,31 @@ impl<'a> Normaliser<'a> {
     /// Whether `axiom` mentions the universal data property (the object one is encoded
     /// before: `universal.rs`).
     fn uses_top(&self, axiom: &Axiom) -> bool {
-        let Some(top) = self.ontology.builtin.top_data else {
-            return false;
-        };
-        crate::properties::mentions(self.ontology, axiom, &|t| t == top)
+        self.mentions.in_axiom(axiom, TOP_DATA)
     }
 
     /// The bottom properties relate nothing: `⊤ ⊑ ∀R.⊥` for the object property (a GCI,
     /// so that a chain reaching it passes R's automaton), `R(x, v) → ⊥` for the data
-    /// property; from each axiom that mentions them.
+    /// property; from each axiom that mentions them, a unit each. Without either, no pass.
     fn bottom_properties(&mut self) {
         let builtin = self.ontology.builtin;
+        if builtin.bottom_object.is_none() && builtin.bottom_data.is_none() {
+            return;
+        }
         let ontology = self.ontology;
         for (index, axiom) in ontology.axioms.iter().enumerate() {
+            if !self.work(1) {
+                return;
+            }
             if let Some(bottom) = builtin.bottom_object
-                && crate::properties::mentions(ontology, axiom, &|t| t == bottom)
+                && self.mentions.in_axiom(axiom, BOTTOM_OBJECT)
             {
                 let nothing = self.e(ClassExpr::Nothing);
                 let none = self.e(ClassExpr::All(ObjProp::Named(bottom), nothing));
                 self.gci(Vec::new(), vec![Item::Expr(none)], index);
             }
             if let Some(bottom) = builtin.bottom_data
-                && crate::properties::mentions(ontology, axiom, &|t| t == bottom)
+                && self.mentions.in_axiom(axiom, BOTTOM_DATA)
             {
                 self.add(
                     vec![BodyAtom::Data(bottom, Var::X, Var::V(0))],
@@ -747,45 +1142,50 @@ impl<'a> Normaliser<'a> {
                 );
             }
             Axiom::DatatypeDefinition(t, r) => {
-                self.out
-                    .unsupported
-                    .push((index, Unsupported::DatatypeDefinitions));
-                self.out.definitions.push((*t, *r));
+                self.leave_out(index, Unsupported::DatatypeDefinitions);
+                self.put(|o| &mut o.definitions, (*t, *r));
             }
             Axiom::HasKey(c, objects, data) => {
-                self.out.unsupported.push((index, Unsupported::Keys));
+                self.leave_out(index, Unsupported::Keys);
                 self.key(index, *c, objects, data);
             }
             Axiom::ClassAssertion(c, a) => {
-                let Some(c) = self.nnf(*c) else {
-                    return self.uncounted(index);
+                // A positive atomic class is its own normal form: no walk, no memo entry.
+                let c = match *self.get(*c) {
+                    ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => *c,
+                    _ => match self.nnf(*c) {
+                        Some(c) => c,
+                        None => return self.uncounted(index),
+                    },
                 };
-                let concept = match self.get(c) {
+                let concept = match *self.get(c) {
                     ClassExpr::Class(name) => Concept::Named(name),
                     ClassExpr::Thing => return,
                     _ => Concept::Fresh(self.fresh_positive(c, index)),
                 };
-                self.out.facts.concepts.push((concept, *a, index));
+                self.put(|o| &mut o.facts.concepts, (concept, *a, index));
             }
             Axiom::ObjectPropertyAssertion(p, a, b) => {
-                self.out.facts.roles.push((*p, *a, *b, index))
+                self.put(|o| &mut o.facts.roles, (*p, *a, *b, index))
             }
             Axiom::NegativeObjectPropertyAssertion(p, a, b) => {
-                self.out.facts.not_roles.push((*p, *a, *b, index))
+                self.put(|o| &mut o.facts.not_roles, (*p, *a, *b, index))
             }
-            Axiom::DataPropertyAssertion(p, a, v) => self.out.facts.data.push((*p, *a, *v, index)),
+            Axiom::DataPropertyAssertion(p, a, v) => {
+                self.put(|o| &mut o.facts.data, (*p, *a, *v, index))
+            }
             Axiom::NegativeDataPropertyAssertion(p, a, v) => {
-                self.out.facts.not_data.push((*p, *a, *v, index))
+                self.put(|o| &mut o.facts.not_data, (*p, *a, *v, index))
             }
             Axiom::SameIndividual(xs) => {
                 for pair in xs.windows(2) {
-                    self.out.facts.same.push((pair[0], pair[1], index));
+                    self.put(|o| &mut o.facts.same, (pair[0], pair[1], index));
                 }
             }
             Axiom::DifferentIndividuals(xs) => {
                 for (i, &a) in xs.iter().enumerate() {
                     for &b in &xs[i + 1..] {
-                        self.out.facts.different.push((a, b, index));
+                        self.put(|o| &mut o.facts.different, (a, b, index));
                     }
                 }
             }
@@ -810,7 +1210,7 @@ impl<'a> Normaliser<'a> {
             variables(&mut 0, data.len()),
             variables(&mut 1, objects.len()),
         ) else {
-            self.out.unsupported.push((index, Unsupported::TooWide));
+            self.leave_out(index, Unsupported::TooWide);
             return;
         };
         // A non-simple property with no named individual to reach: no pair the key merges,
@@ -825,7 +1225,7 @@ impl<'a> Normaliser<'a> {
         let Some(c) = self.nnf(class) else {
             return self.uncounted(index);
         };
-        let concept = match self.get(c) {
+        let concept = match *self.get(c) {
             ClassExpr::Thing => None,
             ClassExpr::Class(a) => Some(Concept::Named(a)),
             _ => match self.fresh_negative(c, index) {
@@ -863,19 +1263,23 @@ impl<'a> Normaliser<'a> {
                 body.push(Self::edge(p, y, z));
             }
         }
-        self.out.rules.push(SafeRule {
-            body,
-            head: vec![HeadAtom::Equal(x, y)],
-            source: index,
-            reach,
-        });
+        self.put(
+            |o| &mut o.rules,
+            SafeRule {
+                body,
+                head: vec![HeadAtom::Equal(x, y)],
+                source: index,
+                reach,
+            },
+        );
     }
 
     // Fresh names ----------------------------------------------------------------------
 
     fn new_fresh(&mut self, of: FreshOf) -> u32 {
-        self.out.fresh.push(of);
-        (self.out.fresh.len() - 1) as u32
+        let name = self.out.fresh.len() as u32;
+        self.put(|o| &mut o.fresh, of);
+        name
     }
 
     /// A fresh `Q ⊑ e` (`e` in negation normal form).
@@ -906,7 +1310,7 @@ impl<'a> Normaliser<'a> {
             self.take(q);
             return Some(q);
         }
-        let through = match self.get(e) {
+        let through = match *self.get(e) {
             ClassExpr::Some(r, d) if self.non_simple.contains(&r.named()) => Some((r, d)),
             _ => None,
         };
@@ -929,6 +1333,8 @@ impl<'a> Normaliser<'a> {
             let outer = std::mem::replace(&mut self.taker, Taker::Name(q));
             let start = self.automaton(r.inverse(), Item::Fresh(q), source);
             self.taker = outer;
+            // Stopped: the normalisation ends with that stop, so nothing more is made.
+            let start = start?;
             self.define(
                 q,
                 Vec::new(),
@@ -944,7 +1350,7 @@ impl<'a> Normaliser<'a> {
     /// Whether `c` (in negation normal form) clausifies into body atoms only: a negated
     /// name or nominal, or `⊥`.
     fn negative_filler(&self, c: ExprId) -> bool {
-        match self.get(c) {
+        match *self.get(c) {
             ClassExpr::Nothing => true,
             ClassExpr::Not(inner) => match self.get(inner) {
                 ClassExpr::Class(_) => true,
@@ -958,7 +1364,9 @@ impl<'a> Normaliser<'a> {
     // Clausification -------------------------------------------------------------------
 
     fn drain(&mut self) {
-        while let Some(gci) = self.queue.pop() {
+        while self.work(1)
+            && let Some(gci) = self.queue.pop()
+        {
             self.taker = gci.taker;
             if let Err(why) = self.clausify(gci) {
                 self.fail(self.taker, why);
@@ -967,27 +1375,51 @@ impl<'a> Normaliser<'a> {
     }
 
     /// The disjuncts of `items`, flattened; `None` if one is `⊤` (a tautology): `⊤`, `∀R.⊤`,
-    /// `≥ 0 R.C`. Before `clausify` takes any shared name, so a tautology takes none.
+    /// `≥ 0 R.C`. Before `clausify` takes any shared name, so a tautology takes none. Each
+    /// expression is expanded once per call, deduplicated before it is descended into: a
+    /// union shared along many paths costs its size, not the number of paths.
     fn flatten(&mut self, items: Vec<Item>) -> Option<Vec<Item>> {
+        let mut seen = std::mem::take(&mut self.flattened);
+        let out = self.flatten_seen(items, &mut seen);
+        seen.clear();
+        self.flattened = seen;
+        out
+    }
+
+    fn flatten_seen(
+        &mut self,
+        items: Vec<Item>,
+        seen: &mut HashSet<ExprId, foldhash::fast::RandomState>,
+    ) -> Option<Vec<Item>> {
         let mut out = Vec::new();
         let mut stack = items;
         while let Some(item) = stack.pop() {
-            match item {
-                Item::Expr(e) => match self.get(e) {
-                    ClassExpr::Thing | ClassExpr::Min(0, ..) | ClassExpr::DataMin(0, ..) => {
+            if !self.work(1) {
+                return None;
+            }
+            let Item::Expr(e) = item else {
+                out.push(item);
+                continue;
+            };
+            // Read in place: a union is copied onto the stack only the first time.
+            match self.classes.get(e.0) {
+                ClassExpr::Thing | ClassExpr::Min(0, ..) | ClassExpr::DataMin(0, ..) => {
+                    return None;
+                }
+                ClassExpr::All(_, c) if matches!(self.get(*c), ClassExpr::Thing) => return None,
+                ClassExpr::Nothing => {}
+                // A union reached again adds nothing: the rest are deduplicated below.
+                ClassExpr::Or(_) if !seen.insert(e) => {}
+                ClassExpr::Or(xs) => {
+                    let done = self.poll.extend(&mut stack, xs, Item::Expr);
+                    if !self.keep(done) {
                         return None;
                     }
-                    ClassExpr::All(_, c) if matches!(self.get(c), ClassExpr::Thing) => return None,
-                    ClassExpr::Nothing => {}
-                    ClassExpr::Or(xs) => stack.extend(xs.into_iter().map(Item::Expr)),
-                    _ => out.push(item),
-                },
+                }
                 _ => out.push(item),
             }
         }
-        out.sort_unstable();
-        out.dedup();
-        Some(out)
+        self.canonical(&mut out).then_some(out)
     }
 
     /// The clause of `gci`, or why it can't be read in full (`drain` fails its taker).
@@ -1014,23 +1446,51 @@ impl<'a> Normaliser<'a> {
             .iter()
             .try_fold(1usize, |acc, &(_, n)| acc.checked_mul(n))
             .unwrap_or(usize::MAX);
-        if let Some(&(e, _)) = conjuncts.first()
-            && product <= MAX_DISTRIBUTED
-            && let ClassExpr::And(xs) = self.get(e)
+        // A fresh name's definition of one conjunction, `Q ⊑ C₁ ⊓ … ⊓ Cₙ`, is split whatever
+        // n is: n GCIs of two disjuncts, nothing distributed, where a name for the
+        // conjunction would make a definition `Q ⊑ Q`. Any other split spends the axiom's
+        // descent ([`MAX_DESCENT`]): past it, the conjunction takes its name, one
+        // definition shared by every use (n inclusions `Aᵢ ⊑ W` of one wide `W` give n
+        // clauses and W's n, never n²).
+        let alone = items.len() == 2 && conjuncts.len() == 1 && matches!(gci.taker, Taker::Name(_));
+        // Looked up only where a conjunction would split.
+        let spent = |me: &Self| me.distributed.get(&gci.source).copied().unwrap_or(0);
+        if let Some(&(e, n)) = conjuncts.first()
+            && (alone || product <= MAX_DISTRIBUTED && spent(self) + n <= MAX_DESCENT)
         {
-            for x in xs {
+            if !alone {
+                self.distributed.insert(gci.source, spent(self) + n);
+            }
+            for at in 0..n {
+                if !self.work(items.len()) {
+                    break;
+                }
+                let x = self.operands(e)[at];
                 let mut split: Vec<Item> = items
                     .iter()
                     .copied()
                     .filter(|i| *i != Item::Expr(e))
                     .collect();
-                split.push(Item::Expr(x));
-                self.queue.push(Gci {
-                    body: gci.body.clone(),
-                    items: split,
-                    source: gci.source,
-                    taker: gci.taker,
+                // A conjunct that is itself a conjunction keeps its sharing: its fresh name,
+                // whose definition is split once however many GCIs reach it.
+                split.push(match self.classes.get(x.0) {
+                    ClassExpr::And(_) => Item::Fresh(self.fresh_positive(x, gci.source)),
+                    _ => Item::Expr(x),
                 });
+                if !self.canonical(&mut split) {
+                    break;
+                }
+                // A shared conjunction splits into equal GCIs along many paths: each is
+                // queued once, with the provenance that makes its clause.
+                let key = (gci.body.clone(), split.clone(), gci.source, gci.taker);
+                if self.split.insert(key) {
+                    self.queue.push(Gci {
+                        body: gci.body.clone(),
+                        items: split,
+                        source: gci.source,
+                        taker: gci.taker,
+                    });
+                }
             }
             return Ok(());
         }
@@ -1070,19 +1530,28 @@ impl<'a> Normaliser<'a> {
                 }
                 Item::Expr(e) => e,
             };
-            match self.get(e) {
+            if !self.work(1) {
+                return Ok(());
+            }
+            match *self.get(e) {
                 ClassExpr::Class(a) => head.push(HeadAtom::Concept(Concept::Named(a), Var::X)),
-                ClassExpr::Not(inner) => match self.get(inner) {
+                ClassExpr::Not(inner) => match *self.get(inner) {
                     ClassExpr::Class(a) => body.push(BodyAtom::Concept(Concept::Named(a), Var::X)),
-                    ClassExpr::OneOf(xs) if xs.len() == 1 => {
+                    ClassExpr::OneOf(ref xs) if xs.len() == 1 => {
                         body.push(BodyAtom::Nominal(xs[0], Var::X))
                     }
                     ClassExpr::HasSelf(r) => body.push(Self::edge(r, Var::X, Var::X)),
                     _ => unreachable!("negation normal form"),
                 },
-                ClassExpr::OneOf(xs) => {
-                    for a in xs {
-                        head.push(HeadAtom::Nominal(a, Var::X));
+                ClassExpr::OneOf(_) => {
+                    let ClassExpr::OneOf(xs) = self.classes.get(e.0) else {
+                        unreachable!("an enumeration")
+                    };
+                    let done = self
+                        .poll
+                        .extend(&mut head, xs, |a| HeadAtom::Nominal(a, Var::X));
+                    if !self.keep(done) {
+                        return Ok(());
                     }
                 }
                 ClassExpr::HasSelf(r) => head.push(Self::head_edge(r, Var::X, Var::X)),
@@ -1125,9 +1594,20 @@ impl<'a> Normaliser<'a> {
                             body.push(BodyAtom::Concept(Concept::Fresh(p), Var::X));
                             continue;
                         }
-                        // Along the automaton of r: its start state at x.
-                        let start = self.automaton(r, Item::Expr(c), gci.source);
+                        // Along the automaton of r: its start state at x. Stopped, the
+                        // normalisation ends with that stop: the clause is dropped.
+                        let Some(start) = self.automaton(r, Item::Expr(c), gci.source) else {
+                            return Ok(());
+                        };
                         head.push(HeadAtom::Concept(Concept::Fresh(start), Var::X));
+                        continue;
+                    }
+                    // `x`, the successors and data values so far, and this successor: past
+                    // the engines' width, the universal stands for its fresh name.
+                    let width = 2 + next_y as usize + next_v as usize;
+                    if many && width > self.max_clause_variables {
+                        let q = self.fresh_positive(e, gci.source);
+                        head.push(HeadAtom::Concept(Concept::Fresh(q), Var::X));
                         continue;
                     }
                     let Some(ys) = variables(&mut next_y, 1) else {
@@ -1138,7 +1618,7 @@ impl<'a> Normaliser<'a> {
                     self.at(c, y, &mut body, &mut head, gci.source);
                 }
                 ClassExpr::Max(n, r, c) => {
-                    let filler = match self.get(c) {
+                    let filler = match *self.get(c) {
                         ClassExpr::Thing => None,
                         ClassExpr::Class(a) => Some(Concept::Named(a)),
                         _ => match self.fresh_negative(c, gci.source) {
@@ -1218,7 +1698,7 @@ impl<'a> Normaliser<'a> {
                 ClassExpr::Thing | ClassExpr::Nothing | ClassExpr::Or(_) => {
                     unreachable!("flattened")
                 }
-                other => unreachable!("not in negation normal form: {other:?}"),
+                ref other => unreachable!("not in negation normal form: {other:?}"),
             }
         }
         self.add(body, head, gci.source);
@@ -1227,11 +1707,11 @@ impl<'a> Normaliser<'a> {
 
     /// The filler of an at-least atom for `c`.
     fn filler(&mut self, c: ExprId, source: usize) -> Filler {
-        match self.get(c) {
+        match *self.get(c) {
             ClassExpr::Thing => Filler::Top,
             ClassExpr::Class(a) => Filler::Is(Concept::Named(a)),
             ClassExpr::Not(inner) if matches!(self.get(inner), ClassExpr::Class(_)) => {
-                let ClassExpr::Class(a) = self.get(inner) else {
+                let ClassExpr::Class(a) = *self.get(inner) else {
                     unreachable!()
                 };
                 Filler::Not(Concept::Named(a))
@@ -1249,21 +1729,23 @@ impl<'a> Normaliser<'a> {
         head: &mut Vec<HeadAtom>,
         source: usize,
     ) {
-        match self.get(c) {
+        match *self.get(c) {
             ClassExpr::Nothing => {}
             ClassExpr::Class(a) => head.push(HeadAtom::Concept(Concept::Named(a), y)),
-            ClassExpr::Not(inner) => match self.get(inner) {
+            ClassExpr::Not(inner) => match *self.get(inner) {
                 ClassExpr::Class(a) => body.push(BodyAtom::Concept(Concept::Named(a), y)),
-                ClassExpr::OneOf(xs) if xs.len() == 1 => body.push(BodyAtom::Nominal(xs[0], y)),
+                ClassExpr::OneOf(ref xs) if xs.len() == 1 => body.push(BodyAtom::Nominal(xs[0], y)),
                 _ => {
                     let q = self.fresh_positive(c, source);
                     head.push(HeadAtom::Concept(Concept::Fresh(q), y));
                 }
             },
-            ClassExpr::OneOf(xs) => {
-                for a in xs {
-                    head.push(HeadAtom::Nominal(a, y));
-                }
+            ClassExpr::OneOf(_) => {
+                let ClassExpr::OneOf(xs) = self.classes.get(c.0) else {
+                    unreachable!("an enumeration")
+                };
+                let done = self.poll.extend(head, xs, |a| HeadAtom::Nominal(a, y));
+                self.keep(done);
             }
             _ => {
                 let q = self.fresh_positive(c, source);
@@ -1304,7 +1786,7 @@ impl<'a> Normaliser<'a> {
             None => {
                 let at = self.out.clauses.len();
                 self.clause_index.insert(key, at);
-                self.out.clauses.push(clause);
+                self.put(|o| &mut o.clauses, clause);
                 at
             }
         };
@@ -1319,23 +1801,42 @@ impl<'a> Normaliser<'a> {
     /// (directly, or through a definition that takes it), not only by the one that made it:
     /// a cache hit returns the name, and the clauses stay one (review A-1204: `(A ⊓ B)(a)`,
     /// `(A ⊓ B)(b)` share `Q ⊑ A ⊓ B`, and `A(b)` needs the second assertion alone). A
-    /// clause gets a source set per such axiom, with what else it needs.
+    /// clause gets a source set per such axiom, with what else it needs; a unit a clause and
+    /// a set, each set's elements one more.
     fn shared_sources(&mut self) {
         let mut by_clause: HashMap<usize, Vec<(u32, Vec<usize>)>> = HashMap::new();
         for (clause, name, with) in std::mem::take(&mut self.defined) {
+            if !self.work(1) {
+                return;
+            }
             by_clause.entry(clause).or_default().push((name, with));
         }
+        // Each name's axioms, the names in the order they were made: one made inside
+        // another's definition comes after it, so a walk ends at a name walked already, and a
+        // chain of names is walked once, not once a name.
+        let mut names: Vec<u32> = by_clause.values().flatten().map(|&(n, _)| n).collect();
         let mut taking: HashMap<u32, Vec<usize>> = HashMap::new();
+        let walked = self.poll.canonical(&mut names).and_then(|()| {
+            names.iter().try_for_each(|&name| {
+                let axioms = taking_axioms(&self.takers, name, &taking, self.poll)?;
+                taking.insert(name, axioms);
+                Ok(())
+            })
+        });
+        if let Err(stop) = walked {
+            self.stopped.get_or_insert(stop);
+            return;
+        }
         for (clause, mut uses) in by_clause {
             uses.sort_unstable();
             uses.dedup();
-            let sources = &mut self.out.clauses[clause].sources;
+            let mut sources = std::mem::take(&mut self.out.clauses[clause].sources);
             let mut seen: HashSet<Vec<usize>> = sources.iter().cloned().collect();
-            for (name, with) in uses {
-                let axioms = taking
-                    .entry(name)
-                    .or_insert_with(|| taking_axioms(&self.takers, name));
-                for &axiom in axioms.iter() {
+            'uses: for (name, with) in uses {
+                for &axiom in &taking[&name] {
+                    if !self.work(2 + with.len()) {
+                        break 'uses;
+                    }
                     let mut set = with.clone();
                     set.push(axiom);
                     set.sort_unstable();
@@ -1344,6 +1845,10 @@ impl<'a> Normaliser<'a> {
                         sources.push(set);
                     }
                 }
+            }
+            self.out.clauses[clause].sources = sources;
+            if self.stopped.is_some() {
+                return;
             }
         }
     }
@@ -1422,11 +1927,15 @@ impl<'a> Normaliser<'a> {
     /// The role expressions equivalent to `r` (`r` included), each with the role
     /// inclusions that make it a subrole of `r`: those `r` reaches by the single-role
     /// inclusions and that reach `r` back. `R ⊑ S⁻` with `S ⊑ R⁻` (an inverse pair)
-    /// makes `S⁻` one of `R`'s.
+    /// makes `S⁻` one of `R`'s. With the role classes made, both searches stay in `r`'s
+    /// class: a role on a path from `r` to a member reaches `r` too, so the members and
+    /// their first paths are the same.
     fn equivalents(&self, r: ObjProp) -> Vec<(ObjProp, Vec<usize>)> {
         if let Some(known) = self.equivalent.borrow().get(&r) {
             return known.clone();
         }
+        let classes = self.role_classes.as_ref();
+        let inside = |y: ObjProp| classes.is_none_or(|c| c.of(y) == c.of(r));
         // The role expressions reachable from `from` along `edges`, each with the
         // inclusions on the way (breadth first: one path each).
         let reach = |edges: &HashMap<ObjProp, Vec<(ObjProp, usize)>>| {
@@ -1438,7 +1947,7 @@ impl<'a> Normaliser<'a> {
                 let x = queue[at];
                 at += 1;
                 for &(y, axiom) in edges.get(&x).into_iter().flatten() {
-                    if !seen.contains_key(&y) {
+                    if !seen.contains_key(&y) && inside(y) {
                         let mut via = seen[&x].clone();
                         via.push(axiom);
                         seen.insert(y, via);
@@ -1625,11 +2134,34 @@ impl<'a> Normaliser<'a> {
         Some(nfa)
     }
 
-    /// The start state's fresh name of `∀ role. filler` along `role`'s automaton.
-    fn automaton(&mut self, role: ObjProp, filler: Item, source: usize) -> u32 {
+    /// The start state's fresh name of `∀ role. filler` along `role`'s automaton; `None` once
+    /// the task is stopped, with nothing built or kept.
+    fn automaton(&mut self, role: ObjProp, filler: Item, source: usize) -> Option<u32> {
+        if self.stopped.is_some() {
+            return None;
+        }
         if let Some(&start) = self.automata.get(&(role, filler)) {
             self.take(start);
-            return start;
+            return Some(start);
+        }
+        // The role classes and the irregular roles, each a pass over the whole role hierarchy
+        // on the task's poll, made at the first automaton: a stop in either ends it here.
+        if self.role_classes.is_none() {
+            let made = role_classes(&self.up, self.poll).and_then(|known| {
+                let top = self.ontology.builtin.top_object;
+                let irregular = irregular_roles(&self.rias, top, &known, self.poll)?;
+                Ok((known, irregular))
+            });
+            match made {
+                Ok((known, irregular)) => {
+                    self.role_classes = Some(known);
+                    self.irregular_roles = Some(irregular);
+                }
+                Err(stop) => {
+                    self.stopped = Some(stop);
+                    return None;
+                }
+            }
         }
         let nfa = match self.nfas.get(&role) {
             Some(known) => known.clone(),
@@ -1656,7 +2188,7 @@ impl<'a> Normaliser<'a> {
             self.automata.insert((role, filler), q);
             self.take(q);
             self.fail(Taker::Name(q), Unsupported::IrregularRoleHierarchy);
-            return q;
+            return Some(q);
         };
         let names: Vec<u32> = (0..nfa.states)
             .map(|state| self.new_fresh(FreshOf::State { role, state }))
@@ -1664,6 +2196,16 @@ impl<'a> Normaliser<'a> {
         let start = names[nfa.start as usize];
         self.automata.insert((role, filler), start);
         self.take(start);
+        if self
+            .irregular_roles
+            .as_ref()
+            .is_some_and(|irregular| irregular.contains(&role.named()))
+        {
+            self.fail(
+                Taker::Name(start),
+                Unsupported::RoleAutomatonOutsideRegularClass,
+            );
+        }
         let state = |s: u32| Concept::Fresh(names[s as usize]);
         // A transition needs the universal and the role inclusions of its edge together
         // (justifications through a role hierarchy or chain name them: found by the
@@ -1697,7 +2239,7 @@ impl<'a> Normaliser<'a> {
             vec![Item::NotFresh(names[nfa.end as usize]), filler],
             source,
         );
-        start
+        Some(start)
     }
 
     /// The automaton less the transitions another transition between the same states
@@ -1748,8 +2290,7 @@ impl<'a> Normaliser<'a> {
         nfa
     }
 
-    fn finish(mut self) -> Normalised {
-        self.shared_sources();
+    fn finish(self) -> NormalisedData<A> {
         let mut out = self.out;
         out.classes = self.classes;
         out.ranges = self.ranges;
@@ -1757,32 +2298,236 @@ impl<'a> Normaliser<'a> {
     }
 }
 
+/// Roles equivalent by the single-role inclusions: the classes of more than one role.
+#[derive(Default)]
+struct RoleClasses {
+    /// Each role of such a class: its least member under `ObjProp`'s order.
+    least: HashMap<ObjProp, ObjProp>,
+    /// Each such class's members (in no order), by its least.
+    members: HashMap<ObjProp, Vec<ObjProp>>,
+}
+
+impl RoleClasses {
+    /// The least member of `r`'s class: `r` itself where it is alone.
+    fn of(&self, r: ObjProp) -> ObjProp {
+        self.least.get(&r).copied().unwrap_or(r)
+    }
+}
+
+/// The strongly connected components of `up`, the single-role inclusions: a role's class
+/// is what it reaches and what reaches it back, as [`Normaliser::equivalents`] finds it.
+/// Iterative Tarjan as [`irregular_role_nodes`]; each root tried, node, edge, frame
+/// returned from, member popped and member named a unit of `poll`'s.
+fn role_classes(
+    up: &HashMap<ObjProp, Vec<(ObjProp, usize)>>,
+    poll: &mut Poll<'_>,
+) -> Result<RoleClasses, Stop> {
+    let next = |role| up.get(&role).map_or(&[][..], Vec::as_slice);
+    let mut active = HashMap::new();
+    let mut closed = HashSet::new();
+    let mut members = Vec::new();
+    let mut classes = RoleClasses::default();
+    for &root in up.keys() {
+        poll.tick(1)?;
+        if closed.contains(&root) {
+            continue;
+        }
+        active.insert(root, closed.len());
+        members.push(root);
+        let mut calls = vec![(root, next(root).iter(), closed.len())];
+        while let Some((role, edges, low)) = calls.last_mut() {
+            if let Some(&(child, _)) = edges.next() {
+                poll.tick(1)?;
+                if let Some(&index) = active.get(&child) {
+                    *low = (*low).min(index);
+                } else if !closed.contains(&child) {
+                    poll.tick(1)?;
+                    let index = closed.len() + active.len();
+                    active.insert(child, index);
+                    members.push(child);
+                    calls.push((child, next(child).iter(), index));
+                }
+                continue;
+            }
+            let (role, low) = (*role, *low);
+            calls.pop();
+            poll.tick(1)?;
+            if low == active[&role] {
+                let (mut class, mut least) = (Vec::new(), role);
+                while let Some(p) = members.pop() {
+                    poll.tick(1)?;
+                    active.remove(&p);
+                    closed.insert(p);
+                    least = least.min(p);
+                    class.push(p);
+                    if p == role {
+                        break;
+                    }
+                }
+                if class.len() > 1 {
+                    for &p in &class {
+                        poll.tick(1)?;
+                        classes.least.insert(p, least);
+                    }
+                    classes.members.insert(least, class);
+                }
+            }
+            if let Some((_, _, parent_low)) = calls.last_mut() {
+                *parent_low = (*parent_low).min(low);
+            }
+        }
+    }
+    Ok(classes)
+}
+
+/// Named roles whose automata depend on an impossible HKS Definition 2 order, from the role
+/// inclusions `rias` (but those into `top`, the top object property) over the role classes
+/// `known`: each inclusion's roles, and each member of their classes, a unit of `poll`'s.
+fn irregular_roles(
+    rias: &[(Vec<ObjProp>, Term, usize)],
+    top: Option<Term>,
+    known: &RoleClasses,
+    poll: &mut Poll<'_>,
+) -> Result<HashSet<Term>, Stop> {
+    let node = |p: ObjProp| known.of(p).min(known.of(p.inverse()));
+    // Each role of an inclusion, either way round, by its class: the least member.
+    let mut mentioned = HashSet::new();
+    let mut edges: HashMap<ObjProp, Vec<ObjProp>> = HashMap::new();
+    for (chain, upper, _) in rias.iter().filter(|(_, upper, _)| Some(*upper) != top) {
+        poll.tick(1 + chain.len())?;
+        let upper = ObjProp::Named(*upper);
+        for role in chain.iter().copied().chain([upper]) {
+            mentioned.extend([known.of(role), known.of(role.inverse())]);
+        }
+        let root = node(upper);
+        let same = |p: ObjProp| known.of(p) == known.of(upper);
+        match chain.as_slice() {
+            [p] if node(*p) == root => continue,
+            [p, q] if same(*p) && same(*q) => continue,
+            _ => {}
+        }
+        let start = usize::from(chain.first().copied().is_some_and(same));
+        let end = usize::from(chain.last().copied().is_some_and(same));
+        let down = edges.entry(root).or_default();
+        if start + end == 2 {
+            down.push(root);
+        } else {
+            down.extend(chain[start..chain.len() - end].iter().copied().map(node));
+        }
+    }
+    let irregular = irregular_role_nodes(&edges);
+    let mut out = HashSet::new();
+    for least in mentioned {
+        let members = known
+            .members
+            .get(&least)
+            .map_or(std::slice::from_ref(&least), Vec::as_slice);
+        // A chunk at a time, so a large class is polled within it, not once for all of it.
+        for part in members.chunks(nrese_exec::POLL_UNITS as usize) {
+            poll.tick(part.len())?;
+            let named = part.iter().filter(|&&p| irregular.contains(&node(p)));
+            out.extend(named.map(|p| p.named()));
+        }
+    }
+    Ok(out)
+}
+
+/// Iterative Tarjan: a component is irregular if cyclic or if it reaches one already closed.
+fn irregular_role_nodes(edges: &HashMap<ObjProp, Vec<ObjProp>>) -> HashSet<ObjProp> {
+    let down = |role| edges.get(&role).map_or(&[][..], Vec::as_slice);
+    let mut active = HashMap::new();
+    let mut closed = HashMap::new();
+    let mut members = Vec::new();
+    for &root in edges.keys() {
+        if closed.contains_key(&root) {
+            continue;
+        }
+        active.insert(root, closed.len());
+        members.push(root);
+        let mut calls = vec![(root, down(root).iter(), closed.len())];
+        while let Some((role, children, low)) = calls.last_mut() {
+            if let Some(&child) = children.next() {
+                if let Some(&index) = active.get(&child) {
+                    *low = (*low).min(index);
+                } else if !closed.contains_key(&child) {
+                    let index = closed.len() + active.len();
+                    active.insert(child, index);
+                    members.push(child);
+                    calls.push((child, down(child).iter(), index));
+                }
+                continue;
+            }
+            let (role, low) = (*role, *low);
+            calls.pop();
+            if low == active[&role] {
+                let bad = members.last() != Some(&role)
+                    || down(role)
+                        .iter()
+                        .any(|p| *p == role || closed.get(p) == Some(&true));
+                while let Some(p) = members.pop() {
+                    active.remove(&p);
+                    closed.insert(p, bad);
+                    if p == role {
+                        break;
+                    }
+                }
+            }
+            if let Some((_, _, parent_low)) = calls.last_mut() {
+                *parent_low = (*parent_low).min(low);
+            }
+        }
+    }
+    closed
+        .into_iter()
+        .filter_map(|(p, bad)| bad.then_some(p))
+        .collect()
+}
+
 /// The axioms that take the shared name `name`, directly or through the definitions of
-/// the names that take it (sorted).
-fn taking_axioms(takers: &HashMap<u32, Vec<Taker>>, name: u32) -> Vec<usize> {
+/// the names that take it (sorted), each taker a unit of `poll`'s: a name many axioms take
+/// has as many. A name in `walked` adds its axioms there, a unit each, and isn't walked
+/// again: what it reaches, `name` reaches too.
+fn taking_axioms(
+    takers: &HashMap<u32, Vec<Taker>>,
+    name: u32,
+    walked: &HashMap<u32, Vec<usize>>,
+    poll: &mut Poll<'_>,
+) -> Result<Vec<usize>, Stop> {
     let mut seen = HashSet::from([name]);
     let mut todo = vec![name];
     let mut out = Vec::new();
     while let Some(at) = todo.pop() {
         for &taker in takers.get(&at).into_iter().flatten() {
+            poll.tick(1)?;
             match taker {
                 Taker::Axiom(index) => out.push(index),
-                Taker::Name(other) => {
-                    if seen.insert(other) {
-                        todo.push(other);
+                Taker::Name(other) if !seen.insert(other) => {}
+                Taker::Name(other) => match walked.get(&other) {
+                    Some(axioms) => {
+                        poll.tick(axioms.len())?;
+                        out.extend_from_slice(axioms);
                     }
-                }
+                    None => todo.push(other),
+                },
             }
         }
     }
-    out.sort_unstable();
-    out.dedup();
-    out
+    poll.canonical(&mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::variables;
+    use super::{HashMap, HashSet, ObjProp, irregular_role_nodes, variables};
+
+    /// The strict order in HKS Definition 2 cannot contain both R ≺ S and S ≺ R,
+    /// so neither role is regular, even if the automaton builder succeeds.
+    #[test]
+    fn a_two_role_order_cycle_makes_both_automata_irregular() {
+        let (r, s) = (ObjProp::Named(1), ObjProp::Named(2));
+        let constraints = HashMap::from([(r, vec![s]), (s, vec![r])]);
+        assert_eq!(irregular_role_nodes(&constraints), HashSet::from([r, s]));
+    }
 
     /// Guard (review A-1203): variables are numbered up to a `u16`'s last number, never past
     /// it. A key's 65,535 shared targets after `y` fit, 65,536 don't; 65,536 values fit,
@@ -1795,5 +2540,191 @@ mod tests {
         assert_eq!(variables(&mut 0, 65_536).map(|v| v.len()), Some(65_536));
         assert_eq!(variables(&mut 0, 65_537), None);
         assert_eq!(variables(&mut 65_536, 1), None);
+    }
+
+    /// Spec (`taking_axioms`: each taker it follows a unit of the poll's): a chain of
+    /// 100,000 shared names, each taken by the next and the last by an axiom, is some 24
+    /// polls, and a stop at the 12th ends the walk inside the chain, with no poll after it.
+    #[test]
+    fn a_stop_inside_a_chain_of_shared_names_ends_their_walk_there() {
+        const NAMES: u32 = 100_000;
+        let mut takers: HashMap<u32, Vec<super::Taker>> = (0..NAMES)
+            .map(|name| (name, vec![super::Taker::Name(name + 1)]))
+            .collect();
+        takers.insert(NAMES, vec![super::Taker::Axiom(7)]);
+        let polls = std::cell::Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 12
+        };
+        let answer = crate::Poll::new(&stop)
+            .and_then(|mut poll| super::taking_axioms(&takers, 0, &HashMap::new(), &mut poll));
+        assert_eq!(answer, Err(nrese_exec::Stop::Cancelled));
+        assert_eq!(polls.get(), 12, "no poll after the stop");
+    }
+
+    /// Spec (`role_classes`: a role's class is what it reaches along the single-role
+    /// inclusions and what reaches it back, named by its least member): R ⊑ S⁻ and S⁻ ⊑ R
+    /// make one class, as do T ⊑ U and U ⊑ T; S⁻ ⊑ T joins nothing, and V ⊑ R leaves V alone.
+    /// A class's members are a set: their order is the pass's own.
+    #[test]
+    fn role_classes_are_the_cycles_of_the_inclusions_named_by_their_least() {
+        let [r, t, u, v] = [1, 3, 4, 5].map(ObjProp::Named);
+        let s = ObjProp::Inverse(2);
+        let up = HashMap::from([
+            (r, vec![(s, 0)]),
+            (s, vec![(r, 1), (t, 2)]),
+            (t, vec![(u, 3)]),
+            (u, vec![(t, 4)]),
+            (v, vec![(r, 5)]),
+        ]);
+        let classes = super::role_classes(&up, &mut crate::Poll::unstopped()).expect("unstopped");
+        let (rs, tu) = (r.min(s), t.min(u));
+        assert_eq!([r, s, t, u, v].map(|p| classes.of(p)), [rs, rs, tu, tu, v]);
+        let members = |least| {
+            classes.members[&least]
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>()
+        };
+        assert_eq!(members(rs), HashSet::from([r, s]));
+        assert_eq!(members(tu), HashSet::from([t, u]));
+    }
+
+    /// Spec (`role_classes`: each root tried, node, edge, frame returned from, member popped
+    /// and member named a unit of the poll's): one cycle of 100,000 roles is six units a
+    /// role, some 146 polls. A stop at the 130th, past the some 122 that any five of the six
+    /// reach, ends the pass there, with no poll after it.
+    #[test]
+    fn a_stop_inside_a_long_role_cycle_ends_the_role_classes_there() {
+        const ROLES: u64 = 100_000;
+        let up: HashMap<ObjProp, Vec<(ObjProp, usize)>> = (0..ROLES)
+            .map(|p| {
+                (
+                    ObjProp::Named(p),
+                    vec![(ObjProp::Named((p + 1) % ROLES), 0)],
+                )
+            })
+            .collect();
+        let polls = std::cell::Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 130
+        };
+        let answer =
+            crate::Poll::new(&stop).and_then(|mut poll| super::role_classes(&up, &mut poll));
+        assert!(matches!(answer, Err(nrese_exec::Stop::Cancelled)));
+        assert_eq!(polls.get(), 130, "no poll after the stop");
+    }
+
+    /// Spec (`automaton`: a stop in the passes made at the first automaton ends it at once,
+    /// with nothing built or kept): on a transitive R with S ⊑ R and T ⊑ S, a stop at the
+    /// role classes' first poll gives no start state and keeps the stop, which the
+    /// normalisation returns; no automaton, role class or irregular role set is made.
+    #[test]
+    fn a_stop_in_the_role_classes_ends_the_first_automaton_with_nothing_kept() {
+        use crate::model::{Axiom, Characteristic, ClassExpr};
+        let [r, s, t] = [1, 2, 3].map(ObjProp::Named);
+        let ontology = crate::mapping::OntologyData::<()> {
+            axioms: vec![
+                Axiom::SubObjectPropertyOf(vec![s], r),
+                Axiom::SubObjectPropertyOf(vec![t], s),
+                Axiom::ObjectCharacteristic(Characteristic::Transitive, r),
+            ],
+            sources: vec![Vec::new(); 3],
+            ..Default::default()
+        };
+        let mut setup = crate::Poll::unstopped();
+        let mentions = crate::properties::Mentions::of(&ontology, &mut setup).expect("unstopped");
+        let copies = (
+            ontology
+                .classes
+                .cloned_within(&mut setup)
+                .expect("unstopped"),
+            ontology
+                .ranges
+                .cloned_within(&mut setup)
+                .expect("unstopped"),
+        );
+        let armed = std::cell::Cell::new(false);
+        let stop = || armed.get();
+        let mut poll = crate::Poll::new(&stop).expect("not armed yet");
+        let mut n = super::Normaliser::new(&ontology, &[], &mut poll, mentions, copies);
+        let filler = super::Item::Expr(n.e(ClassExpr::Class(9)));
+        // The next unit polls: a tick past the allowance polls (unarmed) and starts a new
+        // one, all of which but a unit is then spent.
+        n.poll.tick(usize::MAX).expect("not armed yet");
+        n.poll
+            .tick(nrese_exec::POLL_UNITS as usize - 1)
+            .expect("within the allowance");
+        armed.set(true);
+        assert_eq!(n.automaton(r, filler, 0), None);
+        assert_eq!(n.stopped, Some(nrese_exec::Stop::Cancelled));
+        assert!(n.automata.is_empty(), "no automaton kept");
+        assert!(n.nfas.is_empty(), "no automaton built");
+        assert!(n.role_classes.is_none() && n.irregular_roles.is_none());
+    }
+
+    /// Spec (`irregular_roles`: each inclusion's roles and each class member read a unit of
+    /// the poll's, a class's members a chunk at a time): a ring of 100,000 single-role
+    /// inclusions, both ways round, is some 49 polls over its inclusions, then two classes of
+    /// 100,000 members, some 49 more. A stop at the 70th lands inside the members and ends
+    /// the pass there, with no poll after it; counted a class at a time, the pass would end
+    /// after some 51 polls.
+    #[test]
+    fn a_stop_inside_a_large_role_class_ends_the_irregular_roles_there() {
+        const ROLES: u64 = 100_000;
+        let next = |p: u64| (p + 1) % ROLES;
+        let rias: Vec<(Vec<ObjProp>, u64, usize)> = (0..ROLES)
+            .map(|p| (vec![ObjProp::Named(p)], next(p), p as usize))
+            .collect();
+        let up: HashMap<ObjProp, Vec<(ObjProp, usize)>> = (0..ROLES)
+            .flat_map(|p| {
+                [
+                    (ObjProp::Named(p), vec![(ObjProp::Named(next(p)), 0)]),
+                    (ObjProp::Inverse(p), vec![(ObjProp::Inverse(next(p)), 0)]),
+                ]
+            })
+            .collect();
+        let known = super::role_classes(&up, &mut crate::Poll::unstopped()).expect("unstopped");
+        let polls = std::cell::Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 70
+        };
+        let answer = crate::Poll::new(&stop)
+            .and_then(|mut poll| super::irregular_roles(&rias, None, &known, &mut poll));
+        assert!(matches!(answer, Err(nrese_exec::Stop::Cancelled)));
+        assert_eq!(polls.get(), 70, "no poll after the stop");
+    }
+
+    /// Spec (`fail`: once the task is stopped nothing is recorded): a failure given to a
+    /// shared name and to an axiom after the stop leaves no cause on the name and no axiom
+    /// left out.
+    #[test]
+    fn a_failure_after_the_stop_records_nothing() {
+        let ontology = crate::mapping::OntologyData::<()>::default();
+        let mut setup = crate::Poll::unstopped();
+        let mentions = crate::properties::Mentions::of(&ontology, &mut setup).expect("unstopped");
+        let copies = (
+            ontology
+                .classes
+                .cloned_within(&mut setup)
+                .expect("unstopped"),
+            ontology
+                .ranges
+                .cloned_within(&mut setup)
+                .expect("unstopped"),
+        );
+        let mut poll = crate::Poll::unstopped();
+        let mut n = super::Normaliser::new(&ontology, &[], &mut poll, mentions, copies);
+        n.stopped = Some(nrese_exec::Stop::Cancelled);
+        n.fail(super::Taker::Name(3), super::Unsupported::UncountedNegation);
+        n.fail(
+            super::Taker::Axiom(0),
+            super::Unsupported::UncountedNegation,
+        );
+        assert!(n.failed.is_empty(), "no cause kept for the name");
+        assert!(n.out.unsupported.is_empty(), "no axiom left out");
     }
 }

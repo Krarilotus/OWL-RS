@@ -695,6 +695,39 @@ fn saved_queries_belong_to_spaces() {
     ));
 }
 
+/// A saved query's check holds nothing at the server once it is done, as an exact charge
+/// held nothing: what its parse reserved ahead (its grant's spare, its envelope's credit)
+/// went back before the query is written, whether it parsed as a query or, on the second
+/// reading, as an update.
+#[test]
+fn a_saved_querys_check_holds_nothing_at_the_server_once_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StoreService::new(StoreConfig::on_disk(dir.path())).unwrap();
+    let control = AccessControl::open(store, "urn:nrese:").unwrap();
+    let draft = |query: &str| QueryDraft {
+        query: query.to_owned(),
+        ..QueryDraft::default()
+    };
+    // Prefixed names: the parse charges each IRI it builds from one.
+    let namespaces = crate::NamespaceMap::from([("ex".to_owned(), "urn:ex:".to_owned())]);
+    let shared = nrese_exec::SharedBudget::new(1 << 30);
+    let memory = nrese_exec::Envelope::new(Some(64 << 20), Some(std::sync::Arc::clone(&shared)));
+    let alice = user("alice");
+    for (name, text) in [
+        ("query", "SELECT * { ?s ex:p ?o }"),
+        ("update", "INSERT DATA { ex:s ex:p ex:o }"),
+    ] {
+        control
+            .save_query_within(&alice, "~alice", name, draft(text), &namespaces, &memory)
+            .unwrap();
+        assert_eq!(
+            shared.used(),
+            0,
+            "the server holds nothing after the {name}'s check"
+        );
+    }
+}
+
 /// A role may grant `SERVICE`; its users' views carry it, and the grant is kept.
 #[test]
 fn roles_grant_service_and_keep_it() {

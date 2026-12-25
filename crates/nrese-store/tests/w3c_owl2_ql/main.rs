@@ -5,32 +5,39 @@
 //! - The test cases: `.cache/owl-test/all.rdf` (scripts/fetch-w3c-tests.sh), or the file
 //!   `NRESE_W3C_OWL_TESTS` points to. Without it the test is skipped, unless
 //!   `NRESE_W3C_REQUIRED` is set (as in CI).
-//! - Each premise is bulk loaded into a fresh in-memory store and materialised. Consistency
-//!   tests pass when no consistency rule fires, inconsistency tests when one does.
+//! - Each premise is bulk loaded into a fresh in-memory store and materialised. The store's
+//!   OWL verdict determines whether the premise has a certified inconsistency.
 //! - An entailment test's conclusion is **query-shaped** when, without its ontology header,
 //!   its declarations and `owl:Thing` memberships, it states only class memberships and
 //!   property values (blank nodes are anonymous individuals): it is asked as a SPARQL `ASK`
 //!   with the blank nodes as existential terms, so the rewriting answers it. Any other
 //!   conclusion goes to the store's entailment check (the closure, and refutation for the
 //!   negative statements), as in the RL runner.
-//! - The tests the store can't pass are listed in `expected-failures.txt`; the run fails on
-//!   any failure not in the list, and on any listed test that passes.
+//! - Two positive conclusions are bare class expressions. The OWL 2 DL path checks
+//!   those entailments, as in the RL runner.
+//! - Each setting's expected failures are listed beside this runner. The run fails on
+//!   any unlisted failure and on any listed test that passes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use nrese_rdf::{Term, Triple};
 use nrese_reasoner::rulesets::Ruleset;
-use nrese_store::{BulkLoadRequest, GraphTarget, StoreConfig, StoreService};
+use nrese_store::{BulkLoadRequest, GraphTarget, QlConsistency, StoreConfig, StoreService};
 
 #[path = "../w3c_owl2_suite/mod.rs"]
 mod suite;
 
 use suite::{Case, RDF_TYPE, cases, parse_rdf_xml, quoted_entities, suite_path};
 
-const EXPECTED_FAILURES: &str = include_str!("expected-failures.txt");
+const ON_FAILURES: &str = include_str!("expected-failures.txt");
+const OFF_FAILURES: &str = include_str!("expected-failures-off.txt");
 const OWL: &str = "http://www.w3.org/2002/07/owl#";
 const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+
+/// Bare class expressions (a minCardinality restriction and a union) state no axiom
+/// under the Direct Semantics. Only these two positive entailments can fall back to DL.
+const THROUGH_DL: &[&str] = &["WebOnt-I5.26-010", "WebOnt-I5.5-005"];
 
 /// What a test needed of the store.
 #[derive(Default)]
@@ -87,12 +94,28 @@ fn query_shaped(conclusion: &[Triple]) -> Option<Vec<&Triple>> {
     Some(out)
 }
 
-fn run(name: &str, case: &Case, dir: &std::path::Path, tally: &mut Tally) -> Result<(), String> {
+/// How a case passed.
+enum Passed {
+    Ql,
+    Dl,
+}
+
+fn run(
+    name: &str,
+    case: &Case,
+    dir: &std::path::Path,
+    tally: &mut Tally,
+    setting: QlConsistency,
+) -> Result<Passed, String> {
     let stem = name.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
     let premise = case.premise.as_ref().ok_or("no RDF premise")?;
     let file = dir.join(format!("{stem}.rdf"));
     std::fs::write(&file, quoted_entities(premise)).map_err(|e| e.to_string())?;
-    let store = StoreService::new(StoreConfig::in_memory()).map_err(|e| e.to_string())?;
+    let config = match setting {
+        QlConsistency::Off => StoreConfig::in_memory(),
+        QlConsistency::On => StoreConfig::in_memory().with_ql_consistency(setting),
+    };
+    let store = StoreService::new(config).map_err(|e| e.to_string())?;
     store
         .bulk_load(&BulkLoadRequest {
             files: vec![file],
@@ -101,10 +124,13 @@ fn run(name: &str, case: &Case, dir: &std::path::Path, tally: &mut Tally) -> Res
             invalid: Some(nrese_store::InvalidStatements::Strict),
         })
         .map_err(|e| format!("premise: {e}"))?;
-    let report = store
+    store
         .rematerialise(Ruleset::Owl2Ql)
         .map_err(|e| e.to_string())?;
-    let inconsistent = report.violations > 0;
+    let inconsistent = matches!(
+        store.consistency(),
+        nrese_store::ConsistencyStatus::Inconsistent { .. }
+    );
     let mut entailed = |text: &str| -> Result<bool, String> {
         let conclusion = parse_rdf_xml(text)?;
         if let Some(statements) = query_shaped(&conclusion) {
@@ -129,18 +155,17 @@ fn run(name: &str, case: &Case, dir: &std::path::Path, tally: &mut Tally) -> Res
             let text = String::from_utf8(result.payload).map_err(|e| e.to_string())?;
             return Ok(text.contains("true"));
         }
-        store
-            .entails(Ruleset::Owl2Ql, &conclusion)
-            .map(nrese_store::Entailment::holds)
-            .map_err(|e| e.to_string())
+        match store.entails(Ruleset::Owl2Ql, &conclusion) {
+            Ok(answer) => Ok(answer.holds()),
+            Err(nrese_store::StoreError::Undecided(_)) if THROUGH_DL.contains(&name) => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
     };
+    let mut passed = Passed::Ql;
     for kind in &case.kinds {
         match kind.as_str() {
             "ConsistencyTest" if inconsistent => {
-                return Err(format!(
-                    "{} violations in a consistent ontology",
-                    report.violations
-                ));
+                return Err("the ontology was found inconsistent".to_owned());
             }
             "InconsistencyTest" if !inconsistent => {
                 return Err("the inconsistency isn't found".to_owned());
@@ -148,7 +173,19 @@ fn run(name: &str, case: &Case, dir: &std::path::Path, tally: &mut Tally) -> Res
             "PositiveEntailmentTest" if !inconsistent => {
                 let conclusion = case.conclusion.as_ref().ok_or("no RDF/XML conclusion")?;
                 if !entailed(conclusion)? {
-                    return Err("the conclusion isn't entailed".to_owned());
+                    if !THROUGH_DL.contains(&name) {
+                        return Err("the conclusion isn't entailed".to_owned());
+                    }
+                    let dl = store
+                        .entails_dl(&parse_rdf_xml(conclusion)?)
+                        .map_err(|e| e.to_string())?;
+                    if !dl.holds() {
+                        return Err(format!(
+                            "the conclusion isn't entailed (OWL 2 DL: {:?})",
+                            dl.answer
+                        ));
+                    }
+                    passed = Passed::Dl;
                 }
             }
             "NegativeEntailmentTest" => {
@@ -163,11 +200,20 @@ fn run(name: &str, case: &Case, dir: &std::path::Path, tally: &mut Tally) -> Res
             _ => {}
         }
     }
-    Ok(())
+    Ok(passed)
 }
 
 #[test]
 fn w3c_owl2_ql_test_cases() {
+    check_cases(QlConsistency::On, ON_FAILURES);
+}
+
+#[test]
+fn w3c_owl2_ql_test_cases_at_the_default() {
+    check_cases(QlConsistency::Off, OFF_FAILURES);
+}
+
+fn check_cases(setting: QlConsistency, expected_failures: &str) {
     let path = suite_path();
     if !path.exists() {
         assert!(
@@ -183,6 +229,7 @@ fn w3c_owl2_ql_test_cases() {
     let dir = tempfile::tempdir().unwrap();
     let mut failed: BTreeMap<String, String> = BTreeMap::new();
     let (mut passed, mut skipped) = (0, Vec::new());
+    let mut through_dl = BTreeSet::new();
     let mut tally = Tally::default();
     for (name, case) in &all {
         if !(case.profiles.contains("QL") && case.semantics.contains("DIRECT")) || case.rejected {
@@ -196,14 +243,19 @@ fn w3c_owl2_ql_test_cases() {
             skipped.push(format!("{name}: its premise is in functional syntax only"));
             continue;
         }
-        match run(name, case, dir.path(), &mut tally) {
-            Ok(()) => passed += 1,
+        match run(name, case, dir.path(), &mut tally, setting) {
+            Ok(path) => {
+                passed += 1;
+                if let Passed::Dl = path {
+                    through_dl.insert(name.as_str());
+                }
+            }
             Err(reason) => {
                 failed.insert(name.clone(), reason);
             }
         }
     }
-    let expected: BTreeSet<&str> = EXPECTED_FAILURES
+    let expected: BTreeSet<&str> = expected_failures
         .lines()
         .map(|line| line.split('#').next().unwrap_or("").trim())
         .filter(|name| !name.is_empty())
@@ -215,7 +267,7 @@ fn w3c_owl2_ql_test_cases() {
         .collect();
     let fixed: Vec<_> = expected.difference(&failed_names).collect();
     eprintln!(
-        "W3C OWL 2 QL test cases (Direct Semantics): {passed} passed, {} failed ({} expected), {} skipped; {} conclusions asked as queries, {} through anonymous individuals",
+        "W3C OWL 2 QL test cases (Direct Semantics), assessment {setting:?}: {passed} passed, {} failed ({} expected), {} skipped; {} conclusions asked as queries, {} through anonymous individuals",
         failed.len(),
         failed.len() - new.len(),
         skipped.len(),
@@ -227,6 +279,11 @@ fn w3c_owl2_ql_test_cases() {
     }
     assert!(
         new.is_empty() && fixed.is_empty(),
-        "failures not in expected-failures.txt: {new:#?}\nlisted but now passing (remove from expected-failures.txt): {fixed:#?}"
+        "unexpected failures with assessment {setting:?}: {new:#?}\nlisted but now passing: {fixed:#?}"
+    );
+    assert_eq!(
+        through_dl,
+        THROUGH_DL.iter().copied().collect::<BTreeSet<_>>(),
+        "the positive entailments decided through the OWL 2 DL path changed"
     );
 }

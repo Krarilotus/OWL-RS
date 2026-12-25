@@ -28,10 +28,12 @@
 //! cycle with an interner (B-103: `stats` took `inner`, then the indexes, while extensions
 //! take their index, then `inner`). The dictionary's locks come after every lock of the
 //! engine, and no dictionary lock is held while code the dictionary doesn't own runs, except
-//! [`Dictionary::with_views`]' and [`Dictionary::for_each_key`]'s callbacks, which take no
-//! lock but `inner`'s recursive read, and [`Dictionary::intern_all`]'s iterator, run under
+//! [`Dictionary::with_views`]', [`Dictionary::with_views_and_components`]' and
+//! [`Dictionary::for_each_key`]'s callbacks, which take no lock but `inner`'s recursive read,
+//! and [`Dictionary::intern_all`]'s iterator, run under
 //! `inner`'s write lock, which must not use the dictionary at all. A vector search's `accept`
-//! runs with none ([`super::vectors::SearchInput`]).
+//! runs with none ([`super::vectors::SearchInput`]). Parallel work under these locks goes through
+//! [`nrese_exec::slices`], never Rayon.
 
 use std::cell::OnceCell;
 
@@ -363,6 +365,23 @@ pub struct Dictionary {
     /// Where the derived indexes are kept, and what of them was loaded and saved
     /// ([`super::derived`]).
     derived: Derived,
+    /// The deepest a triple term interned from now on may nest ([`Self::triple_depth_limit`]).
+    depth_limit: DepthLimit,
+    /// Per-dictionary index-build observation probe (tests only).
+    #[cfg(test)]
+    build_probe: parking_lot::Mutex<Option<std::sync::Arc<super::text::test_support::BuildProbe>>>,
+}
+
+/// [`Dictionary::triple_depth_limit`]: [`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`] until the engine
+/// lowers it.
+struct DepthLimit(std::sync::atomic::AtomicUsize);
+
+impl Default for DepthLimit {
+    fn default() -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(
+            nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
+        ))
+    }
 }
 
 /// The derived indexes' files.
@@ -395,6 +414,44 @@ impl std::fmt::Debug for Dictionary {
 }
 
 impl Dictionary {
+    /// The deepest a triple term interned from now on may nest: at most
+    /// [`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]. Entries already held (a store written before
+    /// the bound, a replica's image) are kept as they are.
+    pub fn triple_depth_limit(&self) -> usize {
+        self.depth_limit
+            .0
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Lowers [`Self::triple_depth_limit`] to `limit` (never above the ceiling).
+    pub(crate) fn set_triple_depth_limit(&self, limit: usize) {
+        self.depth_limit.0.store(
+            limit.min(nrese_rdf::MAX_TRIPLE_TERM_DEPTH),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Whether `term` may be interned, or the refusal, before anything of it is: as
+    /// [`check_held`] decides, against [`Self::triple_depth_limit`] and this dictionary's
+    /// entries.
+    pub fn check_term(&self, term: TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
+        check_held(term, self.triple_depth_limit(), || {
+            self.lookup(term).is_some()
+        })
+    }
+
+    /// [`Self::check_term`] for the infallible interning functions: a term past the limit is
+    /// their caller's error (callers hand in terms within the bound; a request's terms go
+    /// through the fallible routes), a panic before any lock is taken or anything interned.
+    pub(crate) fn assert_within_bound(&self, term: TermRef<'_>) {
+        if let Err(refusal) = self.check_term(term) {
+            panic!(
+                "{refusal}: the infallible interning functions take terms within the bound; a \
+                 request's terms go through the fallible routes"
+            );
+        }
+    }
+
     /// Keeps the derived indexes in `dir` (a durable store's `derived/`): they are read
     /// from there at their first use and written there by [`Self::save_derived`].
     pub(crate) fn set_derived_dir(&self, dir: std::path::PathBuf) {
@@ -784,16 +841,25 @@ impl Dictionary {
     }
 
     /// Returns the id of `term`, adding it to the dictionary if needed. O(len(term)) amortised.
+    ///
+    /// Invariant: `term` nests within [`Self::triple_depth_limit`]; past it is the caller's
+    /// error, a panic before anything is held or interned ([`Self::assert_within_bound`]).
     pub fn intern(&self, term: TermRef<'_>) -> TermId {
         if let Some(id) = self.inline_id(term) {
             return id; // no lock needed
         }
+        self.assert_within_bound(term);
         self.intern_locked(&mut self.inner.write(), &mut Vec::with_capacity(64), term)
     }
 
-    /// Interns a batch of terms under one lock acquisition. `terms` is consumed under the
-    /// write lock: it must not use the dictionary (a lookup there waits forever).
+    /// Interns a batch of terms under one lock acquisition. `terms` is consumed before the
+    /// write lock is taken, each checked as [`Self::intern`] checks its term: past the limit
+    /// is the caller's error, a panic with nothing of the batch interned.
     pub fn intern_all<'a>(&self, terms: impl IntoIterator<Item = TermRef<'a>>) -> Vec<TermId> {
+        let terms: Vec<TermRef<'a>> = terms.into_iter().collect();
+        for &term in &terms {
+            self.assert_within_bound(term);
+        }
         let mut key = Vec::with_capacity(64);
         let mut inner = self.inner.write();
         terms
@@ -840,6 +906,8 @@ impl Dictionary {
         if id.kind() != TermKind::Triple {
             return None;
         }
+        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+        crate::witness::add(crate::witness::Site::DictionaryComponents, 1);
         let inner = self.inner.read_recursive();
         if id.payload() >= inner.len() {
             return None;
@@ -862,9 +930,9 @@ impl Dictionary {
     /// The text index of the string literals (with `iris`, of the IRIs' local names): from
     /// its file at the first use, then taking in the terms interned since, and with the
     /// stems of `stem` prepared. Takes and lets go of the index's write lock, so the
-    /// caller holds none of the dictionary's.
+    /// caller holds none of the dictionary's. Its parallel work runs through
+    /// [`nrese_exec::slices`] because the caller holds the dictionary's locks.
     pub(crate) fn prepare_text(&self, iris: bool, stem: Option<&str>) {
-        use rayon::prelude::*;
         let (which, slot) = match iris {
             false => (TEXT, &self.text),
             true => (IRI_TEXT, &self.iri_text),
@@ -873,11 +941,22 @@ impl Dictionary {
         if slot.read().covered() < self.len() {
             let mut text = slot.write();
             let inner = self.inner.read();
+            #[cfg(test)]
+            let probe = self.build_probe.lock().clone();
+            #[cfg(test)]
+            let _guard_span = probe.as_ref().and_then(|p| p.enter_guards());
             let end = inner.len();
-            // In batches, each tokenised on every core (TextIndex::extend).
+            #[cfg(not(test))]
+            let batch = TEXT_BATCH;
+            #[cfg(test)]
+            let batch = probe
+                .as_ref()
+                .and_then(|p| p.batch_size())
+                .unwrap_or(TEXT_BATCH);
+            // In batches, each tokenised and filled on every core (TextIndex::tokenize / fill).
             let mut start = text.covered();
             while start < end {
-                let stop = (start + TEXT_BATCH).min(end);
+                let stop = (start + batch).min(end);
                 match iris {
                     false => {
                         let keys: Vec<(u64, Key<'_>)> = (start..stop)
@@ -891,26 +970,80 @@ impl Dictionary {
                                     _ => None,
                                 })
                                 .collect();
-                        text.extend(&documents);
+                        let parts = text.tokenize(
+                            &documents,
+                            #[cfg(test)]
+                            probe.as_deref(),
+                        );
+                        drop(documents);
+                        drop(keys);
+                        if let Some(mut parts) = parts {
+                            text.fill(
+                                &mut parts,
+                                #[cfg(test)]
+                                probe.as_deref(),
+                            );
+                            drop(parts);
+                        }
                     }
                     true => {
-                        // The local names on every core: string work per IRI (25 M in
-                        // DBpedia).
+                        // The local names on scoped lanes beside the caller: string work per IRI
+                        // (25 M in DBpedia).
+                        const IRI_NAME_CHUNK: u64 = 4_096;
                         let inner_ref: &Inner = &inner;
-                        let names: Vec<(u64, String)> = (start..stop)
-                            .into_par_iter()
-                            .filter_map(|index| match view_key(&inner_ref.key(index)) {
-                                TermView::Iri(iri) => {
-                                    Some((index, super::text::local_name_text(iri)?))
+                        #[cfg(test)]
+                        let probe_ref = probe.as_deref();
+                        let mut ranges =
+                            Vec::with_capacity(((stop - start) / IRI_NAME_CHUNK) as usize + 1);
+                        let mut chunk_start = start;
+                        while chunk_start < stop {
+                            let chunk_end = (chunk_start + IRI_NAME_CHUNK).min(stop);
+                            ranges.push((chunk_start, chunk_end));
+                            chunk_start = chunk_end;
+                        }
+                        let lanes = nrese_exec::slices::lanes_for((stop - start) as usize, 1 << 14);
+                        let chunks: Vec<Vec<(u64, String)>> =
+                            nrese_exec::slices::map(&ranges, lanes, |_, &(from, to)| {
+                                #[cfg(test)]
+                                if let Some(probe) = probe_ref {
+                                    probe.on_item(super::text::test_support::Site::IriNames);
                                 }
-                                _ => None,
-                            })
-                            .collect();
-                        let documents: Vec<(u64, &str)> = names
-                            .iter()
-                            .map(|(index, words)| (*index, words.as_str()))
-                            .collect();
-                        text.extend(&documents);
+                                // Grown as names are found, so non-IRI keys in the range reserve
+                                // no capacity.
+                                let mut out = Vec::new();
+                                for index in from..to {
+                                    if let TermView::Iri(iri) = view_key(&inner_ref.key(index))
+                                        && let Some(words) = super::text::local_name_text(iri)
+                                    {
+                                        out.push((index, words));
+                                    }
+                                }
+                                out
+                            });
+                        // The documents borrow the chunks in place, in index order.
+                        let mut documents: Vec<(u64, &str)> =
+                            Vec::with_capacity(chunks.iter().map(Vec::len).sum());
+                        documents.extend(
+                            chunks
+                                .iter()
+                                .flatten()
+                                .map(|(index, words)| (*index, words.as_str())),
+                        );
+                        let parts = text.tokenize(
+                            &documents,
+                            #[cfg(test)]
+                            probe.as_deref(),
+                        );
+                        drop(documents);
+                        drop(chunks);
+                        if let Some(mut parts) = parts {
+                            text.fill(
+                                &mut parts,
+                                #[cfg(test)]
+                                probe.as_deref(),
+                            );
+                            drop(parts);
+                        }
                     }
                 }
                 start = stop;
@@ -1464,6 +1597,21 @@ impl Dictionary {
         limit: u64,
         f: impl for<'v> FnOnce(&'v dyn Fn(TermId) -> Option<TermView<'v>>) -> R,
     ) -> R {
+        self.with_views_and_components(limit, |view, _| f(view))
+    }
+
+    /// Calls `f` with a lookup of entry views and a lookup of triple-term component ids below
+    /// `limit`, both under one read lock: for compiled filters that read strings and triple-term
+    /// parts over many rows without re-locking per row. `f` obeys the same rules as
+    /// [`Self::with_views`]: it may decode, not intern, search or take any other lock.
+    pub fn with_views_and_components<R>(
+        &self,
+        limit: u64,
+        f: impl for<'v> FnOnce(
+            &'v dyn Fn(TermId) -> Option<TermView<'v>>,
+            &'v dyn Fn(TermId) -> Option<[TermId; 3]>,
+        ) -> R,
+    ) -> R {
         let inner = self.inner.read();
         let len = inner.len().min(limit);
         // Keys decoded from a compressed base stay here while their views are out.
@@ -1478,11 +1626,22 @@ impl Dictionary {
                 })
             })
         };
-        f(&view)
+        let components = |id: TermId| {
+            if id.kind() != TermKind::Triple || id.payload() >= len {
+                return None;
+            }
+            stored_triple_ids(&inner, id.payload())
+        };
+        f(&view, &components)
     }
 
     /// Interns all four components of `quad`. Only the engine's writer calls this.
+    ///
+    /// Invariant: its object nests within [`Self::triple_depth_limit`] (the only place a
+    /// quad holds a triple term); past it is the caller's error, a panic before the lock.
+    /// [`Self::check_term`] refuses it instead.
     pub(crate) fn intern_quad(&self, quad: QuadRef<'_>) -> EncodedQuad {
+        self.assert_within_bound(quad.object);
         let mut inner = self.inner.write();
         let mut key = Vec::with_capacity(64);
         let mut intern = |term| self.intern_locked(&mut inner, &mut key, term);
@@ -1804,19 +1963,240 @@ impl Dictionary {
         Ok(())
     }
 
-    /// Restores `keys` at `start..` under one write lock, all or none: each checked as
-    /// [`Self::restore_key`] takes one (under this lock: another interner may have added
-    /// entries before it), then the ones past the dictionary's end appended in order.
+    /// Restores `keys` at `start..` under one write lock, all or none: checked alone first
+    /// ([`check_logged_keys`]), then each checked as [`Self::restore_key`] takes one (under
+    /// this lock: another interner may have added entries before it), then the ones past the
+    /// dictionary's end appended in order.
     pub(crate) fn restore_keys_checked(&self, start: u64, keys: &[&[u8]]) -> EngineResult<()> {
+        check_logged_keys(start, keys)?;
         let mut inner = self.inner.write();
         let hashes = check_restore(&inner, start, keys)?;
         let len = inner.len();
+        // Every new triple term of the batch within the limit, before the first key is pushed:
+        // resolved against the entries held and the batch's own earlier keys.
+        let limit = self.triple_depth_limit();
+        let key_at = |index: u64| match index.checked_sub(start) {
+            Some(offset) if index >= len => keys.get(offset as usize).map(|k| Key::from(*k)),
+            _ => (index < len).then(|| inner.key(index)),
+        };
+        for (offset, key) in keys.iter().enumerate() {
+            let index = start + offset as u64;
+            if index >= len {
+                key_depth_within(&key_at, index, Key::from(*key), limit)?;
+            }
+        }
         for (offset, (key, hash)) in keys.iter().zip(hashes).enumerate() {
             if start + offset as u64 >= len {
                 inner.push(key, hash);
             }
         }
         Ok(())
+    }
+}
+
+/// Whether `term` may be interned, or the refusal, its depth counted along its objects
+/// without recursion. Past the ceiling ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]) never, refused
+/// before `held` is asked, so nothing past it is looked up. Past `limit` (the configured one,
+/// at most the ceiling) only where `held` finds it already interned: lowering the limit
+/// refuses only new deeper terms.
+pub(crate) fn check_held(
+    term: TermRef<'_>,
+    limit: usize,
+    held: impl FnOnce() -> bool,
+) -> Result<(), nrese_rdf::TermTooDeep> {
+    let depth = nrese_rdf::triple_depth(term);
+    nrese_rdf::check_triple_depth(depth, nrese_rdf::MAX_TRIPLE_TERM_DEPTH)?;
+    match nrese_rdf::check_triple_depth(depth, limit) {
+        Err(refused) if !held() => Err(refused),
+        _ => Ok(()),
+    }
+}
+
+/// How deep the term keyed `key` at `index` nests, counted along its objects by reading at
+/// most `limit + 1` keys through `key_at` (none for a key that isn't a triple term's), or the
+/// refusal ([`EngineError::TermTooDeep`], its depth counted to one past `limit`). Each step
+/// checks the reference it follows: an object's id is below its triple's own, and its key is a
+/// triple term's where its kind says so; a bad one is corruption.
+fn key_depth_within<'k>(
+    key_at: &dyn Fn(u64) -> Option<Key<'k>>,
+    index: u64,
+    key: Key<'k>,
+    limit: usize,
+) -> EngineResult<usize> {
+    let (mut index, mut key, mut depth) = (index, key, 0usize);
+    loop {
+        if key.first() == Some(&TAG_TRIPLE) {
+            // A text-keyed triple term (the first RDF 1.2 version's): its text read without
+            // recursion, as its decode reads it.
+            let text = std::str::from_utf8(&key[1..]).unwrap_or_default();
+            depth = depth.saturating_add(super::text_triple::depth(text));
+            nrese_rdf::check_triple_depth(depth, limit)?;
+            return Ok(depth);
+        }
+        let Some(ids) = triple_ids(&key) else {
+            return Ok(depth);
+        };
+        let next = triple_references(index, ids)?;
+        depth += 1;
+        nrese_rdf::check_triple_depth(depth, limit)?;
+        let Some(next) = next else {
+            return Ok(depth);
+        };
+        let Some(found) = key_at(next) else {
+            return Err(EngineError::Corruption(format!(
+                "triple term {index} names object {next}, which isn't held"
+            )));
+        };
+        if triple_ids(&found).is_none() && found.first() != Some(&TAG_TRIPLE) {
+            return Err(EngineError::Corruption(format!(
+                "triple term {index} names object {next}, whose key isn't a triple term's"
+            )));
+        }
+        (index, key) = (next, found);
+    }
+}
+
+/// The references of the triple term with component `ids` at entry `index`, as an entry's
+/// own: its subject an IRI or a blank node and its predicate an IRI, each an earlier entry
+/// where it is one (a triple term there would make its decode recurse without bound), and its
+/// object, where it is a triple term, an earlier entry: returned. A bad one is corruption.
+fn triple_references(
+    index: u64,
+    [subject, predicate, object]: [TermId; 3],
+) -> EngineResult<Option<u64>> {
+    let earlier = |id: TermId| !id.kind().is_dictionary() || id.payload() < index;
+    let subject_ok = matches!(subject.kind(), TermKind::Iri | TermKind::BlankNode);
+    if !(subject_ok && predicate.kind() == TermKind::Iri)
+        || !earlier(subject)
+        || !earlier(predicate)
+    {
+        return Err(EngineError::Corruption(format!(
+            "triple term {index} names a subject or predicate that isn't an earlier IRI or \
+             blank node"
+        )));
+    }
+    if object.kind() != TermKind::Triple {
+        return Ok(None);
+    }
+    let next = object.payload();
+    if next >= index {
+        return Err(EngineError::Corruption(format!(
+            "triple term {index} names object {next}, not an earlier entry"
+        )));
+    }
+    Ok(Some(next))
+}
+
+/// A replicated batch's `keys` at `start..`, checked alone, as a log writes them: every
+/// check of a key that doesn't depend on the dictionary it goes into. Each a valid key with
+/// the separators its kind has, none twice, each triple term's references an entry's own
+/// ([`triple_references`]) and earlier than it, each that the batch holds of the kind its id
+/// says, and no triple term nesting past the ceiling ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`])
+/// along the objects the batch holds. Anything else is corruption: the batch isn't what a
+/// log holds. Whether the keys continue a dictionary, and the depth along the entries it
+/// holds, is [`Dictionary::restore_keys_checked`]'s to check. `start + keys.len()` is
+/// within u64.
+pub(crate) fn check_logged_keys(start: u64, keys: &[&[u8]]) -> EngineResult<()> {
+    let mut seen: HashTable<usize> = HashTable::with_capacity(keys.len());
+    // Each key's depth along the objects the batch holds (an entry held counts as none).
+    let mut depths: Vec<usize> = Vec::with_capacity(keys.len());
+    for (offset, key) in keys.iter().enumerate() {
+        validate_key(key)?;
+        let index = start + offset as u64;
+        // A language tag, a direction or a datatype ends at a separator.
+        let separators = match key[0] {
+            TAG_LANG | TAG_TYPED => 1,
+            TAG_DIR_LANG => 2,
+            _ => 0,
+        };
+        if key[1..].iter().filter(|&&byte| byte == SEP).count() < separators {
+            return Err(EngineError::Corruption(format!(
+                "dictionary key {index} lacks a separator its kind has"
+            )));
+        }
+        let hash = key_hash(key);
+        if let Some(&already) = seen.find(hash, |&other| keys[other] == *key) {
+            return Err(EngineError::Corruption(format!(
+                "duplicate dictionary key logged at {index} (already {})",
+                start + already as u64
+            )));
+        }
+        seen.insert_unique(hash, offset, |&other| key_hash(keys[other]));
+        let depth = if key[0] == TAG_TRIPLE {
+            // A text-keyed triple term: its depth read from its text, as its decode reads it.
+            super::text_triple::depth(std::str::from_utf8(&key[1..]).unwrap_or_default())
+        } else if let Some(ids) = triple_ids(key) {
+            triple_references(index, ids)?;
+            for id in ids.into_iter().filter(|id| id.kind().is_dictionary()) {
+                let entry = id.payload();
+                if entry >= index {
+                    return Err(EngineError::Corruption(format!(
+                        "triple term {index} names entry {entry}, not an earlier one"
+                    )));
+                }
+                if let Some(at) = entry.checked_sub(start)
+                    && logged_kind(keys[at as usize]) != id.kind()
+                {
+                    return Err(EngineError::Corruption(format!(
+                        "triple term {index} names entry {entry} as {:?}, whose key is \
+                         another kind's",
+                        id.kind()
+                    )));
+                }
+            }
+            // One deeper than its object, where that is a triple term the batch holds.
+            let object = ids[2];
+            let below = match object.kind() {
+                TermKind::Triple => object
+                    .payload()
+                    .checked_sub(start)
+                    .map_or(0, |at| depths[at as usize]),
+                _ => 0,
+            };
+            below.saturating_add(1)
+        } else {
+            0
+        };
+        if depth > nrese_rdf::MAX_TRIPLE_TERM_DEPTH {
+            return Err(EngineError::Corruption(format!(
+                "triple term {index} nests deeper than {} levels",
+                nrese_rdf::MAX_TRIPLE_TERM_DEPTH
+            )));
+        }
+        depths.push(depth);
+    }
+    Ok(())
+}
+
+/// The kind of the term a valid dictionary key holds.
+fn logged_kind(key: &[u8]) -> TermKind {
+    match key[0] {
+        TAG_IRI => TermKind::Iri,
+        TAG_BNODE => TermKind::BlankNode,
+        TAG_STRING => TermKind::String,
+        TAG_LANG | TAG_DIR_LANG => TermKind::LangString,
+        TAG_TRIPLE | TAG_TRIPLE_IDS => TermKind::Triple,
+        _ => TermKind::TypedLiteral,
+    }
+}
+
+impl Dictionary {
+    /// How deep the triple term `id` nests, counted along its objects by reading at most
+    /// `limit + 1` keys, nothing decoded, or the refusal ([`EngineError::TermTooDeep`]); 0 for
+    /// a term that isn't a triple term. A bad reference on the way is corruption. For a triple
+    /// term made from ids: its depth is one more than its object's.
+    pub fn triple_depth_within(&self, id: TermId, limit: usize) -> EngineResult<usize> {
+        if id.kind() != TermKind::Triple {
+            return Ok(0);
+        }
+        let inner = self.inner.read_recursive();
+        let len = inner.len();
+        let index = id.payload();
+        if index >= len {
+            return Err(EngineError::UnknownTerm(id.raw()));
+        }
+        let key_at = |at: u64| (at < len).then(|| inner.key(at));
+        key_depth_within(&key_at, index, inner.key(index), limit)
     }
 }
 
@@ -1854,9 +2234,9 @@ fn restored(inner: &Inner, len: u64, index: u64, key: &[u8], hash: u64) -> Engin
     Ok(Restore::Append)
 }
 
-/// [`restored`] for `keys` at `start..` (consecutive indexes): the ones past `inner`'s end
-/// count as appended in order, so a key appended twice in the batch is a duplicate too.
-/// Returns each key's hash ([`key_hash`]), computed once.
+/// [`restored`] for `keys` at `start..` (consecutive indexes), keys that passed
+/// [`check_logged_keys`] (valid, none twice): the ones past `inner`'s end count as appended
+/// in order. Returns each key's hash ([`key_hash`]), computed once.
 fn check_restore(inner: &Inner, start: u64, keys: &[&[u8]]) -> EngineResult<Vec<u64>> {
     let mut len = inner.len();
     // The range's start, whether or not it holds keys: past the end is a gap.
@@ -1866,20 +2246,10 @@ fn check_restore(inner: &Inner, start: u64, keys: &[&[u8]]) -> EngineResult<Vec<
         )));
     }
     let mut hashes = Vec::with_capacity(keys.len());
-    // The batch's appended keys, by offset into `keys`, under their hashes.
-    let mut appended: HashTable<usize> = HashTable::new();
     for (offset, key) in keys.iter().enumerate() {
-        validate_key(key)?;
         let index = start + offset as u64;
         let hash = key_hash(key);
-        if let Some(&already) = appended.find(hash, |&other| keys[other] == *key) {
-            return Err(EngineError::Corruption(format!(
-                "duplicate dictionary key logged at {index} (already {})",
-                start + already as u64
-            )));
-        }
         if let Restore::Append = restored(inner, len, index, key, hash)? {
-            appended.insert_unique(hash, offset, |&other| key_hash(keys[other]));
             len += 1;
         }
         hashes.push(hash);
@@ -2212,7 +2582,7 @@ pub(super) fn decode_key(key: &[u8]) -> Term {
 }
 
 /// The key of a triple term with these component ids.
-pub(super) fn triple_key(ids: [TermId; 3], out: &mut Vec<u8>) {
+pub(crate) fn triple_key(ids: [TermId; 3], out: &mut Vec<u8>) {
     out.push(TAG_TRIPLE_IDS);
     for id in ids {
         out.extend_from_slice(&id.raw().to_be_bytes());
@@ -2440,6 +2810,10 @@ mod reader_search;
 #[cfg(test)]
 #[path = "dictionary_lock_tests.rs"]
 mod lock_order_tests;
+
+#[cfg(test)]
+#[path = "dictionary_index_build_tests.rs"]
+mod index_build_tests;
 
 #[cfg(test)]
 /// A budget that refuses nothing, for vector searches whose memory a test doesn't check.
@@ -3413,5 +3787,30 @@ mod tests {
         );
         let charged = dictionary.decode_charged(over, |_| Ok::<(), ()>(()));
         assert!(charged == Ok(Some(expected)), "charged, under ids");
+    }
+
+    #[test]
+    fn inner_lock_word_and_read_mostly_fields_occupy_distinct_cache_line_pairs() {
+        let dictionary = Dictionary::default();
+        let guard = dictionary.inner.read();
+        let lock_base = (&raw const dictionary.inner).addr();
+        let lock_size = std::mem::size_of_val(&dictionary.inner);
+        let inner_addr = (&raw const *guard).addr();
+        let inner_size = std::mem::size_of::<Inner>();
+        let integers_addr = (&raw const dictionary.integers_in_dictionary).addr();
+        assert!(std::mem::align_of::<Inner>() >= 128);
+        assert!(std::mem::align_of::<RwLock<Inner>>() >= 128);
+        assert_eq!(lock_base % 128, 0);
+        assert_eq!(inner_addr % 128, 0);
+        assert_eq!(lock_size % 128, 0);
+        assert_eq!(inner_size % 128, 0);
+        assert!(
+            lock_size >= inner_size + 128,
+            "lock word must occupy its own 128-byte block outside Inner"
+        );
+        assert!(
+            integers_addr < lock_base || integers_addr >= lock_base + lock_size,
+            "read-only dictionary flags must not share a cache-line pair with the lock word"
+        );
     }
 }

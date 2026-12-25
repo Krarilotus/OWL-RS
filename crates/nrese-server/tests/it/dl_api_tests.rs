@@ -301,6 +301,11 @@ async fn refused(
     let got = format!("{label}: got {code}, NRESE-Completeness {status:?}, body {body}");
     assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{got}");
     assert_eq!(
+        status.as_ref().and_then(|value| value.to_str().ok()),
+        Some(without),
+        "{got}"
+    );
+    assert_eq!(
         media.as_ref().and_then(|m| m.to_str().ok()),
         Some("application/problem+json"),
         "{got}"
@@ -539,6 +544,80 @@ async fn exact_refuses_an_inferred_only_read() -> Result<(), Box<dyn std::error:
     .await
 }
 
+/// Spec (`docs/ops/http-api.md`, `explain=true` and `dl-answers`;
+/// `docs/spec/reasoning-semantics.md`, `owl2-dl`, item 5): `explain=true` runs the
+/// query, and exact answers that can't be proven complete are refused with 422. So EXPLAIN
+/// with `dl-answers=exact` refuses where the query does, with the same problem document:
+/// through the bounds (a union query), on a read of the inferred statements alone, and on a
+/// named dataset, which is refused before the query runs. Where the answers are proven
+/// complete, it explains them.
+#[tokio::test]
+async fn explain_refuses_exact_as_the_query_does() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("union.ttl");
+    std::fs::write(&path, ONTOLOGY)?;
+    let app = test_app_with_store_config(
+        StoreConfig::in_memory().with_ontology(path),
+        PolicyConfig::default(),
+        ReasonerConfig::for_mode(ReasoningMode::Owl2Dl),
+    )?;
+    let union =
+        "SELECT ?x { { ?x a <http://example.com/D> } UNION { ?x a <http://example.com/C> } }";
+    let inferred_only =
+        "SELECT ?x FROM <http://www.ontotext.com/implicit> { ?x a <http://example.com/D> }";
+    // A named dataset's answers are never proven complete, so exact refuses them before the
+    // query runs: its SERVICE (federation is off here) is never called.
+    let dataset_with_service = "SELECT ?s FROM <urn:example:graph> \
+        WHERE { SERVICE <urn:example:service> { ?s <urn:example:p> <urn:example:o> } }";
+    for (label, query) in [
+        ("through the bounds", union),
+        ("inferred only", inferred_only),
+        ("a named dataset with a SERVICE", dataset_with_service),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(get(query, "&explain=true&dl-answers=exact")?)
+            .await?;
+        let code = response.status();
+        let body = body_text(response).await?;
+        assert_eq!(
+            code,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{label}, EXPLAIN: {body}"
+        );
+        let response = app
+            .clone()
+            .oneshot(get(query, "&dl-answers=exact")?)
+            .await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{label}"
+        );
+        // The same document but for each response's own request id.
+        let without_id = |mut problem: serde_json::Value| {
+            let id = problem.as_object_mut().and_then(|p| p.remove("request_id"));
+            assert!(
+                id.is_some_and(|id| id.is_string()),
+                "{label}: a request_id in {problem}"
+            );
+            problem
+        };
+        let query_problem = without_id(serde_json::from_str(&body_text(response).await?)?);
+        let explain_problem = without_id(serde_json::from_str(&body)?);
+        assert_eq!(explain_problem, query_problem, "{label}");
+    }
+    let complete = "SELECT ?x { ?x a <http://example.com/D> }";
+    let response = app
+        .clone()
+        .oneshot(get(complete, "&explain=true&dl-answers=exact")?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+    assert_eq!(json["completeness"]["status"], "complete", "{json}");
+    Ok(())
+}
+
 /// Spec: EXPLAIN's `candidates.refuted` counts every candidate refuted, and
 /// `refuted_by_labels` those of them one model of the premise refuted without a test of its
 /// own (*Direct Semantics* §2.5: a model with the candidate outside the class). Over the
@@ -573,5 +652,136 @@ async fn explain_counts_the_candidates_refuted_by_the_models_labels()
     assert_eq!(json["completeness"]["status"], "complete");
     assert_eq!(json["candidates"]["refuted"], 12);
     assert_eq!(json["candidates"]["refuted_by_labels"], 12);
+    Ok(())
+}
+
+/// The consistency `/dataset/info` tells under OWL 2 DL, and the status of a read of the persons,
+/// for a store with one person and `data`.
+async fn told_of(data: &str) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let app = test_app_with_store_config(
+        StoreConfig::in_memory(),
+        PolicyConfig::default(),
+        ReasonerConfig::for_mode(ReasoningMode::Owl2Dl),
+    )?;
+    let update = format!(
+        "PREFIX : <http://example.com/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+         PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+         INSERT DATA {{ :birth a owl:DatatypeProperty . :p a :Person . {data} }}"
+    );
+    let written = Request::builder()
+        .uri("/dataset/update")
+        .method(Method::POST)
+        .header("content-type", "application/sparql-update")
+        .body(Body::from(update))?;
+    let written = app.clone().oneshot(written).await?.status();
+    assert_eq!(written, StatusCode::NO_CONTENT, "{data}");
+    let read = get("SELECT ?x { ?x a <http://example.com/Person> }", "")?;
+    let (status, text) = answer(&app, read).await?;
+    assert!(text.contains("http://example.com/p"), "{data}: {text}");
+    let info = Request::builder()
+        .uri("/dataset/info")
+        .body(Body::empty())?;
+    let info: serde_json::Value =
+        serde_json::from_str(&body_text(app.oneshot(info).await?).await?)?;
+    let told = info["dl"]["consistency"].as_str().unwrap_or_default();
+    Ok((told.to_owned(), status.unwrap_or_default()))
+}
+
+fn some_birth(range: &str) -> String {
+    format!(
+        ":Person rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :birth ;
+           owl:someValuesFrom {range} ] ."
+    )
+}
+
+/// Spec (OWL 2 Direct Semantics §2.3: consistent is having a model). XML Schema gives `xsd:date`
+/// values, and RDF gives `rdf:langString` some, so a person can have one: each store has a model.
+#[tokio::test]
+async fn a_datatype_xml_schema_gives_values_leaves_the_store_consistent()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut wrong = Vec::new();
+    for data in [
+        some_birth("xsd:date"),
+        some_birth("xsd:date") + " :q :birth \"2001-01-01\"^^xsd:date .",
+        some_birth("rdf:langString"),
+        some_birth("xsd:dateTime"),
+    ] {
+        let (consistency, _) = told_of(&data).await?;
+        if consistency != "consistent" {
+            wrong.push(format!("{data}: {consistency}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Nothing needs a value of the datatype, so each store has a model whatever the datatype's
+/// values are, and the read of the persons has nothing in doubt.
+#[tokio::test]
+async fn a_datatype_whose_values_nothing_needs_leaves_the_store_consistent()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut wrong = Vec::new();
+    for data in [
+        ":birth rdfs:range xsd:date .",
+        ":birth rdfs:range :myType .",
+        ":myType a rdfs:Datatype .",
+    ] {
+        let told = told_of(data).await?;
+        if told != ("consistent".into(), "complete; regime=owl2-dl".into()) {
+            wrong.push(format!("{data}: {told:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Some reading of the datatypes leaves the person without the value, so the store isn't told
+/// consistent: a datatype nothing defines may be empty, `xsd:error` is, and no date is in any
+/// datatype of the OWL 2 map.
+#[tokio::test]
+async fn a_value_that_may_not_exist_leaves_the_consistency_unknown()
+-> Result<(), Box<dyn std::error::Error>> {
+    let every = ":birth rdfs:range [ a rdfs:Datatype ; owl:unionOf ( owl:real xsd:float
+        xsd:double rdf:PlainLiteral xsd:boolean xsd:hexBinary xsd:base64Binary xsd:anyURI
+        xsd:dateTime rdf:XMLLiteral ) ] .";
+    for data in [
+        some_birth(":T"),
+        some_birth("xsd:error"),
+        some_birth("xsd:date") + every,
+    ] {
+        let (consistency, _) = told_of(&data).await?;
+        assert_eq!(consistency, "unknown", "{data}");
+    }
+    Ok(())
+}
+
+/// Nothing says which values `:myType` has, and no engine here judges one under a range, so the
+/// store isn't told consistent, nor the read complete.
+#[tokio::test]
+async fn a_value_of_an_undefined_datatype_under_its_range_leaves_the_consistency_unknown()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = r#":myType a rdfs:Datatype . :birth rdfs:range :myType . :p :birth "x"^^:myType ."#;
+    let (consistency, read) = told_of(data).await?;
+    assert_eq!(consistency, "unknown");
+    assert!(read.starts_with("sound-only; regime=owl2-dl"), "{read}");
+    Ok(())
+}
+
+/// The range of a property without a value holds in every model, so data of another property
+/// beside it leave the store consistent and the read complete.
+#[tokio::test]
+async fn a_range_of_an_unused_property_says_nothing_beside_other_data()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut wrong = Vec::new();
+    for range in [":myType", "xsd:date"] {
+        let data = format!(":birth rdfs:range {range} . :age a owl:DatatypeProperty . :p :age 5 .");
+        let told = told_of(&data).await?;
+        if told != ("consistent".into(), "complete; regime=owl2-dl".into()) {
+            wrong.push(format!("{range}: {told:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }

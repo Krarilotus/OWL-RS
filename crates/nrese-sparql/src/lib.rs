@@ -16,6 +16,9 @@
 //! - [`cache`]: the results of query plan parts, shared by a store's queries
 
 pub mod cache;
+#[cfg(test)]
+#[path = "../tests/it/support.rs"]
+mod check_tier;
 pub mod compat;
 pub mod completeness;
 pub mod dataset;
@@ -36,7 +39,7 @@ pub mod view;
 /// the layers that are defined through them (SHACL's value-range and property-pair
 /// constraints).
 pub mod value {
-    pub use crate::native::expr::compile_regex;
+    pub use crate::native::expr::{RegexError, compile_regex};
     pub use crate::native::value::{Value, canonical, compare, equals, lang_matches, order};
     /// The values of `SUM`, `AVG` and `GROUP_CONCAT` over a group's values.
     pub use crate::native::{average, group_concat, sum};
@@ -63,7 +66,10 @@ pub use results::{
     QuerySolution, QuerySolutionIter, QueryTripleIter,
 };
 pub use service::{ServiceCall, ServiceClient, ServiceResults, Services};
-pub use update::{ReadSource, UpdateError, UpdateOptions, UpdateTarget, apply_update, graph_label};
+pub use update::{
+    ReadSource, UpdateError, UpdateOptions, UpdateTarget, apply_update, apply_update_with_writes,
+    graph_label,
+};
 pub use view::{PendingRead, ReadView};
 
 /// The unit tests' allocator: the system's, counting what a measured operation holds live

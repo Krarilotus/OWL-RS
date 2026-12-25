@@ -99,3 +99,65 @@ fn ql_order_exists_is_expanded() {
         );
     }
 }
+
+/// A query printed under `BASE` reads back to the same IRIs the local reader parsed and
+/// evaluates to the same answers, including IRIs with dot segments from `PREFIX` before
+/// `BASE` or escaped local names.
+#[test]
+fn ql_printed_query_keeps_the_same_iris_under_base() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    let data = concat!(
+        "<http://p.example/./a/Sub> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://p.example/./a/Super> .\n",
+        "<http://p.example/./a/item> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://p.example/./a/Sub> .\n",
+        "<http://p.example/a/b/.> <http://e.example/p> \"dot\" .\n",
+    );
+    for quad in RdfParser::from_format(RdfFormat::NTriples).for_slice(data.as_bytes()) {
+        tx.insert(quad.unwrap().as_ref());
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let parser = SparqlParser::new();
+
+    let cases: [(&str, Term, &str); 2] = [
+        (
+            "PREFIX : <http://p.example/./a/> BASE <http://b.example/x/y/> \
+             SELECT ?x WHERE { ?x a :Super }",
+            NamedNode::new("http://p.example/./a/item").unwrap().into(),
+            "<http://p.example/./a/Super>",
+        ),
+        (
+            "BASE <http://b.example/x/y/> PREFIX : <http://p.example/a/b/> \
+             SELECT ?x WHERE { :\\. <http://e.example/p> ?x }",
+            Literal::new_simple_literal("dot").into(),
+            "<http://p.example/a/b/.>",
+        ),
+    ];
+
+    for (source, want_term, want_iri) in &cases {
+        let local = parser.parse_query(source).unwrap();
+        for form in [PrintForm::Paths, PrintForm::Values] {
+            let printed = nrese_sparql::ql::print(&snapshot, &local, form).unwrap();
+            let Printed::Query { text, .. } = printed else {
+                panic!("expressible ({form:?}): {printed:?}");
+            };
+            let reparsed = parser.parse_query(&text).unwrap();
+            let reparsed_text = reparsed.to_string();
+            assert!(
+                reparsed_text.contains(want_iri),
+                "{form:?}: printed query lost {want_iri}: {reparsed_text}"
+            );
+            let QueryResults::Solutions(rows) = nrese_sparql_reference::evaluate_query(
+                &snapshot,
+                &reparsed,
+                &QueryOptions::default(),
+            )
+            .unwrap() else {
+                panic!("SELECT: {text}");
+            };
+            let answers: Vec<Option<Term>> =
+                rows.map(|row| row.unwrap().get("x").cloned()).collect();
+            assert_eq!(answers, [Some(want_term.clone())], "{form:?}: {text}");
+        }
+    }
+}

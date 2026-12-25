@@ -5,33 +5,49 @@ mod answer_domain;
 mod bounds;
 mod cache_admission;
 pub(crate) mod classification;
-mod consistency;
+pub(crate) mod consistency;
+mod counterexample_witness;
+mod data_equality;
+mod dataset_reasons;
 mod datatypes;
+mod deep_expressions;
+mod deleted_spelling;
+mod double_complement;
 mod entailment;
+mod existential_refutation;
 mod explain;
 mod gap;
 mod gates;
+mod ground_conclusions;
 mod identity;
+mod ill_typed_upper_bound;
 mod islands;
 mod keys;
 mod left_out;
 mod left_out_words;
 mod long_chain;
+mod membership;
 mod mode;
 mod model_labels;
 mod outside;
 mod plans;
+mod premise;
 mod queries;
+mod repeated_list_member;
 mod representatives;
 mod reserved_names;
 mod review;
+mod role_order_gap;
+mod role_regularity;
 mod routing;
 mod safety;
 mod shapes;
+mod shared_expressions;
 mod speculative;
 mod symmetric_chains;
 mod u1_limits;
 mod undecided;
+mod unequal_patterns;
 mod versions;
 
 use std::sync::Arc;
@@ -72,16 +88,33 @@ pub fn pipeline() -> MutationPipeline {
 
 /// Commits `INSERT DATA { data }` (Turtle-style, with [`PREFIXES`]).
 pub fn insert(pipeline: &MutationPipeline, data: &str) -> Result<u64, MutationError> {
-    update(pipeline, &format!("INSERT DATA {{ {data} }}"))
+    insert_with(pipeline, data, &MutationTicket::new())
+}
+
+/// [`insert`] under `ticket`, whose cancellation stops the commit's work.
+pub fn insert_with(
+    pipeline: &MutationPipeline,
+    data: &str,
+    ticket: &MutationTicket,
+) -> Result<u64, MutationError> {
+    update_with(pipeline, &format!("INSERT DATA {{ {data} }}"), ticket)
 }
 
 /// Commits a SPARQL update (with [`PREFIXES`]); the revision after it.
 pub fn update(pipeline: &MutationPipeline, update: &str) -> Result<u64, MutationError> {
+    update_with(pipeline, update, &MutationTicket::new())
+}
+
+fn update_with(
+    pipeline: &MutationPipeline,
+    update: &str,
+    ticket: &MutationTicket,
+) -> Result<u64, MutationError> {
     pipeline
         .apply(
             MutationCommand::Update(SparqlUpdateRequest::new(format!("{PREFIXES}{update}"))),
             &Requester::all(),
-            &MutationTicket::new(),
+            ticket,
         )
         .map(|report| match report {
             nrese_store::MutationCommitReport::Applied { revision } => revision,
@@ -101,10 +134,10 @@ pub fn ask(pipeline: &MutationPipeline, pattern: &str) -> bool {
 }
 
 /// A DL answer's status as the tests read it: the shared status
-/// ([`nrese_sparql::Completeness`]) with what decided it ([`nrese_store::DlDetail`]).
+/// ([`nrese_store::Claim`]) with what decided it ([`nrese_store::DlDetail`]).
 #[derive(Debug)]
 pub struct Status {
-    pub shared: nrese_sparql::Completeness,
+    pub shared: nrese_store::Claim,
     pub paths: Vec<&'static str>,
     pub bounds: Option<Counts>,
     /// Of the refuted, those one model of the premise refuted by its labels.

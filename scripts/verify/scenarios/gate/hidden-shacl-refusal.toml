@@ -1,0 +1,70 @@
+description = "A writer with access to one graph gets the same refusal for unusable shapes and for a violation whose target is in a graph it cannot read."
+
+[server]
+set = { "shacl.gate" = "enforce", "gates.undecided" = "mark", "reasoner.mode" = "disabled" }
+
+[vars]
+shapes = "http://rdf4j.org/schema/rdf4j#SHACLShapeGraph"
+write = "INSERT DATA { GRAPH <urn:open> { <urn:a> <urn:p> <urn:o> } }"
+problem = "https://nrese.dev/problems/commit-reject"
+detail = "the mutation was rejected; the graphs you can read show no reason by themselves (within the operation's budget). Only statements in graphs you can read are shown."
+
+[[step]]
+name = "grant access to one graph"
+method = "PUT"
+path = "/api/v1/access/roles/writer"
+json = { read = ["urn:open"], write = ["urn:open"], reason = "scenario setup" }
+expect = { status = 200 }
+
+[[step]]
+name = "create the graph writer"
+method = "PUT"
+path = "/api/v1/access/users/writer"
+json = { roles = ["writer"], password = "scenario fixture password", reason = "scenario setup" }
+expect = { status = 200 }
+
+[[step]]
+name = "enforce graph permissions"
+method = "PUT"
+path = "/api/v1/access/settings"
+json = { enforced = true, reason = "scenario setup" }
+expect = { status = 200 }
+
+[[step]]
+name = "store unusable shapes via an unchecked load"
+method = "POST"
+path = "/api/v1/repositories/nrese/import"
+params = { graph = "${shapes}" }
+headers = { Content-Type = "text/turtle" }
+body = """@prefix sh: <http://www.w3.org/ns/shacl#> .
+<urn:shape> a sh:PropertyShape ; sh:targetNode <urn:a> ; sh:path "bad" ."""
+expect = { status = 200 }
+
+[[step]]
+name = "unusable hidden shapes get a projected refusal"
+method = "POST"
+path = "/dataset/update"
+auth = { basic = ["writer", "scenario fixture password"] }
+headers = { Content-Type = "application/sparql-update" }
+body = "${write}"
+expect = { status = 400, json = { "$.type" = "${problem}", "$.detail" = "${detail}", "$.shacl" = { present = false } } }
+
+[[step]]
+name = "replace unusable shapes with a valid shape and a hidden target"
+method = "POST"
+path = "/api/v1/repositories/nrese/import"
+params = { replace = true }
+headers = { Content-Type = "application/trig" }
+body = """@prefix sh: <http://www.w3.org/ns/shacl#> .
+<${shapes}> { <urn:shape> a sh:PropertyShape ; sh:targetClass <urn:Target> ; sh:path <urn:p> ; sh:maxCount 0 . }
+<urn:hidden> { <urn:a> a <urn:Target> . }"""
+expect = { status = 200 }
+
+[[step]]
+name = "the same write gets the same refusal for the hidden target"
+method = "POST"
+path = "/dataset/update"
+auth = { basic = ["writer", "scenario fixture password"] }
+headers = { Content-Type = "application/sparql-update" }
+body = "${write}"
+expect = { status = 400, json = { "$.type" = "${problem}", "$.detail" = "${detail}", "$.shacl" = { present = false } } }

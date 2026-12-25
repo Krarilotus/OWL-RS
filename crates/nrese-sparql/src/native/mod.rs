@@ -47,7 +47,7 @@ pub(crate) use preparation::prepare_ql_query;
 use preparation::{ql_rewriting, semantic_pattern};
 use reads::{Buffer, List, Reads};
 mod pushdown;
-pub(crate) use pushdown::per_solution;
+pub(crate) use pushdown::{certain, per_solution};
 #[cfg(test)]
 mod budget_tests;
 #[cfg(test)]
@@ -63,9 +63,15 @@ mod join_order_tests;
 #[cfg(test)]
 mod lone_pattern_tests;
 #[cfg(test)]
+mod mask_components_tests;
+#[cfg(test)]
 mod optimise_tests;
 #[cfg(test)]
 mod overlap_tests;
+#[cfg(test)]
+mod parallel_refusal_tests;
+#[cfg(test)]
+mod pass_fallback_tests;
 pub(crate) mod ql;
 mod ranges;
 mod reads;
@@ -82,6 +88,8 @@ mod substitute;
 mod triple_joins;
 mod triple_terms;
 pub(crate) mod typed_results;
+#[cfg(test)]
+mod update_parity_tests;
 pub(crate) mod value;
 #[cfg(test)]
 mod vector_budget_tests;
@@ -106,8 +114,8 @@ use nrese_exec::join::{
     left_join, outer_join_with_undef,
 };
 use nrese_exec::{
-    Budget, BudgetExceeded, ChargedMap, ChargedVec, Grant, IdTable, Reservation, UNDEF,
-    computed_id, computed_index,
+    Budget, BudgetExceeded, ChargedMap, ChargedVec, Finish, Grant, IdTable, PartStop, Parts,
+    Reservation, UNDEF, computed_id, computed_index,
 };
 use nrese_rdf::{Term, Variable};
 use nrese_sparql_syntax::Query;
@@ -211,6 +219,23 @@ fn exact_count(count: nrese_engine::Count) -> NativeResult<u64> {
 
 type NativeResult<T> = Result<T, NativeError>;
 
+mod passed {
+    /// Proof that a request's stop check passed: only [`Context::passed`] makes one, so a
+    /// shared cache that takes one is filled only after a check that passed. It carries
+    /// neither the context nor the value: that the check is the building request's own and
+    /// comes after its build is held by the caller's order of calls, not by this type.
+    pub(super) struct Passed(());
+
+    impl super::Context<'_> {
+        /// This request's stop check ([`Self::check`]), its pass as a [`Passed`].
+        pub(super) fn passed(&self) -> super::NativeResult<Passed> {
+            self.check()?;
+            Ok(Passed(()))
+        }
+    }
+}
+use passed::Passed;
+
 /// Runs `query` on `snapshot` (borrowed from the view, or owned: a transaction's pending
 /// state). The solutions are computed here and decoded as they are read.
 pub(crate) fn evaluate<'a>(
@@ -274,6 +299,7 @@ fn run(
             let made = construct(
                 snapshot,
                 &ctx.budget,
+                &ctx.evaluator,
                 computed,
                 solutions,
                 &template,
@@ -329,7 +355,7 @@ impl<I: Iterator> Iterator for Holding<I> {
 }
 
 /// Runs `query`, recording each operator ([`PlanStep`]); returns the rewrites that changed
-/// the query ([`optimise`]), the steps and the number of solutions (triples for CONSTRUCT
+/// the query ([`optimised`]), the steps and the number of solutions (triples for CONSTRUCT
 /// and DESCRIBE).
 pub(crate) fn explain(
     snapshot: &Snapshot,
@@ -361,6 +387,7 @@ pub(crate) fn explain(
             construct(
                 snapshot,
                 &ctx.budget,
+                &ctx.evaluator,
                 computed,
                 solutions,
                 &template,
@@ -462,7 +489,11 @@ pub(crate) fn write_results(
             Err(error) => return Some(Err(error.into())),
         },
     };
-    let (solutions, form) = match evaluated {
+    // A triple term past the ceiling the query would build: refused before the first byte.
+    let (solutions, form) = match evaluated.and_then(|evaluated| {
+        ctx.built_within()?;
+        Ok(evaluated)
+    }) {
         Ok(evaluated) => evaluated,
         Err(error) => return Some(Err(QueryEvaluationError::from(error).into())),
     };
@@ -551,7 +582,8 @@ impl QuadChanges {
 /// replaces it. Templates
 /// are filled as SPARQL 1.1 Update §3.1.3 says: a quad with an unbound or ill-placed term (a literal
 /// subject or graph, a non-IRI predicate) is skipped, and inserted blank nodes are fresh per
-/// solution.
+/// solution. The changes are charged to `writes`, the `WHERE` to `options`' memory.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn delete_insert(
     snapshot: &Snapshot,
     pattern: &GraphPattern,
@@ -560,27 +592,30 @@ pub(crate) fn delete_insert(
     using: Option<&nrese_sparql_syntax::algebra::QueryDataset>,
     base: Option<&nrese_rdf::Iri<String>>,
     options: &QueryOptions,
+    writes: &nrese_exec::Envelope,
 ) -> Result<QuadChanges, QueryEvaluationError> {
     use nrese_sparql_syntax::term::{GraphNamePattern, GroundTermPattern};
-    let rewritten;
-    let pattern = if triple_terms::has_open(pattern) {
-        rewritten = triple_terms::rewrite(pattern);
-        &rewritten
-    } else {
-        pattern
+    // The WHERE is read where it stands, as a query's pattern is: copied only where a pass
+    // changes it ([`optimised`]), a rewrite handed on as its own, so the tree it supersedes
+    // is dropped.
+    let pattern = match triple_terms::has_open(pattern) {
+        true => Cow::Owned(triple_terms::rewrite(pattern)),
+        false => Cow::Borrowed(pattern),
     };
-    if let Some(what) = unsupported_part(pattern) {
+    if let Some(what) = unsupported_part(&pattern) {
         return Err(QueryEvaluationError::Unsupported(what));
     }
-    let as_written = search::as_written(pattern, options);
-    let ctx = Context::in_mode(snapshot, options, using, base, as_written);
+    let as_written = search::as_written(&pattern, options);
+    let mut ctx = Context::in_mode(snapshot, options, using, base, as_written);
+    ctx.draws = pattern.find(&mut pushdown::draw);
+    ctx.calls_required = sideways::calls_required_service(&pattern, true);
     let pattern = match as_written {
-        true => pattern.clone(),
-        false => optimise(pattern.clone(), &mut Vec::new(), &ctx),
+        true => pattern,
+        false => optimised(pattern, &mut Vec::new(), &ctx)?,
     };
     ctx.check_scoped_operators(&pattern)?;
     let solutions = ctx.eval(&pattern)?;
-    let mut changes = QuadChanges::new(&ctx.budget);
+    let mut changes = QuadChanges::new(&Arc::new(writes.part()));
     let memory = QueryEvaluationError::MemoryLimit;
     let computed = std::mem::take(&mut *ctx.computed.borrow_mut());
     let table = &solutions.table;
@@ -614,30 +649,35 @@ pub(crate) fn delete_insert(
                 Term::Literal(_) | Term::Triple(_) => None,
             },
         };
-        let ground = |t: &GroundTermPattern| fill_ground(t, &value);
+        // A template triple term past the ceiling refuses the update whole; one past the
+        // store's own limit is the store's to refuse when it is applied, if it is new.
+        // The quad's predicate and graph first: a quad skipped for them refuses nothing.
+        let too_deep = QueryEvaluationError::TermTooDeep;
+        let ground = |t: &GroundTermPattern| fill_ground(t, &value).map_err(too_deep);
         for quad in delete {
-            let filled = (|| {
-                Some(nrese_rdf::Quad::new(
-                    subject(ground(&quad.subject)?)?,
-                    predicate(&quad.predicate)?,
-                    ground(&quad.object)?,
-                    graph(&quad.graph_name)?,
-                ))
-            })();
-            if let Some(quad) = filled {
-                changes.keep(quad, true).map_err(memory)?;
-            }
+            let (Some(p), Some(g)) = (predicate(&quad.predicate), graph(&quad.graph_name)) else {
+                continue;
+            };
+            let Some(s) = ground(&quad.subject)?.and_then(subject) else {
+                continue;
+            };
+            let Some(o) = ground(&quad.object)? else {
+                continue;
+            };
+            changes
+                .keep(nrese_rdf::Quad::new(s, p, o, g), true)
+                .map_err(memory)?;
         }
         let mut fresh: HashMap<String, nrese_rdf::BlankNode> = HashMap::new();
-        let mut term = |t: &TermPattern| fill_template(t, &value, &mut fresh);
+        let mut term = |t: &TermPattern| fill_template(t, &value, &mut fresh).map_err(too_deep);
         for quad in insert {
-            let Some(s) = term(&quad.subject).and_then(subject) else {
-                continue;
-            };
-            let Some(o) = term(&quad.object) else {
-                continue;
-            };
             let (Some(p), Some(g)) = (predicate(&quad.predicate), graph(&quad.graph_name)) else {
+                continue;
+            };
+            let Some(s) = term(&quad.subject)?.and_then(subject) else {
+                continue;
+            };
+            let Some(o) = term(&quad.object)? else {
                 continue;
             };
             changes
@@ -744,7 +784,7 @@ fn index_answer(
     answer().transpose()
 }
 
-/// The pattern of a query the native executor runs, as it runs it ([`optimise`]), the
+/// The pattern of a query the native executor runs, as it runs it ([`optimised`]), the
 /// query form, and the rewrites that changed it: the one preparation every delivery of the
 /// answer reads (results, typed results, the direct writer, EXPLAIN and its plan), so a
 /// request option holds in all of them. Pre-bound variables are put in last
@@ -778,12 +818,17 @@ fn native_pattern<'q>(
     let pattern = if ctx.as_written {
         pattern
     } else {
-        optimised(pattern, &mut rewrites, ctx)
+        optimised(pattern, &mut rewrites, ctx)?
     };
     // ASK needs one solution: LIMIT 1 lets the evaluation stop at it.
     let pattern = match form {
         Form::Ask if !ctx.as_written => {
             rewrites.push("ask-limit");
+            // The query's own pattern, copied under the limit: charged before it is copied.
+            if let Cow::Borrowed(pattern) = &pattern {
+                use nrese_sparql_syntax::visit::Node;
+                ctx.budget.charge(Node::Pattern(pattern).held_bytes())?;
+            }
             Cow::Owned(GraphPattern::Slice {
                 inner: Box::new(pattern.into_owned()),
                 start: 0,
@@ -828,6 +873,16 @@ fn native_pattern<'q>(
     Ok((pattern, form, rewrites, ql_report))
 }
 
+/// [`optimised`] of an owned pattern: the passes' tests.
+#[cfg(test)]
+fn optimise(
+    pattern: GraphPattern,
+    fired: &mut Vec<&'static str>,
+    ctx: &Context<'_>,
+) -> Result<GraphPattern, BudgetExceeded> {
+    optimised(Cow::Owned(pattern), fired, ctx).map(Cow::into_owned)
+}
+
 /// The rewrites the executor applies to a query's (or an update's) pattern, in order;
 /// `fired` gets the name of each that changed it, for EXPLAIN.
 ///
@@ -843,29 +898,31 @@ fn native_pattern<'q>(
 /// and building, lowering and comparing its plan was most of a microsecond query's
 /// preparation (entities COUNT: 1 µs on main, 3–4 µs with the passes, 10 Nov 2026). One
 /// search answers all three, again only after a pass changed the pattern.
-fn optimise(
-    pattern: GraphPattern,
-    fired: &mut Vec<&'static str>,
-    ctx: &Context<'_>,
-) -> GraphPattern {
-    optimised(Cow::Owned(pattern), fired, ctx).into_owned()
-}
-
-/// [`optimise`], copying a borrowed pattern only where a pass changes it.
+///
+/// A borrowed pattern is copied only where a pass changes it. The copies of a filter pushed
+/// down are the query's to hold, charged to its budget before they are made.
 fn optimised<'q>(
     mut pattern: Cow<'q, GraphPattern>,
     fired: &mut Vec<&'static str>,
     ctx: &Context<'_>,
-) -> Cow<'q, GraphPattern> {
+) -> Result<Cow<'q, GraphPattern>, BudgetExceeded> {
     use nrese_sparql_syntax::visit::Node;
     let pays = |side: &crate::plan::Plan, keys: &[Variable]| ctx.pre_aggregation_pays(side, keys);
     let eager = |pattern: &GraphPattern| crate::plan::eager_aggregation_where(pattern, &pays);
+    // The first refusal is the query's.
+    let refused = Cell::new(None);
+    let charge = |bytes: usize| {
+        ctx.budget
+            .charge(bytes)
+            .map_err(|e| refused.set(Some(refused.take().unwrap_or(e))))
+            .is_ok()
+    };
     type Pass<'p> = &'p dyn Fn(&GraphPattern) -> GraphPattern;
     let passes: [(&'static str, Pass<'_>); 3] = [
         ("join-groups", &crate::plan::rewrite),
         ("eager-aggregation", &eager),
         ("filter-pushdown", &|pattern| {
-            pushdown::push_filters(pattern.clone())
+            pushdown::push_filters(pattern.clone(), &charge)
         }),
     ];
     // Whether a pattern with this node in it is one the pass can change, in the passes' order.
@@ -901,7 +958,7 @@ fn optimised<'q>(
             found = shapes(&pattern);
         }
     }
-    pattern
+    refused.take().map_or(Ok(pattern), Err)
 }
 
 #[cfg(test)]
@@ -1013,10 +1070,13 @@ enum TemplateTerm {
 /// The triples of `template` instantiated with every solution (SPARQL 1.1 §16.2): template
 /// blank nodes are fresh per solution, triples with an unbound or ill-placed term (a
 /// literal subject, a non-IRI predicate) are skipped, and repeated triples without blank
-/// nodes are emitted once (the memory of emitted triples is bounded).
+/// nodes are emitted once (the memory of emitted triples is bounded). A template triple term
+/// is built by `evaluator` ([`Evaluator::triple`]): past the ceiling, its refusal is
+/// recorded there, and `check` gives it.
 fn construct<'a>(
     snapshot: &'a Snapshot,
     budget: &'a Budget,
+    evaluator: &'a Evaluator,
     computed: Vec<Term>,
     solutions: Solutions,
     template: &[TriplePattern],
@@ -1048,17 +1108,23 @@ fn construct<'a>(
     // `index`-th triple of row `row`, with the row's fresh blank nodes.
     let (mut row, mut index) = (0, 0);
     let mut fresh: Vec<nrese_rdf::BlankNode> = Vec::new();
+    // One check more at the end, of the refusal alone: a term past the ceiling in the last
+    // rows, after the last periodic check. Cancellation is the periodic checks' alone.
+    let mut last_check = true;
     std::iter::from_fn(move || {
         loop {
             if row >= table.len() {
-                return None;
+                let refused = std::mem::take(&mut last_check).then(|| evaluator.refusal());
+                return refused
+                    .flatten()
+                    .map(|refused| Err(QueryEvaluationError::from(refused).into()));
             }
             // One check per row, and one per 256 entries of a wide template; an error
             // ends the iteration.
             if index % 256 == 0
                 && let Err(error) = check()
             {
-                row = table.len();
+                (row, last_check) = (table.len(), false);
                 return Some(Err(error));
             }
             if index == 0 {
@@ -1075,30 +1141,31 @@ fn construct<'a>(
                 term: &TemplateTerm,
                 column: &dyn Fn(usize) -> Option<Term>,
                 fresh: &[nrese_rdf::BlankNode],
+                evaluator: &Evaluator,
             ) -> Option<Term> {
+                let value = |term| template_value(term, column, fresh, evaluator);
                 match term {
                     TemplateTerm::Constant(term) => Some(term.clone()),
                     TemplateTerm::Column(c) => column(*c),
                     TemplateTerm::Unbound => None,
                     TemplateTerm::Fresh(i) => Some(fresh[*i].clone().into()),
                     TemplateTerm::Triple(parts) => {
-                        let subject = match template_value(&parts[0], column, fresh)? {
+                        let subject = match value(&parts[0])? {
                             Term::NamedNode(n) => nrese_rdf::NamedOrBlankNode::from(n),
                             Term::BlankNode(b) => b.into(),
                             Term::Literal(_) | Term::Triple(_) => return None,
                         };
-                        let Term::NamedNode(predicate) = template_value(&parts[1], column, fresh)?
-                        else {
+                        let Term::NamedNode(predicate) = value(&parts[1])? else {
                             return None;
                         };
-                        let object = template_value(&parts[2], column, fresh)?;
-                        Some(nrese_rdf::Triple::new(subject, predicate, object).into())
+                        // Past the ceiling, never built: the request's refusal.
+                        evaluator.triple(subject, predicate, value(&parts[2])?)
                     }
                 }
             }
             let current = row;
             let column = |c: usize| decode(snapshot, &computed, table.get(current, c));
-            let value = |term: &TemplateTerm| template_value(term, &column, &fresh);
+            let value = |term: &TemplateTerm| template_value(term, &column, &fresh, evaluator);
             let subject = match value(s) {
                 Some(Term::NamedNode(n)) => nrese_rdf::NamedOrBlankNode::from(n),
                 Some(Term::BlankNode(b)) => nrese_rdf::NamedOrBlankNode::from(b),
@@ -1117,7 +1184,7 @@ fn construct<'a>(
                 let copy = triple_heap(&triple)
                     .saturating_add(2 * std::mem::size_of::<nrese_rdf::Triple>());
                 if let Err(refused) = held.take(copy) {
-                    row = table.len();
+                    (row, last_check) = (table.len(), false);
                     return Some(Err(QueryEvaluationError::MemoryLimit(refused).into()));
                 }
                 if !emitted.insert(triple.clone()) {
@@ -1258,9 +1325,11 @@ pub(crate) fn supported(pattern: &GraphPattern) -> bool {
         }
         GraphPattern::Values { .. } => true,
         GraphPattern::OrderBy { inner, expression } => {
+            // A key without an `EXISTS` is decided by the first look: nothing is copied for it.
             supported(inner)
-                && expression.iter().all(|e| match e {
-                    OrderExpression::Asc(e) | OrderExpression::Desc(e) => expr::supported(e),
+                && expression.iter().all(|key| {
+                    let e = key.expression();
+                    expr::supported(e) || exists::supported_expression(e, &[])
                 })
         }
         GraphPattern::Project { inner, .. }
@@ -1500,6 +1569,13 @@ struct Solutions {
     ordered: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Alias {
+    id: u64,
+    /// Registration order for a computed ID. Stored aliases use zero.
+    registered: usize,
+}
+
 impl Solutions {
     fn column(&self, variable: &Variable) -> Option<usize> {
         self.vars.iter().position(|v| v == variable)
@@ -1513,7 +1589,8 @@ struct Context<'a> {
     /// Which statements the query reads (asserted, inferred or both).
     model: ReadModel,
     /// Alias IRIs that stand for blank nodes put into a pattern ([`substitute`]).
-    aliases: RefCell<HashMap<String, u64>>,
+    aliases: RefCell<HashMap<String, Alias>>,
+    alias_mark: Cell<usize>,
     /// An alias reservation refused; checked before any answer is delivered.
     aliases_refused: Cell<Option<nrese_exec::BudgetExceeded>>,
     /// A room question ([`Self::max_rows`]) found the process's limit unread: a join its
@@ -1536,11 +1613,18 @@ struct Context<'a> {
     /// itself, not its address: patterns made during the evaluation (substituted
     /// subqueries) come and go, and a freed address may hold another expression next.
     numbers: RefCell<HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>>,
+    /// The numbers remembered since each open save point, innermost last ([`Self::save`]).
+    since: RefCell<Vec<Remembered>>,
+    /// Table charges detached from reservations while an attempt can be retried.
+    /// Tables abandoned on an error drop before a restore releases their charge.
+    table_charges: Cell<Option<usize>>,
+    /// The table ledger went below zero: the query fails ([`Self::check`]).
+    tables_unbalanced: Cell<bool>,
     cancellation: Option<CancellationToken>,
     budget: Arc<Budget>,
     /// What the context keeps to the query's end, charged to `budget`: its computed terms
-    /// ([`Self::id`]) and remembered numbers ([`Self::numeric_pass`]). A retry that releases
-    /// what a failed attempt held ([`Self::group`]) leaves it.
+    /// ([`Self::id`]) and remembered numbers ([`Self::keep`]); what an attempt adds to it is
+    /// let go by a restore ([`Self::save`]).
     kept: RefCell<Reservation>,
     /// The request's envelope: what a part of the evaluation keeps beyond it (the spatial
     /// index) draws from it ([`spatial`]).
@@ -1558,6 +1642,14 @@ struct Context<'a> {
     graph: RefCell<GraphScope>,
     /// [`QueryOptions::as_written`].
     as_written: bool,
+    /// Whether the query's pattern draws a value anywhere ([`pushdown::draw`]), found by one
+    /// walk where its mode is decided; `true` for a context made without a query, whose
+    /// places then walk their part ([`Self::draws_in`]).
+    draws: bool,
+    /// Whether the query's pattern calls an endpoint without `SILENT` anywhere, found once
+    /// where its mode is decided: every fold of a join's inputs then keeps their written order
+    /// ([`Context::fold_inputs`]), so that no reordered rows leave such a call unmade.
+    calls_required: bool,
     /// [`QueryOptions::cross_chunk_rows`].
     cross_chunk_rows: usize,
     /// [`QueryOptions::stream_rows`].
@@ -1688,9 +1780,20 @@ impl<'a> Context<'a> {
 
     /// The context for `query`, in the mode it is evaluated in ([`search::as_written`]).
     fn for_query(snapshot: &'a Snapshot, query: &Query, options: &QueryOptions) -> Self {
-        let as_written = search::as_written(pattern_and_form(query).0, options);
+        let pattern = pattern_and_form(query).0;
+        let as_written = search::as_written(pattern, options);
         let (dataset, base) = (query_dataset(query), query_base(query));
-        Self::in_mode(snapshot, options, dataset, base, as_written)
+        let mut ctx = Self::in_mode(snapshot, options, dataset, base, as_written);
+        ctx.draws = pattern.find(&mut pushdown::draw);
+        ctx.calls_required = sideways::calls_required_service(pattern, true);
+        ctx
+    }
+
+    /// Whether `part` draws a value: a route that evaluates it more or less often than the
+    /// algebra does is taken only where it doesn't. One boolean read for a query that draws
+    /// nothing.
+    fn draws_in(&self, part: &GraphPattern) -> bool {
+        self.draws && part.find(&mut pushdown::draw)
     }
 
     /// `dataset` is the query's own (`FROM`); the protocol's, in `options`, replaces it.
@@ -1725,18 +1828,12 @@ impl<'a> Context<'a> {
             None => resolved,
         };
         let store_default = resolved.store_default;
+        let in_scope = resolved.default.canonical_equality_in_scope();
         let (scope, merge_set) = match resolved.default {
             DefaultGraph::Store => (GraphScope::Default, None),
             DefaultGraph::Graph(graph) => (GraphScope::Named(graph), None),
             DefaultGraph::Merge(graphs) => (GraphScope::Union, graphs),
             DefaultGraph::Empty => (GraphScope::Missing, None),
-        };
-        // Canonical answers where the query's default graph is the one the equality covers
-        // (the store's, or the merge of every graph) and some class exists ([`canonical`]).
-        let in_scope = match scope {
-            GraphScope::Default => true,
-            GraphScope::Union => merge_set.is_none(),
-            _ => false,
         };
         // What this evaluation holds, counted on its own (what it leaves behind is its
         // result's reservation), drawn from the request's envelope; a canonical view the
@@ -1773,6 +1870,8 @@ impl<'a> Context<'a> {
             named,
             store_default,
             as_written,
+            draws: true,
+            calls_required: false,
             spatial_rewrite: !options.geosparql_stated_only,
             cross_chunk_rows: options.cross_chunk_rows.unwrap_or(CROSS_CHUNK_ROWS).max(1),
             stream_rows: options.stream_rows,
@@ -1788,6 +1887,7 @@ impl<'a> Context<'a> {
             model: options.read_model,
             evaluator: Evaluator::with_base(base.cloned()),
             aliases: RefCell::default(),
+            alias_mark: Cell::default(),
             aliases_refused: Cell::new(None),
             room_unread: Cell::new(false),
             computed: RefCell::default(),
@@ -1801,6 +1901,9 @@ impl<'a> Context<'a> {
             distinct_counts: RefCell::new(ChargedMap::new(Arc::clone(&budget))),
             decodes: AtomicU64::new(0),
             numbers: RefCell::default(),
+            since: RefCell::default(),
+            table_charges: Cell::default(),
+            tables_unbalanced: Cell::default(),
             cancellation: options.resources.cancellation.clone(),
             kept: RefCell::new(Reservation::new(Arc::clone(&budget))),
             budget,
@@ -1859,7 +1962,7 @@ impl<'a> Context<'a> {
                 .aliases
                 .borrow()
                 .get(n.as_str())
-                .map(|&id| TermId::from_raw(id));
+                .map(|alias| TermId::from_raw(alias.id));
         }
         self.snapshot.lookup(term)
     }
@@ -1867,7 +1970,13 @@ impl<'a> Context<'a> {
     /// Retains one typed alias, reserved before either map keeps it. Refusal is sticky,
     /// like a refused read during preparation, and every delivery checks it.
     fn register_alias(&self, alias: &str, id: u64) {
-        if self.aliases_refused.get().is_some() || self.aliases.borrow().get(alias) == Some(&id) {
+        if self.aliases_refused.get().is_some()
+            || self
+                .aliases
+                .borrow()
+                .get(alias)
+                .is_some_and(|entry| entry.id == id)
+        {
             return;
         }
         if let Some(term) = self.term(id) {
@@ -1875,7 +1984,14 @@ impl<'a> Context<'a> {
                 self.aliases_refused.set(Some(refused));
                 return;
             }
-            self.aliases.borrow_mut().insert(alias.to_owned(), id);
+            let mut registered = 0;
+            if computed_index(id).is_some() {
+                registered = self.alias_mark.get() + 1;
+                self.alias_mark.set(registered);
+            }
+            self.aliases
+                .borrow_mut()
+                .insert(alias.to_owned(), Alias { id, registered });
             self.evaluator.register_alias(alias, term);
         }
     }
@@ -1902,9 +2018,17 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// Fails a cancelled query, and one a read refused memory to: what it read since may
-    /// be incomplete ([`Snapshot::reading_within`]).
+    /// Fails a cancelled query, one a read refused memory to: what it read since may be
+    /// incomplete ([`Snapshot::reading_within`]), and one that would build a triple term past
+    /// the ceiling ([`Self::built_within`]).
     fn check(&self) -> NativeResult<()> {
+        self.built_within()?;
+        if self.tables_unbalanced.get() {
+            return Err(QueryEvaluationError::Unexpected(
+                "a table's charge was released by a save point it was not made in".to_owned(),
+            )
+            .into());
+        }
         if let Some(refused) = self
             .aliases_refused
             .get()
@@ -1917,6 +2041,15 @@ impl<'a> Context<'a> {
             .cancellation
             .as_ref()
             .map_or(Ok(()), CancellationToken::check)?)
+    }
+
+    /// Fails a request that would build something past a limit ([`Evaluator::refuse`]):
+    /// refused whole, before any part of its evaluation is kept or written.
+    fn built_within(&self) -> NativeResult<()> {
+        match self.evaluator.refusal() {
+            Some(refused) => Err(QueryEvaluationError::from(refused).into()),
+            None => Ok(()),
+        }
     }
 
     /// One solution without bindings (an empty group's), made as every table is
@@ -1939,6 +2072,7 @@ impl<'a> Context<'a> {
             self.budget
                 .charge(bytes)
                 .map_err(QueryEvaluationError::MemoryLimit)?;
+            self.returned_table_charge(bytes);
         }
         Ok(solutions)
     }
@@ -1955,13 +2089,13 @@ impl<'a> Context<'a> {
     }
 
     /// Charges a join's hash table over `rows` build rows (a key, a row number and the
-    /// table's slack per row); the caller releases the returned bytes after the join.
-    fn charge_hash_table(&self, rows: usize) -> NativeResult<usize> {
-        let bytes = rows.saturating_mul(32);
-        self.budget
-            .charge(bytes)
+    /// table's slack per row), held while the join runs: released when it drops, on the
+    /// join's error path too.
+    fn charge_hash_table(&self, rows: usize) -> NativeResult<Reservation<&Budget>> {
+        let mut held = Reservation::new(&*self.budget);
+        held.charge(rows.saturating_mul(32))
             .map_err(QueryEvaluationError::MemoryLimit)?;
-        Ok(bytes)
+        Ok(held)
     }
 
     /// The error for an operator that would outgrow the budget.
@@ -1992,6 +2126,7 @@ impl<'a> Context<'a> {
                 used: self.budget.used(),
                 shared: true,
                 unread: true,
+                for_held: false,
                 rows: None,
             })
             .into();
@@ -2002,6 +2137,7 @@ impl<'a> Context<'a> {
             used: self.budget.used(),
             shared: self.budget.bounded_by_shared(),
             unread: false,
+            for_held: false,
             rows: Some(nrese_exec::RowsPast {
                 rows,
                 width,
@@ -2026,8 +2162,38 @@ impl<'a> Context<'a> {
         let bytes = solutions.table.memory_bytes();
         drop(solutions);
         if bytes > 0 {
+            self.take_table_charge(bytes);
             self.budget.release(bytes);
         }
+    }
+
+    /// The charge of a returned table is released by its consumer, or by a restore
+    /// if evaluation abandoned the table before it reached a consumer.
+    fn returned_table_charge(&self, bytes: usize) {
+        if let Some(held) = self.table_charges.get() {
+            self.table_charges.set(Some(held + bytes));
+        }
+    }
+
+    fn take_table_charge(&self, bytes: usize) {
+        if let Some(held) = self.table_charges.get() {
+            self.table_charges
+                .set(Some(self.balanced(held.checked_sub(bytes))));
+        }
+    }
+
+    /// What a subtraction from the table ledger leaves. Where it would go below zero (a
+    /// table charged before the point consumed inside it), the ledger is broken: it gives
+    /// back nothing more, and the query fails ([`Self::check`]).
+    fn balanced(&self, rest: Option<usize>) -> usize {
+        rest.unwrap_or_else(|| {
+            self.tables_unbalanced.set(true);
+            0
+        })
+    }
+
+    fn transfer_table_charge(&self, held: Reservation<impl std::ops::Deref<Target = Budget>>) {
+        self.returned_table_charge(held.transfer());
     }
 
     /// A table that `reshape` makes of charged ones, which it takes (filtering in place,
@@ -2041,7 +2207,9 @@ impl<'a> Context<'a> {
         growth: usize,
         reshape: impl FnOnce(T) -> Solutions,
     ) -> NativeResult<Solutions> {
-        let mut held = Reservation::adopt(&*self.budget, from.charged());
+        let bytes = from.charged();
+        self.take_table_charge(bytes);
+        let mut held = Reservation::adopt(&*self.budget, bytes);
         if let Err(error) = held.charge(growth) {
             drop(from);
             return Err(QueryEvaluationError::MemoryLimit(error).into());
@@ -2051,7 +2219,7 @@ impl<'a> Context<'a> {
         self.check()?;
         held.resize(solutions.table.memory_bytes())
             .map_err(QueryEvaluationError::MemoryLimit)?;
-        held.transfer();
+        self.transfer_table_charge(held);
         Ok(solutions)
     }
 
@@ -2070,7 +2238,7 @@ impl<'a> Context<'a> {
         self.check()?;
         held.resize(solutions.table.memory_bytes())
             .map_err(QueryEvaluationError::MemoryLimit)?;
-        held.transfer();
+        self.transfer_table_charge(held);
         Ok(solutions)
     }
 
@@ -2125,6 +2293,123 @@ impl<'a> Context<'a> {
         computed.push(term.clone());
         ids.insert(term.clone(), id);
         Ok(id)
+    }
+
+    /// A save point: what the context keeps to the query's end as it stands now, for an
+    /// attempt that may be undone. It covers the terms made new to the query ([`Self::id`]),
+    /// the numbers remembered ([`Self::numeric_pass`]) and both their charges. Closed by
+    /// [`Self::keep`] (what the attempt added stays) or [`Self::restore`], which is total:
+    /// terms, computed alias registrations, remembered numbers and their charges go.
+    /// A refused alias is forgotten, and the decode cache gives up any speculative growth.
+    /// Tables and results must drop before restoring, since their IDs may be reused.
+    /// Restore refunds only detached charges for the tables made since the point.
+    /// Points close innermost first. A kept point hands its numbers to its parent.
+    /// Stored aliases and the planner's distinct counts keep their own charges.
+    fn save(&self) -> SavePoint {
+        let mut since = self.since.borrow_mut();
+        since.push(Remembered {
+            numbers: HashMap::new(),
+            held: Reservation::new(Arc::clone(&self.budget)),
+        });
+        let tables = self.table_charges.get();
+        self.table_charges.set(Some(tables.unwrap_or(0)));
+        SavePoint {
+            terms: self.computed.borrow().len(),
+            aliases: self.alias_mark.get(),
+            decoded: self.decoded.borrow().mark(),
+            tables,
+            depth: since.len(),
+            aliases_refused: self.aliases_refused.get().is_some(),
+        }
+    }
+
+    /// Closes `point`, keeping what was added since ([`Self::save`]): its numbers go to the
+    /// point it was opened in, or to the query's memo ([`Self::keep_numbers`]).
+    fn keep(&self, point: SavePoint) {
+        if point.tables.is_none() {
+            self.table_charges.set(None);
+        }
+        let mut since = self.since.borrow_mut();
+        debug_assert_eq!(
+            since.len(),
+            point.depth,
+            "save points close innermost first"
+        );
+        let Some(added) = since.pop() else { return };
+        if added.numbers.is_empty() {
+            return;
+        }
+        let Some((outer, earlier)) = since.split_last_mut() else {
+            drop(since);
+            self.keep_numbers(added);
+            return;
+        };
+        merge_numbers(&mut outer.numbers, added.numbers);
+        outer.held.absorb(added.held);
+        // The query memo's limit holds within the outer point too, counting what the memo
+        // and every point opened before it hold.
+        let memo = self.numbers.borrow();
+        let let_go = past_limit(&mut outer.numbers, |key| {
+            let earlier = earlier.iter().filter_map(|layer| layer.numbers.get(key));
+            memo.get(key)
+                .into_iter()
+                .chain(earlier)
+                .map(|m| m.len())
+                .sum()
+        });
+        outer.held.release(let_go.saturating_mul(number_bytes()));
+    }
+
+    /// Closes `point`, letting go of everything added since ([`Self::save`]).
+    fn restore(&self, point: SavePoint) {
+        let mut since = self.since.borrow_mut();
+        debug_assert_eq!(
+            since.len(),
+            point.depth,
+            "save points close innermost first"
+        );
+        // The numbers, then their charge.
+        since.truncate(point.depth - 1);
+        drop(since);
+        let held = self.table_charges.get().expect("open point");
+        // The enclosing point's ledger never counts more than is still held.
+        self.table_charges
+            .set(point.tables.map(|tables| tables.min(held)));
+        let abandoned = self.balanced(held.checked_sub(point.tables.unwrap_or(0)));
+        if abandoned != 0 {
+            self.budget.release(abandoned);
+        }
+        self.decoded.borrow_mut().discard_since(point.decoded);
+        if !point.aliases_refused {
+            self.aliases_refused.set(None);
+        }
+        let mut computed = self.computed.borrow_mut();
+        let mut bytes = 0usize;
+        if self.alias_mark.replace(point.aliases) != point.aliases {
+            let mut aliases = self.aliases.borrow_mut();
+            let mut forgotten = Vec::new();
+            aliases.retain(|alias, entry| {
+                if entry.registered <= point.aliases {
+                    return true;
+                }
+                let index = computed_index(entry.id).expect("registered computed alias");
+                bytes = bytes.saturating_add(alias_bytes(alias, &computed[index as usize]));
+                forgotten.push(alias.clone());
+                false
+            });
+            aliases.shrink_to_fit();
+            self.evaluator.forget_aliases(&forgotten);
+        }
+        if computed.len() != point.terms {
+            let mut ids = self.computed_ids.borrow_mut();
+            for term in computed.drain(point.terms..) {
+                bytes = bytes.saturating_add(computed_bytes(&term));
+                ids.remove(&term);
+            }
+            computed.shrink_to_fit();
+            ids.shrink_to_fit();
+        }
+        self.kept.borrow_mut().release(bytes);
     }
 
     fn binding<'s>(
@@ -2270,8 +2555,8 @@ impl<'a> Context<'a> {
         };
         // A triple term's part or `TRIPLE(…)` on ids ([`fast::IdTerm`]); other rows and
         // expressions by the generic evaluator.
-        let on_ids = fast::compile_term(&plain, &self.snapshot)
-            .filter(|term| matches!(term, fast::IdTerm::Part(..) | fast::IdTerm::Triple(_)));
+        let on_ids = fast::compile_term(&plain, &self.snapshot, false)
+            .filter(|term| matches!(term, fast::IdTerm::Part(..) | fast::IdTerm::Triple(..)));
         let value = |row: usize| -> NativeResult<u64> {
             if let Some(term) = &on_ids {
                 let value = |v: &Variable| {
@@ -2279,7 +2564,7 @@ impl<'a> Context<'a> {
                         .column(v)
                         .map_or(UNDEF, |c| solutions.table.get(row, c))
                 };
-                match term.value(&value, &self.snapshot) {
+                match term.value(&value, &self.snapshot, &self.evaluator) {
                     fast::Id::Stored(id) => return Ok(id.raw()),
                     fast::Id::Error => return Ok(UNDEF),
                     fast::Id::Absent | fast::Id::Unknown => {}
@@ -2325,36 +2610,7 @@ impl<'a> Context<'a> {
                     .iter()
                     .any(|input| matches!(input, GraphPattern::Service { .. })) =>
             {
-                // The last SERVICE gets what the other inputs bind, joined.
-                let at = inputs
-                    .iter()
-                    .rposition(|input| matches!(input, GraphPattern::Service { .. }))
-                    .expect("matched above");
-                let GraphPattern::Service {
-                    name,
-                    inner,
-                    silent,
-                } = &inputs[at]
-                else {
-                    unreachable!("matched above")
-                };
-                let mut others: Vec<GraphPattern> = inputs
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, _)| i != at)
-                    .map(|(_, input)| input.clone())
-                    .collect();
-                // As written, the groups stay apart (`join_all` flattens and merges them).
-                let local = match (self.as_written, others.len()) {
-                    (true, 1) => others.remove(0),
-                    (true, 2..) => GraphPattern::Join { inputs: others },
-                    _ => GraphPattern::join_all(others),
-                };
-                if vectors::is_search(name) {
-                    return self.vector_join(&local, inner);
-                }
-                let bound = self.eval(&local)?;
-                self.service_attached(name, inner, *silent, bound, federation::Attach::Join)
+                self.service_join(inputs)
             }
             GraphPattern::LeftJoin {
                 left,
@@ -2902,6 +3158,7 @@ impl<'a> Context<'a> {
             bytes,
             "a path table's charge is its bytes"
         );
+        self.returned_table_charge(bytes);
         Ok(Solutions {
             vars,
             table,
@@ -2987,6 +3244,7 @@ impl<'a> Context<'a> {
                 let bytes = IdTable::new(0).bytes_for_rows(rows);
                 if bytes > 0 {
                     self.budget.charge(bytes).map_err(refused)?;
+                    self.returned_table_charge(bytes);
                 }
                 Solutions {
                     vars: Vec::new(),
@@ -3067,6 +3325,34 @@ impl<'a> Context<'a> {
             }
             result = self.filter_bound(result, filters)?;
             return self.bgp_from(result, &rest, filters);
+        }
+        // Fast path for a single-triple BGP with no hints, filters, limit, trace, or cache:
+        // scans directly without allocating join-planning vectors (`scans`, `ranged`, `counts`,
+        // `planned`, `links`, `plan`, `given`).
+        if triples.len() == 1
+            && hints.is_empty()
+            && filters.is_empty()
+            && limit.is_none()
+            && self.trace.is_none()
+            && self.cache.is_none()
+        {
+            return match self.scan_pattern(&triples[0]) {
+                Some(scan) => self.scan(&scan, None),
+                None => {
+                    let mut vars = Vec::new();
+                    for v in triple_variables(&triples[0]) {
+                        if !vars.contains(&v) {
+                            vars.push(v);
+                        }
+                    }
+                    let width = vars.len();
+                    Ok(Solutions {
+                        vars,
+                        table: IdTable::new(width),
+                        ordered: false,
+                    })
+                }
+            };
         }
         let mut scans = Vec::with_capacity(triples.len());
         for triple in triples {
@@ -3589,14 +3875,23 @@ impl<'a> Context<'a> {
         triples: &[TriplePattern],
         filters: &mut Vec<(&Expression, Vec<Variable>)>,
     ) -> NativeResult<Solutions> {
-        // GeoSPARQL relations (`spatial`) join after the other patterns.
+        // GeoSPARQL relations (`spatial`) join after the other patterns, unless none of those
+        // shares a column with the rows: then a relation that does joins first.
         if let Some((first, later, rest)) = self.spatial_split(triples) {
+            let shares =
+                |t: &TriplePattern| triple_variables(t).iter().any(|v| result.vars.contains(v));
+            let mut spatial: Vec<&TriplePattern> = first.iter().chain(&later).collect();
+            let lead =
+                (spatial.iter().position(|t| shares(t))).filter(|_| !rest.iter().any(shares));
+            if let Some(i) = lead {
+                result = self.spatial_join(result, spatial.remove(i))?;
+            }
             let mut result = if rest.is_empty() {
                 result
             } else {
                 self.bgp_from(result, &rest, filters)?
             };
-            for triple in first.iter().chain(&later) {
+            for triple in spatial {
                 result = self.spatial_join(result, triple)?;
             }
             let bound: Vec<Variable> = result
@@ -4744,19 +5039,28 @@ impl<'a> Context<'a> {
         let pattern = scan.quad_pattern();
         let permutation = scan.permutation_for(sort_var);
         let vars = scan.vars();
-        let columns_of: Vec<Vec<usize>> = vars
-            .iter()
-            .map(|v| (0..4).filter(|&i| scan.slots[i].is_var(v)).collect())
-            .collect();
         let merged = scan.merged();
         // One run, no deletions, nothing to merge: whole columns, decoded a block at a time.
         if !merged && !scan.repeats_variable() {
-            let components: Vec<usize> = columns_of.iter().map(|positions| positions[0]).collect();
+            let mut components = [0usize; 4];
+            let mut n_components = 0usize;
+            for i in 0..4 {
+                if matches!(scan.slots[i], Slot::Var(_)) {
+                    components[n_components] = i;
+                    n_components += 1;
+                }
+            }
             // Charged before they are decoded ([`Snapshot::scan_columns_in`]): the table
             // takes over their charge.
             if let Some(columns) = self
                 .snapshot
-                .scan_columns_in(self.model, &pattern, permutation, &components, &self.budget)
+                .scan_columns_in(
+                    self.model,
+                    &pattern,
+                    permutation,
+                    &components[..n_components],
+                    &self.budget,
+                )
                 .map_err(QueryEvaluationError::MemoryLimit)?
             {
                 #[cfg(test)]
@@ -4766,7 +5070,7 @@ impl<'a> Context<'a> {
                     let rows = exact_count(self.snapshot.count_in(self.model, &pattern))? as usize;
                     let table = IdTable::from_rows(0, std::iter::repeat_n(&[][..], rows));
                     return self.produced(Solutions {
-                        vars: vars.clone(),
+                        vars,
                         table: table.assume_sorted_by(sorted),
                         ordered: false,
                     });
@@ -4775,7 +5079,7 @@ impl<'a> Context<'a> {
                 return self.holding(
                     held,
                     Solutions {
-                        vars: vars.clone(),
+                        vars,
                         table: IdTable::from_columns(columns).assume_sorted_by(sorted),
                         ordered: false,
                     },
@@ -4785,6 +5089,10 @@ impl<'a> Context<'a> {
         if vars.is_empty() {
             return self.scan_without_columns(scan, permutation);
         }
+        let columns_of: Vec<Vec<usize>> = vars
+            .iter()
+            .map(|v| (0..4).filter(|&i| scan.slots[i].is_var(v)).collect())
+            .collect();
         // Rows known only as they are read: each column charged before it grows.
         let mut columns = scan_columns::Columns::new(&self.budget, vars.len());
         let mut row = vec![0u64; vars.len()];
@@ -4892,7 +5200,7 @@ impl<'a> Context<'a> {
         self.check()?;
         held.resize(solutions.table.memory_bytes())
             .map_err(QueryEvaluationError::MemoryLimit)?;
-        held.transfer();
+        self.transfer_table_charge(held);
         Ok(solutions)
     }
 
@@ -5129,42 +5437,74 @@ impl<'a> Context<'a> {
             shared_positions: &shared_positions,
             positions: &positions,
             graphs: self.merge_set.as_ref().filter(|_| scan.merged()),
-            budget: &self.budget,
             width: vars.len(),
             max_rows: self.max_rows(vars.len()),
-            produced: AtomicUsize::new(0),
             seeks: std::sync::Mutex::default(),
         };
         let token = self.cancellation.clone();
         let cancelled = move || token.as_ref().is_some_and(CancellationToken::is_cancelled);
         let rows = result.table.len();
         let out = if rows < 2 * PROBE_CHUNK {
-            probe.rows(0..rows, &cancelled)
+            let produced = Cell::new(0);
+            let count = |rows: usize| {
+                produced.set(produced.get() + rows);
+                produced.get()
+            };
+            probe.rows(&self.snapshot, &self.budget, 0..rows, &cancelled, &count)
         } else {
             // The chunks' lists (their results, then their tables and their charges apart,
             // then the tables joined) and each chunk's own column list and row buffer, a
             // column header and a value a column, charged first: the chunks grow with the
             // input's rows.
             let chunks = rows.div_ceil(PROBE_CHUNK);
-            let entry = size_of::<Result<(IdTable, Reservation<&Budget>), ProbeStop>>();
+            type Chunk<'r> = Result<(IdTable, Reservation<&'r Budget>), PartStop<ProbeStop>>;
+            let entry = size_of::<(Chunk<'_>, usize)>();
             let columns = vars.len() * (size_of::<Vec<u64>>() + size_of::<u64>());
             let mut lists = Reservation::new(&*self.budget);
             match lists.charge(chunks.saturating_mul(4 * entry + columns)) {
                 Err(exceeded) => Err(ProbeStop::Memory(exceeded)),
                 Ok(()) => {
-                    let parts: Vec<Result<_, ProbeStop>> = (0..chunks)
-                        .into_par_iter()
-                        .map(|i| {
-                            probe.rows(
-                                i * PROBE_CHUNK..((i + 1) * PROBE_CHUNK).min(rows),
-                                &cancelled,
-                            )
+                    // The chunks through [`Parts`]: their rows counted as their own, let go
+                    // with them where they run again one at a time; each reads the index with a
+                    // reader of its own, on the budget its run charges, whose refusal is the
+                    // chunk's ([`Snapshot::reading_within`]); and their join into one table is
+                    // judged with them ([`Parts::run_and`]).
+                    let as_part = |stop| match stop {
+                        ProbeStop::Cancelled => PartStop::Cancelled,
+                        ProbeStop::Memory(exceeded) => PartStop::Refused(exceeded),
+                        ProbeStop::TooManyRows => PartStop::Other(ProbeStop::TooManyRows),
+                    };
+                    let operator = &self.budget;
+                    let parts =
+                        Parts::sharing(chunks, operator, &cancelled).map_err(ProbeStop::Memory);
+                    parts.and_then(|parts| {
+                        let joined = parts.run_and(
+                            |part| {
+                                let i = part.index();
+                                let range = i * PROBE_CHUNK..((i + 1) * PROBE_CHUNK).min(rows);
+                                let count = |rows| part.count_rows(rows);
+                                let budget = part.shared_budget(operator);
+                                let read = probe.snapshot.reading_within(budget)?;
+                                let out =
+                                    probe.rows(&read, part.budget(), range, &cancelled, &count);
+                                // A read its reader refused may have stopped short: that
+                                // refusal is the chunk's stop, before whatever the chunk met
+                                // after it (its row limit) and whatever it made. A refused
+                                // match ends the only read its reader charges (one that
+                                // expands equality classes), so the reader's is earlier.
+                                match read.read_refused() {
+                                    Some(refused) => Err(PartStop::Refused(refused)),
+                                    None => out.map_err(as_part),
+                                }
+                            },
+                            |finish, parts| probe.concat(finish, parts).map_err(as_part),
+                        );
+                        joined.map_err(|stop| match stop {
+                            PartStop::Cancelled => ProbeStop::Cancelled,
+                            PartStop::Refused(exceeded) => ProbeStop::Memory(exceeded),
+                            PartStop::Other(stop) => stop,
                         })
-                        .collect();
-                    parts
-                        .into_iter()
-                        .collect::<Result<Vec<_>, ProbeStop>>()
-                        .and_then(|parts| probe.concat(parts))
+                    })
                 }
             }
         };
@@ -5183,7 +5523,7 @@ impl<'a> Context<'a> {
         let ordered = result.ordered;
         // The rows probed from freed, then the result keeps the charge it grew under.
         self.consumed(result);
-        held.transfer();
+        self.transfer_table_charge(held);
         let out = if ordered {
             out
         } else {
@@ -5216,7 +5556,7 @@ impl<'a> Context<'a> {
             join(&left.table, &right.table, &lk, &rk, max_rows)
         }
         .map_err(|e| self.join_stopped(e, vars.len()))?;
-        self.budget.release(hash_table);
+        drop(hash_table);
         let ordered = left.ordered;
         self.consumed(left);
         self.consumed(right);
@@ -5261,7 +5601,7 @@ impl<'a> Context<'a> {
             left_join(&left.table, &right.table, &lk, &rk, accept, max_rows)
         }
         .map_err(|e| self.join_stopped(e, vars.len()))?;
-        self.budget.release(hash_table);
+        drop(hash_table);
         let ordered = left.ordered;
         self.consumed(left);
         self.consumed(right);
@@ -5459,7 +5799,7 @@ impl<'a> Context<'a> {
         out_held
             .resize(solutions.table.memory_bytes())
             .map_err(memory)?;
-        out_held.transfer();
+        self.transfer_table_charge(out_held);
         Ok(Some(match projection {
             Some(variables) => self.project(solutions, variables)?,
             None => solutions,
@@ -5555,6 +5895,10 @@ impl<'a> Context<'a> {
     /// charged before it is made, however many the query names. The result keeps the
     /// charge, of exactly its bytes.
     fn project(&self, solutions: Solutions, variables: &[Variable]) -> NativeResult<Solutions> {
+        if solutions.vars == variables {
+            self.check()?;
+            return Ok(solutions);
+        }
         // The input's columns that move: the first named by each variable, each once.
         let mut moved: Vec<usize> = variables
             .iter()
@@ -5592,17 +5936,17 @@ impl<'a> Context<'a> {
     /// each distinct id is decoded once, the distinct terms are sorted, and every row gets its
     /// term's rank: equal-ordering terms (1 and 1.0) share a rank.
     /// Every aggregate of every group (`members` lists each group's rows), in parallel
-    /// chunks of groups for large inputs. The terms the aggregation keeps are charged as
-    /// they are made ([`aggregate::Kept`]); with the results comes their charge (bytes the
-    /// caller releases once it let them go).
+    /// chunks of groups for large inputs ([`Parts`]: refused only where the chunks, run one
+    /// at a time, are). The terms the aggregation keeps are charged as they are made
+    /// ([`aggregate::Kept`]); with the results comes their charge, a reservation per chunk,
+    /// which the caller drops once it let them go.
     fn aggregate_groups(
         &self,
         solutions: &Solutions,
         members: &[Vec<usize>],
         aggregates: &[(Variable, AggregateExpression)],
-    ) -> NativeResult<(Vec<Vec<Agg>>, usize)> {
+    ) -> NativeResult<(Vec<Vec<Agg>>, Vec<Reservation>)> {
         let shared: &Arc<Budget> = &self.budget;
-        let budget: &Budget = shared;
         // The aggregates of `groups`, with their results' charge; the refusal that ended
         // them, if one did.
         let aggregate = |aggregator: &Aggregator<'_>,
@@ -5625,7 +5969,7 @@ impl<'a> Context<'a> {
         };
         if solutions.table.len() < 2 * PARALLEL_EXPRESSION_ROWS || members.len() < 2 {
             let term = |id: u64| self.term(id);
-            let kept = aggregate::Kept::new(&self.budget);
+            let kept = aggregate::Kept::new(&self.budget, rayon::current_num_threads());
             let aggregator = Aggregator {
                 evaluator: &self.evaluator,
                 term: &term,
@@ -5636,7 +5980,7 @@ impl<'a> Context<'a> {
             let out = aggregate(&aggregator, &kept, members)
                 .map_err(QueryEvaluationError::MemoryLimit)?;
             drop(aggregator);
-            return Ok((out, kept.results()));
+            return Ok((out, vec![kept.results()]));
         }
         // Chunks of groups holding about PARALLEL_EXPRESSION_ROWS rows each.
         let mut bounds = vec![0];
@@ -5654,60 +5998,44 @@ impl<'a> Context<'a> {
         let computed = self.computed.borrow();
         let computed: &[Term] = &computed;
         let token = self.cancellation.as_ref();
+        let cancelled = || token.is_some_and(CancellationToken::is_cancelled);
         let (snapshot, evaluator): (&Snapshot, _) = (&self.snapshot, &self.evaluator);
         let decodes = &self.decodes;
-        // A part's aggregates and their charge; `Err(None)` once cancelled.
-        type Part = Result<(Vec<Vec<Agg>>, usize), Option<BudgetExceeded>>;
-        let parts: Vec<Part> = bounds
-            .par_windows(2)
-            .map(|window| {
-                if token.is_some_and(CancellationToken::is_cancelled) {
-                    return Err(None);
-                }
-                let decoder = Decoder::new(snapshot, computed, decodes, shared);
-                let term = |id: u64| decoder.term(id);
-                let kept = aggregate::Kept::new(shared);
-                let aggregator = Aggregator {
-                    evaluator,
-                    term: &term,
-                    memo: RefCell::default(),
-                    numbers: RefCell::default(),
-                    kept: Some(&kept),
-                };
-                let part = aggregate(&aggregator, &kept, &members[window[0]..window[1]]);
-                drop(aggregator);
-                let charged = kept.results();
-                match part {
-                    Ok(part) => Ok((part, charged)),
-                    Err(refused) => {
-                        budget.release(charged);
-                        Err(Some(refused))
-                    }
-                }
-            })
-            .collect();
-        let (mut out, mut charged) = (Vec::with_capacity(members.len()), 0usize);
-        let mut stop = None;
-        for part in parts {
-            match part {
-                Ok((part, bytes)) => {
-                    out.extend(part);
-                    charged = charged.saturating_add(bytes);
-                }
-                Err(why) => stop = Some(stop.flatten().or(why)),
-            }
+        // A part's aggregates, then their charge (dropped in that order).
+        let parts = Parts::sharing(bounds.len() - 1, shared, &cancelled)
+            .map_err(QueryEvaluationError::MemoryLimit)?;
+        let parts = parts.run(|part| {
+            let (start, end) = (bounds[part.index()], bounds[part.index() + 1]);
+            let budget = part.shared_budget(shared);
+            let decoder = Decoder::sharing(snapshot, computed, decodes, &budget, part.shares());
+            let term = |id: u64| decoder.term(id);
+            let kept = aggregate::Kept::new(&budget, part.shares());
+            let aggregator = Aggregator {
+                evaluator,
+                term: &term,
+                memo: RefCell::default(),
+                numbers: RefCell::default(),
+                kept: Some(&kept),
+            };
+            let out = aggregate(&aggregator, &kept, &members[start..end]);
+            drop(aggregator);
+            // Refused, the part's charge goes with `kept`.
+            Ok((out?, kept.results()))
+        });
+        let parts = parts.map_err(|stop: PartStop| match stop {
+            PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
+            PartStop::Cancelled => QueryEvaluationError::Cancelled,
+            PartStop::Other(never) => match never {},
+        })?;
+        let (mut out, mut charges) = (
+            Vec::with_capacity(members.len()),
+            Vec::with_capacity(parts.len()),
+        );
+        for (part, held) in parts {
+            out.extend(part);
+            charges.push(held);
         }
-        if let Some(why) = stop {
-            // Let go of what the other parts made, then of their charge.
-            drop(out);
-            budget.release(charged);
-            return Err(match why {
-                Some(refused) => QueryEvaluationError::MemoryLimit(refused),
-                None => QueryEvaluationError::Cancelled,
-            }
-            .into());
-        }
-        Ok((out, charged))
+        Ok((out, charges))
     }
 
     /// Ranks of `column`'s values in SPARQL's order. With `top = (k, descending)` only the
@@ -5886,10 +6214,11 @@ impl<'a> Context<'a> {
     /// reordered table, charged before they are made. Keys that order nothing are left out,
     /// however many the query names: a variable no row binds (unbound in every row, all rows
     /// tie, §15.1), and an expression an earlier key has (it only meets that key's ties,
-    /// which it ties too), unless drawn per row (`RAND()`).
+    /// which it ties too), unless drawn per row (`RAND()`). An `EXISTS` in a key is a column
+    /// while the keys are read ([`Self::with_exists`]).
     fn order_by(
         &self,
-        solutions: Solutions,
+        mut solutions: Solutions,
         keys: &[OrderExpression],
         limit: Option<usize>,
     ) -> NativeResult<Solutions> {
@@ -5905,6 +6234,16 @@ impl<'a> Context<'a> {
                 && deciding.iter().any(|earlier| expression(earlier) == e);
             if !unbound && !repeated {
                 deciding.push(key.clone());
+            }
+        }
+        let mut added = 0;
+        for key in &mut deciding {
+            let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = key;
+            if contains_any_exists(e) {
+                let (with_columns, plain, columns) = self.with_exists(solutions, e)?;
+                solutions = with_columns;
+                *e = plain;
+                added += columns;
             }
         }
         let keys = &deciding[..];
@@ -5972,6 +6311,7 @@ impl<'a> Context<'a> {
         // Only the order is left of the scratch, and charged.
         held.resize(order.capacity().saturating_mul(8))
             .map_err(memory)?;
+        let solutions = self.drop_added(solutions, added)?;
         // The rows in that order: a table made of the charged one.
         let width = solutions.table.width();
         let growth = order.len().saturating_mul(8).saturating_mul(width.max(1));
@@ -6007,30 +6347,30 @@ impl<'a> Context<'a> {
     ) -> NativeResult<Solutions> {
         let streamable = match self.as_written {
             true => None,
-            false => stream::Plan::of(inner, aggregates),
+            false => stream::Plan::of(inner, aggregates, self.draws),
         };
         if let Some(plan) = &streamable
             && self.stream_rows.is_some()
         {
             return self.group_streamed(plan, variables, aggregates);
         }
-        let before = self.budget.used();
-        let kept = self.kept.borrow().bytes();
-        match self.group_direct(inner, variables, aggregates, having) {
-            Err(error) if streamable.is_some() && stream::is_memory_limit(&error) => {
-                // What the attempt held, not what the context keeps of it (its computed
-                // terms and numbers stay, and stay charged).
-                let grown = self.kept.borrow().bytes().saturating_sub(kept);
-                self.budget.release(
-                    self.budget
-                        .used()
-                        .saturating_sub(before)
-                        .saturating_sub(grown),
-                );
+        // A streamed retry starts from what the query held before the direct attempt.
+        let point = streamable.is_some().then(|| self.save());
+        match (
+            self.group_direct(inner, variables, aggregates, having),
+            point,
+        ) {
+            (Err(error), Some(point)) if stream::is_memory_limit(&error) => {
+                self.restore(point);
                 let plan = streamable.as_ref().expect("checked");
                 self.group_streamed(plan, variables, aggregates)
             }
-            result => result,
+            (result, point) => {
+                if let Some(point) = point {
+                    self.keep(point);
+                }
+                result
+            }
         }
     }
 
@@ -6385,7 +6725,12 @@ impl<'a> Context<'a> {
             }
             _ => self.eval(inner)?,
         };
-        self.group_solutions(solutions, variables, aggregates)
+        #[cfg(test)]
+        self::pass_fallback_tests::direct_input(self)?;
+        let grouped = self.group_solutions(solutions, variables, aggregates);
+        #[cfg(test)]
+        let grouped = self::pass_fallback_tests::direct_output(self, grouped);
+        grouped
     }
 
     /// GROUP BY over a cross product: (filters over) a join of two patterns that share no
@@ -6525,14 +6870,17 @@ impl<'a> Context<'a> {
     }
 
     /// Every aggregate of every group in one pass over the rows, where each is `COUNT(*)`,
-    /// `COUNT` of a variable, or `SUM` or `AVG` of an expression of one variable whose
-    /// values are numbers (none DISTINCT): each id's number is found once, and the rows
-    /// are read in order instead of per group. `None` otherwise (and where a value isn't a
-    /// number: the general path decides, durations included). BSBM BI q4: 154 M rows of
+    /// `COUNT` of a variable, `SUM` or `AVG` of an expression of one variable whose values
+    /// are numbers, or `COUNT` of such an expression beside its `SUM` or `AVG` (none
+    /// DISTINCT): each id's number is found once, and the rows are read in order instead of
+    /// per group. `None` otherwise (and where a value isn't a number: the general path
+    /// decides, durations included). BSBM BI q4: 154 M rows of
     /// `AVG(xsd:float(xsd:string(?price)))` at 80 ns a row per group, now a pass.
     /// Once it applies, and before it allocates, it calls `reserve` with what the pass
-    /// holds at most ([`aggregate::pass_bytes`]); the numbers it remembers are charged to
-    /// the query before they are found, and released as they are let go. A refusal ends it.
+    /// holds at most ([`aggregate::pass_bytes`]). The numbers it finds are charged before
+    /// they are found and remembered since the save point it runs in ([`Self::save`]): its
+    /// caller keeps them or, where the pass is refused or declines, lets them go. A refusal
+    /// ends it.
     fn numeric_pass(
         &self,
         solutions: &Solutions,
@@ -6549,9 +6897,17 @@ impl<'a> Context<'a> {
                 expr: &'e Expression,
                 average: bool,
             },
+            /// `COUNT` of a variable or an expression beside a `SUM` or `AVG` of it (that
+            /// plan's index): that one's count, as a bound variable is a value, a term that
+            /// is no number ends the pass, and an error counts in neither.
+            CountOf(usize),
         }
         let mut plans = Vec::with_capacity(aggregates.len());
         let mut totals = 0;
+        // `COUNT` of an expression: only beside a `SUM` or `AVG` of it, whose count it takes
+        // (eager AVG's partial pair). A count of its own would remember numbers of its own:
+        // the per-column path counts it.
+        let mut counted = Vec::new();
         for (_, aggregate) in aggregates {
             plans.push(match aggregate {
                 AggregateExpression::CountSolutions { distinct: false } => Plan::Rows,
@@ -6563,6 +6919,14 @@ impl<'a> Context<'a> {
                     Some(column) => Plan::Bound(column),
                     None => return Ok(None),
                 },
+                AggregateExpression::FunctionCall {
+                    name: AggregateFunction::Count,
+                    expr,
+                    distinct: false,
+                } => {
+                    counted.push((plans.len(), expr));
+                    Plan::Rows // its twin's, below
+                }
                 AggregateExpression::FunctionCall {
                     name: name @ (AggregateFunction::Sum | AggregateFunction::Avg),
                     expr,
@@ -6591,6 +6955,32 @@ impl<'a> Context<'a> {
         if totals == 0 {
             return Ok(None);
         }
+        let twinned = !counted.is_empty();
+        for (a, expr) in counted {
+            let twin = plans
+                .iter()
+                .position(|plan| matches!(plan, Plan::Total { expr: e, .. } if *e == expr));
+            match twin {
+                Some(twin) => plans[a] = Plan::CountOf(twin),
+                None => return Ok(None),
+            }
+        }
+        // A test's control: such a pass declines, its aggregates go a column at a time.
+        #[cfg(test)]
+        if twinned && self::pass_fallback_tests::twin_pass_off() {
+            return Ok(None);
+        }
+        for a in 0..plans.len() {
+            let Plan::Bound(column) = plans[a] else {
+                continue;
+            };
+            let twin = plans.iter().position(|plan| {
+                matches!(plan, Plan::Total { column: c, expr: Expression::Variable(_), .. } if *c == column)
+            });
+            if let Some(twin) = twin {
+                plans[a] = Plan::CountOf(twin);
+            }
+        }
         #[derive(Clone, Copy)]
         struct State {
             count: u64,
@@ -6601,6 +6991,18 @@ impl<'a> Context<'a> {
         reserve(aggregate::pass_bytes(groups, plans.len()))?;
         let width = plans.len();
         let table = &solutions.table;
+        fn missing_numbers(
+            column: &[u64],
+            mut known: impl FnMut(u64) -> bool,
+        ) -> nrese_exec::IdMap<usize> {
+            let mut missing = nrese_exec::IdMap::default();
+            for (row, &id) in column.iter().enumerate() {
+                if !known(id) {
+                    missing.entry(id).or_insert(row);
+                }
+            }
+            missing
+        }
         // Every id's number, found once per query: the chunks of a cross product
         // ([`Self::group_crossed`]) share their values.
         for plan in &plans {
@@ -6610,21 +7012,31 @@ impl<'a> Context<'a> {
             // The expression and the variable it reads here: with another one bound, the
             // same id may give another value.
             let key = ((*expr).clone(), solutions.vars[*column].clone());
-            let mut missing: nrese_exec::IdMap<usize> = nrese_exec::IdMap::default();
-            {
-                let numbers = self.numbers.borrow();
-                let known = numbers.get(&key);
-                for (row, &id) in table.column(*column).iter().enumerate() {
-                    if !known.is_some_and(|known| known.contains_key(&id)) {
-                        missing.entry(id).or_insert(row);
+            let missing = {
+                let (numbers, since) = (self.numbers.borrow(), self.since.borrow());
+                let mut known = remembered(&numbers, &since, &key);
+                let column = table.column(*column);
+                // Choose the lookup once. Only a mixed chunk searches layers per row.
+                match (known.next(), known.next()) {
+                    (None, _) => missing_numbers(column, |_| false),
+                    (Some(map), None) => missing_numbers(column, |id| map.contains_key(&id)),
+                    (Some(first), Some(second)) => {
+                        let maps = [first, second].into_iter().chain(known);
+                        missing_numbers(column, |id| maps.clone().any(|map| map.contains_key(&id)))
                     }
                 }
+            };
+            if missing.is_empty() {
+                continue;
             }
             let missing: Vec<(u64, usize)> = missing.into_iter().collect();
-            // Each number found is kept: charged before (`number_bytes`), however many
+            // Each number found is remembered: charged before (`number_bytes`), however many
             // expressions the query sums.
-            self.kept
+            self.since
                 .borrow_mut()
+                .last_mut()
+                .expect("a numeric pass runs in a save point")
+                .held
                 .charge(missing.len().saturating_mul(number_bytes()))?;
             let number = |aggregator: &Aggregator<'_>, row: usize| {
                 let binding = aggregator.binding(solutions, row);
@@ -6636,19 +7048,30 @@ impl<'a> Context<'a> {
                     },
                 }
             };
-            let found: Vec<(u64, Number)> = if missing.len() < 2 * PARALLEL_EXPRESSION_ROWS {
-                let term = |id: u64| self.term(id);
-                let aggregator = Aggregator {
-                    evaluator: &self.evaluator,
-                    term: &term,
-                    memo: RefCell::default(),
-                    numbers: RefCell::default(),
-                    kept: None,
+            let new: Vec<(u64, Number)> = if missing.len() < 2 * PARALLEL_EXPRESSION_ROWS {
+                let serial = |term: &dyn Fn(u64) -> Option<Term>| -> Vec<(u64, Number)> {
+                    let aggregator = Aggregator {
+                        evaluator: &self.evaluator,
+                        term,
+                        memo: RefCell::default(),
+                        numbers: RefCell::default(),
+                        kept: None,
+                    };
+                    missing
+                        .iter()
+                        .map(|&(id, row)| (id, number(&aggregator, row)))
+                        .collect()
                 };
-                missing
-                    .iter()
-                    .map(|&(id, row)| (id, number(&aggregator, row)))
-                    .collect()
+                if twinned {
+                    // With a `COUNT` of an expression, into a cache of its own, as the
+                    // per-column route decodes: none of its terms stays charged after it.
+                    let computed = self.computed.borrow();
+                    let decoder =
+                        Decoder::new(&self.snapshot, &computed, &self.decodes, &self.budget);
+                    serial(&|id| decoder.term(id))
+                } else {
+                    serial(&|id| self.term(id))
+                }
             } else {
                 let computed = self.computed.borrow();
                 let computed: &[Term] = &computed;
@@ -6672,104 +7095,129 @@ impl<'a> Context<'a> {
                     })
                     .collect()
             };
-            self.numbers
+            self.since
                 .borrow_mut()
+                .last_mut()
+                .expect("a numeric pass runs in a save point")
+                .numbers
                 .entry(key)
                 .or_default()
-                .extend(found);
+                .extend(new);
         }
-        let numbers = self.numbers.borrow();
-        let known: Vec<Option<&nrese_exec::IdMap<Number>>> = plans
+        /// Every group's states, from every row in order, total `a`'s number of id `id` read
+        /// by `known(a, id)`; `None` once a value isn't a number.
+        fn states<'n>(
+            plans: &[Plan<'_>],
+            table: &IdTable,
+            group_of: &[u32],
+            groups: usize,
+            known: impl Fn(usize, u64) -> Option<&'n Number> + Sync,
+        ) -> Option<Vec<State>> {
+            let width = plans.len();
+            // The states of groups `range`.
+            let pass = |range: std::ops::Range<usize>| {
+                let start = State {
+                    count: 0,
+                    total: Some(Numeric::Integer(Integer::from(0))),
+                    error: false,
+                };
+                let mut states = vec![start; range.len() * width];
+                for (row, &group) in group_of.iter().enumerate() {
+                    let group = group as usize;
+                    if !range.contains(&group) {
+                        continue;
+                    }
+                    let at = (group - range.start) * width;
+                    for (a, plan) in plans.iter().enumerate() {
+                        let state = &mut states[at + a];
+                        match plan {
+                            Plan::Rows => state.count += 1,
+                            Plan::Bound(column) => {
+                                if table.get(row, *column) != UNDEF {
+                                    state.count += 1;
+                                }
+                            }
+                            Plan::Total { column, .. } => {
+                                let id = table.get(row, *column);
+                                match known(a, id) {
+                                    Some(Number::Value(number)) => {
+                                        state.count += 1;
+                                        state.total =
+                                            state.total.and_then(|total| total.add(*number));
+                                    }
+                                    Some(Number::Error) => state.error = true,
+                                    Some(Number::Other) | None => return None,
+                                }
+                            }
+                            Plan::CountOf(_) => {}
+                        }
+                    }
+                }
+                Some(states)
+            };
+            // Parts of the groups on every core where there are many rows: each part reads the
+            // rows in order, so every group adds its values in the order the general path does.
+            let parts = rayon::current_num_threads().min(groups).max(1);
+            if group_of.len() < 2 * PARALLEL_EXPRESSION_ROWS || parts < 2 {
+                return pass(0..groups);
+            }
+            let done: Vec<Option<Vec<State>>> = (0..parts)
+                .into_par_iter()
+                .map(|part| pass(part * groups / parts..(part + 1) * groups / parts))
+                .collect();
+            let mut states = Vec::with_capacity(groups * width);
+            for part in done {
+                states.extend(part?);
+            }
+            Some(states)
+        }
+        let (numbers, since) = (self.numbers.borrow(), self.since.borrow());
+        // Per total, the maps that hold its numbers, read in place: the query's memo and
+        // those since each open save point.
+        let layers: Vec<Vec<&nrese_exec::IdMap<Number>>> = plans
             .iter()
             .map(|plan| match plan {
                 Plan::Total { expr, column, .. } => {
-                    numbers.get(&((*expr).clone(), solutions.vars[*column].clone()))
+                    let key = ((*expr).clone(), solutions.vars[*column].clone());
+                    remembered(&numbers, &since, &key).collect()
                 }
-                _ => None,
+                _ => Vec::new(),
             })
             .collect();
-        // The states of groups `range`, from every row in order; `None` once a value isn't
-        // a number.
-        let pass = |range: std::ops::Range<usize>| {
-            let start = State {
-                count: 0,
-                total: Some(Numeric::Integer(Integer::from(0))),
-                error: false,
-            };
-            let mut states = vec![start; range.len() * width];
-            for (row, &group) in group_of.iter().enumerate() {
-                let group = group as usize;
-                if !range.contains(&group) {
-                    continue;
-                }
-                let at = (group - range.start) * width;
-                for (a, plan) in plans.iter().enumerate() {
-                    let state = &mut states[at + a];
-                    match plan {
-                        Plan::Rows => state.count += 1,
-                        Plan::Bound(column) => {
-                            if table.get(row, *column) != UNDEF {
-                                state.count += 1;
-                            }
-                        }
-                        Plan::Total { column, .. } => {
-                            let id = table.get(row, *column);
-                            state.count += 1;
-                            match known[a].and_then(|known| known.get(&id)) {
-                                Some(Number::Value(number)) => {
-                                    state.total = state.total.and_then(|total| total.add(*number));
-                                }
-                                Some(Number::Error) => state.error = true,
-                                Some(Number::Other) | None => return None,
-                            }
-                        }
-                    }
-                }
-            }
-            Some(states)
+        // One map per total, as where no point is open: one lookup per row. A chunk of a
+        // cross product with numbers in several ([`Self::group_crossed`]) looks in each.
+        let states = if layers.iter().all(|maps| maps.len() <= 1) {
+            let known: Vec<Option<&nrese_exec::IdMap<Number>>> =
+                layers.iter().map(|maps| maps.first().copied()).collect();
+            states(&plans, table, group_of, groups, |a, id| {
+                known[a].and_then(|known| known.get(&id))
+            })
+        } else {
+            states(&plans, table, group_of, groups, |a, id| {
+                layers[a].iter().find_map(|known| known.get(&id))
+            })
         };
-        // Parts of the groups on every core where there are many rows: each part reads the
-        // rows in order, so every group adds its values in the order the general path does.
-        let parts = rayon::current_num_threads().min(groups).max(1);
-        let states: Option<Vec<State>> =
-            if group_of.len() < 2 * PARALLEL_EXPRESSION_ROWS || parts < 2 {
-                pass(0..groups)
-            } else {
-                let done: Vec<Option<Vec<State>>> = (0..parts)
-                    .into_par_iter()
-                    .map(|part| pass(part * groups / parts..(part + 1) * groups / parts))
-                    .collect();
-                let mut states = Vec::with_capacity(groups * width);
-                let mut numbers_only = true;
-                for part in done {
-                    match part {
-                        Some(part) => states.extend(part),
-                        None => {
-                            numbers_only = false;
-                            break;
-                        }
-                    }
-                }
-                numbers_only.then_some(states)
-            };
         let Some(states) = states else {
             return Ok(None);
         };
-        // Kept for the next chunk only while small: a GROUP BY over many distinct values
-        // would hold all their numbers to the end of the query.
-        drop(known);
-        drop(numbers);
-        let mut let_go = 0usize;
-        self.numbers.borrow_mut().retain(|_, known| {
-            let keep = known.len() <= NUMBER_MEMO_ENTRIES;
-            if !keep {
-                let_go = let_go.saturating_add(known.len());
-            }
-            keep
-        });
-        self.kept
-            .borrow_mut()
-            .release(let_go.saturating_mul(number_bytes()));
+        drop(layers);
+        drop((numbers, since));
+        // A pass with a `COUNT` of an expression, which the per-column path counts keeping
+        // nothing after it, keeps nothing either: the numbers it found go when it ends, then
+        // their charge (the fields drop in order); the ones found before it stay.
+        if twinned {
+            let mut since = self.since.borrow_mut();
+            let found = since
+                .last_mut()
+                .expect("a numeric pass runs in a save point");
+            drop(std::mem::replace(
+                found,
+                Remembered {
+                    numbers: HashMap::new(),
+                    held: Reservation::new(Arc::clone(&self.budget)),
+                },
+            ));
+        }
         Ok(Some(
             (0..groups)
                 .map(|group| {
@@ -6780,6 +7228,9 @@ impl<'a> Context<'a> {
                             let state = states[group * width + a];
                             match plan {
                                 Plan::Rows | Plan::Bound(_) => integer_agg(state.count as i64),
+                                Plan::CountOf(total) => {
+                                    integer_agg(states[group * width + total].count as i64)
+                                }
                                 Plan::Total { average, .. } => {
                                     finish_total(state.total, state.error, state.count, *average)
                                 }
@@ -6789,6 +7240,19 @@ impl<'a> Context<'a> {
                 })
                 .collect(),
         ))
+    }
+
+    /// Keeps the numbers remembered since a save point ([`Self::keep`]) for the query's next
+    /// chunks ([`Self::group_crossed`]), with their charge, while an expression's are few: a
+    /// GROUP BY over many distinct values would hold all their numbers to the end of the
+    /// query.
+    fn keep_numbers(&self, found: Remembered) {
+        let mut numbers = self.numbers.borrow_mut();
+        merge_numbers(&mut numbers, found.numbers);
+        let mut kept = self.kept.borrow_mut();
+        kept.absorb(found.held);
+        let let_go = past_limit(&mut numbers, |_| 0);
+        kept.release(let_go.saturating_mul(number_bytes()));
     }
 
     /// GROUP BY over evaluated `solutions` (charged). The groups' table, a column per key
@@ -6924,14 +7388,31 @@ impl<'a> Decoder<'a> {
         decodes: &'a AtomicU64,
         budget: &Arc<Budget>,
     ) -> Self {
+        // As many fill theirs at once as the pool has threads.
+        Self::sharing(
+            snapshot,
+            computed,
+            decodes,
+            budget,
+            rayon::current_num_threads(),
+        )
+    }
+
+    /// As [`Self::new`], for one of `workers` filling theirs at once.
+    fn sharing(
+        snapshot: &'a Snapshot,
+        computed: &'a [Term],
+        decodes: &'a AtomicU64,
+        budget: &Arc<Budget>,
+        workers: usize,
+    ) -> Self {
         Self {
             snapshot,
             computed,
-            // As many fill theirs at once as the pool has threads.
             cache: RefCell::new(decode_cache::DecodeCache::new(
                 budget,
                 DECODER_CACHE_ENTRIES,
-                rayon::current_num_threads(),
+                workers,
             )),
             decodes,
         }
@@ -6962,10 +7443,10 @@ struct FilterMask<'a> {
 
 impl FilterMask<'_> {
     /// Whether each row of `rows` passes. Compiled filters read the dictionary under one
-    /// read lock for all the rows ([`Snapshot::with_views`]), not one per row.
+    /// read lock for all the rows ([`Snapshot::with_views_and_components`]), not one per row.
     fn rows(&self, rows: Range<usize>, term: &dyn Fn(u64) -> Option<Term>) -> Vec<bool> {
         let table = &self.solutions.table;
-        self.snapshot.with_views(|view| {
+        self.snapshot.with_views_and_components(|view, components| {
             rows.map(|row| {
                 let decided = self.compiled.map(|fast| {
                     let value = |v: &Variable| {
@@ -6973,7 +7454,7 @@ impl FilterMask<'_> {
                             .column(v)
                             .map_or(UNDEF, |c| table.get(row, c))
                     };
-                    fast.eval(&value, view, self.snapshot)
+                    fast.eval(&value, view, components, self.snapshot, self.evaluator)
                 });
                 match decided {
                     Some(fast::Tri::True) => true,
@@ -6992,7 +7473,7 @@ impl FilterMask<'_> {
 
 /// An index nested-loop join of a key-sorted `table` with `scan`: the index is probed once
 /// per distinct key. Holds only thread-safe state, so chunks of rows run in parallel.
-struct Probe<'a, 'b> {
+struct Probe<'a> {
     snapshot: &'a Snapshot,
     model: ReadModel,
     table: &'a IdTable,
@@ -7005,13 +7486,9 @@ struct Probe<'a, 'b> {
     /// For a merged default graph of listed graphs, the graphs ([`Context::merge_set`]):
     /// the index's matches in other graphs are skipped.
     graphs: Option<&'a crate::dataset::GraphSet>,
-    /// The query's budget: each chunk's output and scratch are charged to it before they
-    /// grow.
-    budget: &'b Budget,
     width: usize,
-    /// Output rows allowed in total (the query's memory budget), and produced so far.
+    /// Output rows allowed in total (the query's memory budget).
     max_rows: usize,
-    produced: AtomicUsize,
     /// The index seeks of all chunks.
     seeks: std::sync::Mutex<nrese_engine::SeekStats>,
 }
@@ -7023,33 +7500,38 @@ enum ProbeStop {
     Memory(BudgetExceeded),
 }
 
-impl<'b> Probe<'_, 'b> {
+impl Probe<'_> {
     /// The joined rows for `table` rows `rows`, in order. One probe cursor reads the index
     /// for all of them: the keys ascend in its order (`probe_join`), so each probe seeks
     /// forward from the last instead of searching every run from the root. The matches
     /// of a key are kept flat, `positions.len()` values each: nothing is allocated per
-    /// match. The rows come with their charge.
-    fn rows(
+    /// match. The rows come with their charge, to `budget`; `produced` adds rows to the
+    /// join's count of them and gives the count then.
+    fn rows<'r>(
         &self,
+        snapshot: &Snapshot,
+        budget: &'r Budget,
         rows: Range<usize>,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<(IdTable, Reservation<&'b Budget>), ProbeStop> {
+        produced: &dyn Fn(usize) -> usize,
+    ) -> Result<(IdTable, Reservation<&'r Budget>), ProbeStop> {
         let table = self.table;
         let width = table.width();
         let stride = self.positions.len();
         // The reservation before the table: locals drop in reverse, the table first.
-        let mut held = Reservation::new(self.budget);
+        let mut held = Reservation::new(budget);
         let mut out = IdTable::new(self.width);
-        let mut cursor = self.snapshot.probe_cursor(self.model);
+        let mut cursor = snapshot.probe_cursor(self.model);
         // The new variables' values of each match of the current key, and their number
         // (a pattern binding nothing new matches without values).
-        let mut matches = ChargedVec::new(self.budget);
+        let mut matches = ChargedVec::new(budget);
         let mut refused = None;
         let mut found = 0usize;
         // A key's distinct records of several values in a merged default graph
         // ([`distinct`]): scratch kept from key to key, charged only when it grows.
         let mut scratch = (self.scan.merged() && stride > 1)
-            .then(|| (ChargedVec::new(self.budget), ChargedVec::new(self.budget)));
+            .then(|| (ChargedVec::new(budget), ChargedVec::new(budget)));
+        let grow = |rows: usize| self.within_rows(produced(rows));
         // The rows `out` has room for: below it, a key's matches need no charge. A row a
         // key to start with.
         reserve_rows(&mut out, &mut held, rows.len(), usize::MAX).map_err(ProbeStop::Memory)?;
@@ -7067,7 +7549,7 @@ impl<'b> Probe<'_, 'b> {
                 if cancelled() {
                     return Err(ProbeStop::Cancelled);
                 }
-                self.grow(out.len() - counted)?;
+                grow(out.len() - counted)?;
                 counted = out.len();
             }
             let same_key = r > first
@@ -7084,7 +7566,10 @@ impl<'b> Probe<'_, 'b> {
                         bound.slots[i] = Slot::Const(id);
                     }
                 }
-                cursor.for_each(&bound.quad_pattern(), |quad| {
+                // A refused match ends a read that expands equality classes, the one read
+                // that charges as it goes: nothing it would make after is made or charged.
+                let stopped = Cell::new(false);
+                let visit = |quad: nrese_engine::EncodedQuad| {
                     if refused.is_some()
                         || self.graphs.is_some_and(|graphs| {
                             !graphs.contains(self.snapshot, self.model, &quad)
@@ -7102,11 +7587,13 @@ impl<'b> Probe<'_, 'b> {
                         }
                         if let Err(exceeded) = matches.push(value) {
                             refused = Some(exceeded);
+                            stopped.set(true);
                             return;
                         }
                     }
                     found += 1;
-                });
+                };
+                cursor.for_each_until(&bound.quad_pattern(), visit, || stopped.get());
                 if let Some(exceeded) = refused.take() {
                     return Err(ProbeStop::Memory(exceeded));
                 }
@@ -7127,34 +7614,40 @@ impl<'b> Probe<'_, 'b> {
             }
             // One key can match a whole index range: check within large fan-outs too.
             if out.len() - counted > 1 << 16 {
-                self.grow(out.len() - counted)?;
+                grow(out.len() - counted)?;
                 counted = out.len();
             }
         }
         finish(&cursor);
-        self.grow(out.len() - counted)?;
+        grow(out.len() - counted)?;
         Ok((out, held))
     }
 
-    /// The chunks' rows as one table, charged before they are copied; each chunk's charge
-    /// goes with it.
-    fn concat(
+    /// The chunks' rows as one table, charged before they are copied, through `finish` (on the
+    /// query's budget); each chunk's charge goes with it.
+    fn concat<'f>(
         &self,
-        parts: Vec<(IdTable, Reservation<&'b Budget>)>,
-    ) -> Result<(IdTable, Reservation<&'b Budget>), ProbeStop> {
+        finish: Finish<'f>,
+        parts: Vec<(IdTable, Reservation<&Budget>)>,
+    ) -> Result<(IdTable, Reservation<&'f Budget>), ProbeStop> {
         let rows: usize = parts.iter().map(|(part, _)| part.len()).sum();
-        let mut held = Reservation::new(self.budget);
-        held.charge(rows.saturating_mul(8 * self.width))
+        let mut held = finish
+            .reserve(rows.saturating_mul(8 * self.width))
             .map_err(ProbeStop::Memory)?;
         let (parts, charges): (Vec<IdTable>, Vec<_>) = parts.into_iter().unzip();
         let out = IdTable::concat(self.width, parts);
         drop(charges);
-        held.resize(out.memory_bytes()).map_err(ProbeStop::Memory)?;
+        // An allocator may hand out more than asked: held too.
+        let actual = out.memory_bytes();
+        match actual.checked_sub(held.bytes()) {
+            Some(more) => finish.charge(&mut held, more).map_err(ProbeStop::Memory)?,
+            None => held.release(held.bytes() - actual),
+        }
         Ok((out, held))
     }
 
-    fn grow(&self, rows: usize) -> Result<(), ProbeStop> {
-        let total = self.produced.fetch_add(rows, AtomicOrdering::Relaxed) + rows;
+    /// Whether the join's `total` rows are within its rows allowed.
+    fn within_rows(&self, total: usize) -> Result<(), ProbeStop> {
         if total > self.max_rows {
             return Err(ProbeStop::TooManyRows);
         }
@@ -7275,7 +7768,7 @@ fn alias_bytes(alias: &str, term: &Term) -> usize {
             }
         }
     }
-    let slots = 2 * std::mem::size_of::<(String, u64)>()
+    let slots = 2 * std::mem::size_of::<(String, Alias)>()
         + std::mem::size_of::<(String, Term)>()
         + 6 * std::mem::size_of::<usize>();
     alias
@@ -7283,6 +7776,68 @@ fn alias_bytes(alias: &str, term: &Term) -> usize {
         .saturating_mul(3)
         .saturating_add(slots * 4)
         .saturating_add(heap(term))
+}
+
+/// The numbers [`Context::numeric_pass`] remembered since a save point, by expression and
+/// the variable it reads, and their charge: the maps go before it.
+struct Remembered {
+    numbers: HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
+    held: Reservation,
+}
+
+/// The numbers remembered for `key`: the query's, then those since each open save point.
+fn remembered<'m>(
+    numbers: &'m HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
+    since: &'m [Remembered],
+    key: &(Expression, Variable),
+) -> impl Iterator<Item = &'m nrese_exec::IdMap<Number>> + Clone {
+    std::iter::once(numbers.get(key))
+        .chain(since.iter().map(move |since| since.numbers.get(key)))
+        .flatten()
+}
+
+/// `added` into `into`: an expression's map moved where `into` has none for it.
+fn merge_numbers(
+    into: &mut HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
+    added: HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
+) {
+    for (key, new) in added {
+        match into.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut known) => known.get_mut().extend(new),
+            std::collections::hash_map::Entry::Vacant(place) => {
+                place.insert(new);
+            }
+        }
+    }
+}
+
+/// Lets go of the numbers of each expression in `numbers` that, with the `held` elsewhere
+/// for it, are more than [`NUMBER_MEMO_ENTRIES`]: a GROUP BY over many distinct values
+/// would hold all their numbers to the end of the query. How many were let go.
+fn past_limit(
+    numbers: &mut HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
+    held: impl Fn(&(Expression, Variable)) -> usize,
+) -> usize {
+    let mut let_go = 0usize;
+    numbers.retain(|key, known| {
+        let keep = held(key).saturating_add(known.len()) <= NUMBER_MEMO_ENTRIES;
+        if !keep {
+            let_go = let_go.saturating_add(known.len());
+        }
+        keep
+    });
+    let_go
+}
+
+/// An open save point ([`Context::save`]) and the query state at its start.
+#[must_use = "a save point is closed by `keep` or `restore`"]
+struct SavePoint {
+    terms: usize,
+    aliases: usize,
+    decoded: usize,
+    tables: Option<usize>,
+    depth: usize,
+    aliases_refused: bool,
 }
 
 /// What a number [`Context::numeric_pass`] remembers holds in its map: the id and the
@@ -7608,18 +8163,19 @@ impl ScanPattern {
     }
 
     fn repeats_variable(&self) -> bool {
-        let mut names: Vec<&Variable> = self
-            .slots
-            .iter()
-            .filter_map(|s| match s {
-                Slot::Var(v) => Some(v),
-                Slot::Const(_) | Slot::Merged => None,
-            })
-            .collect();
-        let before = names.len();
-        names.sort_by_key(|v| v.as_str());
-        names.dedup();
-        names.len() != before
+        for i in 0..self.slots.len() {
+            let Slot::Var(a) = &self.slots[i] else {
+                continue;
+            };
+            for slot in &self.slots[i + 1..] {
+                if let Slot::Var(b) = slot
+                    && a == b
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// A permutation whose free part starts with `sort_var`, if one exists; any usable one
@@ -7659,13 +8215,14 @@ impl ScanPattern {
 
 /// An `INSERT` template's term with the row's values: template blank nodes fresh per row
 /// (`fresh` maps their labels), triple terms filled part by part. `None` if a variable is
-/// unbound or a triple term would get a subject that is no IRI or blank node.
+/// unbound or a triple term would get a subject that is no IRI or blank node; the refusal
+/// where a triple term would nest past the ceiling (the update fails whole).
 fn fill_template(
     t: &TermPattern,
     value: &dyn Fn(&Variable) -> Option<Term>,
     fresh: &mut HashMap<String, nrese_rdf::BlankNode>,
-) -> Option<Term> {
-    Some(match t {
+) -> Result<Option<Term>, nrese_rdf::TermTooDeep> {
+    Ok(Some(match t {
         TermPattern::NamedNode(n) => n.clone().into(),
         TermPattern::Literal(l) => l.clone().into(),
         TermPattern::BlankNode(b) => fresh
@@ -7673,52 +8230,64 @@ fn fill_template(
             .or_default()
             .clone()
             .into(),
-        TermPattern::Variable(v) => value(v)?,
+        TermPattern::Variable(v) => match value(v) {
+            Some(term) => term,
+            None => return Ok(None),
+        },
         TermPattern::Triple(t) => {
             let subject = match fill_template(&t.subject, value, fresh)? {
-                Term::NamedNode(n) => nrese_rdf::NamedOrBlankNode::from(n),
-                Term::BlankNode(b) => b.into(),
-                Term::Literal(_) | Term::Triple(_) => return None,
+                Some(Term::NamedNode(n)) => nrese_rdf::NamedOrBlankNode::from(n),
+                Some(Term::BlankNode(b)) => b.into(),
+                _ => return Ok(None),
             };
             let predicate = match &t.predicate {
                 NamedNodePattern::NamedNode(n) => n.clone(),
-                NamedNodePattern::Variable(v) => match value(v)? {
-                    Term::NamedNode(n) => n,
-                    _ => return None,
+                NamedNodePattern::Variable(v) => match value(v) {
+                    Some(Term::NamedNode(n)) => n,
+                    _ => return Ok(None),
                 },
             };
-            nrese_rdf::Triple::new(subject, predicate, fill_template(&t.object, value, fresh)?)
-                .into()
+            let Some(object) = fill_template(&t.object, value, fresh)? else {
+                return Ok(None);
+            };
+            expr::triple_within(subject, predicate, object)?
         }
-    })
+    }))
 }
 
 /// A `DELETE` template's term with the row's values; `None` if a variable is unbound or a
-/// triple term would get a subject that is no IRI or blank node.
+/// triple term would get a subject that is no IRI or blank node; the refusal past the ceiling,
+/// as [`fill_template`]'s.
 fn fill_ground(
     t: &nrese_sparql_syntax::term::GroundTermPattern,
     value: &dyn Fn(&Variable) -> Option<Term>,
-) -> Option<Term> {
-    Some(match t {
+) -> Result<Option<Term>, nrese_rdf::TermTooDeep> {
+    Ok(Some(match t {
         nrese_sparql_syntax::term::GroundTermPattern::NamedNode(n) => Term::from(n.clone()),
         nrese_sparql_syntax::term::GroundTermPattern::Literal(l) => Term::from(l.clone()),
-        nrese_sparql_syntax::term::GroundTermPattern::Variable(v) => value(v)?,
+        nrese_sparql_syntax::term::GroundTermPattern::Variable(v) => match value(v) {
+            Some(term) => term,
+            None => return Ok(None),
+        },
         nrese_sparql_syntax::term::GroundTermPattern::Triple(t) => {
             let subject = match fill_ground(&t.subject, value)? {
-                Term::NamedNode(n) => nrese_rdf::NamedOrBlankNode::from(n),
-                Term::BlankNode(b) => b.into(),
-                Term::Literal(_) | Term::Triple(_) => return None,
+                Some(Term::NamedNode(n)) => nrese_rdf::NamedOrBlankNode::from(n),
+                Some(Term::BlankNode(b)) => b.into(),
+                _ => return Ok(None),
             };
             let predicate = match &t.predicate {
                 nrese_sparql_syntax::term::NamedNodePattern::NamedNode(n) => n.clone(),
                 nrese_sparql_syntax::term::NamedNodePattern::Variable(v) => {
-                    match value(&v.clone())? {
-                        Term::NamedNode(n) => n,
-                        _ => return None,
+                    match value(&v.clone()) {
+                        Some(Term::NamedNode(n)) => n,
+                        _ => return Ok(None),
                     }
                 }
             };
-            nrese_rdf::Triple::new(subject, predicate, fill_ground(&t.object, value)?).into()
+            let Some(object) = fill_ground(&t.object, value)? else {
+                return Ok(None);
+            };
+            expr::triple_within(subject, predicate, object)?
         }
-    })
+    }))
 }

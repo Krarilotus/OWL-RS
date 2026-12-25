@@ -32,6 +32,14 @@ import isolation
 import test_release_gate as fixtures  # the gate's pass and round fixtures (a module: its tests aren't rerun here)
 from suitekit import driver  # noqa: E402 (on the path through the gate's module)
 
+READS = (".gitignore", "benches/cases/core.toml", "benches/cases/sparql.toml", "benches/competitors/queries/",
+         "benches/datasets.toml", "benches/fast/fast.py", "benches/fast/queries/",
+         "benches/fast/release_gate.py", "benches/fast/w3c-expected.toml", "benches/hosts.toml",
+         "benches/reasoning/queries/lubm/", "benches/reasoning/queries/owl2bench/",
+         "benches/release-tradeoffs.toml", "benches/suite/suitekit/",
+         "benches/suite/tests/test_release_gate.py", "docs/design/performance.md", "scripts/lib/",
+         "scripts/release-gate.sh")
+
 ROOT = Path(__file__).resolve().parents[3]
 GATE = ROOT / "benches/fast/release_gate.py"
 gate_module = fixtures.gate_module
@@ -42,6 +50,9 @@ CONTRACT = ("benches/fast/w3c-expected.toml", "docs/design/performance.md")
 IDENTITY = "rustc-1.98.1-0123456789ab flags=-C_target-cpu=native tools=abcdef012345"
 ATTEMPT = "a" * 32  # a check's attempt (release_gate.py attempt), in its result, receipt and attempt record
 QUOTE = 'quote = "accept it for v1.5"\nsource = "OWL-RS master thread, 9 Nov 2026 10:11"\n'
+# A verdict where nothing blocks but timed rows no round bounded: undecided, never PASSED, exit 6
+# (benches/PROTOCOL.md section 5; release_gate.py verdict); rounds() and its kin time such rows.
+UNDECIDED = 6
 
 
 def git(repo: Path, *args: str) -> str:
@@ -138,14 +149,15 @@ def rounds(candidate: str, records_of=None) -> list[dict]:
     confirmation (a verdict decides over both)."""
     out = []
     for k in (0, 1):
-        summary = fixtures.run_gate(fixtures.passes(records_of), context={**fixtures.CONTEXT, "round": k})
+        summary = fixtures.run_gate(fixtures.passes(records_of, layouts=fixtures.round_layouts(k)),
+                                    context={**fixtures.CONTEXT, "round": k})
         summary["candidate"]["revision"] = candidate
         out.append(summary)
     return out
 
 
 def verdict(repo: Path, candidate: str, timed: list[dict], w3c: dict, guards: dict,
-            attempts: dict | None = None) -> subprocess.CompletedProcess:
+            attempts: dict | None = None, flags: tuple = ()) -> subprocess.CompletedProcess:
     """`release_gate.py verdict` on these parts, CANDIDATE resolved in REPO; each check's attempt records
     beside its result: the one its result names (ATTEMPTS: a kind's records instead, oldest first, or
     None for none)."""
@@ -155,13 +167,13 @@ def verdict(repo: Path, candidate: str, timed: list[dict], w3c: dict, guards: di
         records = (attempts or {}).get(kind, [attempt_record(kind, str(result.get("attempt")), tree)])
         write_attempts(tmp, kind, records or [])
     try:
-        return verdict_on(repo, candidate, tmp, timed, w3c, guards)
+        return verdict_on(repo, candidate, tmp, timed, w3c, guards, flags)
     finally:
         shutil.rmtree(tmp, True)
 
 
 def verdict_on(repo: Path, candidate: str, where: Path, timed: list[dict], w3c: dict | Path,
-               guards: dict | Path) -> subprocess.CompletedProcess:
+               guards: dict | Path, flags: tuple = ()) -> subprocess.CompletedProcess:
     """`release_gate.py verdict` with the timed parts and each check written into WHERE (a check given as a
     path: that file, where its attempt record lies beside it). A timed part goes where a fetch puts it, a
     directory of its own (WHERE/part-I), its report its part's newest attempt's (one carrying none is
@@ -181,7 +193,7 @@ def verdict_on(repo: Path, candidate: str, where: Path, timed: list[dict], w3c: 
         files[-1].write_text(json.dumps(part), encoding="utf-8")
     args = [a for f in files[:-2] for a in ("--timed", str(f))]
     return subprocess.run([sys.executable, str(GATE), "verdict", "--checkout", str(repo), "--candidate", candidate,
-                           *args, "--w3c", str(files[-2]), "--guards", str(files[-1])],
+                           *args, "--w3c", str(files[-2]), "--guards", str(files[-1]), *flags],
                           capture_output=True, text=True, timeout=120,
                           env=isolation.inherit("NRESE_", "FLEET_", PYTHONIOENCODING="utf-8"))
 
@@ -227,12 +239,182 @@ class CandidateJoin(Scratch):
         a = self.repo.commit(message="candidate A")
         merged = self.repo.same_tree(a)
         done = verdict(self.repo.path, a, rounds(a), *checks(merged, self.repo.tree(a)))
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("PASSED", done.stdout)
+        self.assertEqual(done.returncode, UNDECIDED, done.stdout + done.stderr)
+        self.assertIn("**UNDECIDED**", done.stdout)
         b = self.repo.commit(policy="# another tree\n", message="candidate B")
         done = verdict(self.repo.path, a, rounds(a), *checks(b, self.repo.tree(a)))
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn(f"{b[:12]} isn't of tree", done.stdout)
+
+
+class KnownOpenFaults(Scratch):
+    """The known open faults the verdict names are the candidate's own list (scripts/lib/known-faults.tsv)."""
+
+    def test_the_verdict_names_the_candidate_s_known_faults_and_a_full_correctness_cut_needs_none(self):
+        # Spec (scripts/lib/known-faults.tsv, its header; release_gate.py verdict --full-correctness): the
+        # verdict names each known open fault of the candidate's tree, never another commit's (HEAD here
+        # lists other ones), and counts them. An intermediate cut passes with them; a cut that claims full
+        # correctness is NOT PASSED with one listed or with no list at all, and passes with the candidate's
+        # list empty, whatever HEAD's says.
+        none = self.repo.commit(message="no list")
+        listed = "crate::it a::b\tA, said plainly.\n"
+        a = self.repo.commit(message="candidate A", files={"scripts/lib/known-faults.tsv": "# header\n" + listed})
+        empty = self.repo.commit(policy="# another tree\n", message="candidate B",
+                                 files={"scripts/lib/known-faults.tsv": "# header\n"})
+        self.repo.commit(policy="# a third tree\n", message="head", files={
+            "scripts/lib/known-faults.tsv": "# header\ncrate::it c::d\tC, said plainly.\n"})
+        done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
+        self.assertEqual(done.returncode, UNDECIDED, f"SPEC known-intermediate\n{done.stdout}{done.stderr}")
+        self.assertIn("- known open fault: crate::it a::b: A, said plainly.\n- known open faults: 1\n", done.stdout,
+                      "SPEC known-notes: the candidate's list")
+        self.assertNotIn("c::d", done.stdout, "SPEC known-notes: never HEAD's list")
+        done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)), flags=("--full-correctness",))
+        self.assertEqual(done.returncode, 1, f"SPEC known-full-correctness\n{done.stdout}{done.stderr}")
+        self.assertIn("a cut that claims full correctness needs a list, and an empty one", done.stdout)
+        done = verdict(self.repo.path, empty, rounds(empty), *checks(empty, self.repo.tree(empty)),
+                       flags=("--full-correctness",))
+        self.assertEqual(done.returncode, UNDECIDED, f"SPEC known-full-correctness: an empty list\n{done.stdout}{done.stderr}")
+        done = verdict(self.repo.path, none, rounds(none), *checks(none, self.repo.tree(none)),
+                       flags=("--full-correctness",))
+        self.assertEqual(done.returncode, 1, f"SPEC known-full-correctness: no list\n{done.stdout}{done.stderr}")
+
+
+class StackPass(Scratch):
+    """The Windows stack guard (scripts/check.sh stack, a fleet job of its own) binds by its pass record:
+    a line `stack <tree> ... fleet | <commit> <job>@<host> ...` in <git-common-dir>/nrese-gate-passed,
+    which only check.sh writes (scripts/lib/gate-key.sh)."""
+
+    TIER = {"scripts/check.sh": 'case $mode in\n  stack)\n    stack_guard\n    ;;\nesac\n'}
+
+    def record(self, line: str) -> None:
+        with (self.repo.path / ".git" / "nrese-gate-passed").open("a", encoding="utf-8", newline="\n") as f:
+            f.write(line + "\n")
+
+    @staticmethod
+    def key(tree: str, fleet: str = " fleet") -> str:
+        return f"stack {tree} {'e' * 40} {IDENTITY} python=0123456789ab{fleet}"
+
+    @staticmethod
+    def stack_line(stdout: str) -> str | None:
+        return next((line for line in stdout.splitlines() if line.startswith("Stack guard")), None)
+
+    NOT_REQUIRED = "Stack guard (Windows): not required (the candidate's scripts/check.sh has no stack tier)"
+
+    def test_without_a_fleet_pass_for_the_candidate_s_tree_the_verdict_is_not_passed(self):
+        # Spec (the suite lead's settled form): a candidate whose scripts/check.sh has the stack tier is NOT
+        # PASSED unless the pass record holds a `stack` line for its tree that ends its key with `fleet` and
+        # names, as check.sh writes it, the commit checked, the fleet job, its host and CPU; the verdict names
+        # the command that makes the pass. Everything else as a passing verdict's (UNDECIDED).
+        a = self.repo.commit(message="candidate A", files=self.TIER)
+        b = self.repo.commit(policy="# another tree\n", message="candidate B", files=self.TIER)
+        key = self.key(self.repo.tree(a))
+        for name, line in (("no record", None),
+                           ("another tree's", f"{self.key(self.repo.tree(b))} | {b} fleet:gate-stack-b@shared-a cpu=x"),
+                           ("not a fleet pass", f"{self.key(self.repo.tree(a), '')} | {a} by hand"),
+                           ("a commit only", f"{key} | {a}"),
+                           ("a host but no job", f"{key} | {a} shared-a cpu=znver3"),
+                           ("no CPU", f"{key} | {a} fleet:gate-stack-a@shared-a")):
+            with self.subTest(name):
+                (self.repo.path / ".git" / "nrese-gate-passed").unlink(missing_ok=True)
+                if line:
+                    self.record(line)
+                done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
+                self.assertEqual(done.returncode, 1, f"SPEC {name}: NOT PASSED\n{done.stdout}{done.stderr}")
+                self.assertIn(f"bash scripts/check.sh stack {a}", done.stdout)
+
+    def test_a_fleet_pass_of_the_tree_at_another_commit_counts_and_is_named(self):
+        # Spec: the binding is the tree and `fleet`: a pass checked at another commit of the candidate's tree
+        # (a merge that changed nothing) stands, and the verdict names that commit, its job and host, and
+        # says the commit is the one checked, of the candidate's tree; so does a pass after a re-check, as
+        # scripts/lib/fleet-gate.sh records one (the run it re-checked after the CPU), and so does a pass whose
+        # job found no CPU (scripts/lib/windows-job.sh probes it after the checks; the fleet writer records
+        # `cpu=` empty, and the CPU binds nothing).
+        a = self.repo.commit(message="candidate A", files=self.TIER)
+        merged = self.repo.same_tree(a)
+        for run in ("fleet:gate-stack-m@shared-a cpu=znver3",
+                    "fleet:gate-stack-m@shared-a cpu=znver3 re-checking fleet:gate-stack-n@shared-b (failed there)",
+                    "fleet:gate-stack-m@shared-a cpu=",
+                    "fleet:gate-stack-m@shared-a cpu= re-checking fleet:gate-stack-n@shared-b (failed there)"):
+            with self.subTest(run):
+                (self.repo.path / ".git" / "nrese-gate-passed").unlink(missing_ok=True)
+                self.record(f"{self.key(self.repo.tree(a))} | {merged} {run}")
+                done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
+                self.assertEqual((done.returncode, self.stack_line(done.stdout)),
+                                 (UNDECIDED, f"Stack guard (Windows): passed on the fleet, {run}, checked at "
+                                             f"{merged[:12]} (a commit of the candidate's tree, not necessarily "
+                                             f"the candidate)"), done.stdout + done.stderr)
+
+    def test_a_checkout_named_below_the_repository_root_reads_the_same_tier_and_record(self):
+        # Spec: `--checkout` names the repository the candidate is in, at any directory of it: from a
+        # subdirectory the verdict still finds the tier in the candidate's scripts/check.sh and the pass record
+        # in the repository's git common dir, so it names a recorded pass and is NOT PASSED without one.
+        a = self.repo.commit(message="candidate A", files=self.TIER)
+        below = self.repo.path / "scripts"
+        for name, line, want in (("a fleet pass for the tree",
+                                  f"{self.key(self.repo.tree(a))} | {a} fleet:gate-stack-a@shared-a cpu=znver3",
+                                  (UNDECIDED, f"Stack guard (Windows): passed on the fleet, fleet:gate-stack-a@shared-a "
+                                              f"cpu=znver3, checked at {a[:12]} (a commit of the candidate's tree, "
+                                              f"not necessarily the candidate)")),
+                                 ("no record", None, (1, None))):
+            with self.subTest(name):
+                (self.repo.path / ".git" / "nrese-gate-passed").unlink(missing_ok=True)
+                if line:
+                    self.record(line)
+                done = verdict(below, a, rounds(a), *checks(a, self.repo.tree(a)))
+                self.assertEqual((done.returncode, self.stack_line(done.stdout)), want, done.stdout + done.stderr)
+
+    def test_a_candidate_without_the_stack_tier_needs_no_stack_pass(self):
+        # Spec: a candidate whose own scripts/check.sh has no `  stack)` line (check.sh stack refuses to check
+        # it) needs no stack pass, and the verdict says so in one line.
+        a = self.repo.commit(message="candidate A", files={"scripts/check.sh": "case $mode in\n  push)\n    ;;\nesac\n"})
+        done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
+        self.assertEqual((done.returncode, self.stack_line(done.stdout)), (UNDECIDED, self.NOT_REQUIRED),
+                         done.stdout + done.stderr)
+
+    def test_a_check_sh_that_can_t_be_read_never_waives_or_grants_the_stack_pass(self):
+        # Spec (a reading that fails never waives or grants the pass): the candidate's scripts/check.sh is in its
+        # tree but its blob can't be read (the object is gone), so whether it has the tier is unknown: NOT
+        # PASSED, the unread file named, with no record and beside a fleet pass for the tree alike.
+        a = self.repo.commit(message="candidate A", files=self.TIER)
+        blob = git(self.repo.path, "rev-parse", f"{a}:scripts/check.sh")
+        gone = self.repo.path / ".git" / "objects" / blob[:2] / blob[2:]
+        gone.chmod(0o600)  # git writes its objects read-only
+        gone.unlink()
+        for name, line in (("no record", None),
+                           ("a fleet pass for the tree",
+                            f"{self.key(self.repo.tree(a))} | {a} fleet:gate-stack-a@shared-a cpu=znver3")):
+            with self.subTest(name):
+                (self.repo.path / ".git" / "nrese-gate-passed").unlink(missing_ok=True)
+                if line:
+                    self.record(line)
+                done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
+                self.assertEqual(done.returncode, 1, f"SPEC {name}: NOT PASSED\n{done.stdout}{done.stderr}")
+                self.assertIn(f"scripts/check.sh at {a[:12]} can't be read", done.stdout)
+
+    def test_a_pass_record_that_can_t_be_read_is_not_passed_and_unread_without_the_tier(self):
+        # Spec (a reading that fails never waives or grants the pass): with the tier, a pass record holding a
+        # fleet pass for the tree that can't be read (bytes that aren't UTF-8; on Windows, a file held without
+        # read sharing) gives a NOT PASSED verdict naming the record, never an abort; a candidate without the
+        # tier never reads the record and needs no pass.
+        a = self.repo.commit(message="candidate A", files=self.TIER)
+        none = self.repo.commit(policy="# another tree\n", message="no tier",
+                                files={"scripts/check.sh": "case $mode in\n  push)\n    ;;\nesac\n"})
+        path = self.repo.path / ".git" / "nrese-gate-passed"
+        line = f"{self.key(self.repo.tree(a))} | {a} fleet:gate-stack-a@shared-a cpu=znver3\n".encode()
+        cases = [("not UTF-8", line + b"\xff\n", contextlib.nullcontext)]
+        if os.name == "nt":
+            cases.append(("held without read sharing", line, lambda: undeletable(path, share=0)))
+        for name, content, hold in cases:
+            with self.subTest(name):
+                path.write_bytes(content)
+                with hold():
+                    done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
+                    other = verdict(self.repo.path, none, rounds(none), *checks(none, self.repo.tree(none)))
+                self.assertEqual((done.returncode, "**NOT PASSED**" in done.stdout), (1, True),
+                                 f"SPEC {name}: a verdict, NOT PASSED\n{done.stdout}{done.stderr}")
+                self.assertIn("the gate's pass record can't be read", done.stdout)
+                self.assertEqual((other.returncode, self.stack_line(other.stdout)), (UNDECIDED, self.NOT_REQUIRED),
+                                 f"SPEC {name}: without the tier, never read\n{other.stdout}{other.stderr}")
 
 
 class EvidenceContract(Scratch):
@@ -281,11 +463,11 @@ class EvidenceContract(Scratch):
     def test_the_producer_s_partial_expectations_never_pass_the_candidate(self):
         # Spec: probe generated-partial-w3c-final-verdict: `w3c --run` with an expectations
         # file declaring one kit writes a passing result and receipt at the candidate's own tree; the join
-        # holds it to the candidate tree's seven kits.
-        stub = "#!/usr/bin/env bash\necho 'test result: ok. 1 passed; 0 failed; 0 ignored'\n"
+        # holds it to the candidate tree's own kits.
+        stub = f"#!/usr/bin/env bash\nprintf '%s' '{RL_LOG}'\n"
         a = self.repo.commit(files={"scripts/cargo-guarded.sh": stub})
         partial = self.tmp / "partial.toml"
-        partial.write_text('[kit."nrese-owl:w3c_owl2"]\nsuites = []\n', encoding="utf-8")
+        partial.write_text(kits_toml(("nrese-store:w3c_owl2_rl", ["OWL 2 RL"]), suites=RL_SUITE), encoding="utf-8")
         result = self.tmp / "w3c.json"
         made = subprocess.run([sys.executable, str(GATE), "w3c", str(self.tmp / "logs"), "--expected", str(partial),
                                "--run", "--identity", IDENTITY, "--attempt", ATTEMPT, "--json", str(result)],
@@ -296,7 +478,7 @@ class EvidenceContract(Scratch):
         w3c = json.loads(result.read_text(encoding="utf-8"))
         self.assertEqual(w3c["receipt"]["tree"], self.repo.tree(a))
         done = verdict(self.repo.path, a, rounds(a), w3c, checks(a, self.repo.tree(a))[1])
-        self.assertEqual(done.returncode, 1, f"SPEC one kit of seven\n{done.stdout}")
+        self.assertEqual(done.returncode, 1, f"SPEC one kit of the tree's\n{done.stdout}")
         self.assertIn("nrese-sparql:w3c_sparql11: no launch recorded", done.stdout)
 
 
@@ -350,8 +532,12 @@ def kits_toml(*kits: tuple[str, list[str]], suites: str = "") -> str:
 RL_SUITE = '[suite."OWL 2 RL"]\npassed = 86\nskipped = 3\n'
 RL_LOG = ("W3C OWL 2 RL test cases (RDF-based semantics): 86 passed, 0 failed (0 expected), 3 skipped\n"
           "test result: ok. 1 passed; 0 failed; 0 ignored\n")
-KITS = (("nrese-store:w3c_owl2_rl", ["OWL 2 RL"]), ("nrese-owl:w3c_owl2", []),
-        ("nrese-reasoner:w3c_n3_reasoner", []))
+OWL_LOG = "295 test cases compared\ntest result: ok. 3 passed; 0 failed; 0 ignored\n"
+N3_LOG = ("N3 reasoner tests: 13 in scope, 13 passed; 76 out of scope:\n"
+          "test result: ok. 1 passed; 0 failed; 0 ignored\n")
+SUITES = RL_SUITE + '[suite."OWL 2 profiles"]\nchecked = 295\n[suite."N3 reasoner"]\npassed = 13\nskipped = 76\n'
+KITS = (("nrese-store:w3c_owl2_rl", ["OWL 2 RL"]), ("nrese-owl:w3c_owl2", ["OWL 2 profiles"]),
+        ("nrese-reasoner:w3c_n3_reasoner", ["N3 reasoner"]))
 
 
 class KitOutcomes(Scratch):
@@ -361,7 +547,7 @@ class KitOutcomes(Scratch):
     def w3c(self, logs: Path, *extra: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
         expected = self.tmp / "w3c-expected.toml"
         if not expected.exists():
-            expected.write_text(kits_toml(*KITS, suites=RL_SUITE), encoding="utf-8")
+            expected.write_text(kits_toml(*KITS, suites=SUITES), encoding="utf-8")
         return subprocess.run([sys.executable, str(GATE), "w3c", str(logs), "--expected", str(expected),
                                "--json", str(self.tmp / "w3c.json"), *extra], cwd=cwd, capture_output=True,
                               text=True, timeout=120, env=isolation.inherit("NRESE_", "FLEET_", "CARGO_",
@@ -404,6 +590,8 @@ class KitOutcomes(Scratch):
         return done, result
 
     RL_OK = f"printf '%s' '{RL_LOG}'; exit 0"
+    OWL_OK = f"printf '%s' '{OWL_LOG}'; exit 0"
+    N3_OK = f"printf '%s' '{N3_LOG}'; exit 0"
     OK = "echo 'test result: ok. 1 passed; 0 failed; 0 ignored'; exit 0"
 
     def test_a_kit_that_exits_non_zero_or_without_its_summary_fails_and_each_launch_is_recorded(self):
@@ -419,12 +607,12 @@ class KitOutcomes(Scratch):
                 shutil.rmtree(self.tmp / "checkout", True)
                 shutil.rmtree(self.tmp / "out-w3c", True)
                 (self.tmp / "w3c.json").unlink(missing_ok=True)
-                done, result = self.run_kits({"w3c_owl2_rl": self.RL_OK, "w3c_owl2": body, "w3c_n3_reasoner": self.OK})
+                done, result = self.run_kits({"w3c_owl2_rl": self.RL_OK, "w3c_owl2": body, "w3c_n3_reasoner": self.N3_OK})
                 self.assertEqual(done.returncode, 1, f"SPEC {name}\n{done.stdout}{done.stderr}")
                 self.assertIn("nrese-owl:w3c_owl2", " ".join(result.get("errors", [])), result)
         shutil.rmtree(self.tmp / "checkout", True)
         shutil.rmtree(self.tmp / "out-w3c", True)
-        done, result = self.run_kits({"w3c_owl2_rl": self.RL_OK, "w3c_owl2": self.OK, "w3c_n3_reasoner": self.OK})
+        done, result = self.run_kits({"w3c_owl2_rl": self.RL_OK, "w3c_owl2": self.OWL_OK, "w3c_n3_reasoner": self.N3_OK})
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         checkout = self.tmp / "checkout"
         r = result["receipt"]
@@ -438,7 +626,7 @@ class KitOutcomes(Scratch):
     def test_a_re_check_refuses_a_receipt_whose_logs_a_later_run_replaced(self):
         # Spec: a run passed and left its receipt; a later run stopped midway, having
         # replaced w3c_owl2's log with a compile failure; a re-check (no --run) reads the logs as they are.
-        done, _ = self.run_kits({"w3c_owl2_rl": self.RL_OK, "w3c_owl2": self.OK, "w3c_n3_reasoner": self.OK})
+        done, _ = self.run_kits({"w3c_owl2_rl": self.RL_OK, "w3c_owl2": self.OWL_OK, "w3c_n3_reasoner": self.N3_OK})
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         (self.tmp / "out-w3c" / "w3c_owl2.log").write_text("error: could not compile `nrese-owl`\n", encoding="utf-8")
         again = self.w3c(self.tmp / "out-w3c")
@@ -446,10 +634,64 @@ class KitOutcomes(Scratch):
         self.assertIn("nrese-owl:w3c_owl2: its log isn't the one its launch recorded", again.stdout)
 
     def test_a_suite_s_counts_come_from_its_own_kit_s_log(self):
-        # Spec: the design's attack 8: the RL counts printed by another kit's log don't stand for the RL kit.
-        done, result = self.run_kits({"w3c_owl2_rl": self.OK, "w3c_owl2": self.RL_OK, "w3c_n3_reasoner": self.OK})
+        # Spec: the design's attack 8: the RL counts printed by another kit's log (whose own counts are
+        # whole) don't stand for the RL kit: RL alone has no counts.
+        borrowed = f"printf '%s' '{RL_LOG}{OWL_LOG}'; exit 0"
+        done, result = self.run_kits({"w3c_owl2_rl": self.OK, "w3c_owl2": borrowed, "w3c_n3_reasoner": self.N3_OK})
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("OWL 2 RL", " ".join(result["errors"]))
+        self.assertEqual(result["errors"], ["OWL 2 RL: no counts (its kit didn't run, or its data was missing)"])
+
+    def local(self, checkout: Path, *extra: str) -> subprocess.CompletedProcess:
+        expected = self.tmp / "w3c-expected.toml"
+        expected.write_text(kits_toml(*KITS, suites=SUITES), encoding="utf-8")
+        return subprocess.run([sys.executable, str(GATE), "w3c", str(self.tmp / "out-w3c"), "--expected", str(expected),
+                               "--local", *extra], cwd=checkout, capture_output=True, text=True, timeout=120,
+                              env=isolation.inherit("NRESE_", "FLEET_", "CARGO_", PYTHONIOENCODING="utf-8"))
+
+    def test_the_local_check_checks_every_count_and_is_no_verdict(self):
+        # Spec: `w3c --local` launches the declared kits here and checks the same counts and outcomes as the
+        # gate, says it is not a verdict, and leaves no receipt or result a verdict could read.
+        checkout = self.cargo_guarded({"w3c_owl2_rl": self.RL_OK, "w3c_owl2": self.OWL_OK, "w3c_n3_reasoner": self.N3_OK})
+        done = self.local(checkout)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("not a verdict", done.stdout)
+        self.assertEqual(sorted(p.name for p in (self.tmp / "out-w3c").iterdir()),
+                         ["local-check.txt", "w3c_n3_reasoner.log", "w3c_owl2.log", "w3c_owl2_rl.log"])
+        self.assertFalse((self.tmp / "w3c.json").exists())
+        # The gate never reads a local check's directory, as a re-check or a run.
+        self.assertEqual(self.w3c(self.tmp / "out-w3c").returncode, 2)
+        # One kit, by name, in the directory the local check marked: only its suites are checked.
+        done = self.local(checkout, "--kits", "nrese-store:w3c_owl2_rl")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("OWL 2 profiles", done.stdout)
+        self.assertEqual(self.local(checkout, "--kits", "nrese-store:w3c_owl2_qq").returncode, 2)
+        # A gate's flags, even empty, are refused before the gate's earlier result or receipt is touched.
+        receipt, result = self.tmp / "out-w3c" / "receipt.json", self.tmp / "w3c.json"
+        result.write_text("{}", encoding="utf-8")
+        receipt.write_text("{}", encoding="utf-8")
+        for flags in (("--json", str(result)), ("--run",), ("--identity=",), ("--attempt=",), ()):
+            self.assertEqual(self.local(checkout, *flags).returncode, 2, flags)
+            self.assertTrue(receipt.exists() and result.exists(), flags)
+        # A gate's directory, done or running (a run removes its receipt first), is never a local check's.
+        gate_logs = self.tmp / "gate-w3c"
+        gate_logs.mkdir()
+        (gate_logs / "w3c_owl2_rl.log").write_text(RL_LOG, encoding="utf-8")
+        done = subprocess.run([sys.executable, str(GATE), "w3c", str(gate_logs), "--expected",
+                               str(self.tmp / "w3c-expected.toml"), "--local"], cwd=checkout, capture_output=True,
+                              text=True, timeout=120, env=isolation.inherit("NRESE_", "FLEET_", "CARGO_"))
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertEqual([p.name for p in gate_logs.iterdir()], ["w3c_owl2_rl.log"])
+
+    def test_the_local_check_fails_a_count_or_a_kit_as_the_gate_does(self):
+        # Spec: RL passes fewer than stated, w3c_owl2 doesn't compile: exit 1, both named.
+        short = RL_LOG.replace("86 passed", "85 passed")
+        checkout = self.cargo_guarded({"w3c_owl2_rl": f"printf '%s' '{short}'; exit 0",
+                                       "w3c_owl2": "echo 'error: could not compile'; exit 101",
+                                       "w3c_n3_reasoner": self.N3_OK})
+        done = self.local(checkout)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("OWL 2 RL: 85 passed, at least 86 required", done.stdout)
+        self.assertIn("nrese-owl:w3c_owl2: exited 101", done.stdout)
 
     def test_the_gate_s_kits_are_declared_once_and_claim_every_expected_suite(self):
         # Spec: T02 ("the expectation table still omits the two extra kits"): release-gate.sh's w3c step
@@ -461,7 +703,14 @@ class KitOutcomes(Scratch):
         self.assertEqual(listed.returncode, 0, listed.stderr)
         self.assertEqual(listed.stdout.split(), [
             "nrese-sparql:w3c_sparql11", "nrese-sparql:geosparql_compliance", "nrese-shacl:w3c_shacl",
-            "nrese-store:w3c_owl2_rl", "nrese-dl:tableau_w3c", "nrese-owl:w3c_owl2", "nrese-reasoner:w3c_n3_reasoner"])
+            "nrese-store:w3c_owl2_rl", "nrese-dl:tableau_w3c", "nrese-owl:w3c_owl2", "nrese-reasoner:w3c_n3_reasoner",
+            "nrese-store:w3c_owl2_ql", "nrese-rdf-io:w3c_rdf", "nrese-rdf-io:w3c_jsonld", "nrese-rdf-io:w3c_rdfc",
+            "nrese-rdf-io:w3c_n3", "nrese-sparql-syntax:w3c_syntax"])
+        # Every W3C runner in the workspace is a declared kit: none runs outside the gate's counts. Cargo
+        # makes a test target of each `tests/NAME/main.rs` and each `tests/NAME.rs`.
+        runners = {f"{p.parent.parent.name}:{p.stem}" for p in (ROOT / "crates").glob("**/tests/*w3c*")
+                   if (p / "main.rs").is_file() or (p.is_file() and p.suffix == ".rs")}
+        self.assertEqual(runners - set(listed.stdout.split()), set())
         declared = tomllib.loads((ROOT / "benches/fast/w3c-expected.toml").read_text(encoding="utf-8"))
         owners = [s for kit in declared["kit"].values() for s in kit["suites"]]
         self.assertEqual(sorted(owners), sorted(declared["suite"]))
@@ -611,7 +860,7 @@ class AttemptRecords(Scratch):
         with_attempt(w3c, attempts["w3c"])
         (out / "w3c.json").write_text(json.dumps(w3c), encoding="utf-8")
         done = verdict_on(self.repo.path, a, self.tmp, rounds(a), out / "w3c.json", out / "guards.json")
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(done.returncode, UNDECIDED, done.stdout + done.stderr)
 
     def test_overlapping_attempts_never_hide_the_newest_behind_a_reused_sequence(self):
         # Spec: attempt A scans the records, is descheduled before
@@ -750,16 +999,17 @@ class AttemptRecords(Scratch):
 
 
 @contextlib.contextmanager
-def undeletable(path: Path):
+def undeletable(path: Path, share: int = 0x00000003):
     """PATH held open as a Windows reader may hold it: read and write sharing, no delete sharing
-    (CreateFileW), so neither rm nor os.remove can take it away while held."""
+    (CreateFileW), so neither rm nor os.remove can take it away while held. SHARE 0: no sharing at all,
+    so no one else can even read it."""
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
                                    ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
     kernel.CreateFileW.restype = ctypes.c_void_p
     kernel.CloseHandle.argtypes = [ctypes.c_void_p]
-    generic_read, share_read_write, open_existing = 0x80000000, 0x00000003, 3
-    handle = kernel.CreateFileW(str(path), generic_read, share_read_write, None, open_existing, 0, None)
+    generic_read, open_existing = 0x80000000, 3
+    handle = kernel.CreateFileW(str(path), generic_read, share, None, open_existing, 0, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -1011,7 +1261,7 @@ class DeclaredAbsence(Scratch):
         family = gate_module.family_of(catalog, ["lab-olympics"])
         out = []
         for k in (0, 1):
-            summary = fixtures.run_gate(fixtures.passes(records_of), catalog=catalog, family=family,
+            summary = fixtures.run_gate(fixtures.passes(records_of, layouts=fixtures.round_layouts(k)), catalog=catalog, family=family,
                                         context={**fixtures.CONTEXT, "round": k})
             summary["candidate"]["revision"] = candidate
             out.append(summary)
@@ -1024,7 +1274,7 @@ class DeclaredAbsence(Scratch):
         catalog = [absent_case(main="supported inference")]
         a = self.repo.commit()
         done = verdict(self.repo.path, a, self.rounds(a, refused("main"), catalog), *checks(a, self.repo.tree(a)))
-        self.assertEqual(done.returncode, 0, f"SPEC a product gap is no loss and no gap\n{done.stdout}")
+        self.assertEqual(done.returncode, UNDECIDED, f"SPEC a product gap is no loss and no gap\n{done.stdout}")
         self.assertIn("- not compared: lab-olympics against main: main has no supported inference", done.stdout)
         self.assertIn("base: 1 compared, 0 absent by product, 0 absent by the owner's decision", done.stdout)
         self.assertIn("main: 0 compared, 1 absent by product, 0 absent by the owner's decision", done.stdout)
@@ -1042,7 +1292,7 @@ class DeclaredAbsence(Scratch):
         for scope in ('cases = ["lab-olympics"]', 'pattern = "lab-*"'):
             b = self.repo.commit(policy=absence(scope=scope))
             done = verdict(self.repo.path, b, self.rounds(b, refused("main"), catalog), *checks(b, self.repo.tree(b)))
-            self.assertEqual(done.returncode, 0, f"SPEC {scope}: the owner's decision\n{done.stdout}{done.stderr}")
+            self.assertEqual(done.returncode, UNDECIDED, f"SPEC {scope}: the owner's decision\n{done.stdout}{done.stderr}")
             self.assertIn("- not compared by the owner's decision: lab-olympics against main: its perf lab has no "
                           "commits mode (port: the commits port, after v1.5; approved 2026-11-11 by the maintainer",
                           done.stdout)
@@ -1062,7 +1312,7 @@ class DeclaredAbsence(Scratch):
         catalog = [absent_case()]
         a = self.repo.commit()
         done = verdict(self.repo.path, a, self.rounds(a, refused(), catalog), *checks(a, self.repo.tree(a)))
-        self.assertEqual(done.returncode, 0, f"the rounds pass without a policy\n{done.stdout}{done.stderr}")
+        self.assertEqual(done.returncode, UNDECIDED, f"nothing blocks without a policy\n{done.stdout}{done.stderr}")
         for policy in (APPROVER + absence(by="the owner"), absence(extra=""), absence().replace('port = "the commits port, '
                                                                                      'after v1.5"\n', ""),
                        absence(scope='cases = ["lab-olympics"]\npattern = "lab-*"'),
@@ -1117,7 +1367,7 @@ class Tradeoffs(Scratch):
         # 0.0083), and which runs a side got in the block's order decided it.
         out = []
         for k, (loss, win) in enumerate(zip(losses, wins)):
-            summary = fixtures.run_gate(fixtures.passes(records_of(loss, win), blocks=3),
+            summary = fixtures.run_gate(fixtures.passes(records_of(loss, win), blocks=3, layouts=fixtures.round_layouts(k, 3)),
                                         context={**fixtures.CONTEXT, "round": k})
             summary["candidate"]["revision"] = candidate
             out.append(summary)
@@ -1150,7 +1400,7 @@ class Tradeoffs(Scratch):
         # rounds that showed the loss. An early broad round that didn't show it no longer sinks an
         # approval the later rounds confirm within its bound.
         done = self.verdict(self.entry(), losses=(self.BROAD, 1.08, 1.08))
-        self.assertEqual(done.returncode, 0, f"SPEC a broad round that showed no loss sank the approval\n{done.stdout}")
+        self.assertEqual(done.returncode, UNDECIDED, f"SPEC a broad round that showed no loss sank the approval\n{done.stdout}")
         self.assertIn("accepted trade-off", done.stdout)
 
     def test_every_round_that_showed_the_loss_must_lie_within_the_bound_and_show_the_win(self):
@@ -1215,7 +1465,7 @@ class Tradeoffs(Scratch):
     def test_a_confirmed_loss_blocks_unless_an_approved_trade_off_with_its_win_covers_it(self):
         self.assertEqual(self.verdict().returncode, 1)
         done = self.verdict(self.entry())
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(done.returncode, UNDECIDED, done.stdout + done.stderr)
         self.assertIn("accepted trade-off", done.stdout)
         for entry in (self.entry(max_ratio=1.05), self.entry(pays_with={"case": "lab-olympics", "dimension": "time/q01"}),
                       self.entry(dimension="time/q01"), APPROVER + self.entry(by="the owner")):

@@ -20,7 +20,10 @@
 
 use std::collections::HashMap;
 
-use nrese_owl::{DataRange, DataTerms, Interner, Normalised, Ontology, RangeId, Term};
+use nrese_exec::Stop;
+use nrese_owl::{
+    DataRange, DataTerms, Interner, Normalised, NormalisedData, Ontology, Poll, RangeId, Term,
+};
 use nrese_xsd::owl::{Datatype, Facet, LiteralError, Value, ValueSet, facet};
 
 /// A data range's values: exactly (`over == under`), or between two sets.
@@ -136,19 +139,33 @@ pub struct Ranges {
 impl Ranges {
     /// The ranges of `normalised` (of `ontology`), with its literals and definitions.
     pub fn new(ontology: &Ontology, normalised: &Normalised) -> Self {
-        Self {
-            table: normalised.ranges.clone(),
-            data: ontology.data.clone(),
-            definitions: normalised.definitions.iter().copied().collect(),
+        Self::new_within(ontology, normalised, &mut Poll::unstopped()).expect("never stops")
+    }
+
+    /// [`Self::new`], each range, term and definition copied a unit of `poll`'s.
+    pub fn new_within(
+        ontology: &Ontology,
+        normalised: &Normalised,
+        poll: &mut Poll<'_>,
+    ) -> Result<Self, Stop> {
+        Ok(Self {
+            table: normalised.ranges.cloned_within(poll)?,
+            data: ontology.data.cloned_within(poll)?,
+            definitions: poll.collect(normalised.definitions.iter().copied())?,
             evals: Vec::new(),
-        }
+        })
     }
 
     /// The ranges of `normalised` with only the literals they name: for a reader of the
     /// ranges alone (the upper bound), not a copy of every literal the input asserts.
-    pub fn of_ranges(ontology: &Ontology, normalised: &Normalised) -> Self {
-        let mut ranges = Self::new(&Ontology::default(), normalised);
-        ranges.data.iris = ontology.data.iris.clone();
+    pub(crate) fn of_ranges<A>(data: &DataTerms, normalised: &NormalisedData<A>) -> Self {
+        let table = normalised
+            .ranges
+            .cloned_within(&mut Poll::unstopped())
+            .expect("never stops");
+        let definitions = normalised.definitions.iter().copied().collect();
+        let mut ranges = Self::from_parts(table, DataTerms::default(), definitions);
+        ranges.data.iris = data.iris.clone();
         for id in 0..normalised.ranges.len() as u32 {
             let named: Vec<Term> = match normalised.ranges.get(id) {
                 DataRange::OneOf(values) => values.clone(),
@@ -157,7 +174,7 @@ impl Ranges {
             };
             let literals = named
                 .into_iter()
-                .filter_map(|t| Some((t, ontology.data.literals.get(&t)?.clone())));
+                .filter_map(|t| Some((t, data.literals.get(&t)?.clone())));
             ranges.data.literals.extend(literals);
         }
         ranges
@@ -190,13 +207,42 @@ impl Ranges {
         matches!(self.get(id), DataRange::Literal)
     }
 
+    /// Whether `id` is every value: `rdfs:Literal`, a union with one, or a datatype defined as one.
+    pub fn is_every_value(&self, id: RangeId) -> bool {
+        let (mut todo, mut seen) = (vec![id], std::collections::HashSet::new());
+        while let Some(id) = todo.pop() {
+            match self.get(id) {
+                DataRange::Literal => return true,
+                DataRange::Or(any) if seen.insert(id) => todo.extend(any),
+                DataRange::Datatype(t) if seen.insert(id) => todo.extend(self.definitions.get(t)),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether `id` is an undefined datatype that has a value under every reading.
+    pub fn is_valued(&self, id: RangeId) -> bool {
+        matches!(self.get(id), DataRange::Datatype(t) if !self.definitions.contains_key(t)
+            && (self.data.iris.get(t))
+                .is_some_and(|iri| nrese_owl::vocab::VALUED_DATATYPES.contains(&iri.as_str())))
+    }
+
     /// Evaluates every range (call once all are interned).
     pub fn finish(&mut self) {
+        self.finish_within(&mut Poll::unstopped())
+            .expect("never stops")
+    }
+
+    /// [`Self::finish`], each range and each range a range's value reads a unit of `poll`'s.
+    pub fn finish_within(&mut self, poll: &mut Poll<'_>) -> Result<(), Stop> {
         let mut evals: Vec<Option<Eval>> = vec![None; self.table.len()];
         for id in 0..self.table.len() as u32 {
-            self.compute(RangeId(id), &mut evals, &mut Vec::new());
+            poll.tick(1)?;
+            self.compute(RangeId(id), &mut evals, poll)?;
         }
-        self.evals = evals.into_iter().map(|e| e.expect("evaluated")).collect();
+        self.evals = poll.collect(evals.into_iter().map(|e| e.expect("evaluated")))?;
+        Ok(())
     }
 
     pub fn eval(&self, id: RangeId) -> &Eval {
@@ -229,61 +275,137 @@ impl Ranges {
         Datatype::from_iri(iri).ok_or_else(|| format!("{iri} isn't in the OWL 2 datatype map"))
     }
 
-    fn compute(&self, id: RangeId, evals: &mut Vec<Option<Eval>>, stack: &mut Vec<Term>) -> Eval {
-        if let Some(Some(e)) = evals.get(id.0 as usize) {
-            return e.clone();
+    /// `id`'s value, with a stack of its own (the nesting depth is no call depth): each range
+    /// from its operands' values in order, a defined datatype from its definition's. A value
+    /// found inside no definition is kept in `evals`.
+    fn compute(
+        &self,
+        id: RangeId,
+        evals: &mut [Option<Eval>],
+        poll: &mut Poll<'_>,
+    ) -> Result<Eval, Stop> {
+        /// What a range waits for: its operands' values (with the value so far and the
+        /// operands left), its one operand's, or its definition's.
+        enum Waiting {
+            And(Eval, std::vec::IntoIter<RangeId>),
+            Or(Eval, std::vec::IntoIter<RangeId>),
+            Not,
+            Definition,
         }
-        let eval = match self.get(id).clone() {
-            DataRange::Literal => Eval::exact(ValueSet::all()),
-            DataRange::Datatype(t) => match self.definitions.get(&t) {
-                Some(_) if stack.contains(&t) => {
-                    Eval::unknown("a cyclic datatype definition".into())
+        let mut waiting: Vec<(RangeId, Waiting)> = Vec::new();
+        // The datatypes whose definitions are being evaluated.
+        let mut definitions: Vec<Term> = Vec::new();
+        let mut next = id;
+        'compute: loop {
+            poll.tick(1)?;
+            let mut found = if let Some(Some(e)) = evals.get(next.0 as usize) {
+                Some(e.clone())
+            } else {
+                let found = match self.get(next).clone() {
+                    DataRange::Literal => Some(Eval::exact(ValueSet::all())),
+                    DataRange::Datatype(t) => match self.definitions.get(&t) {
+                        Some(_) if definitions.contains(&t) => {
+                            Some(Eval::unknown("a cyclic datatype definition".into()))
+                        }
+                        Some(&def) => {
+                            definitions.push(t);
+                            waiting.push((next, Waiting::Definition));
+                            next = def;
+                            continue 'compute;
+                        }
+                        None => Some(match self.datatype(t) {
+                            Ok(d) => Eval::exact(ValueSet::of(d)),
+                            Err(why) => Eval::unknown(why),
+                        }),
+                    },
+                    DataRange::And(xs) => {
+                        let all = Eval::exact(ValueSet::all());
+                        waiting.push((next, Waiting::And(all, xs.into_iter())));
+                        None
+                    }
+                    DataRange::Or(xs) => {
+                        let none = Eval::exact(ValueSet::empty());
+                        waiting.push((next, Waiting::Or(none, xs.into_iter())));
+                        None
+                    }
+                    DataRange::Not(x) => {
+                        waiting.push((next, Waiting::Not));
+                        next = x;
+                        continue 'compute;
+                    }
+                    DataRange::OneOf(literals) => {
+                        let mut values = Vec::with_capacity(literals.len());
+                        let mut approximate = None;
+                        for l in literals {
+                            poll.tick(1)?;
+                            match self.value(l) {
+                                Ok(v) => values.push(v),
+                                Err(why) => {
+                                    approximate.get_or_insert(why);
+                                }
+                            }
+                        }
+                        let under = ValueSet::enumeration(values);
+                        Some(match approximate {
+                            None => Eval::exact(under),
+                            Some(why) => Eval {
+                                under,
+                                ..Eval::unknown(why)
+                            },
+                        })
+                    }
+                    DataRange::Restriction(t, facets) => Some(self.restriction(t, &facets)),
+                };
+                if let Some(eval) = &found
+                    && definitions.is_empty()
+                {
+                    evals[next.0 as usize] = Some(eval.clone());
                 }
-                Some(&def) => {
-                    stack.push(t);
-                    let e = self.compute(def, evals, stack);
-                    stack.pop();
-                    e
+                found
+            };
+            // Up through what waits, as far as it has every operand's value.
+            loop {
+                let Some((id, waits)) = waiting.pop() else {
+                    return Ok(found.expect("the range's value"));
+                };
+                let (waits, operand) = match waits {
+                    Waiting::And(e, mut rest) => {
+                        let e = match found.take() {
+                            Some(other) => e.and(&other),
+                            None => e,
+                        };
+                        let operand = rest.next();
+                        (Waiting::And(e, rest), operand)
+                    }
+                    Waiting::Or(e, mut rest) => {
+                        let e = match found.take() {
+                            Some(other) => e.or(&other),
+                            None => e,
+                        };
+                        let operand = rest.next();
+                        (Waiting::Or(e, rest), operand)
+                    }
+                    other => (other, None),
+                };
+                if let Some(operand) = operand {
+                    waiting.push((id, waits));
+                    next = operand;
+                    continue 'compute;
                 }
-                None => match self.datatype(t) {
-                    Ok(d) => Eval::exact(ValueSet::of(d)),
-                    Err(why) => Eval::unknown(why),
-                },
-            },
-            DataRange::And(xs) => {
-                let mut e = Eval::exact(ValueSet::all());
-                for x in xs {
-                    let other = self.compute(x, evals, stack);
-                    e = e.and(&other);
+                let eval = match waits {
+                    Waiting::And(e, _) | Waiting::Or(e, _) => e,
+                    Waiting::Not => found.take().expect("the operand's value").not(),
+                    Waiting::Definition => {
+                        definitions.pop();
+                        found.take().expect("the definition's value")
+                    }
+                };
+                if definitions.is_empty() {
+                    evals[id.0 as usize] = Some(eval.clone());
                 }
-                e
+                found = Some(eval);
             }
-            DataRange::Or(xs) => {
-                let mut e = Eval::exact(ValueSet::empty());
-                for x in xs {
-                    let other = self.compute(x, evals, stack);
-                    e = e.or(&other);
-                }
-                e
-            }
-            DataRange::Not(x) => self.compute(x, evals, stack).not(),
-            DataRange::OneOf(literals) => {
-                let mut e = Eval::exact(ValueSet::empty());
-                for l in literals {
-                    let one = match self.value(l) {
-                        Ok(v) => Eval::exact(ValueSet::single(&v)),
-                        Err(why) => Eval::unknown(why),
-                    };
-                    e = e.or(&one);
-                }
-                e
-            }
-            DataRange::Restriction(t, facets) => self.restriction(t, &facets),
-        };
-        if stack.is_empty() {
-            evals[id.0 as usize] = Some(eval.clone());
         }
-        eval
     }
 
     fn restriction(&self, t: Term, facets: &[(Term, Term)]) -> Eval {

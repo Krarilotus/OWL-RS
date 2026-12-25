@@ -557,7 +557,9 @@ impl<R: BufRead> RdfXmlParser<R> {
                     _ => None,
                 });
             if let Some(captured) = captured {
-                captured.push(quad);
+                if captured.len() < 2 {
+                    captured.push(quad);
+                }
                 return;
             }
         }
@@ -1150,6 +1152,14 @@ impl<R: BufRead> RdfXmlParser<R> {
         let scope = self.stack.pop().expect("pushed");
         let frame = result?;
         if matches!(frame, Frame::Triple { .. }) {
+            // Each open `Triple` frame is a level of triple term: refused past the ceiling
+            // before the term is held.
+            let at = TextPosition {
+                offset: self.reader.buffer_position(),
+                ..TextPosition::default()
+            };
+            nrese_rdf::check_triple_depth(self.capturing + 1, nrese_rdf::MAX_TRIPLE_TERM_DEPTH)
+                .map_err(|refused| RdfSyntaxError::too_deep(refused, at..at).without_lines())?;
             self.capturing += 1;
         }
         self.stack.push(Scope {

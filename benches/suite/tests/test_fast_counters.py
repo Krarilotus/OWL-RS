@@ -11,6 +11,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+READS = ("benches/cases/core.toml", "benches/cases/sparql.toml", "benches/fast/fast.py", "benches/hosts.toml",
+         "benches/suite/suitekit/*")
+
 spec = importlib.util.spec_from_file_location(
     "fast_counter_contract", Path(__file__).resolve().parents[2] / "fast" / "fast.py"
 )
@@ -565,6 +568,15 @@ class FastPageCache(unittest.TestCase):
         self.assertEqual(observation["cgroup_peak_mib"], 32)
         self.assertEqual(observation["phase_peaks"], {"query": 16})
 
+    def test_the_cold_ms_headline_stays_warm_plus_cold_with_store_cold_beside_it(self):
+        """A case's headline (metric) sums the warm and cold medians only, so it stays comparable
+        with heads before store-cold; store-cold's times are its own series."""
+        runs = [{"open_s": open_s, "queries": [{"name": "q", "first_ms": 1.0, "p50_ms": 0.5}], "_page_cache": mode}
+                for mode, open_s in (("warm", 0.010), ("cold", 0.040), ("store-cold", 0.020))]
+        result = {**runs[-1], "_repeats": runs}
+        self.assertEqual(fast.metric_value({"metric": "cold_ms"}, result), 11.0 + 41.0)
+        self.assertEqual(fast.samples({"metric": "cold_ms"}, result)["store-cold/open"], [20.0])
+
     def test_warm_and_cold_are_series_of_their_own_and_the_metric_sums_their_medians(self):
         runs = [{"open_s": 0.010, "queries": [{"name": "q", "first_ms": 1.0, "p50_ms": 0.5}], "_page_cache": mode}
                 for mode in ("warm", "cold", "warm", "cold", "warm", "cold")]
@@ -584,6 +596,156 @@ class FastPageCache(unittest.TestCase):
         self.assertIn("cold_cache", why)
         with patch.object(fast, "cold_cache_command", lambda: "true"):
             self.assertEqual(fast.page_cache_modes({"page_cache": ["warm", "cold"]}), (["warm", "cold"], ""))
+
+    def test_store_cold_needs_the_cold_cache_command_and_the_native_runtime(self):
+        """store-cold empties the cache (the host's command) and reads the binary from this
+        host's disk: without the command both emptied modes are left out, in a container
+        store-cold alone, each with its reason."""
+        wanted = {"page_cache": ["warm", "cold", "store-cold"]}
+        with patch.object(fast, "cold_cache_command", lambda: None):
+            modes, why = fast.page_cache_modes(wanted)
+        self.assertEqual(modes, ["warm"])
+        self.assertIn("cold_cache", why)
+        with patch.object(fast, "cold_cache_command", lambda: "true"), patch.object(fast, "runtime", lambda: "docker"):
+            modes, why = fast.page_cache_modes(wanted)
+        self.assertEqual(modes, ["warm", "cold"])
+        self.assertIn("native runtime only", why)
+        with patch.object(fast, "cold_cache_command", lambda: "true"), patch.object(fast, "runtime", lambda: "native"):
+            self.assertEqual(fast.page_cache_modes(wanted), (["warm", "cold", "store-cold"], ""))
+
+    def test_a_store_cold_process_follows_an_emptying_and_its_binary_read_back(self):
+        """A store-cold process meets its store cold and its code warm:
+        before it the cache is emptied, then the binary read in, in that order; a cold one gets
+        no binary read; the first process (with the setup) is not emptied. Each mode's times
+        are a series of their own."""
+        case = {"name": "sc", "data": "none", "args": [], "queries": "",
+                "metric": "cold_ms", "cap_gb": 2, "repeat": 1, "page_cache": ["warm", "cold", "store-cold"]}
+        events = []
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+
+            def measured(*args, **kwargs):
+                events.append("process")
+                (scratch / "sc.json").write_text(json.dumps({"open_s": 1, "peak_mib": 100,
+                    "queries": [{"name": "q", "first_ms": 5, "p50_ms": 2}]}))
+                return 0, "", "", 1
+
+            with patch.object(fast, "SCRATCH", scratch), patch.object(fast, "container", measured), \
+                    patch.object(fast, "page_cache_modes", return_value=(["warm", "cold", "store-cold"], "")), \
+                    patch.object(fast, "drop_page_cache", lambda record: events.append("emptied") or True), \
+                    patch.object(fast, "warm_binary", lambda record: events.append("binary read") or True):
+                record = fast.measure(case, "sc", 1, {}, {}, "none")
+        self.assertEqual(events, ["process", "emptied", "process", "emptied", "binary read", "process"])
+        self.assertEqual(record["samples"]["store-cold/open"], [1000])
+        self.assertEqual(set(record["cache_peaks"]), {"warm", "cold", "store-cold"})
+
+    def test_a_first_process_is_never_labelled_with_an_emptied_cache(self):
+        """The first process runs the case's setup and is neither emptied nor read back: a plan
+        whose first process would be labelled cold or store-cold fails the case before any
+        process runs, never records a warm process under an emptied mode's name."""
+        for modes in (["store-cold"], ["cold", "warm"], ["store-cold", "warm"]):
+            case = {"name": "first", "data": "none", "args": [], "queries": "",
+                    "metric": "cold_ms", "cap_gb": 2, "repeat": 1, "page_cache": modes}
+            calls = []
+            with tempfile.TemporaryDirectory() as directory:
+                with patch.object(fast, "SCRATCH", Path(directory)), \
+                        patch.object(fast, "container", lambda *a, **k: calls.append(1) or (0, "", "", 1)), \
+                        patch.object(fast, "page_cache_modes", return_value=(modes, "")), \
+                        patch.object(fast, "drop_page_cache", return_value=True), \
+                        patch.object(fast, "warm_binary", return_value=True):
+                    record = fast.measure(case, "first", 1, {}, {}, "none")
+            self.assertEqual(calls, [], modes)
+            self.assertEqual(record["status"], "failed", modes)
+            self.assertIn("starts with warm", " ".join(record["notes"]), modes)
+            self.assertFalse(any(k.startswith(("cold/", "store-cold/")) for k in record.get("samples") or {}), modes)
+
+    def test_store_cold_reads_the_binary_and_every_library_ldd_names_to_their_end(self):
+        """warm_binary reads the case's binary and each library ldd gives a path for (the
+        loader included; the vDSO and a library not found have none), each to its end, and
+        names how many libraries it read; a library it can't read is left out of that count;
+        a binary it can't read fails the case as a harness failure."""
+        ldd = ("\tlinux-vdso.so.1 (0x1)\n\tlibc.so.6 => /lib/libc.so.6 (0x2)\n"
+               "\t/lib64/ld-linux-x86-64.so.2 (0x3)\n\tlibgone.so => not found\n")
+        binary = "/t/release/examples/perf_lab"
+        everything = {binary: b"elf" * 9, "/lib/libc.so.6": b"libc" * 7, "/lib64/ld-linux-x86-64.so.2": b"ld" * 5}
+        without_loader = {k: v for k, v in everything.items() if not k.startswith("/lib64")}
+        without_binary = {k: v for k, v in everything.items() if k != binary}
+        for files, ok, libraries in ((everything, True, 2), (without_loader, True, 1), (without_binary, False, None)):
+            ends, opening = reading_to_end(files)
+            record = {"status": "ok", "notes": []}
+            with patch.object(fast, "native_dirs", lambda: {"/target": Path("/t")}), \
+                    patch.object(fast.hosts, "launch", lambda start, command, **kwargs: FakeLdd(ldd)), \
+                    patch.object(fast.Path, "open", opening):
+                self.assertEqual(fast.warm_binary(record), ok)
+            if ok:
+                self.assertEqual(ends, {p: True for p in files})
+                self.assertEqual(record["status"], "ok")
+                self.assertIn(f"the binary and {libraries} libraries read in", " ".join(record["notes"]))
+            else:
+                self.assertEqual(record["status"], "failed")
+                self.assertIn("could not read the binary", record["notes"][-1])
+
+    def test_library_discovery_is_bounded_and_never_needed_for_the_binary(self):
+        """ldd runs in a process group of its own under a deadline: one that doesn't answer in
+        time is stopped with its group, and one that isn't there leaves no libraries; either
+        way the binary is still read and the case goes on, with a note saying so."""
+        binary = "/t/release/examples/perf_lab"
+        for hang in (True, False):
+            ends, opening = reading_to_end({binary: b"elf" * 9})
+            started, stopped = [], []
+
+            def launched(start, command, **kwargs):
+                if not hang:
+                    raise FileNotFoundError("ldd")
+                started.append(kwargs.get("start_new_session"))
+                return FakeLdd("", hang=True)
+
+            record = {"status": "ok", "notes": []}
+            with patch.object(fast, "native_dirs", lambda: {"/target": Path("/t")}), \
+                    patch.object(fast.hosts, "launch", launched), patch.object(fast.Path, "open", opening), \
+                    patch.object(fast.processes, "stop", lambda process, grace_s=30: stopped.append(process)):
+                self.assertTrue(fast.warm_binary(record))
+            self.assertEqual(ends, {binary: True})
+            self.assertEqual(record["status"], "ok")
+            self.assertIn("the binary read alone", " ".join(record["notes"]))
+            self.assertEqual((started, len(stopped)), ([True], 1) if hang else ([], 0))
+
+
+class FakeLdd:
+    """A started ldd: its output, or one that never answers before a deadline."""
+    pid = 4242
+
+    def __init__(self, out: str, hang: bool = False):
+        self.out, self.hang, self.returncode = out, hang, 0
+
+    def communicate(self, timeout=None):
+        # Every wait on ldd has a deadline: one without would hang the suite on an ldd that hangs.
+        if timeout is None:
+            raise AssertionError("waited on ldd without a deadline")
+        if self.hang:
+            raise fast.subprocess.TimeoutExpired("ldd", timeout)
+        return self.out, ""
+
+
+def reading_to_end(files: dict[str, bytes]):
+    """A Path.open over `files`, and per path opened whether it was read to its end at close."""
+    ends = {}
+
+    class Tracked(io.BytesIO):
+        def __init__(self, path, data):
+            super().__init__(data)
+            self.path, self.size = path, len(data)
+
+        def close(self):
+            if not self.closed:
+                ends[self.path] = self.tell() == self.size
+            super().close()
+
+    def opening(path, *args, **kwargs):
+        if path.as_posix() not in files:
+            raise FileNotFoundError(path)
+        return Tracked(path.as_posix(), files[path.as_posix()])
+    return ends, opening
 
 
 class AbBase(unittest.TestCase):

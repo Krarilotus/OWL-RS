@@ -143,11 +143,13 @@ pub struct MaterialisationReport {
     pub inferred: u64,
     pub inferred_inserted: u64,
     pub inferred_deleted: u64,
-    /// The consistency violations found: 0 exactly when the state is consistent; a lower
-    /// bound where [`Self::violations_at_least`].
+    /// The OWL 2 QL verdict and causes when this run assesses them.
+    pub consistency: crate::service::ConsistencyReport,
+    /// False-head matches found by the rule program; a lower bound where
+    /// [`Self::violations_at_least`].
     pub violations: usize,
     /// Their list stopped at its memory budget, so [`Self::violations`] is a lower bound
-    /// (at least 1: the state is inconsistent).
+    /// (at least 1: the program found a match).
     pub violations_at_least: bool,
     /// Ontology parts the reasoner couldn't use: after a rematerialisation all of them,
     /// after a commit those the commit introduced. At most [`MAX_REPORTED_DIAGNOSTICS`].
@@ -176,12 +178,15 @@ impl MaterialisationReport {
     }
 }
 
-/// [`nrese_reasoner::engine::maintain_with`] on a commit, with its report: the violations the
-/// change introduced (charged to `memory`, the request's part), what it did, and the
-/// ground program to reuse. Where maintenance installed a rebuilt closure over a state
-/// assessed consistent (`base_consistent`), the rebuild's own violations judge the change
-/// alone: the delta reads less than the rebuilt state holds. Otherwise the delta's report
-/// stands, as before.
+/// [`nrese_reasoner::engine::maintain_with`] on a commit, or on the speculative change of a
+/// refutation ([`StoreService::entails`](crate::StoreService::entails)), with its report: the
+/// violations the change introduced (charged to `memory`, the request's part), what it did,
+/// the ground program to reuse, and whether it equated a literal with another term
+/// ([`nrese_reasoner::engine::Maintenance::literal_equality`]). Where maintenance
+/// installed a rebuilt closure over a state assessed consistent (`base_consistent`), the
+/// rebuild's own violations judge the change alone: the delta reads less than the rebuilt
+/// state holds. Otherwise maintenance's report of the violations the change introduced stands,
+/// as before: the delta's.
 pub(crate) fn apply_delta(
     program: &Program,
     ground: Option<&GroundProgram>,
@@ -189,7 +194,15 @@ pub(crate) fn apply_delta(
     operation: &nrese_reasoner::eval::OperationStop<'_>,
     memory: &Arc<nrese_exec::Budget>,
     base_consistent: bool,
-) -> Result<(Violations, MaterialisationReport, Option<GroundProgram>), delta::Interrupted> {
+) -> Result<
+    (
+        Violations,
+        MaterialisationReport,
+        Option<GroundProgram>,
+        bool,
+    ),
+    delta::Interrupted,
+> {
     let started = Instant::now();
     let mut done = nrese_reasoner::engine::maintain_with(
         program,
@@ -219,7 +232,7 @@ pub(crate) fn apply_delta(
     .with_diagnostics(&done.diagnostics, &|id| {
         decoded(tx.decode(TermId::from_raw(id)), id)
     });
-    Ok((done.violations, report, done.program))
+    Ok((done.violations, report, done.program, done.literal_equality))
 }
 
 #[cfg(test)]
@@ -320,7 +333,7 @@ mod tests {
             };
             let operation = nrese_reasoner::eval::OperationStop::new(&poll);
             let memory = Arc::new(nrese_exec::Budget::unlimited());
-            let (violations, report, _) =
+            let (violations, report, _, _) =
                 apply_delta(&program, None, &mut tx, &operation, &memory, true).unwrap();
             assert!(violations.consistent());
             let pending = tx.pending_snapshot();

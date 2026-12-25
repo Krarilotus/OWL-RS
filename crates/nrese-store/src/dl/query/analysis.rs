@@ -354,6 +354,218 @@ pub(super) fn negation(query: &Query) -> Option<&'static str> {
     found
 }
 
+/// Whether a read reads data while the store's default graph, where the inferred statements
+/// are, is its active graph: surely, or maybe (surely is also maybe).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Reach {
+    pub(crate) surely: bool,
+    pub(crate) maybe: bool,
+}
+
+/// Which graph is active where a pattern stands, as far as the store's default graph goes.
+#[derive(Clone, Copy)]
+enum Active {
+    /// Another graph.
+    Other,
+    /// A graph the evaluator may make the store's default graph.
+    Maybe,
+    /// The store's default graph.
+    Default,
+}
+
+/// What [`reach`] reads of a request beside its query.
+pub(crate) struct Dataset<'a> {
+    /// Whether the dataset's default graph holds the store's.
+    pub(crate) from_store: bool,
+    /// The named graphs `GRAPH` may read, where the dataset lists them; `None`: every one.
+    pub(crate) named: Option<&'a [nrese_rdf::NamedOrBlankNode]>,
+    /// Whether the store answers over canonical equality, which reads a graph by its class's
+    /// representative (`native::canonical`): another store's name for its default graph may
+    /// be one.
+    pub(crate) canonical: bool,
+}
+
+/// Where `query` reads data while the store's default graph is its active graph ([`Reach`]):
+/// a triple pattern or a path there, or `DESCRIBE`'s own read of the resources it describes
+/// in the dataset's default graph. It is active at the top where the dataset's default graph
+/// holds the store's, and under a `GRAPH` naming it by another store's name for it
+/// ([`nrese_sparql::compat`]), but under canonical equality, where every named `GRAPH` maybe
+/// names it, by its class's representative, and the alias maybe names another graph.
+/// Otherwise a named graph the dataset doesn't list reads nothing, and any other `GRAPH`
+/// makes another graph active. A variable ranges over the dataset's named graphs only (none
+/// where it lists none), which never hold the store's default graph
+/// (`GraphSelector::AnyNamed`), except where the evaluator puts an outer solution's value in
+/// its place (`native::substitute`): on
+/// `LATERAL`'s right and in `EXISTS` and `NOT EXISTS`, a value naming the store's default
+/// graph makes it active, so there the graph is maybe the store's. `SERVICE` maybe reads the
+/// active graph: the store's own vector search (`nrv:search`) does, another endpoint reads
+/// none of the store's graphs. Subqueries, `OPTIONAL`, `MINUS` and `UNION` read in
+/// the graph active where they stand. A run enters a `GRAPH` other than the alias only where
+/// the store holds a graph it names, which the query doesn't tell: the alias under one reads
+/// the store's default graph maybe, never surely. One walk, by recursion as deep as the parser
+/// built the query, ended once a read surely reaches it.
+pub(crate) fn reach(query: &Query, dataset: &Dataset<'_>) -> Reach {
+    let top = if dataset.from_store {
+        Active::Default
+    } else {
+        Active::Other
+    };
+    let mut reach = Reach::default();
+    if matches!(query, Query::Describe { .. }) {
+        read(top, &mut reach);
+    }
+    let at = At {
+        active: top,
+        substituted: false,
+        entered: false,
+    };
+    reach_at(Node::Pattern(pattern_of(query)), at, dataset, &mut reach);
+    reach
+}
+
+/// Where a node stands in [`reach`]'s walk: the graph active there, whether an outer
+/// solution's values are put in there, and whether it is under a `GRAPH` other than the alias.
+#[derive(Clone, Copy)]
+struct At {
+    active: Active,
+    substituted: bool,
+    entered: bool,
+}
+
+/// A data read where `active` is active.
+fn read(active: Active, reach: &mut Reach) {
+    match active {
+        Active::Other => {}
+        Active::Maybe => reach.maybe = true,
+        Active::Default => {
+            *reach = Reach {
+                surely: true,
+                maybe: true,
+            }
+        }
+    }
+}
+
+/// [`reach`] of `node`, standing `at`.
+fn reach_at(node: Node<'_>, at: At, dataset: &Dataset<'_>, reach: &mut Reach) {
+    use nrese_sparql_syntax::algebra::Expression;
+    if reach.surely {
+        return;
+    }
+    let substituted = At {
+        substituted: true,
+        ..at
+    };
+    // Every pattern and expression is named, none by a wildcard: one added to the algebra
+    // fails to compile here until its reading is decided, never counts as reading nothing.
+    let pattern = match node {
+        Node::Pattern(pattern) => pattern,
+        Node::Expression(Expression::Exists(pattern)) => {
+            reach_at(Node::Pattern(pattern), substituted, dataset, reach);
+            return;
+        }
+        // Terms and operators read no data; their operands are walked.
+        Node::Expression(
+            expression @ (Expression::NamedNode(_)
+            | Expression::Literal(_)
+            | Expression::Variable(_)
+            | Expression::Bound(_)
+            | Expression::Or(..)
+            | Expression::And(..)
+            | Expression::Equal(..)
+            | Expression::SameTerm(..)
+            | Expression::Greater(..)
+            | Expression::GreaterOrEqual(..)
+            | Expression::Less(..)
+            | Expression::LessOrEqual(..)
+            | Expression::In(..)
+            | Expression::Add(..)
+            | Expression::Subtract(..)
+            | Expression::Multiply(..)
+            | Expression::Divide(..)
+            | Expression::UnaryPlus(..)
+            | Expression::UnaryMinus(..)
+            | Expression::Not(..)
+            | Expression::If(..)
+            | Expression::Coalesce(..)
+            | Expression::FunctionCall(..)),
+        ) => {
+            expression.each_child(&mut |child| reach_at(child, at, dataset, reach));
+            return;
+        }
+    };
+    match pattern {
+        GraphPattern::Bgp { patterns } => {
+            if !patterns.is_empty() {
+                read(at.active, reach);
+            }
+        }
+        GraphPattern::Path { .. } => read(at.active, reach),
+        // Constants only.
+        GraphPattern::Values { .. } => {}
+        // The store's own endpoint (`nrv:search`) reads the active graph, another endpoint none
+        // of the store's graphs: maybe a read there, never surely.
+        GraphPattern::Service { .. } => {
+            if !matches!(at.active, Active::Other) {
+                reach.maybe = true;
+            }
+        }
+        GraphPattern::Graph { name, inner, .. } => {
+            let alias = matches!(name, NamedNodePattern::NamedNode(n)
+                if nrese_sparql::compat::names_default_graph(n.as_str()));
+            let active = match name {
+                // The alias too: its class's representative may be another graph.
+                NamedNodePattern::NamedNode(_) if dataset.canonical => Active::Maybe,
+                // Under a graph the run may never enter.
+                NamedNodePattern::NamedNode(_) if alias && at.entered => Active::Maybe,
+                NamedNodePattern::NamedNode(_) if alias => Active::Default,
+                NamedNodePattern::NamedNode(n) if !lists(dataset, n.as_str()) => return,
+                NamedNodePattern::Variable(_) if at.substituted => Active::Maybe,
+                // Over no named graph it enters nothing.
+                NamedNodePattern::Variable(_) if dataset.named.is_some_and(<[_]>::is_empty) => {
+                    return;
+                }
+                _ => Active::Other,
+            };
+            let entered = at.entered || !alias;
+            let at = At {
+                active,
+                entered,
+                ..at
+            };
+            reach_at(Node::Pattern(inner), at, dataset, reach);
+        }
+        GraphPattern::Lateral { left, right } => {
+            reach_at(Node::Pattern(left), at, dataset, reach);
+            reach_at(Node::Pattern(right), substituted, dataset, reach);
+        }
+        // They read in the graph active where they stand, through their children.
+        GraphPattern::Join { .. }
+        | GraphPattern::LeftJoin { .. }
+        | GraphPattern::Filter { .. }
+        | GraphPattern::Union { .. }
+        | GraphPattern::Extend { .. }
+        | GraphPattern::Minus { .. }
+        | GraphPattern::OrderBy { .. }
+        | GraphPattern::Project { .. }
+        | GraphPattern::Distinct { .. }
+        | GraphPattern::Reduced { .. }
+        | GraphPattern::Slice { .. }
+        | GraphPattern::Group { .. } => {
+            pattern.each_child(&mut |child| reach_at(child, at, dataset, reach));
+        }
+    }
+}
+
+/// Whether `GRAPH <iri>` may read a graph of `dataset`: every named graph where it lists none.
+fn lists(dataset: &Dataset<'_>, iri: &str) -> bool {
+    dataset.named.is_none_or(|named| {
+        named
+            .iter()
+            .any(|g| matches!(g, nrese_rdf::NamedOrBlankNode::NamedNode(g) if g.as_str() == iri))
+    })
+}
+
 /// The first value `query` matches against the data by its spelling, where it may be a
 /// typed literal: a literal that is no string (simple or language-tagged) at a pattern's or
 /// a path's end; or a variable at such an end, anywhere in the query, that `VALUES` binds to
@@ -424,21 +636,21 @@ pub(super) fn typed_constant(query: &Query) -> Option<String> {
     })
 }
 
-/// The data values `query` compares by term: each variable (or blank node, which a path's
-/// sequence makes) at the object end of two or more patterns or paths (or at the start of a
-/// path that can match zero steps), or of one and bound by `VALUES` or `BIND` (a join), or
+/// The data values `query` compares by term: each variable or blank node shared across
+/// pattern positions, or used once and bound by `VALUES` or `BIND` (a join), or
 /// at one that a `DISTINCT` or `REDUCED` returns by its own projection, `GROUP BY` groups or
 /// a `DISTINCT` aggregate reads (or an alias `(?n AS ?m)` of one under `DISTINCT` or `GROUP
-/// BY`, which the walk meets first); the nodes inside and at the start of a path with a
-/// reversed step; and each string constant at an object end (a stored `"Rex"^^xsd:token` is
+/// BY`, which the walk meets first); nodes read through a reversed or zero-step path;
+/// and each string constant at an object end (a stored `"Rex"^^xsd:token` is
 /// `"Rex"` to OWL 2). What it is, and the predicates it is read through: a pattern's, or a
 /// path's own (`None`, any: a variable predicate, a negated set, or a path that can match
 /// zero steps, whose ends are every term of the graph). The store compares terms, the regime
-/// values; whether a value read there has another spelling is the data's ([`certify`] asks
-/// the snapshot read, so a variable's IRIs-only ends, `rdf:type`'s too, mark nothing). One
-/// walk, once per query ([`Reads`]). Every operator and term form is named in its matches,
-/// so a new one doesn't compile until it is said whether it compares terms.
-pub(super) fn compared_values(query: &Query) -> Vec<(String, Vec<Option<String>>)> {
+/// values. Every compared end counts for equality and restricted reads. Only ends
+/// that can hold a stored literal carry predicates. A FILTER that compares values
+/// does so by value and adds no spelling comparison. One walk per query ([`Reads`]).
+pub(super) type SpellingComparisons = Vec<(String, Vec<Option<String>>)>;
+
+pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
     use nrese_sparql_syntax::algebra::{AggregateExpression::*, Expression};
     let (mut ends, mut grouped, mut bound) =
         (HashMap::<_, Vec<_>>::new(), HashSet::new(), HashSet::new());
@@ -448,16 +660,22 @@ pub(super) fn compared_values(query: &Query) -> Vec<(String, Vec<Option<String>>
         let mut end = |t: &TermPattern, p: Vec<Option<String>>| match t {
             TermPattern::Variable(v) => ends.entry(v.as_str().to_owned()).or_default().push(p),
             TermPattern::BlankNode(b) => ends.entry(b.to_string()).or_default().push(p),
-            TermPattern::Literal(l) if l.is_plain() => marks.push((format!("the string {l}"), p)),
+            TermPattern::Literal(l) if l.is_plain() && !p.is_empty() => {
+                marks.push((format!("the string {l}"), p))
+            }
             // A name, a typed constant ([`typed_constant`]'s) or a quoted triple: no value
             // compared here.
             TermPattern::NamedNode(_) | TermPattern::Literal(_) | TermPattern::Triple(_) => {}
         };
         match node {
             Node::Pattern(GraphPattern::Bgp { patterns }) => {
-                patterns
-                    .iter()
-                    .for_each(|t| end(&t.object, vec![pattern_reads(t).0]));
+                for t in patterns {
+                    end(&t.subject, Vec::new());
+                    if let NamedNodePattern::Variable(v) = &t.predicate {
+                        end(&TermPattern::Variable(v.clone()), Vec::new());
+                    }
+                    end(&t.object, vec![pattern_reads(t).0]);
+                }
             }
             Node::Pattern(GraphPattern::Path {
                 subject,
@@ -467,16 +685,31 @@ pub(super) fn compared_values(query: &Query) -> Vec<(String, Vec<Option<String>>
                 let mut reads = Vec::new();
                 path_reads(path, &mut reads);
                 let mut through: Vec<_> = reads.into_iter().map(|(p, _)| p).collect();
-                if zero(path) {
+                let can_stop_at_start = path.can_match_zero();
+                let can_step_back = reversed(path);
+                if can_stop_at_start {
                     through = vec![None];
-                    end(subject, through.clone());
                 }
+                end(
+                    subject,
+                    if can_stop_at_start || can_step_back {
+                        through.clone()
+                    } else {
+                        Vec::new()
+                    },
+                );
                 end(object, through.clone());
-                if reversed(path) {
+                if can_stop_at_start {
+                    marks.push(("a path that can match zero steps".to_owned(), through));
+                } else if can_step_back {
                     let what = "a node inside or at the start of a path with a reversed step";
                     marks.push((what.to_owned(), through));
                 }
             }
+            Node::Pattern(GraphPattern::Graph {
+                name: NamedNodePattern::Variable(v),
+                ..
+            }) => end(&TermPattern::Variable(v.clone()), Vec::new()),
             Node::Pattern(GraphPattern::Values { variables, .. }) => {
                 bound.extend(variables.iter().map(|v| v.as_str().to_owned()));
             }
@@ -514,7 +747,7 @@ pub(super) fn compared_values(query: &Query) -> Vec<(String, Vec<Option<String>>
                     }
                 }
             }
-            // These compare terms only at the ends recorded above (a join, LATERAL, OPTIONAL,
+            // These compare terms at the ends recorded above (a join, LATERAL, OPTIONAL,
             // MINUS: on shared variables), by value (FILTER, `=`, IN, a left join's condition,
             // ORDER BY; `sameTerm` by term, as it means to), or not at all (UNION, GRAPH, a
             // projection, which DISTINCT reads above, a slice; SERVICE's are the remote's).
@@ -553,20 +786,6 @@ pub(super) fn compared_values(query: &Query) -> Vec<(String, Vec<Option<String>>
     compared.extend(marks);
     compared.sort();
     compared
-}
-
-/// Whether `path` can match zero steps (`*`, `?`, a sequence of such, an alternative with
-/// one): it then pairs every term of the graph with itself, data values included, whatever
-/// its predicates hold.
-fn zero(path: &PropertyPathExpression) -> bool {
-    use PropertyPathExpression as P;
-    match path {
-        P::ZeroOrMore(_) | P::ZeroOrOne(_) => true,
-        P::NamedNode(_) | P::NegatedPropertySet(_) => false,
-        P::Reverse(p) | P::OneOrMore(p) => zero(p),
-        P::Sequence(paths) => paths.iter().all(zero),
-        P::Alternative(paths) => paths.iter().any(zero),
-    }
 }
 
 /// Whether `path` has a reversed step (`^p`, `!(^p)`) anywhere, under `*`, `+`, `?`, `|` or
@@ -720,41 +939,64 @@ fn denied_read(
 /// name) may be entailed equal to another where the ontology allows one individual only
 /// (`owl:Thing ⊑ {:a}`), though neither bound says so. On the RL route no upper bound is
 /// built: denied there (that an OWL 2 RL ontology can't force one individual isn't argued).
-pub(super) fn untyped_same_as(query: &Query, view: &View) -> Option<String> {
-    let upper = view.upper.as_ref().filter(|_| !view.rules);
-    let untyped = |n: &str| {
-        !upper.is_some_and(|u| {
-            let id = |iri: &str| u.lookup(NamedNodeRef::new_unchecked(iri).into());
-            let (Some(s), Some(p), Some(o)) = (id(n), id(RDF_TYPE), id(OWL_THING)) else {
-                return false;
-            };
-            let typed = nrese_engine::QuadPattern {
-                subject: Some(s),
-                predicate: Some(p),
-                object: Some(o),
-                graph: nrese_engine::GraphSelector::Any,
-            };
-            u.exists_in(ReadModel::Materialised, &typed)
-        })
+pub(super) fn untyped_same_as(
+    query: &Query,
+    view: &View,
+    deadline: Option<std::time::Instant>,
+    cancellation: &CancellationToken,
+) -> StoreResult<Result<Option<String>, &'static str>> {
+    let has_upper = view.has_upper() && !view.rules;
+    let id = |iri: &str| view.lower.lookup(NamedNodeRef::new_unchecked(iri).into());
+    let stop = || cancellation.is_cancelled();
+    let untyped = |n: &str| -> StoreResult<Result<bool, &'static str>> {
+        if !has_upper {
+            return Ok(Ok(true));
+        }
+        let (Some(s), Some(p), Some(o)) = (id(n), id(RDF_TYPE), id(OWL_THING)) else {
+            return Ok(Ok(true));
+        };
+        match view
+            .upper_exists_until(Some(s), p, Some(o), deadline, Some(&stop))
+            .expect("has_upper")
+        {
+            Ok(exists) => Ok(Ok(!exists)),
+            Err(err) => Ok(Err(super::upper_error(err, cancellation)?)),
+        }
     };
-    let mut found = None;
+    let mut found: StoreResult<Result<Option<String>, &'static str>> = Ok(Ok(None));
     pattern_of(query).find(&mut |node| {
         if let Node::Pattern(GraphPattern::Bgp { patterns }) = node {
-            found = patterns
-                .iter()
-                .find_map(|t| match (&t.subject, &t.predicate, &t.object) {
-                    (
-                        TermPattern::NamedNode(a),
-                        NamedNodePattern::NamedNode(p),
-                        TermPattern::NamedNode(b),
-                    ) if p.as_str() == OWL_SAME_AS => [a.as_str(), b.as_str()]
-                        .into_iter()
-                        .find(|n| untyped(n))
-                        .map(|n| format!("<{OWL_SAME_AS}> of <{n}>, which no upper bound types")),
-                    _ => None,
-                });
+            for t in patterns {
+                if let (
+                    TermPattern::NamedNode(a),
+                    NamedNodePattern::NamedNode(p),
+                    TermPattern::NamedNode(b),
+                ) = (&t.subject, &t.predicate, &t.object)
+                    && p.as_str() == OWL_SAME_AS
+                {
+                    for n in [a.as_str(), b.as_str()] {
+                        match untyped(n) {
+                            Ok(Ok(true)) => {
+                                found = Ok(Ok(Some(format!(
+                                    "<{OWL_SAME_AS}> of <{n}>, which no upper bound types"
+                                ))));
+                                return true;
+                            }
+                            Ok(Ok(false)) => {}
+                            Ok(Err(why)) => {
+                                found = Ok(Err(why));
+                                return true;
+                            }
+                            Err(err) => {
+                                found = Err(err);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        found.is_some()
+        false
     });
     found
 }
@@ -766,39 +1008,98 @@ pub(super) fn untyped_same_as(query: &Query, view: &View) -> Option<String> {
 /// a name U1 doesn't type as `owl:Thing` (a class or property name, or one the data hasn't;
 /// U1 so types every individual it reasons about, as [`untyped_same_as`] reads it). With it,
 /// whether an atom does so at a name: then a row of the answer variables can't pose it.
-pub(super) fn every_name(q: &Analysis, view: &View) -> Option<(String, bool)> {
-    let upper = view.upper.as_ref()?;
-    let id = |iri: &str| upper.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let domain = id(&nrese_dl::internal::u1("domain"))?;
-    let any = |s, p, o| {
-        let mut pattern = QuadPattern::all();
-        (pattern.subject, pattern.predicate, pattern.object) = (s, Some(p), o);
-        upper.exists_in(ReadModel::Materialised, &pattern)
+pub(super) fn every_name(
+    q: &Analysis,
+    view: &View,
+    deadline: Option<std::time::Instant>,
+    cancellation: &CancellationToken,
+) -> StoreResult<Result<Option<(String, bool)>, &'static str>> {
+    if !view.has_upper() {
+        return Ok(Ok(None));
+    }
+    let id = |iri: &str| view.lower.lookup(NamedNodeRef::new_unchecked(iri).into());
+    let Some(domain) = id(&nrese_dl::internal::u1("domain")) else {
+        return Ok(Ok(None));
     };
-    let typed = |n: &str| match (id(n), id(RDF_TYPE), id(OWL_THING)) {
-        (Some(s), Some(p), Some(o)) => any(Some(s), p, Some(o)),
-        _ => false,
+    let stop = || cancellation.is_cancelled();
+    let any = |s, p, o| -> StoreResult<Result<bool, &'static str>> {
+        match view
+            .upper_exists_until(s, p, o, deadline, Some(&stop))
+            .expect("has_upper")
+        {
+            Ok(exists) => Ok(Ok(exists)),
+            Err(err) => Ok(Err(super::upper_error(err, cancellation)?)),
+        }
+    };
+    let typed = |n: &str| -> StoreResult<Result<bool, &'static str>> {
+        match (id(n), id(RDF_TYPE), id(OWL_THING)) {
+            (Some(s), Some(p), Some(o)) => any(Some(s), p, Some(o)),
+            _ => Ok(Ok(false)),
+        }
     };
     // An open end: `Some(true)` at a name, or at a variable that reaches the answer only
     // through an expression (one row of the answer variables can't pose either).
-    let open = |end: &End, fact: bool| match end {
-        End::Var(v) if fact && q.answers.as_ref().is_some_and(|a| a.contains(v)) => Some(false),
-        End::Var(v) => (fact && q.reaching.contains(v)).then_some(true),
-        End::Term(Some(n)) => (fact && !typed(n)).then_some(true),
-        End::Step => fact.then_some(true),
-        End::Term(None) | End::Hidden => None,
+    let open = |end: &End, fact: bool| -> StoreResult<Result<Option<bool>, &'static str>> {
+        Ok(Ok(match end {
+            End::Var(v) if fact && q.answers.as_ref().is_some_and(|a| a.contains(v)) => Some(false),
+            End::Var(v) => (fact && q.reaching.contains(v)).then_some(true),
+            End::Term(Some(n)) => match fact {
+                false => None,
+                true => match typed(n)? {
+                    Ok(typed) => (!typed).then_some(true),
+                    Err(why) => return Ok(Err(why)),
+                },
+            },
+            End::Step => fact.then_some(true),
+            End::Term(None) | End::Hidden => None,
+        }))
     };
-    let fired = q.atoms.iter().filter_map(|atom| {
-        let (predicate, class) = (atom.predicate.as_deref()?, atom.class.as_deref());
-        let p = id(predicate)?;
+    let mut found: Option<(&str, bool)> = None;
+    for atom in &q.atoms {
+        let Some(predicate) = atom.predicate.as_deref() else {
+            continue;
+        };
+        let class = atom.class.as_deref();
+        let Some(p) = id(predicate) else {
+            continue;
+        };
         // A class the store has no id for has no fact.
-        let c = class.map(|class| id(class).ok_or(())).transpose().ok()?;
-        let subject = open(&atom.ends[0], any(Some(domain), p, c));
-        let object = open(&atom.ends[1], class.is_none() && any(None, p, Some(domain)));
-        Some((class.unwrap_or(predicate), subject.max(object)?))
-    });
-    let (what, named) = fired.reduce(|(what, a), (_, b)| (what, a || b))?;
-    Some((what.to_owned(), named))
+        let c = match class {
+            Some(class) => match id(class) {
+                Some(id) => Some(id),
+                None => continue,
+            },
+            None => None,
+        };
+        let subject_fact = match any(Some(domain), p, c)? {
+            Ok(fact) => fact,
+            Err(why) => return Ok(Err(why)),
+        };
+        let subject = match open(&atom.ends[0], subject_fact)? {
+            Ok(subject) => subject,
+            Err(why) => return Ok(Err(why)),
+        };
+        let object_fact = match class.is_none() {
+            false => false,
+            true => match any(None, p, Some(domain))? {
+                Ok(fact) => fact,
+                Err(why) => return Ok(Err(why)),
+            },
+        };
+        let object = match open(&atom.ends[1], object_fact)? {
+            Ok(object) => object,
+            Err(why) => return Ok(Err(why)),
+        };
+        let Some(named) = subject.max(object) else {
+            continue;
+        };
+        let what = class.unwrap_or(predicate);
+        found = Some(match found {
+            None => (what, named),
+            Some((first, prev)) => (first, prev || named),
+        });
+    }
+    Ok(Ok(found.map(|(what, named)| (what.to_owned(), named))))
 }
 
 /// Whether `pattern`, under its projection, is ordered: then a slice of it keeps the
@@ -839,7 +1140,13 @@ pub(super) fn closed(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> b
         return true;
     }
     // U1 that doesn't cover every axiom bounds nothing: its gap may miss predicates.
-    if view.upper.is_none() || view.unavailable.is_some() {
+    view.unavailable.is_none() && no_gap(analysis, view, snapshot)
+}
+
+/// Whether U1 has no fact beyond L on what `analysis` reads: no candidate, whether or not U1
+/// bounds the answers ([`closed`] says where it does).
+pub(super) fn no_gap(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> bool {
+    if !view.has_upper() {
         return false;
     }
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
@@ -864,7 +1171,13 @@ pub(super) fn closed(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> b
 /// ones (U1 contains them all where the data is consistent). The predicates are open,
 /// but only through individuals no answer names (LUBM's existentials).
 pub(super) fn closed_for_answers(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> bool {
-    if view.upper.is_none() || view.unavailable.is_some() || analysis.not_monotone.is_some() {
+    view.unavailable.is_none() && no_named_gap(analysis, view, snapshot)
+}
+
+/// Whether every answer over U1 that L lacks has a Skolem constant in it: no candidate,
+/// whether or not U1 bounds the answers ([`closed_for_answers`] says where it does).
+pub(super) fn no_named_gap(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> bool {
+    if !view.has_upper() || analysis.not_monotone.is_some() {
         return false;
     }
     let Some(answers) = &analysis.answers else {
@@ -913,10 +1226,21 @@ pub(super) fn check_closed_for_answers(
     cancellation: &CancellationToken,
     memory: &nrese_exec::Envelope,
 ) -> StoreResult<Answers> {
-    let upper = view.upper.as_ref().expect("closed_for_answers needs U1");
     use crate::query_executor::evaluate_bound;
     let lower = evaluate_bound(&view.lower, prepared, settings, cancellation, memory)?;
-    let upper = evaluate_bound(upper, prepared, settings, cancellation, memory)?;
+    let stop = || cancellation.is_cancelled();
+    let upper = match view
+        .upper_snapshot_until(prepared.deadline(), Some(&stop))
+        .expect("closed_for_answers needs U1")
+    {
+        Ok(upper) => upper,
+        Err(super::super::bounds::UpperError::Left) => {
+            cancellation.check()?;
+            return Ok(lower);
+        }
+        Err(_) => return Ok(lower),
+    };
+    let upper = evaluate_bound(&*upper, prepared, settings, cancellation, memory)?;
     match (&lower, &upper) {
         (Answers::Boolean(l), Answers::Boolean(u)) => {
             assert_eq!(l, u, "skolem-only-gap: {}", prepared.text());
@@ -935,3 +1259,7 @@ pub(super) fn check_closed_for_answers(
     }
     Ok(lower)
 }
+
+#[cfg(test)]
+#[path = "analysis_reach_tests.rs"]
+mod reach_tests;

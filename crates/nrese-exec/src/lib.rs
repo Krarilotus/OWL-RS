@@ -15,13 +15,18 @@
 //!   reservations and vectors charged before they grow
 //! - [`cell`]: a value built once per key while those who need it wait (helping with its
 //!   slices), never a Rayon worker waiting on parallel work it may hold
+//! - [`terminal`]: one operation's end, recorded once: the first end wins, and a guard
+//!   dropped before any end (a panic, a cancelled task) records its fallback
 //! - `measure` (tests, and the `measure` feature): holds what an operation allocates
 //!   against what it reserved
 //! - [`memory`]: the process's memory, and a watch for limits on long operations
 //! - [`region`]: growable arrays in pages of their own, charged before they grow
 //! - [`heap`]: heap profiles by phase, for memory guards and profiles
+//! - [`held`]: plain values held with their charge, and their growth charged first
 //! - [`stop`]: stopping long work at bounded checkpoints ([`StopSource`], [`Ticker`])
 //! - [`narrow`]: narrow representations, refused typed at their exact limit
+//! - [`parts`]: the parts of a parallel operator that charge the query's budget, refused
+//!   only where they are refused run one at a time
 //! - [`slices`]: parallel work under a lock that pool jobs may wait for, on threads of no
 //!   pool that the caller joins
 //! - [`sort`]: sorting and deduplicating id keys by radix over their significant bits
@@ -41,17 +46,22 @@ pub mod classes;
 pub mod graph;
 pub mod group;
 pub mod heap;
+pub mod held;
 pub mod join;
+#[cfg(any(test, feature = "lifecycle-explorer"))]
+pub mod lifecycle_explorer;
 #[cfg(any(test, feature = "measure"))]
 pub mod measure;
 pub mod memory;
 pub mod narrow;
+pub mod parts;
 pub mod region;
 pub mod search;
 pub mod slices;
 pub mod sort;
 pub mod stop;
 pub mod table;
+pub mod terminal;
 pub mod workers;
 
 pub use budget::{
@@ -59,6 +69,7 @@ pub use budget::{
     Reservation, Room, RowsPast, Share, SharedBudget, limit_text,
 };
 pub use charged_map::ChargedMap;
+pub use held::{Held, Meter, Unmetered};
 
 /// The unit tests' allocator: the system's, counting what measured operations hold.
 #[cfg(test)]
@@ -66,6 +77,7 @@ pub use charged_map::ChargedMap;
 static MEASURED: measure::Measured<std::alloc::System> = measure::Measured(std::alloc::System);
 pub use join::RowLimit;
 pub use narrow::RepresentationLimit;
+pub use parts::{Finish, NEVER_CANCELLED, PartRun, PartStop, Parts};
 pub use region::{BoundTooLarge, Pages, Region, Settled};
 pub use stop::{POLL_UNITS, Stop, StopCheck, StopSource, Ticker};
 pub use table::IdTable;

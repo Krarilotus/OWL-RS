@@ -1,0 +1,117 @@
+//! Spec (reasoning-semantics.md, budgets; the DL resource contract's charges): a DL task
+//! stopped at any stage answers `gave-up` (the store's `unknown`), never a wrong label;
+//! what it charged is all released when it returns; and its charge never passes the
+//! envelope. Each stage is forced by an envelope sized from the stages' own charges.
+
+use nrese_exec::Envelope;
+use nrese_owl::{Axiom, ClassExpr, ExprId, ObjProp, Ontology, Options, normalise_with};
+
+use super::program::Program;
+use super::{Answer, Config, consistency};
+
+/// `C ⊑ ∃p.C`, `C ⊑ A ⊔ B`, and 50 members of `C`: consistent, with a search.
+fn ontology() -> Ontology {
+    let mut o = Ontology::default();
+    let class = |o: &mut Ontology, e| ExprId(o.classes.intern(e));
+    let c = class(&mut o, ClassExpr::Class(1));
+    let a = class(&mut o, ClassExpr::Class(2));
+    let b = class(&mut o, ClassExpr::Class(3));
+    let some = class(&mut o, ClassExpr::Some(ObjProp::Named(10), c));
+    let either = class(&mut o, ClassExpr::Or(vec![a, b]));
+    o.axioms.push(Axiom::SubClassOf(c, some));
+    o.axioms.push(Axiom::SubClassOf(c, either));
+    o.axioms
+        .extend((1_000..1_050).map(|i| Axiom::ClassAssertion(c, i)));
+    o.sources.resize_with(o.axioms.len(), Vec::new);
+    o
+}
+
+fn config(memory: &Envelope) -> Config {
+    Config {
+        memory: Some(memory.clone()),
+        keep_model: true,
+        portfolio: false,
+        ..Config::default()
+    }
+}
+
+/// What each stage charges once it exists: the clauses and the program.
+struct Stages {
+    clauses: usize,
+    program: usize,
+}
+
+fn stages(o: &Ontology, config: &Config) -> Stages {
+    let options = Options {
+        expand_at_most_up_to: config.expand_at_most_up_to,
+        lazy_definitions: false,
+        complements: false,
+        exact_provenance: false,
+        max_clause_variables: super::MAX_CLAUSE_VARIABLES,
+    };
+    let normalised = normalise_with(o, options);
+    let poll = &mut nrese_owl::Poll::unstopped();
+    let program = Program::compile_within(o, &normalised, poll).expect("never stops");
+    Stages {
+        clauses: crate::memory::normalised_bytes(&normalised),
+        program: program.bytes(),
+    }
+}
+
+/// `o` decided within an envelope of `limit` bytes (`config` changed by `with`): its
+/// answer, the envelope's peak, and what is still charged after it returns.
+fn run(o: &Ontology, limit: usize, with: impl FnOnce(&mut Config)) -> (Answer, usize, usize) {
+    let envelope = Envelope::exact(Some(limit), None);
+    let mut config = config(&envelope);
+    with(&mut config);
+    let outcome = consistency(o, &config);
+    (outcome.answer, envelope.peak(), envelope.used())
+}
+
+fn assert_stopped(stage: &str, answer: &Answer, limit: usize, peak: usize, after: usize) {
+    assert!(matches!(answer, Answer::GaveUp(_)), "{stage}: {answer:?}");
+    assert_eq!(after, 0, "{stage}: charge left after the run");
+    assert!(
+        peak <= limit,
+        "{stage}: peak {peak} past the envelope's {limit}"
+    );
+}
+
+#[test]
+fn a_run_stopped_at_any_stage_gives_up_and_releases_its_charge() {
+    let o = ontology();
+    let unbounded = Envelope::exact(Some(usize::MAX >> 2), None);
+    let s = stages(&o, &config(&unbounded));
+    let (answer, _, after) = run(&o, usize::MAX >> 2, |_| ());
+    assert_eq!(answer, Answer::Consistent, "the run decides with room");
+    assert_eq!(after, 0, "charge left after a decided run");
+
+    // Normalisation: the clauses don't fit.
+    let limit = s.clauses / 2;
+    let (answer, peak, after) = run(&o, limit, |_| ());
+    assert_stopped("normalisation", &answer, limit, peak, after);
+
+    // Compilation: the clauses fit, the program doesn't.
+    let limit = s.clauses + s.program / 2;
+    let (answer, peak, after) = run(&o, limit, |_| ());
+    assert_stopped("compilation", &answer, limit, peak, after);
+    assert!(
+        peak >= s.clauses,
+        "compilation: stopped before the clauses were made"
+    );
+
+    // Growth: the program fits, the engine's first memory check doesn't.
+    let limit = s.clauses + s.program;
+    let (answer, peak, after) = run(&o, limit, |_| ());
+    assert_stopped("growth", &answer, limit, peak, after);
+    assert!(
+        peak >= s.clauses + s.program,
+        "growth: stopped before the program was made"
+    );
+
+    // Solving: everything fits; the search stops at its node bound.
+    let limit = usize::MAX >> 2;
+    let (answer, peak, after) = run(&o, limit, |c| c.max_nodes = Some(60));
+    assert_stopped("solving", &answer, limit, peak, after);
+    assert!(peak > s.clauses + s.program, "solving: {peak}");
+}

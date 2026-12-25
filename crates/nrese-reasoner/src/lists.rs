@@ -6,21 +6,27 @@
 //! n becomes one n-atom rule, and an intersection one rule per direction. That removes
 //! the `rdf:first`/`rdf:rest` helper rules that generic rulesets need.
 //!
-//! Lists are read from the facts: every node needs an `rdf:first` and an `rdf:rest`, and
-//! the list must end at `rdf:nil` without cycles. Several `rdf:first`s (from equality)
-//! give several member sequences, each instantiated. Malformed lists produce a diagnostic
-//! and no rules; they're never silently truncated.
+//! Every walk to `rdf:nil` supplies one `rdf:first` and one `rdf:rest` per cell.
+//! The reader grounds short walks directly and uses fixed-arity rules per cell
+//! where the walks are too large or cyclic. A head with no walk is diagnosed.
 //!
 //! Lists of any length are instantiated. The pairwise axioms (`owl:AllDifferent`,
 //! `owl:AllDisjointClasses`, `owl:AllDisjointProperties`) would need a rule per pair, so
 //! their lists longer than [`PAIRWISE_MEMBERS`] become one rule per kind of axiom whose
-//! [`Guard::SameList`] asks an index of the members which lists they share: linear in the
-//! members however many there are. The only length limit left is the rule format's: a
-//! property chain over more than [`MAX_RULE_MEMBERS`] properties, or a key over more than
-//! [`MAX_KEY_MEMBERS`], can't be one rule (variables and atoms are numbered by `u8`) and is
-//! diagnosed.
+//! [`Guard::SameList`] asks an index which members share a walk. The index stores
+//! linear walks by member and other graphs by reachability between positions.
+//! The rule encoder's bounds select a form;
+//! they leave no accepting walk unread.
+//! In Direct Semantics mode, lists supplied only by rule conclusions keep every pair.
 
-use super::ir::{Atom, Guard, Head, OWL, RDF, Rule, Term, Vocabulary};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use super::ir::{Atom, Guard, Head, ListPairs, OWL, RDF, Rule, Term, Vocabulary};
+use super::representatives::EqualityClasses;
+
+mod per_cell;
+pub(crate) use per_cell::{Predicates, TableKind, internal, table_kind};
 
 /// Read access to facts for instantiation.
 pub trait Facts {
@@ -28,39 +34,14 @@ pub trait Facts {
     fn objects(&self, subject: u64, predicate: u64) -> Vec<u64>;
     /// `(subject, object)` pairs of `(?, predicate, ?)`.
     fn pairs(&self, predicate: u64) -> Vec<(u64, u64)>;
-    /// The same cells with no two names merged, where these facts merge equal names
-    /// ([`instantiate_written`]: a list whose merged cells are past the cap too).
-    fn unmerged(&self) -> Option<&dyn Unmerged> {
-        None
-    }
-}
 
-/// List cells as asserted, each node its own ([`Facts::unmerged`]).
-pub trait Unmerged {
-    /// The objects of `(node, predicate, ?)` as asserted, unrenamed.
-    fn cells(&self, node: u64, predicate: u64) -> Vec<u64>;
-    /// The names equal to `x`, `x` among them, if `x` is the same as another name.
-    fn equal(&self, x: u64) -> Option<&[u64]>;
-    /// The name the closure gives `x`.
-    fn named(&self, x: u64) -> u64;
-    /// Whether the run has stopped: then nothing more is read.
-    fn stopped(&self) -> bool;
-}
-
-/// [`Unmerged`] cells read as [`Facts`] for a walk.
-struct Cells<'a>(&'a dyn Unmerged);
-
-impl Facts for Cells<'_> {
-    fn objects(&self, node: u64, predicate: u64) -> Vec<u64> {
-        self.0.cells(node, predicate)
-    }
-
-    fn pairs(&self, _: u64) -> Vec<(u64, u64)> {
-        Vec::new()
+    fn stopped(&self) -> bool {
+        false
     }
 }
 
 /// The vocabulary ids the list rules use.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ListVocabulary {
     rdf_type: u64,
     first: u64,
@@ -80,6 +61,7 @@ pub struct ListVocabulary {
     all_different: u64,
     /// The blank nodes' ids, when keys bind named individuals only.
     named_keys: Option<(u64, u64)>,
+    canonical_disjoints: bool,
 }
 
 impl ListVocabulary {
@@ -87,6 +69,15 @@ impl ListVocabulary {
     pub fn named_keys(mut self, blank_nodes: Option<(u64, u64)>) -> Self {
         self.named_keys = blank_nodes;
         self
+    }
+
+    pub(crate) fn canonical_disjoints(mut self, canonical: bool) -> Self {
+        self.canonical_disjoints = canonical;
+        self
+    }
+
+    pub(crate) fn uses_written_disjoints(&self) -> bool {
+        self.canonical_disjoints
     }
 
     pub fn new(vocabulary: &mut impl Vocabulary) -> Self {
@@ -111,6 +102,7 @@ impl ListVocabulary {
             all_disjoint_properties: vocabulary.iri(&format!("{OWL}AllDisjointProperties")),
             all_different: vocabulary.iri(&format!("{OWL}AllDifferent")),
             named_keys: None,
+            canonical_disjoints: false,
         }
     }
 
@@ -119,8 +111,32 @@ impl ListVocabulary {
         self.nil
     }
 
-    /// Whether `fact` is list structure or a list axiom: the facts [`instantiate`] reads.
-    pub fn is_list_fact(&self, [_, p, o]: [u64; 3]) -> bool {
+    /// The vocabulary as named by a fact source that has renamed equal terms.
+    pub(crate) fn projected(&self, named: impl Fn(u64) -> u64) -> Option<Self> {
+        let vocabulary = Self {
+            rdf_type: named(self.rdf_type),
+            first: named(self.first),
+            rest: named(self.rest),
+            nil: named(self.nil),
+            same_as: named(self.same_as),
+            sub_class_of: named(self.sub_class_of),
+            property_chain_axiom: named(self.property_chain_axiom),
+            has_key: named(self.has_key),
+            intersection_of: named(self.intersection_of),
+            union_of: named(self.union_of),
+            one_of: named(self.one_of),
+            members: named(self.members),
+            distinct_members: named(self.distinct_members),
+            all_disjoint_classes: named(self.all_disjoint_classes),
+            all_disjoint_properties: named(self.all_disjoint_properties),
+            all_different: named(self.all_different),
+            named_keys: self.named_keys,
+            canonical_disjoints: self.canonical_disjoints,
+        };
+        (vocabulary != *self).then_some(vocabulary)
+    }
+
+    pub(crate) fn is_list_predicate(&self, p: u64) -> bool {
         [
             self.first,
             self.rest,
@@ -133,6 +149,26 @@ impl ListVocabulary {
             self.distinct_members,
         ]
         .contains(&p)
+    }
+
+    pub(crate) fn reads_predicate(&self, p: u64) -> bool {
+        p == self.rdf_type || self.is_list_predicate(p)
+    }
+
+    pub(crate) fn may_derive(
+        &self,
+        [_, predicate, object]: [u64; 3],
+        exists: impl Fn([Option<u64>; 3]) -> bool,
+    ) -> bool {
+        (predicate == self.same_as && exists([None, Some(self.has_key), None]))
+            || (predicate == self.rdf_type
+                && exists([Some(object), Some(self.intersection_of), None]))
+            || exists([Some(predicate), Some(self.property_chain_axiom), None])
+    }
+
+    /// Whether `fact` is list structure or a list axiom: the facts [`instantiate`] reads.
+    pub fn is_list_fact(&self, [_, p, o]: [u64; 3]) -> bool {
+        self.is_list_predicate(p)
             || (p == self.rdf_type
                 && [
                     self.all_disjoint_classes,
@@ -142,113 +178,372 @@ impl ListVocabulary {
                 .contains(&o))
     }
 
-    /// Every member sequence of the list starting at `head`, or why it is malformed.
-    ///
-    /// Equality makes a node's `rdf:first` (or `rdf:rest`) ambiguous: `eq-rep-o` copies
-    /// `(node rdf:first a)` to every `b` with `a owl:sameAs b`. The rules' `LIST[…]`
-    /// pattern matches each resulting path, so every path is a variant, up to
-    /// [`MAX_VARIANTS`]. A node without `rdf:first` or `rdf:rest`, or a cycle, is malformed.
-    /// Each variant comes with the `rdf:first`/`rdf:rest` facts of its path.
-    fn list(&self, facts: &(impl Facts + ?Sized), head: u64) -> Result<Vec<Variant>, ListProblem> {
-        let mut variants = Vec::new();
-        let mut path = Vec::new();
-        let mut nodes = Vec::new();
-        let mut used = Vec::new();
-        self.walk(facts, head, &mut nodes, &mut path, &mut used, &mut variants)?;
-        Ok(variants)
+    fn nil_is_cell(&self, facts: &dyn Facts) -> bool {
+        !facts.objects(self.nil, self.first).is_empty()
+            && !facts.objects(self.nil, self.rest).is_empty()
     }
 
-    /// The member sequences of the list of the axiom `(subject predicate head)` over
-    /// `unmerged`: walked from the heads the axiom was asserted with, or, where none of them
-    /// starts a list, from each name equal to `head`; its members named as the closure names
-    /// them; past [`MAX_VARIANTS`] distinct ones, none.
-    fn unmerged_list(
+    pub(crate) fn leaves_out(&self, facts: &impl Facts) -> bool {
+        let nil_is_cell = std::cell::OnceCell::new();
+        [
+            self.property_chain_axiom,
+            self.has_key,
+            self.intersection_of,
+            self.union_of,
+            self.one_of,
+            self.members,
+            self.distinct_members,
+        ]
+        .into_iter()
+        .any(|p| {
+            facts.pairs(p).into_iter().any(|(_, head)| {
+                let nil_is_cell = *nil_is_cell.get_or_init(|| self.nil_is_cell(facts));
+                if !nil_is_cell && let Some(linear) = self.linear_list(facts, head) {
+                    return linear.is_err();
+                }
+                self.accepting_cells(facts, head).is_err()
+            })
+        })
+    }
+
+    /// Walks of the enumerated form, or the accepting cells of the other form.
+    fn list(
         &self,
-        unmerged: &dyn Unmerged,
-        [subject, predicate, head]: [u64; 3],
-    ) -> Result<Vec<Variant>, ListProblem> {
-        let (one, other) = ([subject], [head]);
-        let subjects = unmerged.equal(subject).unwrap_or(&one);
-        let asserted: Vec<u64> = subjects
-            .iter()
-            .flat_map(|&s| unmerged.cells(s, predicate))
-            .collect();
-        let variants = self.walks(unmerged, &asserted)?;
-        match variants.is_empty() {
-            true => self.walks(unmerged, unmerged.equal(head).unwrap_or(&other)),
-            false => Ok(variants),
+        facts: &dyn Facts,
+        head: u64,
+        nil_is_cell: bool,
+        kind: ListKind,
+    ) -> Result<List, ListProblem> {
+        if !nil_is_cell && let Some(linear) = self.linear_list(facts, head) {
+            let walks = linear?;
+            if kind.fits(&walks, self.same_as) {
+                return Ok(List::Walks(walks, None));
+            }
+            return self.accepting_cells(facts, head).map(List::Cells);
         }
+        let cells = self.accepting_cells(facts, head)?;
+        if let Some((walks, cut)) = self.enumerate(facts, &cells, head, kind)
+            && kind.fits(&walks, self.same_as)
+        {
+            let extra_members = (cut && matches!(kind, ListKind::Intersection)).then_some(cells);
+            return Ok(List::Walks(walks, extra_members));
+        }
+        Ok(List::Cells(cells))
     }
 
-    /// The distinct member sequences of the lists from `starts` over `unmerged`, named as the
-    /// closure names them; past [`MAX_VARIANTS`], none. A start that is no list adds none.
-    fn walks(&self, unmerged: &dyn Unmerged, starts: &[u64]) -> Result<Vec<Variant>, ListProblem> {
-        let mut variants: Vec<Variant> = Vec::new();
-        for &start in starts {
-            if unmerged.stopped() {
-                return Ok(Vec::new());
+    /// The one walk when every cell has exactly one first and one rest. In this
+    /// case a broken cell or a repeated node also decides the whole reading.
+    fn linear_list(
+        &self,
+        facts: &dyn Facts,
+        head: u64,
+    ) -> Option<Result<Vec<Variant>, ListProblem>> {
+        let (mut members, mut used) = (Vec::new(), Vec::<[u64; 3]>::new());
+        let mut node = head;
+        while node != self.nil {
+            if facts.stopped() {
+                return Some(Err(ListProblem::Malformed { node }));
             }
-            for (members, used) in self.list(&Cells(unmerged), start).unwrap_or_default() {
-                let members: Vec<u64> = members.iter().map(|&m| unmerged.named(m)).collect();
-                if variants.iter().any(|(seen, _)| *seen == members) {
+            if used.iter().step_by(2).any(|t| t[0] == node) {
+                return Some(Err(ListProblem::Cycle { node }));
+            }
+            let firsts = facts.objects(node, self.first);
+            let rests = facts.objects(node, self.rest);
+            if firsts.is_empty() || rests.is_empty() {
+                return Some(Err(ListProblem::Malformed { node }));
+            }
+            let ([first], [rest]) = (firsts.as_slice(), rests.as_slice()) else {
+                return None;
+            };
+            members.push(*first);
+            used.extend([[node, self.first, *first], [node, self.rest, *rest]]);
+            node = *rest;
+        }
+        Some(Ok(vec![(members, used)]))
+    }
+
+    /// Read the graph reachable from this head, then follow its incoming edges
+    /// back from nil. A cell without a first cannot supply an incoming edge.
+    fn accepting_cells(
+        &self,
+        facts: &dyn Facts,
+        head: u64,
+    ) -> Result<HashMap<u64, Cell>, ListProblem> {
+        let mut cells = HashMap::new();
+        let mut incoming = HashMap::<u64, Vec<u64>>::new();
+        let mut pending = vec![head];
+        while let Some(node) = pending.pop() {
+            if facts.stopped() {
+                return Err(ListProblem::Malformed { node: head });
+            }
+            if cells.contains_key(&node) {
+                continue;
+            }
+            let firsts = facts.objects(node, self.first);
+            let rests = if firsts.is_empty() {
+                Vec::new()
+            } else {
+                facts.objects(node, self.rest)
+            };
+            for &rest in &rests {
+                incoming.entry(rest).or_default().push(node);
+                pending.push(rest);
+            }
+            cells.insert(node, Cell { firsts, rests });
+        }
+
+        let mut accepting = HashSet::from([self.nil]);
+        pending.push(self.nil);
+        while let Some(node) = pending.pop() {
+            if facts.stopped() {
+                return Err(ListProblem::Malformed { node: head });
+            }
+            for cell in incoming.remove(&node).into_iter().flatten() {
+                if accepting.insert(cell) {
+                    pending.push(cell);
+                }
+            }
+        }
+        if !accepting.contains(&head) {
+            return Err(first_problem(&cells, head));
+        }
+        cells.retain(|node, cell| {
+            cell.rests.retain(|rest| accepting.contains(rest));
+            accepting.contains(node)
+        });
+        Ok(cells)
+    }
+
+    fn enumerate(
+        &self,
+        facts: &dyn Facts,
+        cells: &HashMap<u64, Cell>,
+        head: u64,
+        kind: ListKind,
+    ) -> Option<(Vec<Variant>, bool)> {
+        let conjunctive = matches!(kind, ListKind::Key | ListKind::Intersection);
+        // An outgoing accepting edge from nil lets a walk return there.
+        let mut cut = !cells[&self.nil].rests.is_empty();
+        if !conjunctive && cut {
+            return None;
+        }
+        // Count attempted prefixes and back edges. A densely connected graph may
+        // have very few exits. A walk that reaches nil gives back the steps of
+        // its path, so only dead ends use up the allowance; at most
+        // MAX_VARIANTS walks do, and their copies are bounded the same way.
+        let mut work_left = cells
+            .values()
+            .fold(cells.len(), |n, cell| {
+                n.saturating_add(cell.firsts.len())
+                    .saturating_add(cell.rests.len())
+            })
+            .saturating_mul(8);
+        let mut variants = Vec::new();
+        let (mut members, mut used) = (Vec::new(), Vec::new());
+        let mut active = HashSet::from([head]);
+        // Each frame is a cell and the next combination of first and rest at it.
+        let mut stack = vec![(head, 0, 0)];
+        while let Some((node, first, rest)) = stack.last_mut() {
+            work_left = work_left.checked_sub(1)?;
+            if facts.stopped() {
+                return None;
+            }
+            let cell = &cells[&*node];
+            if *node == self.nil && !members.is_empty() {
+                if variants.len() == MAX_VARIANTS || members.len() > kind.member_limit() {
+                    return None;
+                }
+                // Each cell of the path is entered and left once, and so is nil.
+                work_left = work_left.saturating_add(2 * (members.len() + 1));
+                variants.push((members.clone(), used.clone()));
+            } else if let Some(&member) = cell.firsts.get(*first)
+                && let Some(&next) = cell.rests.get(*rest)
+            {
+                *rest += 1;
+                if *rest == cell.rests.len() {
+                    *first += 1;
+                    *rest = 0;
+                }
+                if next != self.nil && !active.insert(next) {
+                    if !conjunctive {
+                        return None;
+                    }
+                    cut = true;
                     continue;
                 }
-                if variants.len() == MAX_VARIANTS {
-                    return Err(ListProblem::TooManyVariants);
-                }
-                variants.push((members, used));
+                members.push(member);
+                used.extend([[*node, self.first, member], [*node, self.rest, next]]);
+                stack.push((next, 0, 0));
+                continue;
             }
+            active.remove(node);
+            stack.pop();
+            members.pop();
+            used.truncate(2 * members.len());
         }
-        Ok(variants)
+        Some((variants, cut))
     }
 
-    fn walk(
+    fn each_member(
         &self,
-        facts: &(impl Facts + ?Sized),
-        node: u64,
-        nodes: &mut Vec<u64>,
-        path: &mut Vec<u64>,
-        used: &mut Vec<[u64; 3]>,
-        variants: &mut Vec<Variant>,
-    ) -> Result<(), ListProblem> {
-        if node == self.nil {
-            if variants.len() == MAX_VARIANTS {
-                return Err(ListProblem::TooManyVariants);
+        facts: &dyn Facts,
+        cells: &HashMap<u64, Cell>,
+        head: u64,
+        mut emit: impl FnMut(u64, Vec<[u64; 3]>),
+    ) {
+        for (&node, cell) in cells {
+            if facts.stopped() {
+                return;
             }
-            variants.push((path.clone(), used.clone()));
-            return Ok(());
-        }
-        if nodes.contains(&node) {
-            return Err(ListProblem::Cycle { node });
-        }
-        let (firsts, rests) = (
-            facts.objects(node, self.first),
-            facts.objects(node, self.rest),
-        );
-        if firsts.is_empty() || rests.is_empty() {
-            return Err(ListProblem::Malformed { node });
-        }
-        nodes.push(node);
-        for &first in &firsts {
-            path.push(first);
-            used.push([node, self.first, first]);
-            for &rest in &rests {
-                used.push([node, self.rest, rest]);
-                self.walk(facts, rest, nodes, path, used, variants)?;
-                used.pop();
+            if let Some(mut prefix) = self.path(facts, cells, head, node, false)
+                && let Some(suffix) = self.path(facts, cells, node, self.nil, true)
+            {
+                let offset = prefix.len();
+                prefix.extend(suffix);
+                for &member in &cell.firsts {
+                    if facts.stopped() {
+                        return;
+                    }
+                    prefix[offset][2] = member;
+                    emit(member, prefix.clone());
+                }
             }
-            used.pop();
-            path.pop();
         }
-        nodes.pop();
-        Ok(())
     }
+
+    /// A walk of at least two positions can choose `member` at every cell.
+    fn single_member_walk(
+        &self,
+        facts: &dyn Facts,
+        cells: &HashMap<u64, Cell>,
+        head: u64,
+        member: u64,
+    ) -> bool {
+        if !cells[&head].firsts.contains(&member) {
+            return false;
+        }
+        let mut pending = cells[&head].rests.clone();
+        let mut visited = HashSet::new();
+        while let Some(node) = pending.pop() {
+            if facts.stopped() {
+                return false;
+            }
+            let cell = &cells[&node];
+            if visited.insert(node) && cell.firsts.contains(&member) {
+                if cell.rests.contains(&self.nil) {
+                    return true;
+                }
+                pending.extend(&cell.rests);
+            }
+        }
+        false
+    }
+
+    /// One path as first/rest premises, including a first at each position.
+    fn path(
+        &self,
+        facts: &dyn Facts,
+        cells: &HashMap<u64, Cell>,
+        from: u64,
+        to: u64,
+        nonempty: bool,
+    ) -> Option<Vec<[u64; 3]>> {
+        if from == to && !nonempty {
+            return Some(Vec::new());
+        }
+        let mut parent = HashMap::from([(from, from)]);
+        let mut pending = std::collections::VecDeque::from([from]);
+        while let Some(node) = pending.pop_front() {
+            if facts.stopped() {
+                return None;
+            }
+            for &next in &cells[&node].rests {
+                if next == to {
+                    let mut path = Vec::new();
+                    let (mut prev, mut end) = (node, to);
+                    loop {
+                        path.extend([
+                            [prev, self.rest, end],
+                            [prev, self.first, cells[&prev].firsts[0]],
+                        ]);
+                        if prev == from {
+                            path.reverse();
+                            return Some(path);
+                        }
+                        end = prev;
+                        prev = parent[&prev];
+                    }
+                }
+                if let std::collections::hash_map::Entry::Vacant(entry) = parent.entry(next) {
+                    entry.insert(node);
+                    pending.push_back(next);
+                }
+            }
+        }
+        None
+    }
+}
+
+struct Cell {
+    firsts: Vec<u64>,
+    rests: Vec<u64>,
+}
+
+enum List {
+    /// Short walks, with a cell graph when cutting cycles or nil continuations
+    /// can omit members from the outward rules of an intersection.
+    Walks(Vec<Variant>, Option<HashMap<u64, Cell>>),
+    Cells(HashMap<u64, Cell>),
+}
+
+/// With no walk to nil, every branch fails. Report the first failure in the
+/// same order as when reading all the walks, including the offending cell.
+fn first_problem(cells: &HashMap<u64, Cell>, mut node: u64) -> ListProblem {
+    let mut seen = HashSet::new();
+    while seen.insert(node) {
+        match cells[&node].rests.first() {
+            Some(&rest) => node = rest,
+            None => return ListProblem::Malformed { node },
+        }
+    }
+    ListProblem::Cycle { node }
 }
 
 /// A member sequence of a list, with the facts its path uses.
 type Variant = (Vec<u64>, Vec<[u64; 3]>);
 
-/// The most member sequences one list axiom may have (see `ListVocabulary::list`).
+#[derive(Clone, Copy)]
+enum ListKind {
+    Chain,
+    Key,
+    Intersection,
+    Union,
+    Pairwise,
+}
+
+impl ListKind {
+    fn fits(self, walks: &[Variant], same_as: u64) -> bool {
+        walks
+            .iter()
+            .all(|(walk, _)| walk.len() <= self.member_limit())
+            && (!matches!(self, Self::Chain)
+                || walks.iter().fold(0usize, |sum, (walk, _)| {
+                    let diagonals = walk.iter().filter(|&&member| member == same_as).count();
+                    sum.saturating_add(1usize.checked_shl(diagonals as u32).unwrap_or(usize::MAX))
+                }) <= MAX_VARIANTS)
+    }
+
+    fn member_limit(self) -> usize {
+        match self {
+            Self::Chain => MAX_RULE_MEMBERS,
+            Self::Key => MAX_KEY_MEMBERS,
+            Self::Intersection => crate::eval::MAX_RULE_ATOMS,
+            Self::Pairwise | Self::Union => usize::MAX,
+        }
+    }
+}
+
+/// The most accepting walks compiled as ordinary rules for one list axiom.
 pub const MAX_VARIANTS: usize = 64;
 
 /// Lists of pairwise axioms up to this length become a rule per pair; longer ones are
@@ -270,22 +565,14 @@ pub enum ListProblem {
     Malformed { node: u64 },
     /// The list returns to `node`.
     Cycle { node: u64 },
-    /// Equality gives the list more than [`MAX_VARIANTS`] member sequences.
-    TooManyVariants,
-    /// A list with more than `most` members ([`MAX_RULE_MEMBERS`], [`MAX_KEY_MEMBERS`], or
-    /// a rule past [`crate::eval::MAX_RULE_ATOMS`]).
-    TooLong { members: usize, most: usize },
 }
 
 impl ListProblem {
-    /// A stable name for reports: `malformed-list`, `cyclic-list`,
-    /// `too-many-list-variants` or `list-too-long`.
+    /// A stable name for reports of heads with no accepting walk.
     pub const fn kind(self) -> &'static str {
         match self {
             Self::Malformed { .. } => "malformed-list",
             Self::Cycle { .. } => "cyclic-list",
-            Self::TooManyVariants => "too-many-list-variants",
-            Self::TooLong { .. } => "list-too-long",
         }
     }
 
@@ -293,7 +580,6 @@ impl ListProblem {
     pub const fn node(self) -> Option<u64> {
         match self {
             Self::Malformed { node } | Self::Cycle { node } => Some(node),
-            Self::TooManyVariants | Self::TooLong { .. } => None,
         }
     }
 }
@@ -319,12 +605,6 @@ impl ListDiagnostic {
                 format!("node {} has no rdf:first or no rdf:rest", term(node))
             }
             ListProblem::Cycle { node } => format!("the list returns to node {}", term(node)),
-            ListProblem::TooManyVariants => {
-                format!("owl:sameAs gives it more than {MAX_VARIANTS} member sequences")
-            }
-            ListProblem::TooLong { members, most } => {
-                format!("it has {members} members, more than a rule holds ({most})")
-            }
         };
         format!(
             "{} {} {} skipped ({}): {problem}",
@@ -353,6 +633,21 @@ fn rule(name: &str, body: Vec<Atom>, guards: Vec<Guard>, head: Head) -> Rule {
     }
 }
 
+/// An equality operand may use the diagonal even when no other atom binds its
+/// individual. Bind that individual at any position in an RDF fact.
+fn diagonal(predicate: Term) -> impl Iterator<Item = Rule> {
+    (0..3).map(move |position| {
+        let mut occurrence = [v(1), v(2), v(3)];
+        occurrence[position] = v(0);
+        rule(
+            "prp-spo2",
+            vec![Atom(occurrence)],
+            vec![],
+            Head::Facts(vec![Atom([v(0), predicate, v(0)])]),
+        )
+    })
+}
+
 /// Turns one list axiom (its subject and members) into rules.
 type MakeRules<'a> = dyn FnMut(u64, &[u64], &mut Vec<Rule>) + 'a;
 
@@ -372,140 +667,350 @@ pub fn instantiate_with_premises(
     vocabulary: &ListVocabulary,
     facts: &impl Facts,
 ) -> (Vec<Rule>, Vec<Vec<[u64; 3]>>, Vec<ListDiagnostic>) {
-    instantiate_written(vocabulary, facts, None)
+    let (rules, premises, diagnostics, _) = compile(
+        vocabulary,
+        facts,
+        &mut Predicates::default(),
+        RuleKind::All,
+        None,
+    );
+    (rules, premises, diagnostics)
 }
 
-/// [`instantiate_with_premises`], and a list past [`MAX_VARIANTS`] over `facts` (equality's
-/// `rdf:first` copies multiply its member sequences) read from `written` as well: the facts
-/// as written, a subset of `facts`. Its checks from that reading (rules whose head is
-/// [`Head::Inconsistent`]) are added, never an inference, and it is reported past the cap
-/// all the same: what the rules derive is what they derive over `facts`, the checks only
-/// add to those, and every list left out over `facts` is reported.
-pub fn instantiate_written(
-    vocabulary: &ListVocabulary,
-    facts: &impl Facts,
-    written: Option<&dyn Facts>,
-) -> (Vec<Rule>, Vec<Vec<[u64; 3]>>, Vec<ListDiagnostic>) {
-    let voc = vocabulary;
+#[derive(Clone, Copy)]
+pub(crate) enum RuleKind {
+    All,
+    Inference,
+    Consistency,
+}
+
+/// The rules, their premises, the lists left out, and the member lists of the
+/// `owl:AllDisjointProperties` axioms read (one per axiom, for the check by data value,
+/// `engine::datatypes::disjoint_values`).
+pub(crate) type ListRules = (
+    Vec<Rule>,
+    Vec<Vec<[u64; 3]>>,
+    Vec<ListDiagnostic>,
+    Vec<Vec<u64>>,
+);
+
+pub(crate) struct WrittenLists<'a> {
+    pub vocabulary: &'a ListVocabulary,
+    pub facts: &'a dyn Facts,
+    pub projection: Option<&'a EqualityClasses>,
+}
+
+pub(crate) fn compile(
+    voc: &ListVocabulary,
+    facts: &dyn Facts,
+    predicates: &mut Predicates,
+    rule_kind: RuleKind,
+    written: Option<WrittenLists<'_>>,
+) -> ListRules {
+    #[cfg(test)]
+    crate::witness::add(crate::witness::Site::ListGrounding, 1);
     let mut rules = Vec::new();
     let mut premises: Vec<Vec<[u64; 3]>> = Vec::new();
     let mut diagnostics: Vec<ListDiagnostic> = Vec::new();
-    let mut lists =
-        |predicate: u64, name: &'static str, rules: &mut Vec<Rule>, make: &mut MakeRules| {
+    let mut disjoint_properties: Vec<Vec<u64>> = Vec::new();
+    let nil_is_cell = std::cell::OnceCell::new();
+    let long = std::cell::RefCell::new(Long::default());
+    let projection = written.as_ref().and_then(|written| written.projection);
+    let project = |term| projection.map_or(term, |classes| classes.representative(term));
+    let mut lists = {
+        let (premises, diagnostics, long) = (&mut premises, &mut diagnostics, &long);
+        move |predicate, name, kind, rules: &mut Vec<Rule>, make: &mut MakeRules| {
             debug_assert!(voc.is_list_fact([0, predicate, 0]), "read, not a list fact");
-            for (subject, head) in facts.pairs(predicate) {
-                let mut diagnose = |problem| {
-                    let diagnostic = ListDiagnostic {
-                        rules: name,
-                        subject,
-                        predicate,
-                        head,
-                        problem,
-                    };
-                    if !diagnostics.contains(&diagnostic) {
-                        diagnostics.push(diagnostic);
+            match (rule_kind, kind) {
+                (RuleKind::Inference, ListKind::Pairwise)
+                | (
+                    RuleKind::Consistency,
+                    ListKind::Chain | ListKind::Key | ListKind::Intersection | ListKind::Union,
+                ) => return,
+                _ => {}
+            }
+            let written = written
+                .as_ref()
+                .filter(|_| matches!(kind, ListKind::Pairwise) && voc.uses_written_disjoints());
+            let asserted = written.into_iter().flat_map(|w| {
+                let p = if predicate == voc.members {
+                    w.vocabulary.members
+                } else {
+                    w.vocabulary.distinct_members
+                };
+                w.facts
+                    .pairs(p)
+                    .into_iter()
+                    .map(move |pair| (pair, Some(w)))
+            });
+            let inferred = facts.pairs(predicate).into_iter().map(|pair| (pair, None));
+            // A written list takes priority over equality copies of its operands.
+            let mut covered = HashSet::new();
+            let written_nil = std::cell::OnceCell::new();
+            for ((subject, head), written) in asserted.chain(inferred) {
+                if facts.stopped() {
+                    return;
+                }
+                let (reader, vocabulary, nil) = written.map_or((facts, voc, &nil_is_cell), |w| {
+                    (w.facts, w.vocabulary, &written_nil)
+                });
+                let subject = if written.is_some() {
+                    project(subject)
+                } else {
+                    subject
+                };
+                let axiom = [
+                    subject,
+                    predicate,
+                    if written.is_some() {
+                        project(head)
+                    } else {
+                        head
+                    },
+                ];
+                if written.is_none() && covered.contains(&axiom) {
+                    continue;
+                }
+                let nil_is_cell = *nil.get_or_init(|| vocabulary.nil_is_cell(reader));
+                let list = match vocabulary.list(reader, head, nil_is_cell, kind) {
+                    Ok(list) => list,
+                    Err(_) if written.is_some() => continue,
+                    Err(problem) => {
+                        diagnostics.push(ListDiagnostic {
+                            rules: name,
+                            subject,
+                            predicate,
+                            head,
+                            problem,
+                        });
+                        continue;
                     }
                 };
-                // Only `owl:members` and `owl:distinctMembers` lists are read as written: their
-                // rules are checks alone, never an inference, and never too long for a rule.
-                let checks = predicate == voc.members || predicate == voc.distinct_members;
-                let read = match (voc.list(facts, head), written) {
-                    (Err(ListProblem::TooManyVariants), Some(written)) if checks => {
-                        diagnose(ListProblem::TooManyVariants);
-                        // Where equality merges cells as written past the cap too, each
-                        // node's own cells, as the list was asserted.
-                        let unmerged = |problem: ListProblem| match written.unmerged() {
-                            Some(unmerged) if problem == ListProblem::TooManyVariants => {
-                                voc.unmerged_list(unmerged, [subject, predicate, head])
-                            }
-                            _ => Err(problem),
-                        };
-                        match voc.list(written, head).or_else(unmerged) {
-                            Ok(variants) => Ok(variants),
-                            Err(_) => continue,
+                let classes = if matches!(kind, ListKind::Pairwise) {
+                    facts.objects(subject, voc.rdf_type)
+                } else {
+                    Vec::new()
+                };
+                if written.is_some() {
+                    covered.insert(axiom);
+                }
+                let mut make_walk = |members: &[u64], mut used: Vec<[u64; 3]>, unary: bool| {
+                    let before = rules.len();
+                    make(subject, members, rules);
+                    if unary
+                        && rules
+                            .get(before)
+                            .is_some_and(|rule| rule.name == "cls-int1")
+                    {
+                        rules.remove(before);
+                    }
+                    used.push(axiom);
+                    for class in [
+                        voc.all_disjoint_classes,
+                        voc.all_disjoint_properties,
+                        voc.all_different,
+                    ] {
+                        if classes.contains(&class) {
+                            used.push([subject, voc.rdf_type, class]);
                         }
                     }
-                    (read, _) => read,
+                    debug_assert!(rules[before..].iter().all(Rule::fits));
+                    for _ in before..rules.len() {
+                        premises.push(used.clone());
+                    }
                 };
-                match read {
-                    Ok(variants) => {
-                        for (members, used) in variants {
-                            let most = match predicate == voc.has_key {
-                                true => MAX_KEY_MEMBERS,
-                                false => MAX_RULE_MEMBERS,
+                match list {
+                    List::Walks(walks, extra_members) => {
+                        let mut seen = HashSet::new();
+                        for (mut members, used) in walks {
+                            if written.is_some()
+                                && members.windows(2).any(|pair| pair[0] != pair[1])
+                            {
+                                let mut distinct = HashSet::new();
+                                members.retain(|&member| distinct.insert(member));
+                            }
+                            if written.is_some() && projection.is_some() {
+                                members
+                                    .iter_mut()
+                                    .for_each(|member| *member = project(*member));
+                            }
+                            if extra_members.is_some() {
+                                seen.extend(members.iter().copied());
+                            }
+                            make_walk(&members, used, false);
+                        }
+                        if let Some(cells) = extra_members {
+                            voc.each_member(facts, &cells, head, |member, used| {
+                                if seen.insert(member) {
+                                    make_walk(&[member], used, true);
+                                }
+                            });
+                        }
+                    }
+                    List::Cells(cells) => {
+                        if matches!(kind, ListKind::Union | ListKind::Intersection) {
+                            voc.each_member(facts, &cells, head, |member, used| {
+                                make_walk(&[member], used, true);
+                            });
+                        }
+                        if matches!(kind, ListKind::Pairwise) {
+                            let kinds: Vec<_> = [
+                                voc.all_disjoint_classes,
+                                voc.all_different,
+                                voc.all_disjoint_properties,
+                                voc.all_different,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .filter(|&(i, class)| {
+                                classes.contains(&class)
+                                    && (i == 3) == (predicate == voc.distinct_members)
+                            })
+                            .collect();
+                            if kinds.is_empty() {
+                                continue;
+                            }
+                            let mut nodes: Vec<_> = cells.keys().copied().collect();
+                            nodes.sort_unstable();
+                            let ids: HashMap<_, _> = nodes.iter().copied().zip(0..).collect();
+                            let edges: Vec<_> = nodes
+                                .iter()
+                                .map(|node| {
+                                    cells[node].rests.iter().map(|rest| ids[rest]).collect()
+                                })
+                                .collect();
+                            let members = nodes.iter().enumerate().flat_map(|(id, node)| {
+                                let cell = &cells[node];
+                                cell.firsts
+                                    .iter()
+                                    .copied()
+                                    .filter(move |_| !cell.rests.is_empty())
+                                    .map(move |member| (member, id))
+                            });
+                            let Some(mut pairs) =
+                                ListPairs::new(&edges, members, || facts.stopped())
+                            else {
+                                return;
                             };
-                            let rule_sized = !(predicate == voc.property_chain_axiom
-                                || predicate == voc.has_key)
-                                || members.len() <= most;
-                            if rule_sized {
-                                let before = rules.len();
-                                make(subject, &members, rules);
-                                // Whatever its shape, a rule the format can't hold.
-                                if !rules[before..].iter().all(Rule::fits) {
-                                    rules.truncate(before);
-                                    diagnose(ListProblem::TooLong {
-                                        members: members.len(),
-                                        most: crate::eval::MAX_RULE_ATOMS,
-                                    });
-                                    continue;
+                            let mut repeats = HashSet::new();
+                            for member in pairs.repeated() {
+                                if facts.stopped() {
+                                    return;
                                 }
-                                let mut facts_used = used;
-                                facts_used.push([subject, predicate, head]);
-                                if predicate == voc.members || predicate == voc.distinct_members {
-                                    for class in [
-                                        voc.all_disjoint_classes,
-                                        voc.all_disjoint_properties,
-                                        voc.all_different,
-                                    ] {
-                                        if facts.objects(subject, voc.rdf_type).contains(&class) {
-                                            facts_used.push([subject, voc.rdf_type, class]);
-                                        }
-                                    }
+                                if written.is_none()
+                                    || vocabulary.single_member_walk(reader, &cells, head, member)
+                                {
+                                    repeats.insert(project(member));
                                 }
-                                for _ in before..rules.len() {
-                                    premises.push(facts_used.clone());
-                                }
-                            } else {
-                                diagnose(ListProblem::TooLong {
-                                    members: members.len(),
-                                    most,
-                                });
+                            }
+                            if written.is_some() && projection.is_some() {
+                                pairs.project(&project, &mut repeats, &|| facts.stopped());
+                            }
+                            let mut repeats: Vec<_> = repeats.into_iter().collect();
+                            repeats.sort_unstable();
+                            for member in repeats {
+                                make_walk(&[member, member], Vec::new(), false);
+                            }
+                            let pairs = Arc::new(pairs);
+                            let mut long = long.borrow_mut();
+                            for (i, class) in kinds {
+                                long.indexes[i].add_graph(Arc::clone(&pairs));
+                                long.premises[i].extend([axiom, [subject, voc.rdf_type, class]]);
                             }
                         }
+                        if matches!(kind, ListKind::Chain)
+                            && let Some(cell) = cells
+                                .get(&head)
+                                .filter(|cell| cell.firsts.contains(&subject))
+                        {
+                            for &rest in &cell.rests {
+                                if cells.get(&rest).is_some_and(|tail| {
+                                    tail.firsts.contains(&subject) && tail.rests.contains(&voc.nil)
+                                }) {
+                                    make_walk(
+                                        &[subject, subject],
+                                        vec![
+                                            [head, voc.first, subject],
+                                            [head, voc.rest, rest],
+                                            [rest, voc.first, subject],
+                                            [rest, voc.rest, voc.nil],
+                                        ],
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                        if matches!(
+                            kind,
+                            ListKind::Chain | ListKind::Key | ListKind::Intersection
+                        ) {
+                            per_cell::compile(
+                                voc,
+                                kind,
+                                axiom,
+                                &cells,
+                                predicates,
+                                &|| facts.stopped(),
+                                |rule, used| {
+                                    rules.push(rule);
+                                    premises.push(used);
+                                },
+                            );
+                        }
                     }
-                    Err(problem) => diagnose(problem),
                 }
             }
-        };
+        }
+    };
     let ty = voc.rdf_type;
     // prp-spo2: (x0 p1 x1) … (x(n-1) pn xn) -> (x0 p xn)
     lists(
         voc.property_chain_axiom,
         "prp-spo2",
+        ListKind::Chain,
         &mut rules,
         &mut |p, chain, rules| {
             if chain.is_empty() {
                 return;
             }
-            let body = chain
-                .iter()
-                .enumerate()
-                .map(|(i, &pi)| Atom([v(i), c(pi), v(i + 1)]))
-                .collect();
-            rules.push(rule(
-                "prp-spo2",
-                body,
-                vec![],
-                Head::Facts(vec![Atom([v(0), c(p), v(chain.len())])]),
-            ));
+            let diagonals = chain.iter().filter(|&&q| q == voc.same_as).count();
+            for mut mask in 0..1usize << diagonals {
+                let mut body = Vec::new();
+                for &q in chain {
+                    if q == voc.same_as {
+                        let reflexive = mask & 1 != 0;
+                        mask >>= 1;
+                        if reflexive {
+                            continue;
+                        }
+                    }
+                    let i = body.len();
+                    body.push(Atom([v(i), c(q), v(i + 1)]));
+                }
+                if body.is_empty() {
+                    rules.extend(diagonal(c(p)));
+                } else {
+                    let last = v(body.len());
+                    rules.push(rule(
+                        "prp-spo2",
+                        body,
+                        vec![],
+                        Head::Facts(vec![Atom([v(0), c(p), last])]),
+                    ));
+                }
+            }
         },
     );
     // prp-key: two instances of c agreeing on every key property are the same.
     lists(
         voc.has_key,
         "prp-key",
+        ListKind::Key,
         &mut rules,
         &mut |class, keys, rules| {
+            if keys.is_empty() || keys.contains(&voc.same_as) {
+                return;
+            }
             let (x, y) = (v(0), v(1));
             let mut body = vec![Atom([x, c(ty), c(class)]), Atom([y, c(ty), c(class)])];
             for (i, &p) in keys.iter().enumerate() {
@@ -529,6 +1034,7 @@ pub fn instantiate_written(
     lists(
         voc.intersection_of,
         "cls-int",
+        ListKind::Intersection,
         &mut rules,
         &mut |class, members, rules| {
             // With no members, cls-int1 has no atom to bind the instance.
@@ -565,6 +1071,7 @@ pub fn instantiate_written(
     lists(
         voc.union_of,
         "cls-uni",
+        ListKind::Union,
         &mut rules,
         &mut |class, members, rules| {
             for &ci in members {
@@ -587,6 +1094,7 @@ pub fn instantiate_written(
     lists(
         voc.one_of,
         "cls-oo",
+        ListKind::Union,
         &mut rules,
         &mut |class, members, rules| {
             let heads = members
@@ -613,34 +1121,40 @@ pub fn instantiate_written(
     };
     // Long lists of the pairwise axioms, by kind: their members indexed, and the axioms'
     // type facts (the rules' schema premises).
-    let long = std::cell::RefCell::new(Long::default());
     lists(
         voc.members,
         "cax-adc, prp-adp, eq-diff2",
+        ListKind::Pairwise,
         &mut rules,
         &mut |node, members, rules| {
+            if typed(node, voc.all_disjoint_properties) {
+                disjoint_properties.push(members.to_vec());
+            }
             if members.len() > PAIRWISE_MEMBERS {
                 let mut long = long.borrow_mut();
-                for (kind, index, premises) in [
-                    (voc.all_disjoint_classes, 0, 0),
-                    (voc.all_different, 1, 1),
-                    (voc.all_disjoint_properties, 2, 2),
-                ] {
+                for (index, kind) in [
+                    voc.all_disjoint_classes,
+                    voc.all_different,
+                    voc.all_disjoint_properties,
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     if typed(node, kind) {
                         long.indexes[index].add(members);
-                        long.premises[premises].push([node, ty, kind]);
-                        if kind == voc.all_different {
+                        long.premises[index].push([node, ty, kind]);
+                        if index == 1 {
                             duplicates(members, node, voc, rules, "eq-diff2");
                         }
                         // A class or property it names twice, which the index pairs with no
                         // other: the rule a short list makes of that pair.
                         for &a in &repeated(members) {
-                            if kind == voc.all_disjoint_classes {
+                            if index == 0 {
                                 let body =
                                     vec![Atom([v(0), c(ty), c(a)]), Atom([v(0), c(ty), c(a)])];
                                 rules.push(rule("cax-adc", body, vec![], Head::Inconsistent));
                             }
-                            if kind == voc.all_disjoint_properties {
+                            if index == 2 {
                                 let body = vec![Atom([v(0), c(a), v(1)]), Atom([v(0), c(a), v(1)])];
                                 rules.push(rule("prp-adp", body, vec![], Head::Inconsistent));
                             }
@@ -682,6 +1196,7 @@ pub fn instantiate_written(
     lists(
         voc.distinct_members,
         "eq-diff3",
+        ListKind::Pairwise,
         &mut rules,
         &mut |node, members, rules| {
             if !typed(node, voc.all_different) {
@@ -755,7 +1270,7 @@ pub fn instantiate_written(
             p_properties,
         );
     }
-    (rules, premises, diagnostics)
+    (rules, premises, diagnostics, disjoint_properties)
 }
 
 /// The long lists of the pairwise axioms ([`PAIRWISE_MEMBERS`]): disjoint classes,

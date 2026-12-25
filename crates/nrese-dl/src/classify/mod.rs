@@ -33,7 +33,7 @@ pub mod realise;
 use std::time::{Duration, Instant};
 
 use nrese_exec::workers::Workers;
-use nrese_owl::{Normalised, Ontology, Term, normalise_with};
+use nrese_owl::{Normalised, Ontology, Poll, Term, normalise_within};
 
 pub use crate::context::Classification;
 use crate::tableau::{self, Omissions};
@@ -164,6 +164,10 @@ pub struct Taxonomy {
     /// Why it isn't complete (empty: it is): budgets that ran out, parts of the ontology
     /// left out. What it does contain is entailed.
     pub incomplete: Vec<String>,
+    /// Whether its run's deadline ([`Options::timeout`]) or cancellation stopped a phase it
+    /// lacks: what it lacks, a run with time may find, so a caller that keeps
+    /// classifications keeps none that is.
+    pub stopped: bool,
     pub profile: Profile,
     /// What the engines left out of the ontology, by cause, where that made this the
     /// driver's lower bound (empty on every other path).
@@ -184,10 +188,27 @@ impl Taxonomy {
                 crate::verdict::Verdict::Unknown(why.clone()),
             ),
             incomplete: vec![why],
+            stopped: false,
             profile: Profile::default(),
             left_out: Omissions::default(),
         }
     }
+
+    /// A classification a preparation gave up before any engine ran ([`Taxonomy::refused`]),
+    /// stopped where its run was.
+    pub(crate) fn gave_up(gave_up: GaveUp) -> Self {
+        Self {
+            stopped: gave_up.stopped,
+            ..Self::refused(gave_up.why)
+        }
+    }
+}
+
+/// Why a preparation gave up, and whether its run's deadline or cancellation stopped it
+/// (its poll's stop), not a limit a run with time meets again.
+pub(crate) struct GaveUp {
+    pub(crate) why: String,
+    pub(crate) stopped: bool,
 }
 
 /// The deadline of a run.
@@ -244,6 +265,29 @@ impl Deadline {
     }
 }
 
+fn prepare_program(
+    ontology: &Ontology,
+    normalised: &Normalised,
+    classes: &[Term],
+    individuals: &[Term],
+    config: &tableau::Config,
+) -> Result<tableau::Prepared, GaveUp> {
+    let run = config;
+    let config = config.started();
+    let stop = || config.stopped().is_some();
+    let program = nrese_owl::Poll::new(&stop).and_then(|mut poll| {
+        tableau::Prepared::new_within(ontology, normalised, classes, individuals, &mut poll)
+    });
+    program.map_err(|failure| GaveUp {
+        // The poll's stop is also the test's own timeout: the run's deadline or
+        // cancellation only where it holds.
+        stopped: matches!(failure, nrese_exec::Stop::Cancelled) && run.stopped().is_some(),
+        why: config
+            .stopped()
+            .map_or_else(|| failure.to_string(), str::to_owned),
+    })
+}
+
 /// With `NRESE_CLASSIFY_TRACE` set, the phases as they start, on stderr (for the lab).
 pub(crate) fn trace(what: &str) {
     static ON: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
@@ -263,9 +307,11 @@ pub fn classify(ontology: &Ontology, options: &Options) -> Taxonomy {
     let deadline = Deadline::new(options.timeout);
     let classes = crate::context::signature(ontology);
     let t = Instant::now();
-    let ontology = tableau::prepared(ontology);
     trace("normalise");
-    let (normalised, inlined) = clauses(&ontology, options);
+    let (ontology, normalised, inlined) = match clauses(ontology, options, deadline) {
+        Ok(prepared) => prepared,
+        Err(gave_up) => return Taxonomy::gave_up(gave_up),
+    };
     let normalise = t.elapsed();
     trace("context core");
     // With parts left out (an axiom the normaliser or the reader dropped), the context
@@ -296,6 +342,7 @@ pub fn classify(ontology: &Ontology, options: &Options) -> Taxonomy {
             return Taxonomy {
                 classification,
                 incomplete: Vec::new(),
+                stopped: false,
                 profile,
                 left_out: Omissions::default(),
             };
@@ -309,15 +356,32 @@ pub fn classify(ontology: &Ontology, options: &Options) -> Taxonomy {
     taxonomy
 }
 
-/// The clauses the engines get: `nrese-owl`'s normalisation of `ontology` (prepared),
-/// with the fresh names eliminated that can be ([`inline`]).
-pub(crate) fn clauses(ontology: &Ontology, options: &Options) -> (Normalised, inline::Inlined) {
-    let normalised = normalise_with(ontology, options.normalise);
-    if options.inline {
+/// The prepared ontology and clauses, with the fresh names eliminated that can be ([`inline`]).
+fn clauses<'a>(
+    ontology: &'a Ontology,
+    options: &Options,
+    deadline: Deadline,
+) -> Result<(std::borrow::Cow<'a, Ontology>, Normalised, inline::Inlined), GaveUp> {
+    let config = deadline.config(&options.tableau);
+    let stop = || config.stopped().is_some();
+    // The run's own configuration: its poll stops only at the run's deadline or cancellation.
+    let stopped = |failure: nrese_exec::Stop| GaveUp {
+        stopped: matches!(failure, nrese_exec::Stop::Cancelled),
+        why: config
+            .stopped()
+            .map_or_else(|| failure.to_string(), str::to_owned),
+    };
+    let mut poll = Poll::new(&stop).map_err(stopped)?;
+    let ontology = tableau::prepared_charged(ontology, &mut nrese_exec::Unmetered, &mut poll)
+        .map_err(stopped)?;
+    let normalised = normalise_within(&ontology, options.normalise, &mut poll).map_err(stopped)?;
+    let (normalised, inlined) = if options.inline {
         inline::eliminate(&normalised)
     } else {
         (normalised, inline::Inlined::default())
-    }
+    };
+    Poll::new(&stop).map_err(stopped)?;
+    Ok((ontology, normalised, inlined))
 }
 
 /// Classifies `normalised` (of `ontology`, prepared) over `classes` with the tableau driver.

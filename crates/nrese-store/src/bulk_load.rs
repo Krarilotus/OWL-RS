@@ -22,7 +22,8 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use nrese_engine::{BulkLoad, BulkMode, Engine, memory};
@@ -34,10 +35,14 @@ use crate::error::{StoreError, StoreResult};
 use crate::graph_store::GraphTarget;
 use crate::quarantine::{Collector, InvalidStatements, LoadFile, Quarantine, QuarantinedStatement};
 use crate::rdf_io::file_base_iri;
+use crate::{Publication, RecordPublication, WriteEffect};
 
 /// Quads per interning batch: large enough to amortise the dictionary lock, small enough
 /// to keep all cores busy.
 const BATCH: usize = 32 * 1024;
+/// Bytes at which a batch is interned, as well as at [`BATCH`] statements; the batches waiting
+/// to be interned hold no more.
+const BATCH_BYTES: usize = 64 << 20;
 /// Batches a parsing thread adds between releases of the memory it freed ([`memory`]):
 /// about 256 thousand quads. Each release takes well under a millisecond; at one per two
 /// million quads per thread, freed memory reached 3 GB at the end of DBpedia's parse.
@@ -59,6 +64,10 @@ pub struct BulkLoadRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BulkLoadReport {
     pub revision: u64,
+    /// Whether the load published `revision`; `false`: it changed nothing, whether its
+    /// statements were there already or none could be read (its quarantine may still be
+    /// recorded), and `revision` is the one the store served before.
+    pub published: bool,
     /// Quads parsed, including duplicates.
     pub parsed: u64,
     /// Asserted quads added and removed.
@@ -83,10 +92,14 @@ struct Skipping<'c, 'q> {
 
 impl Skipping<'_, '_> {
     /// `Ok` (quarantined) for a syntax error the parser reads on after, the error otherwise:
-    /// skipping one that ends its document would load its first part as the whole.
+    /// skipping one that ends its document would load its first part as the whole. A triple
+    /// term nested past the reader's limit is the bound's refusal, not a statement to skip.
     fn skip(&self, error: RdfParseError) -> StoreResult<()> {
         match error {
             error if error.ends_document() => Err(error.into()),
+            RdfParseError::Syntax(syntax) if syntax.term_too_deep().is_some() => {
+                Err(RdfParseError::Syntax(syntax).into())
+            }
             RdfParseError::Syntax(syntax) => self.collector.add(self.file, &syntax),
             error => Err(error.into()),
         }
@@ -94,16 +107,64 @@ impl Skipping<'_, '_> {
 }
 
 /// How far a bulk load is, and a way to stop it: shared with whoever watches it (an import
-/// job). Cancelling stops the load before its next file; nothing of it is committed.
+/// job). The loader checks cancellation before each file and before handing the load
+/// to the engine to publish. The same cancellation can stop the SHACL count refresh.
 #[derive(Debug, Default)]
 pub struct LoadProgress {
     files_done: AtomicU64,
     files: AtomicU64,
     parsed: AtomicU64,
-    cancelled: std::sync::atomic::AtomicBool,
+    cancelled: nrese_sparql::CancellationToken,
+    latest: parking_lot::Mutex<Option<Arc<LoadCompletion>>>,
+}
+
+#[derive(Debug)]
+struct LoadCompletion {
+    publication: Publication,
+    unchanged: parking_lot::Mutex<Option<u64>>,
+}
+
+pub(crate) struct LoadRun<'a> {
+    progress: &'a LoadProgress,
+    completion: Arc<LoadCompletion>,
+    publication: RecordPublication,
 }
 
 impl LoadProgress {
+    pub(crate) fn begin(&self) -> LoadRun<'_> {
+        let (answer, publication) = Publication::record();
+        let completion = Arc::new(LoadCompletion {
+            publication: answer,
+            unchanged: parking_lot::Mutex::new(None),
+        });
+        *self.latest.lock() = Some(completion.clone());
+        LoadRun {
+            progress: self,
+            completion,
+            publication,
+        }
+    }
+
+    /// The result of the load's installation step, once the engine answered it.
+    pub fn completed_revision(&self) -> Option<u64> {
+        let latest = self.latest.lock();
+        let completion = latest.as_ref()?;
+        completion
+            .publication
+            .effect()
+            .revision()
+            .or(*completion.unchanged.lock())
+    }
+
+    /// The latest call's effect. A load's own outcome uses its individual record.
+    pub fn load_effect(&self) -> WriteEffect {
+        self.latest
+            .lock()
+            .as_ref()
+            .map_or(WriteEffect::NothingPublished, |run| {
+                run.publication.effect()
+            })
+    }
     /// Files loaded, of how many.
     pub fn files(&self) -> (u64, u64) {
         (
@@ -117,26 +178,36 @@ impl LoadProgress {
         self.parsed.load(Ordering::Relaxed)
     }
 
-    /// Asks the load to stop before its next file.
+    /// Asks the load or the SHACL count refresh to stop.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.cancelled.cancel();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.cancelled.is_cancelled()
+    }
+
+    pub(crate) fn stop(&self) -> nrese_exec::stop::StopSource {
+        nrese_exec::stop::StopSource::new(Some(self.cancelled.flag()), None)
     }
 }
 
 pub(crate) fn bulk_load(
     engine: &Engine,
     request: &BulkLoadRequest,
-    progress: &LoadProgress,
+    run: &LoadRun<'_>,
     invalid: InvalidStatements,
     quarantine: &Quarantine,
-    // Clears the reasoning certificate under the load's writer slot as it publishes: a load
-    // doesn't maintain the inferences.
-    invalidate: &dyn Fn(nrese_engine::WriterHeld<'_>) -> StoreResult<()>,
+    receipt: crate::Receipt,
+    // Clears the reasoning certificate under the load's writer slot as it publishes (a load
+    // doesn't maintain the inferences), returning the record the new version carries: the
+    // rules' hold, where there is one.
+    invalidate: &dyn Fn(
+        nrese_engine::WriterHeld<'_>,
+        crate::Receipt,
+    ) -> StoreResult<Option<nrese_engine::Certificate>>,
 ) -> StoreResult<BulkLoadReport> {
+    let progress = run.progress;
     let started = Instant::now();
     let sources = request
         .files
@@ -148,7 +219,8 @@ pub(crate) fn bulk_load(
         true => BulkMode::Replace,
         false => BulkMode::Append,
     };
-    let load = engine.bulk_load(mode);
+    let mut load = engine.bulk_load(mode);
+    load.note_publication(run.publication.note(receipt));
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::BEFORE_LOAD_READS);
     let blank_nodes = BlankNodeScope::new(engine.snapshot().revision());
@@ -192,34 +264,39 @@ pub(crate) fn bulk_load(
     if progress.is_cancelled() {
         return Err(StoreError::LoadCancelled);
     }
-    // The certificate goes as part of the publication, never at the load's start: a load
-    // that stops or adds nothing keeps it. First the certificate, then the data: its marker's
-    // removal is synced before the checkpoint is written, and the marker holds no revision.
-    // A crash or a reader in between finds the old data without a certificate; never one
-    // over data it wasn't computed for. A checkpoint that then fails leaves the old data
-    // without one: the safe side (reasoning has to run again, and the store says so).
-    let summary = load.finish_with(|writer| {
-        invalidate(writer).map_err(|error| match error {
+    // Remove the marker durably before writing the checkpoint. Readers still see the old
+    // version's record until the new data and any carried hold publish together.
+    let prepared = load.prepare_with(|writer| {
+        let withheld = invalidate(writer, receipt).map_err(|error| match error {
             StoreError::Io(error) => nrese_engine::EngineError::Io(error),
             error => nrese_engine::EngineError::Io(std::io::Error::other(error.to_string())),
         })?;
         #[cfg(test)]
         crate::service::hooks::run(&crate::service::hooks::AFTER_INVALIDATION);
-        Ok(())
+        Ok(withheld)
     });
+    let summary = prepared
+        .and_then(|load| {
+            let certificate = load.snapshot().certificate().cloned();
+            load.adopt(certificate)
+        })
+        .map(|finished| finished.summary());
+    let published = run.publication.installed();
+    if !published && let Ok(summary) = &summary {
+        *run.completion.unchanged.lock() = Some(summary.revision);
+    }
     memory::release_all();
     let summary = summary?;
     // A no-op load can still have a quarantine to record.
-    let published = summary.inserted + summary.deleted + summary.inferred_deleted > 0;
     let quarantined = collector
-        .map(Collector::commit)
+        .map(|collector| collector.commit(published))
         .transpose()
-        .map_err(|reason| match published {
+        .map_err(|error| match published {
             true => StoreError::LoadPublished {
                 revision: summary.revision,
-                reason,
+                reason: error,
             },
-            false => reason.into(),
+            false => StoreError::LoadQuarantineNotRecorded(error),
         })?
         .unwrap_or_default();
     if quarantined.count > 0 {
@@ -231,6 +308,7 @@ pub(crate) fn bulk_load(
     }
     Ok(BulkLoadReport {
         revision: summary.revision,
+        published,
         parsed,
         inserted: summary.inserted,
         deleted: summary.deleted,
@@ -315,30 +393,51 @@ impl<'a> Source<'a> {
                 // Parse here, intern on the pool; one chunk, its batches in order.
                 let chunk = *next_chunk;
                 *next_chunk += 1;
+                let in_flight = &AtomicUsize::new(0);
                 rayon::scope(|scope| {
                     let mut batch = Vec::with_capacity(BATCH);
-                    let mut parsed = 0;
-                    let mut number = 0;
+                    let mut terms = TripleTerms::default();
+                    let (mut parsed, mut number, mut bytes) = (0, 0, 0);
                     for quad in quads {
                         let quad = match (quad, skipping) {
                             (Ok(quad), _) => quad,
+                            // An earlier statement's refusal stops the load before this one
+                            // counts.
                             (Err(error), Some(skipping)) => {
+                                terms.check(load, &batch)?;
                                 skipping.skip(error)?;
                                 continue;
                             }
-                            (Err(error), None) => return Err(error.into()),
+                            (Err(error), None) => {
+                                terms.check(load, &batch)?;
+                                return Err(error.into());
+                            }
                         };
-                        batch.push(blank_nodes.scope(quad));
-                        if batch.len() == BATCH {
+                        let quad = blank_nodes.scope(quad, &mut terms, batch.len());
+                        bytes += held(&quad);
+                        batch.push(quad);
+                        if batch.len() == BATCH || bytes >= BATCH_BYTES {
+                            terms.check(load, &batch)?;
                             parsed += batch.len() as u64;
                             let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
-                            let at = number;
+                            let (at, size) = (number, std::mem::take(&mut bytes));
                             number += 1;
-                            scope.spawn(move |_| load.add_at(chunk, at, &full));
+                            // Past the bytes the waiting batches may hold, interned here.
+                            if in_flight.load(Ordering::Acquire) + size >= BATCH_BYTES {
+                                load.add_checked_at(chunk, at, &full);
+                                continue;
+                            }
+                            in_flight.fetch_add(size, Ordering::AcqRel);
+                            scope.spawn(move |_| {
+                                load.add_checked_at(chunk, at, &full);
+                                drop(full);
+                                in_flight.fetch_sub(size, Ordering::AcqRel);
+                            });
                         }
                     }
                     parsed += batch.len() as u64;
-                    load.add_at(chunk, number, &batch);
+                    terms.check(load, &batch)?;
+                    load.add_checked_at(chunk, number, &batch);
                     Ok(parsed)
                 })
             }
@@ -353,6 +452,13 @@ impl<'a> Source<'a> {
     }
 }
 
+/// The bytes `quad` holds in a batch, its slot and its terms' lengths; a triple term's follow
+/// its objects, as dropping it would.
+fn held(quad: &Quad) -> usize {
+    let names = quad.subject.heap_bytes() + quad.predicate.heap_bytes();
+    size_of::<Quad>() + names + quad.object.heap_bytes() + quad.graph_name.heap_bytes()
+}
+
 /// Parses `quads` (a file's chunk `chunk`) in batches into `load` on the current thread,
 /// the batches numbered in order; returns the count.
 fn feed(
@@ -363,29 +469,39 @@ fn feed(
     skipping: Option<Skipping<'_, '_>>,
 ) -> StoreResult<u64> {
     let mut batch = Vec::with_capacity(BATCH);
-    let mut parsed = 0;
-    let mut number = 0;
+    let mut terms = TripleTerms::default();
+    let (mut parsed, mut number, mut bytes) = (0, 0, 0);
     for quad in quads {
         let quad = match (quad, skipping) {
             (Ok(quad), _) => quad,
+            // An earlier statement's refusal stops the load before this one counts.
             (Err(error), Some(skipping)) => {
+                terms.check(load, &batch)?;
                 skipping.skip(error)?;
                 continue;
             }
-            (Err(error), None) => return Err(error.into()),
+            (Err(error), None) => {
+                terms.check(load, &batch)?;
+                return Err(error.into());
+            }
         };
-        batch.push(blank_nodes.scope(quad));
-        if batch.len() == BATCH {
-            load.add_at(chunk, number, &batch);
+        let quad = blank_nodes.scope(quad, &mut terms, batch.len());
+        bytes += held(&quad);
+        batch.push(quad);
+        if batch.len() == BATCH || bytes >= BATCH_BYTES {
+            terms.check(load, &batch)?;
+            load.add_checked_at(chunk, number, &batch);
             number += 1;
             parsed += batch.len() as u64;
             batch.clear();
+            bytes = 0;
             if (parsed / BATCH as u64).is_multiple_of(BATCHES_PER_RELEASE) {
                 memory::release_thread();
             }
         }
     }
-    load.add_at(chunk, number, &batch);
+    terms.check(load, &batch)?;
+    load.add_checked_at(chunk, number, &batch);
     Ok(parsed + batch.len() as u64)
 }
 
@@ -457,9 +573,11 @@ impl BlankNodeScope {
         }
     }
 
-    /// `quad` in this load's blank-node scope, in the graph the store keeps it in
-    /// ([`crate::rdf_io::stored`]).
-    fn scope(&self, quad: Quad) -> Quad {
+    /// `quad`, the `at`th of its batch, in this load's blank-node scope, in the graph the store
+    /// keeps it in ([`crate::rdf_io::stored`]). An object that is a triple term is noted in
+    /// `terms` for the batch's check, on the branch scoping takes for it anyway, so a flat
+    /// statement pays nothing for the bound.
+    fn scope(&self, quad: Quad, terms: &mut TripleTerms, at: usize) -> Quad {
         let Quad {
             subject,
             predicate,
@@ -472,12 +590,72 @@ impl BlankNodeScope {
                 named => named,
             },
             predicate,
-            object: self.term(object),
+            object: match object {
+                Term::BlankNode(node) => self.node(&node).into(),
+                Term::Triple(_) => self.triple_object(object, terms, at),
+                other => other,
+            },
             graph_name: match graph_name {
                 GraphName::BlankNode(node) => self.node(&node).into(),
                 other => other,
             },
         }
+    }
+
+    /// `object`, a triple term and the `at`th quad's, in this load's scope, noted in `terms`.
+    /// One past the ceiling is noted with its refusal and left as it is: scoping would walk it
+    /// recursively, and its batch's check refuses it before anything of the batch is interned.
+    #[inline(never)]
+    fn triple_object(&self, object: Term, terms: &mut TripleTerms, at: usize) -> Term {
+        terms.places.push(at);
+        match nrese_rdf::check_term_depth(object.as_ref(), nrese_rdf::MAX_TRIPLE_TERM_DEPTH) {
+            Ok(()) => self.term(object),
+            Err(error) => {
+                terms.past.get_or_insert((at, StoreError::from(error)));
+                object
+            }
+        }
+    }
+}
+
+/// What a lane's open batch holds of triple terms, noted as [`BlankNodeScope::scope`] scopes
+/// its quads, where each quad lands: the places of the quads whose object is one, and the
+/// first past the ceiling. Read when the batch closes, or the input errs while it is open
+/// ([`Self::check`]). Noted at the lane, not the reader: a reader that reads ahead (Turtle
+/// builds a statement's every triple term before its first quad) would tie a term to the
+/// batch before the one its quad lands in.
+#[derive(Default)]
+struct TripleTerms {
+    /// The batch's quads whose object is a triple term, by place, in order, not yet checked.
+    places: Vec<usize>,
+    /// The first object past the ceiling: its place in the batch and its refusal.
+    past: Option<(usize, StoreError)>,
+}
+
+impl TripleTerms {
+    /// `batch`'s noted quads, in their order, before anything of the batch is interned: an
+    /// object past the ceiling is refused, and each other triple-term object is the load's to
+    /// take, its held exception included ([`BulkLoad::check_term`], on the scoped term). The
+    /// load stops at the first refusal, never quarantined: nothing is skipped. Checked places
+    /// are dropped, so the batch's next check, or the next batch's, reads only what was noted
+    /// since; a batch without a triple term reads none of its quads.
+    fn check(&mut self, load: &BulkLoad<'_>, batch: &[Quad]) -> StoreResult<()> {
+        match self.places.is_empty() {
+            true => Ok(()),
+            false => self.check_noted(load, batch),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_noted(&mut self, load: &BulkLoad<'_>, batch: &[Quad]) -> StoreResult<()> {
+        for at in self.places.drain(..) {
+            if let Some((_, error)) = self.past.take_if(|(past, _)| *past == at) {
+                return Err(error);
+            }
+            load.check_term(batch[at].object.as_ref())?;
+        }
+        Ok(())
     }
 }
 

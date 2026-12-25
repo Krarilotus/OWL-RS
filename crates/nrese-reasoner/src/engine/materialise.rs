@@ -4,15 +4,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nrese_engine::quad::Permutation;
-use nrese_engine::{EncodedTriple, QuadPattern, ReadModel, Snapshot, TermId};
+use nrese_engine::{EncodedTriple, GraphSelector, QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_exec::Budget;
 use rayon::prelude::*;
 
-use super::{Program, encode, storable};
+use super::datatypes::DisjointProperties;
+use super::{Program, encode, pattern, storable, triple};
 use crate::batch::{self, Phases, Schema};
 use crate::delta;
 use crate::eval::OperationStop;
-use crate::ir::{Triple, Violations};
+use crate::ir::{Rule, Triple, Violations};
 use crate::lists::ListDiagnostic;
 
 /// A closure computed over engine term ids.
@@ -24,8 +25,14 @@ pub struct Closure {
     pub violations: Violations,
     /// List axioms that weren't instantiated.
     pub diagnostics: Vec<ListDiagnostic>,
+    /// The member lists of its `owl:AllDisjointProperties` axioms, one per axiom.
+    pub(crate) disjoint_lists: Vec<Vec<u64>>,
     pub rounds: usize,
     pub phases: Phases,
+    /// The closure equates a literal with another term (an `owl:sameAs` with a literal
+    /// subject), a fact no store holds: the copies it makes of statements a later commit
+    /// writes are missing from that commit's maintenance.
+    pub literal_equality: bool,
 }
 
 /// The closure of `asserted` (any graphs) under `program`, its axioms included.
@@ -97,12 +104,12 @@ impl Program {
         }
         debug_assert_eq!(empty.len_in(ReadModel::Asserted), 0);
         let mut unstorable = Vec::new();
-        closure_with(self, empty, operation, memory, Some(&mut unstorable))?;
+        materialise_with_unstorable(self, empty, operation, memory, &mut unstorable)?;
         Ok(*self.axioms_storable.get_or_init(|| unstorable.is_empty()))
     }
 }
 
-/// [`materialise_with`]'s work, the unstorable facts kept where `unstorable` asks for them.
+/// [`materialise_with`]'s work, the facts no store can hold appended to `unstorable` where given.
 /// Every full closure is a bulk phase ([`nrese_exec::memory::HugePages::Bulk`]): a store's
 /// rematerialisation and a commit's or first load's rebuild ([`super::maintain`]) alike.
 fn closure_with(
@@ -112,13 +119,23 @@ fn closure_with(
     memory: &Arc<Budget>,
     mut unstorable: Option<&mut Vec<Triple>>,
 ) -> Result<Closure, delta::Interrupted> {
+    #[cfg(test)]
+    crate::witness::add(crate::witness::Site::FullMaterialisation, 1);
     let _huge_pages = nrese_exec::memory::HugePagesPhase::begin();
     nrese_exec::heap::phase("reasoner: input");
     let (input, axioms) = input_of(program, snapshot);
     let schema = program.schema_for(snapshot);
     let result = match program.same_as.filter(|_| program.by_representatives) {
         Some(same_as) => {
-            match by_representatives(program, input, same_as, &schema, stop, memory)? {
+            match by_representatives(
+                program,
+                &program.rules,
+                input,
+                same_as,
+                &schema,
+                stop,
+                memory,
+            )? {
                 // A class holding rdf:nil reads every list through it as empty: computed
                 // again by replication. A compact stack keeps the closure over
                 // representatives.
@@ -156,16 +173,63 @@ fn closure_with(
             program.store_representatives.then_some(&result.classes),
             &|id| snapshot.decode(TermId::from_raw(id)),
             memory,
+            program.lexical_invalidity_clashes(),
         ));
     }
+    if violations.complete() {
+        // The closure's input, as the term denial reads it: the asserted facts and the
+        // program's axioms nothing asserts, and what the rules derived.
+        let inferred = || result.derived.iter().chain(&axioms);
+        let disjoint = disjoint_properties(
+            program,
+            snapshot,
+            ReadModel::Asserted,
+            inferred().copied(),
+            result.disjoint_lists.clone(),
+        );
+        if !disjoint.is_empty() {
+            // Each disjoint property's asserted facts, read by predicate from the snapshot's
+            // index, and its inferred ones; every one of them is the state's own.
+            let asserted = disjoint.properties().into_iter().flat_map(|p| {
+                let facts = pattern([None, Some(p), None], GraphSelector::Any);
+                snapshot.quads_for_pattern_in(ReadModel::Asserted, &facts)
+            });
+            let derived = inferred().filter(|&&[_, p, _]| disjoint.has(p));
+            let compact = program.store_representatives.then_some(&result.classes);
+            // Each fact and pair counts on the operation's stop.
+            let fired: crate::eval::Stop<'_> = &|| stop.fired();
+            let poll = crate::eval::Poller::new(fired).ok_or_else(|| stop.interrupted())?;
+            let clashes = super::datatypes::disjoint_values_within(
+                asserted
+                    .map(triple)
+                    .chain(derived.copied())
+                    .map(|f| (f, true)),
+                &disjoint,
+                // Every fact is the state's own, so each counts as added.
+                &|_, _| false,
+                &|s| compact.map_or(s, |classes| classes.representative(s)),
+                &|id| snapshot.decode(TermId::from_raw(id)),
+                memory,
+                &poll,
+            );
+            violations.append(clashes.map_err(|_| stop.interrupted())?);
+        }
+    }
+    let mut literal_equality = false;
     nrese_exec::heap::phase("store: encode");
     // At its exact size: collected by doubling, the list held up to twice the facts, and
-    // at a doubling three times, beside them (LUBM 1000: 6.6 GB at this step's peak).
+    // at a doubling three times beside them (LUBM 1000: 6.6 GB at this step's peak).
     let mut inferred = Vec::with_capacity(result.derived.len() + axioms.len());
     for t in result.derived.into_iter().chain(axioms) {
+        if let Some(crate::lists::TableKind::Internal) = crate::lists::table_kind(t) {
+            continue;
+        }
         if storable(t) {
             inferred.push(encode(t));
-        } else if let Some(unstorable) = unstorable.as_deref_mut() {
+            continue;
+        }
+        literal_equality |= super::equates_literal(t, program.same_as);
+        if let Some(unstorable) = unstorable.as_deref_mut() {
             unstorable.push(t);
         }
     }
@@ -173,9 +237,34 @@ fn closure_with(
         inferred,
         violations,
         diagnostics: result.diagnostics,
+        disjoint_lists: result.disjoint_lists,
         rounds: result.rounds,
         phases: result.phases,
+        literal_equality,
     })
+}
+
+/// The properties `program`'s rules hold disjoint in a state: its `owl:propertyDisjointWith`
+/// facts in `snapshot`'s `model` (read by predicate) and in `added`, and the member lists of
+/// its `owl:AllDisjointProperties` axioms, `lists`.
+pub(super) fn disjoint_properties(
+    program: &Program,
+    snapshot: &Snapshot,
+    model: ReadModel,
+    added: impl Iterator<Item = Triple>,
+    lists: Vec<Vec<u64>>,
+) -> DisjointProperties {
+    let pairs: Vec<(u64, u64)> = match program.property_disjoint_with {
+        Some(pdw) => {
+            let facts = pattern([None, Some(pdw), None], GraphSelector::Any);
+            (snapshot.quads_for_pattern_in(model, &facts).map(triple))
+                .chain(added.filter(|&[_, p, _]| p == pdw))
+                .map(|[p, _, q]| (p, q))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    DisjointProperties::new(pairs, lists)
 }
 
 /// Facts grouped by predicate: each predicate once, its `(object, subject)` pairs sorted.
@@ -211,6 +300,7 @@ fn input_of(program: &Program, snapshot: &Snapshot) -> (Grouped, Vec<Triple>) {
 /// replacement rules.
 fn by_representatives(
     program: &Program,
+    rules: &[Rule],
     input: Grouped,
     same_as: u64,
     schema: &Schema,
@@ -223,7 +313,7 @@ fn by_representatives(
     };
     let mut result = batch::materialise_representatives_with(
         batch::Input::Grouped(input),
-        &program.rules,
+        rules,
         program.lists.as_ref(),
         schema,
         listing,

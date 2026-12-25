@@ -21,7 +21,10 @@ use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
 use serde::{Deserialize, Serialize};
 
 use super::rdf::{self, iri, term};
+use nrese_exec::Envelope;
+
 use super::{AccessError, AccessState, Level, Principal};
+use crate::query_executor::ParseCharge;
 use crate::{NamespaceMap, SparqlUpdateRequest, StoreService};
 
 /// The graph of the saved queries in the system store.
@@ -115,30 +118,47 @@ fn level(state: &AccessState, principal: &Principal, space: &str) -> Option<Leve
 }
 
 /// Fails unless `text` parses as a SPARQL query or update; a prefix it doesn't declare
-/// means what `namespaces` bind it to.
-fn check(text: &str, namespaces: &NamespaceMap) -> Result<(), AccessError> {
-    if nrese_sparql::compat::parse_query(text, Some(namespaces)).is_ok() {
-        return Ok(());
+/// means what `namespaces` bind it to. Parsed charged to `memory`: its refusal is the
+/// request's, whichever parse it ends. Once done, `memory`'s credit goes back to the server,
+/// which then holds nothing for the check through the write that follows.
+fn check(text: &str, namespaces: &NamespaceMap, memory: &Envelope) -> Result<(), AccessError> {
+    // Every reading's charge has dropped when `readings` returns.
+    let checked = readings(text, namespaces, memory);
+    memory.return_credit();
+    checked
+}
+
+/// [`check`]'s readings, the query's and then the update's, each charged on its own.
+fn readings(text: &str, namespaces: &NamespaceMap, memory: &Envelope) -> Result<(), AccessError> {
+    // Each attempt is charged on its own, held while what it parsed is.
+    let charge = || ParseCharge::on(memory);
+    let first = charge();
+    let refused = |error: &nrese_sparql_syntax::SparqlSyntaxError| {
+        let refused = error.memory_refusal()?;
+        let exceeded = refused.0.downcast_ref::<nrese_exec::BudgetExceeded>()?;
+        Some(AccessError::MemoryLimit(*exceeded))
+    };
+    let query = nrese_sparql::compat::parse_query_charged(text, Some(namespaces), first.clone());
+    let error = match query {
+        Ok(_) => return Ok(()),
+        Err(error) => error,
+    };
+    drop(first);
+    if let Some(refused) = refused(&error) {
+        return Err(refused);
     }
-    let mut parser = nrese_sparql_syntax::SparqlParser::new();
-    for (prefix, namespace) in namespaces {
-        parser = match parser
-            .clone()
-            .with_prefix(prefix.clone(), namespace.clone())
-        {
-            Ok(with) => with,
-            Err(_) => parser,
-        };
-    }
-    if parser.parse_update(text).is_ok() {
-        return Ok(());
-    }
-    // The query's error: what a saved query mostly is.
-    match nrese_sparql::compat::parse_query(text, Some(namespaces)) {
-        Err(error) => Err(AccessError::Invalid(format!(
-            "neither a SPARQL query nor an update: {error}"
-        ))),
+    // Read as its run reads it (`nrese_sparql::compat`), its charge declared before the
+    // update, so released after it is freed.
+    let held = charge();
+    let update = nrese_sparql::compat::parse_update_charged(text, namespaces, held.clone());
+    match update {
         Ok(_) => Ok(()),
+        // A refusal of its HAVING's aliases is the update's own, as its run's is.
+        Err(again) if again.is_aliases_nested() => Err(AccessError::Invalid(again.to_string())),
+        Err(again) => Err(refused(&again).unwrap_or_else(|| {
+            // The query's error: what a saved query mostly is.
+            AccessError::Invalid(format!("neither a SPARQL query nor an update: {error}"))
+        })),
     }
 }
 
@@ -304,6 +324,21 @@ impl super::AccessControl {
         draft: QueryDraft,
         namespaces: &NamespaceMap,
     ) -> Result<SavedQuery, AccessError> {
+        let room = Envelope::new(None, None);
+        self.save_query_within(principal, space, name, draft, namespaces, &room)
+    }
+
+    /// [`Self::save_query`] of a request whose memory is `memory`: its check is charged to
+    /// it.
+    pub fn save_query_within(
+        &self,
+        principal: &Principal,
+        space: &str,
+        name: &str,
+        draft: QueryDraft,
+        namespaces: &NamespaceMap,
+        memory: &Envelope,
+    ) -> Result<SavedQuery, AccessError> {
         let state = self.state();
         let exists = match space.strip_prefix('~') {
             Some(user) => super::valid_user_name(user),
@@ -330,7 +365,7 @@ impl super::AccessControl {
                 "'{name}' can't name a query (letters, digits, '.', '_', '-')"
             )));
         }
-        check(&draft.query, namespaces)?;
+        check(&draft.query, namespaces, memory)?;
         let blank = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
         let saved = SavedQuery {
             space: space.to_owned(),

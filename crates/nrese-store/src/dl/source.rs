@@ -2,12 +2,16 @@
 //! graph, read by `nrese-owl`'s reverse RDF mapping over the store's term ids (no string
 //! is decoded but the literals the data axioms need).
 
+use std::collections::{HashMap, HashSet};
+
 use nrese_engine::{
-    GraphSelector, PendingWrite, QuadPattern, ReadModel, Snapshot, TermId, Transaction,
+    CountedSnapshot, EncodedQuad, GraphSelector, PendingWrite, QuadPattern, ReadModel, Snapshot,
+    TermId, Transaction,
 };
+use nrese_exec::Stop;
 
 use crate::StoreResult;
-use nrese_owl::{Ontology, Statement, TermKind, Terms};
+use nrese_owl::{FoldedRead, Ontology, Statement, TermKind, Terms, Treatments};
 use nrese_rdf::{NamedNodeRef, Term};
 
 /// The individuals entailment tests add to an ontology (`¬(C ⊑ D)` as `(C ⊓ ¬D)(x)`):
@@ -113,13 +117,22 @@ pub(crate) struct StoreTerms<'a> {
     pub lookup: &'a dyn Fn(&str) -> Option<TermId>,
 }
 
+/// A store term's kind as the mapper reads it.
+pub(crate) fn mapper_kind(term: nrese_owl::Term) -> TermKind {
+    match TermId::from_raw(term).kind() {
+        nrese_engine::TermKind::Iri => TermKind::Iri,
+        nrese_engine::TermKind::BlankNode => TermKind::Blank,
+        _ => TermKind::Literal,
+    }
+}
+
 impl Terms for StoreTerms<'_> {
     fn kind(&self, term: nrese_owl::Term) -> TermKind {
-        match TermId::from_raw(term).kind() {
-            nrese_engine::TermKind::Iri => TermKind::Iri,
-            nrese_engine::TermKind::BlankNode => TermKind::Blank,
-            _ => TermKind::Literal,
-        }
+        mapper_kind(term)
+    }
+
+    fn is_literal(&self, term: nrese_owl::Term) -> bool {
+        TermId::from_raw(term).kind().is_literal()
     }
 
     fn lexical(&self, term: nrese_owl::Term) -> Option<String> {
@@ -169,91 +182,361 @@ fn statement(q: nrese_engine::EncodedQuad) -> Statement {
     }
 }
 
-/// Every asserted statement of `quads`, charged to `budget` as they are collected (SYN-61:
-/// a store-scale list, the reader's scratch, freed once the ontology is read).
-fn statements<B: std::ops::Deref<Target = nrese_exec::Budget>>(
-    quads: impl Iterator<Item = nrese_engine::EncodedQuad>,
-    budget: B,
-) -> Result<nrese_exec::ChargedVec<Statement, B>, nrese_exec::BudgetExceeded> {
-    let mut statements = nrese_exec::ChargedVec::new(budget);
-    for q in quads {
-        statements.push(statement(q))?;
+/// A snapshot's asserted statements plus any pending changes, in transaction read order.
+/// Reified mains seek the base index and a pending SPO index built on the first probe.
+struct PendingAssertions<'view, 'engine> {
+    tx: Option<&'view Transaction<'engine>>,
+    snapshot: &'view Snapshot,
+    base: CountedSnapshot,
+    deletes: HashSet<EncodedQuad>,
+    inserts: std::cell::OnceCell<Result<HashSet<[TermId; 3]>, Stop>>,
+}
+
+impl<'view, 'engine> PendingAssertions<'view, 'engine> {
+    fn snapshot(snapshot: &'view Snapshot) -> Self {
+        Self {
+            tx: None,
+            snapshot,
+            base: snapshot.counted(),
+            deletes: HashSet::new(),
+            inserts: std::cell::OnceCell::new(),
+        }
     }
-    Ok(statements)
+
+    fn pending(tx: &'view Transaction<'engine>, stop: &dyn Fn() -> bool) -> Result<Self, Stop> {
+        let mut view = Self::snapshot(tx.base());
+        view.tx = Some(tx);
+        view.deletes = nrese_owl::Poll::new(stop)?.collect(tx.deleted())?;
+        Ok(view)
+    }
+
+    fn decode(&self, id: TermId) -> Option<Term> {
+        match self.tx {
+            Some(tx) => tx.decode(id),
+            None => self.snapshot.decode(id),
+        }
+    }
+
+    fn lookup(&self, iri: &str) -> Option<TermId> {
+        let term = NamedNodeRef::new_unchecked(iri).into();
+        match self.tx {
+            Some(tx) => tx.lookup(term),
+            None => self.snapshot.lookup(term),
+        }
+    }
+
+    fn inserted(&self) -> impl Iterator<Item = EncodedQuad> + '_ {
+        self.tx.into_iter().flat_map(|tx| tx.inserted())
+    }
+
+    fn scan<'a>(
+        &'a self,
+        visit: nrese_engine::visit::Visitor<'a>,
+    ) -> impl Iterator<Item = Result<EncodedQuad, Stop>> + 'a {
+        self.base
+            .quads(ReadModel::Asserted, &ANY, visit)
+            .filter_map(|quad| match quad {
+                Ok(q) if self.deletes.contains(&q) => None,
+                other => Some(other.map_err(|_| Stop::Cancelled)),
+            })
+            .chain(
+                self.inserted()
+                    .map(move |q| visit(1).then_some(q).ok_or(Stop::Cancelled)),
+            )
+    }
+
+    fn contains(
+        &self,
+        spo: [TermId; 3],
+        visit: nrese_engine::visit::Visitor<'_>,
+    ) -> Result<bool, Stop> {
+        let inserts = self.inserts.get_or_init(|| {
+            self.inserted()
+                .map(|q| {
+                    visit(1)
+                        .then_some([q.subject, q.predicate, q.object])
+                        .ok_or(Stop::Cancelled)
+                })
+                .collect()
+        });
+        if inserts.as_ref().map_err(|&stop| stop)?.contains(&spo) {
+            return Ok(true);
+        }
+        let [s, p, o] = spo;
+        let pattern = QuadPattern {
+            subject: Some(s),
+            predicate: Some(p),
+            object: Some(o),
+            graph: GraphSelector::Any,
+        };
+        for quad in self.base.quads(ReadModel::Asserted, &pattern, visit) {
+            if !self.deletes.contains(&quad.map_err(|_| Stop::Cancelled)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
-/// The ontology of a transaction's asserted statements, after its changes, its scratch
-/// charged to `budget` (refused: `Err`, nothing kept). O(asserted).
-pub(crate) fn read_pending<B: std::ops::Deref<Target = nrese_exec::Budget>>(
-    tx: &Transaction<'_>,
-    budget: B,
-) -> Result<Ontology, nrese_exec::BudgetExceeded> {
-    let statements = statements(tx.quads_for_pattern_in(ReadModel::Asserted, &ANY), budget)?;
-    let decode = |id| tx.decode(id);
-    let lookup = |iri: &str| tx.lookup(NamedNodeRef::new_unchecked(iri).into());
-    Ok(nrese_owl::read(
-        &statements,
+pub(crate) type LiteralJudge = fn(TermId, &dyn Fn(TermId) -> Option<Term>) -> bool;
+
+fn folded(
+    view: PendingAssertions<'_, '_>,
+    treatments: &Treatments,
+    judge: Option<LiteralJudge>,
+    stop: &dyn Fn() -> bool,
+) -> Result<FoldedRead, Stop> {
+    let poll = super::query::polled(stop);
+    let visit = |units| !poll.spend(units);
+    let decode = |id| view.decode(id);
+    let lookup = |iri: &str| view.lookup(iri);
+    let judge = judge.map(|is_ill_typed| {
+        let mut judged = HashMap::new();
+        move |raw| {
+            let id = TermId::from_raw(raw);
+            id.kind().is_dictionary_literal()
+                && *judged
+                    .entry(id)
+                    .or_insert_with(|| is_ill_typed(id, &decode))
+        }
+    });
+    let mut read = nrese_owl::read_folded(
+        || view.scan(&visit).map(|quad| quad.map(statement)),
+        |spo| view.contains(spo.map(TermId::from_raw), &visit),
+        judge,
         &StoreTerms {
             decode: &decode,
             lookup: &lookup,
         },
-    ))
+        stop,
+    )?;
+    read.ontology.treat(treatments);
+    Ok(read)
 }
 
-/// The ontology of a transaction's statements asserted in the graphs `readable` admits,
-/// after its changes: what a reader of only those graphs sees (a statement asserted there
-/// and elsewhere too is one of them). Its scratch charged to `budget` as [`read_pending`]'s.
-pub(crate) fn read_pending_where<B: std::ops::Deref<Target = nrese_exec::Budget>>(
+/// The pending asserted union, with the plain assertions folded into evidence.
+pub(crate) fn fold_pending(
     tx: &Transaction<'_>,
-    budget: B,
-    readable: impl Fn(nrese_engine::TermId) -> bool,
-) -> Result<Ontology, nrese_exec::BudgetExceeded> {
-    let quads = tx
-        .quads_for_pattern_in(ReadModel::Asserted, &ANY)
-        .filter(|quad| readable(quad.graph));
-    let statements = statements(quads, budget)?;
-    let decode = |id| tx.decode(id);
-    let lookup = |iri: &str| tx.lookup(NamedNodeRef::new_unchecked(iri).into());
-    Ok(nrese_owl::read(
-        &statements,
-        &StoreTerms {
-            decode: &decode,
-            lookup: &lookup,
-        },
-    ))
+    treatments: &Treatments,
+    judge: Option<LiteralJudge>,
+    stop: &dyn Fn() -> bool,
+) -> Result<FoldedRead, Stop> {
+    folded(
+        PendingAssertions::pending(tx, stop)?,
+        treatments,
+        judge,
+        stop,
+    )
 }
 
-/// The ontology of a snapshot's asserted statements, its scratch charged to `budget`
-/// (refused: `Err`, nothing kept). O(asserted).
-pub(crate) fn read_snapshot<B: std::ops::Deref<Target = nrese_exec::Budget>>(
+/// The asserted union of a snapshot, with the plain assertions folded into evidence.
+pub(crate) fn fold_snapshot(
     snapshot: &Snapshot,
-    budget: B,
-) -> Result<Ontology, nrese_exec::BudgetExceeded> {
-    Ok(read_premise(snapshot, budget)?.0)
+    treatments: &Treatments,
+    judge: Option<LiteralJudge>,
+    stop: &dyn Fn() -> bool,
+) -> Result<FoldedRead, Stop> {
+    folded(
+        PendingAssertions::snapshot(snapshot),
+        treatments,
+        judge,
+        stop,
+    )
+}
+
+/// The folded asserted union together with the context for its assertion classifier, as the
+/// OWL 2 QL consistency assessment reads it: without the statements that declare a property
+/// an annotation property (`owl:AnnotationProperty`, or OWL 1's `owl:OntologyProperty`, which
+/// the mapping reads alike). The `owl2-ql` rules read an annotation property's statements as
+/// any property's, and so does the assessment, so a declaration in any graph, one a writer
+/// can't read included, changes none of its verdicts. The built-in annotation properties are
+/// the vocabulary's and stay annotations.
+pub(crate) fn fold_snapshot_with_context(
+    snapshot: &Snapshot,
+    treatments: &Treatments,
+    stop: &dyn Fn() -> bool,
+) -> Result<(FoldedRead, nrese_owl::mapping::ReadingContext), Stop> {
+    let view = PendingAssertions::snapshot(snapshot);
+    let poll = super::query::polled(stop);
+    let visit = |units| !poll.spend(units);
+    let rdf_type = view.lookup(nrese_rdf::vocab::rdf::TYPE.as_str());
+    let declarations = [
+        view.lookup("http://www.w3.org/2002/07/owl#AnnotationProperty"),
+        view.lookup("http://www.w3.org/2002/07/owl#OntologyProperty"),
+    ];
+    let declares_annotation =
+        |[_, p, o]: [TermId; 3]| Some(p) == rdf_type && declarations.contains(&Some(o));
+    let (mut read, context) = nrese_owl::mapping::read_folded_with_context(
+        || {
+            view.scan(&visit)
+                .filter(|quad| {
+                    !quad
+                        .as_ref()
+                        .is_ok_and(|q| declares_annotation([q.subject, q.predicate, q.object]))
+                })
+                .map(|quad| quad.map(statement))
+        },
+        |spo| {
+            let spo = spo.map(TermId::from_raw);
+            if declares_annotation(spo) {
+                return Ok(false);
+            }
+            view.contains(spo, &visit)
+        },
+        None::<fn(u64) -> bool>,
+        &StoreTerms {
+            decode: &|id| view.decode(id),
+            lookup: &|iri| view.lookup(iri),
+        },
+        stop,
+    )?;
+    read.ontology.treat(treatments);
+    Ok((read, context))
+}
+
+/// The stored ontology of a transaction's asserted union, for exact reasoning.
+pub(crate) fn read_pending(
+    tx: &Transaction<'_>,
+    treatments: &Treatments,
+    stop: &dyn Fn() -> bool,
+) -> Result<Ontology, Stop> {
+    read_pending_where(tx, |_| true, treatments, stop)
+}
+
+/// The stored ontology of the pending asserted graphs `readable` allows.
+pub(crate) fn read_pending_where(
+    tx: &Transaction<'_>,
+    readable: impl Fn(TermId) -> bool,
+    treatments: &Treatments,
+    stop: &dyn Fn() -> bool,
+) -> Result<Ontology, Stop> {
+    stored(
+        PendingAssertions::pending(tx, stop)?,
+        readable,
+        treatments,
+        true,
+        Vec::new(),
+        push_statement,
+        stop,
+    )
+    .map(|read| read.0)
+}
+
+/// The stored ontology of a snapshot's asserted statements, for exact reasoning.
+pub(crate) fn read_snapshot(
+    snapshot: &Snapshot,
+    treatments: &Treatments,
+    stop: &dyn Fn() -> bool,
+) -> Result<Ontology, Stop> {
+    Ok(read_premise(snapshot, treatments, true, stop)?.0)
 }
 
 /// [`read_snapshot`], with the statements it read, which a conclusion is read beside
 /// (`nrese_owl::read_beside`).
-pub(crate) fn read_premise<B: std::ops::Deref<Target = nrese_exec::Budget>>(
+pub(crate) fn read_premise(
     snapshot: &Snapshot,
-    budget: B,
-) -> Result<(Ontology, nrese_exec::ChargedVec<Statement, B>), nrese_exec::BudgetExceeded> {
-    let statements = statements(
-        snapshot.quads_for_pattern_in(ReadModel::Asserted, &ANY),
-        budget,
-    )?;
-    let decode = |id| snapshot.decode(id);
-    let lookup = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+    treatments: &Treatments,
+    membership: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<(Ontology, Vec<Statement>), Stop> {
+    stored(
+        PendingAssertions::snapshot(snapshot),
+        |_| true,
+        treatments,
+        membership,
+        Vec::new(),
+        push_statement,
+        stop,
+    )
+}
+
+fn push_statement(rows: &mut Vec<Statement>, statement: Statement) -> Result<(), Stop> {
+    rows.push(statement);
+    Ok(())
+}
+
+/// QL's full premise and its charged statements, until admission uses the folded reader.
+#[cfg(test)]
+pub(crate) fn read_ql_premise<'a>(
+    snapshot: &Snapshot,
+    budget: &'a nrese_exec::Budget,
+    treatments: &Treatments,
+    stop: &dyn Fn() -> bool,
+) -> StoreResult<(
+    Ontology,
+    nrese_exec::ChargedVec<Statement, &'a nrese_exec::Budget>,
+)> {
+    stored(
+        PendingAssertions::snapshot(snapshot),
+        |_| true,
+        treatments,
+        true,
+        nrese_exec::ChargedVec::new(budget),
+        |rows, statement| rows.push(statement).map_err(Stop::from),
+        stop,
+    )
+    .map_err(|stop| match stop {
+        Stop::Memory(error) => error.into(),
+        _ => crate::StoreError::MaterialisationCancelled,
+    })
+}
+
+fn stored<S: std::ops::Deref<Target = [Statement]>>(
+    view: PendingAssertions<'_, '_>,
+    readable: impl Fn(TermId) -> bool,
+    treatments: &Treatments,
+    membership: bool,
+    mut statements: S,
+    push: impl Fn(&mut S, Statement) -> Result<(), Stop>,
+    stop: &dyn Fn() -> bool,
+) -> Result<(Ontology, S), Stop> {
+    let poll = super::query::polled(stop);
+    let visit = |units| !poll.spend(units);
+    for quad in view.scan(&visit) {
+        let quad = quad?;
+        if readable(quad.graph) {
+            push(&mut statements, statement(quad))?;
+        }
+    }
     let terms = StoreTerms {
-        decode: &decode,
-        lookup: &lookup,
+        decode: &|id| view.decode(id),
+        lookup: &|iri| view.lookup(iri),
     };
-    Ok((nrese_owl::read(&statements, &terms), statements))
+    let mut ontology = nrese_owl::read_within(
+        &statements,
+        &[],
+        &terms,
+        membership,
+        nrese_owl::DisjointReading::Canonical,
+        stop,
+    )?;
+    ontology.treat(treatments);
+    Ok((ontology, statements))
 }
 
 /// Why an ontology wasn't read: its statements didn't fit `budget`'s memory.
 pub(crate) fn refused(what: &str) -> String {
     nrese_dl::limits::Limit::Envelope.reached(format!("reading {what}'s statements"))
+}
+
+/// A stopped read leaves the task undecided.
+pub(crate) fn stopped(what: &str, task: &crate::service::DlStop) -> String {
+    stopped_on(what, task.deadline, &task.memory)
+}
+
+/// [`stopped`] with a caller-supplied deadline and shared process-memory watch.
+pub(crate) fn stopped_on(
+    what: &str,
+    deadline: nrese_dl::limits::Deadline,
+    memory: &crate::service::MemoryStop,
+) -> String {
+    if let Some(error) = memory.error(Default::default()) {
+        format!("reading {what}'s statements stopped at the memory watch: {error}")
+    } else if deadline.passed() {
+        nrese_dl::limits::Limit::Time.reached(format!("reading {what}'s statements"))
+    } else {
+        format!("reading {what}'s statements was stopped")
+    }
 }
 
 #[cfg(test)]

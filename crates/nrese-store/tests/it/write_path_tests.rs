@@ -211,6 +211,71 @@ fn sources(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
     }
 }
 
+/// Program selection, assessment and replica entailment share one setting decision.
+#[test]
+fn ql_setting_has_one_decider() {
+    let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    for krate in ["nrese-store", "nrese-server"] {
+        let root = crates.join(krate);
+        let mut files = Vec::new();
+        sources(&root, &root.join("src"), &mut files);
+        for (file, source) in files {
+            let allowed: &[&str] = match (krate, file.as_str()) {
+                ("nrese-store", "src/config.rs") => &[
+                    "pub ql_consistency: QlConsistency,",
+                    "ql_consistency: QlConsistency::Off,",
+                    "self.ql_consistency = setting;",
+                    "if self.ql_consistency == QlConsistency::Off",
+                ],
+                ("nrese-store", "src/lib.rs") => &["mod ql_consistency;"],
+                ("nrese-store", "src/service.rs") => {
+                    &["#[path = \"ql_consistency/process_memory_tests.rs\"]"]
+                }
+                ("nrese-server", "src/config/pinning_tests.rs") => {
+                    &["ql_consistency: QlConsistency::Off,"]
+                }
+                ("nrese-server", "src/config/settings.rs") => &["\"reasoner.ql_consistency\","],
+                ("nrese-server", "src/config/store_env.rs") => {
+                    &["ql_consistency: settings::QL_CONSISTENCY.read_choice("]
+                }
+                _ => &[],
+            };
+            let mentions: Vec<_> = source
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    !line.starts_with("//")
+                        && line
+                            .replace("crate::ql_consistency", "")
+                            .replace("ql_consistency::", "")
+                            .split(|c: char| !c.is_alphanumeric() && c != '_')
+                            .any(|token| token == "ql_consistency")
+                })
+                .collect();
+            assert_eq!(
+                mentions, allowed,
+                "{krate}/{file}: setting reads belong in StoreConfig"
+            );
+            // The decider lives in the config; the program it compiles is the same under
+            // either setting, so the config itself needs no decision.
+            if krate == "nrese-store" && file == "src/config.rs" {
+                assert!(
+                    source.contains("fn ql_assessment_mode("),
+                    "{file} must hold the decider"
+                );
+            }
+            if krate == "nrese-store"
+                && matches!(file.as_str(), "src/service.rs" | "src/entailment.rs")
+            {
+                assert!(
+                    source.contains(".ql_assessment_mode("),
+                    "{file} must use the decider"
+                );
+            }
+        }
+    }
+}
+
 /// The signature line of the function around line `at` of `lines`.
 fn enclosing_fn<'a>(lines: &[&'a str], at: usize) -> &'a str {
     lines[..=at]
@@ -258,6 +323,8 @@ fn no_public_method_commits_outside_the_pipeline() {
         "nrese-store/src/dl/classification.rs",
         "nrese-store/src/dl/bounds_memory_tests.rs",
         "nrese-store/src/dl/lower_tests.rs",
+        // A premise written under a process-memory limit its own gated write would meet.
+        "nrese-store/src/entailment_memory_tests.rs",
         // Data no pipeline commit wrote: U1's first build is a read's (its lock tests).
         "nrese-store/src/dl/bounds_lock_tests.rs",
         // ... and a prior state written without a commit, so that U1 gives up on a read, as
@@ -268,6 +335,8 @@ fn no_public_method_commits_outside_the_pipeline() {
         // ... and the U1 a cold read keeps, before any commit (dictionary lifecycle V1, item 5).
         "nrese-store/src/dl/source_tests.rs",
         "nrese-store/src/query_executor_tests.rs",
+        // Shapes written without the gate, to follow the shapes count through each writer.
+        "nrese-store/src/shacl_gate_state_tests.rs",
         // An access state from before ids, as an upgraded store holds it (SYN-64).
         "nrese-store/src/access/tests/identity.rs",
     ];

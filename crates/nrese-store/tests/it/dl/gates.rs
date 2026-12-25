@@ -7,6 +7,7 @@ use std::sync::Arc;
 use nrese_sparql::GraphAccess;
 use nrese_store::{
     DlAnswers, DlConfig, MutationPipeline, ReadScope, SparqlQueryRequest, StoreConfig, StoreError,
+    StoreService,
 };
 
 use super::queries::query;
@@ -144,16 +145,24 @@ fn dl_answers_derive_nothing_from_graphs_the_reader_cannot_read() {
 
 /// Spec (the replica's fail-closed form): a read replica interns no term
 /// (its dictionary continues the primary's). Where the bounds' terms haven't come with the
-/// records (the data was committed past the pipeline, by `StoreService::bulk_load`, so the
-/// primary never interned them), it answers over L, with no row outside the union's members,
-/// and says `not-certified`.
+/// records (the primary's data was committed past the pipeline, by
+/// `StoreService::bulk_load`, so the primary never interned them; the replica starts from
+/// the primary's image), it answers over L, with no row outside the union's members, and
+/// says `not-certified`.
 #[test]
 fn a_replica_interns_nothing_and_says_not_certified() {
+    let dirs = [(); 3].map(|()| tempfile::tempdir().expect("dir"));
+    let [primary_dir, image, replica_dir] = &dirs;
+    let primary = StoreService::new(StoreConfig::on_disk(primary_dir.path())).expect("primary");
+    crate::support::load_past_the_pipeline(&primary, &format!("{PREFIXES}\n{UNION}"));
+    let manifest = primary.backup_image(image.path()).expect("image");
+    let file = image.path().join(&manifest.file);
+    nrese_store::image_backup::place_image(&file, manifest, replica_dir.path()).expect("placed");
+    drop(primary);
     let dl = pipeline_of(StoreConfig {
         replica: true,
-        ..crate::support::in_memory_store_config()
+        ..StoreConfig::on_disk(replica_dir.path())
     });
-    crate::support::load_past_the_pipeline(dl.store(), &format!("{PREFIXES}\n{UNION}"));
     let terms = dl.store().engine_stats().dictionary.terms;
     let (rows, status) = query(&dl, "SELECT ?x { ?x a :D }");
     assert_eq!(

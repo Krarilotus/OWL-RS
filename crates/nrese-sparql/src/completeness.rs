@@ -26,15 +26,19 @@ pub struct Completeness {
     /// What `complete` refers to: the semantics whose certain answers the answers are
     /// measured against, set by whoever produces the status.
     pub regime: Option<Regime>,
-    /// Set where a procedure outside the regime's profile gave the answers.
+    /// Set where a procedure other than the regime's engines gave the answers, past what
+    /// those engines left out.
     pub outside: Option<Outside>,
 }
 
-/// Answers a procedure gave on an input outside the regime's profile, and what they
-/// guarantee (docs/design/owl2-dl.md §16).
+/// Answers a procedure gave past what the regime's engines left out of the input, and what
+/// they guarantee (docs/design/owl2-dl.md §16).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outside {
-    /// What in the input is outside the profile: `an irregular role hierarchy`.
+    /// Each cause the regime's engines left out that the procedure answers past, apart: the
+    /// reader's finding (`an irregular role hierarchy`, outside the profile) and the
+    /// engines' own omissions (`a role automaton the engine could not build`); only the
+    /// reader's finding puts the input outside the profile.
     pub what: Vec<&'static str>,
     /// The procedure that answered: `el`.
     pub by: &'static str,
@@ -122,7 +126,10 @@ impl fmt::Display for Reason {
     }
 }
 
-/// Answer counts between a lower and an upper bound (the DL bounds).
+/// Answer counts between a lower and an upper bound (the DL bounds): of the answers each
+/// evaluation found and the candidates it left undecided. Where the status isn't `complete` they
+/// bound nothing: an upper bound that doesn't cover every axiom can lack a certain answer, so
+/// `unresolved` 0 then says only that every candidate seen was decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
     pub lower: u64,
@@ -282,17 +289,14 @@ impl Completeness {
         self.outside = self.outside.take().or(other.outside);
     }
 
-    /// The value of the `NRESE-Completeness` header: the status, its regime, what is
-    /// outside its profile and by which procedure, then the bounds and the first reasons,
-    /// ASCII only (other characters escaped as `\u{…}`, quotes and backslashes with a
+    /// The value of the `NRESE-Completeness` header: the status, its regime, what its
+    /// engines left out and which procedure answered past it, then the bounds and the first
+    /// reasons, ASCII only (other characters escaped as `\u{…}`, quotes and backslashes with a
     /// backslash): `complete; regime=owl2-ql`, or
     /// `sound-only; regime=owl2-rl; reasons="ql: …; ql: …"`, with
-    /// `; outside="…"; by=…` where a procedure outside the profile answered and
+    /// `; outside="…"; by=…` where such a procedure answered and
     /// `; lower=…; upper=…; unresolved=…` where bounds are known.
     pub fn header(&self) -> String {
-        if self.certification_withheld {
-            return "not-certified".to_owned();
-        }
         let mut out = self.as_str().to_owned();
         if let Some(regime) = self.regime {
             out.push_str("; regime=");
@@ -313,9 +317,14 @@ impl Completeness {
         if self.reasons.is_empty() {
             return out;
         }
-        let mut text: Vec<String> = self
+        let mandatory = self
             .reasons
             .iter()
+            .enumerate()
+            .filter(|(index, reason)| *index >= SHOWN && reason.source == "consistency")
+            .map(|(_, reason)| reason);
+        let mut text: Vec<String> = mandatory
+            .chain(self.reasons.iter().take(SHOWN))
             .take(SHOWN)
             .map(ToString::to_string)
             .collect();

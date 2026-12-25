@@ -191,29 +191,19 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
     ("tableau/graph.rs", "pub const", "a node's flag bits"),
     ("tableau/search.rs", "WINDOW", "the restart window"),
     (
+        "dl/bounds.rs",
+        "REIFIED_CANDIDATES",
+        "nodes a commit's reification check walks per changed triple, past which it reads",
+    ),
+    (
+        "dl/bounds_carry.rs",
+        "PROBE_UNITS",
+        "work one carry-over probe does, past which the commit reads",
+    ),
+    (
         "dl/source.rs",
         "FRESH",
         "fresh individuals the entailment tests use",
-    ),
-    (
-        "dl/upper.rs",
-        "const TREE_NODE",
-        "the size of std's largest B-tree node, U1's stack's charge per node",
-    ),
-    (
-        "dl/upper.rs",
-        "const TREE_FACT",
-        "a B-tree's bytes per key at its least fill, U1's stack's charge per fact",
-    ),
-    (
-        "dl/upper.rs",
-        "const PREDICATE",
-        "a hash-table entry's bytes while it grows, U1's stack's charge per predicate",
-    ),
-    (
-        "dl/upper.rs",
-        "const FIRST",
-        "the trees' roots and the table's first allocation, U1's stack's first charge",
     ),
     (
         "dl/mod.rs",
@@ -242,13 +232,24 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
     ),
     (
         "dl/config.rs",
-        "Duration::from_secs(30 * 60)",
+        "DEFAULT_DL_TIMEOUT_SECS",
         "dl.timeout's default",
     ),
     (
         "dl/config.rs",
-        "max_candidates: Some(1_000)",
+        "DEFAULT_DL_MAX_CANDIDATES",
         "dl.max_candidates' default",
+    ),
+    ("dl/config.rs", "DEFAULT_DL_THREADS", "dl.threads's default"),
+    (
+        "dl/config.rs",
+        "DEFAULT_DL_MAX_JOIN:",
+        "dl.max_join's default",
+    ),
+    (
+        "dl/config.rs",
+        "DEFAULT_DL_MAX_JOIN_STEPS:",
+        "dl.max_join_steps' default",
     ),
 ];
 

@@ -4,10 +4,12 @@
 //! [`MutationTicket`] and maps [`MutationError`] to HTTP. It contains no write semantics:
 //! a timeout is only reported if the ticket guarantees the mutation was not committed.
 
+use axum::http::{HeaderMap, HeaderValue};
 use std::time::Duration;
 
 use nrese_store::{
     MutationCommand, MutationCommitReport, MutationError, MutationKind, MutationTicket, StoreError,
+    WriteEffect,
 };
 
 use crate::error::ApiError;
@@ -20,35 +22,73 @@ pub async fn run(
     access: &crate::access::AccessView,
     timeout: Duration,
     timeout_message: &'static str,
-) -> Result<MutationCommitReport, ApiError> {
+) -> Result<(MutationCommitReport, HeaderMap), ApiError> {
     state.ensure_serving()?;
     let pipeline = state.pipeline();
     let policy = state.policy();
     let requester = access.requester();
+    let gate = pipeline.store().config().shacl_gate;
+    let reads_shapes = requester
+        .read
+        .access()
+        .is_none_or(|read| read.allows(&pipeline.store().config().shapes_graph));
     let ticket = MutationTicket::checking(access.rights.clone());
-    let worker_ticket = ticket.clone();
-    let mut task =
-        tokio::task::spawn_blocking(move || pipeline.apply(command, &requester, &worker_ticket));
-
-    let joined = match tokio::time::timeout(timeout, &mut task).await {
-        Ok(joined) => joined,
-        Err(_) if ticket.cancel() => return Err(ApiError::timeout(timeout_message)),
-        // The commit already started; report its real outcome instead of a timeout.
-        Err(_) => task.await,
-    };
-    joined
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .map_err(|error| map_error(&policy, error, timeout_message))
+    let answer = super::effect::run(
+        state.repository_id(),
+        ticket.clone(),
+        timeout,
+        timeout_message,
+        super::effect::LostCancel::AwaitEnd,
+        None::<()>,
+        move |ticket, _| {
+            pipeline
+                .apply(command, &requester, ticket)
+                .map_err(|error| map_error(&policy, error, timeout_message))
+        },
+    )
+    .await;
+    answer.map(|answer| {
+        (
+            answer,
+            publication_headers(gate, reads_shapes, ticket.write_effect()),
+        )
+    })
 }
 
-/// The HTTP meaning of a failed mutation: the request's fault (4xx) or the server's (5xx).
+pub(super) fn publication_headers(
+    gate: nrese_store::ShaclGate,
+    reads_shapes: bool,
+    effect: WriteEffect,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let value = if gate == nrese_store::ShaclGate::Off {
+        None
+    } else if !reads_shapes {
+        Some(HeaderValue::from_static("not-shown"))
+    } else if let nrese_store::WriteEffect::Published { receipt, .. } = effect
+        && let nrese_store::ReceiptKind::Marked(cause) = receipt.kind()
+    {
+        Some(
+            HeaderValue::from_str(&format!("unchecked; cause={}", cause.as_str()))
+                .expect("static SHACL cause"),
+        )
+    } else {
+        None
+    };
+    if let Some(value) = value {
+        headers.insert("nrese-shacl", value);
+    }
+    headers
+}
+
+/// The HTTP status of a failed mutation, including conflicts with the repository's state.
 /// The store classifies its errors ([`StoreError::is_request_error`]); the transport only
 /// maps the classes, so every mutation kind reports a storage failure the same way.
 fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str) -> ApiError {
     match error {
         MutationError::Store { kind, source } => {
             if source.is_server_memory_limit() {
-                ApiError::unavailable(format!(
+                ApiError::out_of_memory(format!(
                     "{source} (budgets.total_query_memory, NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES)"
                 ))
             } else if source.is_memory_limit() {
@@ -57,6 +97,17 @@ fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str)
                 ))
             } else if matches!(source, StoreError::Forbidden(_)) {
                 ApiError::forbidden(source.to_string())
+            } else if source.is_replica_write() {
+                ApiError::conflict(source.to_string())
+            } else if source.is_term_too_deep() {
+                ApiError::bad_request(format!("{source} (rdf.max_triple_term_depth)"))
+            } else if let Some(stop @ StoreError::ProcessMemoryLimit { .. }) =
+                source.process_memory_stop()
+            {
+                // The process's limit, which every write's memory stop is (also one its
+                // pattern met): the server is busy, and the same write may succeed later. An
+                // unreadable memory stays its fault, told as the write's failure below.
+                crate::http::sparql::at_the_limit(stop)
             } else if !source.is_request_error() {
                 ApiError::internal(format!("{} failed: {source}", kind_name(kind)))
             } else if matches!(source, StoreError::SparqlSyntax(_)) {
@@ -65,14 +116,9 @@ fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str)
                 ApiError::bad_request(source.to_string())
             }
         }
-        MutationError::Rejected(reject) => {
-            let reject = *reject;
-            ApiError::rejected(
-                reject.kind,
-                reject.detail,
-                reject.explanation,
-                reject.attribution,
-            )
+        MutationError::Rejected(reject) => ApiError::rejected(*reject),
+        error @ MutationError::ShaclShapesUnusable(_) => {
+            ApiError::ShaclShapesUnusable(error.to_string())
         }
         MutationError::Cancelled => ApiError::timeout(timeout_message.to_owned()),
         error @ MutationError::Retired => ApiError::busy(error.to_string()),
@@ -110,9 +156,11 @@ mod tests {
             .status()
     }
 
-    /// Every mutation kind: the request's faults are 4xx, storage faults 5xx, a
-    /// cancellation a timeout.
+    /// Every mutation kind: the request's faults are 4xx and storage faults 5xx. A
+    /// cancellation is a timeout, an internal gate failure is 500, and unusable stored
+    /// shapes are a conflict.
     #[test]
+    #[allow(clippy::disallowed_methods)] // a syntax error of a text of its own
     fn failures_keep_their_meaning_for_every_mutation_kind() {
         let kinds = [
             MutationKind::Update,
@@ -137,7 +185,8 @@ mod tests {
                     "{kind:?}"
                 );
             }
-            let engine = StoreError::Engine(EngineError::Corruption("injected".to_owned()));
+            let engine =
+                StoreError::Engine(EngineError::Corruption("simulated failure".to_owned()));
             assert_eq!(
                 status(MutationError::Store {
                     kind,
@@ -153,17 +202,58 @@ mod tests {
                 "{kind:?}"
             );
         }
+        for (error, expected) in [
+            (MutationError::Cancelled, StatusCode::REQUEST_TIMEOUT),
+            (
+                MutationError::Gate("ill-formed SHACL shapes: a malformed path".to_owned()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                MutationError::ShaclShapesUnusable(vec!["a malformed path".to_owned()]),
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            assert_eq!(status(error), expected);
+        }
+    }
+
+    /// Spec: a read replica's refusal of a local write (`EngineError::ReplicaWrite`) is a
+    /// conflict with the server's role, 409, for every mutation kind and for a read's
+    /// mapping alike; never a server error.
+    #[test]
+    fn a_replicas_refusal_of_a_local_write_is_a_conflict() {
+        let refusal = || StoreError::Engine(EngineError::ReplicaWrite);
+        for kind in [
+            MutationKind::Update,
+            MutationKind::Tell,
+            MutationKind::GraphWrite,
+            MutationKind::GraphDelete,
+            MutationKind::Restore,
+            MutationKind::Statements,
+            MutationKind::Delta,
+        ] {
+            let source = refusal();
+            assert_eq!(
+                status(MutationError::Store { kind, source }),
+                StatusCode::CONFLICT,
+                "{kind:?}"
+            );
+        }
+        let read = crate::http::sparql::refused_or(refusal(), crate::error::ApiError::internal);
         assert_eq!(
-            status(MutationError::Cancelled),
-            StatusCode::REQUEST_TIMEOUT
+            read.into_response().status(),
+            StatusCode::CONFLICT,
+            "a read's"
         );
     }
 
-    /// DC-07: a commit stopped because the process's memory couldn't be read is the server's
-    /// fault, as one stopped at the memory limit is, and its message says what happened, not
-    /// that the limit was reached.
+    /// Spec: a commit stopped at the process's memory limit is refused for now, not failed:
+    /// 503 with `Retry-After`, as a shared budget with no room is (`docs/ops/http-api.md`), the
+    /// same write may succeed later. One stopped because the process's memory couldn't be read
+    /// is the server's fault (500), and its message says what happened, not that the limit was
+    /// reached.
     #[test]
-    fn an_unreadable_memory_stop_is_the_servers_fault_and_says_so() {
+    fn a_memory_stop_is_unavailable_for_now_and_an_unreadable_memory_the_servers_fault() {
         let kind = MutationKind::Update;
         let response = |source| {
             map_error(
@@ -175,7 +265,13 @@ mod tests {
         };
         let limit = response(StoreError::ProcessMemoryLimit { limit: 1 << 30 });
         let unread = response(StoreError::MemoryUnreadable { limit: 1 << 30 });
-        assert_eq!(limit.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(limit.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            limit
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER),
+            "a stop at the limit says when to try again"
+        );
         assert_eq!(unread.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let message = StoreError::MemoryUnreadable { limit: 1 << 30 }.to_string();
         assert!(message.contains("couldn't be read"), "{message}");
@@ -183,5 +279,37 @@ mod tests {
             !message.contains("at the process's memory limit"),
             "{message}"
         );
+    }
+
+    /// Spec: an update whose `WHERE` met the process's memory stop, which its evaluation
+    /// carries as its dataset's failure, is answered as the stop itself: 503 with
+    /// `Retry-After` at the limit, 500 where the memory couldn't be read.
+    #[test]
+    fn a_memory_stop_met_by_an_updates_pattern_is_answered_as_the_stop() {
+        use nrese_sparql::{QueryEvaluationError, UpdateError};
+        let response = |stop| {
+            let source = StoreError::SparqlUpdate(UpdateError::Evaluation(
+                QueryEvaluationError::Dataset(Box::new(stop)),
+            ));
+            map_error(
+                &PolicyConfig::default(),
+                MutationError::Store {
+                    kind: MutationKind::Update,
+                    source,
+                },
+                "timeout",
+            )
+            .into_response()
+        };
+        let limit = response(StoreError::ProcessMemoryLimit { limit: 1 << 30 });
+        assert_eq!(limit.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            limit
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER),
+            "a stop at the limit says when to try again"
+        );
+        let unread = response(StoreError::MemoryUnreadable { limit: 1 << 30 });
+        assert_eq!(unread.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

@@ -15,12 +15,14 @@ pub struct ReasoningRunRecord {
     pub inferred_inserted: u64,
     pub inferred_deleted: u64,
     pub consistency_violations: u64,
+    pub consistency: crate::service::ConsistencyReport,
     /// Their list stopped at its memory budget: `consistency_violations` is a lower bound.
     pub consistency_violations_at_least: bool,
     pub rounds: usize,
     pub elapsed_micros: u64,
     pub primary_reject: Option<RejectExplanation>,
     pub commit_attribution: Option<RejectAttribution>,
+    pub rule_reject: Option<(RejectExplanation, Option<RejectAttribution>)>,
     /// Ontology axioms the commit made unusable (at most
     /// [`crate::reasoning::MAX_REPORTED_DIAGNOSTICS`]), and how many there are.
     pub diagnostics: Vec<OntologyDiagnostic>,
@@ -32,12 +34,13 @@ pub struct ReasoningRunRecord {
 impl ReasoningRunRecord {
     pub fn from_report(
         report: &MaterialisationReport,
+        refused: bool,
         primary_reject: Option<RejectExplanation>,
         commit_attribution: Option<RejectAttribution>,
     ) -> Self {
         Self {
             revision: report.revision,
-            status: if report.violations > 0 {
+            status: if refused {
                 ReasonerRunStatus::Rejected
             } else {
                 ReasonerRunStatus::Completed
@@ -47,11 +50,13 @@ impl ReasoningRunRecord {
             inferred_inserted: report.inferred_inserted,
             inferred_deleted: report.inferred_deleted,
             consistency_violations: report.violations as u64,
+            consistency: report.consistency.clone(),
             consistency_violations_at_least: report.violations_at_least,
             rounds: report.rounds,
             elapsed_micros: u64::try_from(report.elapsed.as_micros()).unwrap_or(u64::MAX),
             primary_reject,
             commit_attribution,
+            rule_reject: None,
             diagnostics: report.diagnostics.clone(),
             diagnostics_total: report.diagnostics_total,
             work: report.work.clone(),

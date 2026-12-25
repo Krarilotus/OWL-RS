@@ -16,8 +16,7 @@
 //! representatives). The store's answers must all be certain, and every query that misses
 //! one must say `sound-only` (docs/design/ql-rewriting.md §7).
 //!
-//! `NRESE_QL_CASES` sets the number of cases (default 150 per test), `NRESE_QL_SEED` the
-//! seed.
+//! `NRESE_QL_CASES` overrides the number of cases, and `NRESE_QL_SEED` sets the seed.
 
 use crate::support::Writes;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -98,6 +97,7 @@ struct Tbox {
     /// `sub ⊑ sup`, closed under inverses.
     roles: Vec<(Role, Role)>,
     turtle: Vec<String>,
+    families: u16,
 }
 
 impl Tbox {
@@ -116,7 +116,10 @@ struct Extras {
     inverse_functional: Vec<usize>,
     same: Vec<(usize, usize)>,
     turtle: Vec<String>,
+    families: u8,
 }
+
+const EXTRA_AXIOMS: usize = 5;
 
 /// Extras over the properties, mostly over `generating` ones (the roles of existentials),
 /// where they meet anonymous individuals.
@@ -128,7 +131,9 @@ fn random_extras(rng: &mut Rng, generating: &[usize]) -> Extras {
         } else {
             rng.below(PROPERTIES)
         };
-        match rng.below(5) {
+        let kind = rng.below(EXTRA_AXIOMS);
+        e.families |= 1 << kind;
+        match kind {
             0 | 1 => {
                 e.chains.push((p, p, p));
                 e.turtle.push(format!(":P{p} a owl:TransitiveProperty ."));
@@ -151,6 +156,7 @@ fn random_extras(rng: &mut Rng, generating: &[usize]) -> Extras {
         }
     }
     if rng.chance(40) {
+        e.families |= 1 << EXTRA_AXIOMS;
         let (a, b) = (rng.below(INDIVIDUALS), rng.below(INDIVIDUALS));
         e.same.push((a, b));
         e.turtle.push(format!(":a{a} owl:sameAs :a{b} ."));
@@ -166,6 +172,8 @@ fn restriction(role: Role, filler: Option<usize>) -> String {
     )
 }
 
+const TBOX_FAMILIES: usize = 12;
+
 fn random_tbox(rng: &mut Rng) -> Tbox {
     let mut t = Tbox::default();
     let class = |rng: &mut Rng| rng.below(CLASSES);
@@ -176,11 +184,12 @@ fn random_tbox(rng: &mut Rng) -> Tbox {
     let axioms = 2 + rng.below(6);
     let mut generating = 0;
     for _ in 0..axioms {
-        let kind = rng.below(12);
+        let kind = rng.below(TBOX_FAMILIES);
         // At most three generating axioms keep the chase small.
         if matches!(kind, 1 | 2 | 8 | 9) && generating == 3 {
             continue;
         }
+        t.families |= 1 << kind;
         match kind {
             0 => {
                 let (a, b) = (class(rng), class(rng));
@@ -295,6 +304,21 @@ enum T {
 enum QAtom {
     Class(T, usize),
     Role(T, usize, T),
+}
+
+/// Clause and term constructors among queries whose answers have been checked.
+fn query_families(atoms: &[QAtom]) -> u8 {
+    let term = |t: T| match t {
+        T::Var(_) => 0b0100,
+        T::Ind(_) => 0b1000,
+    };
+    atoms.iter().fold(0, |families, atom| {
+        families
+            | match *atom {
+                QAtom::Class(t, _) => 0b0001 | term(t),
+                QAtom::Role(s, _, o) => 0b0010 | term(s) | term(o),
+            }
+    })
 }
 
 struct Query {
@@ -788,7 +812,10 @@ fn store_rows(store: &StoreService, query: &str) -> Vec<Vec<usize>> {
 
 /// [`store_rows`], and whether the store says they are complete (with its reasons).
 /// What the rewriting did for a query.
-fn store_report(store: &StoreService, query: &str) -> Option<nrese_sparql::ql::QlReport> {
+fn store_report(
+    store: &StoreService,
+    query: &str,
+) -> Option<nrese_sparql::ql::QlReport<nrese_store::Claim>> {
     let mut request = SparqlQueryRequest::all(query);
     request.solutions_format = SolutionsResultFormat::Tsv;
     store.execute_query(&request).ok()?.ql
@@ -802,7 +829,7 @@ fn store_answer(store: &StoreService, query: &str) -> (Vec<Vec<usize>>, Complete
         .unwrap_or_else(|e| panic!("{query}: {e}"));
     let completeness = result
         .ql
-        .map(|report| report.completeness)
+        .map(|report| (*report.completeness).clone())
         .unwrap_or_default();
     let text = String::from_utf8(result.payload).unwrap();
     let rows = text
@@ -837,7 +864,7 @@ pub(crate) fn store(
         } else {
             nrese_store::QlRewritingMode::Off
         },
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     store
@@ -852,12 +879,49 @@ pub(crate) fn store(
     store
 }
 
-#[test]
-fn rewritten_answers_are_the_certain_answers_of_random_ql_cases() {
-    let cases: usize = std::env::var("NRESE_QL_CASES")
+/// Draw through the last pinned witness, or draw 150 cases in the full form.
+/// A valid `NRESE_QL_CASES` overrides the count in the full form.
+fn cases(witnesses: Option<&[usize]>) -> usize {
+    let default = witnesses.map_or(150, |cases| cases.iter().max().unwrap() + 1);
+    std::env::var("NRESE_QL_CASES")
         .ok()
         .and_then(|n| n.parse().ok())
-        .unwrap_or(150);
+        .unwrap_or(default)
+}
+
+/// Replay the pinned QL cases when the tier is unset or `landing`, with no QL or fuzz seed or count.
+fn pinned() -> bool {
+    !crate::support::nightly()
+        && [
+            "NRESE_QL_CASES",
+            "NRESE_QL_SEED",
+            "NRESE_FUZZ_CASES",
+            "NRESE_FUZZ_SEED",
+        ]
+        .iter()
+        .all(|knob| std::env::var_os(knob).is_none())
+}
+
+// Case 1 catches a fault that drops certain answers. Case 22 catches one that drops EXISTS answers.
+fn ql_witnesses(extra: Option<usize>) -> Option<Vec<usize>> {
+    pinned().then(|| {
+        [
+            0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 15, 17, 19, 20, 22, 24, 26, 29, 31, 33, 41, 46,
+        ]
+        .into_iter()
+        .chain(extra)
+        .collect()
+    })
+}
+
+/// By default (tier unset or `landing`, with no QL or fuzz seed or count), this test compares pinned witnesses across both profiles. With `NRESE_CHECK_TIER=nightly`, a seed or a count, it draws 150 cases unless `NRESE_QL_CASES` supplies a valid count.
+#[test]
+fn rewritten_answers_are_the_certain_answers_of_random_ql_cases() {
+    let witnesses = ql_witnesses(None);
+    let witnesses = witnesses.as_deref();
+    let cases = cases(witnesses);
+    let (mut families, mut forms) = (0, BTreeSet::new());
+    let mut query_shapes = 0;
     let dir = tempfile::tempdir().unwrap();
     let seed = std::env::var("NRESE_QL_SEED")
         .ok()
@@ -888,6 +952,9 @@ fn rewritten_answers_are_the_certain_answers_of_random_ql_cases() {
             }
         }
         let queries: Vec<Query> = (0..4).map(|_| random_query(&mut rng)).collect();
+        if witnesses.is_some_and(|examples| !examples.contains(&case)) {
+            continue;
+        }
         let kinds: HashSet<(Role, Option<usize>)> =
             tbox.generating.iter().map(|&(_, r, f)| (r, f)).collect();
         let max_vars = queries.iter().map(|q| q.vars).max().unwrap_or(1);
@@ -921,17 +988,16 @@ fn rewritten_answers_are_the_certain_answers_of_random_ql_cases() {
             realised += store_report(&with, &query.sparql(false)).map_or(0, |r| r.realised);
             let (rows, completeness) = store_answer(&with, &query.sparql(true));
             let distinct: BTreeSet<Vec<usize>> = rows.into_iter().collect();
-            // Pure QL: nothing the rewriting doesn't follow.
-            assert!(
-                completeness.complete,
-                "case {case}: {completeness:?}\n{turtle}\n{}",
-                query.sparql(true)
-            );
             assert_eq!(
                 distinct,
                 certain,
                 "case {case} ({}):\n{turtle}\n{}",
                 ruleset.name(),
+                query.sparql(true)
+            );
+            assert!(
+                completeness.as_str() == "complete",
+                "case {case}: {completeness:?}\n{turtle}\n{}",
                 query.sparql(true)
             );
             // Bags: the materialised rows, and each further answer once.
@@ -963,6 +1029,11 @@ fn rewritten_answers_are_the_certain_answers_of_random_ql_cases() {
             }
             gained += added;
             checked += 1;
+            if witnesses.is_some() {
+                forms.insert((case % 2, query.answers.is_empty()));
+                families |= tbox.families;
+                query_shapes |= query_families(&query.atoms);
+            }
         }
     }
     eprintln!(
@@ -972,8 +1043,20 @@ fn rewritten_answers_are_the_certain_answers_of_random_ql_cases() {
         realised > 0,
         "no witness the data had: the check went untested"
     );
-    assert!(checked >= cases * 3, "too many cases skipped: {skipped}");
+    assert!(
+        checked >= witnesses.map_or(cases, <[usize]>::len) * 3,
+        "too many cases skipped: {skipped}"
+    );
     assert!(gained > 0, "no case exercised the rewriting");
+    if witnesses.is_some() {
+        assert_eq!(families.count_ones() as usize, TBOX_FAMILIES);
+        assert_eq!(query_shapes, 0b1111, "class, role, variable and individual");
+        assert_eq!(
+            forms.len(),
+            4,
+            "boolean and projected answers under both profiles: {forms:?}"
+        );
+    }
 }
 
 #[test]
@@ -1129,7 +1212,7 @@ fn owl_thing_on_the_left_answers_for_every_individual() {
         owl:someValuesFrom owl:Thing ] .";
     let edge = ":a0 :P0 :a1 .";
     let data = ":D a owl:DatatypeProperty . :a0 :D \"3\" .";
-    let ask = |store: &StoreService, query: &str| -> (String, String) {
+    let ask = |store: &StoreService, query: &str| {
         let result = store
             .execute_query(&SparqlQueryRequest::all(query))
             .unwrap_or_else(|e| panic!("{query}: {e}"));
@@ -1139,8 +1222,10 @@ fn owl_thing_on_the_left_answers_for_every_individual() {
         } else {
             "false"
         };
-        let status = result.completeness.map(|c| c.as_str()).unwrap_or("none");
-        (answer.to_owned(), status.to_owned())
+        (
+            answer.to_owned(),
+            result.completeness.as_deref().cloned().unwrap_or_default(),
+        )
     };
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
@@ -1156,14 +1241,14 @@ fn owl_thing_on_the_left_answers_for_every_individual() {
         ] {
             let (answer, status) = ask(&open(axiom), &query);
             if answer != "true" {
-                wrong.push(format!("{name}, {query}: {answer}, {status}"));
+                wrong.push(format!("{name}, {query}: {answer}, {status:?}"));
             }
         }
         // Guard: a class no axiom names has no member.
         let unseen = format!("ASK {{ ?x a <{E}Zzz> }}");
         let (answer, status) = ask(&open(top), &unseen);
-        if (answer.as_str(), status.as_str()) != ("false", "complete") {
-            wrong.push(format!("{name}, guard {unseen}: {answer}, {status}"));
+        if answer != "false" || status.as_str() != "complete" {
+            wrong.push(format!("{name}, guard {unseen}: {answer}, {status:?}"));
         }
         let store_ = open(&format!("{top}\n{edge}"));
         let through = format!("SELECT ?x {{ ?x <{E}P0> ?y . ?y a <{E}A> }}");
@@ -1185,9 +1270,9 @@ fn owl_thing_on_the_left_answers_for_every_individual() {
             .execute_query(&SparqlQueryRequest::all(literal.as_str()))
             .unwrap_or_else(|e| panic!("{literal}: {e}"));
         let text = String::from_utf8(result.payload).unwrap();
-        let status = result.completeness.map(|c| c.as_str()).unwrap_or("none");
-        if text.contains("\"3\"") || status != "complete" {
-            wrong.push(format!("{name}, guard {literal}: {text}, {status}"));
+        let status = result.completeness.as_deref().cloned().unwrap_or_default();
+        if text.contains("\"3\"") || status.as_str() != "complete" {
+            wrong.push(format!("{name}, guard {literal}: {text}, {status:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -1515,7 +1600,8 @@ fn existentials_bounded_restrictions_force_are_answered_or_reported() {
 ///
 /// Answered false, or reported `unsound`: under DL44's schema, `NOT EXISTS` of the loop.
 ///
-/// Guards, each with its specified answer, compared first:
+/// Guards, each with its specified answer, compared first. A guard can still
+/// carry the separate, revision-wide reason for undecided QL consistency.
 /// - `x : Person` and `x : Employed` of the third case, terms of the same axiom that no
 ///   uncovered conclusion reaches: `x`, complete (owl2-ql).
 /// - After `A ⊓ B ⊑ C` and `C ⊑ ∀R.D`, the edges of `R`, which the universal
@@ -1778,7 +1864,7 @@ fn axioms_outside_the_profile_are_answered_or_reported() {
     let z_query = format!("SELECT ?x WHERE {{ ?x a <{E}Z> }}");
     let z = vec![format!("x={E}z")];
     // Each guard's specified rows, compared before its status, and
-    // whether `complete` is required. The three nominal guards keep their
+    // whether the rewriting must cover the read. The three nominal guards keep their
     // answers only: equality is fail-closed for any nominal.
     let guards = [
         (
@@ -1821,7 +1907,7 @@ fn axioms_outside_the_profile_are_answered_or_reported() {
         (&edge_to_a, both.clone(), z_query.clone(), z.clone(), false),
         (&at_least_zero, both, z_query, z, true),
     ];
-    for (turtle, rulesets, query, expected, complete) in guards {
+    for (turtle, rulesets, query, expected, covered) in guards {
         for ruleset in rulesets {
             let dir = tempfile::tempdir().unwrap();
             let store = store(turtle, dir.path(), ruleset, true);
@@ -1845,16 +1931,26 @@ fn axioms_outside_the_profile_are_answered_or_reported() {
                 })
                 .collect();
             rows.sort();
-            let status = result.completeness.map(|c| c.as_str()).unwrap_or("none");
+            let clean = result.completeness.as_ref().is_none_or(|status| {
+                status.as_str() == "complete"
+                    || (ruleset == Ruleset::Owl2Ql
+                        && status.as_str() == "sound-only"
+                        && !status.reasons.is_empty()
+                        && status.reasons.iter().all(|reason| {
+                            reason.source == "consistency"
+                                && reason.text.contains("omitted-positive")
+                        }))
+            });
             if rows != expected {
                 wrong.push(format!(
                     "guard, {}, {query}: {rows:?}, expected {expected:?}",
                     ruleset.name()
                 ));
-            } else if complete && !matches!(status, "complete" | "none") {
+            } else if covered && !clean {
                 wrong.push(format!(
-                    "guard, {}, {query}: {status}, expected complete",
-                    ruleset.name()
+                    "guard, {}, {query}: {:?}, expected the rewriting to cover this read",
+                    ruleset.name(),
+                    result.completeness
                 ));
             }
         }
@@ -2035,8 +2131,10 @@ fn schema_the_reader_or_the_mapping_leaves_out_is_reported() {
                 .execute_query(&SparqlQueryRequest::all(query.as_str()))
                 .unwrap();
             let rows = select_rows(&result.payload);
-            let status = result.completeness.map(|c| c.as_str()).unwrap_or("none");
-            let claimed = matches!(status, "complete" | "none");
+            let claimed = result
+                .completeness
+                .as_ref()
+                .is_none_or(|status| status.as_str() == "complete");
             if rows != expected {
                 wrong.push(format!(
                     "{name}, {}, {query}: {rows:?}, expected {expected:?}",
@@ -2044,8 +2142,9 @@ fn schema_the_reader_or_the_mapping_leaves_out_is_reported() {
                 ));
             } else if claimed != complete {
                 wrong.push(format!(
-                    "{name}, {}, {query}: {status}, expected complete: {complete}",
-                    ruleset.name()
+                    "{name}, {}, {query}: {:?}, expected the clean read claim: {complete}",
+                    ruleset.name(),
+                    result.completeness
                 ));
             }
         }
@@ -2075,7 +2174,7 @@ fn an_axiom_the_reader_leaves_out_is_never_told_complete_under_owl2_ql() {
         let result = store
             .execute_query(&SparqlQueryRequest::all(query.as_str()))
             .unwrap();
-        let completeness = result.completeness.unwrap_or_default();
+        let completeness = result.completeness.as_deref().cloned().unwrap_or_default();
         (select_rows(&result.payload), completeness)
     };
     let a = vec![format!("x={E}a")];
@@ -2096,26 +2195,22 @@ fn an_axiom_the_reader_leaves_out_is_never_told_complete_under_owl2_ql() {
     );
     let (rows, status) = read(":D");
     assert_eq!(rows, a, "the control");
-    assert_eq!(
-        status.as_str(),
-        "complete",
-        "the control: {:?}",
-        status.reasons
-    );
+    assert_eq!(status.as_str(), "complete", "the control: {status:?}");
 }
 
-/// A membership the reader leaves out lowers the rewriting's claim under owl2-ql, as a
-/// left-out axiom does (I24c-2). `rdf:List a [ owl:intersectionOf ( :C :D ) ]` makes
-/// `rdf:List` a `C` (OWL 2 Direct Semantics §2.3; the RL tables' cls-int2), but `rdf:List`
-/// is a reserved name, which the reader leaves out with its membership. Where it is the
-/// expression's only member, the members of `C` include the asserted `c` and are never
-/// told `complete`: on a fresh read `sound-only`, with the reader's reason; on a read
-/// after the membership is added to a store whose schema was read with the expression
-/// memberless (`complete` then, nothing being in it), not `complete` and not without a
-/// status (the store tells such a commit `not-certified`; nrese-sparql's QL tests drive
-/// the kept schema's own path, a fresh read's equal at each commit).
+/// A reserved name's membership of an expression outside OWL 2 QL lowers the rewriting's
+/// claim under owl2-ql. `rdf:List a [ owl:intersectionOf ( :C :D ) ]` makes
+/// `rdf:List` a `C` (OWL 2 Direct Semantics §2.3; the RL tables' cls-int2), which the
+/// owl2-ql closure doesn't apply. The TBox reads that the intersection has a member, not
+/// which: where `rdf:List` is its only member, the members of `C` include the asserted `c`
+/// and are never told `complete`: on a fresh read `sound-only`, with the reason of a
+/// member of an expression outside the profile; on a read after the membership is added
+/// to a store whose schema was read with the expression memberless (`complete` then,
+/// nothing being in it), not `complete` and not without a status (the store, written
+/// through an owl2-ql pipeline, tells it `sound-only` with that reason; nrese-sparql's QL
+/// tests drive the kept schema's own path, a fresh read's equal at each commit).
 #[test]
-fn a_membership_the_reader_leaves_out_is_never_told_complete_under_owl2_ql() {
+fn a_reserved_names_membership_is_never_told_complete_under_owl2_ql() {
     use nrese_store::SparqlUpdateRequest;
 
     let head = format!(
@@ -2147,7 +2242,7 @@ fn a_membership_the_reader_leaves_out_is_never_told_complete_under_owl2_ql() {
         let (rows, status, reasons) = told;
         let reason = reasons
             .iter()
-            .any(|r| r.contains("reserved vocabulary used as an entity") && r.contains(list));
+            .any(|r| r.contains("outside the profile whose rules the closure applies"));
         let held = match fresh {
             true => status == "sound-only" && reason,
             false => !matches!(status.as_str(), "complete" | "none"),
@@ -2175,8 +2270,14 @@ fn a_membership_the_reader_leaves_out_is_never_told_complete_under_owl2_ql() {
         Ruleset::Owl2Ql,
         true,
     );
-    // Its commits keep the owl2-ql closure, and so the rewriting, after the update.
-    cached.use_reasoning_rules(Some(Ruleset::Owl2Ql.into()));
+    // Its commits keep the owl2-ql closure, and so the rewriting, after the update: they go
+    // through an owl2-ql pipeline, which registers the closure's rules with the store.
+    let writer = nrese_store::MutationPipeline::new(
+        std::sync::Arc::new(cached.clone()),
+        std::sync::Arc::new(nrese_reasoner::ReasonerService::new(
+            nrese_reasoner::ReasonerConfig::for_mode(nrese_reasoner::ReasoningMode::Owl2Ql),
+        )),
+    );
     let before = told(&cached);
     assert_eq!(
         (&before.0, before.1.as_str()),
@@ -2184,7 +2285,7 @@ fn a_membership_the_reader_leaves_out_is_never_told_complete_under_owl2_ql() {
         "before the membership: {:?}",
         before.2
     );
-    cached
+    writer
         .execute_update(&SparqlUpdateRequest::new(
             "PREFIX owl: <http://www.w3.org/2002/07/owl#>
              PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
@@ -2231,7 +2332,7 @@ fn an_unreadable_equality_names_no_individual() {
 
     let store = StoreService::new(StoreConfig {
         ql_rewriting: nrese_store::QlRewritingMode::On,
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     store
@@ -2290,7 +2391,7 @@ fn rewritten_answers_follow_the_readers_graph_access() {
     // Rewriting over the owl2-rl closure is asked for (`auto` is owl2-ql only).
     let store = StoreService::new(StoreConfig {
         ql_rewriting: nrese_store::QlRewritingMode::On,
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     store
@@ -2483,7 +2584,7 @@ fn raw_store(turtle: &str, dir: &std::path::Path) -> StoreService {
     std::fs::write(&file, turtle).unwrap();
     let store = StoreService::new(StoreConfig {
         ql_rewriting: nrese_store::QlRewritingMode::Off,
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     store
@@ -2569,12 +2670,16 @@ fn inclusions_through_inverse_expressions_are_materialised() {
 /// where it hasn't), by the chase. Pure QL: exactly those, complete. Mixed ontologies: an
 /// answer that isn't the chase's says `unsound`, a missing one says so too (the
 /// negation's pattern may miss what makes an answer wrong).
+/// By default (tier unset or `landing`, with no QL or fuzz seed or count), this test checks pinned pure and mixed cases for EXISTS, NOT EXISTS and MINUS. With `NRESE_CHECK_TIER=nightly`, a seed or a count, it draws 150 cases unless `NRESE_QL_CASES` supplies a valid count.
 #[test]
 fn negation_and_exists_answer_as_the_chase() {
-    let cases: usize = std::env::var("NRESE_QL_CASES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(150);
+    // A family counts when its axiom is present in a judged case.
+    let witnesses = ql_witnesses(Some(95));
+    let witnesses = witnesses.as_deref();
+    let cases = cases(witnesses);
+    let (mut families, mut negations) = (0, BTreeSet::new());
+    let (mut extra_shapes, mut query_shapes) = (0, 0);
+    let mut pairs_checked = BTreeSet::new();
     let dir = tempfile::tempdir().unwrap();
     let seed = std::env::var("NRESE_QL_SEED")
         .ok()
@@ -2610,7 +2715,7 @@ fn negation_and_exists_answer_as_the_chase() {
         }
         // `Q2` shares one variable with `Q1` (its `?v0`), its others its own: existential
         // inside the negation.
-        let pairs: Vec<(Query, Query)> = (0..4)
+        let pairs: Vec<_> = (0..4)
             .map(|_| {
                 if rng.chance(50) {
                     // "Instances of C with (or without) some P-edge (into D)": what an
@@ -2621,12 +2726,14 @@ fn negation_and_exists_answer_as_the_chase() {
                         answers: vec![0],
                     };
                     let p = rng.below(PROPERTIES);
-                    let mut atoms = vec![if rng.chance(50) {
+                    let forward = rng.chance(50);
+                    let mut atoms = vec![if forward {
                         QAtom::Role(T::Var(0), p, T::Var(1))
                     } else {
                         QAtom::Role(T::Var(1), p, T::Var(0))
                     }];
-                    if rng.chance(50) {
+                    let typed = rng.chance(50);
+                    if typed {
                         atoms.push(QAtom::Class(T::Var(1), rng.below(CLASSES)));
                     }
                     let q2 = Query {
@@ -2634,7 +2741,7 @@ fn negation_and_exists_answer_as_the_chase() {
                         vars: 2,
                         answers: Vec::new(),
                     };
-                    return (q1, q2);
+                    return (q1, q2, Some((forward, typed)));
                 }
                 let q1 = random_query(&mut rng);
                 let q2 = random_query(&mut rng);
@@ -2662,14 +2769,17 @@ fn negation_and_exists_answer_as_the_chase() {
                     vars: q1.vars + q2.vars,
                     answers: Vec::new(),
                 };
-                (q1, q2)
+                (q1, q2, None)
             })
             .collect();
+        if witnesses.is_some_and(|examples| !examples.contains(&case)) {
+            continue;
+        }
         let kinds: HashSet<(Role, Option<usize>)> =
             tbox.generating.iter().map(|&(_, r, f)| (r, f)).collect();
         let max_vars = pairs
             .iter()
-            .map(|(a, b)| a.vars.max(b.vars))
+            .map(|(a, b, _)| a.vars.max(b.vars))
             .max()
             .unwrap_or(1);
         let Some(chase) = Chase::run(
@@ -2700,7 +2810,7 @@ fn negation_and_exists_answer_as_the_chase() {
                 chase.answers(q)
             }
         };
-        for (q1, q2) in &pairs {
+        for (q1, q2, shape) in &pairs {
             let outer = Query {
                 atoms: q1.atoms.clone(),
                 vars: q1.vars.max(q2.vars),
@@ -2782,6 +2892,13 @@ fn negation_and_exists_answer_as_the_chase() {
                     decided_by_rewriting += 1;
                 }
                 checked += 1;
+                if witnesses.is_some() && (status.sound || status.complete) {
+                    negations.insert((mixed, name));
+                    families |= tbox.families;
+                    extra_shapes |= extras.families;
+                    query_shapes |= query_families(&outer.atoms) | query_families(&inner.atoms);
+                    pairs_checked.insert(*shape);
+                }
             }
         }
     }
@@ -2790,11 +2907,21 @@ fn negation_and_exists_answer_as_the_chase() {
          over the closure alone, {skipped} cases skipped (chase too large); mixed: {flagged} \
          flagged, {silent_ok} complete"
     );
-    assert!(checked >= cases * 2, "too few checked: {checked}");
+    assert!(
+        checked >= witnesses.map_or(cases, <[usize]>::len) * 2,
+        "too few checked: {checked}"
+    );
     assert!(
         decided_by_rewriting > 0,
         "no query needed the rewriting inside the negation"
     );
+    if witnesses.is_some() {
+        assert_eq!(families.count_ones() as usize, TBOX_FAMILIES);
+        assert_eq!(extra_shapes.count_ones() as usize, EXTRA_AXIOMS + 1);
+        assert_eq!(query_shapes, 0b1111, "class, role, variable and individual");
+        assert_eq!(pairs_checked.len(), 5, "query pairs: {pairs_checked:?}");
+        assert_eq!(negations.len(), 6, "all forms in both modes: {negations:?}");
+    }
 }
 
 /// A reader who may not read every graph gets nothing derived from what it can't see
@@ -2809,7 +2936,7 @@ fn restricted_readers_get_nothing_from_graphs_they_cant_read() {
 
     let store = StoreService::new(StoreConfig {
         ql_rewriting: nrese_store::QlRewritingMode::On,
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     // Ann is an employee; that she works for Acme is inferred from a secret graph only.
@@ -2878,7 +3005,7 @@ fn quarantine_case(ruleset: Ruleset, ql: QlRewritingMode, clean: bool) -> StoreS
 fn quarantine_store(ruleset: Ruleset, ql: QlRewritingMode, more: &str) -> StoreService {
     let store = StoreService::new(StoreConfig {
         ql_rewriting: ql,
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     crate::support::load_past_the_pipeline(
@@ -2909,7 +3036,7 @@ fn rewritten_read(
         "setup: the QL rewriting didn't answer ({status})"
     );
     let reasons = (result.completeness.into_iter())
-        .flat_map(|s| s.reasons.into_iter().map(|r| r.text))
+        .flat_map(|s| s.reasons.clone().into_iter().map(|r| r.text))
         .collect();
     (status, reasons)
 }
@@ -2967,13 +3094,37 @@ fn a_rewritten_read_over_a_store_in_quarantine_under_owl2_rl_is_not_complete() {
     assert_ne!(status_class(&status), "complete", "status: {status}");
 }
 
-/// Spec (docs/spec/reasoning-semantics.md, "What `complete` refers to"): on clean data under
-/// `owl2-ql`, a read the QL rewriting ran on, of a named class of the data's own, is `complete`.
-/// The control of the `owl2-ql` quarantine cell.
+/// Spec: a read of a store in quarantine is never `complete`, whoever reads it
+/// (docs/spec/reasoning-semantics.md, "A store in quarantine"), and a cause once given is never
+/// replaced by another (the DL lead's P0 round 2, S3): under `owl2-rl` with the QL rewriting on,
+/// a store both in quarantine and holding an intersection of 257 classes, which the rules leave
+/// out, still names the quarantine, as v1.5.0 did.
+#[test]
+fn a_rewritten_read_in_quarantine_names_it_with_a_list_left_out() {
+    let members: Vec<String> = (1..=257).map(|i| format!(":M{i}")).collect();
+    let more = format!(
+        ":x a :A , :B . :C owl:intersectionOf ( {} ) .",
+        members.join(" ")
+    );
+    let store = quarantine_store(Ruleset::Owl2Rl, QlRewritingMode::On, &more);
+    assert_quarantined(&store);
+    let read = "SELECT ?x { ?x a :A }";
+    let (status, reasons) = rewritten_read(&store, read, nrese_store::ReadScope::All);
+    let quarantine = reasons
+        .iter()
+        .any(|r| r.starts_with("the store is in quarantine"));
+    assert!(
+        status_class(&status) != "complete" && quarantine,
+        "{status}: {reasons:#?}"
+    );
+}
+
+/// Spec: admitted clean data under `owl2-ql` gives a consistent publication.
 #[test]
 fn a_rewritten_read_over_clean_data_under_owl2_ql_is_complete() {
     let store = quarantine_case(Ruleset::Owl2Ql, QlRewritingMode::Auto, true);
-    assert_clean(&store);
+    assert!(!store.is_quarantined());
+    assert_eq!(store.consistency(), ConsistencyStatus::Consistent);
     let status = rewritten_read_of_a(&store);
     assert_eq!(status_class(&status), "complete", "status: {status}");
 }
@@ -3018,9 +3169,7 @@ fn a_reader_of_some_graphs_over_a_store_in_quarantine_under_owl2_ql_is_not_compl
     }));
     let (status, reasons) = rewritten_read(&store, "SELECT ?x { ?x a :A }", reader);
     assert_ne!(status_class(&status), "complete", "status: {status}");
-    let fixed = "the store is in quarantine (the consistency rules found violations and have \
-                 not found the data clean since), and as inconsistent data entail every answer, \
-                 no read is certified complete until it leaves";
+    let fixed = "the store is in quarantine, so no read is certified complete";
     let told = reasons.iter().any(|r| r == fixed);
     assert!(told, "status: no reason {fixed:?} in {reasons:?}");
 }
@@ -3031,7 +3180,7 @@ fn a_reader_of_some_graphs_over_a_store_in_quarantine_under_owl2_ql_is_not_compl
 fn annotation_store(ruleset: Ruleset, ql: QlRewritingMode, data: &str) -> StoreService {
     let store = StoreService::new(StoreConfig {
         ql_rewriting: ql,
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     crate::support::load_past_the_pipeline(
@@ -3102,7 +3251,8 @@ fn a_rewritten_read_that_may_return_a_copied_annotation_is_unsound() {
         let token = nrese_store::CancellationToken::new();
         let explain = store.explain_query(&prepared, &token).unwrap().completeness;
         let plan = store.plan_query(&prepared, &token).unwrap().completeness;
-        let header = |s: Option<Completeness>| s.map_or_else(|| "none".to_owned(), |s| s.header());
+        let header =
+            |s: Option<nrese_store::Claim>| s.map_or_else(|| "none".to_owned(), |s| s.header());
         for (path, status) in [
             ("run", run),
             ("explain", header(explain)),
@@ -3241,6 +3391,132 @@ fn the_same_readers_class_read_stays_complete() {
     let store = annotation_store(Ruleset::Owl2Rl, QlRewritingMode::On, HIDDEN);
     let (status, _) = rewritten_read(&store, "SELECT ?x { ?x a :A }", reader_by_support());
     assert_eq!(status_class(&status), "complete", "status: {status}");
+}
+
+/// Spec (graph scope and completeness; the `owl2-ql` rules read an annotation property's
+/// domain as any property's, so `:alice a :Doc` is an answer to every reader, whether or not a
+/// hidden graph declares `:note` an annotation property): an OWL 2 QL read by support with a
+/// restricted grant can miss a membership. Every published status withholds completeness for
+/// that grant, independent of the hidden declaration. A grant to read every graph keeps it.
+#[test]
+fn ql_completeness_for_a_reader_by_support_depends_on_the_grant() {
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    use nrese_store::access::{AccessState, Fallback, Inferred, Principal};
+    use nrese_store::{CancellationToken, MutationPipeline, ReadScope};
+    use std::sync::Arc;
+
+    let prefixes = format!(
+        "PREFIX : <{E}> PREFIX owl: <http://www.w3.org/2002/07/owl#> \
+         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> "
+    );
+    let mut policy = AccessState::default();
+    policy.settings.enforced = true;
+    policy.settings.inferred = Inferred::Supported;
+    policy.settings.fallback = Fallback::Allow;
+    let all_graphs = ReadScope::of(policy.view(&Principal::default(), "default").read);
+    let token = CancellationToken::new();
+    let mut restricted = Vec::new();
+    let mut wrong = Vec::new();
+    for hidden in [true, false] {
+        let store = Arc::new(
+            StoreService::new(
+                StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On),
+            )
+            .unwrap(),
+        );
+        let pipeline = MutationPipeline::new(
+            Arc::clone(&store),
+            Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+                ReasoningMode::Owl2Ql,
+            ))),
+        );
+        let write = |data| {
+            let report = pipeline
+                .execute_update_str(&format!("{prefixes}INSERT DATA {{ {data} }}"))
+                .unwrap();
+            assert!(report.applied, "setup must commit");
+        };
+        write(
+            ":Doc a owl:Class . :alice a owl:NamedIndividual ; :note :bob . :note rdfs:domain :Doc .",
+        );
+        if hidden {
+            write("GRAPH :hidden { :note a owl:AnnotationProperty }");
+        }
+        let ask = format!("{prefixes}ASK {{ :alice a :Doc }}");
+        for (reader, scope, by_support) in [
+            ("by support", reader_by_support(), true),
+            ("all-graph grant", all_graphs.clone(), false),
+            ("unrestricted", ReadScope::All, false),
+        ] {
+            let request = SparqlQueryRequest::new(&ask, scope);
+            let cold = store.execute_query(&request).unwrap();
+            let hits = store.query_cache_stats().hits;
+            let warm = store.execute_query(&request).unwrap();
+            assert!(store.query_cache_stats().hits > hits, "{reader}: cache hit");
+            for result in [&cold, &warm] {
+                let json: serde_json::Value = serde_json::from_slice(&result.payload).unwrap();
+                assert_eq!(
+                    json["boolean"], true,
+                    "{reader}, hidden={hidden}: ASK answer"
+                );
+            }
+            let prepared = store.prepare_query(&request).unwrap();
+            let plan = store.plan_query(&prepared, &token).unwrap();
+            let explain = store.explain_query(&prepared, &token).unwrap();
+            let statuses = [
+                ("result", cold.completeness),
+                (
+                    "result QL report",
+                    cold.ql.map(|report| report.completeness),
+                ),
+                ("cached result", warm.completeness),
+                (
+                    "cached result QL report",
+                    warm.ql.map(|report| report.completeness),
+                ),
+                ("plan", plan.completeness),
+                ("plan QL report", plan.ql.map(|report| report.completeness)),
+                ("EXPLAIN", explain.completeness),
+                (
+                    "EXPLAIN QL report",
+                    explain.ql.map(|report| report.completeness),
+                ),
+            ];
+            for (route, status) in statuses {
+                let status = status.unwrap_or_else(|| panic!("{reader}, {route}: no status"));
+                let expected = if by_support { "sound-only" } else { "complete" };
+                if status.as_str() != expected {
+                    wrong.push(format!("hidden={hidden}, {reader}, {route}: {status:?}"));
+                }
+                if by_support {
+                    restricted.push(status);
+                }
+            }
+        }
+        let negated = SparqlQueryRequest::new(
+            format!("{prefixes}ASK {{ FILTER NOT EXISTS {{ :alice a :Doc }} }}"),
+            reader_by_support(),
+        );
+        let status = store.execute_query(&negated).unwrap().completeness.unwrap();
+        if status.as_str() != "unsound" {
+            wrong.push(format!("hidden={hidden}, negation: {}", status.as_str()));
+        }
+        restricted.push(status);
+    }
+    let (hidden, absent) = restricted.split_at(restricted.len() / 2);
+    if hidden != absent {
+        wrong.push("hidden declaration changed the published status".to_owned());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    for status in restricted {
+        assert!(
+            status
+                .reasons
+                .iter()
+                .any(|r| r.text.contains("can't read every graph")),
+            "the reason must name the grant: {status:?}"
+        );
+    }
 }
 
 /// Spec: a query without a search answers the same through the store whatever the rewriting

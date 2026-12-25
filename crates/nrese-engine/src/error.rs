@@ -19,6 +19,8 @@ pub enum EngineError {
     UnsupportedTerm,
     #[error("the write-ahead log failed earlier; reopen the engine to recover")]
     WalPoisoned,
+    #[error("maintenance ended: {0}")]
+    MaintenanceEnded(&'static str),
     /// A commit's note ([`crate::Transaction::note_commit`]) refused it: nothing of the commit
     /// was written, and the log takes the next one.
     #[error("the commit's note refused it: {0}")]
@@ -34,6 +36,8 @@ pub enum EngineError {
     TransactionTooLarge { bytes: u64 },
     #[error("data directory {0} is locked by another process")]
     Locked(std::path::PathBuf),
+    #[error("an unfinished restore: empty the directory and restore again")]
+    UnfinishedRestore,
     #[error("{0} uses an unsupported storage format; reload the data into a new directory")]
     UnsupportedFormat(std::path::PathBuf),
     /// A speculative transaction ([`crate::Engine::speculative`]) was asked to commit.
@@ -51,4 +55,18 @@ pub enum EngineError {
         "the log holds no records after revision {oldest} that were asked for; start from an image"
     )]
     LogTruncated { oldest: u64 },
+    /// A triple term nested deeper than the engine's limit
+    /// ([`crate::EngineConfig::max_triple_term_depth`]): refused before anything of it was
+    /// interned or written.
+    #[error(transparent)]
+    TermTooDeep(#[from] nrese_rdf::TermTooDeep),
+    /// A local change of a read replica's content ([`crate::EngineConfig::replica`]),
+    /// refused: a commit, a bulk load, a rematerialisation or new system vocabulary.
+    #[error("a read replica takes no local write: its content comes only from its primary's log")]
+    ReplicaWrite,
+    /// A replicated batch, well formed and what its answer says, whose dictionary entries
+    /// don't continue this engine's ([`crate::Engine::apply_log`]): refused with the engine as
+    /// it was. Applying it again can't succeed; the replica starts again from an image.
+    #[error("a replicated batch doesn't continue this engine's dictionary: {0}")]
+    LogMismatch(String),
 }

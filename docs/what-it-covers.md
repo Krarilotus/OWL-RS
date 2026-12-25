@@ -13,20 +13,57 @@ reason, beside its runner.
 
 | Standard | What NRESE does | Tests |
 |---|---|---|
-| [SPARQL 1.1](https://www.w3.org/TR/sparql11-overview/) [Query](https://www.w3.org/TR/sparql11-query/), [Update](https://www.w3.org/TR/sparql11-update/), [Federated Query](https://www.w3.org/TR/sparql11-federated-query/) | All of it but Update's `LOAD`, with the [deviations listed](limits.md#sparql) | 505 W3C tests, no known failure ([runner](../crates/nrese-sparql/tests/w3c_sparql11)) |
+| [SPARQL 1.1](https://www.w3.org/TR/sparql11-overview/) [Query](https://www.w3.org/TR/sparql11-query/), [Update](https://www.w3.org/TR/sparql11-update/), [Federated Query](https://www.w3.org/TR/sparql11-federated-query/) | All of it but Update's `LOAD`, with the [deviations listed](limits.md#sparql) | 531 W3C tests, no known failure ([runner](../crates/nrese-sparql/tests/w3c_sparql11)); 1,318 SPARQL syntax tests of 1.0, 1.1 and 1.2, each parsed and written back, or refused ([runner](../crates/rdf/nrese-sparql-syntax/tests/w3c_syntax)) |
 | [SPARQL 1.1 Protocol](https://www.w3.org/TR/sparql11-protocol/), [Graph Store Protocol](https://www.w3.org/TR/sparql11-http-rdf-update/), [Service Description](https://www.w3.org/TR/sparql11-service-description/) | Served at `/dataset/…` ([HTTP interface](ops/http-api.md)) | Our own ([protocol](../crates/nrese-server/tests/it/query_protocol_tests.rs), [Graph Store](../crates/nrese-server/tests/it/graph_store_api_tests.rs)) |
 | Results as [JSON](https://www.w3.org/TR/sparql11-results-json/), [XML](https://www.w3.org/TR/rdf-sparql-XMLres/), [CSV and TSV](https://www.w3.org/TR/sparql11-results-csv-tsv/) | Written, and read but for CSV | The SPARQL suites read JSON, XML and TSV and check the CSV writer, and [round trips](../crates/rdf/nrese-sparql-results/tests/round_trip_tests.rs) check the others |
-| [Turtle](https://www.w3.org/TR/turtle/), [TriG](https://www.w3.org/TR/trig/), [N-Triples](https://www.w3.org/TR/n-triples/), [N-Quads](https://www.w3.org/TR/n-quads/), [RDF/XML](https://www.w3.org/TR/rdf-syntax-grammar/) | Read and written, RDF 1.1 and the RDF 1.2 drafts | RDF 1.1 and 1.2 syntax suites, [runner](../crates/rdf/nrese-rdf-io/tests/w3c_rdf) |
-| [JSON-LD 1.1](https://www.w3.org/TR/json-ld11/) | Read and written, [remote contexts not fetched](limits.md#rdf-syntaxes) | `toRdf`, `expand`, `fromRdf`, [runner](../crates/rdf/nrese-rdf-io/tests/w3c_jsonld) |
-| [RDF Dataset Canonicalization](https://www.w3.org/TR/rdf-canon/) | RDFC-1.0 | [runner](../crates/rdf/nrese-rdf-io/tests/w3c_rdfc) |
-| [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) and [RDF 1.2](https://www.w3.org/TR/rdf12-concepts/) drafts | Triple terms and directional strings | 269 W3C tests, no known failure |
+| [Turtle](https://www.w3.org/TR/turtle/), [TriG](https://www.w3.org/TR/trig/), [N-Triples](https://www.w3.org/TR/n-triples/), [N-Quads](https://www.w3.org/TR/n-quads/), [RDF/XML](https://www.w3.org/TR/rdf-syntax-grammar/) | Read and written, RDF 1.1 and the RDF 1.2 drafts | 993 RDF 1.1 syntax and 351 RDF 1.2 syntax W3C tests, no known failure ([runner](../crates/rdf/nrese-rdf-io/tests/w3c_rdf)) |
+| [JSON-LD 1.1](https://www.w3.org/TR/json-ld11/) | Read and written, [remote contexts not fetched](limits.md#rdf-syntaxes) | 884 W3C tests of `toRdf`, `expand` and `fromRdf`, no known failure; 22 not run (JSON-LD 1.0 only, or generalized RDF) ([runner](../crates/rdf/nrese-rdf-io/tests/w3c_jsonld)) |
+| [RDF Dataset Canonicalization](https://www.w3.org/TR/rdf-canon/) | RDFC-1.0 | 86 RDFC-1.0 W3C tests, no known failure ([runner](../crates/rdf/nrese-rdf-io/tests/w3c_rdfc)) |
+| [Notation3](https://w3c.github.io/N3/spec/) (W3C Community Group) | Read in the library ([not over HTTP](limits.md#rdf-syntaxes)), and [user rules](spec/reasoning-semantics.md#user-rules-notation3) for the reasoner | 1,084 N3 parser tests, [1 known failure](../crates/rdf/nrese-rdf-io/tests/w3c_n3/expected-failures.txt) ([runner](../crates/rdf/nrese-rdf-io/tests/w3c_n3)); 13 N3 reasoner tests in scope, all passed, and 76 out of scope ([runner](../crates/nrese-reasoner/tests/w3c_n3_reasoner)) |
+| [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) and [RDF 1.2](https://www.w3.org/TR/rdf12-concepts/) drafts | Triple terms and directional strings | 271 W3C SPARQL 1.2 tests, no known failure ([runner](../crates/nrese-sparql/tests/w3c_sparql11)); RDF 1.2's syntax tests are counted with the syntaxes above |
 | [RDF Schema 1.1](https://www.w3.org/TR/rdf11-schema/) | Its entailment rules, with the [few left out](spec/reasoning-semantics.md#modes) listed | No W3C suite run |
 | [OWL 2 RL](https://www.w3.org/TR/owl2-profiles/#OWL_2_RL) | The OWL 2 RL/RDF rules, materialised and maintained with each write | 86 W3C test cases, 7 of them passed only under `owl2-dl`, and 3 skipped whose premise is in no RDF syntax or imports another ontology ([runner](../crates/nrese-store/tests/w3c_owl2_rl)) |
-| [OWL 2 QL](https://www.w3.org/TR/owl2-profiles/#OWL_2_QL) | Rules plus query rewriting | W3C test cases, [9 known failures](../crates/nrese-store/tests/w3c_owl2_ql/expected-failures.txt) |
-| [OWL 2 DL](https://www.w3.org/TR/owl2-direct-semantics/) | Consistency, classification, realisation, proven answers | 410 W3C test cases answered as expected, and [1 whose expected answer is wrong](../crates/nrese-dl/tests/tableau_w3c/disputed.txt), shown by a model ([runner](../crates/nrese-dl/tests/tableau_w3c)) |
+| [OWL 2 QL (Off)](https://www.w3.org/TR/owl2-profiles/#OWL_2_QL) | Rules plus query rewriting, with consistency assessment off by default | 53 W3C cases pass, including 2 decided through `owl2-dl`. There are [7 known failures](../crates/nrese-store/tests/w3c_owl2_ql/expected-failures-off.txt) and 2 skipped imports. [Runner](../crates/nrese-store/tests/w3c_owl2_ql) |
+| [OWL 2 QL (On)](https://www.w3.org/TR/owl2-profiles/#OWL_2_QL) | Rules plus query rewriting, with consistency assessment enabled | 55 W3C cases pass, including 2 decided through `owl2-dl`. There are [5 known failures](../crates/nrese-store/tests/w3c_owl2_ql/expected-failures.txt) and 2 skipped imports. Enabling assessment adds passes for `WebOnt-Thing-003` and `WebOnt-description-logic-104`. [Runner](../crates/nrese-store/tests/w3c_owl2_ql) |
+| [OWL 2 DL](https://www.w3.org/TR/owl2-direct-semantics/) | Consistency, classification, realisation, proven answers | 408 W3C test cases answered as expected, [2 not decided](../crates/nrese-dl/tests/tableau_w3c/undecided.txt) because their texts are not OWL 2 DL by the reader, and [1 whose expected answer is wrong](../crates/nrese-dl/tests/tableau_w3c/disputed.txt), shown by a model ([runner](../crates/nrese-dl/tests/tableau_w3c)); their ontologies read: 403 round trips through RDF/XML (OWL 2 RDF/XML round trip), 295 test cases whose profiles are checked against their annotations, 275 agreeing and [20 listed](../crates/nrese-owl/tests/w3c_owl2/profile-disagreements.txt) where the annotation contradicts the Recommendation's grammar or covers what the runner doesn't read (OWL 2 profiles), 77 read alike from the functional syntax and RDF/XML (OWL 2 functional syntax), each with its listed exceptions ([runner](../crates/nrese-owl/tests/w3c_owl2)) |
 | [SHACL](https://www.w3.org/TR/shacl/) Core and SHACL-SPARQL | On request, or as a gate on writes | 98 Core and 22 SHACL-SPARQL W3C tests, no known failure ([runner](../crates/nrese-shacl/tests/w3c_shacl)) |
-| [GeoSPARQL 1.1](https://docs.ogc.org/is/22-047r1/22-047r1.html) | In part: functions and relations over WKT, GeoJSON and simple GML | 194 of the 212 compliance tests, 18 disputed with the reference ([runner](../crates/nrese-sparql/tests/geosparql_compliance)) |
+| [GeoSPARQL 1.1](https://docs.ogc.org/is/22-047r1/22-047r1.html) | In part: functions and relations over WKT, GeoJSON and simple GML | 194 of the 212 compliance tests, [18 disputed with the reference](../crates/nrese-sparql/tests/geosparql_compliance/disputed.txt) ([runner](../crates/nrese-sparql/tests/geosparql_compliance)) |
 | [RDF4J REST protocol](https://rdf4j.org/documentation/reference/rest-api/) | Served at `/repositories/…`, so RDF4J clients and tools connect | Our own ([protocol](../crates/nrese-server/tests/it/rdf4j_protocol_tests.rs), [clients](../crates/nrese-server/tests/it/client_compat_tests.rs)) |
+
+### Implementation reports
+
+The SPARQL suites and the RDF 1.2 syntax suites also write W3C implementation reports: one
+[EARL](https://www.w3.org/TR/EARL10-Schema/) file in Turtle per suite. To write them, run this from a
+clean clone, with git, a network connection and the Rust toolchain named in `rust-toolchain.toml`:
+
+```sh
+bash scripts/w3c-reports.sh
+```
+
+It fetches the suites at the `w3c/rdf-tests` commit pinned in `scripts/fetch-w3c-tests.sh`, runs the
+two runners, and writes into `w3c-reports/`:
+- `sparql11.ttl` and `sparql12.ttl`, from the [SPARQL runner](../crates/nrese-sparql/tests/w3c_sparql11),
+  with its text reports beside them;
+- `rdf12-n-triples.ttl`, `rdf12-n-quads.ttl`, `rdf12-turtle.ttl`, `rdf12-trig.ttl` and `rdf12-xml.ttl`,
+  from the [RDF syntax runner](../crates/rdf/nrese-rdf-io/tests/w3c_rdf).
+
+It refuses a tree with changes or untracked files, and a `w3c-reports/` that isn't empty. The workflow
+[`w3c-reports.yml`](../.github/workflows/w3c-reports.yml) runs the same script on GitHub's machines
+when it is started at a release tag, and keeps the files with that run for 90 days.
+
+Reading a report:
+- It has one assertion for each test in its suite's manifests: `earl:passed`, `earl:failed` with the
+  reason from the runner's expected-failures list, or `earl:untested` with the reason the runner
+  skips it. The run writes the file; nobody edits it.
+- Its `dc:description` names the commit that ran, the `w3c/rdf-tests` commit and the counts. Two runs
+  of the same commit differ only in `dc:issued`, the time of the run.
+- At this commit, no file has a test failed or untested.
+- No report covers the SPARQL 1.1 Protocol, Graph Store Protocol, Service Description or entailment
+  tests, or RDF 1.2 Semantics: the runners don't read those manifests, so those tests aren't in the
+  files at all. The RDF 1.1 syntax suites run in the checks but write no report: the runner reads their
+  tests under other IRIs than the ones W3C's RDF 1.1 reports use.
+- A report shows the outcome of its suite's tests at that suite commit, and claims nothing beyond
+  them. The 1.2 suites are drafts and can still change.
 
 ## SPARQL
 
@@ -135,7 +172,7 @@ can't be proven complete is then a 422 error naming the undecided candidates.
 | Capability | Limits and notes |
 |---|---|
 | Its own storage engine: dictionary-encoded terms, sorted index orders (seven; four while all data is in the default graph), log-structured runs, snapshots that readers never wait for ([architecture](ARCHITECTURE.md#4-engine-design-l1)) | |
-| In memory or on disk: a checksummed write-ahead log and checkpoints; recovery cuts a torn tail and, unless configured otherwise, refuses to open on other damage | |
+| In memory or on disk: a checksummed write-ahead log and checkpoints; recovery cuts a torn end of the log and, unless configured otherwise, refuses to open on other damage in it | [`store.verify_on_open`](ops/config-reference.md#store.verify_on_open) `= true` checks the whole checkpoint when opening, and a file that doesn't match its checksum is refused. With `false`, the default, the file's contents aren't checked, neither at opening nor when they are read |
 | Atomic commits: a write is planned, validated (reasoning, consistency, SHACL) and committed as one revision; a request that times out commits nothing ([data flow](ARCHITECTURE.md#22-data-flow)) | One writer at a time |
 | Client transactions, over the RDF4J protocol or the engine API: nothing is visible to others before the commit, which is all or nothing; a read applies the transaction's operations to the latest commit | The operations run again at the commit, on the data as it is then ([limits](limits.md#storage-and-transactions)); `SNAPSHOT` and `SERIALIZABLE` isolation are refused |
 | Backups: N-Quads exports with a checksum, image backups, point-in-time restore from the archived log ([backups](ops/backups.md)) | |
@@ -157,11 +194,12 @@ The two checks:
 
 1. With reasoning on, the reasoner updates the inferred statements from the change, in the same
    transaction, and checks consistency. Under `owl2-dl` the DL engines check it too, and a check
-   they don't decide lets the commit through, with the status `unknown`.
+   they don't decide lets the commit through, with `dl.consistency` (in `/dataset/info`) reading
+   `unknown`.
 2. With the SHACL gate on, the shapes validate the focus nodes the change can affect, inferred
-   statements included (through a recursive shape, one step back: [limits](limits.md#shacl)). Only what the commit introduces counts, so data that was invalid before
-   doesn't block it, but for a result a new focus node reaches through a nested shape
-   ([limits](limits.md#shacl)). Shapes that can't be used can refuse a write under any setting
+   statements included (where a target reaches a recursive shape through shapes that aren't
+   deactivated, the whole store: [limits](limits.md#shacl)). Only what the commit introduces counts, so data that was invalid before
+   doesn't block it. Shapes that can't be used can refuse a write under any setting
    ([`shacl.gate`](ops/config-reference.md#shacl.gate) says when).
 
 If a check refuses the write, or the request times out before publishing starts, nothing
@@ -201,7 +239,7 @@ stays, and the store is quarantined. With reasoning off, nothing is checked
 | `/console`, `/ops` | A browser console for queries, updates and graphs, and one for operators ([apps/nrese-console](../apps/nrese-console)) |
 | `nrese-server` | The server, and the commands `load`, `query`, `convert`, `backup`, `restore`, `prune-archive`, `check-config`, `config-schema` and `print-query` ([commands](ops/server-setup.md#commands)) |
 | Console CLI | A small TypeScript command-line client of the same API ([getting started](dev/getting-started.md#frontend-cli)) |
-| Errors | Every HTTP error is a problem document ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)) with the request id the server's log also carries, with three exceptions ([status codes](ops/http-api.md#status-codes), [a worked example](ops/http-api.md#example-a-sparql-syntax-error)); a server that doesn't start says why on standard error ([startup errors](ops/server-setup.md#startup-errors)) |
+| Errors | Every HTTP error is a problem document ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)) with its request id, with three exceptions ([status codes](ops/http-api.md#status-codes), [a worked example](ops/http-api.md#example-a-sparql-syntax-error)); a server that doesn't start says why on standard error ([startup errors](ops/server-setup.md#startup-errors)) |
 
 Configuration comes from a TOML file, environment variables or `--set`, with a JSON
 Schema (`nrese-server config-schema`). The [Dockerfile](../Dockerfile) builds images for

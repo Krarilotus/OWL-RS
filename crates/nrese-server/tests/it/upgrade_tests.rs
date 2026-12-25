@@ -12,7 +12,8 @@
 //!
 //! Checked: the same data and answers as main gave (`expected/`, less the differences v2
 //! makes on purpose, `v2-differences.tsv`), every setting main reported still reported
-//! the same, each inferred stack current under v2's rules (kept where they didn't change,
+//! the same (less the settings v2 reports otherwise on purpose, applied from the same file),
+//! each inferred stack current under v2's rules (kept where they didn't change,
 //! rebuilt where they did), writes after the upgrade surviving a restart, and main's image
 //! backup restoring.
 
@@ -46,8 +47,133 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The v1.5.0 ruleset fingerprint already requires startup rematerialisation.
+#[tokio::test]
+async fn released_hidden_union_is_revalidated_once() -> Result<(), Box<dyn std::error::Error>> {
+    check_hidden_union_upgrade("hidden-union-v1.5.0").await
+}
+
+/// The previous line uses the same ruleset fingerprint. The hidden-class salt
+/// makes this certificate stale.
+#[tokio::test]
+async fn line_hidden_union_is_revalidated_once() -> Result<(), Box<dyn std::error::Error>> {
+    check_hidden_union_upgrade("hidden-union-line-58e547384").await
+}
+
+/// Spec: a certified store opens with its assertions and unaffected answers intact.
+/// A stale hidden membership disappears on the first start and the resulting
+/// certificate stands on the second.
+async fn check_hidden_union_upgrade(fixture_name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(fixture_name);
+    let directory = tempfile::tempdir()?;
+    let data = directory.path().join("data");
+    copy_dir(&fixture.join("data"), &data)?;
+    let marker = data.join("reasoning.state");
+    let prior = std::fs::read(&marker)?;
+    let config = configure(directory.path(), &data)?;
+    let mut converted = Vec::new();
+    for start in 1..=2 {
+        let server =
+            Server::start_with(&config, &[("NRESE_REASONING_UNNAMED_CLASSES", "skip")]).await?;
+        let prefix =
+            "PREFIX ex: <http://example.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#>";
+        for (pattern, wanted) in [
+            ("?u owl:unionOf ?list . ex:y a ?u", false),
+            (
+                "ex:y a ex:C . ex:y ex:note ex:kept . ?u owl:unionOf ?list",
+                true,
+            ),
+            ("ex:k ex:consumer ?u", false),
+        ] {
+            let query = format!("{prefix} ASK {{ {pattern} }}");
+            let answer: serde_json::Value = server
+                .http
+                .post(format!("{}/api/v1/repositories/nrese/query", server.url))
+                .bearer_auth(TOKEN)
+                .header("Accept", "application/sparql-results+json")
+                .form(&[("query", query)])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(
+                answer["boolean"], wanted,
+                "{fixture_name}, start {start}: {pattern}"
+            );
+        }
+        let info: serde_json::Value = serde_json::from_str(&server.get("/dataset/info").await?)?;
+        assert_eq!(info["quad_count"], 8, "all asserted statements remain");
+        if start == 1 {
+            converted = std::fs::read(&marker)?;
+            assert_ne!(converted, prior);
+        } else {
+            assert_eq!(std::fs::read(&marker)?, converted);
+            assert!(server.output().contains("inferred stack is current"));
+        }
+    }
+    Ok(())
+}
+
 /// The longest a server may take to open main's store and say where it listens.
 const START: Duration = Duration::from_secs(120);
+
+/// Spec: an existing named repository prepares at restart and serves its first
+/// write without grounding on the request path.
+#[tokio::test]
+async fn named_repository_prepares_before_its_first_write_after_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let config = configure(dir.path(), &dir.path().join("data"))?;
+    const EX: &str =
+        "PREFIX ex: <http://example.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>";
+    {
+        let server = Server::start(&config).await?;
+        server
+            .send(
+                reqwest::Method::PUT,
+                "/api/v1/repositories/union",
+                r#"{"reasoning":"owl2-rl"}"#,
+            )
+            .await?;
+        server
+            .update(
+                "union",
+                &format!("{EX} INSERT DATA {{ ex:A rdfs:subClassOf ex:B . ex:x a ex:A }}"),
+            )
+            .await?;
+    }
+    let server = Server::start(&config).await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let metrics = server.get("/metrics").await?;
+            if metrics
+                .lines()
+                .any(|line| line == "nrese_write_program_state{repository=\"union\"} 2")
+            {
+                return Ok::<_, Box<dyn std::error::Error>>(());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await??;
+    server
+        .update("union", &format!("{EX} INSERT DATA {{ ex:y a ex:A }}"))
+        .await?;
+    let answers = server
+        .query("union", &format!("{EX} SELECT ?x WHERE {{ ?x a ex:B }}"))
+        .await?;
+    assert!(
+        answers.iter().any(|line| line == "<http://example.org/y>"),
+        "{answers:?}"
+    );
+    assert!(server.get("/metrics").await?.lines().any(|line| {
+        line == "nrese_write_program_builds_total{repository=\"union\",cause=\"commit\"} 0"
+    }));
+    Ok(())
+}
 /// The longest one request to the server may take.
 const REQUEST: Duration = Duration::from_secs(120);
 /// The longest `nrese-server restore` may take.
@@ -75,15 +201,17 @@ pub(super) fn configure(dir: &Path, data: &Path) -> std::io::Result<PathBuf> {
 
 /// A process of this build's binary, killed and reaped when dropped. What it writes is
 /// kept for the failure messages, and its lines are passed on as they come.
-struct Process {
+pub(super) struct Process {
     child: Child,
     output: Arc<Mutex<String>>,
+    /// Its standard output and its standard error, each on its own.
+    streams: [Arc<Mutex<String>>; 2],
     /// Closed once both its standard output and its standard error are.
     lines: mpsc::Receiver<String>,
 }
 
 impl Process {
-    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+    pub(super) fn spawn(command: &mut Command) -> std::io::Result<Self> {
         let child = command
             // Plain log lines, without terminal colours.
             .env("NO_COLOR", "1")
@@ -96,23 +224,29 @@ impl Process {
         let mut process = Self {
             child,
             output: Arc::default(),
+            streams: Default::default(),
             lines,
         };
         let stdout = process.child.stdout.take().expect("piped");
         let stderr = process.child.stderr.take().expect("piped");
-        for stream in [
+        for (stream, apart) in [
             Box::new(stdout) as Box<dyn std::io::Read + Send>,
             Box::new(stderr),
-        ] {
+        ]
+        .into_iter()
+        .zip(&process.streams)
+        {
             let output = Arc::clone(&process.output);
+            let apart = Arc::clone(apart);
             let sender = sender.clone();
             std::thread::Builder::new().spawn(move || {
                 for line in BufReader::new(stream).lines() {
                     let Ok(line) = line else { break };
-                    let mut kept = output.lock().unwrap_or_else(|p| p.into_inner());
-                    kept.push_str(&line);
-                    kept.push('\n');
-                    drop(kept);
+                    for kept in [&output, &apart] {
+                        let mut kept = kept.lock().unwrap_or_else(|p| p.into_inner());
+                        kept.push_str(&line);
+                        kept.push('\n');
+                    }
                     let _ = sender.send(line);
                 }
             })?;
@@ -158,7 +292,7 @@ impl Process {
     }
 
     /// Waits, within `limit`, for the process to end: its status and output.
-    fn finish(
+    pub(super) fn finish(
         mut self,
         limit: Duration,
     ) -> Result<(std::process::ExitStatus, String), Box<dyn std::error::Error>> {
@@ -178,6 +312,19 @@ impl Process {
                 }
             }
         }
+    }
+
+    /// [`Self::finish`], with its standard output and its standard error apart.
+    pub(super) fn finish_apart(
+        self,
+        limit: Duration,
+    ) -> Result<(std::process::ExitStatus, String, String), Box<dyn std::error::Error>> {
+        let streams = self.streams.clone();
+        // Both streams are closed once it returns: nothing more is kept.
+        let (status, _) = self.finish(limit)?;
+        let [stdout, stderr] =
+            streams.map(|kept| kept.lock().unwrap_or_else(|p| p.into_inner()).clone());
+        Ok((status, stdout, stderr))
     }
 }
 
@@ -208,13 +355,21 @@ impl Server {
         config: &Path,
         env: &[(&str, &str)],
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut process = Process::spawn(
+        Self::start_command(
             Command::new(env!("CARGO_BIN_EXE_nrese-server"))
                 .arg("--config")
                 .arg(config)
-                .env("RUST_LOG", "warn,nrese_server=info")
                 .envs(env.iter().copied()),
-        )?;
+        )
+        .await
+    }
+
+    /// [`Self::start`], the server started by `command`: this build's binary, run directly or
+    /// by a program that ends in it.
+    pub(super) async fn start_command(
+        command: &mut Command,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut process = Process::spawn(command.env("RUST_LOG", "warn,nrese_server=info"))?;
         let address = process
             .first_line(START, |line| {
                 line.contains("nrese-server bootstrap complete")
@@ -263,6 +418,11 @@ impl Server {
             return Err(self.failed(&format!("kill -TERM {pid}: {sent}")));
         }
         self.process.finish(limit)
+    }
+
+    /// What the server has written so far, its log included.
+    pub(super) fn output(&self) -> String {
+        self.process.output()
     }
 
     /// `what` failed, with what the server wrote.
@@ -351,6 +511,33 @@ impl Server {
         Ok((sorted(&text), header))
     }
 
+    /// The EXPLAIN of `query` (`how`: `true` runs it, `plan` plans it): fails unless it
+    /// succeeds.
+    pub(super) async fn explain(
+        &self,
+        repo: &str,
+        query: &str,
+        how: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let response = self
+            .http
+            .post(format!("{}/api/v1/repositories/{repo}/query", self.url))
+            .bearer_auth(TOKEN)
+            .form(&[("query", query), ("explain", how)])
+            .send()
+            .await
+            .map_err(|error| self.failed(&format!("{repo}: explain={how} {query}: {error}")))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| self.failed(&format!("{repo}: explain={how} {query}: {error}")))?;
+        if !status.is_success() {
+            return Err(self.failed(&format!("{repo}: explain={how} {query}: {status} {text}")));
+        }
+        Ok(text)
+    }
+
     /// `PUT`s or `PATCH`es (`method`) the JSON `body` to `path`: fails unless it succeeds.
     pub(super) async fn send(
         &self,
@@ -358,11 +545,22 @@ impl Server {
         path: &str,
         body: &str,
     ) -> Result<String, Box<dyn std::error::Error>> {
+        self.send_as(method, path, "application/json", body).await
+    }
+
+    /// [`Self::send`], the `body` of `content_type`.
+    pub(super) async fn send_as(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        content_type: &str,
+        body: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
         let response = self
             .http
             .request(method.clone(), format!("{}{path}", self.url))
             .bearer_auth(TOKEN)
-            .header("Content-Type", "application/json")
+            .header("Content-Type", content_type)
             .body(body.to_owned())
             .send()
             .await
@@ -383,6 +581,18 @@ impl Server {
         repo: &str,
         update: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let status = self.update_status(repo, update).await?;
+        if !status.is_success() {
+            return Err(self.failed(&format!("{repo}: {update}: {status}")));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn update_status(
+        &self,
+        repo: &str,
+        update: &str,
+    ) -> Result<reqwest::StatusCode, Box<dyn std::error::Error>> {
         let response = self
             .http
             .post(format!("{}/api/v1/repositories/{repo}/update", self.url))
@@ -392,10 +602,7 @@ impl Server {
             .send()
             .await
             .map_err(|error| self.failed(&format!("{repo}: {update}: {error}")))?;
-        if !response.status().is_success() {
-            return Err(self.failed(&format!("{repo}: {update}: {}", response.status())));
-        }
-        Ok(())
+        Ok(response.status())
     }
 }
 
@@ -428,13 +635,14 @@ fn expected(repo: &str, name: &str) -> Vec<String> {
     let differences = std::fs::read_to_string(fixture().join("v2-differences.tsv")).unwrap();
     for line in differences
         .lines()
-        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .filter(|l| !l.starts_with('#') && !l.is_empty() && !l.starts_with("settings\t"))
     {
-        let parts: Vec<&str> = line.split('\t').collect();
+        let parts: Vec<&str> = line.splitn(3, '\t').collect();
         if parts[0] != repo || parts[1] != name {
             continue;
         }
-        match parts[2].split_at(1) {
+        let (change, _) = parts[2].rsplit_once('\t').expect("row and reason");
+        match change.split_at(1) {
             ("+", row) => rows.push(row.to_owned()),
             ("-", row) => rows.retain(|r| r != row),
             _ => panic!("v2-differences.tsv: {line}"),
@@ -443,6 +651,76 @@ fn expected(repo: &str, name: &str) -> Vec<String> {
     let header = rows.remove(0);
     rows.sort();
     std::iter::once(header).chain(rows).collect()
+}
+
+/// One of the settings v2 reports on purpose otherwise than main did.
+struct SettingsDifference {
+    route: String,
+    /// A JSON pointer into main's recorded answer of `route`.
+    pointer: String,
+    main: serde_json::Value,
+    v2: serde_json::Value,
+}
+
+/// `v2-differences.tsv`'s `settings` lines: route, pointer, main's value, v2's value, why.
+/// Each value is a JSON scalar, the two differ, and no two lines name the same route and
+/// pointer.
+fn settings_differences() -> Vec<SettingsDifference> {
+    let text = std::fs::read_to_string(fixture().join("v2-differences.tsv")).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    text.lines()
+        .filter_map(|line| line.strip_prefix("settings\t"))
+        .map(|line| {
+            let parts: Vec<&str> = line.splitn(5, '\t').collect();
+            let [route, pointer, main, v2, _why] = parts[..] else {
+                panic!("v2-differences.tsv: settings\t{line}");
+            };
+            let scalar = |text: &str| -> serde_json::Value {
+                let value: serde_json::Value = serde_json::from_str(text)
+                    .unwrap_or_else(|error| panic!("v2-differences.tsv: {text}: {error}"));
+                assert!(
+                    !value.is_object() && !value.is_array(),
+                    "v2-differences.tsv: {route} {pointer}: {value} is not a scalar"
+                );
+                value
+            };
+            let (main, v2) = (scalar(main), scalar(v2));
+            assert_ne!(
+                main, v2,
+                "v2-differences.tsv: {route} {pointer}: no difference"
+            );
+            assert!(
+                seen.insert((route, pointer)),
+                "v2-differences.tsv: {route} {pointer} named twice"
+            );
+            SettingsDifference {
+                route: route.to_owned(),
+                pointer: pointer.to_owned(),
+                main,
+                v2,
+            }
+        })
+        .collect()
+}
+
+/// Main's recorded answer of `route` with v2's settings differences applied; each must find
+/// main's value at its pointer.
+fn with_settings_differences(route: &str, mut main: serde_json::Value) -> serde_json::Value {
+    for difference in settings_differences()
+        .into_iter()
+        .filter(|difference| difference.route == route)
+    {
+        let pointer = &difference.pointer;
+        let at = main
+            .pointer_mut(pointer)
+            .unwrap_or_else(|| panic!("v2-differences.tsv: {route} has no {pointer}"));
+        assert_eq!(
+            *at, difference.main,
+            "v2-differences.tsv: {route} {pointer}: main recorded another value"
+        );
+        *at = difference.v2;
+    }
+    main
 }
 
 /// Whether everything `main` says is in `v2` the same (v2 may say more).
@@ -520,18 +798,17 @@ async fn a_store_written_by_main_opens_with_its_data_answers_and_settings()
     let main_ready: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
         fixture().join("expected/readyz.json"),
     )?)?;
-    for key in [
-        "revision",
-        "quad_count",
-        "named_graph_count",
-        "reasoning_mode",
-    ] {
+    // The semantics version step rematerialises once at startup, changing the inferred stack.
+    let main_revision = main_ready["revision"].as_u64().expect("main's revision");
+    assert_eq!(ready["revision"].as_u64(), Some(main_revision + 1));
+    for key in ["quad_count", "named_graph_count", "reasoning_mode"] {
         assert_eq!(ready[key], main_ready[key], "{key}");
     }
     // Every answer, in every repository (those with ids new ones can't take included).
     same_answers(&server, None, &[]).await?;
     // Every setting main reported: repositories, their reasoning and rules, namespaces,
-    // the access state, saved queries.
+    // the access state, saved queries (less the settings v2 reports otherwise on purpose).
+    let mut routes = Vec::new();
     for entry in std::fs::read_dir(fixture().join("expected"))? {
         let file = entry?.file_name().to_string_lossy().into_owned();
         let Some(stem) = file.strip_suffix(".json").filter(|s| *s != "readyz") else {
@@ -541,9 +818,17 @@ async fn a_store_written_by_main_opens_with_its_data_answers_and_settings()
         let main: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
             fixture().join("expected").join(&file),
         )?)?;
+        let main = with_settings_differences(&path, main);
         let v2: serde_json::Value = serde_json::from_str(&server.get(&path).await?)?;
         let lost = contains(&main, &v2, &path);
         assert!(lost.is_empty(), "{lost:#?}");
+        routes.push(path);
+    }
+    for SettingsDifference { route, .. } in settings_differences() {
+        assert!(
+            routes.contains(&route),
+            "v2-differences.tsv: main recorded no {route}"
+        );
     }
     // A local login main created still logs in.
     let login = server
@@ -578,7 +863,7 @@ async fn a_store_written_by_main_opens_with_its_data_answers_and_settings()
         };
         assert_eq!(
             after["fingerprint"],
-            format!("{:016x}", program.fingerprint()),
+            format!("{:016x}", program.with_closure_denials(true).fingerprint()),
             "{id}: not current"
         );
     }

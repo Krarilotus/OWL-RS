@@ -2,6 +2,7 @@
 //! file. Each file is a module.
 
 mod access_tests;
+mod big_integer_tests;
 mod calendar_tests;
 mod date_time_range_tests;
 mod depth_tests;
@@ -10,10 +11,12 @@ mod equality_answer_tests;
 mod federation_tests;
 mod function_tests;
 mod geosparql_scope_tests;
+mod geosparql_set_tests;
 mod geosparql_tests;
 mod graph_alias_tests;
 mod graph_search_tests;
 mod graph_variable_tests;
+mod having_alias_tests;
 mod index_answer_tests;
 mod internal_identity_tests;
 mod lateral_tests;
@@ -29,6 +32,10 @@ mod resource_tests;
 mod result_cache_admission_tests;
 mod result_cache_own_tests;
 mod result_cache_tests;
+mod set_join_key_explain_tests;
+mod set_join_key_tests;
+mod set_join_key_witness_tests;
+mod support;
 mod text_search_scope_tests;
 mod text_search_tests;
 mod transfer_memory_tests;

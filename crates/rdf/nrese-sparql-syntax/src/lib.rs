@@ -11,9 +11,11 @@ pub mod algebra;
 pub mod internal;
 mod parser;
 mod query;
+mod stack;
 pub mod term;
 pub mod visit;
 mod writer;
 
 pub use parser::{DEFAULT_MAX_NESTING, SparqlParser, SparqlSyntaxError, TextPosition};
 pub use query::{GraphUpdateOperation, Query, TransferOp, Update};
+pub use stack::{QUERY_STACK, STACK_BASE, STACK_PER_LEVEL, stack_for};

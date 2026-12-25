@@ -1,5 +1,9 @@
 //! Shared helpers for `nrese-store` integration tests.
 
+mod tier;
+
+pub(crate) use tier::nightly;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,8 +18,9 @@ use nrese_store::{
 /// A store's writes in tests, through the mutation pipeline's gates (the store has no
 /// write around them): a pipeline without reasoning, as a store without a reasoner is
 /// written. Like any such pipeline it registers no rules with the store and switches its
-/// `owl2-dl` mode off, so a test of a store with a reasoner writes through that store's
-/// own pipeline instead, and data meant to bypass the gates goes in
+/// `owl2-dl` mode off, so it refuses (panics on) a store with rules registered: a test of
+/// such a store writes through that store's own pipeline, or builds the pipeline without
+/// reasoning itself where that is what it tests. Data meant to bypass the gates goes in
 /// [`write_past_the_pipeline`].
 pub trait Writes {
     /// The pipeline the writes go through.
@@ -72,6 +77,11 @@ pub trait Writes {
 
 impl Writes for StoreService {
     fn writer(&self) -> MutationPipeline {
+        assert!(
+            !self.rules_registered(),
+            "the test write helper would register no rules over this store's: write through \
+             its own pipeline, or build a pipeline without reasoning where that is the test"
+        );
         MutationPipeline::new(
             Arc::new(self.clone()),
             Arc::new(ReasonerService::new(ReasonerConfig::default())),

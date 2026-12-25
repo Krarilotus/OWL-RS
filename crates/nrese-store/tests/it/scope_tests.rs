@@ -509,7 +509,8 @@ fn restricted_rewrites_tell_nothing_of_hidden_statistics() {
 
 /// Nor does a memory refusal, at any entry point that reads: a scan or a view sized by a
 /// graph the requester may not read runs out of the query memory, and the refusal it is told
-/// keeps its kind and limit, not the bytes held and asked for. A requester of every graph is
+/// keeps its kind and limit, not the bytes held and asked for; a view's keeps its kind alone.
+/// A requester of every graph is
 /// told the bytes where it is refused (it makes no view). One row per entry point of the
 /// boundary (`EntryPoint`, `ReadScope::told`), chosen by a match over them, so that a new one
 /// without a row doesn't compile. The rows: an EXPLAIN's, a run's and an update's WHERE;
@@ -517,6 +518,9 @@ fn restricted_rewrites_tell_nothing_of_hidden_statistics() {
 /// Graph Store's and RDF4J's reads; PR #45: EXPLAIN without running, and each
 /// row's kind and limit; PR #50: an update's WHERE reads a supported reader's
 /// view, refused while it is made.
+/// By default it scans secret graphs of 10,000 and 20,000 statements and checks the live
+/// channel at 2 MiB with 20,000 against 200,000; with `NRESE_CHECK_TIER=nightly` it scans
+/// 100,000 and 200,000 and checks it at 4 MiB with 20,000 against 400,000.
 #[test]
 fn memory_refusals_tell_a_restricted_requester_nothing_of_hidden_sizes() {
     use nrese_reasoner::rulesets::Ruleset;
@@ -628,24 +632,6 @@ fn memory_refusals_tell_a_restricted_requester_nothing_of_hidden_sizes() {
             )
             .map(|_| ())
     };
-    // `<urn:visible> <urn:q> <urn:o>`, which the public graph derives alone.
-    let derived: [nrese_rdf::Term; 3] = ["urn:visible", "urn:q", "urn:o"]
-        .map(|iri| nrese_rdf::NamedNode::new_unchecked(iri).into());
-    let explain_statement = |pipeline: &MutationPipeline, scope: &ReadScope| {
-        let [s, p, o] = derived.each_ref().map(nrese_rdf::Term::as_ref);
-        pipeline
-            .store()
-            .explain_statement(Ruleset::Owl2Rl, scope, s, p, o)
-            .map(|_| ())
-    };
-    let justify_statement = |pipeline: &MutationPipeline, scope: &ReadScope| {
-        let statement = derived.each_ref().map(nrese_rdf::Term::as_ref);
-        let mode = nrese_store::reasoning::JustificationMode::One;
-        pipeline
-            .store()
-            .justify_statement(Ruleset::Owl2Rl, scope, statement, mode)
-            .map(|_| ())
-    };
     // Two stores each that differ only in how many statements the secret graph holds, with
     // `memory` bytes of query memory.
     let store_with = |memory: usize, hidden: usize, public: &str| {
@@ -670,8 +656,15 @@ fn memory_refusals_tell_a_restricted_requester_nothing_of_hidden_sizes() {
         pipeline
     };
     let store = |hidden: usize, public: &str| store_with(64 << 10, hidden, public);
-    // Scanned: a query of `?s <urn:p> ?o` in every graph reads the secret graph's.
-    let scans = [100_000, 200_000].map(|hidden| store(hidden, "<urn:visible> <urn:p> 1"));
+    // Scanned: a query of `?s <urn:p> ?o` in every graph reads the secret graph's. Both sizes
+    // are well past the 64 KiB (three ids of 8 bytes a statement).
+    let nightly = crate::support::nightly();
+    let scanned = if nightly {
+        [100_000, 200_000]
+    } else {
+        [10_000, 20_000]
+    };
+    let scans = scanned.map(|hidden| store(hidden, "<urn:visible> <urn:p> 1"));
     // Viewed: the rules derive `?s <urn:q> ?o` from each with the public graph's
     // `<urn:p> rdfs:subPropertyOf <urn:q>`, and a view of what the public graph supports hides
     // them.
@@ -694,17 +687,21 @@ fn memory_refusals_tell_a_restricted_requester_nothing_of_hidden_sizes() {
         inferred_by_support: true,
         ..GraphAccess::default()
     }));
-    // A refusal's kind and limit, told with its bytes or without.
+    // A refusal's kind and limit (`None`: none told), told with its bytes or without.
     let kind_and_limit = |error: &StoreError| match error {
         StoreError::MemoryLimitWithoutAmounts { limit, shared } => Some((*shared, *limit)),
         StoreError::SparqlEvaluation(QueryEvaluationError::MemoryLimit(exceeded))
         | StoreError::SparqlUpdate(nrese_sparql::UpdateError::Evaluation(
             QueryEvaluationError::MemoryLimit(exceeded),
-        )) => Some((exceeded.shared, exceeded.limit)),
+        )) => Some((exceeded.shared, Some(exceeded.limit))),
         _ => None,
     };
-    // The server's query memory (no request here has a limit of its own): 64 KiB.
-    let server_memory = Some((true, 64 << 10));
+    // The server's query memory (no request here has a limit of its own): 64 KiB. A view's
+    // refusal is told its kind alone: which budget refused it, and so its limit, may depend
+    // on the graphs the reader can't read
+    // (`a_reader_of_some_graphs_is_told_the_same_whichever_budget_refused_its_view`).
+    let server_memory = Some((true, Some(64 << 10)));
+    let server_class = Some((true, None));
     // What the secret graph sizes in a row: the scan of a reader of the public graphs, or the
     // view of one that sees the inferred statements they support (`inferred = "supported"`),
     // which a reader of every graph doesn't make. An update's WHERE has both.
@@ -728,13 +725,11 @@ fn memory_refusals_tell_a_restricted_requester_nothing_of_hidden_sizes() {
             EntryPoint::GraphExists => (&[By::View], &graph_exists),
             EntryPoint::Statements => (&[By::View], &statements),
             EntryPoint::Size => (&[By::View], &size),
-            EntryPoint::ExplainStatement => (&[By::View], &explain_statement),
-            EntryPoint::JustifyStatement => (&[By::View], &justify_statement),
         };
         for by in bys {
-            let (stores, restricted) = match by {
-                By::Scan => (&scans, public()),
-                By::View => (&views, supported.clone()),
+            let (stores, restricted, told_as) = match by {
+                By::Scan => (&scans, public(), server_memory),
+                By::View => (&views, supported.clone(), server_class),
             };
             let refused = |scope: &ReadScope| {
                 stores
@@ -743,7 +738,7 @@ fn memory_refusals_tell_a_restricted_requester_nothing_of_hidden_sizes() {
                         Err(error) => {
                             assert_eq!(
                                 kind_and_limit(&error),
-                                server_memory,
+                                told_as,
                                 "{entry:?} by {by:?}: {error}"
                             );
                             error
@@ -769,10 +764,16 @@ fn memory_refusals_tell_a_restricted_requester_nothing_of_hidden_sizes() {
     // the same amounts whatever the secret graph holds (D16-039: before, the whole table was
     // charged at once, and the amounts asked for told its size). An answer from one store
     // against a refusal from the other still tells it, under a limit between what the two
-    // scans need: 20,000 secret rows of three ids fit 4 MiB, 400,000 (9.6 MB) don't.
-    let between = 4 << 20;
+    // scans need: 20,000 secret rows of three ids fit 4 MiB, 400,000 (9.6 MB) don't; at half
+    // the limit, 20,000 fit 2 MiB and 200,000 (4.8 MB) don't. The smaller store is 20,000
+    // either way, past the 16,384 rows a capped scan would refuse at.
+    let (between, sizes) = if nightly {
+        (4 << 20, [20_000, 400_000])
+    } else {
+        (2 << 20, [20_000, 200_000])
+    };
     let [fits, outgrows] =
-        [20_000, 400_000].map(|hidden| store_with(between, hidden, "<urn:visible> <urn:p> 1"));
+        sizes.map(|hidden| store_with(between, hidden, "<urn:visible> <urn:p> 1"));
     assert_eq!(
         run(&fits, &ReadScope::All).map_err(|e| e.to_string()),
         Ok(()),
@@ -781,7 +782,198 @@ fn memory_refusals_tell_a_restricted_requester_nothing_of_hidden_sizes() {
     let refusal = run(&outgrows, &ReadScope::All).expect_err("every graph: the larger is refused");
     assert_eq!(
         kind_and_limit(&refusal),
-        Some((true, between)),
+        Some((true, Some(between))),
         "every graph: the larger is refused by the server's limit: {refusal}"
+    );
+}
+
+/// A store whose public graph says `<urn:p> rdfs:subPropertyOf <urn:q>` and holds one `<urn:p>`
+/// statement, and whose secret graph holds `hidden` more, from which the rules derive
+/// `<urn:q>` statements; `pool` bytes of memory for all queries together (0: no such budget),
+/// and no process limit. Loaded past the pipeline (a write's pending changes draw on the shared
+/// budget too, D16-039), its inferences made and the rules registered.
+fn store_with_hidden(hidden: usize, pool: usize) -> StoreService {
+    use nrese_reasoner::rulesets::Ruleset;
+    let mut config = in_memory_store_config();
+    config.process_memory_bytes = nrese_store::ProcessMemory::Bytes(0);
+    config.total_query_memory_bytes = pool;
+    let store = StoreService::new(config).unwrap();
+    let secret: String = (0..hidden)
+        .map(|i| format!("<urn:hidden{i}> <urn:p> {i} . "))
+        .collect();
+    crate::support::load_past_the_pipeline(
+        &store,
+        &format!(
+            "<urn:g:public> {{ <urn:visible> <urn:p> <urn:o> .
+               <urn:p> <http://www.w3.org/2000/01/rdf-schema#subPropertyOf> <urn:q> }}
+             <urn:g:secret> {{ {secret} }}"
+        ),
+    );
+    store.rematerialise(Ruleset::Owl2Rl).unwrap();
+    store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+    store
+}
+
+/// `query` read in `scope` from `store`, with `limit` bytes of query memory of its own (`None`:
+/// none).
+fn read_within(
+    store: &StoreService,
+    scope: &ReadScope,
+    query: &str,
+    limit: Option<usize>,
+) -> nrese_store::StoreResult<()> {
+    let mut request = SparqlQueryRequest::new(query, scope.clone());
+    request.memory_limit = limit;
+    let prepared = store.prepare_query(&request).unwrap();
+    store.run_query(
+        &prepared,
+        &nrese_store::CancellationToken::new(),
+        std::io::sink(),
+    )
+}
+
+/// A reader of the public graph who sees the inferred statements its graphs support: its read
+/// makes its view, built from the support sets of every graph.
+fn supported_reader() -> ReadScope {
+    ReadScope::Graphs(Arc::new(GraphAccess {
+        prefixes: vec!["urn:g:public".to_owned()],
+        default_graph: true,
+        inferred: true,
+        inferred_by_support: true,
+        ..GraphAccess::default()
+    }))
+}
+
+/// What a refusal tells its reader: whether it is the server's (503), whether it is for memory,
+/// and its text.
+fn told_of(refused: &nrese_store::StoreError) -> (bool, bool, String) {
+    (
+        refused.is_server_memory_limit(),
+        refused.is_memory_limit(),
+        refused.to_string(),
+    )
+}
+
+/// What a reader of some graphs is told of its view refused for memory (docs/ops/http-api.md,
+/// 503): the server's query memory is in use, and nothing more.
+fn the_class_only() -> (bool, bool, String) {
+    let text = "the server's query memory is in use \
+                (what the query held and asked for is not reported to a reader of some graphs)";
+    (true, true, text.to_owned())
+}
+
+/// A reader of some graphs whose view is refused for memory is told only that the server's query
+/// memory is in use (docs/ops/http-api.md, 503): no limit and no amount ([`the_class_only`]). The
+/// view is built from every graph, so which budget refused it, and that budget's limit, may
+/// depend on graphs the reader can't read. Here the reader's own limit is 1 byte, past which
+/// any view's first charge goes: refused on any host. A reader of every graph makes no view:
+/// its own query, past the same limit, is told as before, with its limit and amounts.
+#[test]
+fn a_view_refused_for_memory_tells_a_reader_of_some_graphs_the_class_only() {
+    use nrese_sparql::QueryEvaluationError;
+    use nrese_store::StoreError;
+    let store = store_with_hidden(1, 0);
+    let refused = read_within(&store, &supported_reader(), "ASK { ?s ?p ?o }", Some(1))
+        .expect_err("past its limit");
+    assert_eq!(
+        told_of(&refused),
+        the_class_only(),
+        "the reader of some graphs is told the class only"
+    );
+    let every = "SELECT ?s ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?o";
+    let refused = read_within(&store, &ReadScope::All, every, Some(1)).expect_err("past its limit");
+    match &refused {
+        StoreError::SparqlEvaluation(QueryEvaluationError::MemoryLimit(exceeded)) => {
+            assert_eq!((exceeded.shared, exceeded.limit), (false, 1), "{refused}")
+        }
+        other => panic!("every graph: refused for its own memory, not {other:?}"),
+    }
+    assert!(
+        refused.is_memory_limit()
+            && !refused.is_server_memory_limit()
+            && refused.to_string().contains("MiB in use"),
+        "every graph: told as before: {refused}"
+    );
+    // A reader of some graphs who sees no inferred statement makes no view: its own query, past
+    // its own limit, is still the request's to change, told its limit.
+    let refused = read_within(&store, &public(), every, Some(1)).expect_err("past its limit");
+    assert!(
+        refused.is_memory_limit()
+            && !refused.is_server_memory_limit()
+            && refused
+                .to_string()
+                .contains("query memory budget exceeded: limit"),
+        "no view: {refused}"
+    );
+}
+
+/// The same, end to end: a reader of some graphs is told the same status and body whichever
+/// budget refused its view, its own query memory or the memory all queries share, and whatever
+/// the graphs it can't read hold. Each budget is 64 KiB, far below what these views need
+/// (`memory_refusals_tell_a_restricted_requester_nothing_of_hidden_sizes` relies on it too), so
+/// each refuses on any host. Before, the reader was told 413 with the query's limit by the one
+/// and 503 with the shared budget's by the other.
+#[test]
+fn a_reader_of_some_graphs_is_told_the_same_whichever_budget_refused_its_view() {
+    let budget = 64 << 10;
+    let ask = "ASK { ?s ?p ?o }";
+    let refusals = [
+        ("its own limit", store_with_hidden(2_000, 0), Some(budget)),
+        ("the shared budget", store_with_hidden(2_000, budget), None),
+        (
+            "the shared budget, more hidden",
+            store_with_hidden(4_000, budget),
+            None,
+        ),
+    ]
+    .map(|(by, store, limit)| {
+        let refused = read_within(&store, &supported_reader(), ask, limit)
+            .err()
+            .unwrap_or_else(|| panic!("{by}: not refused"));
+        (by, told_of(&refused))
+    });
+    let class = the_class_only();
+    let differ: Vec<_> = refusals.iter().filter(|(_, told)| *told != class).collect();
+    assert!(differ.is_empty(), "told apart from {class:?}: {differ:#?}");
+}
+
+/// A dataset's view (`inference-scope=dataset`) refused for memory is told by who reads it, not
+/// by the graphs the query selects: a reader of every graph is told as before, 413 with its
+/// limit, and a reader of some graphs the class only, as of its own view. The selector is the
+/// query's, the restriction the reader's.
+#[test]
+fn a_dataset_scoped_view_refused_for_memory_is_told_as_its_reader_is() {
+    use nrese_sparql::QueryEvaluationError;
+    use nrese_store::StoreError;
+    let store = store_with_hidden(1, 0);
+    let read = |scope: &ReadScope| {
+        let mut request =
+            SparqlQueryRequest::new("ASK FROM <urn:g:public> { ?s ?p ?o }", scope.clone());
+        request.inference_scope_dataset = true;
+        request.memory_limit = Some(1);
+        let prepared = store.prepare_query(&request).unwrap();
+        store
+            .run_query(
+                &prepared,
+                &nrese_store::CancellationToken::new(),
+                std::io::sink(),
+            )
+            .expect_err("past its limit")
+    };
+    let refused = read(&ReadScope::All);
+    match &refused {
+        StoreError::SparqlEvaluation(QueryEvaluationError::MemoryLimit(exceeded)) => {
+            assert_eq!((exceeded.shared, exceeded.limit), (false, 1), "{refused}")
+        }
+        other => panic!("every graph: refused for its own memory, not {other:?}"),
+    }
+    assert!(
+        refused.is_memory_limit() && !refused.is_server_memory_limit(),
+        "every graph, a dataset's view: told as before, 413: {refused}"
+    );
+    assert_eq!(
+        told_of(&read(&supported_reader())),
+        the_class_only(),
+        "a reader of some graphs, a dataset's view: the class only"
     );
 }

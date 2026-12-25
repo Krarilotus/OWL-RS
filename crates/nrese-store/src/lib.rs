@@ -7,8 +7,8 @@
 /// fails a test (as `nrese-engine`'s unit tests do).
 #[cfg(test)]
 #[global_allocator]
-static MEASURED: nrese_exec::measure::Measured<std::alloc::System> =
-    nrese_exec::measure::Measured(std::alloc::System);
+static MEASURED: dl::entailment::scratch_lifetime_tests::WatchFrees =
+    dl::entailment::scratch_lifetime_tests::WatchFrees;
 
 pub mod access;
 pub mod autocomplete;
@@ -39,6 +39,7 @@ pub mod namespaces;
 mod process_settings;
 #[cfg(test)]
 mod process_settings_tests;
+mod ql_consistency;
 pub mod quarantine;
 pub mod query;
 mod query_executor;
@@ -49,6 +50,11 @@ pub mod running;
 mod runtime;
 pub mod scope;
 pub mod service;
+#[allow(
+    dead_code,
+    reason = "the lifecycle is checked before it is wired to sessions"
+)]
+mod session_step;
 pub mod sessions;
 pub mod shacl;
 pub mod statements;
@@ -68,7 +74,7 @@ pub use bulk_load::{BulkLoadReport, BulkLoadRequest, LoadProgress};
 pub use classification::{ClassificationReport, RealisationReport};
 pub use config::{
     DEFAULT_QUERY_CACHE_BYTES, DEFAULT_SHAPES_GRAPH, FederationConfig, GateSeverity, ProcessMemory,
-    QlRewritingMode, ShaclGate, StoreConfig, StoreMode,
+    QlConsistency, QlRewritingMode, ShaclGate, StoreConfig, StoreMode,
 };
 pub use delta::MutationDeltaPreview;
 pub use dl::{DlAnswers, DlConfig, DlConsistency, DlDetail, OutsideProfile};
@@ -85,11 +91,12 @@ pub use graph_store::{
 };
 pub use image_backup::{
     ImageManifest, prune_wal_archive, read_manifest, restore_image, restore_until,
+    restore_until_within,
 };
 pub use mutation::{
     DeltaPlanner, MutationCommand, MutationCommitReport, MutationError, MutationKind,
     MutationPipeline, MutationReject, MutationTicket, ReasoningRunRecord, RejectAttribution,
-    RejectAttributionCandidate, RejectKind, UpdateContext,
+    RejectAttributionCandidate, RejectKind, UndecidedCause, UndecidedPolicy, UpdateContext,
 };
 pub use namespaces::{NamespaceMap, Namespaces};
 /// The CPU the binary was built for against the one it runs on, for the server's start.
@@ -100,13 +107,13 @@ pub use nrese_engine::memory::set_release as set_memory_release;
 /// Durable placement of what recovery reads (a replica's data directory, for the server).
 pub use nrese_engine::place;
 pub use nrese_engine::{
-    Applied, CorpusTuning, EngineError, IndexEncoding, LogExpectation, ReadModel,
-    VocabularyEncoding, WalDamage,
+    Applied, CorpusTuning, DEFAULT_READER_CORPUS_BYTES, EngineError, EngineStats, IndexEncoding,
+    LogCounts, LogExpectation, ReadModel, VocabularyEncoding, WalDamage,
 };
+pub use nrese_engine::{RestoreReport, RestoreStop};
 pub use nrese_shacl::{ValidationReport, ValidationResult};
 pub use nrese_sparql::{
-    CancellationToken, Explanation, PlanStep, PlannedQuery, PlannedStep, QueryEvaluationError,
-    SearchScope,
+    CancellationToken, PlanStep, PlannedStep, QueryEvaluationError, SearchScope,
 };
 pub use process_settings::{ProcessSettings, apply_process_settings, process_settings};
 pub use quarantine::{
@@ -118,16 +125,25 @@ pub use query::{
     SparqlQueryRequest,
 };
 pub use query_executor::PreparedQuery;
+pub use service::Claim;
+pub type Explanation = nrese_sparql::Explanation<Claim>;
+pub type PlannedQuery = nrese_sparql::PlannedQuery<Claim>;
 pub use rdf_io::{ChargedQuads, convert_file, parse_payload};
 pub use reasoning::{InferenceStep, MaterialisationReport, OntologyDiagnostic};
 pub use reasoning_state::{ConsistencyStatus, ReasoningState, WhyUndecided};
 pub use running::{RunningQueries, RunningQuery};
 pub use runtime::Runtime;
 pub use scope::{EntryPoint, ReadContext, ReadScope, Requester, WriteScope};
-pub use service::StoreService;
+#[cfg(feature = "fault-points")]
+pub use service::LoadPanic;
+pub use service::{
+    Publication, QueryRun, Receipt, ReceiptKind, RecordPublication, ShaclCause, StoreService,
+    WriteEffect,
+};
 pub use sessions::{SESSION_IDLE, Sessions};
 pub use shacl::{
-    ShaclResultText, ShaclValidation, ShaclValidationRequest, ShapesSource, ValidatedGraphs,
+    ShaclGateState, ShaclRefusal, ShaclResultText, ShaclValidation, ShaclValidationRequest,
+    ShapesSource, ValidatedGraphs,
 };
 pub use statements::{RdfPayload, StatementOp, StatementOps, StatementPattern, StatementsRequest};
 pub use stats::StoreStats;

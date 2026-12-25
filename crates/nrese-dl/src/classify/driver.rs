@@ -51,6 +51,9 @@ pub(crate) struct Driver<'a> {
     deadline: Deadline,
     profile: Profile,
     incomplete: Vec<String>,
+    /// Whether a phase gave up where the run's deadline or cancellation held
+    /// ([`Taxonomy::stopped`]).
+    stopped: bool,
     status: Vec<Status>,
     /// Known subsumers per class (sorted, without the class).
     known: Vec<Vec<u32>>,
@@ -84,6 +87,7 @@ impl<'a> Driver<'a> {
                 ..Profile::default()
             },
             incomplete: Vec::new(),
+            stopped: false,
             status: vec![Status::Open; n],
             known: vec![Vec::new(); n],
             possible: vec![None; n],
@@ -94,6 +98,12 @@ impl<'a> Driver<'a> {
 
     fn config(&self) -> crate::tableau::Config {
         self.deadline.config(&self.options.tableau)
+    }
+
+    /// A phase gave up: stopped where the run's deadline or cancellation holds (a test's
+    /// own timeout is no stop of the run's).
+    fn gave_up(&mut self) {
+        self.stopped |= self.config().stopped().is_some();
     }
 
     pub(crate) fn classify(mut self) -> Taxonomy {
@@ -172,11 +182,30 @@ impl<'a> Driver<'a> {
         }
         // Decided by the context core, else by the hypertableau below.
         let mut consistency = Verdict::Consistent;
-        let full = (by_core.is_none() || !exact).then(|| {
-            let program = Prepared::new(self.ontology, self.normalised, self.classes, &[]);
-            self.profile.compile += program.compile_time();
-            program
-        });
+        let full = if by_core.is_none() || !exact {
+            match super::prepare_program(
+                self.ontology,
+                self.normalised,
+                self.classes,
+                &[],
+                &self.config(),
+            ) {
+                Ok(program) => {
+                    self.profile.compile += program.compile_time();
+                    Some(program)
+                }
+                // What was found so far holds; no test says more.
+                Err(gave_up) => {
+                    self.stopped |= gave_up.stopped;
+                    self.incomplete.push(gave_up.why.clone());
+                    let known = self.known.clone();
+                    let unknown = Verdict::Unknown(gave_up.why);
+                    return self.finish(&known, &lower_top, unknown, started);
+                }
+            }
+        } else {
+            None
+        };
         let mut base = None;
         match by_core {
             Some(_) => self.profile.consistency_by = "context-core",
@@ -199,6 +228,7 @@ impl<'a> Driver<'a> {
                     Answer::Inconsistent => return self.inconsistent(),
                     Answer::Consistent => {}
                     other => {
+                        self.gave_up();
                         self.incomplete.push(format!(
                             "consistency not decided ({}): {}",
                             other.class(),
@@ -229,6 +259,7 @@ impl<'a> Driver<'a> {
                 full.as_ref().expect("non-exact program"),
                 base,
                 by_core.is_some(),
+                lower_top,
             )
         };
         self.finish(&subsumers, &top, consistency, started)
@@ -275,6 +306,8 @@ impl<'a> Driver<'a> {
                 why.unwrap_or_else(|| Limit::Time.reached("the deadline passed"))
             ));
         }
+        // Complete despite a phase that gave up (the tests after it found the rest): kept.
+        let stopped = self.stopped && !self.incomplete.is_empty();
         c.top = top.iter().map(|&t| self.classes[t as usize]).collect();
         c.subsumptions.sort_unstable();
         c.subsumptions.dedup();
@@ -283,6 +316,7 @@ impl<'a> Driver<'a> {
         self.profile.total = started.elapsed();
         Taxonomy {
             classification: c,
+            stopped,
             incomplete: self.incomplete,
             profile: self.profile,
             left_out: Omissions::default(),
@@ -307,6 +341,7 @@ impl<'a> Driver<'a> {
         full: &'p Prepared,
         mut base: Option<Base<'p>>,
         consistency_by_core: bool,
+        lower_top: Vec<u32>,
     ) -> (Vec<Vec<u32>>, Vec<u32>) {
         super::trace("tableau programs");
         let tbox;
@@ -333,7 +368,20 @@ impl<'a> Driver<'a> {
         let first = if terminology_first {
             let mut terminology = self.normalised.clone();
             terminology.facts = Default::default();
-            tbox = Prepared::new(self.ontology, &terminology, self.classes, &[]);
+            tbox = match super::prepare_program(
+                self.ontology,
+                &terminology,
+                self.classes,
+                &[],
+                &self.config(),
+            ) {
+                Ok(program) => program,
+                Err(gave_up) => {
+                    self.stopped |= gave_up.stopped;
+                    self.incomplete.push(gave_up.why);
+                    return (self.known.clone(), lower_top);
+                }
+            };
             self.profile.compile += tbox.compile_time();
             self.profile.tbox_only = true;
             // With nominals, the individuals can matter: a model counts only where the
@@ -380,8 +428,10 @@ impl<'a> Driver<'a> {
     fn inconsistent(self) -> Taxonomy {
         let mut c = Classification::new(self.classes.to_vec(), Verdict::Inconsistent);
         c.unsatisfiable = self.classes.to_vec();
+        // The verdict is decided whatever the deadline left.
         Taxonomy {
             classification: c,
+            stopped: false,
             incomplete: self.incomplete,
             profile: self.profile,
             left_out: Omissions::default(),
@@ -444,6 +494,7 @@ impl<'a> Driver<'a> {
         let mut at = 0;
         while at < order.len() {
             if self.deadline.passed() {
+                self.stopped = true;
                 return;
             }
             let mut batch = Vec::with_capacity(wave);
@@ -491,6 +542,7 @@ impl<'a> Driver<'a> {
                         }
                     }
                     other => {
+                        self.gave_up();
                         self.status[c as usize] =
                             Status::Unknown(format!("{}: {}", other.class(), reason(&other)));
                     }
@@ -535,6 +587,7 @@ impl<'a> Driver<'a> {
                 return top;
             }
             (other, _) => {
+                self.gave_up();
                 self.incomplete.push(format!(
                     "owl:Thing not decided ({}): {}",
                     other.class(),
@@ -552,6 +605,7 @@ impl<'a> Driver<'a> {
             .collect();
         for d in candidates {
             if self.deadline.passed() {
+                self.stopped = true;
                 self.incomplete
                     .push("owl:Thing's candidates: the deadline".into());
                 break;
@@ -572,11 +626,14 @@ impl<'a> Driver<'a> {
                     insert_sorted(&mut top, d);
                 }
                 Answer::Consistent => {}
-                other => self.incomplete.push(format!(
-                    "owl:Thing ⊑ class {d} not decided ({}): {}",
-                    other.class(),
-                    reason(&other)
-                )),
+                other => {
+                    self.gave_up();
+                    self.incomplete.push(format!(
+                        "owl:Thing ⊑ class {d} not decided ({}): {}",
+                        other.class(),
+                        reason(&other)
+                    ));
+                }
             }
         }
         top
@@ -603,6 +660,7 @@ impl<'a> Driver<'a> {
             self.profile.positive += stats.positive;
             self.profile.pruned += stats.pruned;
             if let Some(why) = stats.undecided {
+                self.stopped |= stats.stopped;
                 self.status[c as usize] = Status::Unknown(why);
             }
             out[c as usize] = s;
@@ -644,6 +702,7 @@ impl<'a> Driver<'a> {
             }
             if self.deadline.passed() {
                 stats.undecided = Some("the deadline".into());
+                stats.stopped = true;
                 break;
             }
             let probe = Probe {
@@ -678,6 +737,7 @@ impl<'a> Driver<'a> {
                 }
                 other => {
                     stats.undecided = Some(format!("{}: {}", other.class(), reason(&other)));
+                    stats.stopped |= config.stopped().is_some();
                 }
             }
         }
@@ -769,6 +829,8 @@ struct Stats {
     positive: u64,
     pruned: u64,
     undecided: Option<String>,
+    /// Whether a test gave up where the run's deadline or cancellation held.
+    stopped: bool,
 }
 
 fn has_facts(n: &Normalised) -> bool {
@@ -878,5 +940,150 @@ mod tests {
         assert_eq!(out.telemetry.nodes_created, 0);
         assert_eq!(tests.fallbacks.load(Relaxed), 0);
         assert_eq!(tests.from_model.load(Relaxed), 0);
+    }
+
+    /// What the Horn part proved holds whatever stops the run after it: a stop while the
+    /// hypertableau's program is compiled keeps the pairs and the classes with no instance.
+    #[test]
+    fn a_stop_compiling_the_program_keeps_what_the_horn_part_proved() {
+        use nrese_owl::{Axiom, ClassExpr};
+        let mut o = Ontology::default();
+        let [a, b, c, x, none] =
+            [1, 2, 3, 4, 5].map(|t| nrese_owl::ExprId(o.classes.intern(ClassExpr::Class(t))));
+        let nothing = nrese_owl::ExprId(o.classes.intern(ClassExpr::Nothing));
+        let either = nrese_owl::ExprId(o.classes.intern(ClassExpr::Or(vec![b, c])));
+        for (sub, sup) in [(a, b), (b, c), (none, nothing), (x, either)] {
+            o.axioms.push(Axiom::SubClassOf(sub, sup));
+            o.sources.push(Vec::new());
+        }
+        // No time for a test or its program; the Horn part has the run's, unlimited.
+        let options = Options {
+            tableau: crate::tableau::Config {
+                timeout: Some(Duration::ZERO),
+                ..crate::tableau::Config::default()
+            },
+            timeout: None,
+            ..Options::default()
+        };
+        let taxonomy = crate::classify::classify(&o, &options);
+        assert!(!taxonomy.complete(), "premise: the program is stopped");
+        let found = &taxonomy.classification;
+        for pair in [(1, 2), (1, 3), (2, 3)] {
+            assert!(found.subsumptions.contains(&pair), "{pair:?}: {found:?}");
+        }
+        assert_eq!(found.unsatisfiable, [5], "{found:?}");
+    }
+
+    /// The same stop where the Horn part gave nothing, as where the time ends in it: what the
+    /// ontology states, and what follows from that by transitivity alone, is at hand without any
+    /// engine. The answer lists it and says that it isn't complete.
+    #[test]
+    #[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+    fn a_stop_compiling_the_program_keeps_what_the_ontology_states() {
+        use nrese_owl::{Axiom, ClassExpr, ExprId};
+        let mut o = Ontology::default();
+        let [a, b, c, x] = [1, 2, 3, 4].map(|t| ExprId(o.classes.intern(ClassExpr::Class(t))));
+        let either = ExprId(o.classes.intern(ClassExpr::Or(vec![b, c])));
+        for (sub, sup) in [(a, b), (b, c), (x, either)] {
+            o.axioms.push(Axiom::SubClassOf(sub, sup));
+            o.sources.push(Vec::new());
+        }
+        // No time for a test or its program, and no Horn part.
+        let options = Options {
+            tableau: crate::tableau::Config {
+                timeout: Some(Duration::ZERO),
+                ..crate::tableau::Config::default()
+            },
+            timeout: None,
+            horn_lower_bound: false,
+            ..Options::default()
+        };
+        let taxonomy = crate::classify::classify(&o, &options);
+        assert!(!taxonomy.complete(), "premise: the program is stopped");
+        let found = &taxonomy.classification.subsumptions;
+        for pair in [(1, 2), (2, 3), (1, 3)] {
+            assert!(found.contains(&pair), "{pair:?}: {found:?}");
+        }
+    }
+
+    /// The same where the program without the individuals is what a stop cuts short: the
+    /// classes the Horn part proved equivalent to `owl:Thing` stay.
+    #[test]
+    fn a_stop_preparing_the_terminology_keeps_the_universal_classes_proved() {
+        use nrese_owl::{Axiom, ClassExpr, ExprId};
+        let mut o = Ontology::default();
+        let class = ExprId(o.classes.intern(ClassExpr::Class(1)));
+        o.axioms.push(Axiom::ClassAssertion(class, 100));
+        let normalised = nrese_owl::normalise(&o);
+        let classes = [1];
+        let full = Prepared::new(&o, &normalised, &classes, &[]);
+        let options = Options {
+            tableau: crate::tableau::Config {
+                timeout: Some(Duration::ZERO),
+                ..crate::tableau::Config::default()
+            },
+            ..Options::default()
+        };
+        let mut driver = Driver::new(&o, &normalised, &classes, &options, Deadline::new(None));
+        assert!(driver.terminology_first(&full), "premise");
+        let (_, top) = driver.tableau_phases(&full, None, true, vec![0]);
+        assert!(
+            !driver.incomplete.is_empty(),
+            "premise: the program is stopped"
+        );
+        assert_eq!(top, [0]);
+    }
+
+    /// Spec ([`Taxonomy::stopped`]): a phase its run's cancellation cut short leaves the
+    /// taxonomy marked stopped, though the run has no deadline at all.
+    #[test]
+    fn a_satisfiability_phase_its_cancellation_cut_short_marks_the_taxonomy_stopped() {
+        use nrese_owl::{Axiom, ClassExpr, ExprId};
+        let mut ontology = Ontology::default();
+        let a = ExprId(ontology.classes.intern(ClassExpr::Class(1)));
+        let b = ExprId(ontology.classes.intern(ClassExpr::Class(2)));
+        ontology.axioms.push(Axiom::SubClassOf(a, b));
+        ontology.sources = vec![Vec::new()];
+        let normalised = nrese_owl::normalise(&ontology);
+        let classes = [1, 2];
+        let prepared = Prepared::new(&ontology, &normalised, &classes, &[]);
+        let cancel = crate::Cancel::default();
+        cancel.cancel();
+        let options = Options {
+            tableau: crate::tableau::Config {
+                cancel: Some(cancel),
+                ..crate::tableau::Config::default()
+            },
+            timeout: None,
+            ..Options::default()
+        };
+        let mut driver = Driver::new(
+            &ontology,
+            &normalised,
+            &classes,
+            &options,
+            Deadline::new(None),
+        );
+        let tests = Tests {
+            first: None,
+            base: None,
+            full: &prepared,
+            detached: AtomicU64::new(0),
+            fallbacks: AtomicU64::new(0),
+            from_model: AtomicU64::new(0),
+            from_deterministic: AtomicU64::new(0),
+        };
+        driver.satisfiability(&tests);
+        assert!(
+            driver
+                .status
+                .iter()
+                .all(|s| matches!(s, Status::Unknown(_))),
+            "premise: the cancelled tests decide nothing"
+        );
+        let none = vec![Vec::new(); classes.len()];
+        let taxonomy = driver.finish(&none, &[], Verdict::Consistent, Instant::now());
+        assert!(!taxonomy.complete(), "premise: {:?}", taxonomy.incomplete);
+        assert!(taxonomy.stopped, "{:?}", taxonomy.incomplete);
     }
 }

@@ -94,6 +94,25 @@ impl CountedSnapshot {
         Some(Ended::new(quads, visit))
     }
 
+    /// [`Snapshot::scan_range_in`] of the asserted model, counted as [`Self::quads`]; `None` as
+    /// there, and for any other model before any planning: an inferred read's plan may build an
+    /// equality class, which this read doesn't count.
+    pub fn scan_range<'a>(
+        &'a self,
+        model: ReadModel,
+        pattern: &QuadPattern,
+        permutation: Permutation,
+        [low, high]: [TermId; 2],
+        visit: Visitor<'a>,
+    ) -> Option<impl Iterator<Item = Result<EncodedQuad, Stopped>> + use<'a>> {
+        if !matches!(model, ReadModel::Asserted) {
+            return None;
+        }
+        let quads =
+            (self.snapshot).scan_range_visited(model, pattern, permutation, [low, high], visit)?;
+        Some(Ended::new(quads, visit))
+    }
+
     /// The graphs of the quads of `[s, p, o]`, as [`Self::quads`] answers them, each handed to
     /// `each` in that order.
     /// One ask of whether the read expands equality classes chooses its path:
@@ -223,6 +242,22 @@ impl CountedSnapshot {
             .ok_or(Stopped)
     }
 
+    /// An upper bound on [`Self::count`] for a planner, asked up to `limit` (at least the
+    /// smaller of the two, never more than the whole bound): no copy made or asked whether
+    /// it is shown, the stored scan's work capped (`Snapshot::upper_bound_with`). Every
+    /// search and position counted on `visit`; [`Stopped`] once it has stopped.
+    pub fn upper_bound(
+        &self,
+        model: ReadModel,
+        pattern: &QuadPattern,
+        limit: u64,
+        visit: Visitor<'_>,
+    ) -> Result<u64, Stopped> {
+        self.snapshot
+            .upper_bound_with(model, pattern, limit, visit)
+            .ok_or(Stopped)
+    }
+
     /// [`Snapshot::estimate_in`], counted.
     pub fn estimate(
         &self,
@@ -344,6 +379,27 @@ impl Snapshot {
         };
         let step = Merged::new(scan(Stack::Asserted), scan(Stack::Inferred), permutation);
         Some(Either::Right(Read { step, account }))
+    }
+
+    /// [`Snapshot::scan_range_in`]'s work, counted as [`Self::scan_sorted_visited`]'s: one
+    /// account for both stacks' scans. A range read never expands (`range_plan`).
+    fn scan_range_visited<'a>(
+        &'a self,
+        model: ReadModel,
+        pattern: &QuadPattern,
+        permutation: Permutation,
+        [low, high]: [TermId; 2],
+        visit: Visitor<'a>,
+    ) -> Option<impl Iterator<Item = EncodedQuad> + use<'a>> {
+        let plan = self.range_plan(model, pattern, permutation, low, high)?;
+        let mut account = Ledger::new(visit);
+        let mut scan = |stack: Stack| {
+            model
+                .includes(stack)
+                .then(|| scan_on(self.data(model).stack(stack), &plan, &mut account))
+        };
+        let step = Merged::new(scan(Stack::Asserted), scan(Stack::Inferred), permutation);
+        Some(Read { step, account })
     }
 
     /// `Snapshot::expanded_sorted`'s work, counted: its stored scans, their merge, its copies,

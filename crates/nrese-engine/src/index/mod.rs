@@ -25,26 +25,28 @@ mod derive;
 pub(crate) mod keys;
 mod merge;
 pub(crate) mod run;
+mod triples;
 
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::sync::Arc;
-
-use rayon::prelude::*;
 
 use std::borrow::Cow;
 
 use keys::PackedKeys;
 use merge::SignedMerge;
-use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Reservation};
+use nrese_exec::{
+    Budget, BudgetExceeded, ChargedVec, NEVER_CANCELLED, PartStop, Parts, Reservation,
+};
 pub(crate) use run::Forms;
 use run::{PermutationRun, Run};
 
 use crate::quad::{AccessPlan, EncodedQuad, Key, Permutation, QuadPattern};
-use crate::term::TermId;
+use crate::term::{ChargedArc, TermId};
 use crate::visit::{Account, Free, Ledger};
 
 pub use compaction::CompactionPolicy;
 pub use keys::{IndexEncoding, set_index_encoding};
+pub use triples::TripleVersion;
 
 /// Which quads a stack of runs may hold, and therefore which permutations it maintains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -109,8 +111,15 @@ impl Layout {
     }
 
     /// The plan that answers `plan` over this layout, or `None` if no quad the layout can
-    /// hold matches it. The plan's permutation must be [`supported`](Self::supports).
+    /// hold matches it. The plan's permutation must be [`supported`](Self::supports), and
+    /// the plan must keep [`AccessPlan`]'s precondition (whole-graph ends where a
+    /// graph-first plan's graph range ascends over several graphs), checked here in debug
+    /// builds.
     pub(crate) fn adapt(self, plan: &AccessPlan) -> Option<AccessPlan> {
+        debug_assert!(
+            plan.whole_graph_ends(),
+            "a graph-first plan over several graphs has whole-graph ends: {plan:?}"
+        );
         if self == Self::Quads {
             return Some(*plan);
         }
@@ -118,7 +127,10 @@ impl Layout {
             return None;
         }
         let Some(permutation) = plan.permutation.graph_last() else {
-            return Some(*plan); // graph-last plans never bind the graph
+            // A graph-last plan binds the graph, if at all, in its last position, after a
+            // fully bound prefix: this layout's keys, all in the default graph, read it as
+            // it is.
+            return Some(*plan);
         };
         let default = TermId::DEFAULT_GRAPH.raw();
         // Only the default graph can match, so the graph range must include it. Rotate the
@@ -134,8 +146,8 @@ impl Layout {
                 exclude_default_graph: false,
             });
         }
-        // An unbound graph (executors' sorted scans): the prefix stops at the graph, so
-        // nothing after it is bound, and every quad of this layout matches.
+        // Ends in different graphs: whole graphs (the precondition), the default graph
+        // among them, so every quad of this layout matches.
         Some(AccessPlan {
             permutation,
             low: [0, 0, 0, default],
@@ -168,12 +180,14 @@ const PART_BLOCK: usize = 64;
 /// at most `2(S + k) + 4`, the slab and the finished parts at most `pC + 2k`. That is
 /// `3S + 5k + pC + 4` groups, within `5·keys + (4 + C)·parts + 4`, as each run's slab and
 /// parts are dropped before the next run is walked (its `4·parts`, the parts' first vectors
-/// before the slab, is now a margin).
+/// before the slab, is now a margin); and beside them the parts' lists, [`PART_LISTS`] bytes
+/// a part.
 pub(crate) fn group_walk_peak(keys: usize, parts: usize) -> usize {
     keys.saturating_mul(5)
         .saturating_add(parts.saturating_mul(4 + PART_BLOCK))
         .saturating_add(4)
         .saturating_mul(size_of::<(u64, i64)>())
+        .saturating_add(parts.saturating_mul(PART_LISTS))
 }
 
 /// The groups up to which a walk whose large runs could go in parallel parts is walked
@@ -250,14 +264,19 @@ enum Part<'b> {
     Owned(ChargedVec<(u64, i64), &'b Budget>),
 }
 
+/// What a parallel part of a group walk adds to the walk's lists, charged before the parts
+/// start: its block's lock, its entry in [`Parts`]' list of outcomes, and its entry in the
+/// list of the parts collected.
+const PART_LISTS: usize = size_of::<std::sync::Mutex<&'static mut [(u64, i64)]>>()
+    + size_of::<(Result<Part<'static>, PartStop>, usize)>()
+    + size_of::<Part<'static>>();
+
 const _: () = assert!(GROUP_PART.is_multiple_of(keys::BLOCK));
-const _: () =
-    assert!(size_of::<Part<'static>>() <= size_of::<ChargedVec<(u64, i64), &'static Budget>>());
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct IndexVersion {
+pub(crate) struct IndexVersion<R = Arc<Run>> {
     layout: Layout,
-    runs: Arc<[Arc<Run>]>,
+    runs: Arc<[R]>,
     len: u64,
 }
 
@@ -313,15 +332,6 @@ impl IndexVersion {
     /// A version holding exactly the (deduplicated) `quads` in one base run.
     pub(crate) fn from_quads(layout: Layout, quads: Vec<EncodedQuad>) -> Self {
         Self::empty(layout).with_run(Run::from_quads(layout, quads))
-    }
-
-    /// Number of visible quads. O(1).
-    pub(crate) fn len(&self) -> u64 {
-        self.len
-    }
-
-    pub(crate) fn layout(&self) -> Layout {
-        self.layout
     }
 
     /// The layout `self` takes with the delta `inserts` and `deletes`: the quad layout once a
@@ -499,8 +509,33 @@ impl IndexVersion {
             len: self.len,
         }
     }
+}
 
-    pub(crate) fn runs(&self) -> &[Arc<Run>] {
+/// The counted quad-store reads keep their range accounting. Derived triple reads
+/// use the narrow probes appropriate to their own visitor contract.
+pub(crate) trait RunReference: Deref<Target = Run> {
+    const TRIPLE_PROBES: bool;
+}
+
+impl RunReference for Arc<Run> {
+    const TRIPLE_PROBES: bool = false;
+}
+
+impl RunReference for ChargedArc<Run> {
+    const TRIPLE_PROBES: bool = true;
+}
+
+impl<R: RunReference> IndexVersion<R> {
+    /// Number of visible quads. O(1).
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub(crate) fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    pub(crate) fn runs(&self) -> &[R] {
         &self.runs
     }
 
@@ -508,7 +543,18 @@ impl IndexVersion {
     pub(crate) fn contains(&self, quad: &EncodedQuad) -> bool {
         #[cfg(any(test, all(feature = "witness", debug_assertions)))]
         crate::witness::add(crate::witness::Site::RunProbes, self.runs.len() as u64);
-        self.runs.iter().map(|run| run.sign_of(quad)).sum::<i64>() > 0
+        self.runs
+            .iter()
+            .map(|run| {
+                if R::TRIPLE_PROBES {
+                    run.triple_sign_counted(quad, &mut Free)
+                        .expect("nothing is counted")
+                } else {
+                    run.sign_of(quad)
+                }
+            })
+            .sum::<i64>()
+            > 0
     }
 
     /// [`Self::contains`], each run's probe and its search's comparisons counted on `visit`
@@ -534,7 +580,12 @@ impl IndexVersion {
     ) -> Result<bool, Stopped> {
         let mut sign = 0;
         for run in self.runs.iter() {
-            sign += run.sign_of_counted(quad, account).ok_or(Stopped)?;
+            let found = if R::TRIPLE_PROBES {
+                run.triple_sign_counted(quad, account)
+            } else {
+                run.sign_of_counted(quad, account)
+            };
+            sign += found.ok_or(Stopped)?;
             // Looked at once its search was counted, the run with it (`bound_counted`).
             #[cfg(any(test, all(feature = "witness", debug_assertions)))]
             crate::witness::add(crate::witness::Site::RunProbes, 1);
@@ -776,6 +827,30 @@ impl IndexVersion {
         Some(u64::try_from(signed).expect("exact deltas never make a range count negative"))
     }
 
+    /// At least the visible quads matching `plan`: the entries of each run's range, its
+    /// tombstones and the inserts they cancel included, a default-graph post-filter not
+    /// applied. Each run's range search counted on `account` before it is made, nothing else
+    /// read: O(r log n) whatever the range holds.
+    pub(crate) fn range_len_with<A: Account>(
+        &self,
+        plan: &AccessPlan,
+        account: &mut A,
+    ) -> Result<u64, Stopped> {
+        let Some(adapted) = self.layout.adapt(plan) else {
+            return Ok(0);
+        };
+        let mut len = 0u64;
+        for run in self.runs.iter() {
+            let perm = run.permutation(adapted.permutation);
+            let (start, end) = perm
+                .keys
+                .range_counted(&adapted.low, &adapted.high, account)
+                .ok_or(Stopped)?;
+            len = len.saturating_add((end - start) as u64);
+        }
+        Ok(len)
+    }
+
     /// True if some visible quad matches `plan`: one bound search per run, where no run has
     /// tombstones (otherwise the exact count decides).
     pub(crate) fn any_plan(&self, plan: &AccessPlan) -> bool {
@@ -930,21 +1005,29 @@ impl IndexVersion {
             // Each part writes its groups into its block of one slab, charged here, serially;
             // only a part past its block grows a vector of its own ([`PART_BLOCK`]). A count
             // of blocks no vector can hold saturates, and the slab is refused, typed.
-            let blocks = (cuts.len() - 1).saturating_mul(PART_BLOCK);
+            let count = cuts.len() - 1;
+            let blocks = count.saturating_mul(PART_BLOCK);
             let mut slab = ChargedVec::<(u64, i64), _>::with_capacity(budget, blocks)?;
             slab.resize(blocks, (0, 0))?;
-            // The refusal of the first part in cut order that was refused is kept beside the
-            // parts, so each part collected is no larger than its vector was ([`Part`]). Which
-            // one is returned doesn't hang on the order the refused parts end in: its `shared`
-            // tells a request's limit from the server's.
-            let refused = std::sync::Mutex::new(None::<(usize, BudgetExceeded)>);
-            let mut parts = Vec::new();
-            cuts.par_windows(2)
-                .zip(slab.par_chunks_mut(PART_BLOCK))
-                .enumerate()
-                .map(|(at, (cut, block))| {
-                    let (mut len, mut own, mut refusal) = (0, ChargedVec::new(budget), None);
-                    perm.keys.groups(cut[0], cut[1], position, |value, i, j| {
+            // The parts' lists, charged first ([`PART_LISTS`]).
+            let mut lists = Reservation::new(budget);
+            lists.charge(count.saturating_mul(PART_LISTS))?;
+            // Each part writes into its own block, behind a lock only it takes.
+            let slots: Vec<std::sync::Mutex<&mut [(u64, i64)]>> = slab
+                .chunks_mut(PART_BLOCK)
+                .map(std::sync::Mutex::new)
+                .collect();
+            // The parts through [`Parts`]: refused only where they are, walked one at a time
+            // in cut order, that refusal the first in cut order. A part refused gives up its
+            // own vector at once.
+            let walk_parts = Parts::new(count, budget, NEVER_CANCELLED);
+            let walked = walk_parts.run(|part| {
+                let at = part.index();
+                let mut block = slots[at].lock().unwrap_or_else(|p| p.into_inner());
+                let block: &mut [(u64, i64)] = &mut block;
+                let (mut len, mut own, mut refusal) = (0, ChargedVec::new(part.budget()), None);
+                perm.keys
+                    .groups(cuts[at], cuts[at + 1], position, |value, i, j| {
                         let count = (j - i) as i64 - 2 * perm.tombstones_in(i, j) as i64;
                         if let Some(slot) = block.get_mut(len) {
                             *slot = (value, count);
@@ -953,23 +1036,21 @@ impl IndexVersion {
                             overflow_then_push(&mut own, block, group, &mut refusal);
                         }
                     });
-                    if let Some(error) = refusal {
-                        let mut first = refused.lock().unwrap_or_else(|p| p.into_inner());
-                        if first.as_ref().is_none_or(|&(before, _)| at < before) {
-                            *first = Some((at, error));
-                        }
-                    }
-                    match own.is_empty() {
-                        true => Part::Inline(len),
-                        false => Part::Owned(own),
-                    }
+                if let Some(error) = refusal {
+                    return Err(PartStop::Refused(error));
+                }
+                Ok(match own.is_empty() {
+                    true => Part::Inline(len),
+                    false => Part::Owned(own),
                 })
-                .collect_into_vec(&mut parts);
-            // That refusal, once every part has ended; the slab and the parts' own vectors are
-            // released as they drop.
-            if let Some((_, error)) = refused.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                return Err(error);
-            }
+            });
+            drop(slots);
+            // The slab and the parts' own vectors are released as they drop.
+            let parts = walked.map_err(|stop: PartStop| match stop {
+                PartStop::Refused(error) => error,
+                PartStop::Cancelled => unreachable!("a walk is never cancelled"),
+                PartStop::Other(never) => match never {},
+            })?;
             // A part's groups: its block's first `len`, or its own vector, never an unused
             // slot.
             let each_part = || {
@@ -1170,7 +1251,9 @@ impl IndexVersion {
             plan.exclude_default_graph,
         )
     }
+}
 
+impl IndexVersion {
     /// `self` with `extra` on top, for reading only: their signs add to the stack's, so
     /// together they must leave each quad at 0 or 1 ([`crate::InferredMask`]).
     pub(crate) fn with_runs(&self, extra: &[Arc<Run>]) -> Self {
@@ -1190,17 +1273,7 @@ impl IndexVersion {
         if run.entries() == 0 {
             return self.clone();
         }
-        debug_assert_eq!(run.layout(), self.layout, "run built for another stack");
-        let len = self
-            .len
-            .checked_add_signed(run.net())
-            .expect("exact delta can't make the quad count negative");
-        let runs = self.runs.iter().cloned().chain([Arc::new(run)]).collect();
-        Self {
-            layout: self.layout,
-            runs,
-            len,
-        }
+        self.with_run_ref(Arc::new(run))
     }
 
     /// A new version where the first `covered` runs are replaced by the runs of `base`, which
@@ -1223,10 +1296,29 @@ impl IndexVersion {
     /// A new version where the runs in `window` are replaced by `merged`, which must be
     /// [`compaction::merge_runs`] of exactly those runs.
     pub(crate) fn with_compacted(&self, window: Range<usize>, merged: Run) -> Self {
+        self.with_compacted_ref(window, (merged.entries() > 0).then(|| Arc::new(merged)))
+    }
+}
+
+impl<R: Clone + Deref<Target = Run>> IndexVersion<R> {
+    fn with_run_ref(&self, run: R) -> Self {
+        debug_assert_eq!(run.layout(), self.layout, "run built for another stack");
+        let len = self
+            .len
+            .checked_add_signed(run.net())
+            .expect("exact delta can't make the quad count negative");
+        Self {
+            layout: self.layout,
+            runs: self.runs.iter().cloned().chain([run]).collect(),
+            len,
+        }
+    }
+
+    fn with_compacted_ref(&self, window: Range<usize>, merged: Option<R>) -> Self {
         let runs = self.runs[..window.start]
             .iter()
             .cloned()
-            .chain((merged.entries() > 0).then(|| Arc::new(merged)))
+            .chain(merged)
             .chain(self.runs[window.end..].iter().cloned())
             .collect();
         Self {
@@ -1234,6 +1326,16 @@ impl IndexVersion {
             runs,
             len: self.len,
         }
+    }
+
+    /// A compaction taken from `captured` is still applicable where its input runs survive.
+    pub(crate) fn retains(&self, captured: &Self, mut window: Range<usize>) -> bool {
+        self.layout == captured.layout
+            && window.all(|i| {
+                self.runs
+                    .get(i)
+                    .is_some_and(|run| std::ptr::eq(&**run, &*captured.runs[i]))
+            })
     }
 }
 
@@ -1545,3 +1647,7 @@ mod bound_tests;
 mod count_tests;
 #[cfg(test)]
 mod model_tests;
+#[cfg(test)]
+mod range_tests;
+#[cfg(test)]
+mod stream_tests;

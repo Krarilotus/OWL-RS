@@ -418,6 +418,63 @@ fn exists_agrees_with_count() {
     }
 }
 
+/// An ordinary write shares the version's equality across canonical snapshots even when
+/// the aliased assertion in a named graph gives each version its own canonical view.
+#[test]
+fn canonical_snapshots_share_equality_after_an_ordinary_write() {
+    let engine = inline_engine();
+    let mut tx = engine.transaction();
+    let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+    let same_as_id = tx.intern(same_as.as_ref().into());
+    tx.read_equality_as(Some(same_as_id));
+    tx.insert(quad(1, 2, 3).as_ref());
+    tx.insert(Quad::new(iri(4), same_as, iri(1), GraphName::DefaultGraph).as_ref());
+    tx.insert(Quad::new(iri(4), iri(2), iri(3), iri(5)).as_ref());
+    tx.commit().unwrap();
+
+    let mut tx = engine.transaction();
+    tx.insert(quad(6, 2, 3).as_ref());
+    let before = tx.base().with_canonical_equality();
+    let after = tx.pending_snapshot().with_canonical_equality();
+    assert!(before.shares_equality(&after));
+    assert!(!tx.base().shares_equality(&before));
+}
+
+/// Without an equality reading, neither the version nor the answer mode changes expansion.
+#[test]
+fn snapshots_without_an_equality_reading_share_the_same_expansion() {
+    let before = inline_engine().snapshot();
+    let after = inline_engine().snapshot().with_canonical_equality();
+    assert!(before.shares_equality(&after));
+}
+
+/// A commit gate can compare the pending snapshot with the base only at a stable reading.
+#[cfg(debug_assertions)]
+#[test]
+fn a_validation_snapshot_requires_the_base_equality_reading() {
+    let engine = inline_engine();
+    let mut tx = engine.transaction();
+    let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+    let same_as_id = tx.intern(same_as.as_ref().into());
+    tx.read_equality_as(Some(same_as_id));
+    tx.insert(Quad::new(iri(1), same_as, iri(2), GraphName::DefaultGraph).as_ref());
+    tx.commit().unwrap();
+
+    let mut tx = engine.transaction();
+    assert!(
+        tx.base()
+            .shares_equality(&tx.pending_snapshot_for_validation())
+    );
+    tx.read_equality_as(None);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tx.pending_snapshot_for_validation();
+        }))
+        .is_err(),
+        "changing the transaction reading must trip the gate's debug assertion"
+    );
+}
+
 /// A transaction's pending snapshot is exactly what its commit then publishes, in every
 /// read model: asserted and inferred inserts and deletes, a statement asserted that was
 /// inferred, terms interned by the transaction.

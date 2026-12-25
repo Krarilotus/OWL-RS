@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use axum::serve::ListenerExt;
-use nrese_reasoner::ReasonerService;
+use nrese_reasoner::{ReasonerConfig, ReasonerService};
 use nrese_store::{
-    BulkLoadRequest, CancellationToken, GraphResultFormat, GraphTarget, SolutionsResultFormat,
-    SparqlQueryRequest, StoreService,
+    BulkLoadRequest, CancellationToken, GraphResultFormat, GraphTarget, LoadProgress,
+    SolutionsResultFormat, SparqlQueryRequest, StoreService, WriteEffect,
 };
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -40,18 +40,63 @@ fn main() -> Result<()> {
     // reason, before any code compiled for that CPU runs (the async runtime is built after
     // this), not on an illegal instruction later.
     nrese_store::cpu::exit_if_missing();
+    // `--version`, alone: the version and the revision the build was given, nothing else
+    // started; an output that can't be written is an error, as for every command.
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments
+        .next()
+        .is_some_and(|argument| argument == "--version")
+    {
+        if let Some(argument) = arguments.next() {
+            anyhow::bail!("unsupported argument: {:?}", argument);
+        }
+        use std::io::Write as _;
+        let version = env!("CARGO_PKG_VERSION");
+        let mut out = std::io::stdout().lock();
+        match nrese_server::build_revision() {
+            Some(revision) => writeln!(out, "nrese-server {version} {revision}")?,
+            None => writeln!(out, "nrese-server {version}")?,
+        }
+        out.flush()?;
+        return Ok(());
+    }
     // What threads freed goes back to the system after bulk loads and reasoning.
     // SAFETY: mimalloc's `mi_collect` may be called at any time, from any thread.
     nrese_store::set_memory_release(|force| unsafe { libmimalloc_sys::mi_collect(force) });
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("starting the async runtime failed")?;
-    let result = runtime.block_on(run());
-    // After a stop, work a drain cut short (a long query on a blocking thread) isn't waited
-    // for: the process ends as on a kill, and every acknowledged commit is already synced.
-    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
-    result
+    // Every thread that parses or runs a query or an update has the product's stack
+    // (`threads`): the parallel pool's, the async runtime's, and, for every command but
+    // `serve`, the one the command runs on in place of this one, whose stack is the operating
+    // system's. `serve` blocks on its runtime from this thread: it parses no query here (its
+    // requests are parsed and run on the runtime's threads, the store's open parses its kept
+    // shapes and pinned queries on a thread of its own), and what its start allocates stays
+    // with this thread's heap, where the requests' frees can be reused.
+    let stack = nrese_server::threads::QUERY_STACK;
+    let start = move || {
+        let runtime =
+            nrese_server::threads::runtime(stack).context("starting the async runtime failed")?;
+        // `.env` after the async runtime and before the parallel pool, each as it was: the
+        // runtime takes no setting from it (TOKIO_WORKER_THREADS), the pool does
+        // (RAYON_NUM_THREADS).
+        let _ = dotenvy::dotenv();
+        nrese_server::threads::start_parallel_pool(stack)
+            .context("starting the parallel pool failed")?;
+        let result = runtime.block_on(run());
+        // After a stop, work a drain cut short (a long query on a blocking thread) isn't
+        // waited for: the process ends as on a kill, and every acknowledged commit is
+        // already synced.
+        runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+        result
+    };
+    // Which command, only to choose the thread: run() reads the command line again and
+    // reports what doesn't parse.
+    let serves =
+        CliConfig::from_args(std::env::args_os()).is_ok_and(|cli| cli.command == CliCommand::Serve);
+    if serves {
+        start()
+    } else {
+        nrese_server::threads::on_thread(stack, start)
+            .context("starting the commands' thread failed")?
+    }
 }
 
 /// How long the requests in flight may finish after a stop signal, leaving the rest of
@@ -61,6 +106,28 @@ const DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// The whole stop's bound, from the signal: inside the 10 s a container runtime
 /// (`docker stop`) waits before it kills, with room for the process to end.
 const STOP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[test]
+fn the_stop_deadline_fits_inside_docker_stop() {
+    assert!(STOP_DEADLINE < std::time::Duration::from_secs(10));
+    #[cfg(all(debug_assertions, feature = "fault-points"))]
+    if std::env::var_os("NRESE_TEST_STOP_DEADLINE_MS").is_some() {
+        eprintln!("skipping the default deadline check: NRESE_TEST_STOP_DEADLINE_MS is set");
+        return;
+    }
+    assert_eq!(stop_deadline(), STOP_DEADLINE);
+}
+
+fn stop_deadline() -> std::time::Duration {
+    #[cfg(all(debug_assertions, feature = "fault-points"))]
+    if let Some(ms) = std::env::var("NRESE_TEST_STOP_DEADLINE_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    STOP_DEADLINE
+}
 
 /// What a stop under way waits for: an index into [`STOP_STEPS`], for the line the deadline
 /// logs.
@@ -76,9 +143,9 @@ fn stop_step(step: usize) {
 }
 
 /// A close that takes long (a checkpoint of a large store), for the stop deadline's test:
-/// `NRESE_TEST_HOLD_CLOSE_MS` in a debug build. A release build has no such hold.
+/// `NRESE_TEST_HOLD_CLOSE_MS` in a debug build with the test hooks enabled.
 fn hold_the_close_for_a_test() {
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "fault-points"))]
     if let Some(ms) = std::env::var("NRESE_TEST_HOLD_CLOSE_MS")
         .ok()
         .and_then(|ms| ms.parse().ok())
@@ -102,7 +169,8 @@ impl StopDeadline {
             .spawn(move || {
                 // Never armed: the server ended without a signal.
                 let Ok(signal) = armed.recv() else { return };
-                std::thread::sleep(STOP_DEADLINE);
+                let deadline = stop_deadline();
+                std::thread::sleep(deadline);
                 let step = STOP_STEP.load(std::sync::atomic::Ordering::SeqCst);
                 let waiting_for = STOP_STEPS[step.min(STOP_STEPS.len() - 1)];
                 // The line on a thread of its own, given a moment: a log reader that stopped
@@ -110,7 +178,7 @@ impl StopDeadline {
                 let _ = std::thread::Builder::new().spawn(move || {
                     tracing::warn!(
                         signal,
-                        seconds = STOP_DEADLINE.as_secs(),
+                        seconds = deadline.as_secs(),
                         waiting_for,
                         "nrese-server stop deadline reached: ending the process"
                     );
@@ -173,7 +241,6 @@ fn stop_signals() -> std::io::Result<impl std::future::Future<Output = &'static 
 }
 
 async fn run() -> Result<()> {
-    let _ = dotenvy::dotenv();
     let cli = CliConfig::from_args(std::env::args_os())?;
     init_tracing(&cli.command);
 
@@ -201,10 +268,14 @@ async fn run() -> Result<()> {
                 files: print.schema.clone(),
                 ..LoadCommand::default()
             },
+            &LoadProgress::default(),
         )?;
-        return print_query(&store, print.clone());
+        return print_query(&store, print.clone(), false);
     }
     let config = ServerConfig::load_with(cli.config_path.as_deref(), &cli.overrides)?;
+    if matches!(&cli.command, CliCommand::Load(_)) {
+        config.store.check_bulk_load()?;
+    }
     config.install_process_memory_policy()?;
     config.install_process_settings()?;
     // The default repository's settings as changed through the engine API (kept in the data
@@ -245,23 +316,26 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     if let CliCommand::Restore(restore) = &cli.command {
-        let (manifest, revision) = nrese_store::restore_until(
+        let (manifest, revision, report) = nrese_store::restore_until_within(
             &restore.backup,
             &config.store.data_dir,
             &restore.wal,
             restore.until_revision,
             restore.until_time,
+            config.store.compaction_memory(),
         )
         .with_context(|| format!("restoring {}", restore.backup.display()))?;
         tracing::info!(
             image_revision = manifest.revision,
             revision,
+            stopped_at = ?report.stop,
+            latest_commit_micros = ?report.latest_commit_micros,
             data_dir = %config.store.data_dir.display(),
             "restored"
         );
         return Ok(());
     }
-    let replica = config.replication.mode == nrese_server::replication::ReplicationMode::Replica;
+    let replica = config.store.replica;
     if replica && cli.command == CliCommand::Serve {
         // A replica's start: the primary's image, if the data directory holds no store.
         if let Some(revision) =
@@ -273,10 +347,7 @@ async fn run() -> Result<()> {
         }
     }
     // The role is the store's before it opens: a replica takes no certificate at its open.
-    let store = StoreService::new(nrese_store::StoreConfig {
-        replica,
-        ..config.store.clone()
-    })?;
+    let store = StoreService::new(config.store.clone())?;
     default.apply(&store);
     if let CliCommand::Backup(dir) = &cli.command {
         let manifest = store
@@ -312,38 +383,13 @@ async fn run() -> Result<()> {
     if let CliCommand::PrintQuery(print) = cli.command {
         // Its schema and its equality check read the asserted statements alone: no
         // inference to bring up to date.
-        return print_query(&store, print);
+        let ql_without_basis = program.as_ref().and_then(|program| program.base())
+            == Some(nrese_reasoner::rulesets::Ruleset::Owl2Ql)
+            && store.reasoning_state().is_none();
+        return print_query(&store, print, ql_without_basis);
     }
     if let CliCommand::Load(load) = cli.command {
-        bulk_load(&store, load)?;
-        if let Some(program) = &program {
-            // The rebuild under the mode the server will run, as its pipeline sets it.
-            store.use_dl(
-                default_reasoner.mode().is_dl(),
-                default_reasoner.rules.is_some(),
-            );
-            let report =
-                rematerialise(&store, program).context("reasoning after the bulk load failed")?;
-            if report.violations > 0 {
-                // The data stays loaded (for diagnosis and repair); the server will start
-                // in quarantine.
-                if let nrese_store::ConsistencyStatus::Undecided { violations, why } =
-                    store.consistency()
-                {
-                    anyhow::bail!("the loaded data: {}", why.text(violations));
-                }
-                anyhow::bail!(
-                    "the loaded data is inconsistent under {}: {}{} violation(s)",
-                    program.name(),
-                    if report.violations_at_least {
-                        "at least "
-                    } else {
-                        ""
-                    },
-                    report.violations
-                );
-            }
-        }
+        load_and_settle(&store, load, &default_reasoner, program.as_ref())?;
         // The planner's statistics belong to the loaded store: built here, saved beside
         // the checkpoint, read by the server at its first query.
         let started = std::time::Instant::now();
@@ -566,7 +612,11 @@ fn query_once(store: &StoreService, command: QueryCommand) -> Result<()> {
 /// `nrese-server print-query`: the query as standard SPARQL 1.1 for a store without
 /// reasoning on standard output, after a comment with the completeness of its answers; what
 /// keeps it from being written exactly on standard error, with exit status 2.
-fn print_query(store: &StoreService, command: PrintQueryCommand) -> Result<()> {
+fn print_query(
+    store: &StoreService,
+    command: PrintQueryCommand,
+    ql_without_basis: bool,
+) -> Result<()> {
     use nrese_sparql::ql::{PrintForm, Printed};
     let text = match (command.query, command.file) {
         (Some(text), _) => text,
@@ -585,7 +635,12 @@ fn print_query(store: &StoreService, command: PrintQueryCommand) -> Result<()> {
         .context("printing the query failed")?
     {
         Printed::Query { text, completeness } => {
-            println!("# NRESE completeness: {}", completeness.header());
+            let header = if ql_without_basis {
+                nrese_sparql::Completeness::not_certified().header()
+            } else {
+                completeness.header()
+            };
+            println!("# NRESE completeness: {header}");
             println!("{text}");
             Ok(())
         }
@@ -600,10 +655,95 @@ fn print_query(store: &StoreService, command: PrintQueryCommand) -> Result<()> {
 }
 
 /// `nrese-server load`: bulk-loads files into the configured store and exits.
-fn bulk_load(store: &StoreService, load: LoadCommand) -> Result<()> {
+fn load_and_settle(
+    store: &StoreService,
+    load: LoadCommand,
+    reasoner: &ReasonerConfig,
+    program: Option<&nrese_reasoner::RuleProgram>,
+) -> Result<()> {
+    let progress = LoadProgress::default();
+    let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        bulk_load(store, load, &progress)
+    }));
+    let load_effect = progress.load_effect();
+    let load = loaded.unwrap_or_else(|_| match load_effect.revision() {
+        Some(revision) => Err(anyhow::anyhow!(
+            "the bulk load stopped on a defect after publishing revision {revision}. Don't load it again."
+        )),
+        None => Err(anyhow::anyhow!("the bulk load stopped on a defect")),
+    });
+    log_publication(load_effect);
+    load.and_then(|()| {
+        let Some(program) = program else {
+            return Ok(());
+        };
+        store.use_dl(reasoner.mode().is_dl(), reasoner.rules.is_some());
+        let report =
+            rematerialise(store, program).context("reasoning after the bulk load failed")?;
+        let publication = store.publication_report();
+        use nrese_store::ConsistencyStatus::{Inconsistent, NotAssessed, Undecided};
+        if let Inconsistent { violations } = publication.claim.consistency() {
+            anyhow::bail!(
+                "the loaded data is inconsistent under {}: {}{} violation(s)",
+                program.name(),
+                if publication.claim.ql_report().is_none() && report.violations_at_least {
+                    "at least "
+                } else {
+                    ""
+                },
+                violations
+            );
+        }
+        if publication.rule_policy_held {
+            anyhow::bail!("the loaded data violate the user rule policy");
+        }
+        if publication.quarantined
+            && let Undecided { violations, why } = publication.claim.consistency()
+        {
+            let causes = publication.undecided.map_or_else(String::new, |report| {
+                format!(" ({})", report.reason.causes.join(", "))
+            });
+            anyhow::bail!("the loaded data: {}{causes}", why.text(violations));
+        }
+        if publication.claim.consistency() == NotAssessed {
+            println!("consistency: not-assessed");
+        }
+        Ok(())
+    })
+}
+
+fn log_publication(effect: WriteEffect) {
+    let log = |text: std::fmt::Arguments<'_>| tracing::info!(effect = %text, "load publication");
+    match effect {
+        WriteEffect::NothingPublished => log(format_args!("nothing published")),
+        WriteEffect::Published { revision, receipt } => match receipt.kind() {
+            nrese_store::ReceiptKind::Marked(cause) => {
+                log(format_args!(
+                    "revision {revision}, unchecked ({})",
+                    cause.as_str()
+                ));
+            }
+            kind => log(format_args!("revision {revision}, {kind:?}")),
+        },
+    }
+}
+
+fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -> Result<()> {
     #[cfg(feature = "fault-points")]
     if std::env::var_os("NRESE_TEST_FAIL_QUARANTINE_COMMIT").is_some() {
         store.quarantine().fail_next_commit();
+    }
+    // The load's quarantine file is placed and its directory's sync fails.
+    #[cfg(feature = "fault-points")]
+    if std::env::var_os("NRESE_TEST_FAIL_QUARANTINE_SYNC").is_some() {
+        store.quarantine().fail_next_placement_sync();
+    }
+    // The load's quarantine file is placed, its directory's sync fails, and so does taking
+    // the file back.
+    #[cfg(feature = "fault-points")]
+    if std::env::var_os("NRESE_TEST_FAIL_QUARANTINE_REMOVAL").is_some() {
+        store.quarantine().fail_next_placement_sync();
+        store.quarantine().fail_next_record_removal();
     }
     let request = BulkLoadRequest {
         files: load.files,
@@ -613,11 +753,22 @@ fn bulk_load(store: &StoreService, load: LoadCommand) -> Result<()> {
             .map_or(GraphTarget::DefaultGraph, GraphTarget::NamedGraph),
         invalid: load.invalid,
     };
-    let report = store.bulk_load(&request).map_err(|error| match error {
-        nrese_store::StoreError::LoadPublished { revision, reason } => anyhow::anyhow!(
-            "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}. Don't load it again."
+    let report = store.bulk_load_with(&request, progress).map_err(|error| match error {
+        nrese_store::StoreError::LoadPublished { revision, reason, .. } => anyhow::anyhow!(
+            "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.",
+            reason.published_note()
         ),
-        error => anyhow::Error::new(error).context("bulk load failed"),
+        nrese_store::StoreError::LoadQuarantineNotRecorded(error) => {
+            let data_dir = &store.config().data_dir;
+            anyhow::Error::msg(error.unpublished_message("load", Some(data_dir)))
+        }
+        error @ nrese_store::StoreError::ShaclImportRefused => anyhow::Error::new(error),
+        error => match progress.load_effect().revision() {
+            Some(revision) => anyhow::Error::new(error).context(
+                format!("the load was published at revision {revision}. Don't load it again."),
+            ),
+            None => anyhow::Error::new(error).context("bulk load failed"),
+        },
     })?;
     let seconds = report.elapsed.as_secs_f64();
     tracing::info!(

@@ -102,6 +102,25 @@ impl<P: Ord + Clone> Line<P> {
         Self::interval(Bound::Included(p.clone()), Bound::Included(p))
     }
 
+    /// A finite set of points, as two cuts for each distinct value in order.
+    pub(super) fn from_points(mut points: Vec<P>) -> Self {
+        points.sort_unstable();
+        points.dedup();
+        let cuts = points
+            .into_iter()
+            .flat_map(|at| {
+                [
+                    Cut {
+                        at: at.clone(),
+                        after: false,
+                    },
+                    Cut { at, after: true },
+                ]
+            })
+            .collect();
+        Self { start: false, cuts }
+    }
+
     /// Whether it has no interval at all (on a discrete line a nonempty interval may
     /// still hold no point: count those with [`Line::segments`]).
     pub fn is_void(&self) -> bool {

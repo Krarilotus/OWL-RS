@@ -6,9 +6,11 @@
 //! engine that reads its checkpoint format.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+pub use nrese_engine::check_unfinished_restore;
+use nrese_engine::{RESTORE_PENDING, RestoreReport, StoreLock, place};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -100,22 +102,26 @@ pub(crate) fn backup_image(
         .map_err(|error| StoreError::Configuration(error.to_string()))?;
     // Written under a temporary name, synced, then placed and its directory synced:
     // a restore reads it, and a backup reported done must not lose it to a power loss.
-    let path = dir.join(MANIFEST);
+    place_bytes(dir, MANIFEST, &json)?;
+    Ok(manifest)
+}
+
+fn place_bytes(dir: &Path, name: &str, bytes: &[u8]) -> StoreResult<()> {
+    let path = dir.join(name);
     let temporary = path.with_extension("tmp");
     let placed = (|| {
-        use std::io::Write as _;
         let mut file = fs::File::create(&temporary)?;
-        file.write_all(&json)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        nrese_engine::place::rename(&temporary, &path)?;
-        nrese_engine::place::sync_dir(dir)
+        place::rename(&temporary, &path)?;
+        place::sync_dir(dir)
     })();
     if let Err(error) = placed {
         let _ = fs::remove_file(&temporary);
         return Err(io(error, &path));
     }
-    Ok(manifest)
+    Ok(())
 }
 
 impl ImageManifest {
@@ -144,22 +150,39 @@ pub fn read_manifest(dir: &Path) -> StoreResult<ImageManifest> {
 
 /// Restores the backup in `backup` and the WAL segments in `logs` after it (an archive,
 /// `wal-archive/` of a store with `wal_archive`, and the store's live `wal/` where it is
-/// still there) into `data_dir`, which must hold no store, up to revision `until` and the
-/// commits made up to `until_micros` (microseconds since 1970; else as far as the log
-/// goes): [`restore_image`], the segments copied, then the store opened once to replay and
-/// cut the log. Returns the manifest and the revision restored.
+/// still there) into `data_dir`, which must be empty apart from `LOCK` and an empty `wal/`,
+/// up to revision `until` and the commits made up to `until_micros` (microseconds since
+/// 1970; else as far as the log goes). The image alone, without `logs` or a point to stop at,
+/// needs only a `data_dir` that holds no store, as [`restore_image`] does: what else is there
+/// stays. Returns the manifest, the revision restored, and
+/// why recovery stopped with the time of the last commit kept. The replay's merges are not
+/// limited ([`restore_until_within`] limits them).
 pub fn restore_until(
     backup: &Path,
     data_dir: &Path,
     logs: &[PathBuf],
     until: Option<u64>,
     until_micros: Option<u64>,
-) -> StoreResult<(ImageManifest, u64)> {
-    let manifest = restore_image(backup, data_dir)?;
-    let wal = data_dir.join("wal");
-    nrese_engine::place::create_dir_all(&wal).map_err(|e| io(e, &wal))?;
-    // Segments are named by their first revision; one ends where the next begins. Those
-    // that can hold a revision after the image go along.
+) -> StoreResult<(ImageManifest, u64, RestoreReport)> {
+    restore_until_within(backup, data_dir, logs, until, until_micros, None)
+}
+
+/// [`restore_until`], the replay's merges within `compaction_memory`
+/// (`budgets.compaction_memory`; see [`crate::StoreConfig::compaction_memory`]).
+pub fn restore_until_within(
+    backup: &Path,
+    data_dir: &Path,
+    logs: &[PathBuf],
+    until: Option<u64>,
+    until_micros: Option<u64>,
+    compaction_memory: Option<u64>,
+) -> StoreResult<(ImageManifest, u64, RestoreReport)> {
+    let manifest = read_manifest(backup)?;
+    let name = manifest.image_name()?;
+    let image = backup.join(name);
+    check_image(&image, &manifest)?;
+    // Segments are named by their first revision; one ends where the next begins. Chosen
+    // before the target is created or locked: a refusal leaves it as it was.
     let mut segments: Vec<(u64, PathBuf)> = Vec::new();
     for dir in logs {
         for entry in fs::read_dir(dir).map_err(|e| io(e, dir))? {
@@ -169,18 +192,42 @@ pub fn restore_until(
                 .and_then(|name| name.to_str())
                 .and_then(|name| name.strip_suffix(".wal"))
                 .and_then(|stem| stem.parse::<u64>().ok());
-            if let Some(first) = first {
-                // The same segment in two places: the larger copy (a live one grew).
-                let size = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
-                match segments.iter_mut().find(|(f, _)| *f == first) {
-                    Some(existing) if size(&path) > size(&existing.1) => existing.1 = path,
-                    Some(_) => {}
-                    None => segments.push((first, path)),
-                }
+            let Some(first) = first else { continue };
+            // A segment is a regular file (or a link to one): anything else, a named pipe
+            // above all, is refused before it is opened, which could wait forever.
+            if !fs::metadata(&path).map_err(|e| io(e, &path))?.is_file() {
+                return Err(StoreError::Configuration(format!(
+                    "{}: a log segment must be a regular file",
+                    path.display()
+                )));
+            }
+            match segments.iter_mut().find(|(f, _)| *f == first) {
+                Some(existing) => existing.1 = one_segment(&existing.1, &path)?,
+                None => segments.push((first, path)),
             }
         }
     }
     segments.sort_unstable_by_key(|(first, _)| *first);
+    place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
+    let lock = StoreLock::acquire(data_dir)?;
+    check_unfinished_restore(data_dir)?;
+    let wal = data_dir.join("wal");
+    // The image alone is one file, there whole or not at all: other files may stay, and an
+    // interrupted restore needs no mark.
+    let point_in_time = !logs.is_empty() || until.is_some() || until_micros.is_some();
+    if point_in_time {
+        check_empty(data_dir, &wal)?;
+        let pending = format!(
+            "image_revision={}\nuntil={until:?}\nuntil_micros={until_micros:?}\n",
+            manifest.revision
+        );
+        place_bytes(data_dir, RESTORE_PENDING, pending.as_bytes())?;
+    } else {
+        check_holds_no_store(data_dir)?;
+    }
+    place::copy(&image, &data_dir.join(name)).map_err(|e| io(e, &image))?;
+    place::create_dir_all(&wal).map_err(|e| io(e, &wal))?;
+    // Those that can hold a revision after the image go along.
     for (i, (_, path)) in segments.iter().enumerate() {
         let after_image = segments
             .get(i + 1)
@@ -188,21 +235,80 @@ pub fn restore_until(
         if after_image {
             let target = wal.join(path.file_name().expect("segment name"));
             // Synced and durably named before the store opens on it (F3).
-            nrese_engine::place::copy(path, &target).map_err(|e| io(e, path))?;
+            place::copy(path, &target).map_err(|e| io(e, path))?;
         }
     }
-    let config = nrese_engine::EngineConfig {
-        background_maintenance: false,
-        durability: nrese_engine::DurabilityConfig {
+    let (_lock, revision, report) = lock.recover_restore(
+        nrese_engine::DurabilityConfig {
             recover_until: until,
             recover_until_micros: until_micros,
             ..nrese_engine::DurabilityConfig::default()
         },
-        ..nrese_engine::EngineConfig::default()
-    };
-    let engine = nrese_engine::Engine::open(data_dir, config)?;
-    let revision = engine.snapshot().revision();
-    Ok((manifest, revision))
+        compaction_memory,
+    )?;
+    if point_in_time {
+        let marker = data_dir.join(RESTORE_PENDING);
+        fs::remove_file(&marker).map_err(|e| io(e, &marker))?;
+        place::sync_dir(data_dir).map_err(|e| io(e, data_dir))?;
+    }
+    Ok((manifest, revision, report))
+}
+
+/// Refuses a target of a point-in-time restore that holds more than `LOCK` and an empty `wal`.
+fn check_empty(data_dir: &Path, wal: &Path) -> StoreResult<()> {
+    for entry in fs::read_dir(data_dir).map_err(|e| io(e, data_dir))? {
+        let entry = entry.map_err(|e| io(e, data_dir))?;
+        if entry.file_name() == "LOCK" {
+            continue;
+        }
+        if entry.file_name() != "wal"
+            || !entry.file_type().map_err(|e| io(e, wal))?.is_dir()
+            || fs::read_dir(wal).map_err(|e| io(e, wal))?.next().is_some()
+        {
+            return Err(StoreError::Configuration(format!(
+                "{} must be empty for a point-in-time restore",
+                data_dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Of two copies of one log segment (regular files), the one to replay: one segment name is
+/// one history. The longer, where the shorter is its beginning (a live segment that grew after
+/// it was copied; `kept` where they are the same); copies that differ within the shorter's
+/// length are refused. Read in pieces.
+fn one_segment(kept: &Path, other: &Path) -> StoreResult<PathBuf> {
+    fn fill(file: &mut fs::File, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match file.read(&mut buffer[filled..])? {
+                0 => break,
+                n => filled += n,
+            }
+        }
+        Ok(filled)
+    }
+    let open = |path: &Path| fs::File::open(path).map_err(|e| io(e, path));
+    let (mut kept_file, mut other_file) = (open(kept)?, open(other)?);
+    let (mut kept_bytes, mut other_bytes) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let k = fill(&mut kept_file, &mut kept_bytes).map_err(|e| io(e, kept))?;
+        let o = fill(&mut other_file, &mut other_bytes).map_err(|e| io(e, other))?;
+        let common = k.min(o);
+        if kept_bytes[..common] != other_bytes[..common] {
+            return Err(StoreError::Configuration(format!(
+                "{} and {} are two histories under one segment name: neither is the beginning \
+                 of the other. Supply the log of one history",
+                kept.display(),
+                other.display()
+            )));
+        }
+        // Either copy ended: the other holds it as its beginning.
+        if k < kept_bytes.len() || o < other_bytes.len() {
+            return Ok(if o > k { other } else { kept }.to_path_buf());
+        }
+    }
 }
 
 /// Restores the backup in `backup` into `data_dir`, which must hold no store (no
@@ -222,21 +328,22 @@ pub fn place_image(
     manifest: ImageManifest,
     data_dir: &Path,
 ) -> StoreResult<ImageManifest> {
-    let name = manifest.image_name()?.to_owned();
-    if manifest.format != "nrese-checkpoint" {
-        return Err(StoreError::Configuration(format!(
-            "{}: not an image backup ({})",
-            image.display(),
-            manifest.format
-        )));
-    }
-    let (sha256, bytes) = sha256(image)?;
-    if sha256 != manifest.sha256 || bytes != manifest.bytes {
-        return Err(StoreError::Configuration(format!(
-            "{}: the image doesn't match its manifest",
-            image.display()
-        )));
-    }
+    let name = manifest.image_name()?;
+    check_image(image, &manifest)?;
+    check_unfinished_restore(data_dir)?;
+    check_holds_no_store(data_dir)?;
+    // Every new level durably named, as the placement owns it.
+    place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
+    let target = data_dir.join(name);
+    // Synced and durably named (F3): a power loss after the restore returned must not
+    // leave a short image, or one with regions that never landed, under the name.
+    place::copy(image, &target).map_err(|e| io(e, image))?;
+    Ok(manifest)
+}
+
+/// Refuses a directory that holds a store (a checkpoint or a log) or a removed store's
+/// reasoning certificate.
+fn check_holds_no_store(data_dir: &Path) -> StoreResult<()> {
     let holds_store = |dir: &Path| -> bool {
         fs::read_dir(dir).is_ok_and(|entries| {
             entries.flatten().any(|entry| {
@@ -264,13 +371,25 @@ pub fn place_image(
             marker.display()
         )));
     }
-    // Every new level durably named, as the placement owns it.
-    nrese_engine::place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
-    let target = data_dir.join(&name);
-    // Synced and durably named (F3): a power loss after the restore returned must not
-    // leave a short image, or one with regions that never landed, under the name.
-    nrese_engine::place::copy(image, &target).map_err(|e| io(e, image))?;
-    Ok(manifest)
+    Ok(())
+}
+
+fn check_image(image: &Path, manifest: &ImageManifest) -> StoreResult<()> {
+    if manifest.format != "nrese-checkpoint" {
+        return Err(StoreError::Configuration(format!(
+            "{}: not an image backup ({})",
+            image.display(),
+            manifest.format
+        )));
+    }
+    let (sha256, bytes) = sha256(image)?;
+    if sha256 != manifest.sha256 || bytes != manifest.bytes {
+        return Err(StoreError::Configuration(format!(
+            "{}: the image doesn't match its manifest",
+            image.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Removes from `archive` (a store's `wal-archive/`) the segments whose records all come

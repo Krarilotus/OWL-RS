@@ -211,8 +211,17 @@ pub fn cached_output<'v, V: ReadView>(
     };
     let admission = snapshot.admission();
     let cache = ResultCache::for_admission(shared, admission, &options.resources.memory);
+    // The key writes the query's pattern out and is held while the answer is written:
+    // weighed and charged first, twice over for its growth, as optional work: without room,
+    // nothing is cached, and the refusal is recorded on its own part alone.
+    let memory = std::sync::Arc::new(options.resources.memory.optional_part());
+    let mut held = nrese_exec::Reservation::new(memory);
+    let weight = nrese_sparql_syntax::visit::Node::Pattern(query.pattern()).held_bytes();
+    if held.charge(weight.saturating_mul(2)).is_err() {
+        return CachedOutput::Off;
+    }
     match crate::native::output_key(snapshot, query, options, format, context) {
-        Some(part) => cache.output(admission, part),
+        Some(part) => cache.output(admission, part, held),
         None => CachedOutput::Off,
     }
 }
@@ -265,7 +274,7 @@ pub struct PlanStep {
 
 /// How a query ran ([`explain_query`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Explanation {
+pub struct Explanation<C = crate::Completeness> {
     /// `native`: the executor (one; the field stays for the report's format).
     pub executor: &'static str,
     /// The rewrites that changed the query before it ran, in the order applied:
@@ -281,10 +290,10 @@ pub struct Explanation {
     pub micros: u64,
     /// What the OWL 2 QL rewriting did, and whether the answers are complete; `None` where
     /// it doesn't apply.
-    pub ql: Option<crate::ql::QlReport>,
+    pub ql: Option<crate::ql::QlReport<C>>,
     /// Whether the answers are complete, where a reasoning path can leave some out: the
     /// status the answers carry (set by the store: QL's, the DL bounds', a closure's).
-    pub completeness: Option<crate::completeness::Completeness>,
+    pub completeness: Option<C>,
     /// What decided the status (the DL bounds' paths: `closed-predicates`,
     /// `skolem-only-gap`, `bounds-equal`, `exact-ground-entailment`,
     /// `exact-internalisable-cq`).
@@ -345,14 +354,14 @@ pub struct PlannedStep {
 
 /// The plan a query would run as ([`plan_query`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlannedQuery {
+pub struct PlannedQuery<C = crate::Completeness> {
     /// The rewrites that changed the query, in the order applied (as in [`Explanation`]).
     pub rewrites: Vec<&'static str>,
     pub steps: Vec<PlannedStep>,
     /// As in [`Explanation`].
-    pub ql: Option<crate::ql::QlReport>,
+    pub ql: Option<crate::ql::QlReport<C>>,
     /// What the store can say about completeness before running (set by the store).
-    pub completeness: Option<crate::completeness::Completeness>,
+    pub completeness: Option<C>,
 }
 
 /// The plan `query` would run as on `view`, after the rewrites, each node with an estimate

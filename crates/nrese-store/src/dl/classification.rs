@@ -9,7 +9,7 @@
 //! The context core receives the store's explicit process-memory policy, including zero
 //! to disable its watch; opening another store cannot change that policy.
 //!
-//! Where an irregular role hierarchy is all the DL engines leave out, the EL classifier
+//! Where role automata are all the DL engines leave out, the EL classifier
 //! may answer instead ([`el_answer`]); its complete answers are kept per revision too.
 
 use std::collections::{HashMap, HashSet};
@@ -17,15 +17,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nrese_dl::classify::{self, Realisation, Taxonomy};
+use nrese_dl::tableau::Omissions;
 use nrese_dl::verdict::Verdict;
 use nrese_engine::{ReadModel, Snapshot, TermId, TermKind};
-use nrese_exec::cell::{BuildCell, Busy, Claim, Kind};
-use nrese_owl::{Axiom, Characteristic, Ontology, Term, Unsupported};
+use nrese_exec::cell::{BuildCell, Claim, End, Ended, Joined, Kind};
+use nrese_owl::{Axiom, Characteristic, Ontology, Term};
 use nrese_rdf::{LiteralRef, NamedNodeRef, TermRef};
 use nrese_reasoner::classify::Classification;
 use nrese_reasoner::eval::Stop;
 
-use super::source;
+use super::{consistency, source};
 use crate::StoreService;
 
 /// The latest complete results, by revision. Kept, not charged to any envelope: each is
@@ -95,17 +96,8 @@ pub(crate) fn taxonomy(
         || match latest(&cache.realisation, revision) {
             Some(realisation) => realisation.taxonomy.clone(),
             None => {
-                let taxonomy = run(
-                    store,
-                    snapshot,
-                    classify::classify,
-                    Taxonomy::refused,
-                    |t, why| {
-                        t.classification.consistency =
-                            nrese_dl::verdict::Verdict::Unknown(why.clone());
-                        t.incomplete.push(why)
-                    },
-                );
+                let (classify, refused) = (classify::classify, Taxonomy::refused);
+                let taxonomy = run(store, snapshot, classify, refused, |t| t, stop);
                 // What the shared workers freed is offered back before the answer is built
                 // from the taxonomy ([`nrese_engine::memory::release_idle`]).
                 nrese_engine::memory::release_idle();
@@ -134,12 +126,8 @@ pub(crate) fn realisation(
                 snapshot,
                 classify::realise,
                 Realisation::refused,
-                |r, why| {
-                    r.taxonomy.classification.consistency =
-                        nrese_dl::verdict::Verdict::Unknown(why.clone());
-                    r.taxonomy.incomplete.push(why.clone());
-                    r.incomplete.push(why)
-                },
+                |r| &mut r.taxonomy,
+                stop,
             )
         },
     )
@@ -152,7 +140,7 @@ pub(crate) fn realisation(
 /// Rayon worker (which must not wait for it) it computes its own. Publishing never lets an older in-flight request evict a newer
 /// revision; same-revision races keep the first complete result. No solver runs locked.
 /// `None`: `stop` fired while the request waited; the computation goes on and is kept.
-fn cached<T>(
+fn cached<T: Send + Sync + 'static>(
     slot: &Slot<T>,
     revision: u64,
     stop: Stop<'_>,
@@ -177,16 +165,24 @@ fn cached<T>(
         match slot.building.claim(revision, Kind::Opaque, kept) {
             Claim::Build(builder) => {
                 let result = own();
-                if complete(&result) {
-                    builder.finish(Some(Arc::clone(&result)));
+                match complete(&result) {
+                    true => builder.end(End::Kept(Arc::clone(&result))),
+                    // Nothing shared: its waiters claim again.
+                    false => builder.end(End::Empty),
                 }
                 return Some(result);
             }
-            Claim::Wait(build) => match build.wait_until(Some(stop)) {
-                Some(Ok(Some(result))) => return Some(result),
-                Some(Ok(None)) => {} // nothing shared: claim again, one replacement for all
-                Some(Err(Busy)) => return Some(own()),
-                None => return None,
+            Claim::Wait(build) => match build.join(None, stop) {
+                Joined::Told(Ended::End(End::Kept(result) | End::Unkept(Some(result)))) => {
+                    return Some(result);
+                }
+                // Nothing shared, or the computation panicked: claim again, one replacement
+                // for all.
+                Joined::Told(
+                    Ended::End(End::Empty | End::Later | End::Unkept(None)) | Ended::Abandoned,
+                ) => {}
+                Joined::Busy => return Some(own()),
+                Joined::Left => return None,
             },
         }
     }
@@ -207,12 +203,22 @@ fn latest<T>(slot: &Slot<T>, revision: u64) -> Option<Arc<T>> {
     }
 }
 
+/// What `taxonomy` lists is proved, but the model behind it settles nothing, for the reason `why`.
+/// A clash stands, except beside a name of two kinds, whose reports say every reason.
+fn in_doubt(taxonomy: &mut Taxonomy, why: String) {
+    let consistency = &mut taxonomy.classification.consistency;
+    if *consistency != Verdict::Inconsistent {
+        *consistency = Verdict::Unknown(why.clone());
+    } else if taxonomy.left_out.joined_kinds.is_none() {
+        return;
+    }
+    taxonomy.incomplete.push(why);
+}
+
 /// `engine` over `snapshot`'s asserted ontology, within one timeout that includes
-/// reading the ontology.
-/// Its reading of the ontology draws on the run's envelope too (SYN-61); where that can't
-/// take it, the engine's result over no axioms with its consistency unknown, `incomplete`
-/// saying why (never kept: a result kept is complete). Over no axioms the engine would say
-/// consistent, which nothing read decided.
+/// reading the ontology; what it finds is marked in its `taxonomy` where the source breaks a
+/// restriction the engines can work beside ([`consistency::set_aside`], [`consistency::join_kinds`]).
+/// A stopped reading leaves the consistency unknown and the classification incomplete.
 /// It offers back nothing the shared workers freed: only a classification does, once this
 /// returns ([`taxonomy`]): its peak is the one the release fixes; whether the other
 /// operations need one is measured separately.
@@ -221,7 +227,8 @@ fn run<T>(
     snapshot: &Snapshot,
     engine: fn(&nrese_owl::Ontology, &classify::Options) -> T,
     refused: fn(String) -> T,
-    incomplete: fn(&mut T, String),
+    taxonomy: fn(&mut T) -> &mut Taxonomy,
+    cancelled: Stop<'_>,
 ) -> T {
     let started = Instant::now();
     // The process's limit that can't be found (its memory unread) holds no engine to it:
@@ -232,18 +239,28 @@ fn run<T>(
         ));
     }
     let mut options = options(store);
-    let memory = options.tableau.memory.clone().unwrap_or_default();
-    let read = source::read_snapshot(snapshot, memory);
+    let task = store.dl_stop(None);
+    let stop = || cancelled() || task.reached();
+    let read = source::read_snapshot(snapshot, &store.config().dl.treatments, &stop);
     options.timeout = options
         .timeout
         .map(|limit| limit.saturating_sub(started.elapsed()));
     match read {
-        Ok(ontology) => engine(&ontology, &options),
-        Err(_) => {
-            let mut none = engine(&nrese_owl::Ontology::default(), &options);
-            incomplete(&mut none, source::refused("the revision"));
-            none
+        Ok(mut ontology) => {
+            let joined = consistency::join_kinds(&mut ontology, snapshot);
+            let why = consistency::set_aside(&mut ontology, snapshot);
+            let mut found = super::gate::cancellable(&stop, |cancel| {
+                options.tableau.cancel = Some(cancel);
+                engine(&ontology, &options)
+            });
+            let taxonomy = taxonomy(&mut found);
+            taxonomy.left_out.joined_kinds.clone_from(&joined);
+            for why in why.into_iter().chain(joined) {
+                in_doubt(taxonomy, why);
+            }
+            found
         }
+        Err(_) => refused(source::stopped("the revision", &task)),
     }
 }
 
@@ -358,27 +375,56 @@ impl nrese_reasoner::ir::Vocabulary for Lookup<'_> {
 pub(crate) struct El {
     pub classification: Classification,
     pub consistency: Verdict,
-    /// Why subsumptions may be missing: an object-property range, whose completeness the
-    /// cited proof doesn't cover ([`el_outside`]).
+    /// Why subsumptions may be missing: a restriction set aside ([`consistency::set_aside`]), or
+    /// an object-property range, whose completeness the cited proof doesn't cover ([`el_outside`]).
     pub unproven: Option<String>,
+    /// What the answer says about itself ([`el_outside`]).
+    pub outside: nrese_sparql::Outside,
 }
 
-/// What the EL classifier's answers say about themselves, outside OWL 2 DL: the input's
-/// irregular role hierarchy, and the texts of what they guarantee and what not. The proof
-/// cited is the EL++ calculus's (Baader, Brandt and Lutz, "Pushing the EL Envelope", IJCAI
-/// 2005, Lemma 3 and Theorem 4): arbitrary role inclusions, no ranges.
-pub(crate) fn el_outside() -> nrese_sparql::Outside {
+/// What the EL classifier's answers say about themselves where the DL engines left out role
+/// automata ([`el_answer`]): what was left out, and the texts of what they guarantee and what
+/// not. Each cause is named on its own: the reader's finding that the role hierarchy is
+/// outside OWL 2 DL's global restrictions (*Structural Specification* §11.2,
+/// [`Omissions::irregular_hierarchy`]), and each of the engines' omissions
+/// ([`nrese_dl::tableau::left_out_label`]): the order their automata's construction needs,
+/// which also orders the plain role inclusions, or an automaton they could not build. Nothing
+/// here can tell that two causes are the same omission, so none hides another. Only with
+/// the reader's finding is the input said to break the global restrictions. The proof cited
+/// is the EL++ calculus's (Baader, Brandt and Lutz, "Pushing the EL Envelope", IJCAI 2005,
+/// Lemma 3 and Theorem 4): arbitrary role inclusions, no ranges.
+pub(crate) fn el_outside(left_out: &Omissions) -> nrese_sparql::Outside {
+    let irregular = left_out.irregular_hierarchy();
+    let mut what = Vec::new();
+    if irregular {
+        what.push("an irregular role hierarchy");
+    }
+    for &cause in left_out.causes() {
+        let label = nrese_dl::tableau::left_out_label(cause);
+        if !what.contains(&label) {
+            what.push(label);
+        }
+    }
     nrese_sparql::Outside {
-        what: vec![Unsupported::IrregularRoleHierarchy.as_str()],
+        what,
         by: "el",
         guaranteed: "Every subsumption listed holds under the OWL 2 Direct Semantics. Where \
-             the input states no object-property range, none is missing (the EL++ completion \
-             rules, Baader, Brandt and Lutz 2005, Lemma 3). These rules need no regular role \
-             hierarchy.",
-        not_guaranteed: "That other OWL 2 DL reasoners give this answer: the input breaks \
-             OWL 2 DL's global restrictions; reasoners that check them refuse it. Completeness \
-             where the input states an object-property range. The OWL 2 RDF-Based Semantics. \
-             Realisation, which still answers only the DL engines' lower bound.",
+             the input states no object-property range and no datatype is in doubt, none is \
+             missing (the EL++ completion rules, Baader, Brandt and Lutz 2005, Lemma 3). These \
+             rules need no regular role hierarchy.",
+        not_guaranteed: match irregular {
+            true => {
+                "That other OWL 2 DL reasoners give this answer: the input breaks OWL 2 DL's \
+                 global restrictions; reasoners that check them refuse it. Completeness where \
+                 the input states an object-property range. The OWL 2 RDF-Based Semantics. \
+                 Realisation, which still answers only the DL engines' lower bound."
+            }
+            false => {
+                "Completeness where the input states an object-property range. The OWL 2 \
+                 RDF-Based Semantics. Realisation, which still answers only the DL engines' \
+                 lower bound."
+            }
+        },
     }
 }
 
@@ -390,6 +436,8 @@ pub(crate) enum ElRoute {
     /// answer stands, marked with why. The store's memory error where memory stopped it;
     /// `None`: `dl.timeout` passed.
     Stopped(Option<crate::StoreError>),
+    /// Stopped before its end by the caller's stop, as [`Self::Stopped`].
+    Cancelled,
 }
 
 /// The EL classifier's answer kept for `snapshot`'s revision, if there is one and the store
@@ -403,16 +451,18 @@ pub(crate) fn kept_el(store: &StoreService, snapshot: &Snapshot) -> Option<Arc<E
 }
 
 /// The EL classifier's classification of `snapshot`'s asserted statements, where `taxonomy`
-/// (the DL engines') left out an irregular role hierarchy and nothing else, and the EL
+/// (the DL engines') left out role automata and nothing else (an irregular role hierarchy,
+/// or one their construction can't take: [`el_outside`] says which), and the EL
 /// classifier is complete for the ontology: no assertion, no range with a chain
 /// ([`el_complete_for`]), nothing it skipped. Its completion rules (CR6) need no regular
 /// hierarchy. Taken only where the store answers outside OWL 2 DL by a proven procedure
 /// ([`crate::dl::OutsideProfile::Proven`], the default); `None` everywhere else, where
 /// the DL engines' answer stands as it is. It runs under the request's stop:
-/// `started` plus `dl.timeout`, and the store's memory watch with the process's limit
-/// ([`StoreService::memory_stop`]), polled as `nrese_reasoner::classify::classify_parallel_within`
-/// says; stopped, or with that time already passed before it would start,
-/// [`ElRoute::Stopped`].
+/// `started` plus `dl.timeout`, the store's memory watch with the process's limit
+/// ([`StoreService::memory_stop`]), and the caller's `cancelled`, polled as
+/// `nrese_reasoner::classify::classify_parallel_within` says; stopped, or with that time
+/// already passed before it would start, [`ElRoute::Stopped`], or [`ElRoute::Cancelled`]
+/// where only the caller's stop fired.
 ///
 /// Its consistency: with no assertion, `owl:Thing`'s satisfiability, read from a fresh class
 /// that no axiom names (unsatisfiable iff `owl:Thing` is), left out of the answer.
@@ -425,18 +475,37 @@ pub(crate) fn el_answer(
     snapshot: &Snapshot,
     taxonomy: &Taxonomy,
     started: Instant,
+    cancelled: Stop<'_>,
 ) -> Option<ElRoute> {
     // Outside OWL 2 DL: only where the store answers by a proven procedure.
     if store.outside_profile() != crate::dl::OutsideProfile::Proven {
         return None;
     }
-    // The driver's lower bound, where an irregular role hierarchy is all it left out.
-    if !taxonomy.left_out.only(Unsupported::IrregularRoleHierarchy) {
+    // The driver's lower bound, where role automata are all it left out.
+    if !taxonomy.left_out.only_role_automata_and_regularity() {
         return None;
     }
     let options = options(store);
     let memory = options.tableau.memory.clone().unwrap_or_default();
-    let ontology = source::read_snapshot(snapshot, memory.clone()).ok()?;
+    let treatments = &store.config().dl.treatments;
+    let deadline = options.timeout.map(|limit| started + limit);
+    use nrese_dl::limits::Deadline;
+    let task = store.dl_stop(Some(deadline.map_or(Deadline::NONE, Deadline::at)));
+    let memory_stop = &task.memory;
+    let stop = || cancelled() || task.reached();
+    // Why it stopped: the memory watch, else `dl.timeout`, else the caller.
+    let stopped =
+        |interrupted: nrese_reasoner::delta::Interrupted| match memory_stop.error(interrupted) {
+            Some(error) => ElRoute::Stopped(Some(error)),
+            None if task.deadline.passed() => ElRoute::Stopped(None),
+            None => ElRoute::Cancelled,
+        };
+    let mut ontology = match source::read_snapshot(snapshot, treatments, &stop) {
+        Ok(ontology) => ontology,
+        Err(_) => {
+            return Some(stopped(nrese_reasoner::delta::Interrupted::default()));
+        }
+    };
     if !el_complete_for(&ontology) {
         return None;
     }
@@ -452,14 +521,12 @@ pub(crate) fn el_answer(
         }
         _ => None,
     });
+    let doubt = consistency::set_aside(&mut ontology, snapshot);
+    let unproven = doubt.clone().or(unproven);
     drop(ontology);
-    let deadline = options.timeout.map(|limit| started + limit);
-    let memory_stop = store.memory_stop();
-    let stop = || deadline.is_some_and(|at| Instant::now() >= at) || memory_stop.exceeded();
     let room = || memory_stop.room();
     if stop() {
-        let interrupted = nrese_reasoner::delta::Interrupted::default();
-        return Some(ElRoute::Stopped(memory_stop.error(interrupted)));
+        return Some(stopped(nrese_reasoner::delta::Interrupted::default()));
     }
     let mut triples = nrese_exec::ChargedVec::new(memory);
     let id = |i: &str| snapshot.lookup(NamedNodeRef::new_unchecked(i).into());
@@ -509,14 +576,14 @@ pub(crate) fn el_answer(
     drop(triples);
     let mut classification = match run {
         Ok(classification) => classification,
-        Err(interrupted) => return Some(ElRoute::Stopped(memory_stop.error(interrupted))),
+        Err(interrupted) => return Some(stopped(interrupted)),
     };
     if !classification.skipped.is_empty() {
         return None;
     }
     let consistency = match classification.unsatisfiable.contains(&probe) {
         true => Verdict::Inconsistent,
-        false => Verdict::Consistent,
+        false => doubt.map_or(Verdict::Consistent, Verdict::Unknown),
     };
     classification.unsatisfiable.retain(|&c| c != probe);
     classification.top.retain(|&c| c != probe);
@@ -539,6 +606,7 @@ pub(crate) fn el_answer(
         classification,
         consistency,
         unproven,
+        outside: el_outside(&taxonomy.left_out),
     });
     keep(&store.dl().classification.el, snapshot.revision(), &el);
     Some(ElRoute::Answered(el))
@@ -558,7 +626,12 @@ mod tests {
     fn realisation(store: &StoreService, snapshot: &Snapshot) -> Arc<Realisation> {
         super::realisation(store, snapshot, NEVER).unwrap()
     }
-    fn cached<T>(s: &Slot<T>, r: u64, c: impl Fn(&T) -> bool, f: impl FnOnce() -> T) -> Arc<T> {
+    fn cached<T: Send + Sync + 'static>(
+        s: &Slot<T>,
+        r: u64,
+        c: impl Fn(&T) -> bool,
+        f: impl FnOnce() -> T,
+    ) -> Arc<T> {
         super::cached(s, r, NEVER, c, f).unwrap()
     }
 
@@ -620,14 +693,13 @@ mod tests {
         let snapshot = store.engine().snapshot();
         let taxonomy = taxonomy(&store, &snapshot);
         assert!(
-            taxonomy
-                .left_out
-                .only(nrese_owl::Unsupported::IrregularRoleHierarchy),
+            taxonomy.left_out.only_role_automata_and_regularity(),
             "{:?}",
             taxonomy.incomplete
         );
         assert!(kept_el(&store, &snapshot).is_none());
-        let Some(ElRoute::Answered(el)) = el_answer(&store, &snapshot, &taxonomy, Instant::now())
+        let Some(ElRoute::Answered(el)) =
+            el_answer(&store, &snapshot, &taxonomy, Instant::now(), NEVER)
         else {
             panic!("the EL route didn't answer in time");
         };
@@ -638,7 +710,7 @@ mod tests {
         late.update_str_ungated(IRREGULAR).unwrap();
         let snapshot = late.engine().snapshot();
         assert!(matches!(
-            el_answer(&late, &snapshot, &taxonomy, Instant::now()),
+            el_answer(&late, &snapshot, &taxonomy, Instant::now(), NEVER),
             Some(ElRoute::Stopped(None))
         ));
         assert!(kept_el(&late, &snapshot).is_none());
@@ -659,7 +731,7 @@ mod tests {
         .with_capacity(unread);
         unreadable.update_str_ungated(IRREGULAR).unwrap();
         let snapshot = unreadable.engine().snapshot();
-        let stopped = el_answer(&unreadable, &snapshot, &taxonomy, Instant::now());
+        let stopped = el_answer(&unreadable, &snapshot, &taxonomy, Instant::now(), NEVER);
         assert!(
             matches!(
                 stopped,
@@ -670,6 +742,25 @@ mod tests {
             "the memory stop isn't told apart"
         );
         assert!(kept_el(&unreadable, &snapshot).is_none());
+    }
+
+    /// The EL route stops at its caller's stop, as the DL engines do, well before its
+    /// `dl.timeout`: a caller that has given up holds no worker for it. It answers no
+    /// classification, keeps nothing, and is told apart from `dl.timeout` (the input is
+    /// the irregular chain, which the DL engines leave to the EL route).
+    #[test]
+    fn an_el_run_stops_at_its_callers_stop() {
+        let store = StoreService::new(el_config(Duration::from_secs(3600))).unwrap();
+        store.update_str_ungated(IRREGULAR).unwrap();
+        let snapshot = store.engine().snapshot();
+        let taxonomy = taxonomy(&store, &snapshot);
+        assert!(taxonomy.left_out.only_role_automata_and_regularity());
+        let stopped = el_answer(&store, &snapshot, &taxonomy, Instant::now(), &|| true);
+        assert!(
+            matches!(stopped, Some(ElRoute::Cancelled)),
+            "the EL route ran past its caller's stop"
+        );
+        assert!(kept_el(&store, &snapshot).is_none());
     }
 
     /// D2, A-902: where the process's limit can't be found (its memory unread), no engine
@@ -696,14 +787,22 @@ mod tests {
         fn no_engine<T>(_: &nrese_owl::Ontology, _: &classify::Options) -> T {
             panic!("an engine ran after the limit couldn't be found")
         }
-        let ignored = |_: &mut Taxonomy, _: String| {};
-        run(&store, &snapshot, no_engine, Taxonomy::refused, ignored);
+        let never = || false;
+        run(
+            &store,
+            &snapshot,
+            no_engine,
+            Taxonomy::refused,
+            |t| t,
+            &never,
+        );
         run(
             &store,
             &snapshot,
             no_engine,
             Realisation::refused,
-            |_, _| {},
+            |r| &mut r.taxonomy,
+            &never,
         );
         let taxonomy = taxonomy(&store, &snapshot);
         let realisation = realisation(&store, &snapshot);
@@ -853,7 +952,7 @@ mod tests {
     }
 
     /// Whether `n` requests are asleep on `revision`'s computation under way.
-    fn asleep<T>(slot: &Slot<T>, revision: u64, n: usize) -> bool {
+    fn asleep<T: Send + Sync + 'static>(slot: &Slot<T>, revision: u64, n: usize) -> bool {
         matches!(slot.building.claim(revision, Kind::Opaque, || None),
             Claim::Wait(build) if build.waiting() >= n)
     }
@@ -868,7 +967,7 @@ mod tests {
     }
 
     /// Holds a computation until a request waits for it (at most 10 s, then fails).
-    fn until_waiting<T>(slot: &Slot<T>, revision: u64) {
+    fn until_waiting<T: Send + Sync + 'static>(slot: &Slot<T>, revision: u64) {
         until(|| asleep(slot, revision, 1));
     }
 

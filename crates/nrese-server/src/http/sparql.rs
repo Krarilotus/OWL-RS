@@ -1,6 +1,6 @@
 use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use nrese_store::{
     CancellationToken, GraphResultFormat, MutationCommand, QueryResultKind, SolutionsResultFormat,
     SparqlQueryRequest, SparqlUpdateRequest, StoreError,
@@ -10,7 +10,7 @@ use crate::error::ApiError;
 use crate::http::media::{BOOLEAN, GRAPHS, SOLUTIONS, negotiated};
 use crate::http::mutation;
 use crate::http::requests::{Explain, QueryOperation, UpdateOperation};
-use crate::http::result_stream::{Pace, stream_blocking};
+use crate::http::result_stream::{ChannelWriter, Pace, Reader, stream_blocking};
 use crate::policy::PolicyConfig;
 use crate::state::AppState;
 
@@ -39,6 +39,10 @@ pub async fn execute_query_in(
     accept: Option<&str>,
     pending: Option<nrese_store::StatementsRequest>,
 ) -> Result<Response, ApiError> {
+    let reader = Reader::of(&nrese_store::ReadScope::of(operation.access.clone()));
+    if let Some(response) = reader.refuse_unframed() {
+        return Ok(response);
+    }
     state.ensure_serving()?;
     let policy = state.policy().clone();
     policy.enforce_query_bytes(operation.query.len())?;
@@ -75,7 +79,10 @@ pub async fn execute_query_in(
     } else {
         prepared.media_type()
     };
-    let store = state.store();
+    // The request's one run, opened by the store that runs it: the run draws on its envelope,
+    // and so does an answer held whole.
+    let run = state.store().open_run(&prepared);
+    let memory = run.memory().clone();
     let cancellation = CancellationToken::new();
     let token = cancellation.clone();
     // The completeness goes with the answers, in a header: the store reports it on the
@@ -87,8 +94,7 @@ pub async fn execute_query_in(
     use axum::http::HeaderValue;
     let status: std::sync::Arc<std::sync::Mutex<Option<HeaderValue>>> = Default::default();
     let slot = std::sync::Arc::clone(&status);
-    let report = move |r: Option<nrese_sparql::Completeness>, kept: Option<std::sync::Arc<str>>| {
-        let r = told(r);
+    let report = move |r: nrese_store::Claim, kept: Option<std::sync::Arc<str>>| {
         let made = kept.is_none().then(|| r.header());
         let text = kept.as_deref().or(made.as_deref()).unwrap_or_default();
         let value =
@@ -96,11 +102,11 @@ pub async fn execute_query_in(
         *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(value);
         made
     };
-    let announced = prepared.clone();
-    let scoped = request.inference_scope_dataset;
     let mut response = stream_blocking(
         Pace::Total(deadline),
         cancellation,
+        move || memory,
+        reader,
         if explain == Explain::No {
             media_type
         } else {
@@ -108,45 +114,51 @@ pub async fn execute_query_in(
         },
         QUERY_TIMEOUT_MESSAGE,
         move |out| {
+            // Held whole, a memory refusal is the hold's to tell (`ChannelWriter::refused`).
+            let refused = |out: &ChannelWriter, error| {
+                out.refused(error, |error| map_query_error(&policy, error))
+            };
             if explain != Explain::No {
+                // Nothing is held while it runs (its JSON is written after), so its refusal
+                // is the query's own.
                 let (body, completeness) = if explain == Explain::Plan {
-                    let plan = store
-                        .plan_query(&prepared, &token)
+                    let plan = run
+                        .plan(&token)
                         .map_err(|error| map_query_error(&policy, error))?;
                     (plan_json(&plan), plan.completeness)
                 } else {
-                    let explanation = store
-                        .explain_query(&prepared, &token)
+                    let explanation = run
+                        .explain(&token)
                         .map_err(|error| map_query_error(&policy, error))?;
                     (explanation_json(&explanation), explanation.completeness)
                 };
-                if scoped {
+                if let Some(completeness) = completeness {
                     report(completeness, None);
                 }
                 return serde_json::to_writer(out, &body)
                     .map_err(|error| ApiError::internal(error.to_string()));
             }
             match &pending {
-                None => store.run_query_reporting(&prepared, &token, out, report),
-                Some(pending) => {
-                    store.run_query_pending_reporting(pending, &prepared, &token, out, report)
-                }
+                None => run.run_reporting(&token, &mut *out, report),
+                Some(pending) => run.run_pending_reporting(pending, &token, &mut *out, report),
             }
-            .map_err(|error| map_query_error(&policy, error))
+            .map_err(|error| refused(out, error))
         },
     )
     .await?;
     // The run decided the announcement on what its reader reads before its first byte, which
     // `stream_blocking` waits for: the media type is the run's (its place among the headers kept).
-    if explain == Explain::No {
-        let announcement = announced.media_type();
+    if response.status().is_success() && explain == Explain::No {
+        let announcement = prepared.media_type();
         let parameters = announcement.find(';').map_or("", |i| &announcement[i..]);
         let media_type = HeaderValue::from_str(&format!("{media_type}{parameters}"))
             .map_err(|error| ApiError::internal(error.to_string()))?;
         response.headers_mut().insert(CONTENT_TYPE, media_type);
     }
     let reported = status.lock().unwrap_or_else(|p| p.into_inner()).take();
-    if let Some(value) = reported {
+    if response.status().is_success()
+        && let Some(value) = reported
+    {
         let headers = response.headers_mut();
         headers.insert(COMPLETENESS, value);
         // Readable by a console on another origin too (CORS hides other response headers),
@@ -161,24 +173,23 @@ pub async fn execute_query_in(
 }
 
 /// The header that says whether the answers are sound and complete, and why not
-/// ([`nrese_sparql::Completeness::header`]; docs/design/ql-rewriting.md §7).
+/// (docs/design/ql-rewriting.md §7).
 pub const COMPLETENESS: &str = "nrese-completeness";
 
-/// What a read with no status is told: `complete`, no reasoning path can leave its answers
-/// out (the store's `None`). The query's header, EXPLAIN and the plan all say it through
-/// here, so they never say different things of one read.
-fn told(status: Option<nrese_sparql::Completeness>) -> nrese_sparql::Completeness {
-    status.unwrap_or_default()
+pub(crate) fn claim_header(claim: &nrese_store::Claim) -> axum::http::HeaderValue {
+    use axum::http::HeaderValue;
+    HeaderValue::from_str(&claim.header())
+        .unwrap_or_else(|_| HeaderValue::from_static(claim.as_str()))
 }
 
-/// The JSON form of an answer's status, as the query's header tells it ([`told`]): the
-/// shared status ([`nrese_sparql::Completeness`]), the bounds' counts where known, and
-/// what decided it (`decided_by`, the DL bounds' paths).
+/// The JSON form of the claim also used for the header, with the bounds' counts and paths.
 fn completeness_json(
-    status: Option<&nrese_sparql::Completeness>,
+    status: Option<&nrese_store::Claim>,
     decided_by: &[&'static str],
 ) -> serde_json::Value {
-    let c = told(status.cloned());
+    let Some(c) = status else {
+        return serde_json::Value::Null;
+    };
     serde_json::json!({
         "status": c.as_str(),
         "regime": c.regime.map(|r| r.as_str()),
@@ -237,7 +248,7 @@ fn explanation_json(explanation: &nrese_store::Explanation) -> serde_json::Value
 
 /// What the OWL 2 QL rewriting did and whether the answers are complete (`null` where it
 /// doesn't apply).
-fn ql_json(report: Option<&nrese_sparql::ql::QlReport>) -> serde_json::Value {
+fn ql_json(report: Option<&nrese_sparql::ql::QlReport<nrese_store::Claim>>) -> serde_json::Value {
     report.map_or(serde_json::Value::Null, |r| {
         serde_json::json!({
             "completeness": r.completeness.as_str(),
@@ -296,15 +307,18 @@ pub(crate) fn map_query_error(policy: &PolicyConfig, error: StoreError) -> ApiEr
             )
         }
         // Other queries hold the memory this one asked for: it may succeed later.
-        error if error.is_server_memory_limit() => ApiError::unavailable(format!(
-            "{error} (budgets.total_query_memory, NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES)"
-        )),
+        error if error.is_server_memory_limit() => server_memory_in_use(error),
         // The query needs more memory than the policy allows: the client's to change.
         error if error.is_memory_limit() => ApiError::payload_too_large(format!(
             "{error} (budgets.query_memory, NRESE_MAX_QUERY_MEMORY_BYTES)"
         )),
         // Graph access refused it: a read of every graph by a reader of some.
         error @ StoreError::Forbidden(_) => ApiError::forbidden(error.to_string()),
+        StoreError::ExplanationNeedsEveryGraph => ApiError::ExplanationNeedsEveryGraph,
+        // The query would build a triple term nested past the store's limit.
+        error if error.is_term_too_deep() => {
+            ApiError::bad_request(format!("{error} (rdf.max_triple_term_depth)"))
+        }
         error if error.is_request_error() => {
             policy.bad_request_for_sparql_parse_error(error.to_string())
         }
@@ -317,17 +331,68 @@ pub(crate) fn map_query_error(policy: &PolicyConfig, error: StoreError) -> ApiEr
     }
 }
 
+/// The 503 of a read refused for the memory all queries share: it may succeed later.
+fn server_memory_in_use(error: StoreError) -> ApiError {
+    ApiError::out_of_memory(format!(
+        "{error} (budgets.total_query_memory, NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES)"
+    ))
+}
+
 /// A store error of a read (query, RDF4J, Graph Store), `otherwise` unless it is a refusal
 /// until the store is rematerialised ([`StoreError::NotRematerialised`]): that is 503, with the
 /// store's sentence and, on a primary, the administrator's route. A replica refuses that route
-/// (`guard::enforce_admin_write`), so its answer adds nothing.
+/// (`guard::enforce_admin_write`), so its answer adds nothing. A reader of some graphs whose
+/// view had no room, told the class only (no limit), gets the 503 a query gets; a read past
+/// its own memory limit, the 413 a query gets. A read the process's memory stopped is
+/// answered as the stop ([`memory_stopped`]), never as `otherwise`.
 pub(crate) fn refused_or(error: StoreError, otherwise: fn(String) -> ApiError) -> ApiError {
+    if let Some(stopped) = memory_stopped(&error) {
+        return stopped;
+    }
     match error {
         StoreError::NotRematerialised { replica: false } => ApiError::unavailable(format!(
             "{error} (an administrator: POST /api/v1/repositories/{{id}}/reasoning/rematerialise)"
         )),
         error @ StoreError::NotRematerialised { .. } => ApiError::unavailable(error.to_string()),
+        // A read replica's refusal of a local write: the server's role, not its fault.
+        error if error.is_replica_write() => ApiError::conflict(error.to_string()),
+        error @ StoreError::MemoryLimitWithoutAmounts { limit: None, .. } => {
+            server_memory_in_use(error)
+        }
+        error if error.is_server_memory_limit() => server_memory_in_use(error),
+        // A read's own memory limit, which only a statement read's replay of a transaction
+        // has, where its answer is held whole (HTTP/1.0, a reader of every graph:
+        // `result_stream`): the client's to change, as a query's is.
+        error if error.is_memory_limit() && !error.is_server_memory_limit() => {
+            ApiError::payload_too_large(format!(
+                "{error} (budgets.query_memory, NRESE_MAX_QUERY_MEMORY_BYTES)"
+            ))
+        }
+        // A budget's refusal because the process's memory couldn't be read: the server's
+        // fault, never the client's (with or without its amounts).
+        error if error.memory_refusal().is_some_and(|refused| refused.unread) => {
+            ApiError::internal(error.to_string())
+        }
         error => otherwise(error.to_string()),
+    }
+}
+
+/// The answer to a request the process's memory stopped, wherever it met the stop (also
+/// inside an update's pattern, [`StoreError::process_memory_stop`]): at the limit the server
+/// is busy and the same request may succeed later ([`at_the_limit`]); an unreadable memory is
+/// its fault. Neither is the client's. `None` for any other error.
+pub(crate) fn memory_stopped(error: &StoreError) -> Option<ApiError> {
+    Some(match error.process_memory_stop()? {
+        stop @ StoreError::ProcessMemoryLimit { .. } => at_the_limit(stop),
+        stop => ApiError::internal(stop.to_string()),
+    })
+}
+
+/// A stop at the process's memory limit: busy, with `Retry-After`, naming its setting.
+pub(crate) fn at_the_limit(stop: &StoreError) -> ApiError {
+    ApiError::Memory {
+        detail: format!("{stop} (budgets.process_memory, NRESE_PROCESS_MEMORY_BYTES)"),
+        retry: true,
     }
 }
 
@@ -335,14 +400,16 @@ pub async fn execute_update(
     state: AppState,
     operation: UpdateOperation,
     access: &crate::access::AccessView,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     state
         .policy()
         .enforce_update_bytes(operation.update.len())?;
     let mut request = SparqlUpdateRequest::new(operation.update);
     request.using_graphs = operation.using_graphs;
     request.using_named_graphs = operation.using_named_graphs;
-    mutation::run(
+    let memory = state.policy().limits.max_query_memory_bytes;
+    request.memory_limit = (memory > 0).then_some(memory);
+    let (_, headers) = mutation::run(
         &state,
         MutationCommand::Update(request),
         access,
@@ -350,7 +417,7 @@ pub async fn execute_update(
         "update execution exceeded policy timeout",
     )
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok((StatusCode::NO_CONTENT, headers).into_response())
 }
 
 /// The formats for a query of `kind`, as the client's `Accept` header weights them; 406 if
@@ -397,9 +464,32 @@ fn build_query_request(operation: QueryOperation) -> SparqlQueryRequest {
 
 #[cfg(test)]
 mod tests {
-    use nrese_store::{GraphResultFormat, QueryResultKind, SolutionsResultFormat};
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse;
+    use nrese_store::{GraphResultFormat, QueryResultKind, SolutionsResultFormat, StoreError};
 
-    use super::negotiate_formats;
+    use super::{map_query_error, negotiate_formats, refused_or};
+    use crate::error::ApiError;
+    use crate::policy::PolicyConfig;
+
+    /// A reader of some graphs refused for the memory all queries share, told the class only,
+    /// gets 503 without `Retry-After`, as every memory refusal does, whether it queried or
+    /// read a graph.
+    #[test]
+    fn a_readers_refusal_told_the_class_only_is_not_told_to_retry() {
+        let class = |limit| StoreError::MemoryLimitWithoutAmounts {
+            limit,
+            shared: true,
+        };
+        let policy = PolicyConfig::default();
+        for response in [
+            map_query_error(&policy, class(Some(1 << 20))).into_response(),
+            refused_or(class(None), ApiError::internal).into_response(),
+        ] {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers().get(header::RETRY_AFTER), None);
+        }
+    }
 
     #[test]
     fn the_query_form_decides_which_formats_are_negotiated() {
@@ -442,5 +532,31 @@ mod tests {
             formats(QueryResultKind::Solutions, None),
             Some((SolutionsResultFormat::Json, GraphResultFormat::NTriples))
         );
+    }
+
+    /// Spec: a budget's refusal because the process's memory couldn't be read is the server's
+    /// fault (500) on every read route, the Graph Store's too, whose fallback is the
+    /// client's (400). With its amounts, and without them (as a reader of some graphs is
+    /// told it: the store keeps `unread` and zeroes the amounts), shared or not.
+    #[test]
+    fn a_refusal_for_an_unread_memory_is_the_servers_fault_on_every_read_route() {
+        let refusal = |limit, requested, shared| {
+            StoreError::from(nrese_exec::BudgetExceeded {
+                limit,
+                requested,
+                used: 0,
+                shared,
+                unread: true,
+                for_held: false,
+                rows: None,
+            })
+        };
+        for shared in [false, true] {
+            for error in [refusal(1 << 30, 4096, shared), refusal(0, 0, shared)] {
+                let told = error.to_string();
+                let answer = refused_or(error, ApiError::bad_request).into_response();
+                assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR, "{told}");
+            }
+        }
     }
 }

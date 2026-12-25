@@ -17,10 +17,18 @@ use rayon::prelude::*;
 
 use super::ir::Triple;
 use super::ir::{Atom, Guard, Head, OWL, RDF, RDFS, Rule, Term, Vocabulary};
-use super::lists::Facts;
+use super::lists::{Facts, ListVocabulary};
+
+mod witness_index;
+pub(crate) use witness_index::WitnessIndex;
 
 /// Driver matches per parallel work unit.
 pub(crate) const MORSEL: usize = 4096;
+
+/// Minimum total driver matches across at least two morsel tasks before fanning out onto
+/// Rayon. Smaller passes (incremental commit deltas and tiny rounds) run on the caller's
+/// thread without cross-thread barriers.
+const PARALLEL_MORSEL_DRIVERS: usize = 512;
 
 /// Which facts an atom reads in a semi-naive variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -496,21 +504,47 @@ impl<'v, 'p> Probe<'v, 'p> {
     }
 }
 
-/// A [`Source`]'s facts (all segments) for list instantiation, which is grounding: it runs
-/// to its end ([`Poller::never`]; a program grounded part-way would be kept as if whole).
-pub struct AllFacts<'a, S: ?Sized>(pub &'a S);
+/// A [`Source`]'s facts (all segments) for list instantiation. The caller checks
+/// the poller before using a program that may have been interrupted.
+pub struct AllFacts<'a, 'p, S: ?Sized>(pub &'a S, pub &'a Poller<'p>);
 
-impl<S: Source + ?Sized> Facts for AllFacts<'_, S> {
+impl<S: Source + ?Sized> AllFacts<'_, '_, S> {
+    fn scanned(&self) -> impl Facts + '_ {
+        ScannedFacts(
+            |pattern, found: &mut dyn FnMut(Triple)| self.0.scan(pattern, Seg::All, self.1, found),
+            self.1,
+        )
+    }
+}
+
+impl<S: Source + ?Sized> Facts for AllFacts<'_, '_, S> {
+    fn objects(&self, subject: u64, predicate: u64) -> Vec<u64> {
+        self.scanned().objects(subject, predicate)
+    }
+
+    fn pairs(&self, predicate: u64) -> Vec<(u64, u64)> {
+        self.scanned().pairs(predicate)
+    }
+
+    fn stopped(&self) -> bool {
+        self.1.tick()
+    }
+}
+
+pub(crate) struct ScannedFacts<'a, 'p, F>(pub F, pub &'a Poller<'p>);
+
+impl<F> Facts for ScannedFacts<'_, '_, F>
+where
+    F: Fn([Option<u64>; 3], &mut dyn FnMut(Triple)) -> Result<(), Stopped>,
+{
     fn objects(&self, subject: u64, predicate: u64) -> Vec<u64> {
         let mut out = Vec::new();
-        self.0
-            .scan(
-                [Some(subject), Some(predicate), None],
-                Seg::All,
-                &Poller::never(),
-                &mut |t| out.push(t[2]),
-            )
-            .expect("never stopped");
+        let read = (self.0)([Some(subject), Some(predicate), None], &mut |t| {
+            out.push(t[2])
+        });
+        if read.is_err() {
+            return Vec::new();
+        }
         out.sort_unstable();
         out.dedup();
         out
@@ -518,17 +552,19 @@ impl<S: Source + ?Sized> Facts for AllFacts<'_, S> {
 
     fn pairs(&self, predicate: u64) -> Vec<(u64, u64)> {
         let mut out = Vec::new();
-        self.0
-            .scan(
-                [None, Some(predicate), None],
-                Seg::All,
-                &Poller::never(),
-                &mut |t| out.push((t[0], t[2])),
-            )
-            .expect("never stopped");
+        let read = (self.0)([None, Some(predicate), None], &mut |t| {
+            out.push((t[0], t[2]))
+        });
+        if read.is_err() {
+            return Vec::new();
+        }
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    fn stopped(&self) -> bool {
+        self.1.tick()
     }
 }
 
@@ -544,6 +580,7 @@ pub struct Schema {
     hidden: HashMap<u64, bool>,
     predicates: HashSet<u64>,
     classes: HashSet<u64>,
+    projected_lists: Option<ListVocabulary>,
 }
 
 impl Schema {
@@ -620,7 +657,17 @@ impl Schema {
             hidden: HashMap::new(),
             predicates,
             classes,
+            projected_lists: None,
         }
+    }
+
+    /// The batch's list vocabulary, named over the current representative view.
+    pub(crate) fn set_list_projection(&mut self, vocabulary: ListVocabulary) {
+        self.projected_lists = Some(vocabulary);
+    }
+
+    pub(crate) fn list_projection(&self) -> Option<&ListVocabulary> {
+        self.projected_lists.as_ref()
     }
 
     /// This schema, with memberships in `hidden` classes not derived: a ground rule that
@@ -665,8 +712,13 @@ impl Schema {
 
     pub fn is_schema_atom(&self, atom: &Atom) -> bool {
         match atom.0 {
-            [_, Term::Const(p), _] if self.predicates.contains(&p) => true,
-            [_, Term::Const(p), Term::Const(c)] => p == self.rdf_type && self.classes.contains(&c),
+            [_, Term::Const(p), Term::Const(c)] => self.is_schema_fact([0, p, c]),
+            [_, Term::Const(p), _] => {
+                self.predicates.contains(&p)
+                    || self
+                        .list_projection()
+                        .is_some_and(|lists| lists.is_list_predicate(p))
+            }
             _ => false,
         }
     }
@@ -674,11 +726,20 @@ impl Schema {
     /// Whether grounding reads relation `p` (schema atoms: a schema predicate, or
     /// `rdf:type` with a schema class), where any order may be needed.
     pub(crate) fn read_in_grounding(&self, p: u64) -> bool {
-        p == self.rdf_type || self.predicates.contains(&p)
+        p == self.rdf_type
+            || self.predicates.contains(&p)
+            || self
+                .list_projection()
+                .is_some_and(|lists| lists.reads_predicate(p))
     }
 
-    pub fn is_schema_fact(&self, [_, p, o]: Triple) -> bool {
-        self.predicates.contains(&p) || (p == self.rdf_type && self.classes.contains(&o))
+    pub fn is_schema_fact(&self, fact: Triple) -> bool {
+        let [_, p, o] = fact;
+        self.predicates.contains(&p)
+            || (p == self.rdf_type && self.classes.contains(&o))
+            || self
+                .list_projection()
+                .is_some_and(|lists| lists.is_list_fact(fact))
     }
 }
 
@@ -1003,32 +1064,34 @@ fn split_schema(schema: &Schema, rule: &Rule) -> (Vec<usize>, Vec<usize>) {
 }
 
 /// Grounds `rule`'s schema atoms against all of `source`: calls `emit` with every
-/// instance rule. A rule without schema atoms is emitted as it is.
+/// instance rule. A rule without schema atoms is emitted as it is. Its reads count on
+/// `poll`, as a join's do; [`Stopped`] once its stop has fired, and what was emitted
+/// is then incomplete.
 pub fn ground<S: Source + ?Sized>(
     source: &S,
     schema: &Schema,
     rule: &Rule,
+    poll: &Poller<'_>,
     emit: &mut dyn FnMut(Grounded),
-) {
+) -> Result<(), Stopped> {
     let (schema_atoms, instance_atoms) = split_schema(schema, rule);
     if schema_atoms.is_empty() {
         emit(Grounded {
             rule: rule.clone(),
             substitution: vec![None; rule.variables()],
         });
-        return;
+        return Ok(());
     }
-    // Grounding runs to its end: a program grounded part-way would be kept as if whole.
-    let poll = Poller::never();
+    // A stopped estimate sorts last, as in `plan`: the walk then reads nothing.
     let first = *schema_atoms
         .iter()
         .min_by_key(|&&i| {
             source
-                .estimate(constants(&rule.body[i]), Seg::All, &poll)
-                .expect("never stopped")
+                .estimate(constants(&rule.body[i]), Seg::All, poll)
+                .unwrap_or(usize::MAX)
         })
         .expect("not empty");
-    let order = plan(source, rule, &schema_atoms, first, |_| Seg::All, &poll);
+    let order = plan(source, rule, &schema_atoms, first, |_| Seg::All, poll);
     let mut bindings = vec![None; rule.variables()];
     walk(
         source,
@@ -1037,30 +1100,32 @@ pub fn ground<S: Source + ?Sized>(
         &order,
         0,
         &mut bindings,
-        &poll,
+        poll,
         &mut |substitution| {
-            if let Some(grounded) = instance(rule, &instance_atoms, substitution, &poll) {
+            if let Some(grounded) = instance(rule, &instance_atoms, substitution, poll) {
+                #[cfg(test)]
+                crate::witness::add(crate::witness::Site::Grounding, 1);
                 emit(grounded);
             }
         },
     );
+    poll.ended()
 }
 
 /// Grounds `rule` only through the delta: the instances whose schema binding uses at least
 /// one fact of [`Seg::Delta`] (the semi-naive variants of the schema atoms). Each such
-/// instance is emitted at least once. Rules without schema atoms emit nothing.
+/// instance is emitted at least once. Rules without schema atoms emit nothing. It polls as
+/// [`ground`] does.
 pub fn ground_delta<S: Source + ?Sized>(
     source: &S,
     schema: &Schema,
     rule: &Rule,
+    poll: &Poller<'_>,
     emit: &mut dyn FnMut(Grounded),
-) {
+) -> Result<(), Stopped> {
     let (schema_atoms, instance_atoms) = split_schema(schema, rule);
-    // Runs to its end, as [`ground`] does.
-    let poll = Poller::never();
     for (k, &first) in schema_atoms.iter().enumerate() {
-        let size = source.estimate(constants(&rule.body[first]), Seg::Delta, &poll);
-        if size.expect("never stopped") == 0 {
+        if source.estimate(constants(&rule.body[first]), Seg::Delta, poll)? == 0 {
             continue;
         }
         let seg_of = |i: usize| {
@@ -1074,7 +1139,7 @@ pub fn ground_delta<S: Source + ?Sized>(
                 std::cmp::Ordering::Greater => Seg::All,
             }
         };
-        let order = plan(source, rule, &schema_atoms, first, seg_of, &poll);
+        let order = plan(source, rule, &schema_atoms, first, seg_of, poll);
         let mut bindings = vec![None; rule.variables()];
         walk(
             source,
@@ -1083,14 +1148,17 @@ pub fn ground_delta<S: Source + ?Sized>(
             &order,
             0,
             &mut bindings,
-            &poll,
+            poll,
             &mut |substitution| {
-                if let Some(grounded) = instance(rule, &instance_atoms, substitution, &poll) {
+                if let Some(grounded) = instance(rule, &instance_atoms, substitution, poll) {
+                    #[cfg(test)]
+                    crate::witness::add(crate::witness::Site::Grounding, 1);
                     emit(grounded);
                 }
             },
         );
     }
+    poll.ended()
 }
 
 /// The fact a head atom derives under `bindings`.
@@ -1372,9 +1440,8 @@ pub use nrese_engine::Stopped;
 /// With d such levels, up to `POLL_UNITS` plus one run plus `d·POLL_UNITS` units run
 /// between two asks, and up to `d·POLL_UNITS` after a refusal, before the read answers
 /// [`Stopped`], never a part of its answer. d is at most the longest rule body plus the engine's scan and
-/// equality-product levels. The guard searches of grounding and of
-/// [`GroundProgram::one_step_images`] take [`Poller::never`]: they ask no stop inside their
-/// search. A redesign follows.
+/// equality-product levels. The guard searches of [`GroundProgram::one_step_images`] take
+/// [`Poller::never`]: they ask no stop inside their search. A redesign follows.
 pub struct Poller<'a> {
     ticker: nrese_exec::Ticker<Stop<'a>>,
     stopped: std::cell::Cell<bool>,
@@ -1389,8 +1456,9 @@ impl<'a> Poller<'a> {
         })
     }
 
-    /// One that never fires, for work that runs to its end: grounding (a program grounded
-    /// part-way would be kept as if whole), explanations and the support sets.
+    /// One that never fires, for work that runs to its end: explanations and the support
+    /// sets. A grounding takes its operation's poller ([`GroundProgram::ground_until`]): a
+    /// stopped materialisation or update drops the program it was grounding.
     pub fn never() -> Poller<'static> {
         Poller::new(NEVER).expect("NEVER doesn't stop")
     }
@@ -1560,6 +1628,7 @@ pub struct OperationStop<'a> {
     memory: MemoryPoll<'a>,
     /// The operation's own memory limit's room, beside the process's ([`Self::within`]).
     room: Option<MemoryRoom<'a>>,
+    groundings: Option<&'a std::sync::atomic::AtomicU64>,
     /// 0: not fired; else what fired it ([`OperationStop::fired`]).
     fired: std::sync::atomic::AtomicU8,
 }
@@ -1576,6 +1645,7 @@ impl<'a> OperationStop<'a> {
             caller,
             memory,
             room: None,
+            groundings: None,
             fired: std::sync::atomic::AtomicU8::new(0),
         }
     }
@@ -1586,6 +1656,18 @@ impl<'a> OperationStop<'a> {
         Self {
             room: Some(room),
             ..self
+        }
+    }
+
+    /// Count whole-store groundings performed on behalf of this operation.
+    pub fn counting_groundings(mut self, counter: &'a std::sync::atomic::AtomicU64) -> Self {
+        self.groundings = Some(counter);
+        self
+    }
+
+    pub(crate) fn count_grounding(&self) {
+        if let Some(counter) = self.groundings {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -1831,71 +1913,75 @@ fn run_morsels<S: Source + ?Sized, T: Send>(
                 .map(move |start| (j, start..(start + MORSEL).min(job.drivers())))
         })
         .collect();
-    tasks
-        .par_iter()
-        .map(|(j, range)| {
-            #[cfg(test)]
-            crate::witness::add(crate::witness::Site::MorselTask, 1);
-            let job = &jobs[*j];
-            // A rule without fact heads derives nothing: a whole, empty morsel.
-            let Head::Facts(heads) = &job.rule.head else {
-                return Ok(finish(*j, Vec::new()));
-            };
-            let poll = Poller::new(stop).ok_or(Stopped)?;
-            let mut out = Vec::new();
-            let mut enumerated = 0u64;
-            let ran = job.run(source, range.clone(), &poll, &mut |bindings| {
-                enumerated += 1;
-                for head in heads {
-                    let fact = instantiate_head(head, bindings);
-                    let circular = acyclic
-                        && job
-                            .rule
-                            .body
-                            .iter()
-                            .any(|atom| instantiate_head(atom, bindings) == fact);
-                    if !circular {
-                        out.push(rewrite.map_or(fact, |rewrite| rewrite(fact)));
-                    }
+    let run_task = |(j, range): &(usize, std::ops::Range<usize>)| -> Result<T, Stopped> {
+        let j = *j;
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::MorselTask, 1);
+        let job = &jobs[j];
+        // A rule without fact heads derives nothing: a whole, empty morsel.
+        let Head::Facts(heads) = &job.rule.head else {
+            return Ok(finish(j, Vec::new()));
+        };
+        let poll = Poller::new(stop).ok_or(Stopped)?;
+        let mut out = Vec::new();
+        let mut enumerated = 0u64;
+        let ran = job.run(source, range.clone(), &poll, &mut |bindings| {
+            enumerated += 1;
+            for head in heads {
+                let fact = instantiate_head(head, bindings);
+                let circular = acyclic
+                    && job
+                        .rule
+                        .body
+                        .iter()
+                        .any(|atom| instantiate_head(atom, bindings) == fact);
+                if !circular {
+                    out.push(rewrite.map_or(fact, |rewrite| rewrite(fact)));
                 }
-            });
-            // Stopped part-way: nothing of it is kept or probed, and the pass ends.
-            ran?;
-            // The morsel's duplicates go before `keep` probes the source, and the probes
-            // run in (predicate, subject, object) order: about half of an OWL 2 RL round's
-            // candidates repeat within it, and sorted probes let a store read a relation's
-            // sorted runs forward from the last probe's place instead of searching each
-            // from the root, missing the cache at every level.
-            let emitted = out.len() as u64;
-            out.sort_unstable_by_key(|&[s, p, o]| (p, s, o));
-            out.dedup();
-            let asked = out.len() as u64;
-            let unordered = out
-                .windows(2)
-                .filter(|w| (w[0][1], w[0][0], w[0][2]) > (w[1][1], w[1][0], w[1][2]))
-                .count() as u64;
-            // `keep`'s reads count on the morsel's poller: stopped in them, its answers mean
-            // nothing, nothing of the morsel is kept, and the pass ends.
-            keep(&mut out, &poll)?;
-            poll.ended()?;
-            // What `keep` removed goes back now, not when every morsel is done: a round's
-            // morsels are all held until their results are collected. A commit whose
-            // round derived nothing new held 30,876 emptied buffers of 400 heads each,
-            // about 360 MiB, beside its jobs (a downstream application's subclass chain,
-            // 21 Oct 2026).
-            out.shrink_to_fit();
-            if let Some(probes) = probes {
-                use std::sync::atomic::Ordering::Relaxed;
-                probes.probes.fetch_add(asked, Relaxed);
-                probes.unordered.fetch_add(unordered, Relaxed);
-                if let Some(count) = probes.bindings.get(*j) {
-                    count.fetch_add(enumerated, Relaxed);
-                }
-                probes.emitted.fetch_add(emitted, Relaxed);
             }
-            Ok(finish(*j, out))
-        })
-        .collect()
+        });
+        // Stopped part-way: nothing of it is kept or probed, and the pass ends.
+        ran?;
+        // The morsel's duplicates go before `keep` probes the source, and the probes
+        // run in (predicate, subject, object) order: about half of an OWL 2 RL round's
+        // candidates repeat within it, and sorted probes let a store read a relation's
+        // sorted runs forward from the last probe's place instead of searching each
+        // from the root, missing the cache at every level.
+        let emitted = out.len() as u64;
+        out.sort_unstable_by_key(|&[s, p, o]| (p, s, o));
+        out.dedup();
+        let asked = out.len() as u64;
+        let unordered = out
+            .windows(2)
+            .filter(|w| (w[0][1], w[0][0], w[0][2]) > (w[1][1], w[1][0], w[1][2]))
+            .count() as u64;
+        // `keep`'s reads count on the morsel's poller: stopped in them, its answers mean
+        // nothing, nothing of the morsel is kept, and the pass ends.
+        keep(&mut out, &poll)?;
+        poll.ended()?;
+        // What `keep` removed goes back now, not when every morsel is done: a round's
+        // morsels are all held until their results are collected. A commit whose
+        // round derived nothing new held 30,876 emptied buffers of 400 heads each,
+        // about 360 MiB, beside its jobs (a downstream application's subclass chain,
+        // 21 Oct 2026).
+        out.shrink_to_fit();
+        if let Some(probes) = probes {
+            use std::sync::atomic::Ordering::Relaxed;
+            probes.probes.fetch_add(asked, Relaxed);
+            probes.unordered.fetch_add(unordered, Relaxed);
+            if let Some(count) = probes.bindings.get(j) {
+                count.fetch_add(enumerated, Relaxed);
+            }
+            probes.emitted.fetch_add(emitted, Relaxed);
+        }
+        Ok(finish(j, out))
+    };
+    let total_drivers: usize = tasks.iter().map(|(_, range)| range.len()).sum();
+    if tasks.len() > 1 && total_drivers >= PARALLEL_MORSEL_DRIVERS {
+        tasks.par_iter().map(run_task).collect()
+    } else {
+        tasks.iter().map(run_task).collect()
+    }
 }
 
 /// Calls `emit` with every binding of `rule`'s body under which its head derives `fact`,
@@ -2270,43 +2356,9 @@ impl<'a> Unpolled<'a> {
         fact: Triple,
         limit: usize,
     ) -> Vec<(String, Vec<Triple>)> {
-        let program = self.0;
-        let transitive = program
-            .transitive
-            .contains(&fact[1])
-            .then(|| transitivity(fact[1]));
-        let rules = self
-            .producers(fact)
-            .into_iter()
-            .map(|r| (&program.rules[r], Grounding::Rule(r)))
-            .chain(
-                transitive
-                    .as_ref()
-                    .map(|rule| (rule, Grounding::Transitive(fact[1]))),
-            );
-        let mut bodies = Vec::new();
-        let poll = Poller::never();
-        for (rule, grounding) in rules {
-            let alternatives = self.premise_alternatives(grounding);
-            derivations(source, rule, fact, Seg::All, &poll, &mut |bindings| {
-                let body: Vec<Triple> = rule
-                    .body
-                    .iter()
-                    .map(|atom| instantiate_head(atom, bindings))
-                    .collect();
-                for premises in &alternatives {
-                    let mut full = body.clone();
-                    full.extend_from_slice(premises);
-                    bodies.push((rule.name.clone(), full));
-                }
-                bodies.len() >= limit
-            })
-            .expect("never stopped");
-            if bodies.len() >= limit {
-                break;
-            }
-        }
-        bodies
+        self.0
+            .named_derivations_with(source, fact, limit, &Poller::never(), true)
+            .expect("never stopped")
     }
 
     /// Whether `fact` has a one-step derivation from the facts of `source` (`Seg::All`):
@@ -2315,6 +2367,44 @@ impl<'a> Unpolled<'a> {
         self.0
             .derivable_with(source, fact, true, NEVER)
             .expect("never stopped")
+    }
+}
+
+/// List rule templates indexed by the atoms that grounding consumes. Keep the templates
+/// even when they ground to no rules yet: a later schema edge may be their first binding.
+#[derive(Default)]
+pub(crate) struct ListOperands {
+    templates: Vec<(Rule, Vec<Triple>)>,
+    dispatch: Dispatch,
+}
+
+pub(crate) enum ListRuleHeads {
+    All,
+    FactsOnly,
+}
+
+impl ListOperands {
+    /// Grounds the templates that read changed schema atoms, keeping their list premises.
+    /// Overdeletion asks only for rules that derive facts.
+    pub(crate) fn ground_delta<S: Source + ?Sized>(
+        &self,
+        target: &mut GroundProgram,
+        source: &S,
+        schema: &Schema,
+        delta: &super::batch::Store,
+        poll: &Poller<'_>,
+        heads: ListRuleHeads,
+    ) -> Result<(), Stopped> {
+        for (index, _) in self.dispatch.matching(delta, poll)? {
+            if poll.tick() {
+                return Err(Stopped);
+            }
+            let (rule, premises) = &self.templates[index];
+            if matches!(heads, ListRuleHeads::All) || rule.head != Head::Inconsistent {
+                target.ground_one(source, schema, rule, true, premises, poll)?;
+            }
+        }
+        poll.ended()
     }
 }
 
@@ -2356,11 +2446,15 @@ pub struct GroundProgram {
     /// bodiless fact's, and each transitive predicate's: a backward proof that uses an
     /// instance must prove them too.
     premises: Vec<Vec<Triple>>,
-    bodiless_premises: hashbrown::HashMap<Triple, Vec<Triple>>,
+    /// Shared by the facts of one bodiless rule, whose heads were all grounded on the same
+    /// schema facts: a list's `cls-oo` has a head per member and its premises name every
+    /// cell, so a copy per head grew with the square of the list.
+    bodiless_premises: hashbrown::HashMap<Triple, std::sync::Arc<[Triple]>>,
     transitive_premises: hashbrown::HashMap<u64, Vec<Triple>>,
     /// Further sets of schema facts the same ground rule, bodiless fact or transitive
-    /// predicate was grounded on (a proof needs one; support graph sets need all).
-    other_premises: hashbrown::HashMap<Grounding, Vec<Vec<Triple>>>,
+    /// predicate was grounded on (a proof needs one; support graph sets need all). Shared as
+    /// `bodiless_premises` are: a second list of the same members grounds every head again.
+    other_premises: hashbrown::HashMap<Grounding, Vec<std::sync::Arc<[Triple]>>>,
     /// Rules by head atom, for backward derivation checks.
     heads: Dispatch,
     /// Ground consistency rules, each with the rule it came from.
@@ -2369,6 +2463,13 @@ pub struct GroundProgram {
     consistency_dispatch: Dispatch,
     /// The list axioms of the program's state that weren't instantiated.
     pub list_diagnostics: Vec<super::lists::ListDiagnostic>,
+    /// The member lists of the `owl:AllDisjointProperties` axioms of the program's state,
+    /// one per axiom, as its list rules were read.
+    pub(crate) disjoint_lists: Vec<Vec<u64>>,
+    pub(crate) list_predicates: super::lists::Predicates,
+    pub(crate) list_operands: Option<std::sync::Arc<ListOperands>>,
+    pub(crate) table_rules: Vec<usize>,
+    pub(crate) table: Option<std::sync::Arc<super::batch::Store>>,
 }
 
 impl std::fmt::Debug for GroundProgram {
@@ -2383,6 +2484,13 @@ impl std::fmt::Debug for GroundProgram {
 }
 
 impl GroundProgram {
+    #[cfg(test)]
+    pub(crate) fn operand_templates(&self) -> Option<&[(Rule, Vec<Triple>)]> {
+        self.list_operands
+            .as_ref()
+            .map(|ops| ops.templates.as_slice())
+    }
+
     /// Files one ground fact rule; returns its index if it is new and has a body.
     pub fn add(&mut self, rule: Rule) -> Option<usize> {
         self.add_with(rule, Vec::new(), None, None)
@@ -2403,13 +2511,18 @@ impl GroundProgram {
             None
         } else if rule.body.is_empty() {
             if let Head::Facts(heads) = &rule.head {
+                // One copy for every head that keeps them, made at the first.
+                let mut shared: Option<std::sync::Arc<[Triple]>> = None;
+                let mut share = || {
+                    std::sync::Arc::clone(shared.get_or_insert_with(|| premises.as_slice().into()))
+                };
                 for head in heads {
                     let fact = instantiate_head(head, &[]);
                     if self.bodiless.insert(fact) {
                         self.facts.push(fact);
-                        self.bodiless_premises.insert(fact, premises.clone());
-                    } else if self.bodiless_premises.get(&fact) != Some(&premises) {
-                        self.other(Grounding::Bodiless(fact), premises.clone());
+                        self.bodiless_premises.insert(fact, share());
+                    } else if self.bodiless_premises(fact) != premises.as_slice() {
+                        self.other(Grounding::Bodiless(fact), share());
                     }
                 }
             }
@@ -2419,7 +2532,7 @@ impl GroundProgram {
             let key = rule_key(&rule);
             if let Some(&r) = self.known.get(&key) {
                 if self.premises[r] != premises {
-                    self.other(Grounding::Rule(r), premises);
+                    self.other(Grounding::Rule(r), premises.into());
                 }
                 return None;
             }
@@ -2427,6 +2540,12 @@ impl GroundProgram {
             self.dispatch.push(self.rules.len(), &rule);
             if let Head::Facts(heads) = &rule.head {
                 self.heads.push_atoms(self.rules.len(), heads);
+                if heads
+                    .iter()
+                    .any(|head| matches!(head.0[1], Term::Const(p) if super::lists::internal(p)))
+                {
+                    self.table_rules.push(self.rules.len());
+                }
             }
             let equality = same_as.and_then(|id| super::equality_rules::equality_rule(&rule, id));
             self.rules.push(rule);
@@ -2445,14 +2564,14 @@ impl GroundProgram {
                 self.transitive_premises.insert(p, premises);
             }
             Some(first) if *first != premises => {
-                self.other(Grounding::Transitive(p), premises);
+                self.other(Grounding::Transitive(p), premises.into());
             }
             Some(_) => {}
         }
     }
 
-    /// Records a further set of schema facts for `grounding` (once each).
-    fn other(&mut self, grounding: Grounding, premises: Vec<Triple>) {
+    /// Records a further set of schema facts for `grounding` (once each, by content).
+    fn other(&mut self, grounding: Grounding, premises: std::sync::Arc<[Triple]>) {
         let others = self.other_premises.entry(grounding).or_default();
         if !others.contains(&premises) {
             others.push(premises);
@@ -2532,7 +2651,7 @@ impl GroundProgram {
                 .get(&grounding)
                 .into_iter()
                 .flatten()
-                .map(Vec::as_slice),
+                .map(|premises| &premises[..]),
         )
     }
 
@@ -2543,7 +2662,9 @@ impl GroundProgram {
 
     /// The schema facts a bodiless fact was grounded on (empty if none, or not bodiless).
     pub fn bodiless_premises(&self, fact: Triple) -> &[Triple] {
-        self.bodiless_premises.get(&fact).map_or(&[], Vec::as_slice)
+        self.bodiless_premises
+            .get(&fact)
+            .map_or(&[], |premises| &premises[..])
     }
 
     /// Files one ground consistency rule (from `source`); returns its index if new.
@@ -2562,43 +2683,118 @@ impl GroundProgram {
         Some(self.consistency.len() - 1)
     }
 
-    /// Grounds `rules` (fact and consistency rules) over all of `source`.
-    pub fn ground<S: Source + ?Sized>(&mut self, source: &S, schema: &Schema, rules: &[Rule]) {
-        for rule in rules {
-            self.ground_one(source, schema, rule, false, &[]);
-        }
+    /// Whether this program already contains the exact same ground consistency rule.
+    pub(crate) fn has_consistency(&self, source: &Rule, grounded: &Grounded) -> bool {
+        let key = (
+            source.name.clone(),
+            grounded.substitution.clone(),
+            rule_key(&grounded.rule),
+        );
+        self.consistency_known.contains(&key)
     }
 
-    /// [`Self::ground`] for rules that come with premises of their own (list rules and the
-    /// list facts they were instantiated from).
+    /// Grounds `rules` (fact and consistency rules) over all of `source`.
+    pub fn ground<S: Source + ?Sized>(&mut self, source: &S, schema: &Schema, rules: &[Rule]) {
+        self.ground_until(source, schema, rules, &Poller::never())
+            .expect("never stopped");
+    }
+
+    /// [`Self::ground`] under `poll`, the operation's: its reads count there, each rule counts
+    /// one unit (so the stop is asked at least every `POLL_UNITS` rules, those that read
+    /// nothing included), and the stop is asked through each rule's adds. [`Stopped`] once it
+    /// has fired: the program then holds part of a grounding, and its caller drops it.
+    pub fn ground_until<S: Source + ?Sized>(
+        &mut self,
+        source: &S,
+        schema: &Schema,
+        rules: &[Rule],
+        poll: &Poller<'_>,
+    ) -> Result<(), Stopped> {
+        for rule in rules {
+            if poll.tick() {
+                return Err(Stopped);
+            }
+            self.ground_one(source, schema, rule, false, &[], poll)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::ground_until`] for rules that come with premises of their own (list rules and
+    /// the list facts they were instantiated from).
     pub fn ground_with_premises<S: Source + ?Sized>(
         &mut self,
         source: &S,
         schema: &Schema,
         rules: &[Rule],
         premises: &[Vec<Triple>],
-    ) {
+        poll: &Poller<'_>,
+    ) -> Result<(), Stopped> {
         for (rule, extra) in rules.iter().zip(premises) {
-            self.ground_one(source, schema, rule, false, extra);
+            if poll.tick() {
+                return Err(Stopped);
+            }
+            self.ground_one(source, schema, rule, false, extra, poll)?;
         }
+        Ok(())
     }
 
-    /// Grounds `rules` through the delta of `source` only (rules without schema atoms, list
-    /// rules among them, in full); returns the indices of the new fact rules and
-    /// consistency rules.
-    pub fn ground_delta<S: Source + ?Sized>(
+    /// Grounds the current list reading under `poll` and replaces its schema-operand index;
+    /// [`Stopped`] as [`Self::ground_until`] is.
+    pub(crate) fn ground_lists<S: Source + ?Sized>(
+        &mut self,
+        source: &S,
+        schema: &Schema,
+        rules: Vec<Rule>,
+        premises: Vec<Vec<Triple>>,
+        poll: &Poller<'_>,
+    ) -> Result<(), Stopped> {
+        self.ground_with_premises(source, schema, &rules, &premises, poll)?;
+        let mut operands = ListOperands::default();
+        // One unit per rule the operand index looks at, as each rule grounded above counts.
+        for (rule, premises) in rules.into_iter().zip(premises) {
+            if poll.tick() {
+                return Err(Stopped);
+            }
+            let mut reads = rule.body.iter().filter(|atom| schema.is_schema_atom(atom));
+            if let Some(first) = reads.next() {
+                let index = operands.templates.len();
+                // Dispatch only needs the template index. Use the same atom index for
+                // every read so its matching step deduplicates the template.
+                for atom in std::iter::once(first).chain(reads) {
+                    operands
+                        .dispatch
+                        .push_atoms(index, std::slice::from_ref(atom));
+                }
+                operands.templates.push((rule, premises));
+            }
+        }
+        self.list_operands =
+            (!operands.templates.is_empty()).then(|| std::sync::Arc::new(operands));
+        // A stop latched by the reads above, with no template left to count, ends it here.
+        poll.ended()
+    }
+
+    /// Grounds `rules` through the delta of `source` (rules without schema atoms in full)
+    /// under `poll`, as [`Self::ground_until`] does. Returns the indices of new fact and
+    /// consistency rules. Incremental list operands use `ListOperands::ground_delta` so their
+    /// list premises stay attached.
+    pub fn ground_delta_until<S: Source + ?Sized>(
         &mut self,
         source: &S,
         schema: &Schema,
         rules: &[Rule],
-    ) -> (Vec<usize>, Vec<usize>) {
+        poll: &Poller<'_>,
+    ) -> Result<(Vec<usize>, Vec<usize>), Stopped> {
         let (mut facts, mut checks) = (Vec::new(), Vec::new());
         for rule in rules {
-            let (f, c) = self.ground_one(source, schema, rule, true, &[]);
+            if poll.tick() {
+                return Err(Stopped);
+            }
+            let (f, c) = self.ground_one(source, schema, rule, true, &[], poll)?;
             facts.extend(f);
             checks.extend(c);
         }
-        (facts, checks)
+        Ok((facts, checks))
     }
 
     fn ground_one<S: Source + ?Sized>(
@@ -2608,7 +2804,8 @@ impl GroundProgram {
         rule: &Rule,
         delta: bool,
         extra: &[Triple],
-    ) -> (Vec<usize>, Vec<usize>) {
+        poll: &Poller<'_>,
+    ) -> Result<(Vec<usize>, Vec<usize>), Stopped> {
         let (mut facts, mut checks) = (Vec::new(), Vec::new());
         // Source-level transitivity rules (`scm-sco`, `scm-spo`) don't depend on the
         // delta: full grounding registers them, delta grounding leaves them alone.
@@ -2624,7 +2821,7 @@ impl GroundProgram {
                 // axiom); vocabulary rules (`scm-sco`, `eq-trans`) come with none.
                 self.transitive_with(p, extra.to_vec());
             }
-            return (facts, checks);
+            return Ok((facts, checks));
         }
         let mut grounded = Vec::new();
         let has_schema_atoms = rule.body.iter().any(|a| schema.is_schema_atom(a));
@@ -2640,11 +2837,13 @@ impl GroundProgram {
             self.family_relations.entry(p).or_insert(family);
         }
         if delta && has_schema_atoms {
-            ground_delta(source, schema, rule, &mut |g| grounded.push(g));
+            ground_delta(source, schema, rule, poll, &mut |g| grounded.push(g))?;
         } else {
-            ground(source, schema, rule, &mut |g| grounded.push(g));
+            ground(source, schema, rule, poll, &mut |g| grounded.push(g))?;
         }
-        for g in grounded {
+        // The adds grow the program as the instances do: counted in runs, so the stop is
+        // asked through them, never per instance.
+        for g in poll.counted(grounded) {
             if rule.head == Head::Inconsistent {
                 checks.extend(self.add_consistency(rule, g));
             } else {
@@ -2660,7 +2859,8 @@ impl GroundProgram {
                 }
             }
         }
-        (facts, checks)
+        poll.ended()?;
+        Ok((facts, checks))
     }
 
     /// Whether bodiless instances filed facts since the last [`Self::take_facts`].
@@ -2758,23 +2958,43 @@ impl GroundProgram {
         limit: usize,
         poll: &Poller<'_>,
     ) -> Result<Vec<(String, Vec<Triple>)>, Stopped> {
+        self.named_derivations_with(source, fact, limit, poll, false)
+    }
+
+    /// A justification reads every schema premise alternative of a derivation.
+    pub(crate) fn named_derivations_with<S: Source + ?Sized>(
+        &self,
+        source: &S,
+        fact: Triple,
+        limit: usize,
+        poll: &Poller<'_>,
+        all_premises: bool,
+    ) -> Result<Vec<(String, Vec<Triple>)>, Stopped> {
         let mut bodies = Vec::new();
-        let mut search =
-            |rule: &Rule, premises: &[Triple], poll: &Poller<'_>| -> Result<bool, Stopped> {
-                derivations(source, rule, fact, Seg::All, poll, &mut |bindings| {
-                    let mut body: Vec<Triple> = rule
-                        .body
-                        .iter()
-                        .map(|atom| instantiate_head(atom, bindings))
-                        .collect();
-                    body.extend_from_slice(premises);
-                    bodies.push((rule.name.clone(), body));
-                    bodies.len() >= limit
-                })?;
-                Ok(bodies.len() >= limit)
-            };
+        let mut search = |rule: &Rule, grounding, poll: &Poller<'_>| -> Result<bool, Stopped> {
+            derivations(source, rule, fact, Seg::All, poll, &mut |bindings| {
+                let body: Vec<Triple> = rule
+                    .body
+                    .iter()
+                    .map(|atom| instantiate_head(atom, bindings))
+                    .collect();
+                let alternatives = self.for_each_alternative(grounding, poll, |premises, _| {
+                    let mut full = body.clone();
+                    full.extend_from_slice(premises);
+                    bodies.push((rule.name.clone(), full));
+                    Ok(if all_premises {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    })
+                });
+                alternatives.is_err() || bodies.len() >= limit
+            })?;
+            poll.ended()?;
+            Ok(bodies.len() >= limit)
+        };
         let full = self.for_each_producer(fact, poll, |r, poll| {
-            Ok(match search(&self.rules[r], &self.premises[r], poll)? {
+            Ok(match search(&self.rules[r], Grounding::Rule(r), poll)? {
                 true => ControlFlow::Break(()),
                 false => ControlFlow::Continue(()),
             })
@@ -2783,11 +3003,7 @@ impl GroundProgram {
             if poll.attempt(1) {
                 return Err(Stopped);
             }
-            search(
-                &transitivity(fact[1]),
-                self.transitive_premises(fact[1]),
-                poll,
-            )?;
+            search(&transitivity(fact[1]), Grounding::Transitive(fact[1]), poll)?;
         }
         Ok(bodies)
     }
@@ -2895,9 +3111,19 @@ impl GroundProgram {
     pub fn schema_premises(&self) -> HashSet<Triple> {
         self.premises
             .iter()
-            .chain(self.bodiless_premises.values())
-            .chain(self.transitive_premises.values())
-            .chain(self.other_premises.values().flatten())
+            .map(Vec::as_slice)
+            .chain(
+                self.bodiless_premises
+                    .values()
+                    .map(|premises| &premises[..]),
+            )
+            .chain(self.transitive_premises.values().map(Vec::as_slice))
+            .chain(
+                self.other_premises
+                    .values()
+                    .flatten()
+                    .map(|premises| &premises[..]),
+            )
             .flatten()
             .copied()
             .collect()
@@ -3206,5 +3432,127 @@ mod tests {
             failed.is_empty(),
             "morsels started after the stop fired, beyond the one that saw it: {failed:#?}"
         );
+    }
+
+    /// Small morsel passes run on the caller's thread without entering the Rayon pool, while
+    /// preserving the exact stop contract and witness counts; passes at or above the driver
+    /// threshold still fan out across the pool and produce the same derived facts.
+    #[test]
+    fn small_morsel_passes_stay_on_caller_thread_and_large_passes_use_pool() {
+        use crate::witness::{self, Site};
+
+        let run_small = || {
+            let caller = std::thread::current().id();
+            let rules: Vec<Rule> = (0..4u64)
+                .map(|r| Rule {
+                    name: format!("copy-{r}"),
+                    body: vec![Atom([Term::Var(0), Term::Const(100 + r), Term::Var(1)])],
+                    guards: vec![],
+                    head: Head::Facts(vec![Atom([
+                        Term::Var(0),
+                        Term::Const(200 + r),
+                        Term::Var(1),
+                    ])]),
+                })
+                .collect();
+            let facts: Vec<Triple> = (0..4u64)
+                .flat_map(|r| (0..8u64).map(move |i| [i, 100 + r, 10_000 + i]))
+                .collect();
+            let source = Counting {
+                facts,
+                scans: AtomicUsize::new(0),
+                matches: AtomicUsize::new(0),
+            };
+            let jobs: Vec<Job<'_>> = rules
+                .iter()
+                .flat_map(|rule| Job::full(&source, rule, &Poller::never()).expect("never stopped"))
+                .collect();
+            assert_eq!(jobs.len(), 4);
+            let pool_entries = AtomicUsize::new(0);
+            let other_threads = AtomicUsize::new(0);
+            let keep = |fact: Triple, poll: &Poller<'_>| {
+                if rayon::current_thread_index().is_some() {
+                    pool_entries.fetch_add(1, Ordering::Relaxed);
+                }
+                if std::thread::current().id() != caller {
+                    other_threads.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(!source.contains(fact, poll)?)
+            };
+            let mut derived = run_jobs(&source, &jobs, &keep, NEVER).expect("never stopped");
+            derived.sort_unstable();
+            // Each copy rule r copies (i, 100 + r, 10 000 + i) to (i, 200 + r, 10 000 + i).
+            let mut copies: Vec<Triple> = (0..4u64)
+                .flat_map(|r| (0..8u64).map(move |i| [i, 200 + r, 10_000 + i]))
+                .collect();
+            copies.sort_unstable();
+            assert_eq!(derived, copies, "the small pass derives exactly the copies");
+            assert_eq!(
+                pool_entries.load(Ordering::Relaxed),
+                0,
+                "small morsel pass entered the Rayon pool"
+            );
+            assert_eq!(
+                other_threads.load(Ordering::Relaxed),
+                0,
+                "small morsel pass left the caller thread"
+            );
+
+            // Stop contract on the serial path: once a morsel sees stop, no later morsel starts.
+            for (skip, expected_started) in [(0usize, 1u64), (1usize, 2u64)] {
+                let asks = AtomicUsize::new(0);
+                let stop = || asks.fetch_add(1, Ordering::Relaxed) >= skip;
+                let start = witness::get(Site::MorselTask);
+                let stopped = run_jobs(&source, &jobs, &keep, &stop);
+                assert_eq!(stopped, Err(Stopped));
+                assert_eq!(
+                    witness::get(Site::MorselTask) - start,
+                    expected_started,
+                    "later morsels started after stop (skip={skip}) on the serial path"
+                );
+            }
+        };
+
+        let run_large = || {
+            let facts: Vec<Triple> = (0..(2 * MORSEL) as u64)
+                .map(|i| [i, 11, 1_000_000 + i])
+                .collect();
+            let source = Counting {
+                facts,
+                scans: AtomicUsize::new(0),
+                matches: AtomicUsize::new(0),
+            };
+            let rule = Rule {
+                name: "copy-large".to_owned(),
+                body: vec![Atom([Term::Var(0), Term::Const(11), Term::Var(1)])],
+                guards: vec![],
+                head: Head::Facts(vec![Atom([Term::Var(0), Term::Const(12), Term::Var(1)])]),
+            };
+            let jobs: Vec<Job<'_>> = Job::full(&source, &rule, &Poller::never())
+                .expect("never stopped")
+                .into_iter()
+                .collect();
+            let pool_entries = AtomicUsize::new(0);
+            let keep = |fact: Triple, poll: &Poller<'_>| {
+                if rayon::current_thread_index().is_some() {
+                    pool_entries.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(!source.contains(fact, poll)?)
+            };
+            let mut derived = run_jobs(&source, &jobs, &keep, NEVER).expect("never stopped");
+            derived.sort_unstable();
+            let copies: Vec<Triple> = (0..(2 * MORSEL) as u64)
+                .map(|i| [i, 12, 1_000_000 + i])
+                .collect();
+            assert_eq!(derived, copies, "the large pass derives exactly the copies");
+            assert!(
+                pool_entries.load(Ordering::Relaxed) > 0,
+                "large morsel pass did not use the Rayon pool"
+            );
+        };
+
+        // Run on fresh OS threads so the caller is guaranteed outside any Rayon pool.
+        std::thread::spawn(run_small).join().expect("small pass");
+        std::thread::spawn(run_large).join().expect("large pass");
     }
 }

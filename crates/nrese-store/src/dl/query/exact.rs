@@ -61,8 +61,14 @@ pub(super) fn decide_until(
         return unresolved(&Limit::Time.reached("the deadline passed"));
     }
     let config = &store.config().dl;
-    let Ok(base) = ontology_at(store, snapshot) else {
-        return unresolved(nrese_dl::memory::EXHAUSTED);
+    let task = store.dl_stop(Some(deadline));
+    let stop = || cancellation.is_cancelled() || task.reached();
+    let base = match ontology_at(store, snapshot, &stop) {
+        Ok(base) => base,
+        Err(nrese_exec::Stop::Cancelled) => {
+            return unresolved(&source::stopped("the revision", &task));
+        }
+        Err(_) => return unresolved(nrese_dl::memory::EXHAUSTED),
     };
     let mut scratch = nrese_dl::memory::Scratch::new(Some(memory));
     if scratch
@@ -81,8 +87,12 @@ pub(super) fn decide_until(
         if cancellation.is_cancelled() {
             return unresolved("cancelled");
         }
+        // Past the deadline the rows not yet read are unresolved; those decided stand.
         if deadline.passed() {
-            return unresolved(&Limit::Time.reached("the deadline passed"));
+            jobs.push(Err(Entailed::Unknown(
+                Limit::Time.reached("the deadline passed"),
+            )));
+            continue;
         }
         if let Some(most) = config.max_candidates
             && i >= most
@@ -104,6 +114,15 @@ pub(super) fn decide_until(
             tests.extend(built);
             start..tests.len()
         }));
+        #[cfg(test)]
+        if let Some(hook) = AFTER_ROW_READ.take() {
+            hook();
+        }
+    }
+    // Past the deadline no test runs, so none is set up; the rows decided keep their verdicts.
+    if deadline.passed() {
+        let late = Limit::Time.reached("the deadline passed");
+        return decided(untested(&jobs, &late), paths);
     }
     // The tests' own names, in a private vocabulary charged to the request (dictionary
     // lifecycle V1): ids past the snapshot's, which no premise term has.
@@ -117,21 +136,31 @@ pub(super) fn decide_until(
         })
         .collect::<Result<Vec<_>, _>>()
         .map(|ids| ids.into_iter().collect());
+    // A failed setup leaves the rows still needing tests unresolved, the others decided.
     let fresh = match fresh {
         Ok(Some(fresh)) => fresh,
         Ok(None) => {
-            return unresolved("the entailment tests' terms haven't reached this replica yet");
+            let why = "the entailment tests' terms haven't reached this replica yet";
+            return decided(untested(&jobs, why), paths);
         }
         // The request's memory refused the names: as any other refusal here.
-        Err(_) => return unresolved(nrese_dl::memory::EXHAUSTED),
+        Err(_) => return decided(untested(&jobs, nrese_dl::memory::EXHAUSTED), paths),
     };
     if cancellation.is_cancelled() {
         return unresolved("cancelled");
     }
-    if deadline.passed() {
-        return unresolved(&Limit::Time.reached("the deadline passed"));
+    // The process's memory watch too, and the deadline: the compile stops for them, and
+    // a stopped compile leaves the rows still to be tested unresolved.
+    let task = store.dl_stop(Some(deadline));
+    let stop = || cancellation.is_cancelled() || task.reached();
+    let compiled = entailment::Batch::new(&mut ontology, &tests, Some(memory), &stop);
+    if task.memory.exceeded()
+        && let Some(error) = task
+            .memory
+            .error(nrese_reasoner::delta::Interrupted::default())
+    {
+        return decided(untested(&jobs, &error.to_string()), paths);
     }
-    let compiled = entailment::Batch::new(&mut ontology, &tests, Some(memory));
     let ontology = &ontology;
     let width = workers.for_items(
         jobs.iter()
@@ -164,7 +193,7 @@ pub(super) fn decide_until(
             if deadline.passed() {
                 return Entailed::Unknown(Limit::Time.reached("the deadline passed"));
             }
-            let found = compiled.check(i, &tests[i], ontology, &fresh, &budget.remaining(deadline));
+            let found = compiled.check(i, &tests[i], ontology, &fresh, &budget, deadline);
             match found {
                 Entailed::Yes => {}
                 other => {
@@ -177,6 +206,11 @@ pub(super) fn decide_until(
         }
         answer
     });
+    decided(verdicts, paths)
+}
+
+/// The batch's `verdicts`, the first unresolved one's reason as its own.
+fn decided(verdicts: Vec<Entailed>, paths: Vec<&'static str>) -> Decided {
     let why = verdicts.iter().find_map(|v| match v {
         Entailed::Unknown(why) => Some(why.clone()),
         _ => None,
@@ -186,6 +220,24 @@ pub(super) fn decide_until(
         paths,
         why,
     }
+}
+
+/// The verdicts of `jobs` where no test can run: those decided without one kept, the rows
+/// still needing tests unresolved for `why`.
+fn untested(jobs: &[Result<std::ops::Range<usize>, Entailed>], why: &str) -> Vec<Entailed> {
+    let verdict = |job: &Result<std::ops::Range<usize>, Entailed>| match job {
+        Ok(tests) if tests.is_empty() => Entailed::Yes,
+        Ok(_) => Entailed::Unknown(why.to_owned()),
+        Err(verdict) => verdict.clone(),
+    };
+    jobs.iter().map(verdict).collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once, after [`decide_until`] has read a candidate row and before the next.
+    pub(super) static AFTER_ROW_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// A row's tests over `o`: `Err(No)` where an atom puts a reserved IRI where an individual
@@ -227,7 +279,9 @@ pub(super) fn refuted_by_labels(
     use nrese_dl::tableau::{Answer, Cancel, Label, Want};
     let config = &store.config().dl;
     let memory = &memory.optional();
-    let stop = || cancellation.is_cancelled() || deadline.passed();
+    // The process's memory watch too: a stop leaves the rows unlabelled, as any stop does.
+    let task = store.dl_stop(Some(deadline));
+    let stop = || cancellation.is_cancelled() || task.reached();
     let none = || nrese_exec::ChargedVec::new(memory.clone());
     if stop() {
         return none();
@@ -239,7 +293,7 @@ pub(super) fn refuted_by_labels(
                 && matches!(t.object, TermPattern::NamedNode(_))
         })
     });
-    let Some((shape, Ok(base))) = shape.map(|s| (s, ontology_at(store, snapshot))) else {
+    let Some((shape, Ok(base))) = shape.map(|s| (s, ontology_at(store, snapshot, &stop))) else {
         return none();
     };
     let mut scratch = nrese_dl::memory::Scratch::new(Some(memory));
@@ -282,7 +336,9 @@ pub(super) fn refuted_by_labels(
     if classes.is_empty() || stop() {
         return none();
     }
-    let Some(program) = entailment::compile(&ontology, &classes, &individuals, &mut scratch) else {
+    let Ok(program) = nrese_owl::Poll::new(&stop).and_then(|mut poll| {
+        entailment::compile(&ontology, &classes, &individuals, &mut scratch, &mut poll)
+    }) else {
         return none();
     };
     // A label's two `Vec<u32>`s hold each class once: the classes' next power of two, 4 at least.
@@ -308,9 +364,11 @@ pub(super) fn refuted_by_labels(
     if memory.refused() || refuted.resize(n, false).is_err() {
         return none();
     }
+    // A stop keeps the refutations read so far; the rows not read stay unrefuted, and are
+    // left unresolved by the tests, which don't run past it.
     for (r, atom) in atoms.iter().enumerate() {
         if r % 1024 == 0 && stop() {
-            return none();
+            break;
         }
         let Some((c, a)) = atom else { continue };
         let (Ok(ci), Ok(ai)) = (classes.binary_search(c), individuals.binary_search(a)) else {
@@ -319,9 +377,6 @@ pub(super) fn refuted_by_labels(
         if let Some(label) = &labels.individuals[ai] {
             refuted[r] = label.classes.binary_search(&(ci as u32)).is_err();
         }
-    }
-    if stop() {
-        return none();
     }
     refuted
 }

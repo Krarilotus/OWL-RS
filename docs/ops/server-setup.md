@@ -33,7 +33,10 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
 ## In a container
 
 The image is built from this repository (`docker build -t nrese .`, as in the
-[quick start](../../README.md#quick-start)). It runs as the user `nrese` (uid 10001), who must
+[quick start](../../README.md#quick-start)). Add
+`--build-arg NRESE_BUILD_REVISION=$(git rev-parse HEAD)` to name its source revision on `/version`
+(`build_revision`) and in `nrese-server --version`; an image built without it names none
+(`null`). It runs as the user `nrese` (uid 10001), who must
 own a data directory mounted from the host, and sets
 `NRESE_BIND_ADDR=0.0.0.0:8080`, `NRESE_STORE_MODE=on-disk` and
 `NRESE_DATA_DIR=/var/lib/nrese/data`, the volume. Everything else keeps the server's defaults.
@@ -67,7 +70,10 @@ There is no published binary yet: `cargo build --release -p nrese-server` builds
 console [built first](../dev/getting-started.md#build-the-user-frontend) if you want it).
 Put the binary in `/opt/nrese/bin/`, the settings in `/etc/nrese/` and the data in
 `/var/lib/nrese/data`, owned by a non-login user `nrese`. The server logs to standard output, so
-the journal has its log. `/etc/nrese/nrese.env` is as above, with `NRESE_STORE_MODE=on-disk` and
+the journal has its log. `nrese-server serve` writes its log to standard output; a program that
+runs it as a child process and takes that output through a pipe must read it for as long as the
+server runs, or the server can stop answering once the pipe is full. Output left to the parent's
+own, or sent to a file, needs no reader. `/etc/nrese/nrese.env` is as above, with `NRESE_STORE_MODE=on-disk` and
 `NRESE_DATA_DIR=/var/lib/nrese/data`, readable by `nrese` alone.
 
 ```ini
@@ -266,11 +272,12 @@ mode for them as for the server.
 | `load` | `FILE...` (format by extension); `--replace` (default: add); `--graph IRI` (triple formats; default: the default graph); `--strict` or `--quarantine` (older `--skip-errors`; default: `store.invalid_statements`) | *store*. Commits the files' statements, then, with reasoning on, derives the inferences again, and prepares the planner's statistics ([loading data](#loading-data)) | no file; a file can't be read or parsed (with `--strict`: any bad statement); the data is inconsistent under the ruleset (exit `1`, the data stays loaded, and the server starts in quarantine) |
 | `query` | `QUERY` or `--file FILE`; `--format` `json`, `xml`, `csv`, `tsv`, or for CONSTRUCT and DESCRIBE `nt`, `ttl`, `nq`, `trig`, `rdf`, `jsonld` (default JSON, N-Triples) | *store*. Answers one query over every graph, to standard output | both or neither of `QUERY` and `--file`; an unknown format; the query doesn't parse or fails |
 | `print-query` | `QUERY` or `--file FILE`; `--form paths\|values` (default `paths`); `--schema FILE` (repeatable; default: the configured store) | *store* without `--schema`. Prints the query as plain SPARQL 1.1. Changes nothing | exit `2`: it can't be written exactly, with the reasons on standard error. Exit `1`: both or neither of `QUERY` and `--file`; another `--form`; the query doesn't parse; without `--schema`, the directory is locked |
-| `convert` | `INPUT OUTPUT` (formats by extension) | Writes `OUTPUT` from `INPUT`, without a store | not two files; an unknown extension; a named graph in a format without graphs |
+| `convert` | `INPUT OUTPUT` (formats by extension) | Writes `OUTPUT` from `INPUT`, without a store | not two files; an unknown extension; a named graph in a format without graphs; a triple term in N3 ([limits](../limits.md#rdf-syntaxes)) |
 | `check-config` | | Validates the configuration and prints the main settings in effect, a `cpu:` line and `configuration is valid` ([what it prints](config-reference.md#validation)) | the configuration is invalid: it names the setting and the reason |
 | `config-schema` | | Prints the JSON Schema of the configuration file | |
+| `--version` | (alone, first) | Prints `nrese-server VERSION`, and the source revision the build was given (`NRESE_BUILD_REVISION`) after it, then exits | |
 | `backup` | `DIR` | *store*. Writes an [image](backups.md#image-backups) of the default repository's store into `DIR` | the directory is locked; `DIR` already holds a backup; writing fails |
-| `restore` | `DIR`; `--wal LOGDIR` (repeatable; default: no replay); `--until-revision N`, `--until-time T`, or both | Places the image in `DIR` in the configured data directory, then replays the log ([point-in-time restore](backups.md#point-in-time-restore)) | the data directory holds a store, or a removed store's `reasoning.state`; the image fails its manifest check; the image is newer than `N`, or the log ends before `N`; `T` comes before the image's last commit, or the image has no commit times |
+| `restore` | `DIR`; `--wal LOGDIR` (repeatable; default: no replay); `--until-revision N`, `--until-time T`, or both | Places the image in `DIR` in the configured data directory, then replays the log ([point-in-time restore](backups.md#point-in-time-restore)) | the data directory holds a store, or a removed store's `reasoning.state`, or, with `--wal`, `--until-revision` or `--until-time`, anything but `LOCK` and an empty `wal/`; the directory is locked, or holds an unfinished point-in-time restore; the image fails its manifest check; the image is newer than `N`, or the log ends before `N`; `T` comes before the image's last commit, or the image has no commit times |
 | `prune-archive` | `REVISION` | Removes the segments in `wal-archive/` whose records all come before `REVISION`. Safe while the server runs | no revision, or not a number |
 
 `query` first brings the inferred statements up to date, as a start does, and derives them again

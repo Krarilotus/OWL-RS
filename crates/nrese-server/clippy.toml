@@ -1,0 +1,14 @@
+# Repeats the four entries of the root clippy.toml (../../clippy.toml), their source: a change
+# there is made here too (Clippy reads the nearest clippy.toml alone). Then the uncharged parses.
+disallowed-methods = [
+    { path = "nrese_engine::CountedSnapshot::uncounted", reason = "a counted snapshot's reads are counted (REAS-3); only named callers read it uncounted" },
+    { path = "nrese_engine::Snapshot::with_inferred_derived_within", reason = "only the store's DL bounds derive views that keep publication (dictionary 3.0b)" },
+    { path = "nrese_engine::Engine::intern_system_vocabulary", reason = "only the DL source's system vocabulary appends without the writer slot (dictionary V1)" },
+    { path = "nrese_engine::Engine::speculative_shared", reason = "the shared speculative transaction appends a request's terms; only the RL refutation until V1b (dictionary V1)" },
+    # A request's text is parsed charged to its memory (`SparqlParser::charged`,
+    # `compat::parse_query_charged`); these are for text their caller bounds.
+    { path = "nrese_sparql_syntax::SparqlParser::new", reason = "a request's text is parsed charged to its memory: SparqlParser::charged" },
+    { path = "nrese_sparql::compat::parse_query", reason = "a request's text is parsed charged to its memory: compat::parse_query_charged" },
+    { path = "nrese_store::PreparedQuery::parse", reason = "a request's query is prepared charged to its memory: StoreService::prepare_query" },
+    { path = "nrese_store::PreparedQuery::parse_with", reason = "a request's query is prepared charged to its memory: StoreService::prepare_query" },
+]

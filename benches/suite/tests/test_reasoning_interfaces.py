@@ -21,6 +21,8 @@ from suitekit import quiet, reported, versus, workloads  # noqa: E402
 from suitekit.driver import Suite  # noqa: E402
 from suitekit.schema import Result, Writer, read  # noqa: E402
 
+READS = ("benches/",)
+
 
 def row(system, run, task, **fields):
     return Result(date="d", host="h", runtime="docker", system=system, version="-", publish="free",
@@ -41,7 +43,7 @@ class DriverKind(unittest.TestCase):
             suite = SimpleNamespace(results=results, stamp="s", date="d", host="h", say=lambda *a: None, written=[],
                                     args=SimpleNamespace(dry_run=False, runs=3), root=ROOT, publish=lambda k: "free")
             suite.writer = Writer(results / "results.csv")
-            suite.host_command = lambda command, log=None: Suite.host_command(suite, command, log)
+            suite.host_command = lambda command, log=None, **kw: Suite.host_command(suite, command, log, **kw)
             suite.emit = lambda base, **fields: Suite.emit(suite, base, **fields)
             (results / "driver/claros-l/timed").mkdir(parents=True)
             Suite.driver(suite, plan, ["souffle"])
@@ -71,7 +73,7 @@ class DriverKind(unittest.TestCase):
                                         written=[], args=SimpleNamespace(dry_run=False, runs=1), root=ROOT,
                                         publish=lambda k: "free")
                 suite.writer = Writer(results / "results.csv")
-                suite.host_command = lambda command, log=None, suite=suite: Suite.host_command(suite, command, log)
+                suite.host_command = lambda command, log=None, suite=suite, **kw: Suite.host_command(suite, command, log, **kw)
                 suite.emit = lambda base, suite=suite, **fields: Suite.emit(suite, base, **fields)
                 Suite.driver(suite, plan, ["souffle"])
             self.assertEqual(len(read(results / "results.csv")), 2)

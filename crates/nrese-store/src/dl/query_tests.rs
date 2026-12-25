@@ -1,5 +1,18 @@
+#![allow(clippy::disallowed_methods)] // the tests' own texts
+
 use super::*;
 use nrese_dl::limits::Deadline;
+use nrese_reasoner::rulesets::Ruleset;
+
+/// The check tier (`NRESE_CHECK_TIER`): `landing` (the default) or `nightly`.
+pub(crate) fn nightly() -> bool {
+    match std::env::var("NRESE_CHECK_TIER").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("landing") => false,
+        Ok("nightly") => true,
+        Ok(other) => panic!("NRESE_CHECK_TIER={other:?}: expected `landing` or `nightly`"),
+        Err(error) => panic!("NRESE_CHECK_TIER: {error}"),
+    }
+}
 
 fn lower_true_store() -> Arc<StoreService> {
     lower_true_store_with(crate::StoreConfig::in_memory(), "")
@@ -40,11 +53,12 @@ fn lower_true_ask_evaluates_once_and_delivers_that_result() {
     crate::query_executor::BOUND_EVALUATIONS.with(|n| n.set(0));
     let outcome = answer(
         &store,
-        &store.engine().snapshot(),
+        Revision::Committed(&store.engine().snapshot()),
         &prepared,
         &CancellationToken::new(),
         &nrese_exec::Envelope::unlimited(),
         DlAnswers::Exact,
+        None,
     )
     .unwrap();
     let Outcome::Answers(answers @ Answers::Boolean(true), status, detail) = outcome else {
@@ -58,6 +72,48 @@ fn lower_true_ask_evaluates_once_and_delivers_that_result() {
     assert!(String::from_utf8(out).unwrap().contains("true"));
     crate::query_executor::BOUND_EVALUATIONS
         .with(|n| assert_eq!(n.get(), 1, "upper was never evaluated"));
+}
+
+/// Beside a data value U1 invents (`C9 ⊑ ∃d.xsd:integer`, its only gap): a read of `B`, which
+/// U1's union puts `:a` in, evaluates L and U1 once each and puts `:a` to the exact engines,
+/// which refute it; a read of `C9`, which U1 adds nothing to, is streamed over L with no bound
+/// evaluated.
+#[test]
+fn beside_an_invented_value_only_a_read_with_candidates_evaluates_the_bounds() {
+    let invented = "<urn:test:C9> <http://www.w3.org/2000/01/rdf-schema#subClassOf> [ \
+        a owl:Restriction ; owl:onProperty :d ; \
+        owl:someValuesFrom <http://www.w3.org/2001/XMLSchema#integer> ] . \
+        :d a owl:DatatypeProperty . :x a :C9 .";
+    let store = lower_true_store_with(crate::StoreConfig::in_memory(), invented);
+    let run = |query: &str| {
+        let request = crate::SparqlQueryRequest::all(query);
+        let prepared = store.prepare_query(&request).unwrap();
+        crate::query_executor::BOUND_EVALUATIONS.with(|n| n.set(0));
+        let outcome = answer(
+            &store,
+            Revision::Committed(&store.engine().snapshot()),
+            &prepared,
+            &CancellationToken::new(),
+            &nrese_exec::Envelope::unlimited(),
+            DlAnswers::CertainWhereComplete,
+            None,
+        )
+        .unwrap();
+        let evaluated = crate::query_executor::BOUND_EVALUATIONS.with(|n| n.get());
+        (outcome, evaluated)
+    };
+    let (outcome, evaluated) = run("SELECT ?x { ?x a <urn:test:B> }");
+    let Outcome::Answers(_, status, detail) = outcome else {
+        panic!("the candidate :a is decided")
+    };
+    assert_eq!((detail.refuted, evaluated), (1, 2), "{:?}", detail.paths);
+    assert!(!status.complete);
+    let (outcome, evaluated) = run("SELECT ?x { ?x a <urn:test:C9> }");
+    let Outcome::Stream(status, _, _) = outcome else {
+        panic!("streamed over L")
+    };
+    assert_eq!(evaluated, 0, "no bound evaluated");
+    assert!(!status.complete);
 }
 
 #[test]
@@ -91,6 +147,7 @@ fn retained_dl_answers_honor_reporting_cancellation_before_writing() {
 #[test]
 fn cancelled_consistency_is_not_published_or_reused_by_another_request() {
     let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+    store.rematerialise(Ruleset::Owl2Rl).unwrap();
     let snapshot = store.read_snapshot(None).unwrap();
     let deadline = Deadline::after(store.config().dl.timeout);
     let view = unproved_view(&snapshot);
@@ -160,26 +217,13 @@ fn cancelled_consistency_is_not_published_or_reused_by_another_request() {
 }
 
 fn unproved_view(snapshot: &Snapshot) -> View {
-    View {
-        revision: snapshot.revision(),
-        lower: snapshot.clone(),
-        lower_facts: 0,
-        upper: None,
-        unavailable: None,
-        gap_classes: HashSet::new(),
-        gap_predicates: HashSet::new(),
-        named_gap_classes: HashSet::new(),
-        named_gap_predicates: HashSet::new(),
-        internal: HashSet::new(),
-        facts: 0,
-        proves_consistency: false,
-        rules: false,
-    }
+    View::unproved_for_test(snapshot)
 }
 
 #[test]
 fn expired_consistency_keeps_request_timeout_out_of_shared_status() {
     let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+    store.rematerialise(Ruleset::Owl2Rl).unwrap();
     let snapshot = store.read_snapshot(None).unwrap();
     let view = unproved_view(&snapshot);
     let fresh = CancellationToken::new();
@@ -243,6 +287,7 @@ fn expired_consistency_keeps_request_timeout_out_of_shared_status() {
 #[test]
 fn an_upper_bound_proof_survives_expiry_but_not_request_cancellation() {
     let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+    store.rematerialise(Ruleset::Owl2Rl).unwrap();
     let snapshot = store.read_snapshot(None).unwrap();
     let mut view = unproved_view(&snapshot);
     view.proves_consistency = true;
@@ -297,16 +342,17 @@ fn cancellation_takes_precedence_over_partial_answers_and_incompleteness() {
             mode,
         )
         .unwrap();
-        assert!(matches!(outcome, Outcome::Stream(ref status, _, _) if !status.complete));
+        assert!(matches!(outcome, Outcome::Stream((ref status, _), _, _) if !status.complete));
         token.cancel();
         assert!(matches!(
             answer(
                 &store,
-                &store.engine().snapshot(),
+                Revision::Committed(&store.engine().snapshot()),
                 &prepared,
                 &token,
                 &nrese_exec::Envelope::unlimited(),
                 mode,
+                None,
             ),
             Err(StoreError::SparqlEvaluation(
                 nrese_sparql::QueryEvaluationError::Cancelled
@@ -335,11 +381,12 @@ fn a_cancellation_while_the_element_is_posed_is_the_reads() {
         crate::service::hooks::BEFORE_STAND_IN.set(Some(Box::new(move || cancel.cancel())));
         let outcome = answer(
             &store,
-            &store.engine().snapshot(),
+            Revision::Committed(&store.engine().snapshot()),
             &prepared,
             &token,
             &nrese_exec::Envelope::unlimited(),
             mode,
+            None,
         )
         .err();
         assert!(
@@ -429,7 +476,7 @@ fn a_cold_build_keeps_the_cached_ontology_of_its_own_revision() {
         .update_str_ungated("PREFIX : <urn:test:> INSERT DATA { :b a :A . }")
         .unwrap();
     let snapshot = store.engine().snapshot();
-    drop(ontology_at(&store, &snapshot).unwrap());
+    drop(ontology_at(&store, &snapshot, &|| false).unwrap());
     let seen = cached_as_a_build_begins(&store);
     let after = super::super::bounds::report(&store);
     assert_eq!(after.revision, snapshot.revision());
@@ -442,7 +489,7 @@ fn a_cold_build_keeps_the_cached_ontology_of_its_own_revision() {
 }
 
 /// Commits `update` (with the prefixes of [`decided_then`]) through the `owl2-dl` pipeline.
-fn commit(pipeline: &crate::MutationPipeline, update: &str) {
+pub(super) fn commit(pipeline: &crate::MutationPipeline, update: &str) {
     use crate::{MutationCommand, MutationTicket, Requester, SparqlUpdateRequest};
     pipeline
         .apply(
@@ -453,7 +500,7 @@ fn commit(pipeline: &crate::MutationPipeline, update: &str) {
         .unwrap();
 }
 
-const MARK_PREFIXES: &str = "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#> \
+pub(super) const MARK_PREFIXES: &str = "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#> \
      PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
 
 /// A store under `owl2-dl` with `first` committed, `then` set to be committed once what a
@@ -481,11 +528,7 @@ fn racing(
 }
 
 /// `query` over [`racing`]`(first, then)`, run: the answer and its status.
-fn decided_then(
-    first: &str,
-    then: &'static str,
-    query: &str,
-) -> (String, nrese_sparql::Completeness) {
+fn decided_then(first: &str, then: &'static str, query: &str) -> (String, crate::Claim) {
     let (store, ran) = racing(first, then);
     let prepared = store
         .prepare_query(&crate::SparqlQueryRequest::all(format!(
@@ -647,7 +690,9 @@ fn an_ontology_read_refused_at_its_budget_leaves_the_answers_unsound() {
     crate::service::hooks::AFTER_DECIDED.set(Some(Box::new(move || {
         drop(cache.dl().query_ontology.0.lock().unwrap().take());
         // Nor the mark the control's read kept for the revision.
-        drop(cache.dl().query_ontology.1.lock().unwrap().take());
+        let snapshot = cache.engine().snapshot();
+        let basis = crate::service::PublicationBasis::of(&snapshot).expect("published basis");
+        drop(basis.omission.lock().unwrap().take());
         let rest = budget.remaining();
         budget.charge(rest).unwrap();
         held.set(rest);
@@ -682,7 +727,8 @@ thread_local! {
 }
 
 /// Data a read leaves the rules route for: OWL 2 RL has no rule for a union as a superclass.
-const OFF_ROUTE: &str = ":Pet rdfs:subClassOf [ owl:unionOf ( :Dog :Cat ) ] . :tib a :Pet . ";
+pub(super) const OFF_ROUTE: &str =
+    ":Pet rdfs:subClassOf [ owl:unionOf ( :Dog :Cat ) ] . :tib a :Pet . ";
 
 /// `ASK { :tib a :Pet }` over a store under `owl2-dl` (with `config`) with [`OFF_ROUTE`] and
 /// `data` committed, read committed and then inside a transaction adding `pending`: for each
@@ -736,6 +782,7 @@ fn marks_and_passes(
         let marks = status
             .expect("a status")
             .reasons
+            .clone()
             .into_iter()
             .filter(|r| r.text.contains(ONLY))
             .map(|r| r.text)
@@ -743,18 +790,20 @@ fn marks_and_passes(
         reads.push((marks, ONTOLOGY_PASSES.get()));
     }
     let snapshot = store.engine().snapshot();
-    let whole = read_ontology(&store, &snapshot).expect("the ontology");
+    let whole = read_ontology(&store, &snapshot, &|| false).expect("the ontology");
     (reads, by_ontology(&snapshot, whole.value()))
 }
 
 /// A read off the rules route of a store with neither an annotation-property axiom nor an
-/// equality is told no mark, committed and inside a transaction, and its mark doesn't go to
-/// the whole ontology: the store's indexes show there is neither.
+/// equality is told no mark, committed and inside a transaction. Neither read's mark goes to
+/// the whole ontology: the store's indexes and the commit's record show there is neither, and
+/// the pending change, a member of a class the base declares, keeps the record
+/// (`Bounds::keeps_record`).
 #[test]
 fn a_store_without_annotation_axioms_or_equality_is_marked_without_the_ontology() {
     let (reads, _) = marks_and_passes(
         crate::StoreConfig::in_memory(),
-        ":tib :owner :ann . :ann rdfs:label \"Ann\" .",
+        ":Pet a owl:Class . :tib :owner :ann . :ann rdfs:label \"Ann\" .",
         ":rex a :Pet .",
     );
     assert_eq!(
@@ -764,8 +813,567 @@ fn a_store_without_annotation_axioms_or_equality_is_marked_without_the_ontology(
     );
 }
 
-/// With the consistency check off, a commit reads no ontology, so its revision has no
-/// record of what the reader left out. Committed reads at that revision (a plan, EXPLAIN,
+/// Spec (a pending read takes its base's record of what the reader left out only where its
+/// changes keep it, by the tests their commit applies, `Bounds::keeps_record`): a change that
+/// names a reserved name, changes the schema, says something about the ontology's node, or
+/// gives a property an axiom names a second kind (a literal on an object property) may change
+/// what the reader reads. Its pending read passes once over its own ontology and is told what
+/// that tells: the reserved name and the second kind a mark, the schema and the header
+/// statement none. A data-only change over a base whose premise has a break is told the
+/// base's break, from the base's record, without the ontology.
+#[test]
+fn a_pending_read_takes_its_bases_record_only_where_its_changes_keep_it() {
+    let owner = ":tib :owner :ann . ";
+    // (the case, the base past the route's own data, the pending change, a word of the
+    // pending read's one mark (`None`: no mark), its passes over the whole ontology)
+    let cases = [
+        (
+            "a reserved name",
+            String::new(),
+            ":rex :owner rdfs:Resource .",
+            Some("were left out"),
+            1,
+        ),
+        (
+            "a schema change",
+            String::new(),
+            ":Dog rdfs:subClassOf :Pet .",
+            None,
+            1,
+        ),
+        (
+            "a header statement",
+            ":onto a owl:Ontology . ".to_owned(),
+            ":onto :owner :ann .",
+            None,
+            1,
+        ),
+        (
+            "a second kind",
+            ":owner rdfs:domain :Pet . ".to_owned(),
+            ":rex :owner \"Rex\" .",
+            Some("two kinds"),
+            1,
+        ),
+        (
+            "a base with a break",
+            ":ann :owner rdfs:Resource . ".to_owned(),
+            ":rex a :Pet .",
+            Some("were left out"),
+            0,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, base, change, word, passes) in cases {
+        let data = format!("{owner}{base}");
+        let (reads, _) = marks_and_passes(crate::StoreConfig::in_memory(), &data, change);
+        let (marks, made) = &reads[1];
+        let told = match word {
+            None => marks.is_empty(),
+            Some(word) => marks.len() == 1 && marks[0].contains(word),
+        };
+        if !told || *made != passes {
+            wrong.push(format!("{case}: (marks, passes) {:?}", reads[1]));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (*Mapping to RDF* Table 17: a reification annotates its main triple, which the graph
+/// states; the reader reports one whose main triple is absent, `Diagnostic::Malformed`):
+/// deleting a triple that a surviving `owl:Axiom` names as its main triple leaves that node
+/// annotating nothing, so the base's record no longer holds. On the rules route and off it, a
+/// read inside a transaction that deletes it, and a committed read after a commit that does,
+/// are each told the mark a fresh read of that data gives: a part left out.
+#[test]
+fn a_deleted_triple_a_surviving_reification_names_is_told_as_a_fresh_read_tells_it() {
+    use crate::{SparqlUpdateRequest, StatementOp, StatementsRequest};
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    let reified = ":tib :owner :ann . [ a owl:Axiom ; owl:annotatedSource :tib ; \
+                   owl:annotatedProperty :owner ; owl:annotatedTarget :ann ; \
+                   rdfs:comment \"since 2020\" ] . ";
+    let delete = "DELETE DATA { :tib :owner :ann . }";
+    let left_out = |marks: &[String]| marks.len() == 1 && marks[0].contains("were left out");
+    let mut wrong = Vec::new();
+    for (route, base) in [
+        ("off the route", OFF_ROUTE),
+        ("on the route", ":tib a :Pet . "),
+    ] {
+        let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+        let pipeline = crate::MutationPipeline::new(
+            Arc::clone(&store),
+            Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+                ReasoningMode::Owl2Dl,
+            ))),
+        );
+        commit(&pipeline, &format!("INSERT DATA {{ {base}{reified} }}"));
+        let ask = format!("{MARK_PREFIXES}ASK {{ :tib a :Pet }}");
+        let prepared = || {
+            let request = crate::SparqlQueryRequest::all(ask.clone());
+            store.prepare_query(&request).unwrap()
+        };
+        let marks = |status: Option<crate::Claim>| -> Vec<String> {
+            let reasons = status.expect("a status").reasons.clone().into_iter();
+            reasons
+                .filter(|r| r.text.contains(ONLY))
+                .map(|r| r.text)
+                .collect()
+        };
+        // Inside a transaction that deletes it.
+        let (mut status, cancel) = (None, CancellationToken::new());
+        let update = SparqlUpdateRequest::new(format!("{MARK_PREFIXES}{delete}"));
+        let ops = StatementsRequest::new(vec![StatementOp::Update(update)]);
+        let out = Vec::<u8>::new();
+        let read = store.run_query_pending_reporting(&ops, &prepared(), &cancel, out, |s, _| {
+            status = s;
+            None
+        });
+        read.unwrap();
+        let pending = marks(status);
+        // After a commit that deletes it.
+        commit(&pipeline, delete);
+        let mut status = None;
+        let out = Vec::<u8>::new();
+        let read = store.run_query_reporting(&prepared(), &cancel, out, |s, _| {
+            status = s;
+            None
+        });
+        read.unwrap();
+        let committed = marks(status);
+        // A fresh read of that data.
+        let snapshot = store.engine().snapshot();
+        let whole = read_ontology(&store, &snapshot, &|| false).expect("the ontology");
+        let fresh = by_ontology(&snapshot, whole.value());
+        if !fresh.as_ref().is_some_and(|f| f.contains("were left out")) {
+            wrong.push(format!("{route}: setup: a fresh read tells {fresh:?}"));
+        }
+        if !left_out(&pending) {
+            wrong.push(format!("{route}: inside the transaction: {pending:?}"));
+        }
+        if !left_out(&committed) {
+            wrong.push(format!("{route}: after the commit: {committed:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (*Mapping to RDF* Table 17, as above): a triple that a surviving `owl:Axiom` names,
+/// deleted by one commit and inserted again by the next, gives the node its main triple back.
+/// A committed read after the deletion is told the part left out, and after the insert what a
+/// fresh read of that data tells: nothing. The property is declared an object property, so
+/// the insert only asserts something over U1's signature, and the consistency check is off,
+/// so no check reads the data again. Starting off the rules route and on it: the deletion
+/// leaves a part out, so the insert's commit starts off the route either way.
+#[test]
+fn a_reinserted_triple_a_surviving_reification_names_is_told_as_a_fresh_read_tells_it() {
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    let reified = ":owner a owl:ObjectProperty . :tib :owner :ann . [ a owl:Axiom ; \
+                   owl:annotatedSource :tib ; owl:annotatedProperty :owner ; \
+                   owl:annotatedTarget :ann ; rdfs:comment \"since 2020\" ] . ";
+    let mut wrong = Vec::new();
+    for (route, base) in [
+        ("off the route", OFF_ROUTE),
+        ("on the route", ":tib a :Pet . "),
+    ] {
+        let config = crate::StoreConfig {
+            dl: crate::DlConfig {
+                consistency: crate::DlConsistency::Off,
+                ..crate::DlConfig::default()
+            },
+            ..crate::StoreConfig::in_memory()
+        };
+        let store = Arc::new(StoreService::new(config).unwrap());
+        let pipeline = crate::MutationPipeline::new(
+            Arc::clone(&store),
+            Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+                ReasoningMode::Owl2Dl,
+            ))),
+        );
+        commit(&pipeline, &format!("INSERT DATA {{ {base}{reified} }}"));
+        let marks = || -> Vec<String> {
+            let request =
+                crate::SparqlQueryRequest::all(format!("{MARK_PREFIXES}ASK {{ :tib a :Pet }}"));
+            let prepared = store.prepare_query(&request).unwrap();
+            let (mut status, out) = (None, Vec::<u8>::new());
+            let read =
+                store.run_query_reporting(&prepared, &CancellationToken::new(), out, |s, _| {
+                    status = s;
+                    None
+                });
+            read.unwrap();
+            let reasons = status.expect("a status").reasons.clone().into_iter();
+            reasons
+                .filter(|r| r.text.contains(ONLY))
+                .map(|r| r.text)
+                .collect()
+        };
+        commit(&pipeline, "DELETE DATA { :tib :owner :ann . }");
+        let deleted = marks();
+        if !(deleted.len() == 1 && deleted[0].contains("were left out")) {
+            wrong.push(format!("{route}: setup: after the deletion: {deleted:?}"));
+        }
+        commit(&pipeline, "INSERT DATA { :tib :owner :ann . }");
+        let snapshot = store.engine().snapshot();
+        let whole = read_ontology(&store, &snapshot, &|| false).expect("the ontology");
+        let fresh = by_ontology(&snapshot, whole.value());
+        let inserted = marks();
+        if fresh.is_some() {
+            wrong.push(format!(
+                "{route}: setup: a fresh read after the insert tells {fresh:?}"
+            ));
+        }
+        if !inserted.is_empty() {
+            wrong.push(format!("{route}: after the insert: {inserted:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A store under `owl2-dl` with `base` committed and the consistency check off, so no check
+/// reads the data again: a commit's record is the one it carries over or reads.
+fn unchecked(base: &str) -> (Arc<StoreService>, crate::MutationPipeline) {
+    let dl = crate::DlConfig {
+        consistency: crate::DlConsistency::Off,
+        ..crate::DlConfig::default()
+    };
+    opened(
+        crate::StoreConfig {
+            dl,
+            ..crate::StoreConfig::in_memory()
+        },
+        base,
+    )
+}
+
+/// A store of `config` under `owl2-dl` with `base` committed.
+fn opened(config: crate::StoreConfig, base: &str) -> (Arc<StoreService>, crate::MutationPipeline) {
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    let store = Arc::new(StoreService::new(config).unwrap());
+    let pipeline = crate::MutationPipeline::new(
+        Arc::clone(&store),
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Dl,
+        ))),
+    );
+    commit(&pipeline, &format!("INSERT DATA {{ {base} }}"));
+    (store, pipeline)
+}
+
+/// Spec (the reader types an undeclared property by its uses, every statement of it counted:
+/// `nrese_owl::mapping::use_kind`): `:p` has an IRI
+/// value and, on the ontology's node, a literal one, so it is an object property (and, by the
+/// header statement, an annotation property: a name of two kinds), whose range is a class's
+/// complement. Deleting the IRI value leaves it a data property by the literal, whose range
+/// is then no data range, which the reader leaves out. With no consistency check reading the
+/// data again, the commit's record is what a fresh read of that data tells: the part left
+/// out. (A read inside the deleting transaction is told its base's record, which names the
+/// two kinds: a pending read takes a base's record that tells something whatever its
+/// changes, `reads_differently`.)
+#[test]
+fn a_deleted_value_that_typed_an_undeclared_property_is_told_as_a_fresh_read_tells_it() {
+    let (store, pipeline) = unchecked(&format!(
+        "{OFF_ROUTE}:p rdfs:range [ owl:complementOf :C ] . :s :p :o . \
+         :ont a owl:Ontology ; :p \"v\" . "
+    ));
+    let route = store.dl_bounds().last;
+    commit(&pipeline, "DELETE DATA { :s :p :o . }");
+    let (record, fresh) = record_and_fresh(&store);
+    assert!(
+        fresh.as_ref().is_some_and(|f| f.contains("were left out")),
+        "setup: a fresh read tells {fresh:?}"
+    );
+    assert_eq!(
+        first_named(&record),
+        first_named(&fresh),
+        "from {route}: the commit's record, and a fresh read"
+    );
+}
+
+/// The record of what the reader left out that the latest commit published, which it must
+/// have published, and what a fresh read of the data it left tells ([`by_ontology`]).
+fn record_and_fresh(store: &StoreService) -> (Option<String>, Option<String>) {
+    let snapshot = store.engine().snapshot();
+    let record = (store.dl().status())
+        .filter(|s| s.revision == snapshot.revision())
+        .and_then(|s| s.left_out);
+    let Some(record) = record else {
+        panic!("the commit published no record of what the reader left out");
+    };
+    let whole = read_ontology(store, &snapshot, &|| false).expect("the ontology");
+    (record, by_ontology(&snapshot, whole.value()))
+}
+
+/// Spec (the reader types an undeclared property by its uses, as above): `:p` is the inverse
+/// of `:q`, so U1 knows it as an object property, and its one value, on the ontology's node,
+/// is a literal, so the reader reads it as a data property, whose range, a class's
+/// complement, is no data range. Inserting an IRI value makes it an object property, whose
+/// range that is. With no consistency check reading the data again, the commit's record is
+/// what a fresh read of that data tells: how many parts, and of which kind (left out, or read
+/// otherwise by the rules); which part it names first follows the read's order, so it isn't
+/// compared.
+#[test]
+fn an_inserted_value_that_retypes_an_undeclared_property_is_told_as_a_fresh_read_tells_it() {
+    let (store, pipeline) = unchecked(&format!(
+        "{OFF_ROUTE}:p owl:inverseOf :q ; rdfs:range [ owl:complementOf :C ] . \
+         :ont a owl:Ontology ; :p \"v\" . "
+    ));
+    let route = store.dl_bounds().last;
+    commit(&pipeline, "INSERT DATA { :s :p :o . }");
+    let (record, fresh) = record_and_fresh(&store);
+    let parts = |reason: &Option<String>| {
+        let reason = reason.as_deref().unwrap_or("");
+        let head = reason.split("; first: ").next().unwrap_or("");
+        head.split(", whose statements")
+            .next()
+            .unwrap_or("")
+            .to_owned()
+    };
+    assert_eq!(
+        parts(&record),
+        parts(&fresh),
+        "from {route}: the commit's record {record:?}, and a fresh read {fresh:?}"
+    );
+}
+
+/// Spec (*Mapping to RDF* Table 17: `owl:annotatedSource` is a reification's role, which the
+/// reader reads only as one; a statement of it between two names is no OWL 2 DL, and is left
+/// out): a store whose restriction on `owl:annotatedSource` the reader leaves out (a reserved
+/// name), then a commit of `:x owl:annotatedSource :y`, with no consistency check reading the
+/// data again. The commit's record is what a fresh read of that data tells: the parts it
+/// leaves out, the new statement among them (which part it names first follows the read's
+/// order, so it isn't compared).
+#[test]
+fn a_statement_of_a_reification_role_is_told_as_a_fresh_read_tells_it() {
+    let (store, pipeline) = unchecked(&format!(
+        "{OFF_ROUTE}:Pet rdfs:subClassOf [ a owl:Restriction ; \
+         owl:onProperty owl:annotatedSource ; owl:someValuesFrom :Dog ] . "
+    ));
+    let route = store.dl_bounds().last;
+    commit(&pipeline, "INSERT DATA { :x owl:annotatedSource :y . }");
+    let (record, fresh) = record_and_fresh(&store);
+    assert!(
+        fresh.as_ref().is_some_and(|f| f.contains("were left out")),
+        "setup: a fresh read tells {fresh:?}"
+    );
+    assert_eq!(
+        first_named(&record),
+        first_named(&fresh),
+        "from {route}: the commit's record, and a fresh read"
+    );
+}
+
+/// Spec (a read inside a transaction takes its base's clean record only where its commit
+/// would carry the record over and every change is on the short list whose effect on the
+/// reader the base's declarations fix, `bounds::listed`): each change found so far to alter
+/// what the reader reports while a carry-over took it is refused (a reified main triple
+/// deleted and inserted again, a retyping deletion and insertion, a statement of a
+/// reification's role, an annotation on the rules route), and so are the list's edges (a
+/// property declared a class too, by the reader's `rdfs:Class`; `owl:Thing` and
+/// `sh:NodeShape` as a subject); the list's own changes, a member of a declared class (one
+/// declared a class twice over too) and a value of a declared object and of a declared data
+/// property, inserted and deleted, take the base's clean record, and are told what their own
+/// ontology tells.
+#[test]
+fn a_pending_read_takes_its_bases_record_only_for_changes_on_the_list() {
+    use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
+    let iri = |t: &str| {
+        let (ns, local) = match t.split_once(':') {
+            Some(("", local)) => ("urn:test:", local),
+            Some(("rdfs", local)) => ("http://www.w3.org/2000/01/rdf-schema#", local),
+            Some(("owl", local)) => ("http://www.w3.org/2002/07/owl#", local),
+            Some(("sh", local)) => ("http://www.w3.org/ns/shacl#", local),
+            _ => ("http://www.w3.org/1999/02/22-rdf-syntax-ns#", "type"),
+        };
+        NamedNode::new_unchecked(format!("{ns}{local}"))
+    };
+    let quad = |[s, p, o]: [&str; 3]| {
+        let o: Term = match o.strip_prefix('"') {
+            Some(value) => Literal::new_simple_literal(value.trim_end_matches('"')).into(),
+            None => iri(o).into(),
+        };
+        Quad::new(iri(s), iri(p), o, GraphName::DefaultGraph)
+    };
+    let declared = format!(
+        "{OFF_ROUTE}:Pet a owl:Class . :owns a owl:ObjectProperty . \
+         :age a owl:DatatypeProperty . :tib :owns :ann ; :age \"3\" . "
+    );
+    let axiom = "[ a owl:Axiom ; owl:annotatedSource :tib ; owl:annotatedProperty :owner ; \
+                 owl:annotatedTarget :ann ; rdfs:comment \"since 2020\" ] . ";
+    let typed = ":p rdfs:range [ owl:complementOf :C ] . :ont a owl:Ontology ; :p \"v\" . ";
+    let rules = ":Pet a owl:Class . :tib a :Pet ; rdfs:label \"tib\" ; owl:versionInfo \"1\" . ";
+    // (the case, the base, inserted, deleted, whether it takes the record)
+    type Change = &'static [[&'static str; 3]];
+    let cases: [(&str, String, Change, Change, bool); 15] = [
+        (
+            "a member",
+            declared.clone(),
+            &[[":rex", "a", ":Pet"]],
+            &[],
+            true,
+        ),
+        (
+            "an object value",
+            declared.clone(),
+            &[[":rex", ":owns", ":bone"]],
+            &[],
+            true,
+        ),
+        (
+            "a data value",
+            declared.clone(),
+            &[[":rex", ":age", "\"2\""]],
+            &[],
+            true,
+        ),
+        (
+            "the three deleted",
+            declared.clone(),
+            &[],
+            &[
+                [":tib", "a", ":Pet"],
+                [":tib", ":owns", ":ann"],
+                [":tib", ":age", "\"3\""],
+            ],
+            true,
+        ),
+        (
+            "a reified main triple deleted",
+            format!("{OFF_ROUTE}:owner a owl:ObjectProperty . :tib :owner :ann . {axiom}"),
+            &[],
+            &[[":tib", ":owner", ":ann"]],
+            false,
+        ),
+        (
+            "a reified main triple inserted again",
+            format!("{OFF_ROUTE}:owner a owl:ObjectProperty . {axiom}"),
+            &[[":tib", ":owner", ":ann"]],
+            &[],
+            false,
+        ),
+        (
+            "a retyping deletion",
+            format!("{OFF_ROUTE}{typed}:s :p :o . "),
+            &[],
+            &[[":s", ":p", ":o"]],
+            false,
+        ),
+        (
+            "a statement of a reification's role",
+            format!(
+                "{OFF_ROUTE}:Pet rdfs:subClassOf [ a owl:Restriction ; \
+                 owl:onProperty owl:annotatedSource ; owl:someValuesFrom :Dog ] . "
+            ),
+            &[[":x", "owl:annotatedSource", ":y"]],
+            &[],
+            false,
+        ),
+        (
+            "a retyping insertion",
+            format!("{OFF_ROUTE}:p owl:inverseOf :q . {typed}"),
+            &[[":s", ":p", ":o"]],
+            &[],
+            false,
+        ),
+        (
+            "a label on the rules route",
+            rules.to_owned(),
+            &[[":rex", "rdfs:label", "\"rex\""]],
+            &[],
+            false,
+        ),
+        (
+            "a version on the rules route",
+            rules.to_owned(),
+            &[[":tib", "owl:versionInfo", "\"2\""]],
+            &[],
+            false,
+        ),
+        (
+            "a value of a property declared a class too",
+            ":knows a owl:ObjectProperty , rdfs:Class . :tib :knows :ann . ".to_owned(),
+            &[[":rex", ":knows", ":bone"]],
+            &[],
+            false,
+        ),
+        (
+            "a value about owl:Thing",
+            declared.clone(),
+            &[["owl:Thing", ":owns", ":bone"]],
+            &[],
+            false,
+        ),
+        (
+            "a value about sh:NodeShape",
+            declared.clone(),
+            &[["sh:NodeShape", ":owns", ":bone"]],
+            &[],
+            false,
+        ),
+        (
+            "a member of a class declared twice, as one kind",
+            format!("{declared}:Pet a rdfs:Class . "),
+            &[[":rex", "a", ":Pet"]],
+            &[],
+            true,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, base, inserted, deleted, takes) in cases {
+        let (store, _pipeline) = opened(crate::StoreConfig::in_memory(), &base);
+        let route = store.dl_bounds().last;
+        if case.ends_with("on the rules route") && route != "rules" {
+            wrong.push(format!(
+                "{case}: setup: the base is off the rules route ({route})"
+            ));
+        }
+        let snapshot = store.engine().snapshot();
+        let mut tx = store
+            .engine()
+            .speculative(Arc::new(nrese_exec::Budget::unlimited()));
+        for &change in inserted {
+            tx.try_insert(quad(change).as_ref()).unwrap();
+        }
+        for &change in deleted {
+            tx.remove(quad(change).as_ref()).unwrap();
+        }
+        let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
+        if keeps_record != takes {
+            wrong.push(format!(
+                "{case} (from {route}): takes the record: {keeps_record}"
+            ));
+        }
+        if !takes {
+            continue;
+        }
+        // The record is taken, and clean, and tells what its own ontology tells.
+        let pending = tx.pending_snapshot().unwrap();
+        let record = (store.dl().status())
+            .filter(|s| s.revision == snapshot.revision())
+            .and_then(|s| s.left_out);
+        if record != Some(None) || by_index(&pending) != Some(None) {
+            wrong.push(format!(
+                "{case}: setup: the record {record:?} isn't taken alone"
+            ));
+        }
+        let at = |keeps_record| Revision::Pending {
+            base: &snapshot,
+            snapshot: &pending,
+            deletes: !deleted.is_empty(),
+            keeps_record,
+        };
+        let (told, own) = (
+            reads_differently(&store, at(true)),
+            reads_differently(&store, at(false)),
+        );
+        if told != own {
+            wrong.push(format!("{case}: told {told:?}, its own ontology {own:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A revision with no record of what the reader left out (as a reopened store has none; a
+/// commit after a delta takes its base's). Committed reads at that revision (a plan, EXPLAIN,
 /// the inferred statements alone), one after another, are each told the same mark, the
 /// reader's, and their marks pass over the whole ontology at most once between them, not
 /// once per read. (Two that miss at once may each pass; both publish the same mark.)
@@ -798,6 +1406,7 @@ fn committed_reads_without_a_record_pass_over_the_ontology_at_most_once() {
         );
         commit(&pipeline, &format!("INSERT DATA {{ {OFF_ROUTE}{data} }}"));
         commit(&pipeline, "INSERT DATA { :rex a :Pet . }");
+        *store.dl().status.lock().unwrap() = None;
         let snapshot = store.engine().snapshot();
         let reads: Vec<(bool, usize)> = (0..3)
             .map(|_| {
@@ -812,6 +1421,88 @@ fn committed_reads_without_a_record_pass_over_the_ontology_at_most_once() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Off the route, `:p` has a domain and is given a literal and an IRI: a name of two kinds,
+/// which breaks the premise of the rules' closure. With no record of the revision (as a
+/// reopened store has none), the consistency check a read runs records what the premise
+/// tells, never "nothing left out", and a committed read is told it.
+#[test]
+fn a_consistency_check_records_what_the_premise_tells() {
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    let dir = tempfile::tempdir().expect("store directory");
+    let config = crate::StoreConfig::on_disk(dir.path());
+    let store = Arc::new(StoreService::new(config.clone()).unwrap());
+    let pipeline = crate::MutationPipeline::new(
+        Arc::clone(&store),
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Dl,
+        ))),
+    );
+    let two_kinds = ":C a owl:Class . :p rdfs:domain :C . :a :p \"x\" . :b :p :c .";
+    commit(
+        &pipeline,
+        &format!("INSERT DATA {{ {OFF_ROUTE}{two_kinds} }}"),
+    );
+    drop(pipeline);
+    drop(store);
+    let store = StoreService::new(config).expect("reopen store");
+    store.use_dl(true, false);
+    let snapshot = store.engine().snapshot();
+    assert!(crate::service::PublicationBasis::dl_status(&snapshot).is_none());
+    let _ = consistency_at(
+        &store,
+        &snapshot,
+        &unproved_view(&snapshot),
+        &CancellationToken::new(),
+        Deadline::after(store.config().dl.timeout),
+        &nrese_exec::Envelope::unlimited(),
+    );
+    let recorded = crate::service::PublicationBasis::dl_status(&snapshot)
+        .expect("a record")
+        .left_out;
+    assert!(
+        matches!(&recorded, Some(Some(why)) if why.contains("two kinds")),
+        "the record names the two kinds: {recorded:?}"
+    );
+    let told = reads_differently(&store, Revision::Committed(&snapshot));
+    assert!(told.is_some(), "a committed read is told it");
+}
+
+/// A read reports omissions from the ontology of its pinned publication.
+#[test]
+fn an_omission_record_follows_the_publication_that_read_it() {
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+    let pipeline = crate::MutationPipeline::new(
+        Arc::clone(&store),
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Dl,
+        ))),
+    );
+    commit(&pipeline, &format!("INSERT DATA {{ {OFF_ROUTE} }}"));
+    let clean = store.engine().snapshot();
+    commit(
+        &pipeline,
+        "INSERT DATA {
+        :C a owl:Class . :p rdfs:domain :C . :a :p \"x\" . :b :p :c .
+    }",
+    );
+    let omitted = store.engine().snapshot();
+    commit(&pipeline, "DELETE DATA { :a :p \"x\" . }");
+    let repaired = store.engine().snapshot();
+    ONTOLOGY_PASSES.set(0);
+    assert!(reads_differently(&store, Revision::Committed(&clean)).is_none());
+    assert!(
+        reads_differently(&store, Revision::Committed(&omitted))
+            .is_some_and(|why| why.contains("two kinds"))
+    );
+    assert!(reads_differently(&store, Revision::Committed(&repaired)).is_none());
+    assert_eq!(
+        ONTOLOGY_PASSES.get(),
+        0,
+        "the publications carry their own records"
+    );
 }
 
 const PREF_LABEL: &str = "<http://www.w3.org/2004/02/skos/core#prefLabel>";
@@ -922,15 +1613,22 @@ impl Draw {
 }
 
 /// A reason without the part left out it names first (`left_out`): the commit's read and a
-/// later one may meet the parts in another order.
+/// later one may meet the parts in another order. Of the part read otherwise, its kind stays
+/// and its name goes (`Diagnostic::describe`'s "<kind>: <name>", a name may hold ": "): the
+/// commit's record names it, a fresh read writes `_`.
 fn first_named(reason: &Option<String>) -> Option<String> {
     let reason = reason.as_ref()?;
-    Some(
-        match (reason.find("; first: "), reason.find(", whose statements")) {
-            (Some(a), Some(b)) if a < b => format!("{}{}", &reason[..a], &reason[b..]),
-            _ => reason.clone(),
-        },
-    )
+    let first = reason.find("; first: ");
+    let tail = reason.rfind(&format!(": {ONLY}"));
+    Some(match (first, reason.find(", whose statements"), tail) {
+        (Some(a), Some(b), _) if a < b => format!("{}{}", &reason[..a], &reason[b..]),
+        (Some(a), _, Some(b)) if a < b => {
+            let kind = a + "; first: ".len();
+            let end = reason[kind..b].find(": ").map_or(b, |k| kind + k);
+            format!("{}{}", &reason[..end], &reason[b..])
+        }
+        _ => reason.clone(),
+    })
 }
 
 /// What the store's indexes decide of the mark is what the whole ontology decides. Random
@@ -1046,7 +1744,7 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(0);
     let mut r = Draw(fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x6d61_726b);
-    let (mut wrong, mut refused) = (Vec::new(), 0);
+    let (mut wrong, mut refused, mut keeping) = (Vec::new(), 0, 0);
     // By the indexes: a reason, none, the ontology's to decide; by the whole ontology: an
     // annotation reason, a part left out, a punning one.
     let (mut by_indexes, mut found) = ([0usize; 3], [0usize; 3]);
@@ -1102,9 +1800,17 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
             })
             .collect();
         let pending = tx.pending_snapshot().unwrap();
+        let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
+        keeping += usize::from(keeps_record);
+        let at = Revision::Pending {
+            base: &snapshot,
+            snapshot: &pending,
+            deletes: true,
+            keeps_record,
+        };
         let reads = [
             ("committed", Revision::Committed(&snapshot), &snapshot),
-            ("pending", Revision::Pending(&pending, true), &pending),
+            ("pending", at, &pending),
         ];
         // What the commit recorded left out; a committed read checks it against the whole.
         let record = store
@@ -1113,7 +1819,7 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
             .filter(|s| s.revision == snapshot.revision())
             .and_then(|s| s.left_out);
         for (of, at, read) in reads {
-            let Ok(whole) = read_ontology(&store, read) else {
+            let Ok(whole) = read_ontology(&store, read, &|| false) else {
                 refused += 1;
                 continue;
             };
@@ -1123,11 +1829,12 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
                 // Pending: the base's record, where it has one.
                 ("pending", Some(Some(why))) => Some(why.clone()),
                 ("committed", Some(_)) => full.clone(),
-                // The limit: a part left out that no record tells (a pending addition, a
-                // revision the store didn't check) comes after the indexes' decision.
-                _ if left => match (by_index(read), &record) {
-                    (Some(Some(why)), _) => Some(why),
-                    (Some(None), Some(None)) => None,
+                // The limit: a part left out that no record tells (a revision the store
+                // didn't check) comes after the indexes' decision. A pending read takes a
+                // clean record from its base only where its changes keep it: the mark is then
+                // still the whole pending ontology's.
+                _ if left => match by_index(read) {
+                    Some(Some(why)) => Some(why),
                     _ => full.clone(),
                 },
                 _ => full.clone(),
@@ -1139,9 +1846,12 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
                 None => 2,
             }] += 1;
             // The indexes decide annotation-property axioms and punning, which the whole
-            // ontology tells after what it left out.
+            // ontology tells after what it left out and what the rules read otherwise (a name
+            // of two kinds, a structure no axiom uses): the indexes never see those, and
+            // decide only beside a record that tells them.
             let mut kept = nrese_owl::Ontology::clone(whole.value());
-            kept.diagnostics.retain(|d| !d.leaves_out());
+            kept.diagnostics
+                .retain(|d| !d.leaves_out() && !d.reads_otherwise());
             let past = by_ontology(read, &kept);
             if let Some(reason) = &past {
                 past_found[usize::from(!reason.contains("annotation-property axioms"))] += 1;
@@ -1174,9 +1884,10 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
         }
     }
     eprintln!(
-        "NRESE_FUZZ_SEED={fuzz}: {CASES} stores, {refused} refused; by the indexes: {} \
-         reasons, {} none, {} to the ontology; by the whole ontology: {} annotation, {} \
-         left-out and {} punning reasons; past what it left out: {} annotation and {} punning",
+        "NRESE_FUZZ_SEED={fuzz}: {CASES} stores, {refused} refused, {keeping} transactions that \
+         keep their base's record; by the indexes: {} reasons, {} none, {} to the ontology; by \
+         the whole ontology: {} annotation, {} left-out and {} punning reasons; past what it \
+         left out: {} annotation and {} punning",
         by_indexes[0],
         by_indexes[1],
         by_indexes[2],
@@ -1190,6 +1901,170 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
     assert!(
         refused * 4 < CASES,
         "{refused} of {CASES} stores or reads refused"
+    );
+}
+
+/// Spec (a pending read takes its base's record of what the reader left out only where its
+/// changes keep it, as their commit would: `Bounds::keeps_record`): on random stores off the
+/// rules route over a small vocabulary (declared classes, an object property with a domain, a
+/// data property, an undeclared property with a range), and random transactions of
+/// statements about its individuals that may add or delete (a class membership, a name of the
+/// vocabulary as an individual, a property's value of either kind, an equality), the mark a
+/// pending read is told is the mark it is told where it takes no record and reads its own
+/// ontology. Each store also has `:a :p :b`, sometimes with a reification of it, and besides a
+/// random transaction three fixed ones: one adding `:c a :A`, one deleting `:a :p :b`, one
+/// adding `:b owl:sameAs :c`; the first store has nothing random, so each seed has a record
+/// taken over by an insert and by a delete (an equality is off the list `bounds::listed`
+/// takes). `NRESE_FUZZ_SEED` (default 0) varies them; each run prints, per kind of
+/// transaction, how many kept the record and how many of those the base's clean record
+/// answered, and how many deletions a reification kept from it.
+#[test]
+fn a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
+    use crate::{MutationCommand, MutationTicket, Requester, SparqlUpdateRequest};
+    use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    const CASES: usize = 40;
+    let ex = |local: &str| NamedNode::new_unchecked(format!("urn:test:{local}"));
+    let schema = ":A a owl:Class . :B a owl:Class . :p a owl:ObjectProperty ; rdfs:domain :A . \
+                  :d a owl:DatatypeProperty . :q rdfs:range :B . ";
+    let individuals: Vec<NamedNode> = ["a", "b", "c", "tib"].map(ex).into();
+    // Classes, and names of the vocabulary as an individual's class or its equal.
+    let types: Vec<NamedNode> = ["A", "B", "Pet", "Dog", "p"].map(ex).into();
+    let properties: Vec<NamedNode> = ["p", "d", "q", "owner"].map(ex).into();
+    let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+    let rdf_type = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    // `equal`: whether an equality may be drawn (the base has none: U1 then has no classes).
+    let statement = |r: &mut Draw, equal: bool| {
+        let s = r.pick(&individuals);
+        let (p, o): (NamedNode, Term) = match r.below(if equal { 5 } else { 4 }) {
+            0 => (rdf_type.clone(), r.pick(&types).into()),
+            1 => (r.pick(&properties), r.pick(&individuals).into()),
+            2 => (r.pick(&properties), Literal::new_simple_literal("v").into()),
+            3 => (r.pick(&properties), r.pick(&types).into()),
+            _ => (same_as.clone(), r.pick(&individuals).into()),
+        };
+        Quad::new(s, p, o, GraphName::DefaultGraph)
+    };
+    let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0);
+    let mut r = Draw(fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x6b65_6570);
+    // `:a :p :b`, which every store has and the fixed deletion removes, and its reification.
+    let anchor = Quad::new(ex("a"), ex("p"), ex("b"), GraphName::DefaultGraph);
+    let reification = "[ a owl:Axiom ; owl:annotatedSource :a ; owl:annotatedProperty :p ; \
+                       owl:annotatedTarget :b ; rdfs:comment \"r\" ] . ";
+    let member = Quad::new(ex("c"), rdf_type.clone(), ex("A"), GraphName::DefaultGraph);
+    let equal = Quad::new(ex("b"), same_as.clone(), ex("c"), GraphName::DefaultGraph);
+    const KINDS: [&str; 4] = ["random", "insert", "delete", "same-as"];
+    let (mut wrong, mut refused, mut reified_kept_out) = (Vec::new(), 0, 0);
+    // Per kind of transaction: how many kept the record, how many the clean record answered.
+    let (mut keeping, mut answered) = ([0usize; 4], [0usize; 4]);
+    for case in 0..CASES {
+        let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+        let pipeline = crate::MutationPipeline::new(
+            Arc::clone(&store),
+            Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+                ReasoningMode::Owl2Dl,
+            ))),
+        );
+        let random = if case == 0 { 0 } else { 2 + r.below(6) };
+        let reified = case > 0 && r.below(3) == 0;
+        let mut data: String = (0..random)
+            .map(|_| {
+                let q = statement(&mut r, false);
+                format!("{} {} {} . ", q.subject, q.predicate, q.object)
+            })
+            .collect();
+        data += ":a :p :b . ";
+        if reified {
+            data += reification;
+        }
+        let insert = format!("{MARK_PREFIXES}INSERT DATA {{ {OFF_ROUTE}{schema}{data} }}");
+        let committed = pipeline.apply(
+            MutationCommand::Update(SparqlUpdateRequest::new(insert)),
+            &Requester::all(),
+            &MutationTicket::new(),
+        );
+        if committed.is_err() {
+            refused += 1;
+            continue;
+        }
+        let snapshot = store.engine().snapshot();
+        let record = (store.dl().status())
+            .filter(|s| s.revision == snapshot.revision())
+            .and_then(|s| s.left_out);
+        for (kind, name) in KINDS.iter().enumerate() {
+            let mut tx = store
+                .engine()
+                .speculative(Arc::new(nrese_exec::Budget::unlimited()));
+            let (mut added, mut removed) = (Vec::new(), Vec::new());
+            match kind {
+                0 => {
+                    for _ in 0..1 + r.below(3) {
+                        let quad = statement(&mut r, true);
+                        tx.try_insert(quad.as_ref()).unwrap();
+                        added.push(quad.to_string());
+                    }
+                    let asserted: Vec<_> = snapshot
+                        .quads_for_pattern_in(
+                            ReadModel::Asserted,
+                            &nrese_engine::QuadPattern::all(),
+                        )
+                        .collect();
+                    for _ in 0..r.below(2) {
+                        let quad = asserted[r.below(asserted.len())];
+                        tx.try_remove_encoded(quad).unwrap();
+                        removed.push(format!("{:?}", snapshot.decode_quad(quad)));
+                    }
+                }
+                1 => {
+                    tx.try_insert(member.as_ref()).unwrap();
+                    added.push(member.to_string());
+                }
+                2 => {
+                    tx.remove(anchor.as_ref()).unwrap();
+                    removed.push(anchor.to_string());
+                }
+                _ => {
+                    tx.try_insert(equal.as_ref()).unwrap();
+                    added.push(equal.to_string());
+                }
+            }
+            let pending = tx.pending_snapshot().unwrap();
+            let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
+            let at = |keeps_record| Revision::Pending {
+                base: &snapshot,
+                snapshot: &pending,
+                deletes: !removed.is_empty(),
+                keeps_record,
+            };
+            let told = reads_differently(&store, at(keeps_record));
+            let own = reads_differently(&store, at(false));
+            keeping[kind] += usize::from(keeps_record);
+            // The base's clean record and the indexes decided it, without the ontology.
+            let by_record =
+                keeps_record && record == Some(None) && by_index(&pending) == Some(None);
+            answered[kind] += usize::from(by_record);
+            reified_kept_out += usize::from(kind == 2 && reified && !keeps_record);
+            if told != own {
+                wrong.push(format!(
+                    "case {case}, {name}: told {told:?}, its own ontology {own:?}\n  \
+                     committed: {data}\n  pending: + {added:?} - {removed:?}"
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "NRESE_FUZZ_SEED={fuzz}: {CASES} stores, {refused} refused; kept the record (random, \
+         insert, delete, same-as): {keeping:?}; answered clean by it: {answered:?}; deletions \
+         of a reified triple that took no record: {reified_kept_out}"
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(refused * 4 < CASES, "{refused} of {CASES} stores refused");
+    assert!(
+        answered[1] > 0 && answered[2] > 0,
+        "no insert or no delete took its base's clean record: {answered:?}"
     );
 }
 
@@ -1316,10 +2191,7 @@ fn unions_store_of(dl: crate::DlConfig, data: &str) -> Arc<StoreService> {
 }
 
 /// A read's answers' bytes and its status with what decided it.
-type Read = (
-    Vec<u8>,
-    Option<(nrese_sparql::Completeness, crate::dl::DlDetail)>,
-);
+type Read = (Vec<u8>, Option<(crate::Claim, crate::dl::DlDetail)>);
 
 /// `SELECT ?x { ?x a :U0 }` over `store` within `memory` bytes.
 fn unions_read(store: &StoreService, memory: Option<usize>) -> crate::StoreResult<Read> {
@@ -1340,6 +2212,110 @@ fn unions_read_of(
     Ok((out, status))
 }
 
+/// Limit comparisons use a freshly committed store for each read.
+fn first_reads<T>(
+    store: impl Fn(T) -> Arc<StoreService>,
+    pattern: &'static str,
+) -> impl Fn(T, usize) -> crate::StoreResult<Read> {
+    move |input, limit| unions_read_of(&store(input), pattern, Some(limit))
+}
+
+const LIMIT_STEP: usize = 256;
+const BAND_POINTS: usize = 64;
+
+fn least_limit(
+    mut low: usize,
+    mut high: usize,
+    precision: usize,
+    reached: impl Fn(usize) -> bool,
+) -> usize {
+    while high - low > precision {
+        let middle = low + (high - low) / 2;
+        if reached(middle) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    high
+}
+
+fn limit_band(first: usize) -> impl Iterator<Item = usize> {
+    (0..BAND_POINTS).map(move |i| first + i * LIMIT_STEP)
+}
+
+fn geometric_limits(low: usize, high: usize, divisor: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some(low), move |limit| Some(limit + limit / divisor))
+        .take_while(move |&limit| limit <= high)
+}
+
+/// Keep a band above the least answering limit, and centre bands on any other switches.
+/// The full form keeps its original band and geometric probes in their original order.
+fn sweep_limits<const N: usize>(
+    low: usize,
+    least: usize,
+    top: usize,
+    divisor: usize,
+    switches: impl FnOnce() -> [usize; N],
+) -> Vec<usize> {
+    if nightly() {
+        return limit_band(least)
+            .chain(geometric_limits(low, top, divisor))
+            .collect();
+    }
+    focused_limits(low, least, switches())
+}
+
+fn focused_limits(
+    low: usize,
+    least: usize,
+    switches: impl IntoIterator<Item = usize>,
+) -> Vec<usize> {
+    let bands = switches.into_iter().flat_map(|switch| {
+        let first = switch.saturating_sub(BAND_POINTS / 2 * LIMIT_STEP).max(low);
+        limit_band(first).chain([switch])
+    });
+    let mut limits: Vec<_> = limit_band(least).chain(bands).collect();
+    limits.sort_unstable();
+    limits.dedup();
+    limits
+}
+
+fn detail_limit(
+    low: usize,
+    top: usize,
+    precision: usize,
+    first: impl Fn(usize) -> crate::StoreResult<Read>,
+    reached: impl Fn(&crate::dl::DlDetail) -> bool,
+) -> usize {
+    least_limit(low, top, precision, |limit| {
+        first(limit).is_ok_and(|(_, status)| status.is_some_and(|(_, detail)| reached(&detail)))
+    })
+}
+
+/// Count the limits answered and refused with labels off. At each answered limit, require
+/// an answer with labels on, then inspect the detail if the answer carries it.
+fn compare_first_reads(
+    first: &impl Fn(bool, usize) -> crate::StoreResult<Read>,
+    limits: impl IntoIterator<Item = usize>,
+    mut inspect: impl FnMut(usize, &crate::dl::DlDetail),
+) -> (usize, usize) {
+    let (mut answered, mut refused) = (0, 0);
+    for limit in limits {
+        if first(false, limit).is_err() {
+            refused += 1;
+            continue;
+        }
+        answered += 1;
+        let (_, status) = first(true, limit)
+            .unwrap_or_else(|error| panic!("{limit} bytes: off answered, on {error:?}"));
+        if let Some((_, detail)) = status {
+            inspect(limit, &detail);
+        }
+    }
+    (answered, refused)
+}
+
 /// Spec: a setting turns the model's refutations on, off by default, and off a read is decided
 /// by each candidate's own test as before: over the 24 individuals with a candidate limit of 4,
 /// the 4 admitted refuted, 8 unresolved, the read not `complete`, none refuted by labels. On,
@@ -1355,8 +2331,7 @@ fn without_model_labels_a_read_is_decided_by_its_tests_alone() {
     let ((off_status, off_detail), (on_status, on_detail)) =
         (off_status.unwrap(), on_status.unwrap());
     println!("off {off_status:?} {off_detail:?}; on {on_status:?} {on_detail:?}");
-    let bounds =
-        |s: &nrese_sparql::Completeness| s.bounds.map(|b| (b.lower, b.upper, b.unresolved));
+    let bounds = |s: &crate::Claim| s.bounds.map(|b| (b.lower, b.upper, b.unresolved));
     assert_eq!(bounds(&off_status), Some((12, 24, 8)));
     assert_eq!(
         (
@@ -1388,43 +2363,23 @@ fn without_model_labels_a_read_is_decided_by_its_tests_alone() {
 /// selection needs, and the read with them on says so (`capped-gap`) and is answered. Every
 /// read, on both sides, is the first of a store just committed: a store's first read holds
 /// more than its later ones, so only first reads compare like with like.
+/// The sweep and the fallback band are unchanged by `NRESE_CHECK_TIER`.
 #[test]
 fn a_read_answered_without_model_labels_is_answered_with_them_under_every_memory_limit() {
-    let first = |labels: bool, limit: usize| unions_read(&unions_store(labels, 400), Some(limit));
-    let (mut limit, mut answered, mut failed) = (16usize << 10, 0, 0);
-    while limit <= 64 << 20 {
-        match first(false, limit) {
-            Ok(_) => {
-                answered += 1;
-                let with = first(true, limit);
-                assert!(
-                    with.is_ok(),
-                    "{limit} bytes: off answered, on {:?}",
-                    with.err()
-                );
-            }
-            Err(_) => failed += 1,
-        }
-        limit += limit / 10;
-    }
+    let first = first_reads(|labels| unions_store(labels, 400), "?x a <urn:test:U0>");
+    let (low, top) = (16 << 10, 64 << 20);
+    let (answered, failed) = compare_first_reads(&first, geometric_limits(low, top, 10), |_, _| {});
     println!("off answered under {answered} limits and failed under {failed}");
     assert!(
         answered > 0 && failed > 0,
         "the limits cross the read's need"
     );
-    let (mut low, mut high) = (16usize << 10, 64usize << 20);
-    while high - low > 256 {
-        let middle = low + (high - low) / 2;
-        match first(false, middle) {
-            Ok(_) => high = middle,
-            Err(_) => low = middle,
-        }
-    }
+    let high = least_limit(low, top, LIMIT_STEP, |limit| first(false, limit).is_ok());
     let capped = |limit: usize| match first(true, limit) {
         Ok((_, Some((_, detail)))) => detail.paths.contains(&"capped-gap"),
         _ => false,
     };
-    let fallback = (0..64).map(|k| high + k * 256).find(|&limit| capped(limit));
+    let fallback = limit_band(high).find(|&limit| capped(limit));
     println!("off answered from {high} bytes; on fell back to the capped gap at {fallback:?}");
     assert!(
         fallback.is_some(),
@@ -1442,43 +2397,36 @@ fn a_read_answered_without_model_labels_is_answered_with_them_under_every_memory
 /// them on. And the case is reached: under some limit the read with them on selects the whole
 /// gap (no `capped-gap`), refutes none by labels, and is answered; and under the largest limit
 /// the same store's read refutes all 200 by labels, so no room is why none were.
+/// By default, probe the least-answering, whole-gap and labels-with-room bands and the top
+/// limit. `NRESE_CHECK_TIER=nightly` uses the original geometric sweep and least-answering band.
 #[test]
 fn a_read_whose_labels_have_no_room_needs_no_more_memory_than_without_them() {
-    let first = |labels: bool, limit: usize| {
-        unions_read(&padded_unions_store(labels, 400, 8000), Some(limit))
+    let first = first_reads(
+        |labels| padded_unions_store(labels, 400, 8000),
+        "?x a <urn:test:U0>",
+    );
+    let (low, top) = (16 << 10, 4 << 20);
+    let high = least_limit(low, top, LIMIT_STEP, |limit| first(false, limit).is_ok());
+    let on = |limit| first(true, limit);
+    let limits = sweep_limits(low, high, top, 50, || {
+        [
+            detail_limit(low, top, LIMIT_STEP, on, |d| {
+                !d.paths.contains(&"capped-gap")
+            }),
+            detail_limit(low, top, LIMIT_STEP, on, |d| d.refuted_by_labels == 200),
+        ]
+    });
+    let largest = if nightly() {
+        *limits.iter().max().unwrap()
+    } else {
+        top
     };
-    let (mut low, mut high) = (16usize << 10, 4usize << 20);
-    while high - low > 256 {
-        let middle = low + (high - low) / 2;
-        match first(false, middle) {
-            Ok(_) => high = middle,
-            Err(_) => low = middle,
-        }
-    }
-    let mut limits: Vec<usize> = (0..64).map(|k| high + k * 256).collect();
-    let mut limit = 16usize << 10;
-    while limit <= 4 << 20 {
-        limits.push(limit);
-        limit += limit / 50;
-    }
-    let largest = *limits.iter().max().unwrap();
     let mut reached = Vec::new();
-    for limit in limits {
-        if first(false, limit).is_ok() {
-            let with = first(true, limit);
-            assert!(
-                with.is_ok(),
-                "{limit} bytes: off answered, on {:?}",
-                with.err()
-            );
-            if let Ok((_, Some((_, detail)))) = &with
-                && !detail.paths.contains(&"capped-gap")
-                && detail.refuted_by_labels == 0
-            {
-                reached.push(limit);
-            }
+    compare_first_reads(&first, limits, |limit, detail| {
+        if !detail.paths.contains(&"capped-gap") && detail.refuted_by_labels == 0 {
+            reached.push(limit);
         }
-    }
+    });
     println!(
         "off answered from {high} bytes; the whole gap selected, none refuted by labels, answered under {reached:?}"
     );
@@ -1520,7 +2468,8 @@ fn a_read_whose_deadline_has_passed_gives_the_labels_no_time() {
             DlAnswers::default(),
         )
         .unwrap();
-        let (Outcome::Stream(status, _, detail) | Outcome::Answers(_, status, detail)) = outcome;
+        let (Outcome::Stream((status, _), _, detail) | Outcome::Answers(_, (status, _), detail)) =
+            outcome;
         println!("labels {model_labels}: {status:?} {detail:?}");
         (status, detail)
     };
@@ -1578,8 +2527,7 @@ fn a_read_past_its_requests_deadline_is_told_incomplete_with_its_rows() {
     let (rows, (status, detail)) = read(Some(std::time::Instant::now()));
     let (free_rows, (free, free_detail)) = read(None);
     println!("passed {status:?} {detail:?}; no deadline {free:?} {free_detail:?}");
-    let bounds =
-        |s: &nrese_sparql::Completeness| s.bounds.map(|b| (b.lower, b.upper, b.unresolved));
+    let bounds = |s: &crate::Claim| s.bounds.map(|b| (b.lower, b.upper, b.unresolved));
     let counts = |d: &crate::dl::DlDetail| (d.proved, d.refuted);
     assert_eq!(
         (bounds(&status), counts(&detail), status.complete),
@@ -1591,6 +2539,52 @@ fn a_read_past_its_requests_deadline_is_told_incomplete_with_its_rows() {
         "with no deadline"
     );
     assert_eq!(rows, free_rows, "the rows in hand");
+}
+
+/// Spec (reasoning semantics, the DL budget: the deadline stops only work that hasn't
+/// finished): past the deadline the exact services keep the candidates they decided and
+/// leave the others unresolved, so the read isn't complete.
+///
+/// - Input: over the unions store, `?x a :U0` with three candidates: `owl:Class`, a reserved
+///   IRI where an individual goes, refuted without a test; then `:i2` and `:i3`. A 2 s
+///   deadline, and the read paused 4 s once it has read the first candidate.
+/// - Expected: the first refuted, the other two unresolved, and a reason given.
+#[test]
+fn candidates_decided_before_the_deadline_keep_their_answers() {
+    use nrese_rdf::NamedNode;
+    let store = unions_store_with(crate::DlConfig::default(), 8, 0);
+    let request = crate::SparqlQueryRequest::all("SELECT ?x { ?x a <urn:test:U0> }");
+    let analysis = analyse(PreparedQuery::parse(&request).unwrap().query());
+    let variables = analysis.shape.as_ref().unwrap().projected.clone();
+    let iri = |s: &str| -> Option<Term> { Some(NamedNode::new_unchecked(s).into()) };
+    let rows = vec![
+        vec![iri("http://www.w3.org/2002/07/owl#Class")],
+        vec![iri("urn:test:i2")],
+        vec![iri("urn:test:i3")],
+    ];
+    let timeout = std::time::Duration::from_secs(2);
+    let deadline = Deadline::after(Some(timeout));
+    super::exact::AFTER_ROW_READ.set(Some(Box::new(move || std::thread::sleep(timeout * 2))));
+    let decided = super::exact::decide_until(
+        &store,
+        &store.engine().snapshot(),
+        &analysis,
+        &variables,
+        &rows,
+        &CancellationToken::new(),
+        deadline,
+        &nrese_exec::Envelope::unlimited(),
+    );
+    super::exact::AFTER_ROW_READ.set(None);
+    let verdicts = &decided.verdicts;
+    assert_eq!(verdicts[0], Entailed::No, "{verdicts:?}");
+    assert!(
+        verdicts[1..]
+            .iter()
+            .all(|v| matches!(v, Entailed::Unknown(_))),
+        "{verdicts:?}"
+    );
+    assert!(decided.why.is_some(), "not complete");
 }
 
 /// Spec: the cancellation stays the operator's stop and an error, whether the request's
@@ -1606,11 +2600,12 @@ fn an_operators_cancel_is_an_error_past_the_deadline_too() {
         crate::service::hooks::AFTER_DECIDED.set(Some(Box::new(move || cancel.cancel())));
         let outcome = answer(
             &store,
-            &store.engine().snapshot(),
+            Revision::Committed(&store.engine().snapshot()),
             &prepared,
             &token,
             &nrese_exec::Envelope::unlimited(),
             DlAnswers::default(),
+            None,
         )
         .err();
         assert!(
@@ -1640,6 +2635,7 @@ fn an_operators_cancel_is_an_error_past_the_deadline_too() {
 /// with them off, every read the first of a store just committed, a read answered with them off
 /// is answered with them on. And the case is reached: under some limit the read with them on
 /// refutes all 16 by labels and is answered.
+/// By default, probe the least-answering and 16-refutation bands. `NRESE_CHECK_TIER=nightly` also sweeps.
 #[test]
 fn rows_the_labels_promote_past_the_capped_prefix_cost_no_more_memory() {
     let mut data = String::new();
@@ -1650,49 +2646,29 @@ fn rows_the_labels_promote_past_the_capped_prefix_cost_no_more_memory() {
     for k in 0..6 {
         data.push_str(&format!(":j{k}{pad} :val :v3 .\n"));
     }
-    let first = |model_labels: bool, limit: usize| {
+    let store = |model_labels: bool| {
         let dl = crate::DlConfig {
             max_candidates: Some(4),
             model_labels,
             ..crate::DlConfig::default()
         };
-        let store = unions_store_of(dl, &data);
-        unions_read_of(
-            &store,
-            "?x a <urn:test:U0> . ?x a <urn:test:U1>",
-            Some(limit),
-        )
+        unions_store_of(dl, &data)
     };
-    let (mut low, mut high) = (16usize << 10, 8usize << 20);
-    while high - low > 256 {
-        let middle = low + (high - low) / 2;
-        match first(false, middle) {
-            Ok(_) => high = middle,
-            Err(_) => low = middle,
-        }
-    }
-    let mut limits: Vec<usize> = (0..64).map(|k| high + k * 256).collect();
-    let mut limit = 16usize << 10;
-    while limit <= 8 << 20 {
-        limits.push(limit);
-        limit += limit / 50;
-    }
+    let first = first_reads(store, PROMOTED);
+    let (low, top) = (16 << 10, 8 << 20);
+    let high = least_limit(low, top, LIMIT_STEP, |limit| first(false, limit).is_ok());
+    let on = |limit| first(true, limit);
+    let limits = sweep_limits(low, high, top, 50, || {
+        [detail_limit(low, top, LIMIT_STEP, on, |d| {
+            d.refuted_by_labels == 16
+        })]
+    });
     let mut reached = Vec::new();
-    for limit in limits {
-        if first(false, limit).is_ok() {
-            let with = first(true, limit);
-            assert!(
-                with.is_ok(),
-                "{limit} bytes: off answered, on {:?}",
-                with.err()
-            );
-            if let Ok((_, Some((_, detail)))) = &with
-                && detail.refuted_by_labels == 16
-            {
-                reached.push(limit);
-            }
+    compare_first_reads(&first, limits, |limit, detail| {
+        if detail.refuted_by_labels == 16 {
+            reached.push(limit);
         }
-    }
+    });
     println!(
         "off answered from {high} bytes; all 16 refuted by labels, answered under {reached:?}"
     );
@@ -1806,7 +2782,7 @@ fn promoted_store(model_labels: bool) -> Arc<StoreService> {
 }
 
 /// [`promoted_store`]'s read with the labels on and no memory limit: what decided it, its status.
-fn promoted_read() -> (crate::dl::DlDetail, nrese_sparql::Completeness) {
+fn promoted_read() -> (crate::dl::DlDetail, crate::Claim) {
     let (_, status) = unions_read_of(&promoted_store(true), PROMOTED, None).unwrap();
     let (status, detail) = status.expect("a status");
     println!("{status:?} {detail:?}");
@@ -1841,42 +2817,34 @@ fn the_candidate_limit_is_named_only_where_that_many_were_tested() {
 /// each request memory limit from 16 KiB to 4 MiB (steps of a fiftieth), and in steps of 256
 /// bytes over the 16 KiB from the least limit the read is answered under with the labels off
 /// (found to 256 bytes), every read the first of a store just committed, a read answered with
-/// the labels off is answered with them on.
+/// the labels off is answered with them on. And the case is reached: under some compared limit
+/// the labels refute the 60 `a`s.
+/// By default, probe the least-answering limit and the switch where labels refute 60.
+/// With `NRESE_CHECK_TIER=nightly` the geometric sweep covers the switch.
 #[test]
 fn survivors_past_the_capped_prefix_are_tested_and_fail_no_read() {
     let (detail, _) = promoted_read();
     let tested = detail.proved + detail.refuted - detail.refuted_by_labels;
     assert_eq!(tested, 64, "the 4 left of the first 64, and 60 past them");
-    let first =
-        |labels: bool, limit: usize| unions_read_of(&promoted_store(labels), PROMOTED, Some(limit));
-    let (mut low, mut high) = (16usize << 10, 4usize << 20);
-    while high - low > 256 {
-        let middle = low + (high - low) / 2;
-        match first(false, middle) {
-            Ok(_) => high = middle,
-            Err(_) => low = middle,
-        }
-    }
-    let mut limits: Vec<usize> = (0..64).map(|k| high + k * 256).collect();
-    let mut limit = 16usize << 10;
-    while limit <= 4 << 20 {
-        limits.push(limit);
-        limit += limit / 50;
-    }
-    let mut answered = 0;
-    for limit in limits {
-        if first(false, limit).is_ok() {
-            answered += 1;
-            let with = first(true, limit);
-            assert!(
-                with.is_ok(),
-                "{limit} bytes: off answered, on {:?}",
-                with.err()
-            );
-        }
-    }
+    let first = first_reads(promoted_store, PROMOTED);
+    let (low, top) = (16 << 10, 4 << 20);
+    let high = least_limit(low, top, LIMIT_STEP, |limit| first(false, limit).is_ok());
+    let on = |limit| first(true, limit);
+    let limits = sweep_limits(low, high, top, 50, || {
+        [detail_limit(low, top, LIMIT_STEP, on, |d| {
+            d.refuted_by_labels == 60
+        })]
+    });
+    let mut reached = false;
+    let (answered, _) = compare_first_reads(&first, limits, |_, detail| {
+        reached |= detail.refuted_by_labels == 60;
+    });
     println!("off answered from {high} bytes, under {answered} limits; on under each");
     assert!(answered > 0, "off answers under some limit");
+    assert!(
+        reached,
+        "no compared limit reaches the 60 label refutations"
+    );
 }
 
 /// The unions store under [`PROMOTED`] with a candidate limit of 4 and the labels on, its gap
@@ -1911,21 +2879,16 @@ fn past_prefix_store(pads: (usize, usize), past: usize) -> Arc<StoreService> {
 /// committed: where the read without the `c`s is answered, the read with them is answered. And
 /// the case is reached: some such read leaves the 3 `c`s unresolved, with the 3 `a`s refuted by
 /// the labels and `:b0` by its test, and a reason naming the request's memory envelope.
+/// By default, the reached band admits tenth steps. `NRESE_CHECK_TIER=nightly` keeps fiftieth steps.
 #[test]
 fn a_batch_past_the_capped_prefix_without_room_leaves_its_rows_unresolved() {
     use nrese_dl::limits::Limit;
-    let read = |past: usize, limit: usize| {
-        unions_read_of(
-            &past_prefix_store((100_000, 100_000), past),
-            PROMOTED,
-            Some(limit),
-        )
-    };
-    let (mut limit, mut reached) = (64usize << 10, Vec::new());
-    while limit <= 2 << 20 {
+    let read = first_reads(|past| past_prefix_store((100_000, 100_000), past), PROMOTED);
+    let mut reached = Vec::new();
+    let divisor = if nightly() { 50 } else { 10 };
+    for limit in geometric_limits(64 << 10, 2 << 20, divisor) {
         if read(0, limit).is_err() {
             println!("{limit}: failed without the `c`s");
-            limit += limit / 50;
             continue;
         }
         let (status, detail) = match read(3, limit) {
@@ -1951,7 +2914,6 @@ fn a_batch_past_the_capped_prefix_without_room_leaves_its_rows_unresolved() {
         {
             reached.push(limit);
         }
-        limit += limit / 50;
     }
     println!("the `c`s without room, the read answered, under {reached:?}");
     assert!(!reached.is_empty(), "no limit reaches the case");
@@ -1992,12 +2954,25 @@ fn a_row_costlier_than_the_capped_batches_is_left_unresolved_and_named() {
 /// the 3 `a`s refuted by the labels and both `:b0` and `:c0` unresolved (`:b0`'s batch without
 /// room for its run), its reasons name the request's memory envelope and "the next candidate's
 /// row costs more than". And the case is reached.
+/// By default, probe the first answer and both refutation switches.
+/// With `NRESE_CHECK_TIER=nightly` the test uses the geometric sweep.
 #[test]
 fn a_stop_past_the_capped_rows_is_named_beside_an_earlier_reason() {
-    let (mut limit, mut reached) = (4usize << 10, Vec::new());
-    while limit <= 2 << 20 {
-        let store = past_prefix_store((0, 100_000), 1);
-        if let Ok((_, Some((status, detail)))) = unions_read_of(&store, PROMOTED, Some(limit)) {
+    let read = first_reads(|()| past_prefix_store((0, 100_000), 1), PROMOTED);
+    let mut reached = Vec::new();
+    let (low, top) = (4 << 10, 2 << 20);
+    let limits = if nightly() {
+        geometric_limits(low, top, 50).collect()
+    } else {
+        let read = |limit| read((), limit);
+        let first = least_limit(low, top, LIMIT_STEP, |limit| read(limit).is_ok());
+        // The interval between these switches may be narrower than a band step.
+        let labels = detail_limit(low, top, 1, read, |d| d.refuted_by_labels == 3);
+        let decided = detail_limit(low, top, 1, read, |d| d.refuted == 4);
+        focused_limits(low, first, [labels, decided])
+    };
+    for limit in limits {
+        if let Ok((_, Some((status, detail)))) = read((), limit) {
             let reasons: Vec<_> = status.reasons.iter().map(|r| r.text.as_str()).collect();
             let counts = (detail.refuted_by_labels, detail.refuted, detail.proved);
             println!(
@@ -2013,7 +2988,6 @@ fn a_stop_past_the_capped_rows_is_named_beside_an_earlier_reason() {
                 reached.push(limit);
             }
         }
-        limit += limit / 50;
     }
     println!("`:b0` unresolved, then `:c0` stopped, both named, under {reached:?}");
     assert!(!reached.is_empty(), "no limit reaches the case");
@@ -2248,4 +3222,258 @@ fn labels_whose_run_abandoned_a_branch_give_no_mask() {
         reached |= whole == [true] && none > 0;
     }
     assert!(reached, "no order reaches the case");
+}
+
+/// `query` (prefixes of [`MARK_PREFIXES`]) read at `at` through the DL route a run takes
+/// (`answer`, as the store asks it), a streamed answer evaluated over the snapshot it names:
+/// the answers as written, their status, and what decided them.
+pub(in crate::dl) fn read_at(
+    store: &StoreService,
+    at: &Snapshot,
+    query: &str,
+) -> (String, &'static str, crate::dl::DlDetail) {
+    let prepared = store
+        .prepare_query(&crate::SparqlQueryRequest::all(format!(
+            "{MARK_PREFIXES}{query}"
+        )))
+        .unwrap();
+    let (cancellation, memory) = (CancellationToken::new(), nrese_exec::Envelope::unlimited());
+    let outcome = answer(
+        store,
+        Revision::Committed(at),
+        &prepared,
+        &cancellation,
+        &memory,
+        DlAnswers::default(),
+        None,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let (claim, detail) = match outcome {
+        Outcome::Answers(answers, claim, detail) => {
+            crate::query_executor::write_answers(&prepared, answers, &cancellation, &mut out)
+                .unwrap();
+            (claim, detail)
+        }
+        Outcome::Stream(claim, super::Read::At(view) | super::Read::Lower(view), detail) => {
+            crate::query_executor::run_query(
+                &view,
+                &prepared,
+                store.query_settings(),
+                &cancellation,
+                &memory,
+                &mut out,
+                |_| (Vec::new(), |_| None),
+            )
+            .unwrap();
+            (claim, detail)
+        }
+    };
+    (String::from_utf8(out).unwrap(), claim.as_str(), detail)
+}
+
+/// An ASK's answer and status as [`read_at`] tells them, with what decided it.
+type Told = ((bool, &'static str), crate::dl::DlDetail);
+
+fn asked_at(store: &StoreService, at: &Snapshot, query: &str) -> Told {
+    let (text, status, detail) = read_at(store, at, query);
+    ((text.contains("true"), status), detail)
+}
+
+/// Under `owl2-dl`, `data` committed, the ASK `query` asked, `change` (an update) committed,
+/// `query` asked again, and asked once more by a reader pinned to the first revision.
+fn across(data: &str, query: &str, change: &str) -> [Told; 3] {
+    let (store, pipeline) = opened(crate::StoreConfig::in_memory(), data);
+    let first = store.engine().snapshot();
+    let before = asked_at(&store, &first, query);
+    commit(&pipeline, change);
+    let after = asked_at(&store, &store.engine().snapshot(), query);
+    let pinned = asked_at(&store, &first, query);
+    let told = [before, after, pinned];
+    println!("{query} before, after {change}, pinned: {told:?}");
+    told
+}
+
+const SHAPE_1: &str = ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :B rdfs:subClassOf :D . \
+     :C rdfs:subClassOf :D . :E rdfs:subClassOf [ owl:unionOf ( :B :F ) ] . :a a :A, :E .";
+
+/// Spec (OWL 2 Direct Semantics; check 1 of the bound and verdict reuse report, the
+/// unchanged-gap proof of R1 §7 row 11): A ⊑ B ⊔ C, B ⊑ D, C ⊑ D, E ⊑ B ⊔ F with A(a), E(a)
+/// entail D(a), which L has through the named subsumption A ⊑ D, so D is in no gap and L's
+/// answer is complete by the closed predicates: (true, complete). Deleting
+/// A(a) leaves a model (a in E and F only) where D(a) is false, while the lower bound still
+/// lacks D(a) and the upper still has it through E: the exact service, given the room it
+/// needs, refutes it: (false, complete), never the earlier verdict carried over. A reader
+/// pinned to the first revision gets that revision's (true, complete).
+#[test]
+fn an_exact_verdict_is_not_carried_across_a_delete_that_leaves_the_bounds_unchanged() {
+    let [before, after, pinned] = across(SHAPE_1, "ASK { :a a :D }", "DELETE DATA { :a a :A . }");
+    assert_eq!(before.0, (true, "complete"), "D(a) is entailed before");
+    assert!(
+        before.1.paths.contains(&"closed-predicates"),
+        "by L: {before:?}"
+    );
+    assert_eq!(after.0, (false, "complete"), "D(a) is not entailed after");
+    assert_eq!(
+        after.1.refuted, 1,
+        "refuted by the exact service: {after:?}"
+    );
+    assert_eq!(pinned.0, (true, "complete"), "the pinned revision's answer");
+}
+
+const SHAPE_2: &str = ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . \
+     [ owl:intersectionOf ( :C :D ) ] rdfs:subClassOf :B . :a a :A, :D . :G a owl:Class . :b a :G .";
+
+/// Spec (as above, the unchanged-gap proof of R2 §6 row 1): A ⊑ B ⊔ C, C ⊓ D ⊑ B with A(a),
+/// D(a) entail B(a) by cases, which no named subsumption gives L: the exact service proves
+/// it, (true, complete). Deleting D(a) leaves a model (a in A and C only) where B(a) is false,
+/// with the bounds' bits on B(a) unchanged: (false, complete), refuted. The pinned first
+/// revision keeps (true, complete). And `G`, which nothing in the TBox reaches, is in no gap:
+/// its members are L's, complete by the closed predicates.
+#[test]
+fn an_exact_verdict_by_cases_is_not_carried_across_a_delete() {
+    let [before, after, pinned] = across(SHAPE_2, "ASK { :a a :B }", "DELETE DATA { :a a :D . }");
+    assert_eq!(before.0, (true, "complete"), "B(a) is entailed before");
+    assert_eq!(
+        before.1.proved, 1,
+        "proved by the exact service: {before:?}"
+    );
+    assert_eq!(after.0, (false, "complete"), "B(a) is not entailed after");
+    assert_eq!(
+        after.1.refuted, 1,
+        "refuted by the exact service: {after:?}"
+    );
+    assert_eq!(pinned.0, (true, "complete"), "the pinned revision's answer");
+    let (store, _) = opened(crate::StoreConfig::in_memory(), SHAPE_2);
+    let (rows, status, detail) = read_at(
+        &store,
+        &store.engine().snapshot(),
+        "SELECT ?x WHERE { ?x a :G }",
+    );
+    println!("G(?x): {rows} {status} {detail:?}");
+    assert!(rows.contains("urn:test:b"), "{rows}");
+    assert_eq!(status, "complete");
+    assert!(detail.paths.contains(&"closed-predicates"), "{detail:?}");
+}
+
+const REVERSE: &str = ":H rdfs:subClassOf [ owl:unionOf ( :G :K ) ] . \
+     [ owl:intersectionOf ( :K :M ) ] rdfs:subClassOf :G . :c a :N .";
+
+/// Spec (the reverse of the shapes above): H ⊑ G ⊔ K, K ⊓ M ⊑ G with c a member of an unrelated
+/// class only: G(c) is not entailed, and G is in no gap: (false, complete) by the closed
+/// predicates. One commit of ABox data, H(c) and M(c), which U1 takes by its delta, entails
+/// G(c) by cases, which no named subsumption gives L: (true, complete), proved by the exact
+/// service, never the earlier (false, complete) kept. The pinned first revision keeps it.
+#[test]
+fn an_exact_verdict_is_not_carried_across_an_insert_that_entails_by_cases() {
+    let [before, after, pinned] =
+        across(REVERSE, "ASK { :c a :G }", "INSERT DATA { :c a :H, :M . }");
+    assert_eq!(before.0, (false, "complete"), "G(c) is not entailed before");
+    assert!(before.1.paths.contains(&"closed-predicates"), "{before:?}");
+    assert_eq!(after.0, (true, "complete"), "G(c) is entailed after");
+    assert_eq!(after.1.proved, 1, "proved by the exact service: {after:?}");
+    assert_eq!(
+        pinned.0,
+        (false, "complete"),
+        "the pinned revision's answer"
+    );
+}
+
+/// A write that changes nothing records its check on the version it checked unless that
+/// version's status is decided: a check of the same data that decides replaces an undecided
+/// one, and one stopped or out of time never replaces a decided one.
+#[test]
+fn a_decided_check_replaces_an_undecided_one_never_the_other_way() {
+    use crate::dl::{Checked, DlStatus, Verdict};
+    use crate::service::PublicationBasis;
+    let status = |snapshot: &Snapshot, verdict| DlStatus {
+        revision: snapshot.revision(),
+        consistency: Checked {
+            verdict,
+            engine: "rules",
+            elapsed: std::time::Duration::ZERO,
+        },
+        left_out: None,
+    };
+    let stopped = || Verdict::Unknown("the deadline passed".to_owned());
+    for (first, then) in [
+        (Verdict::Consistent, stopped()),
+        (stopped(), Verdict::Consistent),
+    ] {
+        let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let snapshot = store.engine().snapshot();
+        PublicationBasis::record_dl(&snapshot, status(&snapshot, first));
+        PublicationBasis::record_dl(&snapshot, status(&snapshot, then));
+        let kept = PublicationBasis::dl_status(&snapshot).expect("a record");
+        assert_eq!(kept.consistency.verdict, Verdict::Consistent);
+    }
+}
+
+/// Spec (review of the no-op status, its blocking race): a read's check that ends undecided
+/// after a write that changes nothing has recorded `consistent` on the same version leaves
+/// that verdict standing. A reopened store has no record; its engines may hold one byte, so
+/// the read's check (on a view without a proof) gives up, while the rules prove the write's.
+/// The read's undecided result is held at the seam after its engine's verdict until the
+/// write has recorded.
+#[test]
+fn a_read_that_ends_undecided_never_undoes_a_writes_decided_check() {
+    use crate::dl::Verdict;
+    use crate::service::PublicationBasis;
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    let dl = || {
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Dl,
+        )))
+    };
+    let dir = tempfile::tempdir().expect("store directory");
+    let mut config = crate::StoreConfig::on_disk(dir.path());
+    let store = Arc::new(StoreService::new(config.clone()).unwrap());
+    let pipeline = crate::MutationPipeline::new(Arc::clone(&store), dl());
+    commit(
+        &pipeline,
+        "INSERT DATA { :A rdfs:subClassOf :B . :a a :A . :b a :A . }",
+    );
+    drop(pipeline);
+    drop(store);
+    config.dl.memory_bytes = Some(1);
+    let store = Arc::new(StoreService::new(config).expect("reopen store"));
+    store.use_dl(true, false);
+    let pipeline = std::rc::Rc::new(crate::MutationPipeline::new(Arc::clone(&store), dl()));
+    let snapshot = store.engine().snapshot();
+    assert!(
+        PublicationBasis::dl_status(&snapshot).is_none(),
+        "no record after the reopen"
+    );
+    let (writer, version) = (std::rc::Rc::clone(&pipeline), snapshot.clone());
+    crate::dl::consistency::AFTER_ENGINE_VERDICT.set(Some(Box::new(move || {
+        commit(&writer, "INSERT DATA { :a a :A . }");
+        let written = PublicationBasis::dl_status(&version).map(|s| s.consistency.verdict);
+        assert_eq!(
+            written,
+            Some(Verdict::Consistent),
+            "the write recorded its check"
+        );
+    })));
+    let read = consistency_at(
+        &store,
+        &snapshot,
+        &unproved_view(&snapshot),
+        &CancellationToken::new(),
+        Deadline::after(store.config().dl.timeout),
+        &nrese_exec::Envelope::unlimited(),
+    );
+    let held = crate::dl::consistency::AFTER_ENGINE_VERDICT
+        .take()
+        .is_none();
+    assert!(held, "the read's check reached the seam");
+    assert!(
+        matches!(read, Verdict::Unknown(_)),
+        "the read's check gave up: {read:?}"
+    );
+    assert!(
+        store.engine().snapshot().same_version(&snapshot),
+        "the write published nothing"
+    );
+    let kept = PublicationBasis::dl_status(&snapshot).expect("a record");
+    assert_eq!(kept.consistency.verdict, Verdict::Consistent);
 }

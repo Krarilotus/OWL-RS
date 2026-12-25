@@ -15,11 +15,10 @@
 //! Every [`MutationReject`] is made here: its [`Projected`] field has no other constructor,
 //! so a rejection path that skips the view doesn't compile.
 
-use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, Snapshot, TermId, Transaction};
-use nrese_rdf::{Quad, Term, TermRef};
+use nrese_engine::{TermId, Transaction};
 use nrese_reasoner::{RejectEvidence, RejectExplanation};
-use nrese_sparql::{GraphAccess, QueryEvaluationError, ReadView};
-use std::borrow::Cow;
+use nrese_sparql::GraphAccess;
+use std::sync::Arc;
 
 use super::attribution::RejectAttribution;
 use super::{MutationReject, RejectKind};
@@ -35,10 +34,14 @@ pub(crate) struct Draft {
     pub detail: String,
     pub explanation: Option<RejectExplanation>,
     pub attribution: Option<RejectAttribution>,
+    pub shacl: Option<Arc<crate::ShaclRefusal>>,
 }
 
 /// Ends every restricted committer's rejection.
 pub(crate) const ONLY_READABLE: &str = "Only statements in graphs you can read are shown.";
+const READABLE_REASON_PREFIX: &str = "the mutation was rejected; in the graphs you can read, ";
+pub(crate) const READABLE_REASON_FRAMING_BYTES: usize =
+    READABLE_REASON_PREFIX.len() + ". ".len() + ONLY_READABLE.len();
 
 /// The one problem told of a shapes graph the committer may not read
 /// ([`EvidenceView::shapes_error`]).
@@ -75,13 +78,17 @@ impl<'v, 'e> EvidenceView<'v, 'e> {
             .is_none_or(|access| access.allows_id(self.tx, graph))
     }
 
-    /// `view` as the committer sees it: only the statements asserted in graphs it may read.
-    /// `None` for a committer that may read every graph.
-    pub fn readable<'w, V: ReadView>(&self, view: &'w V) -> Option<Readable<'w, V>>
-    where
-        'v: 'w,
-    {
-        self.access.map(|access| Readable { view, access })
+    /// The graph filter for a committer who may read only some graphs.
+    pub fn access(&self) -> Option<&'v GraphAccess> {
+        self.access
+    }
+
+    pub(crate) fn reads_graph(&self, graph: &str) -> bool {
+        self.access.is_none_or(|access| access.allows(graph))
+    }
+
+    pub(crate) fn hidden_shacl(&self) -> super::MutationError {
+        super::MutationError::Rejected(Box::new(self.reject(nothing_shown, |_| nothing_shown())))
     }
 
     /// `error` as the committer may be told it. The problems of a shapes graph it may not
@@ -114,15 +121,23 @@ impl<'v, 'e> EvidenceView<'v, 'e> {
             detail,
             explanation,
             attribution,
+            shacl,
         } = match self.restricted() {
             false => full(),
-            true => view(self),
+            true => {
+                // Return the full report's memory before looking for the view's reason.
+                drop(full);
+                view(self)
+            }
         };
         MutationReject {
             kind,
             detail,
             explanation,
             attribution,
+            rule_reject: None,
+            consistency: None,
+            shacl,
             _projected: Projected(()),
         }
     }
@@ -139,6 +154,7 @@ pub(crate) fn nothing_shown() -> Draft {
         ),
         explanation: None,
         attribution: None,
+        shacl: None,
     }
 }
 
@@ -153,9 +169,7 @@ pub(crate) fn shown(
 ) -> Draft {
     Draft {
         kind,
-        detail: format!(
-            "the mutation was rejected; in the graphs you can read, {reason}. {ONLY_READABLE}"
-        ),
+        detail: in_readable_graphs(&reason),
         explanation: Some(RejectExplanation {
             summary: reason,
             violated_constraint: constraint.to_owned(),
@@ -163,7 +177,12 @@ pub(crate) fn shown(
             evidence,
         }),
         attribution: None,
+        shacl: None,
     }
+}
+
+pub(crate) fn in_readable_graphs(reason: &str) -> String {
+    format!("{READABLE_REASON_PREFIX}{reason}. {ONLY_READABLE}")
 }
 
 /// The likely commit-local trigger sentence of `attribution`, or nothing.
@@ -173,59 +192,4 @@ pub(crate) fn trigger(attribution: Option<&RejectAttribution>) -> String {
         .map_or_else(String::new, |(s, p, o)| {
             format!(" Likely commit-local trigger: <{s}> <{p}> <{o}>.")
         })
-}
-
-/// A [`ReadView`] as a committer that may read only some graphs sees it: the statements
-/// asserted in graphs it may read (none inferred: a pending state's inferences may follow
-/// from graphs it may not read). For SHACL Core, which reads through the quad methods;
-/// SHACL-SPARQL evaluates over [`ReadView::evaluation_snapshot`], which isn't filtered, so
-/// it is never validated through this view (`Shapes::uses_sparql`).
-pub(crate) struct Readable<'w, V> {
-    view: &'w V,
-    access: &'w GraphAccess,
-}
-
-impl<V: ReadView> Readable<'_, V> {
-    fn admits(&self, graph: TermId) -> bool {
-        self.access.allows_id(self.view, graph)
-    }
-}
-
-impl<'w, V: ReadView> ReadView for Readable<'w, V> {
-    fn quads_for_pattern_in<'a>(
-        &'a self,
-        _model: ReadModel,
-        pattern: &QuadPattern,
-    ) -> impl Iterator<Item = EncodedQuad> + use<'a, 'w, V> {
-        self.view
-            .quads_for_pattern_in(ReadModel::Asserted, pattern)
-            .filter(move |quad| self.admits(quad.graph))
-    }
-
-    fn named_graphs<'a>(&'a self) -> impl Iterator<Item = TermId> + use<'a, 'w, V> {
-        self.view
-            .named_graphs()
-            .filter(move |&graph| self.admits(graph))
-    }
-
-    fn contains_named_graph(&self, graph: TermId) -> bool {
-        self.admits(graph) && self.view.contains_named_graph(graph)
-    }
-
-    fn lookup(&self, term: TermRef<'_>) -> Option<TermId> {
-        self.view.lookup(term)
-    }
-
-    fn decode(&self, id: TermId) -> Option<Term> {
-        self.view.decode(id)
-    }
-
-    fn decode_quad(&self, quad: EncodedQuad) -> Option<Quad> {
-        self.view.decode_quad(quad)
-    }
-
-    /// Unfiltered: only SHACL-SPARQL reads it, and it isn't validated through this view.
-    fn evaluation_snapshot(&self) -> Result<Cow<'_, Snapshot>, QueryEvaluationError> {
-        self.view.evaluation_snapshot()
-    }
 }

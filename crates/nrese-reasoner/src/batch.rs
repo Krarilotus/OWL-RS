@@ -31,12 +31,12 @@ use rayon::prelude::*;
 use super::delta::Interrupted;
 pub use super::eval::Schema;
 use super::eval::{
-    AllFacts, GroundProgram, Job, MORSEL, NEVER, OperationStop, Poller, Probe, Probes, Seg, Source,
-    Stopped, Visit, Visits, guards_hold, run_jobs_by_morsel,
+    AllFacts, GroundProgram, Job, MORSEL, NEVER, OperationStop, Poller, Probe, Probes,
+    ScannedFacts, Seg, Source, Stopped, Visit, Visits, guards_hold, run_jobs_by_morsel,
 };
 use super::ir::Triple;
 use super::ir::{Guard, Head, Rule, SharedClasses, Term};
-use super::lists::{ListVocabulary, instantiate};
+use super::lists::{ListVocabulary, Predicates, RuleKind, WrittenLists, internal};
 use super::representatives::{EqualityClasses, Guarded, over_classes};
 use super::violations::{Violations, unlimited};
 use nrese_exec::Budget;
@@ -46,6 +46,12 @@ use nrese_exec::search::Finger;
 use nrese_exec::{BudgetExceeded, ChargedVec};
 
 type Pair = (u64, u64);
+
+/// Minimum entries before sorting or fanning out over relations/chunks in Rayon. Small
+/// incremental batches stay on the caller's thread without cross-thread barriers.
+const PARALLEL_SORT_THRESHOLD: usize = 4096;
+const PARALLEL_ITEMS_THRESHOLD: usize = 4096;
+const PARALLEL_EQUALITY_SEEDS: usize = 64;
 
 /// Facts split by predicate: each predicate once, in order, with its `(subject, object)`
 /// pairs sorted and distinct, each list at its exact size. A round's candidates are held
@@ -96,7 +102,11 @@ fn split(facts: Vec<Triple>) -> Segments {
 
 /// Any `facts` as [`Segments`].
 fn segments(mut facts: Vec<Triple>) -> Segments {
-    facts.par_sort_unstable_by_key(|&[s, p, o]| (p, s, o));
+    if facts.len() >= PARALLEL_SORT_THRESHOLD {
+        facts.par_sort_unstable_by_key(|&[s, p, o]| (p, s, o));
+    } else {
+        facts.sort_unstable_by_key(|&[s, p, o]| (p, s, o));
+    }
     facts.dedup();
     split(facts)
 }
@@ -158,7 +168,11 @@ fn sort_marked<P: AsRef<[Pair]> + Send>(
             sample.extend(part.iter().skip(first).step_by(step).map(read));
             at += part.len();
         }
-        sample.par_sort_unstable();
+        if sample.len() >= PARALLEL_SORT_THRESHOLD {
+            sample.par_sort_unstable();
+        } else {
+            sample.sort_unstable();
+        }
         (1..chunks)
             .map(|i| sample[i * sample.len() / chunks])
             .collect()
@@ -168,20 +182,22 @@ fn sort_marked<P: AsRef<[Pair]> + Send>(
     let chunk_of = |pair: &Pair| bounds.partition_point(|bound| bound <= pair);
     // Each part split by the bounds (and by its marks), at the pieces' exact sizes.
     type Pieces = Vec<(usize, bool, Vec<Pair>)>;
-    let pieces: Vec<Pieces> = parts
-        .into_par_iter()
-        .map(|(part, marking)| {
-            let pairs = part.as_ref();
-            // A loop per marking, so that none tests it per pair.
-            match marking {
-                Marking::None => split_part(pairs, chunks, &chunk_of, read, |_| false),
-                Marking::All => split_part(pairs, chunks, &chunk_of, read, |_| true),
-                Marking::Bits(words) => {
-                    split_part(pairs, chunks, &chunk_of, read, |i| marked(words, i))
-                }
+    let split_one = |(part, marking): (P, Marking<'_>)| {
+        let pairs = part.as_ref();
+        // A loop per marking, so that none tests it per pair.
+        match marking {
+            Marking::None => split_part(pairs, chunks, &chunk_of, read, |_| false),
+            Marking::All => split_part(pairs, chunks, &chunk_of, read, |_| true),
+            Marking::Bits(words) => {
+                split_part(pairs, chunks, &chunk_of, read, |i| marked(words, i))
             }
-        })
-        .collect();
+        }
+    };
+    let pieces: Vec<Pieces> = if parts.len() > 1 && total >= PARALLEL_ITEMS_THRESHOLD {
+        parts.into_par_iter().map(split_one).collect()
+    } else {
+        parts.into_iter().map(split_one).collect()
+    };
     let mut by_chunk: Vec<[Vec<Vec<Pair>>; 2]> =
         (0..chunks).map(|_| [Vec::new(), Vec::new()]).collect();
     for (chunk, is_marked, piece) in pieces.into_iter().flatten() {
@@ -194,29 +210,35 @@ fn sort_marked<P: AsRef<[Pair]> + Send>(
         }
         // In parallel too: few chunks may come at once (OWL2Bench RL-1's modules hand
         // over one list of 1.3 M pairs: two chunks, two threads, 13 % slower).
-        chunk.par_sort_unstable();
+        if chunk.len() >= PARALLEL_SORT_THRESHOLD {
+            chunk.par_sort_unstable();
+        } else {
+            chunk.sort_unstable();
+        }
         chunk.dedup();
         chunk
     };
-    let sorted: Vec<(Vec<Pair>, Option<Vec<u64>>)> = by_chunk
-        .into_par_iter()
-        .map(|[open, closed]| {
-            let (open, closed) = (gather(open), gather(closed));
-            let (chunk, words) = if closed.is_empty() {
-                (open, None)
-            } else {
-                let (chunk, words) = merge_marked(&open, &closed);
-                (chunk, Some(words))
-            };
-            let words =
-                any_marked.then(|| words.unwrap_or_else(|| vec![0; chunk.len().div_ceil(64)]));
-            if chunk.len() == chunk.capacity() {
-                (chunk, words)
-            } else {
-                (chunk.as_slice().to_vec(), words)
-            }
-        })
-        .collect();
+    let finish_chunk = |[open, closed]: [Vec<Vec<Pair>>; 2]| {
+        let (open, closed) = (gather(open), gather(closed));
+        let (chunk, words) = if closed.is_empty() {
+            (open, None)
+        } else {
+            let (chunk, words) = merge_marked(&open, &closed);
+            (chunk, Some(words))
+        };
+        let words = any_marked.then(|| words.unwrap_or_else(|| vec![0; chunk.len().div_ceil(64)]));
+        if chunk.len() == chunk.capacity() {
+            (chunk, words)
+        } else {
+            (chunk.as_slice().to_vec(), words)
+        }
+    };
+    let sorted: Vec<(Vec<Pair>, Option<Vec<u64>>)> =
+        if by_chunk.len() > 1 && total >= PARALLEL_ITEMS_THRESHOLD {
+            by_chunk.into_par_iter().map(finish_chunk).collect()
+        } else {
+            by_chunk.into_iter().map(finish_chunk).collect()
+        };
     let mut out = Pairs::default();
     let mut marks = any_marked.then(Vec::new);
     for (chunk, words) in sorted {
@@ -291,6 +313,9 @@ pub struct Materialisation {
     /// Consistency violations on the closure, sorted, charged to the run's budget.
     pub violations: Violations,
     pub diagnostics: Vec<super::lists::ListDiagnostic>,
+    /// The member lists of the `owl:AllDisjointProperties` axioms its consistency check read,
+    /// one per axiom.
+    pub(crate) disjoint_lists: Vec<Vec<u64>>,
     pub rounds: usize,
     /// Rules after grounding, at the end.
     pub ground_rules: usize,
@@ -718,7 +743,11 @@ impl Run {
     /// input, which is never merged.
     fn from_os(os: Vec<Pair>) -> Self {
         let mut so: Vec<Pair> = os.iter().map(|&(o, s)| (s, o)).collect();
-        so.par_sort_unstable();
+        if so.len() >= PARALLEL_SORT_THRESHOLD {
+            so.par_sort_unstable();
+        } else {
+            so.sort_unstable();
+        }
         Self {
             so: Arc::new(Pairs::whole(so)),
             os: Some(Arc::new(Pairs::whole(os))),
@@ -1579,28 +1608,32 @@ impl Store {
     /// A store holding `groups` (see [`materialise_grouped`]), all of it as the delta.
     pub(crate) fn from_groups(groups: Vec<(u64, Vec<Pair>)>) -> Self {
         let mut store = Self::default();
-        for (p, _) in &groups {
+        let mut total = 0usize;
+        for (p, os) in &groups {
             store.index.insert(*p, store.predicates.len());
             store.predicates.push(*p);
+            total += os.len();
         }
-        store.relations = groups
-            .into_par_iter()
-            .map(|(_, os)| {
-                let delta = Run::from_os(os);
-                Relation {
-                    input: Run::default(),
-                    base: Run::default(),
-                    recent: delta.clone(),
-                    delta,
-                    marks: None,
-                    closed_by: None,
-                    fresh: true,
-                    by_subject_only: false,
-                    missed: Default::default(),
-                    old_checks: Default::default(),
-                }
-            })
-            .collect();
+        let build = |(_, os): (u64, Vec<Pair>)| {
+            let delta = Run::from_os(os);
+            Relation {
+                input: Run::default(),
+                base: Run::default(),
+                recent: delta.clone(),
+                delta,
+                marks: None,
+                closed_by: None,
+                fresh: true,
+                by_subject_only: false,
+                missed: Default::default(),
+                old_checks: Default::default(),
+            }
+        };
+        store.relations = if groups.len() > 1 && total >= PARALLEL_ITEMS_THRESHOLD {
+            groups.into_par_iter().map(build).collect()
+        } else {
+            groups.into_iter().map(build).collect()
+        };
         store
     }
 
@@ -1628,10 +1661,17 @@ impl Store {
     /// Keeps the `(object, subject)` order of the relations whose predicate `objects`
     /// accepts and drops the others' (see [`Relation::by_subject_only`]).
     fn objects(&mut self, objects: &(dyn Fn(u64) -> bool + Sync)) {
-        self.relations
-            .par_iter_mut()
-            .zip(self.predicates.par_iter())
-            .for_each(|(relation, &p)| relation.objects(objects(p)));
+        if self.relations.len() > 1 && self.stored() >= PARALLEL_ITEMS_THRESHOLD {
+            self.relations
+                .par_iter_mut()
+                .zip(self.predicates.par_iter())
+                .for_each(|(relation, &p)| relation.objects(objects(p)));
+        } else {
+            self.relations
+                .iter_mut()
+                .zip(&self.predicates)
+                .for_each(|(relation, &p)| relation.objects(objects(p)));
+        }
     }
 
     pub(crate) fn relation(&self, p: u64) -> Option<&Relation> {
@@ -1678,12 +1718,23 @@ impl Store {
         Ok(starts)
     }
 
-    /// The relation of `p`, or every relation where `p` is open, with their predicates.
+    /// The relation of `p`, or every RDF relation where `p` is open.
     fn relations_of(&self, p: Option<u64>) -> Box<dyn Iterator<Item = (u64, &Relation)> + '_> {
         match p {
             Some(p) => Box::new(self.relation(p).map(|r| (p, r)).into_iter()),
             None => Box::new(self.predicates.iter().copied().zip(&self.relations)),
         }
+    }
+
+    pub(crate) fn scan_table(
+        &self,
+        poll: &Poller<'_>,
+        mut read: impl FnMut(Triple),
+    ) -> Result<(), Stopped> {
+        for &predicate in self.predicates.iter().filter(|&&p| internal(p)) {
+            self.scan([None, Some(predicate), None], Seg::All, poll, &mut read)?;
+        }
+        poll.ended()
     }
 
     /// Adds `candidates` and makes the new ones the delta; returns the new ones.
@@ -1707,10 +1758,17 @@ impl Store {
         schema: &Schema,
     ) -> (usize, bool) {
         let news = self.news(candidates, false);
-        let schema_facts = news
-            .par_iter()
-            .zip(self.predicates.par_iter())
-            .any(|((pairs, _), &p)| pairs.iter().any(|&(s, o)| schema.is_schema_fact([s, p, o])));
+        let total_new: usize = news.iter().map(|(pairs, _)| pairs.len()).sum();
+        let has_schema = |((pairs, _), &p): (&New, &u64)| {
+            pairs.iter().any(|&(s, o)| schema.is_schema_fact([s, p, o]))
+        };
+        let schema_facts = if news.len() > 1 && total_new >= PARALLEL_ITEMS_THRESHOLD {
+            news.par_iter()
+                .zip(self.predicates.par_iter())
+                .any(has_schema)
+        } else {
+            news.iter().zip(&self.predicates).any(has_schema)
+        };
         heap::phase("reasoner: install");
         self.install(news);
         let count = self.relations.iter().map(Relation::delta_len).sum();
@@ -1726,6 +1784,7 @@ impl Store {
             .relations
             .into_iter()
             .zip(self.predicates)
+            .filter(|&(_, p)| !internal(p))
             .map(|(relation, p)| (p, [relation.base.so, relation.recent.so]))
             .collect();
         let mut out = Vec::with_capacity(
@@ -1758,23 +1817,42 @@ impl Store {
         added: &(dyn Fn(Triple) -> bool + Sync),
         mut out: Vec<Triple>,
     ) -> Vec<Triple> {
-        let from_input: Vec<Triple> = self
-            .relations
-            .par_iter()
-            .zip(self.predicates.par_iter())
-            .flat_map_iter(|(relation, &p)| {
-                relation
-                    .input
-                    .so
+        let total_input: usize = self.relations.iter().map(|r| r.input.len()).sum();
+        let from_input: Vec<Triple> =
+            if self.relations.len() > 1 && total_input >= PARALLEL_ITEMS_THRESHOLD {
+                self.relations
+                    .par_iter()
+                    .zip(self.predicates.par_iter())
+                    .filter(|&(_, &p)| !internal(p))
+                    .flat_map_iter(|(relation, &p)| {
+                        relation
+                            .input
+                            .so
+                            .iter()
+                            .map(move |&(s, o)| [s, p, o])
+                            .filter(|&fact| input(fact))
+                    })
+                    .collect()
+            } else {
+                self.relations
                     .iter()
-                    .map(move |&(s, o)| [s, p, o])
-                    .filter(|&fact| input(fact))
-            })
-            .collect();
+                    .zip(&self.predicates)
+                    .filter(|&(_, &p)| !internal(p))
+                    .flat_map(|(relation, &p)| {
+                        relation
+                            .input
+                            .so
+                            .iter()
+                            .map(move |&(s, o)| [s, p, o])
+                            .filter(|&fact| input(fact))
+                    })
+                    .collect()
+            };
         let runs: Vec<(u64, [Arc<Pairs>; 2])> = self
             .relations
             .into_iter()
             .zip(self.predicates)
+            .filter(|&(_, p)| !internal(p))
             .map(|(relation, p)| (p, [relation.base.so, relation.recent.so]))
             .collect();
         // At most this many, so the list never grows by doubling: exactly, so a caller can
@@ -1809,17 +1887,31 @@ impl Store {
 
     /// Every stored fact (input and added) passing `keep`, in no particular order.
     fn facts_where(&self, keep: &(dyn Fn(Triple) -> bool + Sync)) -> Vec<Triple> {
-        self.relations
-            .par_iter()
-            .zip(self.predicates.par_iter())
-            .flat_map_iter(|(relation, &p)| {
-                [&relation.input, &relation.base, &relation.recent]
-                    .into_iter()
-                    .flat_map(|run| run.so.iter())
-                    .map(move |&(s, o)| [s, p, o])
-                    .filter(|&fact| keep(fact))
-            })
-            .collect()
+        if self.relations.len() > 1 && self.stored() >= PARALLEL_ITEMS_THRESHOLD {
+            self.relations
+                .par_iter()
+                .zip(self.predicates.par_iter())
+                .flat_map_iter(|(relation, &p)| {
+                    [&relation.input, &relation.base, &relation.recent]
+                        .into_iter()
+                        .flat_map(|run| run.so.iter())
+                        .map(move |&(s, o)| [s, p, o])
+                        .filter(|&fact| keep(fact))
+                })
+                .collect()
+        } else {
+            self.relations
+                .iter()
+                .zip(&self.predicates)
+                .flat_map(|(relation, &p)| {
+                    [&relation.input, &relation.base, &relation.recent]
+                        .into_iter()
+                        .flat_map(|run| run.so.iter())
+                        .map(move |&(s, o)| [s, p, o])
+                        .filter(|&fact| keep(fact))
+                })
+                .collect()
+        }
     }
 
     /// Every stored fact mentioning one of `terms`, in any position (some more than once);
@@ -1834,66 +1926,75 @@ impl Store {
         terms: &HashSet<u64>,
         stop: super::eval::Stop<'_>,
     ) -> Result<Vec<Triple>, Stopped> {
-        let parts: Vec<Vec<Triple>> = self
-            .relations
-            .par_iter()
-            .zip(self.predicates.par_iter())
-            .map(|(relation, &p)| -> Result<Vec<Triple>, Stopped> {
-                let mut out = Vec::new();
-                let poll = Poller::new(stop).ok_or(Stopped)?;
-                // The pairs of `slices`, each counted as it is read (a slice is
-                // a whole chunk, or the whole input); false once stopped.
-                let read = |out: &mut Vec<Triple>,
-                            slices: &mut dyn Iterator<Item = &[Pair]>,
-                            swapped: bool| {
-                    for slice in slices {
-                        out.extend(poll.counted(slice).map(|&(a, b)| match swapped {
-                            true => [b, p, a],
-                            false => [a, p, b],
-                        }));
-                        if poll.stopped() {
-                            return false;
-                        }
-                    }
-                    !poll.tick()
-                };
-                for run in [&relation.input, &relation.base, &relation.recent] {
-                    if terms.contains(&p) {
-                        if !read(
-                            &mut out,
-                            &mut run.so.chunks.iter().map(Vec::as_slice),
-                            false,
-                        ) {
-                            return Err(Stopped);
-                        }
-                        continue;
-                    }
-                    for &t in terms {
-                        if !read(&mut out, &mut run.so.range(t), false) {
-                            return Err(Stopped);
-                        }
-                    }
-                    match &run.os {
-                        Some(os) => {
-                            for &t in terms {
-                                if !read(&mut out, &mut os.range(t), true) {
-                                    return Err(Stopped);
-                                }
-                            }
-                        }
-                        None => {
-                            out.extend(
-                                poll.counted(run.so.iter())
-                                    .filter(|(_, o)| terms.contains(o))
-                                    .map(|&(s, o)| [s, p, o]),
-                            );
-                            poll.ended()?;
-                        }
+        let collect_rel = |(relation, &p): (&Relation, &u64)| -> Result<Vec<Triple>, Stopped> {
+            let mut out = Vec::new();
+            let poll = Poller::new(stop).ok_or(Stopped)?;
+            // The pairs of `slices`, each counted as it is read (a slice is
+            // a whole chunk, or the whole input); false once stopped.
+            let read = |out: &mut Vec<Triple>,
+                        slices: &mut dyn Iterator<Item = &[Pair]>,
+                        swapped: bool| {
+                for slice in slices {
+                    out.extend(poll.counted(slice).map(|&(a, b)| match swapped {
+                        true => [b, p, a],
+                        false => [a, p, b],
+                    }));
+                    if poll.stopped() {
+                        return false;
                     }
                 }
-                Ok(out)
-            })
-            .collect::<Result<_, _>>()?;
+                !poll.tick()
+            };
+            for run in [&relation.input, &relation.base, &relation.recent] {
+                if terms.contains(&p) {
+                    if !read(
+                        &mut out,
+                        &mut run.so.chunks.iter().map(Vec::as_slice),
+                        false,
+                    ) {
+                        return Err(Stopped);
+                    }
+                    continue;
+                }
+                for &t in terms {
+                    if !read(&mut out, &mut run.so.range(t), false) {
+                        return Err(Stopped);
+                    }
+                }
+                match &run.os {
+                    Some(os) => {
+                        for &t in terms {
+                            if !read(&mut out, &mut os.range(t), true) {
+                                return Err(Stopped);
+                            }
+                        }
+                    }
+                    None => {
+                        out.extend(
+                            poll.counted(run.so.iter())
+                                .filter(|(_, o)| terms.contains(o))
+                                .map(|&(s, o)| [s, p, o]),
+                        );
+                        poll.ended()?;
+                    }
+                }
+            }
+            Ok(out)
+        };
+        let parts: Vec<Vec<Triple>> =
+            if self.relations.len() > 1 && self.stored() >= PARALLEL_ITEMS_THRESHOLD {
+                self.relations
+                    .par_iter()
+                    .zip(self.predicates.par_iter())
+                    .map(collect_rel)
+                    .collect::<Result<_, _>>()?
+            } else {
+                self.relations
+                    .iter()
+                    .zip(&self.predicates)
+                    .map(collect_rel)
+                    .collect::<Result<_, _>>()?
+            };
         // A task the stop fired after (it read nothing more) still left facts out: the stop is
         // latched, so asking it again tells.
         if stop() {
@@ -1910,27 +2011,36 @@ impl Store {
         terms: &TermSet,
         stop: super::eval::Stop<'_>,
     ) -> Result<Vec<Triple>, Stopped> {
-        let parts: Vec<Vec<Triple>> = self
-            .relations
-            .par_iter()
-            .zip(self.predicates.par_iter())
-            .map(|(relation, &p)| -> Result<Vec<Triple>, Stopped> {
-                let poll = Poller::new(stop).ok_or(Stopped)?;
-                let whole = terms.contains(p);
-                let mut out = Vec::new();
-                for run in [&relation.input, &relation.base, &relation.recent] {
-                    for chunk in &run.so.chunks {
-                        out.extend(
-                            poll.counted(chunk)
-                                .filter(|&&(s, o)| whole || terms.contains(s) || terms.contains(o))
-                                .map(|&(s, o)| [s, p, o]),
-                        );
-                        poll.ended()?;
-                    }
+        let scan_rel = |(relation, &p): (&Relation, &u64)| -> Result<Vec<Triple>, Stopped> {
+            let poll = Poller::new(stop).ok_or(Stopped)?;
+            let whole = terms.contains(p);
+            let mut out = Vec::new();
+            for run in [&relation.input, &relation.base, &relation.recent] {
+                for chunk in &run.so.chunks {
+                    out.extend(
+                        poll.counted(chunk)
+                            .filter(|&&(s, o)| whole || terms.contains(s) || terms.contains(o))
+                            .map(|&(s, o)| [s, p, o]),
+                    );
+                    poll.ended()?;
                 }
-                Ok(out)
-            })
-            .collect::<Result<_, _>>()?;
+            }
+            Ok(out)
+        };
+        let parts: Vec<Vec<Triple>> =
+            if self.relations.len() > 1 && self.stored() >= PARALLEL_ITEMS_THRESHOLD {
+                self.relations
+                    .par_iter()
+                    .zip(self.predicates.par_iter())
+                    .map(scan_rel)
+                    .collect::<Result<_, _>>()?
+            } else {
+                self.relations
+                    .iter()
+                    .zip(&self.predicates)
+                    .map(scan_rel)
+                    .collect::<Result<_, _>>()?
+            };
         if stop() {
             return Err(Stopped);
         }
@@ -1947,12 +2057,32 @@ impl Store {
 
     /// Makes `news` (per relation: the open part, the closed part) the relations' deltas.
     fn install(&mut self, news: Vec<New>) {
-        self.merged += self
+        let active = news.iter().filter(|(pairs, _)| pairs.len > 0).count();
+        let work: usize = self
             .relations
-            .par_iter_mut()
-            .zip(news.into_par_iter())
-            .map(|(relation, (pairs, marks))| relation.advance(pairs, marks) as u64)
-            .sum::<u64>();
+            .iter()
+            .zip(&news)
+            .map(|(relation, (pairs, _))| {
+                if pairs.len == 0 {
+                    0
+                } else {
+                    pairs.len() + relation.recent.len()
+                }
+            })
+            .sum();
+        self.merged += if active > 1 && work >= PARALLEL_ITEMS_THRESHOLD {
+            self.relations
+                .par_iter_mut()
+                .zip(news.into_par_iter())
+                .map(|(relation, (pairs, marks))| relation.advance(pairs, marks) as u64)
+                .sum::<u64>()
+        } else {
+            self.relations
+                .iter_mut()
+                .zip(news)
+                .map(|(relation, (pairs, marks))| relation.advance(pairs, marks) as u64)
+                .sum::<u64>()
+        };
     }
 
     /// Reserves the closed part of `p`'s relation for `family` (a family that reads and
@@ -1977,7 +2107,11 @@ impl Store {
             })
             .filter(|(_, _, pairs)| !pairs.is_empty())
             .collect();
-        parts.par_sort_by_key(|&(p, _, _)| p);
+        if parts.len() >= PARALLEL_SORT_THRESHOLD {
+            parts.par_sort_by_key(|&(p, _, _)| p);
+        } else {
+            parts.sort_by_key(|&(p, _, _)| p);
+        }
         type Lists = (Vec<Vec<Pair>>, Vec<Vec<Pair>>);
         let mut groups: Vec<(usize, Lists)> = Vec::new();
         for (p, family, pairs) in parts {
@@ -2011,19 +2145,31 @@ impl Store {
                 false => open_lists.push(pairs),
             }
         }
-        // Keep only facts not already known, per predicate and in parallel.
-        let groups: Vec<(usize, New)> = groups
-            .into_par_iter()
-            .map(|(index, (mut open, mut closed))| {
-                if check {
-                    let relation = &self.relations[index];
-                    for part in open.iter_mut().chain(closed.iter_mut()) {
-                        part.retain(|&(s, o)| !relation.contains(s, o));
-                    }
-                }
-                (index, new_pairs(open, closed))
+        // Keep only facts not already known, per predicate (in parallel once the batch is large).
+        let total_pairs: usize = groups
+            .iter()
+            .map(|(_, (open, closed))| {
+                open.iter()
+                    .chain(closed.iter())
+                    .map(Vec::len)
+                    .sum::<usize>()
             })
-            .collect();
+            .sum();
+        let build_group = |(index, (mut open, mut closed)): (usize, Lists)| {
+            if check {
+                let relation = &self.relations[index];
+                for part in open.iter_mut().chain(closed.iter_mut()) {
+                    part.retain(|&(s, o)| !relation.contains(s, o));
+                }
+            }
+            (index, new_pairs(open, closed))
+        };
+        let groups: Vec<(usize, New)> =
+            if groups.len() > 1 && total_pairs >= PARALLEL_ITEMS_THRESHOLD {
+                groups.into_par_iter().map(build_group).collect()
+            } else {
+                groups.into_iter().map(build_group).collect()
+            };
         let mut news: Vec<New> = self
             .relations
             .iter()
@@ -2054,7 +2200,9 @@ impl Visits for Store {
                     if !visit.skip() {
                         return;
                     }
-                    relation.scan(s, o, seg, &mut |at| on(visit, p, at));
+                    if !internal(p) {
+                        relation.scan(s, o, seg, &mut |at| on(visit, p, at));
+                    }
                 }
             }
         }
@@ -2071,8 +2219,9 @@ impl Visits for Store {
         let size = match p {
             Some(p) => self.relation(p).map_or(0, |r| r.estimate(s, o, seg, probe)),
             None => probe
-                .counted(&self.relations)
-                .map(|r| r.estimate(s, o, seg, probe))
+                .counted(self.relations_of(None))
+                .filter(|&(p, _)| !internal(p))
+                .map(|(_, r)| r.estimate(s, o, seg, probe))
                 .sum(),
         };
         probe.ended()?;
@@ -2095,6 +2244,7 @@ impl Visits for Store {
         // is `Err`.
         let positions = probe
             .counted(self.relations_of(p))
+            .filter(|&(predicate, _)| p.is_some() || !internal(predicate))
             .map(|(_, relation)| {
                 let slices = relation.matching(s, o, seg)?;
                 Some(
@@ -2122,7 +2272,10 @@ impl Visits for Store {
         // range far into one key's chunks passes every slice before it).
         let poll = visit.poller();
         let mut at = 0;
-        'relations: for (p, relation) in poll.counted(self.relations_of(p)) {
+        'relations: for (predicate, relation) in poll.counted(self.relations_of(p)) {
+            if p.is_none() && internal(predicate) {
+                continue;
+            }
             let slices = relation
                 .matching(s, o, seg)
                 .expect("matches_len gave slices");
@@ -2156,7 +2309,7 @@ impl Visits for Store {
                     }
                     going = match slice.old && relation.delta.contains(s, o) {
                         true => visit.skip(),
-                        false => visit.fact([s, p, o]),
+                        false => visit.fact([s, predicate, o]),
                     };
                 });
                 if !going {
@@ -2347,7 +2500,8 @@ impl Equality {
                     if t[0] != t[2] {
                         merged.push(t[0]);
                     }
-                } else if t.iter().any(|&term| has_partner(term) == Ok(true))
+                } else if !internal(t[1])
+                    && t.iter().any(|&term| has_partner(term) == Ok(true))
                     && !produced.contains(&t)
                 {
                     seeds.push(t);
@@ -2359,7 +2513,7 @@ impl Equality {
         merged.dedup();
         for &a in &merged {
             let mut push = |t: Triple| {
-                if t[1] != same_as {
+                if t[1] != same_as && !internal(t[1]) {
                     seeds.push(t);
                 }
             };
@@ -2376,76 +2530,103 @@ impl Equality {
         if poll.stopped() {
             return Err(operation.interrupted());
         }
-        seeds.par_sort_unstable();
+        if seeds.len() >= PARALLEL_SORT_THRESHOLD {
+            seeds.par_sort_unstable();
+        } else {
+            seeds.sort_unstable();
+        }
         seeds.dedup();
         self.member_scans += 3 * seeds.len() as u64;
         let room = room_budget(operation)?;
         let refused = |_: BudgetExceeded| operation.refuse(MemoryStopCause::OverLimit);
         // Each thread's copies, charged a seed at a time before they are made, then moved
         // into one list once; its reads count on the thread's own poller.
-        let chunks = seeds
-            .par_iter()
-            .try_fold(
-                || {
-                    (
-                        ChargedVec::new(&room),
-                        ChargedVec::new(&room),
-                        Poller::new(stop),
-                    )
-                },
-                // The fold's error: `Some` a refusal, `None` a stop. Either ends the thread's
-                // fold (a stopped thread passed over each later seed).
-                |(mut copies, mut scratch, poll),
-                 &[s, p, o]|
-                 -> Result<_, Option<BudgetExceeded>> {
-                    if let Some(poll) = poll.as_ref().filter(|poll| !poll.stopped()) {
-                        let (ms, mp, mo) = (
-                            self.members(store, s, poll).map_err(|Stopped| None)?,
-                            self.members(store, p, poll).map_err(|Stopped| None)?,
-                            self.members(store, o, poll).map_err(|Stopped| None)?,
-                        );
-                        let bound = copies_at_most([&ms, &mp, &mo]);
-                        // The product of its classes, a probe each, counted ahead a run of at
-                        // most POLL_UNITS objects at a time ([`Visit::ahead`]'s rule): stopped,
-                        // it ends there, and the operation ends with what it
-                        // made. A tick and a stop check per probe were a quarter of the read
-                        // layer's cost on replication (REAS-2 timing, p2-reas2-abl-v1).
-                        let probe = Probe::of(poll);
-                        append_copies(&mut copies, &mut scratch, bound, |out| {
-                            for &s in &ms {
-                                for &p in &mp {
-                                    for objects in mo.chunks(RUN) {
-                                        if poll.attempt(objects.len()) {
-                                            return;
-                                        }
-                                        for &o in objects {
-                                            let fact = [s, p, o];
-                                            match store.holds(fact, probe) {
-                                                Ok(false) => out.push(fact),
-                                                Ok(true) => {}
-                                                Err(Stopped) => return,
-                                            }
-                                        }
+        let extend_seed = |copies: &mut _,
+                           scratch: &mut _,
+                           poll: &Option<Poller<'_>>,
+                           [s, p, o]: Triple|
+         -> Result<(), Option<BudgetExceeded>> {
+            if let Some(poll) = poll.as_ref().filter(|poll| !poll.stopped()) {
+                let (ms, mp, mo) = (
+                    self.members(store, s, poll).map_err(|Stopped| None)?,
+                    self.members(store, p, poll).map_err(|Stopped| None)?,
+                    self.members(store, o, poll).map_err(|Stopped| None)?,
+                );
+                let bound = copies_at_most([&ms, &mp, &mo]);
+                // The product of its classes, a probe each, counted ahead a run of at
+                // most POLL_UNITS objects at a time ([`Visit::ahead`]'s rule): stopped,
+                // it ends there, and the operation ends with what it
+                // made. A tick and a stop check per probe were a quarter of the read
+                // layer's cost on replication (REAS-2 timing, p2-reas2-abl-v1).
+                let probe = Probe::of(poll);
+                append_copies(copies, scratch, bound, |out| {
+                    for &s in &ms {
+                        for &p in &mp {
+                            for objects in mo.chunks(RUN) {
+                                if poll.attempt(objects.len()) {
+                                    return;
+                                }
+                                for &o in objects {
+                                    let fact = [s, p, o];
+                                    match store.holds(fact, probe) {
+                                        Ok(false) => out.push(fact),
+                                        Ok(true) => {}
+                                        Err(Stopped) => return,
                                     }
                                 }
                             }
-                        })
-                        .map_err(Some)?;
-                        if poll.stopped() {
-                            return Err(None);
                         }
-                    } else {
-                        return Err(None);
                     }
-                    Ok((copies, scratch, poll))
-                },
-            )
-            .map(|folded| folded.map(|(copies, _scratch, _poll)| copies))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|ended| match ended {
-                Some(exceeded) => refused(exceeded),
-                None => operation.interrupted(),
-            })?;
+                })
+                .map_err(Some)?;
+                if poll.stopped() {
+                    return Err(None);
+                }
+            } else {
+                return Err(None);
+            }
+            Ok(())
+        };
+        let chunks = if seeds.is_empty() {
+            Vec::new()
+        } else if seeds.len() >= PARALLEL_EQUALITY_SEEDS {
+            seeds
+                .par_iter()
+                .try_fold(
+                    || {
+                        (
+                            ChargedVec::new(&room),
+                            ChargedVec::new(&room),
+                            Poller::new(stop),
+                        )
+                    },
+                    |(mut copies, mut scratch, poll), &fact| {
+                        extend_seed(&mut copies, &mut scratch, &poll, fact)?;
+                        Ok((copies, scratch, poll))
+                    },
+                )
+                .map(|folded| folded.map(|(copies, _scratch, _poll)| copies))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|ended| match ended {
+                    Some(exceeded) => refused(exceeded),
+                    None => operation.interrupted(),
+                })?
+        } else {
+            let (mut copies, mut scratch, poll) = (
+                ChargedVec::new(&room),
+                ChargedVec::new(&room),
+                Poller::new(stop),
+            );
+            for &fact in &seeds {
+                extend_seed(&mut copies, &mut scratch, &poll, fact).map_err(
+                    |ended| match ended {
+                        Some(exceeded) => refused(exceeded),
+                        None => operation.interrupted(),
+                    },
+                )?;
+            }
+            vec![copies]
+        };
         // A thread that stopped left facts out; the stop is latched, so asking it tells.
         if stop() {
             return Err(operation.interrupted());
@@ -2519,9 +2700,37 @@ struct Representatives {
     shared: TermSet,
     listing: Listing,
     merges: usize,
+    list_aliases: HashMap<u64, u64>,
 }
 
 impl Representatives {
+    fn rewrite(&self, fact: Triple) -> Triple {
+        let mut fact = self.classes.rewrite(fact);
+        while let Some(&predicate) = self.list_aliases.get(&fact[1]) {
+            fact[1] = predicate;
+        }
+        fact
+    }
+
+    fn remap_list_predicates(
+        &mut self,
+        predicates: &mut Predicates,
+        lost: &mut HashSet<u64>,
+    ) -> bool {
+        let moved: Vec<_> = lost
+            .iter()
+            .filter_map(|&cell| predicates.remap(cell, self.classes.representative(cell)))
+            .flatten()
+            .collect();
+        let remapped = !moved.is_empty();
+        for (from, to) in moved {
+            self.list_aliases.insert(from, to);
+            self.stale.insert(from);
+            lost.insert(from);
+        }
+        remapped
+    }
+
     /// Merges the classes `pairs` equate; returns the terms that lost their place.
     fn merge(&mut self, pairs: &[(u64, u64)]) -> HashSet<u64> {
         let lost: HashSet<u64> = self.classes.union_all(pairs).into_iter().collect();
@@ -2562,9 +2771,15 @@ impl Representatives {
         let scan = COLLECT_BY_SCAN.get().unwrap_or(scan);
         if !scan {
             extra.extend(store.mentioning(lost, stop)?);
-            extra
-                .par_iter_mut()
-                .for_each(|fact| *fact = self.classes.rewrite(*fact));
+            if extra.len() >= PARALLEL_SORT_THRESHOLD {
+                extra
+                    .par_iter_mut()
+                    .for_each(|fact| *fact = self.rewrite(*fact));
+            } else {
+                extra
+                    .iter_mut()
+                    .for_each(|fact| *fact = self.rewrite(*fact));
+            }
             keep_unheld(store, &mut extra, &Poller::new(stop).ok_or(Stopped)?)?;
             return Ok(segments(extra));
         }
@@ -2572,10 +2787,17 @@ impl Representatives {
         lost.iter().for_each(|&term| terms.insert(term));
         let mut facts = store.scan_mentioning(&terms, stop)?;
         facts.append(&mut extra);
-        facts
-            .par_iter_mut()
-            .for_each(|fact| *fact = self.classes.rewrite(*fact));
-        facts.par_sort_unstable_by_key(|&[s, p, o]| (p, s, o));
+        if facts.len() >= PARALLEL_SORT_THRESHOLD {
+            facts
+                .par_iter_mut()
+                .for_each(|fact| *fact = self.rewrite(*fact));
+            facts.par_sort_unstable_by_key(|&[s, p, o]| (p, s, o));
+        } else {
+            facts
+                .iter_mut()
+                .for_each(|fact| *fact = self.rewrite(*fact));
+            facts.sort_unstable_by_key(|&[s, p, o]| (p, s, o));
+        }
         facts.dedup();
         store.retain_new(&mut facts, &Poller::new(stop).ok_or(Stopped)?)?;
         Ok(split(facts))
@@ -2782,14 +3004,23 @@ pub(crate) fn fact_rules<S: Source + ?Sized>(
     rules: &[Rule],
     lists: Option<&ListVocabulary>,
     diagnostics: &mut Vec<super::lists::ListDiagnostic>,
-) -> Vec<Rule> {
+    predicates: &mut Predicates,
+    poll: &Poller<'_>,
+) -> (Vec<Rule>, usize) {
     let mut out: Vec<Rule> = rules
         .iter()
         .filter(|r| r.head != Head::Inconsistent)
         .cloned()
         .collect();
+    let templates = out.len();
     if let Some(vocabulary) = lists {
-        let (list_rules, found) = instantiate(vocabulary, &AllFacts(source));
+        let (list_rules, _, found, _) = super::lists::compile(
+            vocabulary,
+            &AllFacts(source, poll),
+            predicates,
+            RuleKind::Inference,
+            None,
+        );
         out.extend(
             list_rules
                 .into_iter()
@@ -2797,102 +3028,21 @@ pub(crate) fn fact_rules<S: Source + ?Sized>(
         );
         *diagnostics = found;
     }
-    out
+    (out, templates)
 }
 
-/// The input's list cells as written: the runs the store started with, which no round
-/// merges ([`Relation::advance`]), read only for a list past the cap. Named by the final
-/// classes' representatives where the run keeps them: a representative's cells are its
-/// members' (a name that represents nothing has none). Each member read counts on `poll`;
-/// past its stop nothing is read, and the run is interrupted.
-struct Written<'a, 'p> {
-    store: &'a Store,
-    classes: Option<&'a EqualityClasses>,
-    poll: &'a Poller<'p>,
-}
-
-impl Written<'_, '_> {
-    /// `predicate`'s pairs the store started with: apart since the first round, which every
-    /// run has ([`Relation::advance`]).
-    fn run(&self, predicate: u64) -> Option<&Pairs> {
-        let relation = self.store.relation(predicate)?;
-        debug_assert!(!relation.fresh, "a round has run");
-        Some(&*relation.input.so)
-    }
-
-    fn named(&self, x: u64) -> u64 {
-        self.classes.map_or(x, |classes| classes.representative(x))
-    }
-}
-
-impl super::lists::Facts for Written<'_, '_> {
-    fn objects(&self, subject: u64, predicate: u64) -> Vec<u64> {
-        let (Some(run), true) = (self.run(predicate), self.named(subject) == subject) else {
-            return Vec::new();
-        };
-        let one = [subject];
-        let members = (self.classes).and_then(|c| c.class_of(subject));
-        let mut objects = Vec::new();
-        for &member in members.unwrap_or(&one) {
-            if self.poll.tick() {
-                return Vec::new();
-            }
-            let cells = run.range(member).flatten();
-            objects.extend(cells.map(|&(_, o)| self.named(o)));
-        }
-        objects.sort_unstable();
-        objects.dedup();
-        objects
-    }
-
-    fn pairs(&self, predicate: u64) -> Vec<(u64, u64)> {
-        let pairs = self.run(predicate).into_iter().flat_map(Pairs::iter);
-        let named = pairs.map(|&(s, o)| (self.named(s), self.named(o)));
-        let mut pairs: Vec<(u64, u64)> = named.collect();
-        pairs.sort_unstable();
-        pairs.dedup();
-        pairs
-    }
-
-    fn unmerged(&self) -> Option<&dyn super::lists::Unmerged> {
-        self.classes.map(|_| self as &dyn super::lists::Unmerged)
-    }
-}
-
-/// The input's cells by the names the store started with: each node its own, its objects
-/// unrenamed, for a list whose cells as written the final classes merge past the cap.
-impl super::lists::Unmerged for Written<'_, '_> {
-    fn cells(&self, node: u64, predicate: u64) -> Vec<u64> {
-        let Some(run) = self.run(predicate).filter(|_| !self.poll.tick()) else {
-            return Vec::new();
-        };
-        let mut objects: Vec<u64> = run.range(node).flatten().map(|&(_, o)| o).collect();
-        objects.sort_unstable();
-        objects.dedup();
-        objects
-    }
-
-    fn equal(&self, x: u64) -> Option<&[u64]> {
-        (self.classes).and_then(|c| c.class_of(x))
-    }
-
-    fn named(&self, x: u64) -> u64 {
-        Written::named(self, x)
-    }
-
-    fn stopped(&self) -> bool {
-        self.poll.tick()
-    }
-}
-
-/// The consistency rules of `rules`, plus the list ones instantiated over `source`, and
-/// those of a list past the cap over `source` read from `written`, its cells as written
-/// ([`super::lists::instantiate_written`]).
-pub(crate) fn consistency_rules<S: Source + ?Sized>(
-    source: &S,
+/// The consistency rules and the pairwise list checks over `source`; the member lists of
+/// the `owl:AllDisjointProperties` axioms they read go to `disjoint_lists`.
+#[allow(clippy::too_many_arguments)]
+fn consistency_rules(
+    source: &Current<'_>,
     rules: &[Rule],
     lists: Option<&ListVocabulary>,
-    written: Option<&dyn super::lists::Facts>,
+    projection: Option<&ListVocabulary>,
+    classes: Option<&EqualityClasses>,
+    diagnostics: &mut Vec<super::lists::ListDiagnostic>,
+    disjoint_lists: &mut Vec<Vec<u64>>,
+    poll: &Poller<'_>,
 ) -> Vec<Rule> {
     let mut out: Vec<Rule> = rules
         .iter()
@@ -2900,8 +3050,34 @@ pub(crate) fn consistency_rules<S: Source + ?Sized>(
         .cloned()
         .collect();
     if let Some(vocabulary) = lists {
-        let (list_rules, _, _) =
-            super::lists::instantiate_written(vocabulary, &AllFacts(source), written);
+        let written = ScannedFacts(
+            |[s, p, o]: [Option<u64>; 3], found: &mut dyn FnMut(Triple)| {
+                if poll.tick() {
+                    return Err(Stopped);
+                }
+                if let Some((p, r)) = p.and_then(|p| source.store.relation(p).map(|r| (p, r))) {
+                    let mut visit = Visit::new(poll, found);
+                    r.input.scan(s, o, &|_, _| true, &r.missed, &mut |at| {
+                        on(&mut visit, p, at)
+                    });
+                }
+                poll.ended()
+            },
+            poll,
+        );
+        let (list_rules, _, found, members) = super::lists::compile(
+            projection.unwrap_or(vocabulary),
+            &AllFacts(source, poll),
+            &mut Predicates::default(),
+            RuleKind::Consistency,
+            Some(WrittenLists {
+                vocabulary,
+                facts: &written,
+                projection: classes,
+            }),
+        );
+        diagnostics.extend(found);
+        *disjoint_lists = members;
         out.extend(
             list_rules
                 .into_iter()
@@ -3100,6 +3276,7 @@ pub fn materialise_representatives_with(
         shared: TermSet::default(),
         listing,
         merges: 0,
+        list_aliases: HashMap::new(),
     });
     if representatives.is_none() && listing == Listing::Representatives {
         // Every fact: the input's too.
@@ -3115,7 +3292,11 @@ pub fn materialise_representatives_with(
             memory,
         )?;
         result.derived.extend(input_facts);
-        result.derived.par_sort_unstable();
+        if result.derived.len() >= PARALLEL_SORT_THRESHOLD {
+            result.derived.par_sort_unstable();
+        } else {
+            result.derived.sort_unstable();
+        }
         result.derived.dedup();
         return Ok(result);
     }
@@ -3159,6 +3340,19 @@ fn give_classes(
 /// Whether the rule's guards see the classes ([`Guard::OverClasses`]).
 fn sees_classes(rule: &Rule) -> bool {
     matches!(rule.guards.as_slice(), [Guard::OverClasses { .. }])
+}
+
+/// Grounding and schema recognition see the same vocabulary after a merge.
+fn project_list_schema(
+    schema: &mut std::borrow::Cow<'_, Schema>,
+    lists: Option<&ListVocabulary>,
+    representatives: &Representatives,
+) {
+    if let Some(vocabulary) =
+        lists.and_then(|lists| lists.projected(|id| representatives.classes.representative(id)))
+    {
+        schema.to_mut().set_list_projection(vocabulary);
+    }
 }
 
 /// Semi-naive evaluation to the fixpoint, from a store holding the input as its delta;
@@ -3263,6 +3457,7 @@ fn run_body(
     // Facts to add in the first round, already checked against the store: the input's stale
     // facts rewritten, where the input asserts equalities.
     let mut pending: Segments = Vec::new();
+    let mut schema = std::borrow::Cow::Borrowed(schema);
     if let Some(reps) = &mut representatives {
         // The input's equalities, read as the rounds' sequential stages read: on a poller
         // of the operation's stop, its result checked before use.
@@ -3283,6 +3478,7 @@ fn run_body(
         check_stop()?;
         let lost = reps.merge(&pairs);
         if !lost.is_empty() {
+            project_list_schema(&mut schema, lists, reps);
             pending = reps
                 .rewrites(&store, &lost, Vec::new(), stop)
                 .map_err(|Stopped| Interrupted::default())?;
@@ -3316,7 +3512,17 @@ fn run_body(
                 store: &store,
                 stale,
             };
-            let mut source = fact_rules(&current, &rules, lists, &mut result.diagnostics);
+            let (mut source, templates) = fact_rules(
+                &current,
+                &rules,
+                schema.list_projection().or(lists),
+                &mut result.diagnostics,
+                &mut program.list_predicates,
+                &stage,
+            );
+            stage.ended().map_err(|Stopped| Interrupted::default())?;
+            // Replacement-rule removal can change the template prefix only without a projection.
+            debug_assert!(equality.is_none() || schema.list_projection().is_none());
             if let Some(equality) = &equality {
                 source.retain(|r| !is_replacement_rule(r, equality.same_as));
             }
@@ -3324,16 +3530,35 @@ fn run_body(
                 give_classes(&mut source, reps, &mut guard_classes, &mut guarded);
             }
             // The first round grounds everything; later ones through new schema facts
-            // only (list rules in full, deduplicated).
+            // only (list rules in full, deduplicated). They count on the round's poller: a
+            // stopped grounding ends the run, and the program goes with it.
+            let stopped = |Stopped| Interrupted::default();
             if result.rounds == 1 || reground_all {
-                program.ground(&current, schema, &source);
+                program
+                    .ground_until(&current, &schema, &source, &stage)
+                    .map_err(stopped)?;
             } else {
-                program.ground_delta(&current, schema, &source);
+                // A projected list operand can be a schema predicate with older facts.
+                // The projection is present only when a representative rewrote its vocabulary.
+                let prefix = if schema.list_projection().is_some() {
+                    templates
+                } else {
+                    source.len()
+                };
+                let (templates, list_rules) = source.split_at(prefix);
+                program
+                    .ground_delta_until(&current, &schema, templates, &stage)
+                    .map_err(stopped)?;
+                program
+                    .ground_until(&current, &schema, list_rules, &stage)
+                    .map_err(stopped)?;
                 if reevaluate {
                     // After a merge, a guard that sees the classes can hold for an instance
                     // grounding left out: those rules ground again in full.
                     source.retain(sees_classes);
-                    program.ground(&current, schema, &source);
+                    program
+                        .ground_until(&current, &schema, &source, &stage)
+                        .map_err(stopped)?;
                 }
             }
             reground_all = false;
@@ -3368,9 +3593,8 @@ fn run_body(
         };
         // Heads naming a former representative (constants of rules grounded before it
         // lost its place) derive its representative's fact instead.
-        let classes = representatives.as_ref().map(|r| &r.classes);
-        let rewrite = |fact: Triple| match classes {
-            Some(classes) if stale.mentioned(fact) => classes.rewrite(fact),
+        let rewrite = |fact: Triple| match &representatives {
+            Some(reps) if stale.mentioned(fact) => reps.rewrite(fact),
             _ => fact,
         };
         let rewrite: Option<&(dyn Fn(Triple) -> Triple + Sync)> =
@@ -3496,8 +3720,10 @@ fn run_body(
                 .filter(|(p, _)| *p == same_as)
                 .flat_map(|(_, pairs)| pairs.iter().copied().filter(|(s, o)| s != o))
                 .collect();
-            let lost = reps.merge(&pairs);
+            let mut lost = reps.merge(&pairs);
             if !lost.is_empty() {
+                reground_all |= reps.remap_list_predicates(&mut program.list_predicates, &mut lost);
+                project_list_schema(&mut schema, lists, reps);
                 let mut moved: Vec<Triple> = Vec::new();
                 for (_, list) in &mut candidates {
                     for (p, pairs) in list.iter_mut() {
@@ -3540,7 +3766,7 @@ fn run_body(
         heap::phase("reasoner: merge");
         let clock = std::time::Instant::now();
         // Every candidate was checked against the store, which a round doesn't change.
-        let (new, schema_facts) = store.advance_new(candidates, schema);
+        let (new, schema_facts) = store.advance_new(candidates, &schema);
         phases.merge += clock.elapsed();
         phases.new_facts += new as u64;
         result.counters.store_bytes.push(store.bytes());
@@ -3567,17 +3793,23 @@ fn run_body(
             stale,
         };
         let poll = Poller::new(stop).ok_or_else(Interrupted::default)?;
-        let written = Written {
-            store: &store,
-            classes: representatives.as_ref().map(|reps| &reps.classes),
-            poll: &poll,
-        };
-        let mut checks = consistency_rules(&current, &rules, lists, Some(&written));
+        let mut checks = consistency_rules(
+            &current,
+            &rules,
+            lists,
+            schema.list_projection(),
+            representatives.as_ref().map(|reps| &reps.classes),
+            &mut result.diagnostics,
+            &mut result.disjoint_lists,
+            &poll,
+        );
         poll.ended().map_err(|Stopped| Interrupted::default())?;
         if let Some(reps) = &representatives {
             give_classes(&mut checks, reps, &mut guard_classes, &mut guarded);
         }
-        program.ground(&current, schema, &checks);
+        program
+            .ground_until(&current, &schema, &checks, &poll)
+            .map_err(|Stopped| Interrupted::default())?;
     }
     let reads = Reads::of(
         program.rules.iter().chain(
@@ -3610,6 +3842,7 @@ fn run_body(
         &[],
         &mut found,
         stop,
+        None,
     )?;
     result.violations = found;
     result.counters.lookups_without_order = store
@@ -3643,7 +3876,11 @@ fn run_body(
             derived
         }
     };
-    derived.par_sort_unstable();
+    if derived.len() >= PARALLEL_SORT_THRESHOLD {
+        derived.par_sort_unstable();
+    } else {
+        derived.sort_unstable();
+    }
     result.derived = derived;
     heap::phase("reasoner: done");
     Ok(result)
@@ -3742,69 +3979,92 @@ fn list(
             // room for the others before it is handed on. Each class expansion is a product
             // of members, each copy a probe of the input: counted on the thread's poller
             // before it is made, from the same one class lookup per term (sweep M12).
-            let facts = store.facts_where(&|fact| current(fact) && shared.mentioned(fact));
+            let facts = store
+                .facts_where(&|fact| !internal(fact[1]) && current(fact) && shared.mentioned(fact));
             let room = room_budget(operation)?;
             let refused = |_: BudgetExceeded| operation.refuse(MemoryStopCause::OverLimit);
             let stop: super::eval::Stop<'_> = &|| operation.fired();
-            let chunks = facts
-                .par_iter()
-                .try_fold(
-                    || {
-                        (
-                            ChargedVec::new(&room),
-                            ChargedVec::new(&room),
-                            Poller::new(stop),
-                        )
-                    },
-                    // The fold's error: `Some` a refusal, `None` a stop. Either ends the
-                    // thread's fold before it touches the next fact (a
-                    // stopped thread looked up every later fact's classes), as the equality
-                    // fold's does.
-                    |(mut copies, mut scratch, poll), fact| -> Result<_, Option<BudgetExceeded>> {
-                        #[cfg(test)]
-                        crate::witness::add(crate::witness::Site::ExpandedFact, 1);
-                        let live = Poller::live(&poll).map_err(|Stopped| None)?;
-                        let [ms, mp, mo] = fact.each_ref().map(|id| {
-                            reps.classes
-                                .class_of(*id)
-                                .unwrap_or(std::slice::from_ref(id))
-                        });
-                        let bound = copies_at_most([ms, mp, mo]);
-                        // A fact's copies are counted as they are made, a run of at most
-                        // POLL_UNITS objects at a time ([`Visit::ahead`]'s rule): a product
-                        // counted whole ran its full length past a stop that fired while it
-                        // was made.
-                        append_copies(&mut copies, &mut scratch, bound, |out| {
-                            for &s in ms {
-                                for &p in mp {
-                                    let relation = store.relation(p);
-                                    for objects in mo.chunks(RUN) {
-                                        if live.attempt(objects.len()) {
-                                            return;
-                                        }
-                                        for &o in objects {
-                                            let input = relation.is_some_and(|relation| {
-                                                relation.input.contains(s, o)
-                                            });
-                                            if !input {
-                                                out.push([s, p, o]);
-                                            }
-                                        }
+            let extend_fact = |copies: &mut _,
+                               scratch: &mut _,
+                               poll: &Option<Poller<'_>>,
+                               fact: &Triple|
+             -> Result<(), Option<BudgetExceeded>> {
+                #[cfg(test)]
+                crate::witness::add(crate::witness::Site::ExpandedFact, 1);
+                let live = Poller::live(poll).map_err(|Stopped| None)?;
+                let [ms, mp, mo] = fact.each_ref().map(|id| {
+                    reps.classes
+                        .class_of(*id)
+                        .unwrap_or(std::slice::from_ref(id))
+                });
+                let bound = copies_at_most([ms, mp, mo]);
+                // A fact's copies are counted as they are made, a run of at most
+                // POLL_UNITS objects at a time ([`Visit::ahead`]'s rule): a product
+                // counted whole ran its full length past a stop that fired while it
+                // was made.
+                append_copies(copies, scratch, bound, |out| {
+                    for &s in ms {
+                        for &p in mp {
+                            let relation = store.relation(p);
+                            for objects in mo.chunks(RUN) {
+                                if live.attempt(objects.len()) {
+                                    return;
+                                }
+                                for &o in objects {
+                                    let input = relation
+                                        .is_some_and(|relation| relation.input.contains(s, o));
+                                    if !input {
+                                        out.push([s, p, o]);
                                     }
                                 }
                             }
-                        })
-                        .map_err(Some)?;
-                        live.ended().map_err(|Stopped| None)?;
-                        Ok((copies, scratch, poll))
-                    },
-                )
-                .map(|folded| folded.map(|(copies, _scratch, _poll)| copies))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|ended| match ended {
-                    Some(exceeded) => refused(exceeded),
-                    None => operation.interrupted(),
-                })?;
+                        }
+                    }
+                })
+                .map_err(Some)?;
+                live.ended().map_err(|Stopped| None)?;
+                Ok(())
+            };
+            let chunks = if facts.is_empty() {
+                Vec::new()
+            } else if facts.len() >= PARALLEL_EQUALITY_SEEDS {
+                facts
+                    .par_iter()
+                    .try_fold(
+                        || {
+                            (
+                                ChargedVec::new(&room),
+                                ChargedVec::new(&room),
+                                Poller::new(stop),
+                            )
+                        },
+                        |(mut copies, mut scratch, poll), fact| {
+                            extend_fact(&mut copies, &mut scratch, &poll, fact)?;
+                            Ok((copies, scratch, poll))
+                        },
+                    )
+                    .map(|folded| folded.map(|(copies, _scratch, _poll)| copies))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|ended| match ended {
+                        Some(exceeded) => refused(exceeded),
+                        None => operation.interrupted(),
+                    })?
+            } else {
+                let (mut copies, mut scratch, poll) = (
+                    ChargedVec::new(&room),
+                    ChargedVec::new(&room),
+                    Poller::new(stop),
+                );
+                for fact in &facts {
+                    extend_fact(&mut copies, &mut scratch, &poll, fact).map_err(
+                        |ended| match ended {
+                            Some(exceeded) => refused(exceeded),
+                            None => operation.interrupted(),
+                        },
+                    )?;
+                }
+                vec![copies]
+            };
             // A thread that stopped left copies out; the stop is latched, so asking it tells.
             if stop() {
                 return Err(operation.interrupted());
@@ -3820,7 +4080,9 @@ fn list(
             let others: usize = store
                 .relations
                 .iter()
-                .map(|relation| relation.base.so.len() + relation.recent.so.len())
+                .zip(&store.predicates)
+                .filter(|&(_, &p)| !internal(p))
+                .map(|(relation, _)| relation.base.so.len() + relation.recent.so.len())
                 .sum();
             let grown = expanded.len().checked_add(others);
             if grown.is_none_or(|facts| facts > expanded.capacity()) {
@@ -3883,9 +4145,13 @@ impl Reads {
     }
 }
 
+pub(crate) type WitnessFilter<'a> =
+    dyn Fn(&Rule, &[Option<u64>], &Poller<'_>) -> Result<bool, Stopped> + 'a;
+
 /// Evaluates consistency instances into `found`: those in `full` over all facts, and the
 /// `(instance, atom)` semi-naive variants in `variants` through the delta; then finishes
-/// it (sorted, without duplicates). Polls `stop` between morsels of driver matches, and a
+/// it (sorted, without duplicates). The optional filter excludes witnesses before they
+/// are charged to the report. Polls `stop` between morsels of driver matches, and a
 /// fired `stop` ends it with [`Interrupted`]: a stopped check is never a report. Once the
 /// report refuses (its budget has no room), no further morsel runs: the state is
 /// inconsistent whatever the rest would add.
@@ -3896,6 +4162,7 @@ pub(crate) fn check<S: Source + ?Sized>(
     variants: &[(usize, usize)],
     found: &mut Violations,
     stop: super::eval::Stop<'_>,
+    exclude: Option<&WitnessFilter<'_>>,
 ) -> Result<(), Interrupted> {
     // The record's words: the job's bindings are sized for the grounded instance, which
     // lacks the schema variables when one of them has the highest index.
@@ -3911,10 +4178,6 @@ pub(crate) fn check<S: Source + ?Sized>(
                 .unwrap_or(0)
         })
     }
-    let group_of = |c: usize, found: &mut Violations| {
-        let rule = &program.consistency[c].0;
-        found.group(&rule.name, rule.variables())
-    };
     // One driver can have very many bindings (a rule over independent atoms), firing or
     // not, so the morsel alone is too coarse: the walk's reads poll `stop` per fact they
     // visit, and so do the jobs' constructions (sweep M01).
@@ -3924,6 +4187,28 @@ pub(crate) fn check<S: Source + ?Sized>(
     // A stopped read ends the job list; each rule is a unit of work,
     // a bodiless one recorded included.
     let stopped = |Stopped| Interrupted::default();
+    let record =
+        |c: usize, bindings: &[Option<u64>], id: &mut Option<_>, found: &mut Violations| {
+            let (rule, _) = &program.consistency[c];
+            if let Some(exclude) = exclude {
+                // Variable indices are bytes, so reconstructing a witness needs no heap.
+                let mut witness = [None; u8::MAX as usize + 1];
+                for (slot, word) in witness.iter_mut().zip(words(program, c, bindings)) {
+                    *slot = Some(word);
+                }
+                if exclude(rule, &witness[..rule.variables()], &poll)? {
+                    return Ok(false);
+                }
+            }
+            let group = match *id {
+                Some(group) => group,
+                None => match found.group(&rule.name, rule.variables()) {
+                    Some(group) => *id.insert(group),
+                    None => return Ok(true),
+                },
+            };
+            Ok(!found.record(group, words(program, c, bindings)))
+        };
     let mut jobs: Vec<(usize, Job<'_>)> = Vec::new();
     for c in full {
         let ground_rule = &program.consistency[c].1.rule;
@@ -3932,9 +4217,10 @@ pub(crate) fn check<S: Source + ?Sized>(
                 return Err(Interrupted::default());
             }
             let substitution = &program.consistency[c].1.substitution;
-            if guards_hold(&ground_rule.guards, substitution, &poll) {
-                let Some(id) = group_of(c, found) else { break };
-                found.record(id, words(program, c, &[]));
+            if guards_hold(&ground_rule.guards, substitution, &poll)
+                && record(c, &[], &mut None, found).map_err(stopped)?
+            {
+                break;
             }
         } else {
             let job = Job::full(source, ground_rule, &poll).map_err(stopped)?;
@@ -3958,16 +4244,9 @@ pub(crate) fn check<S: Source + ?Sized>(
         for start in (0..job.drivers()).step_by(MORSEL) {
             let range = start..(start + MORSEL).min(job.drivers());
             let stopped = job.run_until(source, range, &poll, &mut |bindings| {
-                // A refused report stops the walk: the state is inconsistent whatever
-                // the rest would add.
-                let group = match id {
-                    Some(group) => group,
-                    None => match group_of(c, found) {
-                        Some(group) => *id.insert(group),
-                        None => return true,
-                    },
-                };
-                !found.record(group, words(program, c, bindings))
+                // A refusal stops the walk. A stopped witness probe is reported by
+                // run_until on the same poller.
+                record(c, bindings, &mut id, found).unwrap_or(true)
             });
             let stopped = stopped.map_err(|Stopped| Interrupted::default())?;
             if stopped {
@@ -4626,6 +4905,155 @@ mod equality_threshold_tests {
                 .unwrap()
                 .contains(&([None, None, None], Seg::Delta));
             assert_eq!(read_delta, equalities > 0, "the delta read, {at}");
+        }
+    }
+
+    /// Small `Equality::run` calls (both empty and below the parallel seed threshold) stay on
+    /// the caller's thread without entering the Rayon pool and produce the expected copies.
+    #[test]
+    fn small_equality_run_stays_on_caller_thread() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PoolCheckSource {
+            store: Store,
+            pool_calls: AtomicUsize,
+        }
+
+        impl PoolCheckSource {
+            fn record(&self) {
+                if rayon::current_thread_index().is_some() {
+                    self.pool_calls.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        impl Visits for PoolCheckSource {
+            fn visit(&self, pattern: [Option<u64>; 3], seg: Seg, visit: &mut Visit<'_, '_>) {
+                self.record();
+                self.store.visit(pattern, seg, visit);
+            }
+
+            fn size(
+                &self,
+                pattern: [Option<u64>; 3],
+                seg: Seg,
+                probe: Probe<'_, '_>,
+            ) -> Result<usize, Stopped> {
+                self.record();
+                self.store.size(pattern, seg, probe)
+            }
+
+            fn holds(&self, fact: Triple, probe: Probe<'_, '_>) -> Result<bool, Stopped> {
+                self.record();
+                self.store.holds(fact, probe)
+            }
+        }
+
+        std::thread::spawn(|| {
+            let mut store = Store::new(vec![[1, SAME_AS, 2], [2, SAME_AS, 1]]);
+            store.advance(vec![[1, 7, 10], [1, 7, 11]]);
+            let source = PoolCheckSource {
+                store,
+                pool_calls: AtomicUsize::new(0),
+            };
+            let mut equality = module(None);
+            let mut copies = equality
+                .run(&source, &OperationStop::new(NEVER))
+                .expect("never stopped");
+            copies.sort_unstable();
+            assert_eq!(copies, vec![[2, 7, 10], [2, 7, 11]]);
+            assert_eq!(
+                source.pool_calls.load(Ordering::Relaxed),
+                0,
+                "small Equality::run entered the Rayon pool"
+            );
+        })
+        .join()
+        .expect("caller thread");
+    }
+
+    /// Spec ([`sort_marked`]'s docs): the parts' pairs come back sorted and deduplicated (read
+    /// swapped where asked), with the marks per chunk if a part is marked, and a pair both
+    /// marked and not is marked. Below and above the parallel sort threshold, for each marking
+    /// (none, all, and bits mixing marked and unmarked pairs, some also in an unmarked part):
+    /// one mask per chunk, with a word for every 64 of its pairs, and each pair's bit set
+    /// exactly when some part marked it, as an independent set of the marked pairs says.
+    #[test]
+    fn sort_marked_matches_across_sizes_and_markings() {
+        // A row: its name, the parts as `sort_marked` takes them, and the pairs they mark.
+        type Row<'a> = (&'a str, Vec<(&'a [Pair], Marking<'a>)>, HashSet<Pair>);
+        // Every third pair of the mixed part is marked.
+        let marked_at = |i: usize| i.is_multiple_of(3);
+        for n in [0usize, 1, 7, 5000] {
+            let open: Vec<Pair> = (0..n as u64).rev().map(|i| (i, i * 3 + 1)).collect();
+            // Within `open`: every pair here is one of `open`'s too.
+            let closed: Vec<Pair> = (0..(n / 2) as u64).map(|i| (i * 2, i * 6 + 1)).collect();
+            // Even positions in `open`, odd ones only here.
+            let mixed: Vec<Pair> = (0..n as u64)
+                .map(|i| match i % 2 {
+                    0 => (i, i * 3 + 1),
+                    _ => (n as u64 + i, i),
+                })
+                .collect();
+            let mut bits = vec![0u64; n.div_ceil(64)];
+            for i in (0..n).filter(|&i| marked_at(i)) {
+                bits[i / 64] |= 1u64 << (i % 64);
+            }
+            for swap in [false, true] {
+                let read = |&(a, b): &Pair| if swap { (b, a) } else { (a, b) };
+                let rows: [Row<'_>; 2] = [
+                    (
+                        "none and all",
+                        vec![
+                            (open.as_slice(), Marking::None),
+                            (closed.as_slice(), Marking::All),
+                        ],
+                        closed.iter().map(read).collect(),
+                    ),
+                    (
+                        "none and bits",
+                        vec![
+                            (open.as_slice(), Marking::None),
+                            (mixed.as_slice(), Marking::Bits(&bits)),
+                        ],
+                        mixed
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| marked_at(i))
+                            .map(|(_, pair)| read(pair))
+                            .collect(),
+                    ),
+                ];
+                for (row, parts, marked_set) in rows {
+                    let at = format!("{row}, n={n} swap={swap}");
+                    let mut expected: Vec<Pair> = parts
+                        .iter()
+                        .flat_map(|(part, _)| part.iter().map(read))
+                        .collect();
+                    expected.sort_unstable();
+                    expected.dedup();
+                    let (pairs, marks) = sort_marked(parts, swap);
+                    let got: Vec<Pair> = pairs.iter().copied().collect();
+                    assert_eq!(got, expected, "{at}");
+                    let Some(words) = marks else {
+                        assert!(marked_set.is_empty(), "{at}: no marks for marked pairs");
+                        continue;
+                    };
+                    assert_eq!(words.len(), pairs.chunks.len(), "{at}: a mask per chunk");
+                    for (chunk, chunk_words) in pairs.chunks.iter().zip(&words) {
+                        assert!(
+                            chunk_words.len() >= chunk.len().div_ceil(64),
+                            "{at}: {} words for a chunk of {} pairs",
+                            chunk_words.len(),
+                            chunk.len()
+                        );
+                        for (j, pair) in chunk.iter().enumerate() {
+                            let bit = (chunk_words[j / 64] >> (j % 64)) & 1 == 1;
+                            assert_eq!(bit, marked_set.contains(pair), "{at}: {pair:?}");
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -4,8 +4,8 @@
 
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{Literal, NamedNode, Variable};
-use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
-use nrese_sparql_syntax::term::{TermPattern, TriplePattern};
+use nrese_sparql_syntax::algebra::{AggregateExpression, Expression, GraphPattern};
+use nrese_sparql_syntax::term::{REFUSED_TERM_BYTES, TermPattern, TriplePattern};
 use nrese_sparql_syntax::{Query, SparqlParser};
 
 fn parse(text: &str) -> Query {
@@ -178,6 +178,143 @@ fn generated_names_keep_clear_of_the_query_s_own() {
     assert!(debug.contains("\"___agg"), "{debug}");
 }
 
+/// The `HAVING` condition of a grouped query, and its group's aggregates.
+fn having(pattern: &GraphPattern) -> (&Expression, &[(Variable, AggregateExpression)]) {
+    fn aggregates(pattern: &GraphPattern) -> &[(Variable, AggregateExpression)] {
+        match pattern {
+            GraphPattern::Group { aggregates, .. } => aggregates,
+            GraphPattern::Extend { inner, .. } => aggregates(inner),
+            other => panic!("no group: {other:?}"),
+        }
+    }
+    match pattern {
+        GraphPattern::Project { inner, .. } | GraphPattern::Extend { inner, .. } => having(inner),
+        GraphPattern::Filter { expr, inner } => (expr, aggregates(inner)),
+        other => panic!("no HAVING: {other:?}"),
+    }
+}
+
+/// The variables `condition`'s comparisons `?v > …` read, in the text's order.
+fn compared(condition: &Expression, found: &mut Vec<Variable>) {
+    match condition {
+        Expression::And(left, right) => {
+            compared(left, found);
+            compared(right, found);
+        }
+        Expression::Greater(left, _) => match left.as_ref() {
+            Expression::Variable(v) => found.push(v.clone()),
+            other => panic!("not an aggregate's variable: {other:?}"),
+        },
+        other => panic!("not a comparison: {other:?}"),
+    }
+}
+
+/// An aggregate equal to an earlier one of its query shares that one's variable, however
+/// many distinct ones the query has before it: `n` distinct aggregates, then each of them
+/// again, the first last, give `n` aggregates with `n` distinct variables, and each occurrence
+/// reads the variable of the aggregate of its own argument. The counts cross where the parser stops comparing an
+/// aggregate with each of the query's and finds it by its hash (past eight).
+#[test]
+fn an_aggregate_again_shares_its_variable_however_many_come_before() {
+    for n in 1..=20 {
+        let order: Vec<usize> = (0..n).chain((0..n).rev()).collect();
+        let condition: Vec<String> = order.iter().map(|i| format!("COUNT(?f{i}) > 0")).collect();
+        let text = format!(
+            "SELECT ?u WHERE {{ ?u <urn:p> ?f }} GROUP BY ?u HAVING ({})",
+            condition.join(" && ")
+        );
+        let query = parse(&text);
+        let (condition, aggregates) = having(query.pattern());
+        assert_eq!(aggregates.len(), n, "{n} distinct aggregates, each again");
+        let variables: std::collections::HashSet<&Variable> =
+            aggregates.iter().map(|(variable, _)| variable).collect();
+        assert_eq!(variables.len(), n, "{n} distinct aggregates' variables");
+        let by_argument: std::collections::HashMap<&str, &Variable> = aggregates
+            .iter()
+            .map(|(variable, aggregate)| match aggregate {
+                AggregateExpression::FunctionCall {
+                    expr: Expression::Variable(argument),
+                    ..
+                } => (argument.as_str(), variable),
+                other => panic!("not COUNT(?f): {other:?}"),
+            })
+            .collect();
+        let mut read = Vec::new();
+        compared(condition, &mut read);
+        let expected: Vec<Variable> = order
+            .iter()
+            .map(|i| {
+                let argument = format!("f{i}");
+                by_argument
+                    .get(argument.as_str())
+                    .map(|v| (*v).clone())
+                    .unwrap_or_else(|| panic!("{n}: no aggregate of ?{argument}"))
+            })
+            .collect();
+        assert_eq!(read, expected, "{n} distinct aggregates, each again");
+    }
+}
+
+/// Spec: a parse charged to a budget gives the algebra and the generated names of one
+/// without (the query's own `__` names in an alias or a blank node label make them longer,
+/// one in a comment doesn't), and a text read again for its names keeps the charge of its
+/// last reading alone: about what a text of the same length without such names takes.
+#[test]
+fn a_charged_parse_names_and_reads_as_an_uncharged_one() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use nrese_rdf::charge::{Charge, Refused};
+
+    #[derive(Debug, Default)]
+    struct Taken(AtomicUsize);
+    impl Charge for Taken {
+        fn take(&self, bytes: usize) -> Result<(), Refused> {
+            self.0.fetch_add(bytes, Relaxed);
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            self.0.fetch_sub(bytes, Relaxed);
+        }
+    }
+    let charged = |text: &str| {
+        let taken = Arc::new(Taken::default());
+        let query = SparqlParser::charged(Arc::clone(&taken) as _).parse_query(text);
+        (format!("{:?}", query.unwrap()), taken.0.load(Relaxed))
+    };
+    for (query, generated) in [
+        ("SELECT (COUNT(*) AS ?n) { ?s e:p ?o }", "\"__agg0"),
+        ("SELECT (COUNT(*) AS ?__agg0) { ?s e:p ?o }", "\"___agg0"),
+        ("SELECT * { ?s e:p [ e:q ?o ] . _:__b0 e:r ?o }", "\"___b0"),
+        ("# ?__x\nSELECT (COUNT(*) AS ?n) { ?s e:p ?o }", "\"__agg0"),
+    ] {
+        let text = format!("PREFIX e: <http://e/> {query}");
+        let (debug, taken) = charged(&text);
+        assert_eq!(debug, format!("{:?}", parse(&text)), "{text}");
+        assert!(debug.contains(generated), "{text}: {debug}");
+        // Read once: the earlier reading's charge kept would double it.
+        let plain = charged(&text.replace("?__", "?xx").replace("_:__", "_:xx")).1;
+        let why = format!("{text}: {taken} taken, {plain} without");
+        assert!(plain > 0 && taken < plain * 3 / 2, "{why}");
+    }
+    // A refusal is the parse's answer at once, though the text's names collide.
+    #[derive(Debug, Default)]
+    struct Refuses(AtomicUsize);
+    impl Charge for Refuses {
+        fn take(&self, _: usize) -> Result<(), Refused> {
+            self.0.fetch_add(1, Relaxed);
+            Err(Refused(Arc::new(std::fmt::Error)))
+        }
+        fn release(&self, _: usize) {}
+    }
+    let refuses = Arc::new(Refuses::default());
+    let parser = SparqlParser::charged(Arc::clone(&refuses) as _).with_prefix("e", "http://e/");
+    let text = "SELECT ?__x (COUNT(*) AS ?n) { ?s e:p ?__x } GROUP BY ?__x";
+    let refused = parser.unwrap().parse_query(text).unwrap_err();
+    assert!(refused.memory_refusal().is_some(), "{refused}");
+    assert_eq!(refuses.0.load(Relaxed), 1, "read once");
+}
+
 #[test]
 fn nesting_is_bounded_and_deep_input_is_an_error() {
     // At the default limit a release build needs about 330 KiB of stack, so a 1 MiB stack
@@ -327,6 +464,27 @@ fn errors_say_where() {
     assert!(error.message().contains("'ex:'"), "{error}");
 }
 
+/// A blank node label can't stand in two basic graph patterns of a query (SPARQL 1.1 Query
+/// §19.6); the error names it by an excerpt of at most `REFUSED_TERM_BYTES`, cut and marked
+/// with `…`, however long the label is.
+#[test]
+fn a_label_used_in_two_groups_is_named_by_a_bounded_excerpt() {
+    let label = "b".repeat(4096);
+    let text = format!("SELECT * {{ _:{label} ?p ?o {{ _:{label} ?q ?r }} }}");
+    let error = SparqlParser::new().parse_query(&text).unwrap_err();
+    let message = error.message();
+    let (before, after) = ("the blank node ", " is already used in another group");
+    assert!(
+        message.len() <= before.len() + REFUSED_TERM_BYTES + '…'.len_utf8() + after.len(),
+        "the message has {} bytes",
+        message.len()
+    );
+    assert!(
+        message.starts_with(&format!("{before}_:bbbb")) && message.ends_with(&format!("…{after}")),
+        "{message}"
+    );
+}
+
 /// Written and parsed again, `query` keeps its algebra.
 fn round_trip(query: &Query) -> Query {
     let text = query.to_string();
@@ -452,6 +610,83 @@ fn group_by_binds_a_variable_once() {
         .unwrap();
     let printed = query.to_string();
     assert_eq!(parser.parse_query(&printed).unwrap().to_string(), printed);
+}
+
+/// SPARQL 1.1 §18.2.1: a BIND's variable must not be in scope in the group before it, and
+/// SPARQL 1.2's LATERAL may not assign a variable its left side binds. In scope are the
+/// variables of triples, OPTIONAL, VALUES, subqueries' projections, GRAPH, UNION, SERVICE,
+/// LATERAL and earlier BINDs, wherever they stand before the check, before or after an
+/// earlier check, however many checks the group made before; MINUS and FILTER bind none.
+#[test]
+fn bind_and_lateral_refuse_a_variable_the_group_binds() {
+    const BIND: Option<&str> = Some("BIND assigns");
+    const LATERAL: Option<&str> = Some("LATERAL assigns");
+    let parser = SparqlParser::new().with_prefix("e", "http://e/").unwrap();
+    for (group, refused) in [
+        // The first check.
+        ("?s e:p ?b BIND(1 AS ?b)", BIND),
+        ("?s e:p ?b BIND(1 AS ?c)", None),
+        ("?s e:p ?b LATERAL { SELECT (1 AS ?b) {} }", LATERAL),
+        ("?s e:p ?b LATERAL { SELECT (1 AS ?c) {} }", None),
+        ("?s e:p ?a OPTIONAL { ?a e:q ?b } BIND(1 AS ?b)", BIND),
+        // After an earlier check.
+        ("BIND(1 AS ?a) BIND(2 AS ?a)", BIND),
+        ("BIND(1 AS ?a) ?s e:p ?b BIND(2 AS ?b)", BIND),
+        ("BIND(1 AS ?a) ?s e:p ?b BIND(2 AS ?c)", None),
+        ("BIND(1 AS ?a) OPTIONAL { ?s e:p ?b } BIND(2 AS ?b)", BIND),
+        ("BIND(1 AS ?a) VALUES ?b { 1 } BIND(2 AS ?b)", BIND),
+        (
+            "BIND(1 AS ?a) { SELECT ?b { ?s e:p ?b } } BIND(2 AS ?b)",
+            BIND,
+        ),
+        (
+            "BIND(1 AS ?a) { SELECT ?c { ?s e:p ?b } } BIND(2 AS ?b)",
+            None,
+        ),
+        ("BIND(1 AS ?a) GRAPH ?g { ?s e:p ?b } BIND(2 AS ?g)", BIND),
+        (
+            "BIND(1 AS ?a) { ?s e:p ?u } UNION { ?s e:q ?v } BIND(2 AS ?v)",
+            BIND,
+        ),
+        (
+            "BIND(1 AS ?a) SERVICE <urn:s> { ?s e:p ?b } BIND(2 AS ?b)",
+            BIND,
+        ),
+        ("BIND(1 AS ?a) MINUS { ?s e:p ?b } BIND(2 AS ?b)", None),
+        ("BIND(1 AS ?a) FILTER(?a = 1) ?s e:p ?b BIND(2 AS ?b)", BIND),
+        (
+            "BIND(1 AS ?a) ?s e:p ?b LATERAL { SELECT (1 AS ?b) {} }",
+            LATERAL,
+        ),
+        (
+            "BIND(1 AS ?a) LATERAL { SELECT (1 AS ?b) {} } BIND(2 AS ?b)",
+            BIND,
+        ),
+        (
+            "?s e:p ?b LATERAL { SELECT (1 AS ?c) {} } ?t e:q ?d BIND(1 AS ?d)",
+            BIND,
+        ),
+        (
+            "?s e:p ?b LATERAL { SELECT (1 AS ?c) {} } LATERAL { SELECT (1 AS ?c) {} }",
+            LATERAL,
+        ),
+    ] {
+        // As the group's first checks, and after three and four checks of other variables.
+        for before in [
+            "",
+            "BIND(0 AS ?x1) BIND(0 AS ?x2) BIND(0 AS ?x3)",
+            "BIND(0 AS ?x1) BIND(0 AS ?x2) BIND(0 AS ?x3) BIND(0 AS ?x4)",
+        ] {
+            let text = format!("SELECT * {{ {before} {group} }}");
+            match (parser.parse_query(&text), refused) {
+                (Ok(_), None) => {}
+                (Err(error), Some(why)) => {
+                    assert!(error.message().contains(why), "{text}: {error}")
+                }
+                (outcome, _) => panic!("{text}: {outcome:?}, expected {refused:?}"),
+            }
+        }
+    }
 }
 
 /// A blank node label may span a FILTER inside one group (W3C `syn-blabel-cross-filter`),

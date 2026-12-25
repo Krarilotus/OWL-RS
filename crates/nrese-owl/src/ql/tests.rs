@@ -1,71 +1,10 @@
 //! Tree witnesses and rewritings of small queries, checked by hand.
 
-use std::collections::HashMap;
-
 use super::*;
-use crate::mapping::{TermKind, Terms};
+use crate::mapping::Terms;
 use crate::model::Term;
-use crate::ofn::{Intern, read_functional};
-
-/// Term ids for IRIs written `:name` (in `http://e/`).
-#[derive(Default)]
-struct Table {
-    ids: HashMap<String, Term>,
-    names: Vec<String>,
-}
-
-impl Table {
-    fn id(&mut self, key: String) -> Term {
-        if let Some(&id) = self.ids.get(&key) {
-            return id;
-        }
-        let id = self.names.len() as Term;
-        self.names.push(key.clone());
-        self.ids.insert(key, id);
-        id
-    }
-}
-
-impl Terms for Table {
-    fn kind(&self, term: Term) -> TermKind {
-        match self.names[term as usize].as_bytes()[0] {
-            b'_' => TermKind::Blank,
-            b'"' => TermKind::Literal,
-            _ => TermKind::Iri,
-        }
-    }
-
-    fn lexical(&self, term: Term) -> Option<String> {
-        Some(self.names[term as usize].trim_matches('"').to_owned())
-    }
-
-    fn iri(&self, iri: &str) -> Option<Term> {
-        self.ids.get(iri).copied()
-    }
-
-    // The table keys a literal by its lexical form alone: it keeps no datatype.
-    fn datatype(&self, _: Term) -> Option<String> {
-        None
-    }
-
-    fn iri_text(&self, term: Term) -> Option<String> {
-        (self.kind(term) == TermKind::Iri).then(|| self.names[term as usize].clone())
-    }
-}
-
-impl Intern for Table {
-    fn iri_id(&mut self, iri: &str) -> Term {
-        self.id(iri.to_owned())
-    }
-
-    fn literal_id(&mut self, lexical: &str, _: &str, _: Option<&str>) -> Term {
-        self.id(format!("\"{lexical}\""))
-    }
-
-    fn blank_id(&mut self, label: &str, _: u32) -> Term {
-        self.id(format!("_:{label}"))
-    }
-}
+use crate::ofn::read_functional;
+use crate::test_table::Table;
 
 /// The compiled TBox of the axioms (functional syntax, prefix `:`).
 fn tbox(axioms: &str, lists: bool) -> (Tbox, Table) {
@@ -1102,6 +1041,31 @@ fn class_alternatives_are_paid_for_alike_cold_and_warm() {
     );
 }
 
+/// A TBox kept across writes is asked for the classes later data names, most of them not
+/// its own. What it memoises stays within its own classes: asked for 100 classes it doesn't
+/// know and then `:A`, which has an alternative (`:B ⊑ :A ⊓ :X`, an inclusion the owl2-ql
+/// closure doesn't apply), it keeps an answer for `:A` alone; only `:A`'s query is
+/// rewritten.
+#[test]
+fn the_class_memo_keeps_no_class_the_tbox_doesnt_know() {
+    let (tbox, mut table) = tbox("SubClassOf(:B ObjectIntersectionOf(:A :X))", false);
+    let limits = Limits::default();
+    let none = &mut |_: &Probe<'_>| false;
+    let mut rewritten = Vec::new();
+    for class in (0..100).map(|i| format!("N{i}")).chain(["A".to_owned()]) {
+        let (query, _) = cq(&mut table, &format!("{class}(?x)"), &[]);
+        let budget = Budget::new(limits.query_work);
+        if !matches!(
+            rewrite_with(&tbox, &query, &limits, &budget, none),
+            Outcome::Unchanged
+        ) {
+            rewritten.push(class);
+        }
+    }
+    assert_eq!(tbox.memoised(), 1, "classes memoised");
+    assert_eq!(rewritten, ["A"], "the queries rewritten");
+}
+
 /// What binds an atom every individual is in (`⊤ ⊑ A`: `A(?x)` needs `?x` bound
 /// elsewhere) is read once, paid: each atom `p(?y ?z)` beside `A(?x)` costs its two terms'
 /// reading on top of what the rewriting takes for it otherwise. Measured (7 Nov, proofs
@@ -1134,16 +1098,12 @@ fn what_binds_an_atom_on_every_individual_is_read_once_and_paid() {
 
 /// Outside the profile, under owl2-ql (I24c-1 rework, found by I24c-2's green2): an
 /// equality of individuals, which the QL closure has no rule for, reaches every term. Its
-/// hazard is global, named by an individual (no property or class names it). Under
-/// owl2-rl the closure's equality rules apply it, so it is no hazard.
+/// hazard is global, [`Hazard::Equating`], which names no individual. Under owl2-rl the
+/// closure's equality rules apply it, so it is no hazard.
 #[test]
 fn outside_ql_an_equality_of_individuals_is_global() {
     let (same, _) = tbox("SameIndividual(:c :e)", false);
-    assert!(
-        matches!(same.global_hazard(), Some(Hazard::OutsideProfile(_))),
-        "{:?}",
-        same.global_hazard()
-    );
+    assert_eq!(same.global_hazard(), Some(Hazard::Equating));
     let (same, _) = tbox("SameIndividual(:c :e)", true);
     assert_eq!(same.global_hazard(), None);
 }

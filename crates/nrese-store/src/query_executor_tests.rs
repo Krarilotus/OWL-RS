@@ -1,8 +1,9 @@
+#![allow(clippy::disallowed_methods)] // the tests' own texts
+
 use super::*;
 use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_sparql::QueryEvaluationError;
-use nrese_sparql::ql::{Closure, QlRewriting};
 use std::sync::Arc;
 
 struct CancellingWriter<'a> {
@@ -23,7 +24,12 @@ impl Write for CancellingWriter<'_> {
 }
 
 fn fixture() -> (Engine, PreparedQuery, StoreSettings) {
-    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let store = crate::StoreService::new(crate::StoreConfig {
+        ql_rewriting: crate::QlRewritingMode::On,
+        ..crate::StoreConfig::in_memory()
+    })
+    .unwrap();
+    let engine = store.engine().clone();
     let data = "@prefix : <http://example.org/> .
         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
         @prefix owl: <http://www.w3.org/2002/07/owl#> .
@@ -39,26 +45,10 @@ fn fixture() -> (Engine, PreparedQuery, StoreSettings) {
         "SELECT ?x WHERE { ?x <http://example.org/worksFor> ?y }",
     ))
     .unwrap();
-    let store = crate::StoreService::new(crate::StoreConfig {
-        ..crate::StoreConfig::in_memory()
-    })
-    .unwrap();
-    let settings = store.query_settings().clone();
-    // The QL rewriting comes with the version's certificate.
-    let rl = nrese_reasoner::ReasonerConfig::for_mode(nrese_reasoner::ReasoningMode::Owl2Rl)
-        .materialised_program()
-        .expect("OWL 2 RL reasons");
-    let certificate = crate::service::Certificate {
-        state: crate::ReasoningState::of(&rl, 0),
-        ql: Some(Arc::new(QlRewriting::new(Closure { lists: true }))),
-        equality_closed: false,
-        dl: false,
-        user_rules: false,
-    };
-    engine
-        .transaction()
-        .install(None, Some(Arc::new(certificate)));
-    (engine, prepared, settings)
+    store
+        .rematerialise(nrese_reasoner::rulesets::Ruleset::Owl2Rl)
+        .expect("setup: QL rewriting over the RL closure");
+    (engine, prepared, store.query_settings().clone())
 }
 
 #[test]
@@ -160,7 +150,7 @@ fn reporting_keeps_its_snapshot_and_options_and_precedes_cached_bytes() {
         matches!(
             nrese_sparql::cached_output(
                 &snapshot,
-                &prepared.query,
+                &prepared.parsed.query,
                 &options,
                 prepared.media_type(),
                 b"same-context"
@@ -195,21 +185,42 @@ fn reporting_keeps_its_snapshot_and_options_and_precedes_cached_bytes() {
         bytes.is_empty(),
         "reporting cancellation precedes cached bytes"
     );
-    // Memory limits do not change cache identity. Evaluation with zero bytes fails,
-    // but copying a cached answer needs no query operators or planning.
+    // Memory limits do not change cache identity, and copying a cached answer needs no query
+    // operators or planning: only its key, which is charged.
+    let pattern = nrese_sparql_syntax::visit::Node::Pattern(prepared.parsed.query.pattern());
+    let key = pattern.held_bytes() * 2;
+    let run = |prepared: &PreparedQuery, context: &[u8]| {
+        let mut out = Vec::new();
+        let memory = settings.query_envelope(prepared);
+        let token = CancellationToken::new();
+        run_query(
+            &snapshot,
+            prepared,
+            &settings,
+            &token,
+            &memory,
+            &mut out,
+            |_| (context.to_vec(), |_| None),
+        )
+        .map(|_| out)
+    };
+    let refused = |result: StoreResult<Vec<u8>>| {
+        matches!(
+            result,
+            Err(StoreError::SparqlEvaluation(
+                QueryEvaluationError::MemoryLimit(_)
+            ))
+        )
+    };
+    // Holds the hit's key, and not the key with an evaluation's first allocation (96 bytes).
+    prepared.memory_limit = Some(key + 48);
+    assert_eq!(run(&prepared, b"same-context").unwrap(), first);
+    // The control: a miss at the same limit holds its key and is refused at its evaluation, so
+    // this limit can't hold one, and the hit above ran none.
+    assert!(refused(run(&prepared, b"other-context")));
+    // Without room for its key, a hit is answered as without the cache: here, refused.
     prepared.memory_limit = Some(0);
-    let mut second = Vec::new();
-    run_query(
-        &snapshot,
-        &prepared,
-        &settings,
-        &CancellationToken::new(),
-        &settings.query_envelope(&prepared),
-        &mut second,
-        |_| (b"same-context".to_vec(), |_| None),
-    )
-    .unwrap();
-    assert_eq!(first, second);
+    assert!(refused(run(&prepared, b"same-context")));
     let token = CancellationToken::new();
     let mut writer = CancellingWriter {
         token: &token,
@@ -250,7 +261,8 @@ fn generic_serialization_checks_empty_and_boolean_delivery_cancellation() {
             prepared.solutions_format = format;
             for before_output in [true, false] {
                 let answers =
-                    evaluate_query(&snapshot, &prepared.query, &QueryOptions::default()).unwrap();
+                    evaluate_query(&snapshot, &prepared.parsed.query, &QueryOptions::default())
+                        .unwrap();
                 let token = CancellationToken::new();
                 if before_output {
                     token.cancel();
@@ -384,7 +396,7 @@ fn prepared_serializers_agree_with_standalone_execution_for_every_form_and_forma
             serialize(
                 &snapshot,
                 &prepared,
-                &prepared.query,
+                &prepared.parsed.query,
                 &query_options(
                     &snapshot,
                     &prepared,
@@ -411,5 +423,75 @@ fn prepared_serializers_agree_with_standalone_execution_for_every_form_and_forma
             assert!(report.patterns > 0, "{text}");
             assert_eq!(actual, expected, "{text} {format:?}");
         }
+    }
+}
+
+/// A prepared query's parse holds at the server only what its copies hold: what it held
+/// ahead of them (its grant's spare, its envelope's credit) went back when the parse ended.
+#[test]
+fn a_parsed_query_holds_at_the_server_only_what_its_parse_holds() {
+    let shared = nrese_exec::SharedBudget::new(1 << 30);
+    let memory = nrese_exec::Envelope::new(Some(64 << 20), Some(Arc::clone(&shared)));
+    // Prefixed names: the parse charges each IRI it builds from one (the text's own bytes
+    // it doesn't copy, so absolute IRIs alone would charge nothing).
+    let values: String = (0..5_000).map(|i| format!(" e:u{i}")).collect();
+    let text =
+        format!("PREFIX e: <http://e/> SELECT * WHERE {{ VALUES ?u {{{values} }} ?u ?p ?o }}");
+    let request = SparqlQueryRequest::all(text);
+    let prepared = PreparedQuery::parse_in(&request, None, Some(&memory)).expect("parsed");
+    let held = (prepared.parsed._charge.as_ref()).map_or(0, nrese_exec::Reservation::bytes);
+    assert!(held > 0, "the parse is charged");
+    assert_eq!(shared.used(), held);
+}
+
+/// A copy the request's memory can't hold is refused with its own size, whatever spare the
+/// parse held ahead of it.
+#[test]
+fn a_refused_copy_reports_its_own_size() {
+    use nrese_rdf::charge::Charge;
+    let shared = nrese_exec::SharedBudget::new(1 << 30);
+    let memory = nrese_exec::Envelope::new(Some(256 << 10), Some(shared));
+    let charge = ParseCharge::on(&memory);
+    charge.take(1_000).expect("a small copy");
+    let refused = charge
+        .take(300 << 10)
+        .expect_err("a copy past the request's limit");
+    let exceeded =
+        (refused.0.downcast_ref::<nrese_exec::BudgetExceeded>()).expect("a memory refusal");
+    assert_eq!(exceeded.requested, 300 << 10);
+}
+
+/// Spec: a query whose SELECT aliases, written out where its HAVING reads them, nest deeper
+/// than a parse allows is refused for that, with the message saying so, also where its text
+/// uses a prefix only the repository's namespaces declare: read with them, it is refused for
+/// its aliases, not for the prefix.
+#[test]
+fn a_having_on_aliases_past_the_limit_is_refused_for_them_beside_a_repository_prefix() {
+    let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+    store
+        .namespaces()
+        .set("ex", "http://example.com/")
+        .expect("setup: a repository namespace");
+    let aliases: String = (1..200)
+        .map(|i| format!(" (?a{} + 1 AS ?a{i})", i - 1))
+        .collect();
+    let text = format!(
+        "SELECT ?g (?g + 0 AS ?a0){aliases} WHERE {{ ?x ex:in ?g }} GROUP BY ?g HAVING (?a199 > 0)"
+    );
+    let declared = format!("PREFIX ex: <http://example.com/> {text}");
+    for (name, text) in [("the repository's prefix", &text), ("its own", &declared)] {
+        let refused = store
+            .prepare_query(&SparqlQueryRequest::all(text.as_str()))
+            .err()
+            .unwrap_or_else(|| panic!("{name}: read"));
+        let crate::StoreError::SparqlSyntax(refused) = refused else {
+            panic!("{name}: {refused}");
+        };
+        assert!(
+            refused
+                .message()
+                .contains("SELECT aliases this HAVING names"),
+            "{name}: {refused}"
+        );
     }
 }

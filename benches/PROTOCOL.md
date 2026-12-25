@@ -264,7 +264,7 @@ the timed host and the big host); a declared hypothesis a round doesn't test cou
   between-file spread; until then the false-block rates of `probes/gate-falseblock.py` (0 of
   2,000 simulated A/A gates with copies, against 0.2 % to 100 % without, by blocks a round) hold
   under that assumption only.
-- *The floor.* `release_gate.py floor` writes `fast/noise-floor/<host>.toml`
+- *The floor.* `release_gate.py floor` writes `noise-floor/<host>.toml` (the private overlay's; `fast/` without one)
   from an A-A' gate on that host (every side one revision; the copies make them different
   instances): per case and dimension, the sd of one block's contrast. Each test takes its units'
   spread as at least that (floor / sqrt(k) for a unit of k blocks), so a loss must be clear
@@ -283,12 +283,15 @@ the timed host and the big host); a declared hypothesis a round doesn't test cou
 - *One build, timed once.* A baseline whose build is an earlier baseline's (a confirmation job's
   main that is its base) is timed once, as that one; the report takes it as that side and leaves
   its hypotheses out of the family rather than declaring them twice. The candidate always runs.
-- *A disturbed block is repeated once.* The quiet watcher (`scripts/lib/quiet-watch.py`) suspends
-  only the job's own work and records what else ran; a block in which work not the job's own
-  used more than a core in more than a tenth of the samples is disturbed. It is left out of the
-  statistics, both sides (the disturbance is the host's, not a side's: leaving it out is
-  unbiased), its reports kept aside, and run once more; a repeat disturbed again is kept, and
-  the report lists it (since 20 Oct 2026).
+- *A disturbed block is repeated once.* The quiet watcher (`scripts/lib/quiet-watch.py`, started
+  by `fast.py block` for the whole block) suspends only the job's own work and records what else
+  ran; a block in which work not the job's own used more than a core in more than a tenth of the
+  samples is disturbed. It is left out of the statistics, all sides (the disturbance is the
+  host's, not a side's: leaving it out is unbiased), its reports kept aside, and run once more.
+  *A disturbed block is never part of a verdict (since 8 Dec 2026):* a repeat disturbed again is
+  left out too, and a round left with fewer blocks than it ran reads "disturbed: rerun". A pass
+  without a watch that took samples reads "unwatched" (a gate pass from before 8 Dec 2026 has its
+  block's `quiet-block-<n>.json` as its watch); either reading blocks the round.
 - *The test* is one-sided for a loss (a better head is never a loss), a t-test on the units'
   mean log contrast (Student's t computed in the kit; it matches SciPy). Its calibration on
   identical binaries is checked below; an exact sign-flip p is reported beside it where the
@@ -302,9 +305,13 @@ the timed host and the big host); a declared hypothesis a round doesn't test cou
   with a hypothesis at p1 <= 0.045; round 3 those whose round-2 p Holm could still reject if
   round 3 came out at 0 (with a thousand hypotheses that takes about alpha / m, not 0.005).
 - *Holm over the whole family* at alpha 0.05 decides: what it rejects is a confirmed loss
-  (blocks unless a trade-off covers it); a tested hypothesis it doesn't reject passes at the end
-  of its budget; one that any round given didn't compare (not compared, above) never does. No
-  interim look: no block early and no pass early, so the error needs no spending.
+  (blocks unless a trade-off covers it); a tested hypothesis it doesn't reject, with no
+  confirmation round due, is *undecided*: the gate bounds no loss, so it never shows one to be
+  no loss, and a verdict with one says UNDECIDED (exit 6) where nothing else blocks (else NOT
+  PASSED, exit 1), never PASSED; one that any round given didn't compare (not compared, above)
+  is NOT PASSED. A round that blocks nothing says UNDECIDED too (its JSON's `timing`;
+  its `passed` says only that its report stands, and the report step ends 0). No interim look:
+  no block early, so the error needs no spending.
 - *The counter's resolution is no verdict either way.* A difference within the counter's step
   (1 µs, 1 µs / K batched, a coarser reported step, a byte) that the test doesn't reject is
   *unresolved*, reported; a consistent one is tested like any other. No relative tolerance.
@@ -369,6 +376,17 @@ arises, the same for every side:
   and gate. Each process also gets an environment pad of random size (its initial stack moves,
   on top of address randomisation). `probes/gate-power.py layout` splits each series' variance,
   per revision, into the layouts' and the rest's.
+- *A confirmation runs another layout.* A gate of one layout times round 1 on the plain build and
+  its confirmation rounds on every side's layout 2 (the timed tools and the server), which the
+  confirmation builds first: a row flagged in rounds 1 and 2 shows its loss on the plain builds
+  and again on builds whose code sits elsewhere, never on one build's placement alone (a
+  candidate's change moves its placement too). A third round reuses layout 2. A confirmation
+  round whose passes didn't verify every side's layout-2 build is refused by its report and
+  again by the verdict, before any round is combined (`release_gate.py
+  confirmation_layout_errors`); `release-gate.sh build` refuses a layout 2 whose perf lab or
+  server is byte-identical to layout 1's. With a confirmation of a few blocks, Holm
+  over the whole family confirms little on its own: the rows flagged in both rounds, each
+  round's interval wholly on the loss side, are what the gate's list shows.
 - *Builds are what they say* (`scripts/lib/gate-publish.sh`). The linker is the toolchain's own
   rust-lld (x86_64-unknown-linux-gnu's default since Rust 1.90; every side names 1.98.1),
   through `cc`, never a host's configured one (RUSTFLAGS replaces a config's, the linker
@@ -410,6 +428,35 @@ arises, the same for every side:
   `.trackerignore` (the timed host's desktop indexer reads all of `$HOME`). Settings that need root
   (the governor, boost, THP) are recorded, never changed: the timed host's is performance with boost,
   the checks host's powersave with energy preference balance_performance (a shared host).
+- *A timed block runs only on a host in its declared state.* The host's configuration declares its
+  `governor` (the first word of the value) and the `background` processes it keeps; any other
+  desktop indexer running, another governor, a governor unreadable on any policy, an indexer that
+  couldn't be checked, or a host whose configuration can't be resolved, and the block exits 75
+  before any case. A native pass is checked at both ends: one that met the host out of that state
+  at its start or end, or whose reading there failed, is missing or wasn't checked against the
+  declaration, is an error in the round's verdict (`release_gate.py` host_states): a host that is
+  wrong throughout passes the between-passes check. `release-gate.sh block` refuses a harness from
+  before this check (its fast.py has no `HOST_DECLARATION`). The declaration decides: a host
+  declared powersave is in its state on powersave, with no code change. A timed job of its own
+  records the same as its first step, `python3 benches/fast/fast.py host-check --out
+  "$FLEET_OUT/host-state.json" || exit 75`, with the overlay's environment (`hosts.py`
+  overlay_env) that gives it the declaration; the state is private host evidence, written only
+  outside the checkout.
+- *A row's place in its case's sequence.* The case order in a block is drawn from the seed, so a
+  row's neighbouring case varies; the order of a case's own processes (its sweep entries, each
+  with its cache modes) never does. A gate may name cases (`release_gate.py jobs --reversed`,
+  GATE_REVERSED, carried into the confirmation) that each block runs once more per side after
+  every row's run, their sweep entries reversed (each entry's cache order kept, so the first
+  process stays warm). That run is kept beside the pass's records: it is no row, no hypothesis,
+  enters no comparison, family or floor, and fails no block (its time is planned with the part).
+  The report shows each named series's ratio in sequence and reversed, each the median over the
+  blocks where both sides read of the block's ratio, with the number of blocks the reversed one
+  rests on: one that holds reversed is the case's, one that follows the place is the sequence's.
+  Every named case keeps a row per series its runs carry against each timed baseline, also where
+  no block read on both sides (zero blocks, no ratio), with its reversed runs that read nothing
+  counted by status (failed, absent, not run); a row is missing only for a case the gate did not
+  name, and a case whose runs carry no series has one row. A case of one sweep
+  entry has nothing to reverse, and naming one is refused.
 
 **Trade-offs and exceptions.** [release-tradeoffs.toml](release-tradeoffs.toml) is the only thing
 that accepts what the bar forbids, and only its `approver` adds to it. Each entry carries the approval:
@@ -474,6 +521,7 @@ bash scripts/release-gate.sh jobs HEAD --out jobs/   # the build, timed, big and
 fleet submit jobs/*.toml                             # with FLEET_OWNER set; then fleet results ... --to R
 bash scripts/release-gate.sh confirm R/rg-H8-timed R/rg-H8-big --out jobs/   # rg-H8-confirm, rg-H8-big-confirm
 fleet submit jobs/rg-H8-*confirm*.toml               # then confirm again on every round's results, if pending
+bash scripts/check.sh stack HEAD                     # the Windows stack guard's fleet job: the verdict needs its pass for the tree
 bash scripts/release-gate.sh verdict HEAD R/rg-H8-timed R/rg-H8-confirm R/rg-H8-big R/rg-H8-big-confirm R/rg-H8-checks
 ```
 
