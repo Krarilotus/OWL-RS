@@ -72,14 +72,14 @@ Answers are compared by [suite/suitekit/answers.py](suite/suitekit/answers.py)
 one reference, never by majority. The reference is the first listed system with a complete,
 stable answer, confirmed by the next one or by a known answer (an adjudicated count, a fast
 case's own check); two references that disagree leave the query to adjudication.
-Terms compare at the contract's levels (the same datatype and value counts; the same number
-across datatypes, or a `COUNT` not typed `xsd:integer`, `deviates`: reported, not timed, not
-disqualifying; a decimal division needs an exact oracle, else it is `unqualified`, or `wrong`
+Terms compare at the contract's levels (the same datatype and value counts; an answer's `xsd:int` or
+`xsd:long` for an `xsd:integer`, a `COUNT` too, is `integer-type`: timed, the types named; the
+same number across datatypes otherwise `deviates`: reported, not timed, not disqualifying; a decimal division needs an exact oracle, else it is `unqualified`, or `wrong`
 where the two results' own digits rule out one quotient); the
 shared cases are [suite/fixtures/answer-levels.json](suite/fixtures/answer-levels.json). An
 unordered final `LIMIT` is checked as a legal subset of the reference's unlimited answer.
 Each distinct query on the same data is one group, classified `ok`, `wrong` (whose),
-`unqualified`, `deviates`, `incomplete` or `unsupported`; `suite.py answers DIR...` classifies
+`unqualified`, `deviates`, `integer-type`, `incomplete` or `unsupported`; `suite.py answers DIR...` classifies
 captured runs again, without running.
 
 ### Where this stands
@@ -178,6 +178,7 @@ benches/
 | [probes](probes/README.md) | one property at a time | one script each | stdout | — |
 | [term-reads-count](term-reads-count/src/lib.rs) | instructions and allocations per row of the engine's committed term reads and a transaction's pending deltas, A against B (a count case pending its registry kind; Linux, under `perf stat`) | `term-reads-count --shape … --op …`, `--count allocs` | the job's directory | — |
 | [count](count/README.md) | instructions of seven store cases, two commits against each other; it reports and decides nothing (callgrind, one fleet job) | `count.sh BEFORE AFTER`, `count.sh report JOB` | the fleet job's results | — |
+| [count, night plan](count/README.md#the-night-plan) | instructions of the catalogue's cases on the last release and on one head, by row and crate | `night.sh [HEAD] [--crates A,B]`, `night.sh report JOB` | the fleet job's results | — |
 | [cluster](cluster/README.md) | the suite on a SLURM cluster | `suite.sbatch` | the job's directory | record in `runs/` |
 
 A case without an answer check times only that it ran: consult its checks before reading

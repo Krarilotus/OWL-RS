@@ -148,48 +148,61 @@ impl<'a, V: ReadView> GraphView<'a, V> {
             .filter(move |quad| !excluded.contains(&Some(quad.graph)))
     }
 
+    /// `pick` of each statement [`Self::scan`] gives, in a plain loop over the store's
+    /// iterator, which wraps nothing around it. A view with a token reads it every 1,024
+    /// statements, so a cancelled read stops within 1,024 statements.
+    fn collect<T>(
+        &self,
+        (subject, predicate, object): (Option<TermId>, Option<TermId>, Option<TermId>),
+        pick: impl Fn(&EncodedQuad) -> T,
+    ) -> Vec<T> {
+        let pattern = QuadPattern {
+            subject,
+            predicate,
+            object,
+            graph: self.selection.graphs,
+        };
+        let quads = self
+            .view
+            .quads_for_pattern_in(self.selection.model, &pattern);
+        let (mut picked, mut seen) = (Vec::new(), 0_u32);
+        for quad in quads {
+            if let Some(token) = self.cancellation {
+                if seen % 1024 == 0 && token.is_cancelled() {
+                    break;
+                }
+                seen = seen.wrapping_add(1);
+            }
+            if !self.selection.excluded.contains(&Some(quad.graph)) {
+                picked.push(pick(&quad));
+            }
+        }
+        picked
+    }
+
     /// The objects of `(subject predicate ?)`.
     pub(crate) fn objects(&self, subject: TermId, predicate: TermId) -> Vec<TermId> {
-        sorted_set(
-            self.scan(Some(subject), Some(predicate), None)
-                .map(|quad| quad.object)
-                .collect(),
-        )
+        sorted_set(self.collect((Some(subject), Some(predicate), None), |q| q.object))
     }
 
     /// The subjects of `(? predicate object)`.
     pub(crate) fn subjects(&self, predicate: TermId, object: TermId) -> Vec<TermId> {
-        sorted_set(
-            self.scan(None, Some(predicate), Some(object))
-                .map(|quad| quad.subject)
-                .collect(),
-        )
+        sorted_set(self.collect((None, Some(predicate), Some(object)), |q| q.subject))
     }
 
     /// Every subject of `predicate`.
     pub(crate) fn subjects_of(&self, predicate: TermId) -> Vec<TermId> {
-        sorted_set(
-            self.scan(None, Some(predicate), None)
-                .map(|quad| quad.subject)
-                .collect(),
-        )
+        sorted_set(self.collect((None, Some(predicate), None), |q| q.subject))
     }
 
     /// Every object of `predicate`.
     pub(crate) fn objects_of(&self, predicate: TermId) -> Vec<TermId> {
-        sorted_set(
-            self.scan(None, Some(predicate), None)
-                .map(|quad| quad.object)
-                .collect(),
-        )
+        sorted_set(self.collect((None, Some(predicate), None), |q| q.object))
     }
 
     /// The `(predicate, object)` pairs of `subject`.
     pub(crate) fn edges(&self, subject: TermId) -> Vec<(TermId, TermId)> {
-        let mut edges: Vec<(TermId, TermId)> = self
-            .scan(Some(subject), None, None)
-            .map(|quad| (quad.predicate, quad.object))
-            .collect();
+        let mut edges = self.collect((Some(subject), None, None), |q| (q.predicate, q.object));
         edges.sort_unstable();
         edges.dedup();
         edges

@@ -3596,6 +3596,107 @@ fn ql_completeness_for_a_reader_by_support_depends_on_the_grant() {
     }
 }
 
+/// Spec (docs/spec/reasoning-semantics.md, "What `complete` refers to": no certain answer under
+/// the OWL 2 Direct Semantics is missing; data without a model entails every answer): a reader
+/// by support whose own graphs have no model isn't told `complete` while a row is missing,
+/// whether or not the store checks its consistency. Every graph here is one it reads. That
+/// each has no model is worked by hand, so each entails `:z a :D`, which no rule derives.
+#[test]
+fn a_reader_by_support_over_graphs_without_a_model_isnt_told_complete() {
+    use nrese_store::QlConsistency::{Off, On};
+    // The shape, whether the consistency check leaves it undecided, and its data.
+    let cases = [
+        (
+            "an existential's filler in two disjoint classes",
+            false,
+            ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :w ; owl:someValuesFrom owl:Thing ] . \
+             :w a owl:ObjectProperty ; rdfs:range :B , :C . :B owl:disjointWith :C . :m a :A .",
+        ),
+        (
+            "a member of a class and of one under its complement",
+            false,
+            ":N rdfs:subClassOf [ a owl:Class ; owl:complementOf :M ] . :M a owl:Class . :m a :M , :N .",
+        ),
+        (
+            "a member of a class and of its complement",
+            false,
+            ":N owl:equivalentClass [ a owl:Class ; owl:complementOf :M ] . :M a owl:Class . :m a :M , :N .",
+        ),
+        (
+            "a member of two of all disjoint classes",
+            false,
+            "[] a owl:AllDisjointClasses ; owl:members ( :M :N ) . :M a owl:Class . :N a owl:Class . :m a :M , :N .",
+        ),
+        (
+            "a member of two parts of a disjoint union",
+            true,
+            ":U a owl:Class ; owl:disjointUnionOf ( :M :N ) . :M a owl:Class . :N a owl:Class . :m a :M , :N .",
+        ),
+        (
+            "a pair in two of all disjoint properties",
+            false,
+            "[] a owl:AllDisjointProperties ; owl:members ( :p :q ) . :p a owl:ObjectProperty . \
+             :q a owl:ObjectProperty . :m :p :n ; :q :n .",
+        ),
+        (
+            "a pair under the bottom property",
+            false,
+            ":p a owl:ObjectProperty ; rdfs:subPropertyOf owl:bottomObjectProperty . :m :p :n .",
+        ),
+        (
+            "a pair and its negative assertion",
+            true,
+            "[] a owl:NegativePropertyAssertion ; owl:sourceIndividual :m ; owl:assertionProperty :p ; \
+             owl:targetIndividual :n . :p a owl:ObjectProperty . :m :p :n .",
+        ),
+        (
+            "at most none, and one",
+            true,
+            ":M a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
+             owl:maxCardinality \"0\"^^xsd:nonNegativeInteger ] . :p a owl:ObjectProperty . :m a :M ; :p :n .",
+        ),
+        (
+            "every value in owl:Nothing, and one",
+            true,
+            ":M a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
+             owl:allValuesFrom owl:Nothing ] . :p a owl:ObjectProperty . :m a :M ; :p :n .",
+        ),
+        (
+            "an ill-typed literal",
+            true,
+            ":v a owl:DatatypeProperty . :m :v \"abc\"^^xsd:integer .",
+        ),
+    ];
+    let query = "SELECT ?x { ?x a :D }";
+    let mut wrong = Vec::new();
+    for (shape, undecided, data) in cases {
+        // Where the check finds the clash, the store is in quarantine: another cell's rule.
+        let settings: &[_] = if undecided { &[Off, On] } else { &[Off] };
+        for &setting in settings {
+            let config = StoreConfig::in_memory().with_ql_consistency(setting);
+            let store = StoreService::new(config).unwrap();
+            crate::support::load_past_the_pipeline(
+                &store,
+                &format!(
+                    "@prefix : <{E}> . @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                     @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                     @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+                     :D a owl:Class . :z a owl:NamedIndividual . {data}"
+                ),
+            );
+            store.rematerialise(Ruleset::Owl2Ql).unwrap();
+            store.use_reasoning_rules(Some(Ruleset::Owl2Ql.into()));
+            let rows = rows_of(&store, query, reader_by_support());
+            let (status, _) = rewritten_read(&store, query, reader_by_support());
+            let missing = !rows.contains(&format!("<{E}z>"));
+            if missing && status_class(&status) == "complete" {
+                wrong.push(format!("{shape}, check {setting:?}: {rows:?}, {status}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Spec: a query without a search answers the same through the store whatever the rewriting
 /// has learnt of the data: cold, from the result cache, and fresh. Sixteen arms of a union
 /// each spend one of the questions the rewriting may ask of the data (no `:qK` statement

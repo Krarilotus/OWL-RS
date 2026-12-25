@@ -72,7 +72,7 @@ a result from one host with NRESE's from another.
 - Timing: wall-clock from the start of the load until the store is durable and queryable. Container and JVM start-up are included (≈ 0.3–1 s); Virtuoso's server start-up is not.
 - Vendor defaults changed for fairness:
   - QLever's query-result cache is off (`-k 0`: a 1 MB cap alone still kept every small result, such as a count, so until 1 October 2026 repeated runs of small-result queries were cache hits), so repeated runs measure evaluation. This is cache-disabled evaluation, not proof of cold memory or storage. The suite (`benches/suite`) runs systems with supported result-cache modes (QLever, NRESE) both ways: off and on. It also shuffles the query order and reports each query's first execution apart.
-  - Virtuoso's result-row cap and cost-based query rejection are disabled, so it returns complete results.
+  - Virtuoso's cost-based query rejection is disabled, and every query asks for all its rows (`maxrows`): an answer of up to 2,097,151 rows comes whole, a longer one is an error, never cut short in silence.
   - NRESE's rate limits are lifted.
   - All systems use the same per-query timeout (`QUERY_TIMEOUT_S`, default 120 s).
 - Same data: real dumps contain a few lines strict parsers reject: 29 k of 229 M in Wikidata lexemes, plus some in DBpedia. They are dropped once for all systems (`nt-filter.py`).

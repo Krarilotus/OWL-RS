@@ -142,7 +142,7 @@ impl Delta {
 }
 
 /// A TSV answer's rows, sorted, without its header.
-fn rows(tsv: &[u8]) -> Vec<String> {
+pub fn rows(tsv: &[u8]) -> Vec<String> {
     let mut rows: Vec<String> = String::from_utf8_lossy(tsv)
         .lines()
         .skip(1)

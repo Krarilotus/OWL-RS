@@ -36,6 +36,32 @@ def step(job) -> list[str]:
     return job["steps"][0]
 
 
+def stepped(tmp: str, gate: str, quota="max 100000", cpuset="0-31", nproc="32",
+            membership="0::/job.slice/step", unreadable="") -> subprocess.CompletedProcess:
+    """A job's step run as far as its build, for which `gate` stands, on a host that gives it these CPUs: the quota on a
+    group above the step's, the cpuset on its own; None: no such file. `membership`: its line of /proc/self/cgroup;
+    `unreadable`: a limit of its own group that is there and can't be read (a directory, for any user on any system)."""
+    root = Path(tmp)
+    group, bin_ = root / "cgroup/job.slice/step", root / ".local/bin"
+    for directory in (group, bin_, root / "out", root / "benches/suite"):  # the last a checkout's, which the library looks up
+        directory.mkdir(parents=True)
+    shutil.copytree(fast.ROOT / "scripts/lib", root / "scripts/lib")
+    for path, text in ((root / "scripts/release-gate.sh", gate), (bin_ / "docker", "#!/bin/sh\n"),  # never the host's
+                       (bin_ / "nproc", f"#!/bin/sh\necho {nproc}\n"), (group.parent / "cpu.max", quota and quota + "\n"),
+                       (group / "cpuset.cpus.effective", cpuset and cpuset + "\n"),
+                       (root / "cgroup/cpuset.cpus.effective", "0-31\n"), (root / "membership", membership + "\n")):
+        if text:
+            path.write_text(text, encoding="utf-8", newline="\n")
+            path.chmod(0o755)
+    if unreadable:
+        (group / unreadable).mkdir()
+    job = made()[0][0]
+    return subprocess.run([BASH, *step(job)[1:]], cwd=tmp, capture_output=True, text=True, timeout=60, env={
+        **os.environ, **job["env"], "HOME": tmp, "FLEET_JOB": "this-job", "GATE_NAME": "this-job", "FLEET_OUT": (root / "out").as_posix(),
+        "NRESE_LOCK_DIR": (root / "locks").as_posix(), "NRESE_CGROUPS": (root / "cgroup").as_posix(),
+        "NRESE_MEMBERSHIP": (root / "membership").as_posix()})
+
+
 class CompeteJobs(unittest.TestCase):
     def test_each_kind_of_comparator_is_a_job_whose_one_declaration_every_container_runs_under(self):
         jobs, skipped = made()
@@ -103,12 +129,12 @@ class CompeteJobs(unittest.TestCase):
         self.assertEqual([entry.split(" (")[0] for entry in sorted(skipped)], ["mixed graphdb:plain", "mixed qlever:rewritten"])
         self.assertNotIn("graphdb", " ".join(" ".join(step(job)) for job in jobs))
 
-    def test_the_lookup_cases_leave_qlever_out_and_say_why(self):
-        for case in (c for c in fast.load_cases() if c["name"] in ("clients-lookups", "clients-sweep")):
-            with self.subTest(case=case["name"]):
-                (job,), skipped = made(case)
-                self.assertEqual(sorted(step(job)[-3].split(",")), ["jena:plain", "oxigraph:plain", "virtuoso:plain"])
-                self.assertEqual(skipped, [f"{case['name']} qlever:plain (its small answers wait on a reused connection, and both ways of measuring that are not yet there)"])
+    def test_the_cases_with_small_answers_run_every_store_they_declare(self):
+        for name in ("clients-lookups", "clients-sweep", "q-path-ends", "q-path-teams"):
+            with self.subTest(case=name):
+                (job,), skipped = made(next(c for c in fast.load_cases() if c["name"] == name))
+                self.assertEqual(sorted(step(job)[-3].split(",")), ["jena:plain", "oxigraph:plain", "qlever:plain", "virtuoso:plain"])
+                self.assertEqual(skipped, [])
 
     def test_a_licensed_system_is_the_registry_s_word_whichever_it_is(self):
         # suite/systems.toml `publish`: permission. A list beside it had left one of them out.
@@ -143,21 +169,33 @@ class CompeteJobs(unittest.TestCase):
     def test_a_step_the_fleet_runs_again_forgets_the_images_its_stopped_run_pinned(self):
         # Spec 9: a step its host stopped runs again under the job's id. The images it built are gone or built anew.
         with tempfile.TemporaryDirectory() as tmp:
-            scripts, pins = Path(tmp) / "scripts", Path(tmp) / "locks/pins"
-            shutil.copytree(fast.ROOT / "scripts/lib", scripts / "lib")
-            (Path(tmp) / "benches/suite").mkdir(parents=True)  # a checkout's, which the library looks up
-            (scripts / "release-gate.sh").write_text('[ "$1" = clean ] || { ls "$NRESE_LOCK_DIR/pins"; exit 3; }\n', newline="\n")
-            docker = Path(tmp) / ".local/bin/docker"  # the step's cleanup calls it: never the host's
-            docker.parent.mkdir(parents=True)
-            docker.write_text("#!/bin/sh\n", newline="\n")
-            docker.chmod(0o755)
+            pins = Path(tmp) / "locks/pins"
             pins.mkdir(parents=True)
             for job in ("this-job", "another-job"):
                 (pins / f"{job}.tsv").write_text("nrese-bench/nemo\tsha256:gone\n")
-            done = subprocess.run([BASH, *step(made()[0][0])[1:]], cwd=tmp, capture_output=True, text=True, timeout=60,
-                                  env={**os.environ, "HOME": tmp, "FLEET_JOB": "this-job", "GATE_NAME": "this-job",
-                                       "NRESE_LOCK_DIR": (Path(tmp) / "locks").as_posix()})
-        self.assertEqual((done.returncode, done.stdout.split()), (3, ["another-job.tsv"]), done.stderr)
+            done = stepped(tmp, '[ "$1" = clean ] || { ls "$NRESE_LOCK_DIR/pins"; exit 3; }\n')
+        self.assertEqual((done.returncode, done.stdout.split()[-1:]), (3, ["another-job.tsv"]), done.stderr)
+
+    def test_a_step_with_fewer_cpus_than_its_plan_stops_before_any_work(self):
+        """The plan asks for 8. What the step gets is the least of its cgroups' quotas, its cpuset and nproc; where its own
+        cgroup can't be read, it gets none, whatever the root says. The pins of a stopped run are still there after a refusal."""
+        for what, given, cores in (("all of the host", {}, "32"), ("just enough", {"quota": "800000 100000", "cpuset": "0-3,8-11", "nproc": "8"}, "8"),
+                                   ("a quota above its own group", {"quota": "400000 100000"}, "4"), ("a broken quota", {"quota": "750000 100000"}, "7.5"),
+                                   ("a cpuset", {"cpuset": "2-4,9"}, "4"), ("an affinity", {"nproc": "4"}, "4"),
+                                   ("a millionth short", {"quota": "7999999 1000000"}, "7.999999"),
+                                   ("a quota there but unreadable", {"unreadable": "cpu.max"}, "0"),
+                                   ("a cpuset there but unreadable", {"cpuset": None, "unreadable": "cpuset.cpus.effective"}, "0"),
+                                   ("no line of its own", {"membership": "12:cpu:/job.slice/step"}, "0"),
+                                   ("a line to no directory", {"membership": "0::/gone.slice/step"}, "0")):
+            with self.subTest(what), tempfile.TemporaryDirectory() as tmp:
+                pin = Path(tmp) / "locks/pins/this-job.tsv"
+                pin.parent.mkdir(parents=True)
+                pin.write_text("nrese-bench/nemo\tsha256:gone\n", encoding="utf-8", newline="\n")
+                done = stepped(tmp, '[ "$1" = clean ] || { echo "built on $NRESE_STEP_CORES"; exit 3; }\n', **given)
+                enough = float(cores) >= 8
+                self.assertEqual((done.returncode, f"built on {cores}" in done.stdout), (3, True) if enough else (4, False), done.stderr)
+                self.assertEqual((Path(tmp) / "out/cores.txt").read_text(encoding="utf-8"), f"{cores} of 8\n")
+                self.assertEqual((f"gets {cores} CPUs, its plan asks for 8" in done.stderr, pin.exists()), (not enough, not enough))
 
     def test_a_job_waits_on_free_capacity_and_never_starts_after_its_deadline(self):
         for job in made(start_within_min=90)[0]:

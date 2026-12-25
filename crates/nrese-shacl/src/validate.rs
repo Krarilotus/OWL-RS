@@ -226,16 +226,19 @@ impl TaskResults {
 /// `resources`' envelope. Focus nodes are validated in parallel; the results keep the
 /// sequential order. A stop of `resources` is the outcome instead
 /// ([`Validator::into_failures`]). `compares`: the results will be compared with another
-/// state's ([`Validator::comparing`]).
+/// state's ([`Validator::comparing`]). `reports`: they are the answer to who asked
+/// ([`Validator::taken`]).
 pub(crate) fn validate_raw<V: ReadView + Sync>(
     view: &V,
     shapes: &Shapes,
     data: Selection,
     resources: &Resources,
     compares: bool,
+    reports: bool,
 ) -> Result<Kept, QueryEvaluationError> {
     resources.check()?;
     let mut validator = Validator::new(view, shapes, data, resources);
+    validator.reports = reports;
     if compares {
         validator = validator.comparing();
     }
@@ -414,9 +417,15 @@ pub(crate) struct Validator<'a, V: ReadView> {
     /// Whether its results are compared with another state's ([`Validator::comparing`]): only
     /// then do blank nodes a query bound need their comparison form.
     compares: bool,
+    /// Whether its report is the answer to who asked, not a commit gate's
+    /// ([`Validator::taken`]).
+    reports: bool,
     rdf_type: Option<TermId>,
     /// Each class the shapes name, with its subclasses (itself included).
     classes: HashMap<TermId, BTreeSet<TermId>>,
+    /// Whether each shape nests none: as a `sh:property` it is checked in place, without a
+    /// frame of the walk ([`nesting`]).
+    leaves: Vec<bool>,
 }
 
 /// A frontier view's lookup ([`ResultTerm`]): the id of a term it knows.
@@ -495,7 +504,16 @@ impl<'a, V: ReadView> Validator<'a, V> {
             keep_failures,
             frontier: None,
             compares: false,
+            reports: false,
             classes: HashMap::new(),
+            leaves: (shapes.shapes.iter())
+                .map(|shape| {
+                    !shape
+                        .constraints
+                        .iter()
+                        .any(|c| matches!(c, Constraint::Nested(_)))
+                })
+                .collect(),
         };
         let sub_class_of = graph.iri(RDFS_SUB_CLASS_OF);
         for shape in &shapes.shapes {
@@ -763,7 +781,8 @@ impl<'a, V: ReadView> Validator<'a, V> {
     /// The results of validating each `(shape, focus node)` of `work`, in that order: in
     /// parallel, a few dozen nodes per task. Each task reuses its walk and charges results
     /// to its own reservation, taken over by the validation's when it ends
-    /// ([`Validator::adopt`]).
+    /// ([`Validator::adopt`]). The fold hands its value on at every node: boxed, that is a
+    /// pointer, not the walk's few hundred bytes.
     pub(crate) fn validate_all(&self, work: &[(ShapeRef, TermId)]) -> Vec<RawResult>
     where
         V: Sync,
@@ -773,17 +792,18 @@ impl<'a, V: ReadView> Validator<'a, V> {
             .with_min_len(32)
             .fold(
                 || {
-                    (
+                    Box::new((
                         TaskResults::new(&self.results_budget),
                         nesting::Walk::new(&self.results_budget),
-                    )
+                    ))
                 },
-                |(mut task, mut walk), &(shape, focus)| {
-                    self.validate_node(shape, focus, &mut task, &mut walk);
-                    (task, walk)
+                |mut task, &(shape, focus)| {
+                    let (results, walk) = &mut *task;
+                    self.validate_node(shape, focus, results, walk);
+                    task
                 },
             )
-            .map(|(task, _)| self.adopt(task))
+            .map(|task| self.adopt(task.0))
             .flat_map_iter(|list| list)
             .collect()
     }
@@ -968,7 +988,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                     .is_some_and(|s| s.chars().count() as u64 <= *max)
             }),
             Constraint::Pattern(regex) => each(Component::Pattern, &mut |v| {
-                self.string(v).is_some_and(|s| regex.is_match(&s))
+                self.stopped() || self.string(v).is_some_and(|s| regex.is_match(&s))
             }),
             Constraint::LanguageIn(ranges) => each(Component::LanguageIn, &mut |v| {
                 self.language(v)
@@ -1077,6 +1097,20 @@ impl<'a, V: ReadView> Validator<'a, V> {
         }
     }
 
+    /// `problem` as this validation takes it. A pattern past the size limit stops one that
+    /// answers with a report: it has no verdict to give. A commit gate decides on failures
+    /// too: there it is a failure of its constraint.
+    fn taken(&self, problem: sparql::Problem) -> sparql::Problem {
+        match problem {
+            sparql::Problem::Stopped(refused @ QueryEvaluationError::Pattern(_))
+                if !self.reports =>
+            {
+                sparql::Problem::Failed(refused.to_string())
+            }
+            problem => problem,
+        }
+    }
+
     /// A SHACL-SPARQL check for `focus` ([`sparql`]): its results, or a failure, or the
     /// validation's stop.
     fn sparql(
@@ -1140,7 +1174,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                 self.shapes.graph,
                 self.resources,
             );
-            match outcome {
+            match outcome.map_err(|problem| self.taken(problem)) {
                 Err(sparql::Problem::Stopped(stop)) => {
                     let _ = self.stop.set(stop);
                     return ControlFlow::Break(());
@@ -1181,7 +1215,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                         if self.stopped() {
                             return ControlFlow::Break(());
                         }
-                        let solution = match solution.map_err(sparql::Problem::from) {
+                        let solution = match solution.map_err(|error| self.taken(error.into())) {
                             Ok(solution) => solution,
                             Err(sparql::Problem::Stopped(stop)) => {
                                 let _ = self.stop.set(stop);

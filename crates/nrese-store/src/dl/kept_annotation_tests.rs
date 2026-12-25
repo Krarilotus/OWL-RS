@@ -479,3 +479,39 @@ fn a_kept_decision_is_told_as_deciding_anew_tells_after_each_event() {
         "wrong: {wrong:#?}\nunmet: {unmet:#?}\nthe reader by support refused after: {refused:?}"
     );
 }
+
+/// Spec: an answer kept with a version is one read to its end. What a snapshot with a read
+/// budget works out, which the budget may have cut off, is told to that snapshot alone,
+/// whichever asks first; it takes no kept answer either.
+#[test]
+fn a_snapshot_with_a_read_budget_neither_leaves_nor_takes_a_kept_answer() {
+    for budgeted_first in [true, false] {
+        let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+        commit(
+            &pipeline(&store, ReasoningMode::Owl2Rl),
+            "INSERT DATA { :rex a :Dog }",
+        );
+        let version = store.engine().snapshot();
+        let budget = Arc::new(nrese_exec::Budget::unlimited());
+        let budgeted = version.reading_within(budget).expect("room for its state");
+        let ask = |snapshot: &Snapshot, answer: &'static str| {
+            of_the_version(
+                snapshot,
+                None,
+                |b| &b.key_without_property,
+                |_| Some(answer.to_owned()),
+            )
+        };
+        if budgeted_first {
+            assert_eq!(ask(&budgeted, "cut off").as_deref(), Some("cut off"));
+        }
+        assert_eq!(ask(&version, "whole").as_deref(), Some("whole"));
+        assert_eq!(ask(&budgeted, "its own").as_deref(), Some("its own"));
+        let kept = ask(&version, "asked again");
+        assert_eq!(
+            kept.as_deref(),
+            Some("whole"),
+            "the version's answer is kept"
+        );
+    }
+}

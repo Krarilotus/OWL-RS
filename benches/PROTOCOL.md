@@ -40,7 +40,8 @@ the DL performance plan ([docs/design/owl2-dl-performance.md](../docs/design/owl
   legal-output checks. Different permitted outputs alone are not a wrong answer.
   Each system is compared with one reference, never by majority, and the strict and
   the value comparison are recorded apart: an integer typed `xsd:int` where the
-  reference has `xsd:integer` is a value match with its datatype difference kept
+  reference has `xsd:integer` is a value match, timed, with its datatype difference
+  kept and named beside every verdict; no other type for an integer is timed
   ([suite/suitekit/answers.py](suite/suitekit/answers.py)). Don't add an ordering to
   the measured query, or treat equal counts as complete validation. An approximate
   task declares its quality target before timing.
@@ -70,6 +71,9 @@ the DL performance plan ([docs/design/owl2-dl-performance.md](../docs/design/owl
 - **Every system's strengths count.** Nothing is switched off to level the field.
   - Systems with a result cache run twice: cache off (repeated runs measure evaluation), then, after a restart, cache on (what a user sending the query again sees).
   - Both lines are reported.
+- **Two views of the client.** Some servers send a small answer in pieces and wait for the client's acknowledgement, which Linux delays by 40 ms on a reused connection. Every system's queries are therefore asked twice, by the same client from the same start (a server started afresh, its caches empty): as a plain client, and acknowledging at once at the server's own address.
+  - The second view alone gives the verdict; the first stands beside it, waits of its connection included.
+  - A lead is claimed only where seven conditions are all shown ([versus.py](suite/suitekit/versus.py)); anything else (one view alone, answers checked by counts only, a second attempt in the folder) gives none.
 - **Defaults first, tuning documented.** Each system runs with its documented defaults and the vendor's recommended settings for the workload. Any further tuning is in its adapter, with the reason, and applies to every run.
 - **The measurement infrastructure must accommodate the task.** Complete answer
   recording and validation belong to the harness. Their CPU, memory, disk and time

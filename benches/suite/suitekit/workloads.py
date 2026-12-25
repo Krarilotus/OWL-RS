@@ -232,12 +232,13 @@ def fast_data_name(spec: str) -> str:
         return spec[len("volume:"):]
     kind, *params = spec.split()
     # The multi-graph kinds write N-Quads (perf_lab generate geo4, social4, support-stress),
-    # `turtle` writes Turtle.
-    suffix = ".nq" if kind in QUAD_KINDS else ".ttl" if kind == "turtle" else ".nt"
+    # `turtle` and `entities-turtle` Turtle.
+    suffix = ".nq" if kind in QUAD_KINDS else ".ttl" if kind in TURTLE_KINDS else ".nt"
     return "-".join([kind, *[p.replace("=", "") for p in params]]) + suffix
 
 
 QUAD_KINDS = ("geo4", "social4", "support-stress")
+TURTLE_KINDS = ("turtle", "entities-turtle")
 
 
 # A fast case's semantics as the suite's regime; the others have no runner in the suite.
@@ -276,7 +277,7 @@ def fast(root: Path, tier: str, settings: dict) -> Plan:
     if queries == "@cache-log":
         plan.replay = True
     if settings.get("FAST_QUERIES"):
-        # Several cases on the same data in one run: their queries merged (compete.py).
+        # A generated or printed query set (compete.py).
         plan.queries = Path(settings["FAST_QUERIES"])
     plan.answers = fast_answers(case, semantics, settings)
     args = case.get("args", [])

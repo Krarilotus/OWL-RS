@@ -425,6 +425,27 @@ impl Server {
         self.process.output()
     }
 
+    /// [`Self::output`] once a line `seen` takes is in it, within `limit`. A line a request
+    /// logs is written before its answer, but reaches the output through a pipe and a reader
+    /// thread, which can come later. An error, with the output, if none comes in time.
+    pub(super) async fn output_with(
+        &self,
+        limit: Duration,
+        seen: impl Fn(&str) -> bool,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let until = Instant::now() + limit;
+        loop {
+            let output = self.output();
+            if output.lines().any(&seen) {
+                return Ok(output);
+            }
+            if Instant::now() >= until {
+                return Err(self.failed(&format!("the line wasn't written within {limit:?}")));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// `what` failed, with what the server wrote.
     fn failed(&self, what: &str) -> Box<dyn std::error::Error> {
         format!(

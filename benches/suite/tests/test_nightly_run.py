@@ -396,7 +396,8 @@ class NightlyTier(unittest.TestCase):
         # the count test alone among the ignored, each in the nightly profile and tier; the stack guard's one
         # release build, then each of its tests alone in the release profile, nightly profile and tier; the
         # receipt holds one outcome per inventoried test, the ignored one no step runs skipped with its
-        # reason, and the gate's receipt fields. Nothing else built, linted or tested.
+        # reason, and the gate's receipt fields; and the workspace's docs, as in quick: two packages that each
+        # pass there can break a link together. Nothing else built, linted or tested.
         code, steps, calls, out = self.tier()
         # Then every listed random test with push's three fixed seeds and ten new ones, one run a seed.
         crates = "-p alpha -p beta -p gamma -p nrese-server"
@@ -414,13 +415,14 @@ class NightlyTier(unittest.TestCase):
                   for s in block))),
             f"guarded w3c-required {guard} --no-run -p nrese-server --test it",
             *(f"guarded tier=nightly profile=nightly w3c-required {guard} --no-fail-fast --no-tests=fail -p nrese-server"
-              f" --test it -E binary_id(nrese-server::it) & test(={test})" for test in STACK)]),
+              f" --test it -E binary_id(nrese-server::it) & test(={test})" for test in STACK),
+            "guarded w3c-required doc --locked --workspace --no-deps"]),
             f"SPEC nightly-full-forms\n{out}")
         self.assertEqual(steps, dict.fromkeys(["W3C data", "inventory", "test (full forms)", "count past 64 bits", "fixed seeds",
                                                "fresh seeds",
                                                "stack guard: build",
                                                *(f"stack guard: {t.split('::')[1]}" for t in STACK),
-                                               "crate scan", "suite contracts", "cargo-deny version",
+                                               "docs", "crate scan", "suite contracts", "cargo-deny version",
                                                "deny (licences, bans, sources)", "deny (advisories)", "receipt"], 0),
                          f"SPEC nightly-steps\n{out}")
         # Every dependency check of both workspaces (the bench harness's under the root's deny.toml), the

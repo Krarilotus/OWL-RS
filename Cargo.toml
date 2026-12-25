@@ -39,8 +39,9 @@ name = "NRESE"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 # `--cfg system_alloc` switches the perf lab to the system allocator (RUSTFLAGS for a perf_lab build),
-# `--cfg alloc_profile` to a counting one with a heap profile of reasoning by phase.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(system_alloc)", "cfg(alloc_profile)"] }
+# `--cfg alloc_profile` to a counting one with a heap profile of reasoning by phase. `--cfg flat_graphs`
+# builds it over a release without `GraphPatterns`: a job that builds the lab over an older release sets it.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(system_alloc)", "cfg(alloc_profile)", "cfg(flat_graphs)"] }
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
@@ -61,6 +62,8 @@ quick-xml = "0.42"
 rand = "0.9"
 rayon = "1.10"
 regex = "1.12"
+# As `regex` has it: no full tables.
+regex-automata = { version = "0.4.18", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "nfa-backtrack", "dfa-onepass", "hybrid", "perf-inline", "perf-literal", "unicode"] }
 regex-syntax = "0.8"
 serde = "1.0.228"
 serde_json = "1.0.145"

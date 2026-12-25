@@ -118,6 +118,25 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
   which the commits' changed shapes allow, let through; and a validation of the whole store finding
   the same before and after the commits (`shacl.results`: how many). Else it names the points that
   failed. Over a store without receipts, as v1.5.0's, it says `no receipts` and never `held`.
+- `disk.proof`: with `--disk-proof`, `held` where the commits did with the disk what their store
+  says. On disk: every single one made an `fdatasync`, each of a file longer than the last one's, the
+  last as long as the log; the file system is one that a disk keeps; and the store's files, copied and
+  opened, hold its revision and statements. In memory: none made an `fdatasync`. Else it names the
+  points that failed. That the data outlives a power cut isn't shown.
+- `disk.probe_p50_ms`: as many bytes as a commit logs, appended to a file and synced, after every 20th
+  commit: the disk's own share. `commits.whole_s` holds these probes too. `disk.marker_write_ms`, `disk.marker_write_many_ms`: a small file
+  replaced durably by the product's own steps, beside the store and in a directory of 10,000 files.
+- `reopen.proof`: with `--reopened`, `held` where the open replayed the log of a killed store
+  whole, wrote nothing and rebuilt nothing; else it names the points that failed (what each asks:
+  perf_lab `crash.rs`). Whether inferences are current is asked with `--reason` only.
+  `reopen.replayed`: the commits that came from the log. `reopen.without_log_ms`: a copy without the
+  log, opened later in the same process: what the open takes without a replay. The first process also
+  makes that copy's log directory, so its figure is higher.
+- `transaction.proof`: with `--transaction`, `held` where every search in the transaction found exactly
+  the documents the generator names, the published one after the rollbacks its own, and no commit came
+  beside a transaction. `transaction.lists_first`, `transaction.lists_again`: the lists of the
+  transaction's documents that the engine built, by its own count: the fewest at a first search, the most
+  at the next ones. `transaction.first_p50_ms`, `transaction.again_p50_ms`: summed over the queries.
 - `log.answers`: a digest of a replayed log (`@cache-log`): every entry's rows and, of a one-row
   answer, its value. Both are reported anyway, so the check runs nothing more; the content of the
   longer answers is not in it.

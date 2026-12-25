@@ -7,7 +7,7 @@
 //! object (`expect`), with the statement count and the parameters used. Kinds that need
 //! commits also write `OUT.commits.ru`: one SPARQL update per line, one commit each;
 //! `support-stress` also writes its reader (`OUT.reader`) and that reader's own updates
-//! (`OUT.updates.ru`, one request per line).
+//! (`OUT.updates.ru`, one request per line); `documents` also writes `OUT.brf` and `OUT.rdf`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -149,10 +149,15 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             gate_shapes(&params, out)?;
             churn(&params, &mut nt, &commits)?
         }
+        "documents" => documents(&params, &mut nt, out)?,
+        "kinds" => kinds(&params, &mut nt)?,
+        "labels" => labels(&params, &mut nt)?,
+        "outer" => outer(&params, &mut nt)?,
+        "pages" => pages(&params, &mut nt)?,
         "ql-memberships" => ql_memberships(&params, &mut nt, &commits)?,
         "batches" => batches(&params, &mut nt, &commits)?,
         "geo" => geo(&params, &mut rng, &mut nt)?,
-        "text" => text(&params, &mut rng, &mut nt)?,
+        "text" => text(&params, &mut rng, &mut nt, out)?,
         "vectors" => vectors(&params, &mut rng, &mut nt)?,
         "rdf12" => rdf12(&params, &mut rng, &mut nt)?,
         "turtle" => turtle(&params, &mut nt)?,
@@ -943,6 +948,230 @@ fn gate_shapes(p: &Params, out: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// For the cost of reading a format: `literals` typed literals, here as N-Triples and in
+/// `OUT.brf` as Binary RDF, by the product's writer; and in `OUT.rdf` `nodes` RDF/XML nodes as real
+/// data has them, ten statements each: a label with a language, a text with an entity, datatypes
+/// by entity and in full, relative IRIs and a nested node.
+fn documents(p: &Params, nt: &mut Nt, out: &str) -> std::io::Result<Expect> {
+    use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
+    let (literals, nodes) = (p.get("literals", 20_000), p.get("nodes", 5_000));
+    let file = File::create(format!("{out}.brf"))?;
+    let mut brf = RdfSerializer::from_format(RdfFormat::BinaryRdf).for_writer(BufWriter::new(file));
+    for i in 0..literals {
+        let datatype = ["integer", "date", "token"][(i % 3) as usize];
+        let (s, p, o) = (ex(format!("s{i}")), ex("p"), typed(i, datatype));
+        nt.t(&s, &p, &o)?;
+        // Read back, not built: a typed literal isn't built alike on every release this lab runs over.
+        let line = format!("{s} {p} {o} .\n");
+        for quad in RdfParser::from_format(RdfFormat::NTriples).for_slice(line.as_bytes()) {
+            brf.serialize_quad(&quad?)?;
+        }
+    }
+    brf.finish()?.flush()?;
+    let mut rdf = BufWriter::new(File::create(format!("{out}.rdf"))?);
+    write!(
+        rdf,
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rdf:RDF [<!ENTITY xsd "{XSD}">]>
+<rdf:RDF xmlns:rdf="{RDF}"
+    xmlns:rdfs="{RDFS}"
+    xmlns:ex="http://example.org/ns#"
+    xml:base="http://example.org/data/">
+"##
+    )?;
+    for i in 0..nodes {
+        let (group, near, year) = (i % 40, (i * 7) % nodes, 1000 + i % 1000);
+        write!(
+            rdf,
+            r##"  <ex:Item rdf:about="item{i}">
+    <rdfs:label xml:lang="en">Item number {i}, with a label of some words</rdfs:label>
+    <rdfs:comment>A longer text about item {i}: what it is &amp; where it was found, as such files have it.</rdfs:comment>
+    <ex:weight rdf:datatype="&xsd;decimal">{i}.25</ex:weight>
+    <ex:partOf rdf:resource="http://example.org/data/collection{group}"/>
+    <ex:near rdf:resource="item{near}"/>
+    <ex:made>
+      <ex:Making>
+        <ex:year rdf:datatype="{XSD}gYear">{year}</ex:year>
+        <ex:by rdf:resource="http://example.org/people/{group}"/>
+      </ex:Making>
+    </ex:made>
+  </ex:Item>
+"##
+        )?;
+    }
+    writeln!(rdf, "</rdf:RDF>")?;
+    rdf.flush()?;
+    let mut e = Expect::new();
+    e.insert("node_statements".into(), json!(10 * nodes));
+    Ok(e)
+}
+
+/// `rows` statements of one predicate whose object is an IRI in every `keep`th and a literal in the
+/// others: a filter on the kind of term keeps `rows / keep`.
+fn kinds(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
+    let (rows, keep) = (p.get("rows", 100_000), p.get("keep", 100).max(1));
+    for i in 0..rows {
+        let object = match i % keep == keep - 1 {
+            true => ex(format!("o{i}")),
+            false => "\"drop\"".to_owned(),
+        };
+        nt.t(&ex(format!("x{i}")), &ex("kind"), &object)?;
+    }
+    let mut e = Expect::new();
+    e.insert("kept".into(), json!(rows / keep));
+    Ok(e)
+}
+
+/// For an EXISTS under OWL 2 QL: `rows` outer rows, every fourth with one of `values` values, every
+/// fourth with one that no other statement has, half without; inside, `matches` rows of `p`, over
+/// all those values, and as many of `k`, with the same subjects or, with `apart=1`, other ones but
+/// for three. An axiom generates `p`, as QL rewrites it. The answers: the outer rows that have a
+/// match in `p`, and those that have none in `p` and `k` together; without a value any match is one.
+fn outer(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
+    let (rows, values) = (p.get("rows", 20), p.get("values", 100).max(1));
+    let (matches, apart) = (p.get("matches", 20), p.get("apart", 0) == 1);
+    nt.t("_:r", &rdf("type"), &owl("Restriction"))?;
+    nt.t("_:r", &owl("onProperty"), &ex("p"))?;
+    nt.t("_:r", &owl("someValuesFrom"), &owl("Thing"))?;
+    nt.t(&ex("C"), &rdfs("subClassOf"), "_:r")?;
+    nt.t(&ex("a"), &rdf("type"), &ex("C"))?;
+    let mut asked = Vec::new();
+    for i in 0..rows {
+        nt.t(&ex(format!("s{i}")), &ex("in"), &ex("all"))?;
+        let value = match i % 4 {
+            0 => Some(ex(format!("g{}", i / 4 % values))),
+            2 => Some(ex(format!("none{i}"))),
+            _ => None,
+        };
+        if let Some(value) = &value {
+            nt.t(&ex(format!("s{i}")), &ex("v"), value)?;
+        }
+        asked.push(value);
+    }
+    let (mut in_p, mut in_both) = (BTreeSet::new(), BTreeSet::new());
+    for i in 0..matches {
+        let value = ex(format!("g{}", i % values));
+        nt.t(&ex(format!("m{i}")), &ex("p"), &value)?;
+        let joins = !apart || i < 3;
+        let other = if joins { i } else { i + matches };
+        let end = ex(format!("z{}", i % 7));
+        nt.t(&ex(format!("m{other}")), &ex("k"), &end)?;
+        if joins {
+            in_both.insert(value.clone());
+        }
+        in_p.insert(value);
+    }
+    let matched = |inside: &BTreeSet<String>| {
+        let has = |value: &&Option<String>| match value {
+            Some(value) => inside.contains(value),
+            None => !inside.is_empty(),
+        };
+        asked.iter().filter(has).count() as u64
+    };
+    let mut e = Expect::new();
+    e.insert("in_p".into(), json!(matched(&in_p)));
+    e.insert("not_in_both".into(), json!(rows - matched(&in_both)));
+    Ok(e)
+}
+
+/// `rows` short texts, a name, a mail address and four words each, under one predicate; the first
+/// `bare` of them have in the address's place a word that ends in `q0z` to `q9z`, so no `@`. And
+/// their length once every word is cut at its last `ing` ([`length_cut`]), and how many hold a word
+/// in `ing` with a word in small letters after it ([`ing_then_small`]).
+fn labels(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
+    const NAMES: [&str; 8] = [
+        "Anna", "Boris", "Carla", "Dmitri", "Elena", "Farid", "Greta", "Hugo",
+    ];
+    const WORDS: [&str; 16] = [
+        "Holmes", "report", "building", "the", "commerce", "annual", "meeting", "of", "station",
+        "north", "painting", "in", "river", "Berlin", "survey", "minutes",
+    ];
+    let rows = p.get("rows", 5_000);
+    let bare = p.get("bare", 0).min(rows);
+    let (mut length, mut followed) = (0, 0u64);
+    for i in 0..rows {
+        let second = NAMES[(i / 8 % 8) as usize].to_lowercase();
+        let first = NAMES[(i % 8) as usize];
+        let mut text = match i < bare {
+            true => format!("{first} {second}q{}z", i % 10),
+            false => format!("{first} {second}{i}@mail{}.example.org", i % 7),
+        };
+        let mut rng = Rng(i);
+        for _ in 0..4 {
+            text.push(' ');
+            text.push_str(WORDS[rng.below(16) as usize]);
+        }
+        length += length_cut(&text);
+        followed += u64::from(ing_then_small(&text));
+        nt.t(&ex(format!("l{i}")), &rdfs("label"), &format!("\"{text}\""))?;
+    }
+    let mut e = Expect::new();
+    e.insert("length_cut".into(), json!(length));
+    e.insert("ing_then_small".into(), json!(followed));
+    e.insert("bare".into(), json!(bare));
+    e.insert("with_address".into(), json!(rows - bare));
+    Ok(e)
+}
+
+/// Whether `\w+ing\s[a-z]+` is somewhere in `text`, whose words one blank parts.
+fn ing_then_small(text: &str) -> bool {
+    let words: Vec<&str> = text.split(' ').collect();
+    words.windows(2).any(|pair| {
+        let ends = pair[0].strip_suffix("ing");
+        let before = ends.and_then(|word| word.chars().last());
+        before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            && pair[1].starts_with(|c: char| c.is_ascii_lowercase())
+    })
+}
+
+/// The characters of `text` once `\w+ing` is one character wherever it matches: in each run of
+/// word characters, all up to its last `ing` that has something before it.
+fn length_cut(text: &str) -> usize {
+    let word = |c: char| !(c.is_ascii_alphanumeric() || c == '_');
+    let cut = |run: &str| match run.rfind("ing") {
+        Some(at) if at > 0 => 1 + run.len() - (at + 3),
+        _ => run.len(),
+    };
+    text.split(word).map(cut).sum::<usize>() + text.chars().filter(|&c| word(c)).count()
+}
+
+/// For pages over joins: `rows` subjects with one `own` row each, and as many `pair` rows, every
+/// `partners`th of them with the same subject (0: none). `pair` has 6,000 rows more, so that a join
+/// starts from `own`. `near`, a subproperty of `own`, has `inferred` rows of other subjects; of
+/// `both` rows half are stated, half only under `other`, its subproperty: with reasoning `own` and
+/// `both` hold rows of both kinds.
+fn pages(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
+    let (rows, partners) = (p.get("rows", 100_000), p.get("partners", 3));
+    let (inferred, both) = (p.get("inferred", 0), p.get("both", 0));
+    let sub = rdfs("subPropertyOf");
+    nt.t(&ex("near"), &sub, &ex("own"))?;
+    nt.t(&ex("other"), &sub, &ex("both"))?;
+    for i in 0..rows {
+        let own = ex(format!("x{i}"));
+        nt.t(&own, &ex("own"), &ex(format!("o{i}")))?;
+        let partner = partners > 0 && i % partners == partners - 1;
+        let other = ex(format!("z{i}"));
+        let object = ex(format!("w{}", i % 10));
+        nt.t(if partner { &own } else { &other }, &ex("pair"), &object)?;
+    }
+    for i in 0..if rows > 0 { 6_000 } else { 0 } {
+        nt.t(&ex(format!("u{i}")), &ex("pair"), &ex("w"))?;
+    }
+    for i in 0..inferred {
+        nt.t(&ex(format!("y{i}")), &ex("near"), &ex(format!("o{i}")))?;
+    }
+    for i in 0..both {
+        let p = if i % 2 == 0 { "both" } else { "other" };
+        let object = ex(format!("b{}", i * 7 % both));
+        nt.t(&ex(format!("b{i}")), &ex(p), &object)?;
+    }
+    let mut e = Expect::new();
+    e.insert("own".into(), json!(rows));
+    e.insert("own_with_inferred".into(), json!(rows + inferred));
+    e.insert("both".into(), json!(both));
+    Ok(e)
+}
+
 /// Points with WKT geometries in [0, 100)², none on a query square's edge; the expected
 /// counts of four squares.
 fn geo(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
@@ -1033,12 +1262,13 @@ fn geo4(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
 }
 
 /// Documents of 5 to 12 words from a skewed vocabulary; how many contain given words, and
-/// words with a given prefix.
-fn text(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
+/// words with a given prefix. `transaction=1` adds [`transaction`]'s files.
+fn text(p: &Params, rng: &mut Rng, nt: &mut Nt, out: &str) -> std::io::Result<Expect> {
     let (docs, vocabulary) = (p.get("docs", 1_000_000), p.get("vocabulary", 20_000));
     let probes = ["w3", "w77", "w1234", "w19999"];
     let mut found = [0u64; 4];
     let mut prefixed = 0u64;
+    let (changed, mut texts) = (p.get("transaction", 0) == 1, Vec::new());
     for i in 0..docs {
         let words: Vec<String> = (0..5 + rng.below(8))
             .map(|_| format!("w{}", rng.skewed(vocabulary)))
@@ -1047,18 +1277,72 @@ fn text(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
             found[k] += u64::from(words.iter().any(|w| w == probe));
         }
         prefixed += u64::from(words.iter().any(|w| w.starts_with("w12")));
-        nt.t(
-            &ex(format!("d{i}")),
-            &rdfs("label"),
-            &format!("\"{}\"", words.join(" ")),
-        )?;
+        let text = words.join(" ");
+        nt.t(&ex(format!("d{i}")), &rdfs("label"), &format!("\"{text}\""))?;
+        if changed {
+            texts.push(text);
+        }
     }
     let mut e = Expect::new();
+    if changed {
+        transaction(&texts, out)?;
+    }
     for (k, probe) in probes.iter().enumerate() {
         e.insert(format!("docs_with_{probe}"), json!(found[k]));
     }
     e.insert("docs_with_prefix_w12".into(), json!(prefixed));
     Ok(e)
+}
+
+/// What a transaction changes in `texts`, the documents `d0` on: `OUT.small.ru` adds 7 documents with
+/// the word and the phrase and removes 3 with only the one and 3 with only the other; `OUT.large.ru`
+/// does that too, with 10,000 documents in all, the others with neither. So a query's hits, in
+/// `OUT.hits.json` as published and within the transaction, are the same for both.
+fn transaction(texts: &[String], out: &str) -> std::io::Result<()> {
+    let (word, phrase) = ("w77", "w3 w5");
+    let has = |i: usize, what: &str| format!(" {} ", texts[i]).contains(&format!(" {what} "));
+    let find = |with: bool, and: bool| {
+        (0..texts.len()).filter(move |&i| has(i, word) == with && has(i, phrase) == and)
+    };
+    let mut removed: Vec<usize> = find(true, false).take(3).collect();
+    removed.extend(
+        find(false, true)
+            .take(3)
+            .chain(find(false, false).take(2_994)),
+    );
+    let added = (0..7_000).map(|i| match i < 7 {
+        true => format!("new{i} {phrase} {word}"),
+        false => format!("new{i} w1"),
+    });
+    let label = |i: usize, text: &str| format!("<{EX}d{i}> <{RDFS}label> \"{text}\"");
+    let removals: Vec<_> = removed.iter().map(|&i| label(i, &texts[i])).collect();
+    let additions = added.enumerate();
+    let additions: Vec<_> = additions
+        .map(|(i, text)| label(texts.len() + i, &text))
+        .collect();
+    for (name, gone, new) in [("small", 6, 7), ("large", removals.len(), additions.len())] {
+        let mut file = BufWriter::new(File::create(format!("{out}.{name}.ru"))?);
+        for (verb, lines) in [("DELETE", &removals[..gone]), ("INSERT", &additions[..new])] {
+            for some in lines.chunks(100) {
+                writeln!(file, "{verb} DATA {{ {} }}", some.join(" . "))?;
+            }
+        }
+        file.flush()?;
+    }
+    let mut hits = Map::new();
+    for (name, what) in [("word", word), ("phrase", phrase)] {
+        let row = |i: usize| ex(format!("d{i}"));
+        let published: Vec<usize> = (0..texts.len()).filter(|&i| has(i, what)).collect();
+        let kept = published
+            .iter()
+            .filter(|i| !removed[..6].contains(i))
+            .copied();
+        let pending: Vec<_> = kept.chain(texts.len()..texts.len() + 7).map(row).collect();
+        let published: Vec<_> = published.into_iter().map(row).collect();
+        let both = json!({"published": published, "pending": pending});
+        hits.insert(name.into(), both);
+    }
+    std::fs::write(format!("{out}.hits.json"), Value::from(hits).to_string())
 }
 
 /// Embeddings of `dim` dimensions with a kind each, and the exact cosine 10 nearest of
@@ -1938,6 +2222,197 @@ fn support_stress(p: &Params, nt: &mut Nt, out: &str, commits: &str) -> std::io:
     e.insert("marked".into(), json!(count_after));
     e.insert("seen".into(), json!(count_after));
     Ok(e)
+}
+
+/// The data of the page, text and reading cases, read back from the files.
+#[cfg(test)]
+mod page_text_and_document_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::File;
+    use std::io::BufWriter;
+
+    use nrese_rdf_io::{RdfFormat, RdfParser};
+
+    use super::{Expect, Nt, Params};
+
+    /// What `generate KIND` with `params` leaves at its path and beside it, under each of `ends`.
+    fn written(kind: &str, params: &[&str], ends: &[&str]) -> Vec<Vec<u8>> {
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = dir.path().join("data").to_string_lossy().into_owned();
+        let args = [&[kind, &file], params].concat();
+        super::main(&args.iter().map(|&a| a.to_owned()).collect::<Vec<_>>()).expect("written");
+        let read = |end: &&str| std::fs::read(format!("{file}{end}")).expect("a file");
+        ends.iter().map(read).collect()
+    }
+
+    fn statements(bytes: &[u8], format: RdfFormat) -> Vec<String> {
+        let parser = RdfParser::from_format(format).for_slice(bytes);
+        parser
+            .map(|quad| quad.expect("readable").to_string())
+            .collect()
+    }
+
+    /// Spec: the Binary RDF file holds the N-Triples file's statements, and the RDF/XML file ten
+    /// statements a node.
+    #[test]
+    fn documents_hold_the_same_literals_twice_and_ten_statements_a_node() {
+        let params = ["literals=30", "nodes=12"];
+        let files = written("documents", &params, &["", ".brf", ".rdf"]);
+        let plain = statements(&files[0], RdfFormat::NTriples);
+        assert_eq!(plain.iter().collect::<BTreeSet<_>>().len(), 30);
+        assert_eq!(statements(&files[1], RdfFormat::BinaryRdf), plain);
+        let nodes = statements(&files[2], RdfFormat::RdfXml);
+        assert_eq!(nodes.iter().collect::<BTreeSet<_>>().len(), 12 * 10);
+    }
+
+    /// Spec: of the `own` rows every `partners`th has a partner in `pair`, or none does; `pair` is the
+    /// larger, so a join starts from `own`. The rows that only reasoning adds are other ones, half of
+    /// `both`'s. What a case doesn't ask for isn't written.
+    #[test]
+    fn pages_have_the_partners_and_kinds_they_are_asked_for() {
+        let subjects = |params: &[&str]| {
+            let files = written("pages", params, &[""]);
+            let mut rows: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for line in String::from_utf8(files[0].clone()).expect("text").lines() {
+                let mut terms = line.split(' ').map(str::to_owned);
+                let (s, p) = (terms.next().expect("a subject"), terms.next().expect("one"));
+                rows.entry(p).or_default().push(s);
+            }
+            move |p: &str| rows.get(&super::ex(p)).cloned().unwrap_or_default()
+        };
+        for (partners, wanted) in [("partners=3", 400), ("partners=0", 0)] {
+            let rows = subjects(&["rows=1200", partners, "inferred=50"]);
+            let (own, pair) = (rows("own"), rows("pair"));
+            assert_eq!(own.len(), 1200);
+            assert!(pair.len() > own.len());
+            assert_eq!(own.iter().filter(|s| pair.contains(s)).count(), wanted);
+            assert_eq!(rows("near").len(), 50);
+            assert!(!rows("near").iter().any(|s| own.contains(s)));
+            assert!(rows("both").is_empty() && rows("other").is_empty());
+        }
+        let rows = subjects(&["rows=0", "both=80"]);
+        assert!(rows("own").is_empty() && rows("pair").is_empty());
+        assert_eq!((rows("both").len(), rows("other").len()), (40, 40));
+        assert!(!rows("both").iter().any(|s| rows("other").contains(s)));
+    }
+
+    type Generator = fn(&Params, &mut Nt) -> std::io::Result<Expect>;
+
+    /// What `generator` says of its data, and the statements: subject, predicate and the rest.
+    fn answered(generator: Generator, params: &[(&str, u64)]) -> (Expect, Vec<[String; 3]>) {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("data");
+        let owned = |&(key, value): &(&str, u64)| (key.to_owned(), value.to_string());
+        let mut nt = Nt {
+            out: BufWriter::new(File::create(&path).expect("a file")),
+            count: 0,
+            spread: false,
+        };
+        let expect = generator(&Params(params.iter().map(owned).collect()), &mut nt);
+        drop(nt);
+        let text = std::fs::read_to_string(&path).expect("text");
+        let terms = |line: &str| {
+            let mut terms = line
+                .trim_end_matches(" .")
+                .splitn(3, ' ')
+                .map(str::to_owned);
+            [(); 3].map(|()| terms.next().expect("a term"))
+        };
+        (
+            expect.expect("generated"),
+            text.lines().map(terms).collect(),
+        )
+    }
+
+    /// Spec: one object in `keep` is an IRI.
+    #[test]
+    fn kinds_keep_one_in_so_many() {
+        let (expect, lines) = answered(super::kinds, &[("rows", 300), ("keep", 100)]);
+        let kept = lines.iter().filter(|[_, _, o]| !o.contains('"')).count();
+        assert_eq!((lines.len(), kept, &expect["kept"]), (300, 3, &3.into()));
+    }
+
+    /// Spec: the answers are those of the patterns read by their definition, row by row: a row
+    /// without a value takes any match. Some rows pass and some fail, so that a filter that is left
+    /// out, always true or always false shows.
+    #[test]
+    fn outer_rows_know_which_of_them_have_a_match() {
+        for (apart, answers) in [(0, (30, 10)), (1, (30, 17))] {
+            let params = [
+                ("rows", 40),
+                ("values", 10),
+                ("matches", 60),
+                ("apart", apart),
+            ];
+            let (expect, lines) = answered(super::outer, &params);
+            let of = |p: &str| {
+                let p = super::ex(p);
+                let rows = lines.iter().filter(move |line| line[1] == p);
+                rows.map(|[s, _, o]| (s, o)).collect::<Vec<_>>()
+            };
+            let (asked, values, inner, others) = (of("in"), of("v"), of("p"), of("k"));
+            let found = |both: bool| {
+                let has = |row: &&(&String, &String)| {
+                    let value = values.iter().find(|(s, _)| *s == row.0).map(|(_, o)| *o);
+                    inner.iter().any(|(m, o)| {
+                        value.is_none_or(|value| value == *o)
+                            && (!both || others.iter().any(|(other, _)| other == m))
+                    })
+                };
+                asked.iter().filter(has).count()
+            };
+            assert_eq!((found(false), asked.len() - found(true)), answers);
+            assert_eq!(expect["in_p"], answers.0);
+            assert_eq!(expect["not_in_both"], answers.1);
+        }
+    }
+
+    /// Spec: `bare` texts have no `@` but a word that ends in `q`, a digit and `z`, every digit in
+    /// turn, and no other text has a `q`; without `bare` all have an address.
+    #[test]
+    fn labels_have_as_many_texts_without_an_address_as_they_are_asked_for() {
+        for (bare, digits) in [(0, 0), (12, 10)] {
+            let (expect, lines) = answered(super::labels, &[("rows", 40), ("bare", bare)]);
+            let (without, with): (Vec<_>, Vec<_>) = lines
+                .iter()
+                .map(|[_, _, o]| o)
+                .partition(|o| !o.contains('@'));
+            assert_eq!(without.len() as u64, bare);
+            assert_eq!(
+                (&expect["bare"], &expect["with_address"]),
+                (&bare.into(), &(40 - bare).into())
+            );
+            let ends = |o: &&String| {
+                let word = o.split(' ').nth(1).expect("a second word").to_owned();
+                word[word.len() - 3..].to_owned()
+            };
+            let ends: BTreeSet<_> = without.iter().map(ends).collect();
+            assert_eq!(ends.len(), digits);
+            assert!(
+                ends.iter()
+                    .all(|end| end.starts_with('q') && end.ends_with('z'))
+            );
+            assert!(!with.iter().any(|o| o.contains('q')));
+        }
+    }
+
+    /// Spec: the length the texts have once each word is cut at its last `ing` to one character.
+    #[test]
+    fn labels_know_their_length_without_the_words_in_ing() {
+        assert_eq!(super::length_cut("the painting of a building"), 12);
+        assert_eq!(super::length_cut("ing kingship outings"), 12);
+    }
+
+    /// Spec: a word that ends in `ing`, with something before it, and a small letter after the blank.
+    #[test]
+    fn labels_know_where_a_word_in_ing_is_followed_by_a_small_one() {
+        for text in ["a building of stone", "Anna meeting in Berlin"] {
+            assert!(super::ing_then_small(text), "{text}");
+        }
+        for text in ["the building Berlin", "ing of", "outings of", "a building"] {
+            assert!(!super::ing_then_small(text), "{text}");
+        }
+    }
 }
 
 /// `churn links=1`'s counts, against its own files read as a store would apply them.

@@ -410,6 +410,46 @@ cap_gb = 4
 systems = ["rdf4j:plain", "oxigraph:plain", "jena:plain"]
 home_turf = "rdf4j"
 
+# A commit on a store on disk, and the same commits in memory. Every process makes the store it commits to, so no
+# build ever opens another's. `disk.proof` (perf_lab disk.rs): on disk each single commit synced its log, on a file
+# system that a disk keeps, and the files hold the store; in memory no commit made an `fdatasync`. The disk's row is
+# the last: a sweep's headline is its last row's.
+[[case]]
+name = "commits-disk"
+area = "maintenance"
+what = "4,000 commits of three statements, first added, then removed, by one writer: in memory, and on a store on disk, which syncs its log at each commit. disk.probe_p50_ms, taken between the commits, is the disk's own share at the same time: as many bytes appended to a file and synced. Two versions are compared commit against commit, in turns, on one host with a quiet disk"
+semantics = "none"
+data = "churn people=200000 changes=2000"
+fresh_scratch = true
+args = ["--commits", "{data}.commits.ru", "--disk-proof"]
+sweep = [[], ["--store", "{scratch}/store"]]
+queries = ""
+metric = "commits.p50_ms"
+check = { "commits.commits" = "expect.commits", "commits.checkpoints" = 0, "disk.proof" = "held" }
+pinned = "commits.checkpoints: the commits log far less than the 256 MiB that ask for one"
+route = {}
+cap_gb = 6
+systems = []
+est_min = 2
+
+[[case]]
+name = "commits-disk-rdfs"
+area = "maintenance"
+what = "commits-disk with an RDFS closure that each commit maintains. Beside it, a small file replaced durably (disk.marker_write_ms, and disk.marker_write_many_ms in a directory of 10,000 files): what the product's own write of such a file, as it stands, costs the disk, the syncs of the directories above included. It moves with the disk, so only a range over several runs says something"
+semantics = "rdfs"
+data = "churn people=200000 changes=2000"
+fresh_scratch = true
+args = ["--reason", "rdfs", "--commits", "{data}.commits.ru", "--disk-proof"]
+sweep = [[], ["--store", "{scratch}/store"]]
+queries = ""
+metric = "commits.p50_ms"
+check = { "commits.commits" = "expect.commits", "commits.checkpoints" = 0, "closure_after_commits.equal" = "true", "disk.proof" = "held" }
+pinned = "commits.checkpoints: as commits-disk"
+route = { "commits.incremental" = "== true" }
+cap_gb = 6
+systems = []
+est_min = 2
+
 [[case]]
 name = "commits-large-schema"
 area = "maintenance"
@@ -1637,6 +1677,44 @@ cap_gb = 2
 systems = ["oxigraph:plain"]
 home_turf = "oxigraph"
 
+# Reopening a store whose process was killed after 20,000 commits, by `SIGKILL`, with all of them in its log. Every process replays the
+# same log, as an open writes nothing. `reopen.proof`: perf_lab crash.rs.
+[[case]]
+name = "reopen-killed"
+area = "load"
+what = "a store of 600,000 statements whose process was killed after 20,000 commits of three: open it in a fresh process, which replays the log, and answer for the last person committed. The log ends whole: a crash in the middle of a write, which leaves a torn end, isn't in it. The machine kept running: cold_ms is a new process's open and first answer, but the files are read from memory, so a restart after a crash of the machine isn't what is timed"
+semantics = "none"
+data = "churn people=200000 changes=20000 delete=0"
+setup = ["--store", "{scratch}/store", "--load", "{data}", "--commits", "{data}.commits.ru", "--killed"]
+args = ["--store", "{scratch}/store", "--reopened", "--warmup", "0", "--runs", "1"]
+queries = "reopen-killed"
+repeat = 20
+metric = "cold_ms"
+check = { "reopen.proof" = "held", "reopen.replayed" = "expect.commits", "q.last.rows" = 1, "q.last.value" = "has dept49" }
+pinned = "q.last: the last person the generator commits, new19999, is in department 19,999 modulo 50"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 3
+
+[[case]]
+name = "reopen-killed-rdfs"
+area = "load"
+what = "reopen-killed with an RDFS closure that each commit maintained, whose changes the log holds too: the answer needs an inferred type and an inferred link. Whether the inferences are current is asked after the open, as the server does, and timed apart (reopen.settle_ms); a rebuild fails the case. The machine kept running: cold_ms is a new process's open and first answer, but the files are read from memory, so a restart after a crash of the machine isn't what is timed"
+semantics = "rdfs"
+data = "churn people=200000 changes=20000 delete=0"
+setup = ["--store", "{scratch}/store", "--load", "{data}", "--reason", "rdfs", "--commits", "{data}.commits.ru", "--killed"]
+args = ["--store", "{scratch}/store", "--reason", "rdfs", "--reopened", "--warmup", "0", "--runs", "1"]
+queries = "reopen-killed-rdfs"
+repeat = 20
+metric = "cold_ms"
+check = { "reopen.proof" = "held", "reopen.replayed" = "expect.commits", "q.last.rows" = 1, "q.last.value" = "has dept49" }
+pinned = "q.last: the last person the generator commits, new19999, is in department 19,999 modulo 50"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 3
+
 # --- query shapes and operators (one social network, 8 M statements) --------------------------
 
 [[case]]
@@ -1726,7 +1804,6 @@ check = { "bag.near" = "4f2d9aecdf335b07", "bag.far" = "4f2d9aecdf335b07", "bag.
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
-not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
 args = ["--runs", "10"]
 est_min = 1
 pinned = "the generator's own search (perf_lab generate, path_ends), and Oxigraph's answers on the same file"
@@ -1743,7 +1820,6 @@ check = { "q.team100.value" = "expect.reached_by_team100", "q.team4000.value" = 
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
-not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
 args = ["--runs", "3"]
 est_min = 3
 pinned = "the generator's own search, and Oxigraph's answers on the same file"
@@ -1841,6 +1917,7 @@ check = { "q.follows-all.rows" = "expect.follows", "q.posts-dated.rows" = "expec
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+not_run = { "virtuoso:plain" = "as JSON, which every store here is asked for, its endpoint (7.2.17) returns at most 2,097,151 rows, and follows-all has 2.4 million; its XML, written row by row, holds them all, but the client can't read that yet" }
 home_turf = "qlever"
 guards = ["results serialised on every core"]
 args = ["--runs", "50"]
@@ -2082,7 +2159,6 @@ check = { "q.name.rows" = 1 }
 route = {}
 cap_gb = 6
 systems = ["virtuoso:plain", "qlever:plain", "oxigraph:plain", "jena:plain"]
-not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
 home_turf = "virtuoso"
 
 # --- services ----------------------------------------------------------------------------------
@@ -2292,6 +2368,22 @@ cap_gb = 6
 systems = ["qlever:text", "jena:text", "virtuoso:text"]
 home_turf = "qlever"
 args = ["--runs", "45"]
+[[case]]
+name = "search-in-transaction"
+area = "text"
+what = "what a user waits for at the first full-text search inside an open transaction that changed a few of 200,000 short documents, or 10,000: the search, and before it the changes, which this first read parses and applies and whose texts it indexes. One search is for a word, one for a phrase, and the time is their sum; so is transaction.again_p50_ms, for the next searches in the unchanged transaction. transaction.word and transaction.phrase have each alone, beside q.word and q.phrase on the published data. Every answer is checked document by document: the ones added are found, the ones removed aren't, and the rollback leaves the published answer as it was"
+semantics = "none"
+data = "text docs=200000 vocabulary=20000 transaction=1"
+args = ["--runs", "20"]
+sweep = [["--transaction", "{data}.small.ru"], ["--transaction", "{data}.large.ru"]]
+queries = "search-in-transaction"
+metric = "transaction.first_p50_ms"
+check = { "transaction.proof" = "held", "q.word.rows" = "expect.docs_with_w77" }
+route = { "transaction.lists_first" = ">= 1", "transaction.lists_again" = "== 0" }
+cap_gb = 4
+systems = []
+est_min = 1
+
 [[case]]
 name = "vector-knn-exact"
 absent = { main = "vector search" }
@@ -2606,6 +2698,284 @@ check = {}
 route = {}
 cap_gb = 4
 systems = []
+
+[[case]]
+name = "read-brf"
+area = "parse"
+what = "the Binary RDF reader alone, one thread, as a bulk load reads it (recovering, from a reader, each statement its own copy), nothing stored: 20,000 typed literals"
+semantics = "none"
+data = "documents literals=20000 nodes=5000"
+tool_loads = false
+args = ["--read", "{data}.brf", "--runs", "50"]
+queries = ""
+metric = "read.p50_ms"
+check = { "read.quads" = "expect.statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "read-rdfxml"
+area = "parse"
+what = "the RDF/XML reader alone, as read-brf: 5,000 nodes of ten statements each, with languages, an entity, relative IRIs and nested nodes. A watch: no other case reads RDF/XML"
+semantics = "none"
+data = "documents literals=20000 nodes=5000"
+tool_loads = false
+args = ["--read", "{data}.rdf", "--runs", "50"]
+queries = ""
+metric = "read.p50_ms"
+check = { "read.quads" = "expect.node_statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "load-brf"
+area = "load"
+what = "150,000 typed literals loaded from Binary RDF, which a bulk load reads on one thread and interns on the pool; read-brf is the reader's part"
+semantics = "none"
+data = "documents literals=150000 nodes=0"
+tool_loads = false
+args = ["--load", "{data}.brf"]
+queries = ""
+metric = "load_s"
+check = { "loaded" = "expect.statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "limit-join-deep"
+area = "query"
+what = "a page of ten rows behind OFFSET 110 over a join of two patterns of 100,000 and 106,000 rows, where every third row has a partner: the page ends at row 120 and is filled from the first rows of the first pattern, whose scan is most of the cost"
+semantics = "none"
+data = "pages rows=100000 partners=3 inferred=2000"
+args = ["--runs", "100"]
+queries = "limit-join-deep"
+metric = "sum_p50_ms"
+check = { "q.page.rows" = 10, "loaded" = "expect.statements" }
+pinned = "q.page.rows: the query's own LIMIT"
+route = { "q.page.operators" = "has index join" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "lookup-limit"
+area = "query"
+what = "one subject's name with a LIMIT: so short that a query's set-up shows, its rewriting and planning, which longer queries hide. lookup-ask shows the set-up more clearly"
+semantics = "none"
+data = "social people=5000"
+args = ["--runs", "50", "--batch", "1000"]
+queries = "lookup-limit"
+metric = "sum_p50_ms"
+check = { "q.limit.rows" = 1, "q.limit.value" = "has user 1234 " }
+pinned = "q.limit.rows: a person has one name, and the generator writes the person's number into it"
+route = { "q.limit.operators" = "has limit pushdown" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "lookup-ask"
+area = "query"
+what = "lookup-limit's question as an ASK, the shortest query there is"
+semantics = "none"
+data = "social people=5000"
+args = ["--runs", "50", "--batch", "1000"]
+queries = "lookup-ask"
+metric = "sum_p50_ms"
+check = { "bag.ask" = "4f2d9aecdf335b07" }
+pinned = "the digest of true: the generator gives every person a name"
+route = { "q.ask.operators" = "has limit pushdown" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "inferred-whole"
+area = "query"
+what = "every row of one pattern read, filtered and counted, 100,000 stated and 2,000 inferred. It holds three things: the scan, the merge of both kinds and the filter, which compares the row's two terms so that no index knows the count, and keeps every row. The filter is most of it; what stands above stated-whole is the merge and its 2,000 more rows"
+semantics = "rdfs"
+data = "pages rows=100000 partners=3 inferred=2000"
+args = ["--reason", "rdfs", "--runs", "100"]
+queries = "inferred-whole"
+metric = "sum_p50_ms"
+check = { "q.whole.value" = "expect.own_with_inferred" }
+route = { "q.whole.operators" = "has scan" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "stated-whole"
+area = "query"
+what = "inferred-whole's query without reasoning, over its 100,000 stated rows: the scan and the filter alone, with nothing to merge"
+semantics = "none"
+data = "pages rows=100000 partners=3 inferred=2000"
+args = ["--runs", "100"]
+queries = "inferred-whole"
+metric = "sum_p50_ms"
+check = { "q.whole.value" = "expect.own" }
+route = { "q.whole.operators" = "has scan" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "filter-regex"
+area = "operator"
+what = "a FILTER of ten regular expressions, negated, over 5,000 short texts, of which 50 match, five each expression: the cost of a search that finds nothing"
+semantics = "none"
+data = "labels rows=5000 bare=50"
+args = ["--runs", "20"]
+queries = "filter-regex"
+metric = "sum_p50_ms"
+check = { "q.ten.value" = "expect.with_address", "loaded" = "expect.statements" }
+route = { "q.ten.operators" = "has key count" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "replace-short"
+area = "operator"
+what = "REPLACE with a short pattern over 5,000 short texts. It guards a large gain over v1.5.0"
+semantics = "none"
+data = "labels rows=5000"
+args = ["--runs", "20"]
+queries = "replace-short"
+metric = "sum_p50_ms"
+check = { "q.replace.value" = "expect.length_cut" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "fits"
+area = "memory"
+what = "131,072 rows of one pattern, half stated and half inferred, read after a commit elsewhere under a memory limit of 2.76 MB: the least that v1.5.0 answers under, and 5 %. The case passes where the query is answered; its time says little. The loaded store isn't asked, as it needs 4.2 MB"
+semantics = "rdfs"
+data = "pages rows=0 both=131072"
+args = ["--reason", "rdfs", "--runs", "5", "--threads", "1", "--then-commits", "/src/benches/fast/updates/after-load/one.ru", "--after-only"]
+env = { NRESE_MAX_QUERY_MEMORY_BYTES = "2760000" }
+queries = "fits"
+metric = "sum_p50_ms"
+check = { "q.both@one.rows" = "expect.both", "states.one.runs" = ">= 2" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "ten-patterns"
+area = "query"
+what = "one query of ten triple patterns around one subject, one row, repeated with the result cache on. What is timed is the key of a query of ten patterns and its lookup, without parsing and planning. A watch"
+semantics = "none"
+data = "pages rows=100000 partners=1"
+args = ["--runs", "50", "--batch", "1000", "--cache-bytes", "default", "--cache-hits"]
+queries = "ten-patterns"
+metric = "sum_p50_ms"
+check = { "q.ten.rows" = 1, "q.ten.cache_hits" = ">= 50000" }
+pinned = "q.ten.rows: the subject has one row in each pattern; the hits: every timed run is one, 50 of 1,000"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "filter-ids"
+area = "operator"
+what = "a FILTER with an OR that is decided on ids, without a term's text, over 100,000 rows of which it keeps one in a hundred: its cost a row"
+semantics = "none"
+data = "kinds rows=100000 keep=100"
+args = ["--runs", "100"]
+queries = "filter-ids"
+metric = "sum_p50_ms"
+check = { "q.or.value" = "expect.kept" }
+route = { "q.or.operators" = "has filter" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "exists-ql"
+area = "query"
+what = "FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL: what preparing a tiny one costs. Five rows have a value that isn't inside, and fail"
+semantics = "owl2-ql"
+data = "outer rows=20 values=20 matches=20"
+args = ["--reason", "owl2-ql", "--runs", "50", "--batch", "100"]
+queries = "exists-ql"
+metric = "sum_p50_ms"
+check = { "q.exists.rows" = "expect.in_p" }
+route = { "q.exists.operators" = "has semi join" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "exists-ql-large"
+area = "query"
+what = "FILTER NOT EXISTS over 300 outer rows and two patterns of 100,000 rows each, of which three join, under OWL 2 QL: the walk over the inner patterns' groups. The rows without a value and three others fail"
+semantics = "owl2-ql"
+data = "outer rows=300 values=100 matches=100000 apart=1"
+args = ["--reason", "owl2-ql", "--runs", "50"]
+queries = "exists-ql-large"
+metric = "sum_p50_ms"
+check = { "q.not-exists.rows" = "expect.not_in_both" }
+route = { "q.not-exists.operators" = "has group walk" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "filter-pattern"
+area = "operator"
+what = "a FILTER with one regular expression, a word in ing and a word in small letters after it, over 65,536 short texts, one thread. Read by time, not by count: what a search costs here lies in memory and shared tables, which instructions don't show"
+semantics = "none"
+data = "labels rows=65536"
+args = ["--threads", "1", "--runs", "50"]
+queries = "filter-pattern"
+metric = "sum_p50_ms"
+check = { "q.ing.value" = "expect.ing_then_small" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-pattern"
+area = "service"
+what = "the validation of sh:pattern \"@\" on 65,536 short texts, of which one has no @ and is the one result, one thread, the shape compiled each time. Read by time, not by count: what a search costs here lies in memory and shared tables, which instructions don't show"
+semantics = "none"
+data = "labels rows=65536 bare=1"
+args = ["--threads", "1", "--runs", "30", "--shapes", "/src/benches/fast/shapes/pattern.ttl"]
+queries = ""
+metric = "shacl.p50_ms"
+check = { "shacl.results" = "expect.bare", "loaded" = "expect.statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "load-turtle"
+area = "load"
+what = "a bulk load of Turtle, 200,000 statements with prefixed names, into memory. A watch: no other case loads Turtle in bulk (they upload, parse or split it)"
+semantics = "none"
+data = "entities-turtle entities=50000"
+args = []
+queries = ""
+metric = "load_s"
+check = { "loaded" = "expect.statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
 
 [[case]]
 name = "parse-turtle-flat"
@@ -2951,7 +3321,6 @@ route = {}
 cap_gb = 6
 systems = ["qlever:plain", "virtuoso:plain", "oxigraph:plain", "jena:plain"]
 tracks = { defaults = { QLEVER_SIMULTANEOUS_QUERIES = "1", VIRTUOSO_SERVER_THREADS = "10" }, best = { QLEVER_SIMULTANEOUS_QUERIES = "16" } }
-not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
 home_turf = "qlever"
 
 [[case]]

@@ -1,0 +1,98 @@
+# The night plan's list (README.md, "The night plan"): what is counted on the release and on one head.
+#
+# A row: `case`, the catalogued case it stands for, and `crates`, the group below whose code it runs. Then one of
+#   query     SET/NAME of benches/fast/queries, run `calls` times; with `after`, a file of
+#             benches/fast/updates/after-load whose commits come first
+#   commits   the ending of the file of commits beside the data: its first `calls` lines. The row's figure is the
+#             next `calls` lines: a churn file has its `changes` inserts first, then as many deletes
+#   load      a bulk load of `data`, against one of `twice`, twice its size
+#   read      the perf lab's option that reads `data` and stores nothing, `calls` times
+#   fits      a memory limit in bytes under which the `query` has to be answered, once: not counted
+#   landing   a case of the landing plan, by its own calls
+#   planted   the row whose query this one runs too, 2 % more often on the head than it says
+# and `data` (a perf_lab generator; below, people=5000), `rows` of the answer and `value` of a one-row answer,
+# `route` (the operators the plan must have), `args` for the perf lab, `beside` (the ending of the file to
+# take beside the data's own), `bound` (else 0.005: more than that is worse; below 0, a gain that has to stay).
+# `compare` says what of a query's answer both sides must share:
+#   answers   all of it, in its order: its ORDER BY leaves no tie
+#   bag       all of it, in any order
+#   rows      the number of rows: a LIMIT without an order, or a tie at its end, has more than one right answer
+# A query of some ten thousand instructions runs with the result cache at its default size, as on a server, and
+# `cache` says what every run has to be: "all hits", the same query again and again, or "no hits", each call about
+# another subject, put in the place of `subject`. A larger one runs without the cache: repeated, it would count
+# hits. limit-pattern and ask-pattern have no subject to change, so only the first kind. The hits stand for the
+# `route`: with the cache on, EXPLAIN shows what was kept and not the query's plan.
+
+[release]
+name = "v1.5.0"
+# The commit of this line that has the tag's tree: the tag itself isn't in the line's history. Keep the form of
+# `commit`: scripts/lib/over-release.sh reads it too.
+commit = "177a1c070305f7be4c8789d46056333b9dfd27cf"
+tree = "c8fee816ad0f78f66e6242a5a367034819983b08"
+
+[crates]
+query = ["nrese-sparql", "nrese-sparql-syntax", "nrese-sparql-results", "nrese-engine", "nrese-exec", "nrese-store", "nrese-rdf", "nrese-xsd"]
+# Parsed at each call and written as JSON: a repeated query's row is parsed once, before the count, and written as TSV.
+request = ["nrese-sparql", "nrese-sparql-syntax", "nrese-sparql-results", "nrese-engine", "nrese-exec", "nrese-store", "nrese-rdf", "nrese-xsd", "nrese-json"]
+commit = ["nrese-store", "nrese-engine", "nrese-exec", "nrese-sparql", "nrese-sparql-syntax", "nrese-rdf", "nrese-xsd"]
+reason = ["nrese-reasoner", "nrese-owl", "nrese-store", "nrese-engine", "nrese-exec", "nrese-rdf", "nrese-xsd"]
+load = ["nrese-rdf-io", "nrese-rdf", "nrese-xsd", "nrese-store", "nrese-engine", "nrese-exec"]
+read = ["nrese-rdf-io", "nrese-rdf", "nrese-xsd"]
+classify = ["nrese-dl", "nrese-owl", "nrese-store", "nrese-exec", "nrese-xsd"]
+
+[row]
+point-again = { case = "clients-lookups", crates = "query", query = "lookups/person", calls = 60000, compare = "bag", cache = "all hits", rows = 13 }
+point-each = { case = "clients-lookups", crates = "query", query = "lookups/person", calls = 2500, compare = "bag", cache = "no hits", subject = "u4711", rows = 32500 }
+star = { case = "q-star", crates = "query", query = "q-star/star-city", calls = 2000, compare = "bag", rows = 5, route = ["index join"] }
+planted = { case = "q-star", crates = "query", query = "q-star/star-city", calls = 2000, planted = "star", compare = "bag", rows = 5, route = ["index join"] }
+snowflake = { case = "q-snowflake", crates = "query", query = "q-snowflake/snowflake", calls = 1500, compare = "bag", rows = 1, value = "2", route = ["index join", "join"] }
+triangles = { case = "q-cycles", crates = "query", query = "q-cycles/triangles", calls = 2, compare = "bag", rows = 1, value = "30387", route = ["wcoj"] }
+optional = { case = "op-optional", crates = "query", query = "op-optional/optional-count", calls = 15, compare = "bag", rows = 1, value = "10000", route = ["optional", "join"] }
+not-exists = { case = "op-negation", crates = "query", query = "op-negation/not-exists", calls = 300, compare = "bag", rows = 1, value = "93", route = ["anti join"] }
+exists-few = { case = "q-exists-few-rows", crates = "query", query = "q-exists-few-rows/from15-exists", calls = 2000, compare = "bag", rows = 1, route = ["semi join"] }
+exists-few-join = { case = "q-exists-few-rows", crates = "query", query = "q-exists-few-rows/from15-join-exists", calls = 200, compare = "bag", rows = 1, route = ["sideways", "semi join"] }
+group = { case = "op-group", crates = "query", query = "op-group/tag-counts", calls = 300, compare = "bag", rows = 1509, route = ["group count"] }
+group-join = { case = "op-aggregates", crates = "query", query = "op-aggregates/likes-per-city", calls = 100, compare = "rows", rows = 10, route = ["join", "group count"] }
+sum = { case = "op-aggregates", crates = "query", query = "op-aggregates/score-by-tag", calls = 50, compare = "bag", rows = 12, route = ["join"] }
+top = { case = "q-topk", crates = "query", query = "q-topk/top-scores", calls = 200, compare = "answers", rows = 100, route = ["slice", "scan"] }
+top-offset = { case = "q-topk-shapes", crates = "query", query = "q-topk-shapes/c-offset", calls = 100, compare = "answers", rows = 100, route = ["slice", "scan"] }
+limit-again = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-pattern", calls = 60000, compare = "rows", cache = "all hits", rows = 10 }
+limit-join = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-join", calls = 200, compare = "rows", rows = 10, route = ["limit pushdown", "join"] }
+limit-optional = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-optional", calls = 1000, compare = "rows", rows = 10, route = ["limit pushdown", "index join"] }
+ask-again = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/ask-pattern", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
+strings = { case = "op-strings", crates = "query", query = "op-strings/contains", calls = 500, compare = "bag", rows = 1, value = "71", route = ["dictionary string test"] }
+dates = { case = "op-dates", crates = "query", query = "op-dates/born-1990s", calls = 60, compare = "bag", rows = 1, value = "944", route = ["key count"] }
+construct = { case = "q-construct", crates = "query", query = "construct/pairs", calls = 12, compare = "bag", rows = 40000, route = ["scan"] }
+path-reach = { case = "q-paths", crates = "query", query = "q-paths/follows-reach", calls = 15, compare = "bag", rows = 1, value = "5000", route = ["path"] }
+path-short = { case = "q-paths", crates = "query", query = "q-paths/broader-closure", calls = 15000, compare = "bag", rows = 4, route = ["path"] }
+after-star = { case = "q-after-commits", crates = "query", query = "q-after-commits/untouched-star-count", calls = 50, after = "hundred", compare = "bag", rows = 1, value = "5000", route = ["join"] }
+after-tags = { case = "q-after-commits", crates = "query", query = "q-after-commits/touched-tags-used", calls = 100, after = "hundred", compare = "bag", rows = 1509, route = ["distinct", "scan"] }
+commit-insert = { case = "commits-plain", crates = "commit", commits = ".commits.ru", data = "churn people=5000 changes=6000", calls = 3000 }
+commit-delete = { case = "commits-plain", crates = "commit", commits = ".commits.ru", data = "churn people=5000 changes=3000", calls = 3000 }
+commit-rules = { case = "commits-readers", crates = "reason", commits = ".commits.ru", data = "churn people=5000 changes=3000", calls = 200, args = ["--reason", "owl2-rl"] }
+update-where = { case = "update-where-1k", crates = "commit", commits = ".move1000.ru", data = "social people=5000 moves=1", calls = 25 }
+load-nt = { case = "load-entities", crates = "load", load = true, data = "entities entities=25000", twice = "entities entities=50000", calls = 1, rows = 100000 }
+load-ttl = { case = "load-turtle", crates = "load", load = true, data = "entities-turtle entities=25000", twice = "entities-turtle entities=50000", calls = 1, rows = 100000 }
+read-ttl = { case = "parse-turtle-flat", crates = "read", read = "--parse-turtle", data = "turtle entities=10000 nested=0", calls = 3, rows = 40000 }
+read-brf = { case = "read-brf", crates = "read", read = "--read", data = "documents literals=20000 nodes=5000", beside = ".brf", calls = 5, rows = 20000 }
+read-rdfxml = { case = "read-rdfxml", crates = "read", read = "--read", data = "documents literals=20000 nodes=5000", beside = ".rdf", calls = 5, rows = 50000 }
+load-brf = { case = "load-brf", crates = "load", load = true, data = "documents literals=75000 nodes=0", twice = "documents literals=150000 nodes=0", beside = ".brf", calls = 1, rows = 75000 }
+limit-join-deep = { case = "limit-join-deep", crates = "query", query = "limit-join-deep/page", data = "pages rows=100000 partners=3 inferred=2000", calls = 80, compare = "rows", rows = 10, route = ["index join"] }
+inferred-whole = { case = "inferred-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", args = ["--reason", "rdfs"], calls = 30, compare = "bag", rows = 1, value = "102000", route = ["scan"] }
+stated-whole = { case = "stated-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", calls = 30, compare = "bag", rows = 1, value = "100000", route = ["scan"] }
+lookup-limit-again = { case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
+lookup-ask-again = { case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
+filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000 bare=50", calls = 12, compare = "bag", rows = 1, value = "4950", route = ["key count"] }
+ten-patterns = { case = "ten-patterns", crates = "query", query = "ten-patterns/ten", data = "pages rows=100000 partners=1", calls = 30000, compare = "bag", cache = "all hits", rows = 1 }
+filter-ids = { case = "filter-ids", crates = "query", query = "filter-ids/or", data = "kinds rows=100000 keep=100", calls = 20, compare = "bag", rows = 1, value = "1000", route = ["filter"] }
+exists-ql = { case = "exists-ql", crates = "query", query = "exists-ql/exists", data = "outer rows=20 values=20 matches=20", args = ["--reason", "owl2-ql"], calls = 3000, compare = "bag", rows = 15, route = ["semi join"] }
+exists-ql-large = { case = "exists-ql-large", crates = "query", query = "exists-ql-large/not-exists", data = "outer rows=300 values=100 matches=100000 apart=1", args = ["--reason", "owl2-ql"], calls = 100, compare = "bag", rows = 147, route = ["group walk"] }
+replace-short = { case = "replace-short", crates = "query", query = "replace-short/replace", data = "labels rows=5000", calls = 1, compare = "bag", rows = 1, value = "272626", route = ["group"], bound = -0.95 }
+fits = { case = "fits", crates = "query", query = "fits/both", data = "pages rows=0 both=131072", args = ["--reason", "rdfs"], after = "one", fits = 2760000, compare = "bag", rows = 131072, route = ["scan"] }
+rules-commit = { crates = "reason", landing = "commit" }
+request = { crates = "request", landing = "request" }
+lookup = { crates = "request", landing = "lookup" }
+lateral = { crates = "request", landing = "lateral" }
+rebuild = { crates = "reason", landing = "rebuild" }
+classify-horn = { crates = "classify", landing = "classify-horn", bound = 0.01 }
+classify-tableau = { crates = "classify", landing = "classify-tableau", bound = 0.01 }

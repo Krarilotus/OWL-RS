@@ -20,8 +20,8 @@ READS = (".gitattributes", ".githooks/pre-push", "benches/hosts.toml", "benches/
 
 LINE = "refs/heads/refactor/engine-v2"
 FAILING = {"code": 1, "steps": [{"name": "test", "code": 1, "seconds": 1}]}
-# In every script: a second of its own for each job's id ($SECOND: that one), a kill -9 of the follower at the
-# fleet call $KILL_AT; once results are asked for with $FAKE/twin there, a newer job of the same gate noted,
+# In every script: a second of its own for each job's id ($SECOND: that one), a kill -9 of the follower ($KILL_BY:
+# by that signal) at the fleet call $KILL_AT; once results are asked for with $FAKE/twin there, a newer job of the same gate noted,
 # gate-9; between two polls the answer $FAKE/next, if there, becomes job $NEXT's; and with $FAKE/known there
 # the fleet knows each job by its own id from its submission.
 SHIM = r"""
@@ -31,7 +31,7 @@ date() {
 }
 sleep() { [ ! -e "$FAKE/next" ] || mv "$FAKE/next" "$FAKE/status-$NEXT"; command sleep "$@"; }
 timeout() {
-  [ -z "${KILL_AT:-}" ] || [[ "$* " != *"/fleet $KILL_AT "* ]] || { kill -9 $$; exit 1; }
+  [ -z "${KILL_AT:-}" ] || [[ "$* " != *"/fleet $KILL_AT "* ]] || { kill "-${KILL_BY:-9}" $$; exit 1; }
   if [ -e "$FAKE/twin" ] && [[ $* == *"/fleet results "* ]]; then
     rm "$FAKE/twin"
     sed -n '$s/ | [^ ]* / | gate-9 /p' .git/nrese-gate-submitted > "$FAKE/line"
@@ -125,6 +125,40 @@ class Survives(fixture.Repo):
         code, said = self.call()
         self.assertEqual((code, len(self.sent()), self.passes()),
                          (0, 1, [f"{self.tip} fleet:{job}@shared-host cpu=znver3"]), f"SPEC taken-up\n{said}")
+
+    def test_a_follower_that_is_ended_or_hears_nothing_leaves_its_job_to_the_next_call(self):
+        # Spec (24 Dec 2026: a check withdrawn from the queue starts again at its end, and an agent's task ends after two
+        # hours): off a terminal, a push gate's or quick check's follower that is told to end, or whose fleet is silent past
+        # the cap, cancels nothing, and the next call takes the job up. The Windows part's still cancels its own, and so does
+        # a forced rerun's, whose repeat takes no job up and would leave one more each time.
+        for tier, how in (("push", "TERM"), ("quick", "TERM"), ("push", "silent"), ("quick", "silent"), ("windows", "TERM"),
+                          ("push", "TERM, forced")):
+            with self.subTest(tier=tier, how=how):
+                self.forget()
+                (self.fake / "cancelled").unlink(missing_ok=True)
+                self.stands("gate-1", None if how == "silent" else "pending")
+                ended = {"NRESE_FLEET_SILENT_S": "1"} if how == "silent" else {"kill": "status gate-1", "KILL_BY": "TERM"}
+                cancels = tier == "windows" or "forced" in how
+                if "forced" in how:
+                    ended["NRESE_GATE_RERUN"] = "1"
+                code, said = self.call(tier, **ended)
+                self.assertEqual((code, len(self.sent()), self.cancelled()), (75, 1, cancels), f"SPEC left\n{said}")
+                if not cancels:
+                    self.assertIn("the next call takes it up", said, "SPEC left")
+                    self.ends(re.search(r'^id = "(.*)"$', self.sent()[-1], re.M).group(1), "done", tier=tier)
+                    code, said = self.call(tier)
+                    self.assertEqual((code, len(self.sent()), len(self.passes())), (0, 1, 1), f"SPEC left\n{said}")
+
+    def test_a_job_taken_up_and_then_lost_with_its_host_says_so_last(self):
+        # Spec (24 Dec 2026): the call that took it up has no job of its own to ask the fleet about, so it advises no
+        # host, and the next call submits the job again.
+        job = self.left(tier="windows")
+        self.stands(job, "failed", cause="host-lost")
+        code, said = self.followed(job, tier="windows", NRESE_FLEET_SILENT_S="1")
+        self.assertEqual((code, said.strip().splitlines()[-1], len(self.sent())),
+                         (75, "shared-host was lost while it ran: the next call submits it again", 1), f"SPEC lost-taken-up\n{said}")
+        self.call("windows", kill="status gate-2")
+        self.assertEqual(len(self.sent()), 2, "SPEC lost-taken-up: the next call")
 
     def test_a_job_noted_and_never_submitted_is_submitted(self):
         self.call(kill="submit")

@@ -17,12 +17,16 @@ use crate::CountingSink;
 
 /// `p50`, `p99` and `max` of `times`, in ms (sorted here).
 pub fn percentiles(times: &mut [Duration]) -> (f64, f64, f64) {
-    if times.is_empty() {
-        return (0.0, 0.0, 0.0);
-    }
     times.sort();
-    let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize].as_secs_f64() * 1e3;
+    let at = |share| at_share(times, share);
     (at(0.5), at(0.99), at(1.0))
+}
+
+/// The value at `share` of `sorted` times, in ms; 0 where there are none.
+fn at_share(sorted: &[Duration], share: f64) -> f64 {
+    let last = sorted.len().saturating_sub(1) as f64;
+    let time = sorted.get((last * share).round() as usize);
+    time.map_or(0.0, |time| time.as_secs_f64() * 1e3)
 }
 
 /// Readers cycling through `queries` until `stop`, each from its own offset; their
@@ -193,7 +197,7 @@ fn receipt(store: &StoreService) -> String {
 }
 
 /// The proof's word: the points that failed; else `held`, but only over a store with receipts.
-fn verdict(failed: &[String], kept: bool) -> String {
+pub fn verdict(failed: &[String], kept: bool) -> String {
     match (failed.is_empty(), kept) {
         (true, true) => "held".to_owned(),
         (true, false) => "no receipts: this store doesn't say which commits its gate checked; the \
@@ -303,6 +307,7 @@ pub fn gate(
 /// rows are summed apart after the commits that insert and after the others, since a read that
 /// lags behind its commit finds too few after the ones and too many after the others. `receipts`
 /// counts the commits and those the SHACL gate checked, read after each commit's time is taken.
+/// `watch` sees each commit's syncs of a file's data, and probes the disk between the commits.
 pub fn commits(
     pipeline: &MutationPipeline,
     file: &Path,
@@ -310,6 +315,7 @@ pub fn commits(
     readers: usize,
     first_read: bool,
     mut receipts: Option<&mut Receipts>,
+    mut watch: Option<&mut crate::disk::Watch>,
 ) -> Result<Vec<(&'static str, String)>, Box<dyn std::error::Error>> {
     let store = Arc::clone(pipeline.store());
     let after: Vec<PreparedQuery> = queries
@@ -340,6 +346,7 @@ pub fn commits(
         receipts.kept = receipt(&store) != format!("{NoReceipt:?}");
     }
     for update in &updates {
+        let syncs_before = crate::disk::syncs();
         let at = Instant::now();
         match pipeline.apply(
             MutationCommand::Update(SparqlUpdateRequest::new(update.clone())),
@@ -353,6 +360,9 @@ pub fn commits(
             }
         }
         times.push(at.elapsed());
+        if let Some(watch) = &mut watch {
+            watch.commit(syncs_before)?;
+        }
         if let Some(receipts) = &mut receipts {
             let before = std::mem::replace(&mut revision, store.current_revision());
             let moved = revision != before;
@@ -409,10 +419,11 @@ pub fn commits(
     let read_qps = reads.len() as f64 / whole.as_secs_f64();
     let incremental = store.last_materialisation().map(|m| m.revision) == rematerialised_before;
     let (p50, p99, max) = percentiles(&mut times);
+    let p95 = at_share(&times, 0.95);
     let samples = samples_ms(&times);
     let (r50, r99, _) = percentiles(&mut reads);
     eprintln!(
-        "commits: {} in {:.2} s, p50 {p50:.3} ms, p99 {p99:.3} ms, max {max:.1} ms; inferred +{inserted} -{deleted}; \
+        "commits: {} in {:.2} s, p50 {p50:.3} ms, p95 {p95:.3} ms, p99 {p99:.3} ms, max {max:.1} ms; inferred +{inserted} -{deleted}; \
          {} reads (p50 {r50:.2} ms, p99 {r99:.2} ms) by {readers} readers; incremental: {incremental}",
         times.len(),
         whole.as_secs_f64(),
@@ -435,7 +446,7 @@ pub fn commits(
         .map(|(name, count)| format!("\"{name}\": {count}"))
         .collect();
     let commits = format!(
-        "{{\"commits\": {}, \"whole_s\": {:.3}, \"p50_ms\": {p50:.4}, \"p99_ms\": {p99:.4}, \"max_ms\": {max:.3}, \
+        "{{\"commits\": {}, \"whole_s\": {:.3}, \"p50_ms\": {p50:.4}, \"p95_ms\": {p95:.4}, \"p99_ms\": {p99:.4}, \"max_ms\": {max:.3}, \
          \"inferred_inserted\": {inserted}, \"inferred_deleted\": {deleted}, \"max_rounds\": {rounds}, \
          \"incremental\": {incremental}, \"readers\": {readers}, \"reads\": {}, \"read_p50_ms\": {r50:.3}, \
          \"read_p99_ms\": {r99:.3}, \"read_qps\": {read_qps:.1}, \"checkpoints\": {checkpoints}, \
@@ -635,6 +646,38 @@ pub fn parse_turtle(file: &Path, runs: usize) -> Result<String, Box<dyn std::err
     Ok(format!(
         "{{\"quads\": {quads}, \"bytes\": {}, \"runs\": {runs}, \"p50_ms\": {p50:.3}, \"max_ms\": {max:.3}}}",
         bytes.len()
+    ))
+}
+
+/// The file read `runs` times on this thread as a bulk load reads a format that it doesn't split
+/// (its format by its ending, from a reader, recovering, each statement its own copy), nothing
+/// stored: the reader's own cost. A statement that can't be read fails the run.
+pub fn read(file: &Path, runs: usize) -> Result<String, Box<dyn std::error::Error>> {
+    use nrese_rdf_io::{RdfFormat, RdfParser};
+    let ending = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    let format = RdfFormat::from_extension(ending).ok_or(format!("no format: .{ending}"))?;
+    let (mut times, mut quads) = (Vec::new(), 0u64);
+    for _ in 0..runs {
+        let at = Instant::now();
+        let parser = RdfParser::from_format(format)
+            .with_base_iri("file:///data")?
+            .recovering()
+            .for_reader(std::io::BufReader::new(std::fs::File::open(file)?));
+        quads = 0;
+        for quad in parser {
+            std::hint::black_box(quad?);
+            quads += 1;
+        }
+        times.push(at.elapsed());
+    }
+    let samples = samples_ms(&times);
+    let (p50, _, max) = percentiles(&mut times);
+    eprintln!("read {quads} quads × {runs}: p50 {p50:.2} ms, max {max:.2} ms");
+    Ok(format!(
+        "{{\"quads\": {quads}, \"runs\": {runs}, \"p50_ms\": {p50:.4}, \"max_ms\": {max:.4}, \"samples_ms\": [{samples}]}}"
     ))
 }
 
@@ -1103,7 +1146,8 @@ mod commit_tests {
         let file = std::env::temp_dir().join(format!("nrese-{name}-{}.ru", std::process::id()));
         std::fs::write(&file, updates.join("\n")).expect("the updates written");
         let queries: Vec<String> = query.into_iter().collect();
-        let measured = super::commits(&pipeline, &file, &queries, 0, !queries.is_empty(), None);
+        let first_read = !queries.is_empty();
+        let measured = super::commits(&pipeline, &file, &queries, 0, first_read, None, None);
         std::fs::remove_file(&file).expect("the updates removed");
         let sections = measured.expect("measured").into_iter();
         let section = |json: String| serde_json::from_str(&json).expect("a JSON object");
@@ -1164,6 +1208,15 @@ mod commit_tests {
     }
 }
 
+/// Spec: the value that a share of the times doesn't exceed, whatever order they come in.
+#[test]
+fn percentiles_are_of_the_sorted_times() {
+    let mut times: Vec<_> = (1..=101).rev().map(Duration::from_secs).collect();
+    assert_eq!(percentiles(&mut times), (51e3, 100e3, 101e3));
+    assert_eq!(at_share(&times, 0.95), 96e3);
+    assert_eq!(percentiles(&mut []), (0.0, 0.0, 0.0));
+}
+
 /// `parse_and_plan`'s query object: the plan's counts and no `rows`, since no query runs (the
 /// gate would compare rows as an answer).
 #[cfg(test)]
@@ -1178,6 +1231,26 @@ mod parse_only_tests {
         let query: serde_json::Value = serde_json::from_str(&json).expect("a JSON object");
         assert_eq!(query.get("rows"), None, "rows of a query that never ran");
         assert!(query["steps"].as_u64().is_some(), "the plan's steps");
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    /// Spec: `--read` reads the whole file by its ending, `runs` times, and a statement it can't
+    /// read fails the run instead of being passed over.
+    #[test]
+    fn a_file_is_read_whole_or_not_measured() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let read = |name: &str, text: &str| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, text).expect("written");
+            super::read(&file, 3).map_err(|e| e.to_string())
+        };
+        let two = read("two.nt", "<e:a> <e:p> <e:b> .\n<e:b> <e:p> <e:c> .\n").expect("read");
+        let two: serde_json::Value = serde_json::from_str(&two).expect("a JSON object");
+        assert_eq!((&two["quads"], &two["runs"]), (&2.into(), &3.into()));
+        assert!(read("bad.nt", "<e:a> <e:p> <e:b> .\n<e:b> nonsense\n").is_err());
+        assert!(read("two.unknown", "").is_err());
     }
 }
 

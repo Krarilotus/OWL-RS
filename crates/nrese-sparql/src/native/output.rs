@@ -715,6 +715,85 @@ mod tests {
         }
     }
 
+    /// Spec: one row of more cells than are written without a cache has the results serialiser's
+    /// bytes, as an answer alone and as the last block of a longer one.
+    ///
+    /// - Input: 1 row and 4,097 rows (a block and one row) of 33 columns. In each row every fifth
+    ///   cell is unbound, the first among them, and seven cells hold the same long value; every
+    ///   format.
+    /// - Expected: the bytes `nrese_sparql_results` writes for the same terms.
+    #[test]
+    fn a_wide_row_alone_and_last_matches_the_results_serialiser() {
+        use nrese_rdf::vocab::xsd;
+        use nrese_rdf::{GraphName, Literal, NamedNode, Quad};
+        use nrese_sparql_results::QueryResultsSerializer;
+
+        let iri = |s: &str| NamedNode::new_unchecked(format!("http://example.org/{s}"));
+        let terms: [Term; 4] = [
+            Literal::new_simple_literal(format!("long \"{}\"\n", "é".repeat(200))).into(),
+            iri("a").into(),
+            Literal::new_typed_literal("42", xsd::INTEGER).into(),
+            Literal::new_language_tagged_literal_unchecked("hello", "en-gb").into(),
+        ];
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        for term in &terms {
+            let quad = Quad::new(iri("s"), iri("p"), term.clone(), GraphName::DefaultGraph);
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let id = |term: usize| snapshot.lookup(terms[term].as_ref()).unwrap().raw();
+        let ids = [id(0), id(1), id(2), id(3)];
+        // The term of a cell, if it is bound.
+        let cell = |row: usize, column: usize| match column % 5 {
+            0 => None,
+            1 => Some(0),
+            _ => Some(1 + (row + column) % 3),
+        };
+        let width = SMALL_UNCACHED_CELLS + 1;
+        let vars: Vec<Variable> = (0..width)
+            .map(|column| Variable::new_unchecked(format!("v{column}")))
+            .collect();
+        let workers = nrese_exec::workers::Workers::current();
+        for rows in [1, BLOCK_ROWS + 1] {
+            let cells: Vec<Vec<u64>> = (0..rows)
+                .map(|row| {
+                    let id = |column| cell(row, column).map_or(UNDEF, |term| ids[term]);
+                    (0..width).map(id).collect()
+                })
+                .collect();
+            let table = IdTable::from_rows(width, cells.iter().map(Vec::as_slice));
+            for format in [ResultsFormat::Json, ResultsFormat::Tsv, ResultsFormat::Csv] {
+                let mut direct = Vec::new();
+                DirectResults {
+                    snapshot: &snapshot,
+                    computed: &[],
+                    format,
+                    version: None,
+                }
+                .write(&vars, &table, &mut direct, &|| Ok(()), &workers)
+                .unwrap();
+                let mut expected = Vec::new();
+                let mut writer = QueryResultsSerializer::from_format(format.results_format())
+                    .serialize_solutions_to_writer(&mut expected, vars.clone())
+                    .unwrap();
+                for row in 0..rows {
+                    let row: Vec<Option<TermRef<'_>>> = (0..width)
+                        .map(|column| cell(row, column).map(|term| terms[term].as_ref()))
+                        .collect();
+                    writer.serialize_row(&row).unwrap();
+                }
+                writer.finish().unwrap();
+                assert!(
+                    direct == expected,
+                    "{format:?}, {rows} rows: first difference at byte {:?}",
+                    direct.iter().zip(&expected).position(|(a, b)| a != b)
+                );
+            }
+        }
+    }
+
     #[test]
     fn escaping_matches_json_event_parser() {
         let mut out = Vec::new();

@@ -12,7 +12,7 @@ use crate::path;
 type Check = (ShapeRef, TermId);
 
 struct Frame {
-    parent: Option<Check>,
+    check: Check,
     path_values: Option<Vec<TermId>>,
     retained_path: usize,
     constraint: usize,
@@ -23,40 +23,86 @@ struct Frame {
     probe: bool,
 }
 
+/// The frames of the active branch stay where they are, root first, and a finished frame's
+/// slot is used again: a frame is never moved whole, which at every node cost more than the
+/// recursion it replaced.
 pub(super) struct Walk<'a> {
-    callers: Suspended<'a, Check, Frame>,
-    // A stopped walk drops its parked frames before returning their path charge.
-    paths: Grant<&'a Budget>,
+    frames: Vec<Frame>,
+    depth: usize,
+    /// The callers' checks, for the test of a pair repeated on the active branch.
+    callers: Suspended<'a, Check, ()>,
+    /// The frames' slots and the parked callers' path values: one grant, one spare. A
+    /// stopped walk drops its frames before returning their charges.
+    held: Grant<&'a Budget>,
 }
 
 impl<'a> Walk<'a> {
     pub(super) fn new(budget: &'a Budget) -> Self {
         Self {
+            frames: Vec::new(),
+            depth: 0,
             callers: Suspended::new(budget),
-            paths: Grant::new(budget),
+            held: Grant::new(budget),
         }
     }
 
-    fn park(&mut self, check: Check, mut frame: Frame) -> Result<(), BudgetExceeded> {
+    /// Starts `check`'s frame on top of the active branch, its slot charged when it is new.
+    fn enter(
+        &mut self,
+        check: Check,
+        path_values: Option<Vec<TermId>>,
+        probe: bool,
+    ) -> Result<(), BudgetExceeded> {
+        if self.depth == self.frames.len() {
+            if self.frames.len() == self.frames.capacity() {
+                let more = self.frames.capacity().max(4);
+                self.held.take(more * std::mem::size_of::<Frame>())?;
+                self.frames.reserve_exact(more);
+            }
+            self.frames.push(Frame {
+                check,
+                path_values,
+                retained_path: 0,
+                constraint: 0,
+                nested: NestedCheck::default(),
+                saved_results: None,
+                probe,
+            });
+        } else {
+            let frame = &mut self.frames[self.depth];
+            (frame.check, frame.path_values, frame.probe) = (check, path_values, probe);
+            (frame.constraint, frame.nested) = (0, NestedCheck::default());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    /// Parks the top frame while a child runs, its path values charged until it finishes.
+    fn park(&mut self) -> Result<(), BudgetExceeded> {
+        let frame = &mut self.frames[self.depth - 1];
         if frame.retained_path == 0
             && let Some(values) = &frame.path_values
             && values.capacity() > 0
         {
             let bytes = values.capacity() * std::mem::size_of::<TermId>();
-            self.paths.take(bytes)?;
-            // A resumed frame can park again with the same values. Keep their charge
-            // until it finishes.
+            self.held.take(bytes)?;
             frame.retained_path = bytes;
         }
-        self.callers.park(check, frame)
+        self.callers.park(frame.check, ())
     }
 
-    fn finish(&mut self, frame: Frame) {
-        let bytes = frame.retained_path;
-        drop(frame);
+    /// Ends the top frame and resumes its caller's, if there is one.
+    fn finish(&mut self) -> Option<&mut Frame> {
+        self.depth -= 1;
+        let frame = &mut self.frames[self.depth];
+        frame.path_values = None;
+        let bytes = std::mem::take(&mut frame.retained_path);
         if bytes > 0 {
-            self.paths.give_back(bytes);
+            self.held.give_back(bytes);
         }
+        let caller = self.frames[..self.depth].last_mut()?;
+        self.callers.resume(&caller.check);
+        Some(caller)
     }
 }
 
@@ -72,26 +118,27 @@ impl<V: ReadView> Validator<'_, V> {
             return;
         }
 
-        let mut check = (shape, focus);
-        let mut frame = self.frame(check, None, false);
+        debug_assert_eq!(walk.depth, 0, "a walk ends where it began unless stopped");
+        if let Err(refused) = walk.enter((shape, focus), self.path_values((shape, focus)), false) {
+            let _ = self.stop.set(QueryEvaluationError::MemoryLimit(refused));
+            return;
+        }
         let mut temporary: Option<TaskResults> = None;
         let mut conformed = None;
         loop {
+            let frame = &mut walk.frames[walk.depth - 1];
+            let check = frame.check;
             let (shape, focus) = check;
             let compiled = &self.shapes.shapes[shape];
             let Some(constraint) = compiled.constraints.get(frame.constraint) else {
-                let parent = frame.parent;
                 let probe = frame.probe;
-                walk.finish(frame);
-                let Some(parent) = parent else {
+                let Some(caller) = walk.finish() else {
                     return;
                 };
-                check = parent;
-                frame = walk.callers.resume(&parent);
                 if probe {
                     let finished = temporary.take().expect("the probe's results");
                     conformed = Some(finished.list.is_empty());
-                    temporary = frame.saved_results.take();
+                    temporary = caller.saved_results.take();
                 }
                 continue;
             };
@@ -120,16 +167,28 @@ impl<V: ReadView> Validator<'_, V> {
                         conformed = probe.then_some(true);
                         continue;
                     }
+                    // A property shape that nests none reports its results in place, as its
+                    // frame would have: the usual node shape's sh:property needs no frame. A
+                    // caller with path values parks, so the walk charges them while they wait.
+                    if !probe && self.leaves[child.0] && frame.path_values.is_none() {
+                        let values = self.path_values(child);
+                        let values = values.as_deref().unwrap_or(std::slice::from_ref(&child.1));
+                        for constraint in &self.shapes.shapes[child.0].constraints {
+                            self.check_local(child.0, child.1, values, constraint, output);
+                        }
+                        continue;
+                    }
                     if probe {
                         frame.saved_results =
                             temporary.replace(TaskResults::new(&self.results_budget));
                     }
-                    if let Err(refused) = walk.park(check, frame) {
+                    let entered = walk
+                        .park()
+                        .and_then(|()| walk.enter(child, self.path_values(child), probe));
+                    if let Err(refused) = entered {
                         let _ = self.stop.set(QueryEvaluationError::MemoryLimit(refused));
                         return;
                     }
-                    frame = self.frame(child, Some(check), probe);
-                    check = child;
                     continue;
                 }
                 frame.nested = NestedCheck::default();
@@ -140,19 +199,11 @@ impl<V: ReadView> Validator<'_, V> {
         }
     }
 
-    fn frame(&self, (shape, focus): Check, parent: Option<Check>, probe: bool) -> Frame {
-        Frame {
-            parent,
-            path_values: self.shapes.shapes[shape]
-                .path
-                .as_ref()
-                .map(|path| path::values(&self.graph, path, focus)),
-            retained_path: 0,
-            constraint: 0,
-            nested: NestedCheck::default(),
-            saved_results: None,
-            probe,
-        }
+    fn path_values(&self, (shape, focus): Check) -> Option<Vec<TermId>> {
+        self.shapes.shapes[shape]
+            .path
+            .as_ref()
+            .map(|path| path::values(&self.graph, path, focus))
     }
 }
 

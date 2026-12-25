@@ -31,7 +31,6 @@ mod geo;
 mod geo_formats;
 mod late;
 mod lateral;
-pub(crate) mod matcher;
 mod numeric;
 
 /// The reference system (an IRI) and geometry of a GeoSPARQL literal: WKT, GeoJSON or
@@ -42,6 +41,7 @@ pub fn geometry_literal(term: &nrese_rdf::Term) -> Option<(String, ::geo::Geomet
 mod output;
 mod path_joins;
 mod paths;
+pub(crate) mod pattern;
 mod plan;
 mod preparation;
 pub(crate) use preparation::prepare_ql_query;
@@ -1191,7 +1191,7 @@ fn construct<'a>(
                 let refused = std::mem::take(&mut last_check).then(|| evaluator.refusal());
                 return refused
                     .flatten()
-                    .map(|refused| Err(QueryEvaluationError::TermTooDeep(refused).into()));
+                    .map(|refused| Err(QueryEvaluationError::from(refused).into()));
             }
             // One check per row, and one per 256 entries of a wide template; an error
             // ends the iteration.
@@ -1987,7 +1987,13 @@ impl<'a> Context<'a> {
             canonical_refused,
             reads_refused,
             model: options.read_model,
-            evaluator: Evaluator::with_base(base.cloned()),
+            evaluator: Evaluator::with_base(base.cloned()).with_patterns(Arc::new(
+                pattern::Patterns::within(
+                    Arc::clone(&budget),
+                    options.resources.cancellation.clone(),
+                    options.resources.pattern_text,
+                ),
+            )),
             aliases: RefCell::default(),
             alias_mark: Cell::default(),
             aliases_refused: Cell::new(None),
@@ -2122,8 +2128,8 @@ impl<'a> Context<'a> {
     }
 
     /// Fails a cancelled query, one a read refused memory to: what it read since may be
-    /// incomplete ([`Snapshot::reading_within`]), and one that would build a triple term past
-    /// the ceiling ([`Self::built_within`]).
+    /// incomplete ([`Snapshot::reading_within`]), and one that would build something past a limit
+    /// ([`Self::built_within`]).
     fn check(&self) -> NativeResult<()> {
         self.built_within()?;
         if self.tables_unbalanced.get() {
@@ -2152,12 +2158,11 @@ impl<'a> Context<'a> {
         move || token.is_some_and(CancellationToken::is_cancelled)
     }
 
-    /// Fails a request that would build a triple term past the ceiling
-    /// ([`Evaluator::triple`]): refused whole, before any part of its evaluation is kept or
-    /// written.
+    /// Fails a request that would build something past a limit ([`Evaluator::refuse`]):
+    /// refused whole, before any part of its evaluation is kept or written.
     fn built_within(&self) -> NativeResult<()> {
         match self.evaluator.refusal() {
-            Some(refused) => Err(QueryEvaluationError::TermTooDeep(refused).into()),
+            Some(refused) => Err(QueryEvaluationError::from(refused).into()),
             None => Ok(()),
         }
     }
@@ -2533,9 +2538,17 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// `error`, or the stop that came before it: the values missing since may have led to it.
+    fn cause(&self, error: NativeError) -> NativeError {
+        match self.evaluator.refusal() {
+            Some(crate::results::Refused::Stopped) => QueryEvaluationError::Cancelled.into(),
+            _ => error,
+        }
+    }
+
     fn eval(&self, pattern: &GraphPattern) -> NativeResult<Solutions> {
         let Some(trace) = &self.trace else {
-            return self.eval_cached(pattern, None);
+            return (self.eval_cached(pattern, None)).map_err(|error| self.cause(error));
         };
         let depth = self.depth.get();
         // The plan's estimate of what this operator gives (`estimate`), as `plan_query`
@@ -2565,7 +2578,7 @@ impl<'a> Context<'a> {
         }
         self.depth.set(depth + 1);
         let start = Instant::now();
-        let result = self.eval_cached(pattern, Some(index));
+        let result = (self.eval_cached(pattern, Some(index))).map_err(|error| self.cause(error));
         self.bgp_line.set(None);
         self.depth.set(depth);
         if let Ok(solutions) = &result {
@@ -2815,6 +2828,7 @@ impl<'a> Context<'a> {
             let term = self.evaluator.in_solution(first + row as u64, || {
                 self.evaluator.eval(&plain, &self.binding(&solutions, row))
             });
+            self.built_within()?;
             term.map_or(Ok(UNDEF), |term| self.id(&term))
         };
         let mut values = Vec::with_capacity(solutions.table.len());
@@ -6203,22 +6217,38 @@ impl<'a> Context<'a> {
                 .expect("permutation_for returns a usable permutation");
             let mut previous: Option<[u64; 3]> = None;
             let graphs = self.merge_set.as_ref();
-            let mut dropped = 0usize;
+            // A plain list is looked through here: most quads may be of graphs outside it.
+            let (list, graphs) = match graphs {
+                Some(crate::dataset::GraphSet::Only(list)) => (Some(&list[..]), None),
+                other => (None, other),
+            };
+            let mut first = move |quad: &nrese_engine::EncodedQuad| {
+                if list.is_some_and(|list| !list.contains(&quad.graph))
+                    || graphs.is_some_and(|g| !g.contains(&self.snapshot, self.model, quad))
+                {
+                    return false;
+                }
+                let components = quad.components();
+                let statement = [components[0], components[1], components[2]];
+                let first = previous != Some(statement);
+                previous = Some(statement);
+                first
+            };
+            // Dropped until the stop is asked: the last of them ends the search as well.
+            let mut left = 1usize << 16;
             std::iter::from_fn(move || {
                 loop {
-                    let quad = sorted.next()?;
-                    if graphs.is_none_or(|g| g.contains(&self.snapshot, self.model, &quad)) {
-                        let components = quad.components();
-                        let statement = [components[0], components[1], components[2]];
-                        if previous != Some(statement) {
-                            previous = Some(statement);
-                            return Some(quad);
+                    let quad = sorted.find(|quad| {
+                        first(quad) || {
+                            left -= 1;
+                            left == 0
                         }
+                    })?;
+                    if left > 0 {
+                        return Some(quad);
                     }
-                    dropped += 1;
-                    if dropped.is_multiple_of(1 << 16) && self.check().is_err() {
-                        return None;
-                    }
+                    left = 1 << 16;
+                    self.check().ok()?;
                 }
             })
         });
@@ -6303,7 +6333,7 @@ impl<'a> Context<'a> {
         solutions: &Solutions,
         expression: &Expression,
     ) -> NativeResult<Vec<bool>> {
-        let compiled = fast::compile(expression, &self.snapshot);
+        let compiled = fast::compile(expression, &self.snapshot, &self.evaluator);
         let rows = solutions.table.len();
         let mask = FilterMask {
             snapshot: &self.snapshot,

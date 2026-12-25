@@ -906,7 +906,10 @@ class Virtuoso(Adapter):
         port = ctx.listen(8890, fixed=True)
         spec = self.spec(ctx, ctx.name("serve"), store, port)
         base = ctx.runtime.url(spec)
-        endpoint = self.start(ctx, spec, Endpoint(f"{base}/sparql", f"{base}/sparql", write_graph="http://bench"))
+        # Every query asks for all its rows: unasked, the endpoint cuts an answer at 1,048,576 and says so only in a header.
+        # Above 2,097,151, the most it can collect, it then answers with an error.
+        rows = VIRTUOSO_ENV["VIRT_SPARQL_RESULTSETMAXROWS"]
+        endpoint = self.start(ctx, spec, Endpoint(f"{base}/sparql?maxrows={rows}", f"{base}/sparql", write_graph="http://bench"))
         self.isql(ctx, "GRANT SPARQL_UPDATE TO \"SPARQL\"; DB.DBA.RDF_DEFAULT_USER_PERMS_SET('nobody', 7);")
         return endpoint
 

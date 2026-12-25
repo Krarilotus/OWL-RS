@@ -9,7 +9,8 @@
 #                                 fleet_host where it ran), 75
 #                                 when no host started it within START_S (again after a host
 #                                 stopped it), it ran past MAX_S, was cancelled or blocked, or the
-#                                 fleet stayed silent too long; the job is cancelled then. While
+#                                 fleet stayed silent too long; the job is cancelled then (left, where
+#                                 fleet_leave says so, on that silence and on an interrupt). While
 #                                 the fleet expects a pending job to start at a time E (its status'
 #                                 expected_start) from which a run of EST_S seconds (default 0) ends
 #                                 within MAX_S, the start window reaches at least to E + START_S; a
@@ -28,7 +29,7 @@
 # no state. It is unknown, not an
 # end: the job is neither judged nor cancelled for it, and a pending job's start window doesn't run
 # meanwhile. A spell of it ends the wait only once it has lasted NRESE_FLEET_SILENT_S seconds
-# (default 600) or MAX_S has passed; then the job is cancelled. Both are checked before every fleet
+# (default 600) or MAX_S has passed; then the job is cancelled (or left: fleet_leave). Both are checked before every fleet
 # call, again when it returns, and before every sleep: no call starts and no sleep begins after
 # either, and an answer that came after either isn't taken. A job is never submitted again.
 fleet_bin=${NRESE_FLEET_BIN:-$(git config --get nrese.fleetBin || echo ${HOME:+"$HOME"/Documents/fleet-scheduler/state/owlrs/bin/fleet.exe})}
@@ -43,6 +44,9 @@ fleet_max_s=0
 fleet_cancelled=""
 # Set while fleet_id is a job another call submitted: followed, never cancelled.
 fleet_taken=""
+# Set by a caller whose next call for the same work takes its job up: a wait ended by an interrupt or by a silent
+# fleet leaves the job its place in the queue.
+fleet_leave=""
 fleet_label=${fleet_label:-fleet job}
 
 python() {
@@ -55,7 +59,13 @@ fleet_cancel() {
     fleet_cancelled=$fleet_id
   }
 }
-trap 'fleet_say interrupted; fleet_cancel; exit 130' INT TERM
+fleet_left() {
+  [ -z "$fleet_leave" ] || [ -z "$fleet_id" ] || {
+    fleet_taken=1
+    fleet_say "its job stays as it is: the next call takes it up"
+  }
+}
+trap 'fleet_say interrupted; fleet_left; fleet_cancel; exit 130' INT TERM
 
 # A TOML basic string: backslashes and quotes escaped, and the line breaks and tabs a pasted
 # statement may hold (a literal one is invalid TOML). No other control character is passed here.
@@ -95,7 +105,8 @@ print(functools.reduce(lambda j, k: j[k], sys.argv[1].split("."), answer) or "")
 fleet_job_now() {
   local said state
   said=$(timeout --kill-after=10 30 "$fleet_bin" status "$1" --json 2>&1) \
-    || { [ "${said%$'\r'}" = "no job $1" ] && echo unknown; return; }
+    || { said=${said%%$'\n'*}  # below it the fleet names the jobs whose names are like it
+         [ "${said%$'\r'}" = "no job $1" ] && echo unknown; return; }
   state=$(printf '%s\n' "$said" | fleet_field state)
   if [ "$state" = done ] || [ "$state" = failed ]; then
     said=$(timeout --kill-after=10 300 "$fleet_bin" results "$1" --json 2>&1)
@@ -117,7 +128,7 @@ fleet_follow() {
   local start_by=$((SECONDS + start_s)) held_by=0 last="" quiet="" asked now reply expect said="" late e
   fleet_end_by=$((SECONDS + max_s)) fleet_max_s=$max_s
   while :; do
-    fleet_may_wait "$quiet" || { fleet_cancel; return 75; }
+    fleet_may_wait "$quiet" || { [ $SECONDS -ge $fleet_end_by ] || fleet_left; fleet_cancel; return 75; }
     asked=$SECONDS
     # A failed call is silence, whatever it printed. The answer's first line: its expected start
     # (epoch seconds, then its local clock time with the basis in brackets: the fleet CLI gives a
@@ -144,7 +155,7 @@ if j.get("state"):
     esac
     [ -n "$now" ] || quiet=${quiet:-$asked}
     # An answer counts only if it came inside both deadlines.
-    fleet_may_wait "$quiet" || { fleet_cancel; return 75; }
+    fleet_may_wait "$quiet" || { [ $SECONDS -ge $fleet_end_by ] || fleet_left; fleet_cancel; return 75; }
     if [ -n "$now" ]; then
       [ -z "$quiet" ] || start_by=$((start_by + SECONDS - quiet))
       quiet=""
@@ -179,7 +190,7 @@ if j.get("state"):
       esac
     fi
     # And before the sleep: taking the answer in can itself outlast MAX_S on a slow host.
-    fleet_may_wait "$quiet" || { fleet_cancel; return 75; }
+    fleet_may_wait "$quiet" || { [ $SECONDS -ge $fleet_end_by ] || fleet_left; fleet_cancel; return 75; }
     sleep "$poll_s"
   done
 }

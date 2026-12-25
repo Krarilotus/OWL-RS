@@ -214,6 +214,9 @@ pub(crate) struct Certificate {
     ill_typed: Option<std::sync::Mutex<IllTyped>>,
 }
 
+/// An answer kept with what it was worked out on ([`PublicationBasis::kept`]).
+pub(crate) type Kept<T, I = nrese_engine::SnapshotIdentity> = std::sync::OnceLock<(I, T)>;
+
 /// Evidence owned by the published version. The engine attaches it with the stacks, including
 /// when a settings change replaces the version at the same revision.
 pub(crate) struct PublicationBasis {
@@ -233,7 +236,14 @@ pub(crate) struct PublicationBasis {
     pub(crate) omission: std::sync::Mutex<Option<Option<String>>>,
     /// The read status's annotation-property decision ([`Self::annotations`]), with the
     /// asserted statements it was decided on.
-    annotations: std::sync::OnceLock<(nrese_engine::AssertedIdentity, Option<String>)>,
+    annotations: Kept<Option<String>, nrese_engine::AssertedIdentity>,
+    /// What a read's status asks of the whole version, for a reader of every graph: the first
+    /// `owl:imports` unread, whether two different terms are equal, whether a triple term is held,
+    /// what is told of a key without a property.
+    pub(crate) unread_import: Kept<Option<String>>,
+    pub(crate) equal_terms: Kept<bool>,
+    pub(crate) triple_terms: Kept<bool>,
+    pub(crate) key_without_property: Kept<Option<String>>,
     shacl_receipt: receipt::PublicationReceipt,
 }
 
@@ -281,24 +291,37 @@ impl PublicationBasis {
             })
     }
 
-    /// `decide(snapshot)`, a function of its asserted statements alone, decided once per
-    /// publication: kept from the first snapshot that shares the publication's state, and
-    /// taken by a snapshot only where its asserted statements are those it was decided on
-    /// (a pending or private one has its own). Decided outside the slot: no read waits for
-    /// another's decision, only for a concurrent `set` to store its value.
+    /// `decide(snapshot)`, a function of its asserted statements alone, [`Self::kept`].
     pub(crate) fn annotations(
         snapshot: &Snapshot,
         decide: fn(&Snapshot) -> Option<String>,
     ) -> Option<String> {
-        let (basis, identity) = (Self::of(snapshot), snapshot.asserted_identity());
-        if let Some((at, kept)) = basis.and_then(|basis| basis.annotations.get())
+        let identity = snapshot.asserted_identity();
+        Self::kept(snapshot, |basis| &basis.annotations, identity, decide)
+    }
+
+    /// `decide(snapshot)`, a function of what `identity` names of it, decided once per
+    /// publication: kept in `slot` from the first snapshot that shares the publication's state,
+    /// and taken by a snapshot only where its identity is the one it was decided on (a pending or
+    /// private one has its own). A snapshot with a read budget decides for itself alone: its
+    /// reads may be cut off. Decided outside the slot: no read waits for another's decision, only
+    /// for a concurrent `set` to store its value.
+    pub(crate) fn kept<T: Clone, I: PartialEq>(
+        snapshot: &Snapshot,
+        slot: fn(&Self) -> &Kept<T, I>,
+        identity: I,
+        decide: impl FnOnce(&Snapshot) -> T,
+    ) -> T {
+        let basis = Self::of(snapshot).filter(|_| !snapshot.has_read_budget());
+        let slot = basis.map(slot);
+        if let Some((at, kept)) = slot.and_then(|slot| slot.get())
             && *at == identity
         {
             return kept.clone();
         }
         let decided = decide(snapshot);
-        if let Some(basis) = basis.filter(|_| snapshot.shared_state().is_some()) {
-            let _ = basis.annotations.set((identity, decided.clone()));
+        if let Some(slot) = slot.filter(|_| snapshot.shared_state().is_some()) {
+            let _ = slot.set((identity, decided.clone()));
         }
         decided
     }
@@ -844,6 +867,7 @@ impl StoreService {
         let settings = crate::query_executor::StoreSettings {
             union_default_graph: config.union_default_graph,
             geosparql_stated_only: config.geosparql_stated_only,
+            pattern_text: config.pattern_text_bytes,
             runtime,
             services: std::sync::Arc::default(),
             equality_canonical: config.equality_canonical_answers,
@@ -1381,6 +1405,10 @@ impl StoreService {
             left_out: Default::default(),
             omission: Default::default(),
             annotations: Default::default(),
+            unread_import: Default::default(),
+            equal_terms: Default::default(),
+            triple_terms: Default::default(),
+            key_without_property: Default::default(),
             shacl_receipt: receipt::PublicationReceipt::new(receipt),
         })
     }
@@ -2173,6 +2201,7 @@ impl StoreService {
             cancellation,
             union_default_graph: self.config.union_default_graph,
             geosparql_stated_only: self.config.geosparql_stated_only,
+            pattern_text: self.config.pattern_text_bytes,
             search_scope: self.search_scope(),
             services: self.services(),
             namespaces: self.namespaces.all(),
@@ -2819,7 +2848,9 @@ impl StoreService {
 
     /// The one composition of a read's status (T3), on the snapshot `at` it read, after the
     /// status of its `route` (the closure's, the QL report's or the bounds'; asked for only
-    /// where the read's rests on it), each step only taking away. A read of a version no one
+    /// where the read's rests on it), each step only taking away. A route `reported`, the
+    /// rewriting's certified report, has taken the store's conditions on that snapshot
+    /// ([`Self::certify_ql`]): they aren't asked again. A read of a version no one
     /// vouched for, or of an unpublished one passed as committed, is `not-certified`: `None`
     /// only where the version carries no
     /// certificate, no reasoner was ever registered on the store (clearing the rules
@@ -2833,6 +2864,7 @@ impl StoreService {
         prepared: &PreparedQuery,
         at: Revision<'_>,
         route: impl FnOnce() -> Option<nrese_sparql::Completeness>,
+        reported: bool,
     ) -> Option<nrese_sparql::Completeness> {
         let snapshot = at.snapshot();
         if prepared.inference_scope.is_some() {
@@ -2882,8 +2914,10 @@ impl StoreService {
                 self.canonical_spelling_read(prepared, snapshot),
             );
         }
-        let rules = if certificate.dl { "dl" } else { "rules" };
-        crate::dl::query::withhold(&mut status, reads, rules, (snapshot, certificate), self);
+        if !reported {
+            let rules = if certificate.dl { "dl" } else { "rules" };
+            crate::dl::query::withhold(&mut status, reads, rules, (snapshot, certificate), self);
+        }
         Some(status)
     }
 
@@ -2964,6 +2998,12 @@ impl StoreService {
             ),
         };
         status.incomplete("rules", reason);
+        let access = prepared.access().map(|a| &**a);
+        if status.regime == Some(nrese_sparql::Regime::Owl2Rl)
+            && let Some(key) = crate::dl::query::key_without_property(at.snapshot(), access)
+        {
+            status.incomplete("rules", key);
+        }
         certify_closure(
             &mut status,
             prepared.reads(),

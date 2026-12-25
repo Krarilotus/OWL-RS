@@ -32,12 +32,15 @@ mod validate;
 
 #[doc(hidden)]
 pub use compile::nesting_parameters;
-pub use compile::{ShapeError, compile, compile_until};
+pub use compile::{ShapeError, compile, compile_within};
 pub use graph::Selection;
 pub use incremental::{
     validate_changes, validate_shapes_change, validate_shapes_change_with_outcome,
 };
-pub use input::{SparqlFreeShapes, StoredRead, ValidationView, compile_change_shapes_until};
+pub use input::{
+    SparqlFreeShapes, StoredRead, ValidationView, compile_change_shapes_beside,
+    compile_change_shapes_within,
+};
 pub use model::{Component, SH, Severity, ShapeRef, Shapes};
 pub use report::{PropertyPath, ValidationReport, ValidationResult};
 
@@ -58,14 +61,16 @@ pub fn applicable<V: ReadView + Sync>(view: &V, shapes: &Shapes, data: Selection
 /// The validation runs on the caller's `resources`, its nested SPARQL queries included:
 /// when their cancellation fires or their envelope refuses a charge, it stops with that
 /// error ([`QueryEvaluationError::Cancelled`], [`QueryEvaluationError::MemoryLimit`]) and
-/// no report. A stop is never one of the report's failures.
+/// no report. A stop is never one of the report's failures. So it ends, too, at a constraint
+/// that needs a regular expression past the size limit
+/// ([`QueryEvaluationError::Pattern`]).
 pub fn validate<V: ReadView + Sync>(
     view: &V,
     shapes: &Shapes,
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    let (raw, failures, held) = validate::validate_raw(view, shapes, data, resources, false)?;
+    let (raw, failures, held) = validate::validate_raw(view, shapes, data, resources, false, true)?;
     // The raw results are freed as they are decoded, then their charge returned.
     let report = report::decode(view, shapes, raw, failures, resources);
     drop(held);
