@@ -44,15 +44,22 @@ come with. What is in is on
   same group, such as another path, an `OPTIONAL`, `VALUES` or `BIND`. One blank node label on
   both sides of the `FILTER`, in place of such a path, has the same effect. With
   `SERVICE SILENT` there is no error, and the rows can be wrong. In our runs it didn't happen
-  with the paths written first and the `FILTER` last. Versions 1.5.0 and 1.5.1 have this too.
-  Not fixed yet.
+  with the paths written first and the `FILTER` last, except in the case of the next point.
+  Versions 1.5.0 and 1.5.1 have this too. Not fixed yet.
+- In a `SERVICE` inside an `EXISTS` or `NOT EXISTS`, a sequence path such as
+  `a/rdfs:subClassOf*` makes the query fail where the row being tested has a blank node for the
+  variable the path starts from, with or without a `FILTER`. This too needs federation switched
+  on. With `SERVICE SILENT` there is no error, and the test can come out wrong. Neither the order
+  of the patterns nor a subquery of its own for the path helped in our runs. Versions 1.5.0 and
+  1.5.1 have this too. Not fixed yet.
 - In a plain `SERVICE` block, such a path after an `OPTIONAL`, `MINUS`, `UNION`, `BIND` or
-  subquery makes the query fail, with or without a `FILTER`. This too needs federation switched
-  on. With `SERVICE SILENT` there is no error, and the rows are wrong. In our runs it didn't
-  happen with every such path written before the `OPTIONAL` or `BIND`; for the other three we
-  haven't tried a way around it. Versions 1.5.0 and 1.5.1 have this too. Queries without
-  `SERVICE` are affected by neither fault. In our runs the other server was a second NRESE
-  store. Not fixed yet.
+  subquery makes the query fail, with or without a `FILTER`. So do brackets with a repeated step
+  and another triple, such as `[ ex:partOf* ?m ; ex:nick ?n ]`, after an `OPTIONAL`. This too
+  needs federation switched on. With `SERVICE SILENT` there is no error, and the rows are wrong.
+  In our runs it didn't happen with every such path written before the `OPTIONAL` or `BIND`; for
+  the other three we haven't tried a way around it. Versions 1.5.0 and 1.5.1 have this too.
+  Queries without `SERVICE` are affected by none of these three faults. In our runs the other
+  server was a second NRESE store. Not fixed yet.
 - `HAVING` may name a `SELECT` alias, in a query and in an update's `WHERE`, an extension
   ([why](ops/http-api.md#sparql)), refused alike in both where the aliases, written out, nest
   too deep or need more than the request's memory. For a query that runs the same on other
