@@ -8066,7 +8066,10 @@ fn an_exists_behind_a_cast_in_an_aggregate_is_answered_as_sparql_or_refused() {
 /// `ORDER BY` a key that holds an `EXISTS`, behind a cast or not, sorts by its value for each
 /// solution (SPARQL 1.1 §15.1, §17.4.1.4). Of three subjects the second alone is marked, so
 /// neither the subjects' order nor its reverse is the answer, as it would be if the key were
-/// an error in every row.
+/// an error in every row. An unbound variable takes part in the matching (§17.4.1.4): the
+/// second subject has no tag, so any marked thing answers for it; the third's tag is the
+/// mark, the first's is not. A pattern with a triple term that holds variables is answered
+/// so too, or refused as unsupported.
 #[test]
 fn order_by_an_exists_sorts_by_its_value_for_each_solution() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
@@ -8079,6 +8082,8 @@ fn order_by_an_exists_sorts_by_its_value_for_each_solution() {
         add(s, "urn:value", Literal::from(v).into());
     }
     add("urn:s2", "urn:marked", node("urn:yes").into());
+    add("urn:s1", "urn:tag", node("urn:no").into());
+    add("urn:s3", "urn:tag", node("urn:yes").into());
     let stated = nrese_rdf::Triple::new(node("urn:s2"), node("urn:value"), Literal::from(2_i64));
     add("urn:note", "urn:about", stated.into());
     tx.commit().unwrap();
@@ -8086,30 +8091,42 @@ fn order_by_an_exists_sorts_by_its_value_for_each_solution() {
     let int = "<http://www.w3.org/2001/XMLSchema#integer>";
     let marked = "EXISTS { ?s <urn:marked> ?m }";
     let noted = "EXISTS { ?note <urn:about> <<( ?s <urn:value> ?v )>> }";
-    let cases: [(String, &[&str]); 7] = [
-        (format!("DESC({int}({marked})) ?s"), &["2", "1", "3"]),
-        (format!("{int}({marked}) DESC(?s)"), &["3", "1", "2"]),
-        (format!("DESC({int}({marked})) LIMIT 1"), &["2"]),
-        (format!("DESC({int}({marked})) ?s LIMIT 2"), &["2", "1"]),
-        (format!("{int}(NOT {marked}) ?s"), &["2", "1", "3"]),
-        (format!("DESC({marked}) ?s"), &["2", "1", "3"]),
-        (format!("DESC({int}({noted})) ?s"), &["2", "1", "3"]),
+    let tagged = "EXISTS { ?x <urn:marked> ?tag }";
+    let all = "?s <urn:value> ?v";
+    let tags = "?s <urn:value> ?v OPTIONAL { ?s <urn:tag> ?tag }";
+    let cases: [(&str, String, &[&str]); 9] = [
+        (all, format!("DESC({int}({marked})) ?s"), &["2", "1", "3"]),
+        (all, format!("{int}({marked}) DESC(?s)"), &["3", "1", "2"]),
+        (all, format!("DESC({int}({marked})) LIMIT 1"), &["2"]),
+        (
+            all,
+            format!("DESC({int}({marked})) ?s LIMIT 2"),
+            &["2", "1"],
+        ),
+        (all, format!("{int}(NOT {marked}) ?s"), &["2", "1", "3"]),
+        (all, format!("DESC({marked}) ?s"), &["2", "1", "3"]),
+        (all, format!("DESC({marked}) LIMIT 1"), &["2"]),
+        (tags, format!("DESC({tagged}) ?s"), &["2", "3", "1"]),
+        (all, format!("DESC({int}({noted})) ?s"), &["2", "1", "3"]),
     ];
     let as_written = QueryOptions {
         as_written: true,
         ..QueryOptions::default()
     };
-    for (keys, subjects) in &cases {
-        let text = format!("SELECT ?s WHERE {{ ?s <urn:value> ?v }} ORDER BY {keys}");
+    for (pattern, keys, subjects) in &cases {
+        let text = format!("SELECT ?s WHERE {{ {pattern} }} ORDER BY {keys}");
+        let open = keys.contains(noted);
         let query = SparqlParser::new().parse_query(&text).unwrap();
         let expected: Vec<String> = subjects.iter().map(|n| format!("<urn:s{n}>")).collect();
         for (route, options) in [
             ("planned", &QueryOptions::default()),
             ("as written", &as_written),
         ] {
-            let found = evaluate_query(&snapshot, &query, options)
-                .map(|results| rows(results, true))
-                .map_err(|error| error.to_string());
+            let found = match evaluate_query(&snapshot, &query, options) {
+                Err(nrese_sparql::QueryEvaluationError::Unsupported(_)) if open => continue,
+                found => found.map(|results| rows(results, true)),
+            };
+            let found = found.map_err(|error| error.to_string());
             assert_eq!(found, Ok(expected.clone()), "{route}: {text}");
         }
     }
