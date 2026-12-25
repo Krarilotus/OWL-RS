@@ -314,7 +314,7 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   unnamed unions are left out is judged with the memberships from before it: a write that
   contradicts the data can be accepted, and the store says so only after the inferences are
   rebuilt.
-- Under `reasoner.equality = "compact"`, three cases are checked less than under the default
+- Under `reasoner.equality = "compact"`, two cases are checked less than under the default
   (`representatives`) and `replicate`. Where they matter, use the default
   ([`reasoner.equality`](ops/config-reference.md#reasoner.equality)).
   - A commit that makes two different data values the same can be accepted where one value
@@ -324,9 +324,6 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   - A full rebuild doesn't check a literal against a datatype it reaches only through an
     `owl:sameAs` alias of the datatype's IRI, so it finds such data consistent. Commits refuse
     that data in every setting, and the other settings' rebuilds find it.
-  - After a full rebuild, a key whose list is reached through `owl:sameAs rdf:nil`
-    (`:C owl:hasKey :l . :l owl:sameAs rdf:nil`) doesn't make two instances of `:C` the same,
-    where a commit, and `owl:hasKey rdf:nil` written directly, do in every setting.
 - A store whose ontology uses an inverse property expression (`ObjectInverseOf`, written
   `_:x owl:inverseOf :p`) rebuilds its inferences at every commit that changes its data, so a
   commit's time grows with the store: at 100,000 individuals, a one-fact commit takes about 40
