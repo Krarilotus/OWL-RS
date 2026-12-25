@@ -949,7 +949,7 @@ pub async fn import(
     let progress = std::sync::Arc::new(LoadProgress::default());
     let worker = progress.clone();
     let importing = state.clone();
-    let outcome = super::effect::untracked(move || {
+    let outcome = super::effect::untracked(state.repository_id(), move || {
         Ok(
             import_worker(&importing, &request, &worker, Some(file), || {})
                 .map_err(std::sync::Arc::new),
@@ -1523,7 +1523,8 @@ async fn admin_publication<T: IntoResponse + Clone + Send + Sync + 'static>(
 ) -> Response {
     let gate = repository.store().config().shacl_gate;
     let (answer, publication) = Publication::record();
-    let outcome = super::effect::untracked(move || work(&repository, publication)).await;
+    let id = repository.repository_id().to_owned();
+    let outcome = super::effect::untracked(&id, move || work(&repository, publication)).await;
     let effect = answer.effect();
     let headers = super::mutation::publication_headers(gate, true, effect);
     let response = match outcome {

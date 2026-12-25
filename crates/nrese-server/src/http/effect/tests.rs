@@ -74,6 +74,7 @@ async fn request_release_allows_reopening_the_system_store() {
     let pipeline = state.pipeline();
     let (waiting, resume) = pause_next_worker();
     let report = run(
+        "nrese",
         ticket,
         Duration::from_secs(30),
         "timeout",
@@ -118,6 +119,7 @@ async fn held_value_is_dropped_after_the_normal_end() {
     let (notify_drop, mut dropped) = oneshot::channel();
     let (waiting, resume) = pause_next_worker();
     let answer = run(
+        "nrese",
         MutationTicket::new(),
         Duration::from_secs(30),
         "timeout",
@@ -179,6 +181,7 @@ async fn a_disconnected_request_does_not_publish() {
     let (release, gate) = mpsc::channel();
     let (finished, result) = tokio::sync::oneshot::channel();
     let mut request = Box::pin(run(
+        "nrese",
         MutationTicket::new(),
         Duration::from_secs(30),
         "timeout",
@@ -239,6 +242,7 @@ async fn held_value_is_dropped_after_the_end_is_recorded() {
     let (recorded, mut observed) = tokio::sync::mpsc::unbounded_channel();
     let (release, gate) = mpsc::channel();
     let end = spawn(
+        "nrese".to_owned(),
         Some(HeldValue { terminal, recorded }),
         || End::Fallback(None),
         move |_| {
@@ -290,6 +294,7 @@ fn a_panic_is_logged_once_on_one_short_line() {
     let (in_write, in_other) = (long.clone(), long);
     let (write, other) = runtime.block_on(async {
         let write = run(
+            "nrese",
             MutationTicket::new(),
             Duration::from_secs(30),
             "timeout",
@@ -298,9 +303,10 @@ fn a_panic_is_logged_once_on_one_short_line() {
             move |_, _| panic!("in a write\nERROR \u{1b}[31m{in_write}"),
         );
         let write = write.await.map(|_| ());
-        let other =
-            untracked::<()>(move || panic!("in other work\nERROR \u{1b}[31m{in_other}")).await;
-        (write, other)
+        let other = untracked::<()>("nrese", move || {
+            panic!("in other work\nERROR \u{1b}[31m{in_other}")
+        });
+        (write, other.await)
     });
     // Waits for the workers, which log after they answered.
     drop(runtime);
@@ -328,6 +334,7 @@ async fn plain_write_awaits_the_record_after_losing_cancel() {
     let (release, gate) = mpsc::channel();
     let (published, original_revision) = tokio::sync::oneshot::channel();
     let mut answer = pin!(run(
+        "nrese",
         ticket,
         timeout,
         "timeout",
@@ -362,6 +369,7 @@ async fn grace_ends_with_the_callers_retryable_answer() {
     let _ = ticket.end_pending();
     let (release, gate) = mpsc::channel();
     let mut answer = pin!(run(
+        "nrese",
         ticket,
         timeout,
         "timeout",
@@ -397,6 +405,7 @@ async fn grace_reads_the_original_report_while_the_worker_is_held() {
     let (release, gate) = mpsc::channel();
     let (published, original_revision) = tokio::sync::oneshot::channel();
     let mut answer = pin!(run(
+        "nrese",
         MutationTicket::new(),
         timeout,
         "timeout",
