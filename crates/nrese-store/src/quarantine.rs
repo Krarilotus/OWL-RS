@@ -88,8 +88,8 @@ pub struct QuarantinedStatement {
     pub id: String,
     pub load: String,
     pub file: String,
-    /// Where it starts in the document, from 1; the column counts characters. 0 where the
-    /// parser doesn't know it: `reason` then says what it knows.
+    /// Where it starts in the document, from 1; the column counts characters. 0 where that isn't
+    /// known, or may be of another file than the one read: `reason` then says what is known.
     pub line: u64,
     pub column: u64,
     pub reason: String,

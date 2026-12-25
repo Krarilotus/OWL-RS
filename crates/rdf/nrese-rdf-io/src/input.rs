@@ -70,7 +70,7 @@ impl Before<'_> {
                 (lines, last, (next == 1).then_some(buffer[0]))
             }
         };
-        // Between the two, the chunk's first line, an empty one, counts their line end.
+        // A chunk that begins between the two returns the `\n` as an empty line, and counts it.
         Ok(lines - u64::from((last, next) == (b'\r', Some(b'\n'))))
     }
 }

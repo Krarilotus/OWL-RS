@@ -88,8 +88,9 @@ they aren't, or the file can't be read again, the load goes on, and the record h
 line, but in Turtle and TriG, whose parser counts the lines itself. The lines before a part of a
 file of N-Triples or N-Quads are counted through its path: where that leads to another file by
 then, as when a directory's link is switched, the record has no line, and neither has the log or
-the error that ends a load: they give the byte. The record has its text only where an
-earlier bad statement of the file was read again before, which keeps the file open for the next
+the error that ends a load: they give the byte, and no place where that is the file's first.
+The record has its text only where an earlier bad statement of the file was read again before,
+which keeps the file open for the next
 ones. So it is on Windows with a file that is removed: open, it stays readable.
 
 What this can't see:
@@ -101,7 +102,8 @@ What this can't see:
 - **On Windows, another file put in its place** with the same length and time: it can give the
   text, and in N-Triples and N-Quads the line.
 - **A path that leads to another file and back again,** if the lines before a part of N-Triples or
-  N-Quads are counted in between: the lines of that part's records can be wrong.
+  N-Quads are counted in between: the lines told of that part, in the log, the records and the
+  error that ends the load, can be wrong.
 - **In Turtle and TriG, a file overwritten** after the reading that finds its parts and before a
   part is begun, or replaced before the part is opened: the part is read as the file is by then,
   with the prefixes and the first line of before. Its data, and its records' lines, are then of
@@ -113,7 +115,7 @@ A record (`QuarantinedStatement`, one JSON line):
 |---|---|
 | `id` | `<load>.<file>.<offset>`: unique, the same whatever the threads did |
 | `load`, `file`, `line`, `column` | the load, the file as given, where the statement starts (from 1); in N-Triples and N-Quads a line ends in `\n`, `\r` or `\r\n` |
-| `reason` | the parser's message, after the byte it is about where the parser knows no line |
+| `reason` | the parser's message, after the byte it is about where the record has no line |
 | `format` | the file's format, as its extension |
 | `text` | the statement verbatim; none where the file was changed or gone before it was read back; `truncated` past `store.quarantine_text_bytes` (1 MiB), before a character that would pass it, `not_utf8` where its bytes aren't UTF-8 (then lossy) |
 | `context` | what was in effect: `@base`/`@prefix` lines (Turtle, TriG); the document type, where it declares entities, and the `rdf:RDF` start tag (RDF/XML); the document's `@context` (JSON-LD). An RDF/XML or JSON-LD one past `store.quarantine_text_bytes` is left out, as is any once the contexts of the load's records together would pass `store.quarantine_context_bytes` (256 MiB), and the record `truncated` |
