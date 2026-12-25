@@ -1,10 +1,9 @@
 //! Restores through the command an operator runs (`nrese-server restore`): point-in-time, over
 //! logs of more than one history of a store, and of an image alone into a used directory.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::error::Error;
-use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
@@ -152,11 +151,20 @@ fn a_restore_refuses_two_histories_under_one_segment_name() -> Result<(), Box<dy
     Ok(())
 }
 
-/// The names in a directory.
-fn entries(dir: &Path) -> std::io::Result<BTreeSet<OsString>> {
-    std::fs::read_dir(dir)?
-        .map(|entry| Ok(entry?.file_name()))
-        .collect()
+/// What is under a directory, at every level: each file with its content, each directory with none.
+fn entries(dir: &Path) -> std::io::Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            found.extend(entries(&path)?);
+            found.insert(path, None);
+        } else {
+            let content = std::fs::read(&path)?;
+            found.insert(path, Some(content));
+        }
+    }
+    Ok(found)
 }
 
 /// Spec (ops/backups.md, image backups): the image alone, without a log or a revision to stop
@@ -181,9 +189,10 @@ fn an_image_alone_restores_beside_other_files() -> Result<(), Box<dyn Error>> {
     }
     // The server's own directory without its log and checkpoints.
     std::fs::rename(own.join("wal"), &log)?;
-    for name in entries(&own)? {
-        if name.to_string_lossy().ends_with(".nck") {
-            std::fs::remove_file(own.join(name))?;
+    for entry in std::fs::read_dir(&own)? {
+        let file = entry?.path();
+        if file.extension().is_some_and(|extension| extension == "nck") {
+            std::fs::remove_file(file)?;
         }
     }
     std::fs::create_dir_all(path("volume").join("lost+found"))?;
@@ -207,7 +216,8 @@ fn an_image_alone_restores_beside_other_files() -> Result<(), Box<dyn Error>> {
         let before = entries(&path(dir))?;
         let (status, output) = run(dir, &[], None)?;
         seen.push(if status.success() {
-            let kept = before.is_subset(&entries(&path(dir))?);
+            let after = entries(&path(dir))?;
+            let kept = before.iter().all(|(at, held)| after.get(at) == Some(held));
             let held = holds(&path(dir), &["o1", "o2"]);
             format!("{dir}: holds o1, o2: {held:?}; its files kept: {kept}")
         } else {
@@ -234,10 +244,14 @@ fn an_image_alone_restores_beside_other_files() -> Result<(), Box<dyn Error>> {
         assert!(!status.success(), "{dir}, {until:?}: not refused: {output}");
         assert!(output.contains(told), "{dir}, {until:?}: {output}");
         let mut after = entries(&path(dir))?;
-        if !before.contains(&OsString::from("LOCK")) {
-            after.remove(&OsString::from("LOCK"));
+        let lock = path(dir).join("LOCK");
+        if !before.contains_key(&lock) {
+            after.remove(&lock);
         }
-        assert_eq!(after, before, "{dir}, {until:?}: the refusal placed files");
+        assert!(
+            after == before,
+            "{dir}, {until:?}: the refusal changed files"
+        );
     }
     Ok(())
 }
