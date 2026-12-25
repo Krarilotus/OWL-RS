@@ -979,8 +979,12 @@ pub async fn import(
                 ImportIssue::Load(error) if error.is_request_error() => {
                     ApiError::bad_request(error.to_string())
                 }
-                ImportIssue::Load(_) => after_load(load, "send", None)
-                    .map_or_else(super::effect::unknown, ApiError::internal),
+                ImportIssue::Load(error) => {
+                    // The answer keeps the store's own failure private: only the log names it.
+                    tracing::error!(%error, "the import's load failed on the server side");
+                    after_load(load, "send", None)
+                        .map_or_else(super::effect::unknown, ApiError::internal)
+                }
                 ImportIssue::Settle {
                     revision,
                     quarantined,
