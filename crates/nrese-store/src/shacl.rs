@@ -348,6 +348,11 @@ pub(crate) fn managed_shapes(
     resources: &Resources,
     ticket: &MutationTicket,
 ) -> StoreResult<Option<Shapes>> {
+    // The shapes graph is a named one (`StoreConfig::validate`).
+    let mut graphs = tx.inserted().chain(tx.deleted()).map(|quad| quad.graph);
+    if graphs.all(TermId::is_default_graph) {
+        return Ok(None);
+    }
     let iri = graph_iri(shapes_graph)?;
     let Some(shapes_id) = tx.lookup(iri.as_ref().into()) else {
         return Ok(None);
