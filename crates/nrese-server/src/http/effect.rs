@@ -1,6 +1,8 @@
 //! Blocking work whose HTTP answer comes from its record.
 
+use std::any::Any;
 use std::future::pending;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use nrese_exec::terminal::{Guard, Terminal, terminal};
@@ -50,7 +52,21 @@ where
     }
 }
 
+/// A panic's text for one log line: its control characters escaped, 500 characters at most.
+fn panic_text(panic: &(dyn Any + Send)) -> String {
+    let text = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("a panic without a text");
+    text.chars()
+        .flat_map(char::escape_debug)
+        .take(500)
+        .collect()
+}
+
 fn spawn<T: Clone + Send + Sync + 'static, H: Send + 'static>(
+    repository: String,
     held: Option<H>,
     fallback: impl FnOnce() -> End<T> + Send + 'static,
     work: impl FnOnce(Option<&mut H>) -> End<T> + Send + 'static,
@@ -63,7 +79,13 @@ fn spawn<T: Clone + Send + Sync + 'static, H: Send + 'static>(
         #[cfg(test)]
         pause: tests::PAUSE_AFTER_END.take(),
     };
-    drop(tokio::task::spawn_blocking(move || held.finish()));
+    drop(tokio::task::spawn_blocking(move || {
+        // The unwind has recorded the fallback end, which doesn't tell the panic: the log does.
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| held.finish())) {
+            let panic = panic_text(&*panic);
+            tracing::error!(%repository, %panic, "a request's work panicked");
+        }
+    }));
     end
 }
 
@@ -94,6 +116,7 @@ impl Drop for CancelOnDrop<'_> {
 }
 
 pub(super) async fn run<H: Send + 'static>(
+    repository: &str,
     ticket: MutationTicket,
     timeout: Duration,
     timeout_message: &str,
@@ -106,7 +129,9 @@ pub(super) async fn run<H: Send + 'static>(
     let deadline = Instant::now() + timeout;
     let fallback = ticket.clone();
     let worker = ticket.clone();
+    let named = repository.to_owned();
     let end = spawn(
+        repository.to_owned(),
         held,
         move || End::Fallback(Some(fallback.end_pending())),
         move |held| match work(&worker, held) {
@@ -114,6 +139,8 @@ pub(super) async fn run<H: Send + 'static>(
             Err(error) => match worker.end_pending() {
                 MutationState::Cancelled => End::Cancelled,
                 state @ (MutationState::Entered | MutationState::Published) => {
+                    // The answer says only what is known of the write: the log names the cause.
+                    tracing::error!(repository = %named, %error, "a write failed inside its commit");
                     End::Fallback(Some(state))
                 }
                 _ => End::Returned(Err(error)),
@@ -161,9 +188,11 @@ pub(super) async fn run<H: Send + 'static>(
 /// The load carries no request deadline or publication marks. A lost worker leaves an
 /// unknown outcome even if it might have changed the data.
 pub(super) async fn untracked<T: Clone + Send + Sync + 'static>(
+    repository: &str,
     work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     let end = spawn(
+        repository.to_owned(),
         None::<()>,
         || End::Fallback(None),
         |_| End::Returned(work()),

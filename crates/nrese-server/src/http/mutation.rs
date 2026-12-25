@@ -34,6 +34,7 @@ pub async fn run(
         .is_none_or(|read| read.allows(&pipeline.store().config().shapes_graph));
     let ticket = MutationTicket::checking(access.rights.clone());
     let answer = super::effect::run(
+        state.repository_id(),
         ticket.clone(),
         timeout,
         timeout_message,

@@ -178,7 +178,8 @@ impl IntoResponse for ApiError {
 
 impl ApiError {
     pub(crate) fn render(self, publications: Option<PublicationEffect>) -> Response {
-        // Server faults are logged once, here; the request span carries the request id,
+        // Server faults are logged here as the answer tells them; a cause kept from the answer
+        // is logged where it is dropped. The log's lines don't carry the request's id,
         // which the response returns in `x-request-id` and the problem in `request_id`.
         if let Self::Internal(detail) = &self {
             tracing::error!(%detail, "request failed on the server side");
