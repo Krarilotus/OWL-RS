@@ -10,7 +10,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use jsonwebtoken::{EncodingKey, Header, encode};
 use nrese_exec::memory::{READS_MEMORY, process_limit, set_process_limit};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
-use nrese_server::ai::AiSuggestionService;
+use nrese_server::ai::{AiConfig, AiProviderConfig, AiSuggestionService, OpenRouterConfig};
 use nrese_server::auth::{AuthConfig, JwtBearerConfig};
 use nrese_server::policy::PolicyConfig;
 use nrese_server::{AppState, DeploymentPosture, build_app};
@@ -97,6 +97,15 @@ fn app_over(
     dir: &std::path::Path,
     config: StoreConfig,
 ) -> TestResult<(axum::Router, StoreService)> {
+    app_with(dir, config, AiSuggestionService::disabled())
+}
+
+/// [`app_over`] with `ai` for its query suggestions.
+fn app_with(
+    dir: &std::path::Path,
+    config: StoreConfig,
+    ai: AiSuggestionService,
+) -> TestResult<(axum::Router, StoreService)> {
     let path = dir.join("access.toml");
     std::fs::write(&path, POLICY)?;
     let policy = PolicyConfig {
@@ -120,7 +129,7 @@ fn app_over(
         store.clone(),
         ReasonerService::new(reasoner),
         policy,
-        AiSuggestionService::disabled(),
+        ai,
         DeploymentPosture::OpenWorkbench,
     );
     state.mark_ready();
@@ -405,13 +414,16 @@ impl std::io::Write for Kept {
 
 /// Logs to [`LOG`], from every thread, what `serve` logs by default.
 fn keep_the_log() {
-    tracing_subscriber::fmt()
-        .with_env_filter("info")
-        .with_target(false)
-        .with_ansi(false)
-        .compact()
-        .with_writer(|| Kept)
-        .init();
+    static KEPT: std::sync::Once = std::sync::Once::new();
+    KEPT.call_once(|| {
+        tracing_subscriber::fmt()
+            .with_env_filter("info")
+            .with_target(false)
+            .with_ansi(false)
+            .compact()
+            .with_writer(|| Kept)
+            .init();
+    });
 }
 
 /// [`send`], with the error lines the request left in the log.
@@ -519,6 +531,57 @@ async fn refusals_in_the_log() -> TestResult {
             (StatusCode::BAD_REQUEST, false),
         ]
     );
+    Ok(())
+}
+
+/// Spec: the log names a refusal's cause only where the server wrote it. What another service
+/// answered (here the provider of query suggestions, whose error may repeat the prompt and
+/// break lines) is told to the client that asked, and stays out of the log: one error line,
+/// the status alone.
+#[test]
+fn what_another_service_answered_is_not_logged() -> TestResult {
+    alone(provider_failure())
+}
+
+async fn provider_failure() -> TestResult {
+    const ANSWERED: &str = "quota used up\nERROR the-provider-wrote-this";
+    keep_the_log();
+    let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let api_base = format!("http://{}", provider.local_addr()?);
+    tokio::spawn(async move {
+        let answer = || async { (StatusCode::TOO_MANY_REQUESTS, ANSWERED) };
+        axum::serve(provider, axum::Router::new().fallback(answer)).await
+    });
+    let ai = AiSuggestionService::new(AiConfig {
+        enabled: true,
+        provider: AiProviderConfig::OpenRouter(OpenRouterConfig {
+            api_key: "key".to_owned(),
+            api_base,
+            site_url: None,
+            app_name: None,
+        }),
+        ..AiConfig::default()
+    })?;
+    let dir = tempfile::tempdir()?;
+    let (app, _) = app_with(dir.path(), StoreConfig::in_memory(), ai)?;
+
+    LOG.lock().unwrap().clear();
+    let (status, _, answer) = send(
+        &app,
+        ADMIN,
+        Method::POST,
+        "/api/v1/ai/query-suggestions",
+        Some(("application/json", r#"{"prompt":"classes"}"#)),
+    )
+    .await?;
+    let log = String::from_utf8(std::mem::take(&mut *LOG.lock().unwrap()))?;
+    assert!(!log.contains("the-provider-wrote-this"), "{log}");
+    let errors: Vec<&str> = log.lines().filter(|line| line.contains("ERROR")).collect();
+    assert_eq!(errors.len(), 1, "{log}");
+    let status_alone = "classification=Status code: 503 Service Unavailable latency=";
+    assert!(errors[0].contains(status_alone), "{log}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(answer.contains("the-provider-wrote-this"), "{answer}");
     Ok(())
 }
 
