@@ -1325,12 +1325,12 @@ pub(crate) fn supported(pattern: &GraphPattern) -> bool {
         }
         GraphPattern::Values { .. } => true,
         GraphPattern::OrderBy { inner, expression } => {
-            let mut outer = Vec::new();
-            bound_variables(inner, &mut outer);
+            // A key without an `EXISTS` is decided by the first look: nothing is copied for it.
             supported(inner)
-                && expression
-                    .iter()
-                    .all(|key| exists::supported_expression(key.expression(), &outer))
+                && expression.iter().all(|key| {
+                    let e = key.expression();
+                    expr::supported(e) || exists::supported_expression(e, &[])
+                })
         }
         GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
