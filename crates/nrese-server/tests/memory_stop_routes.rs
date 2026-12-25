@@ -534,6 +534,48 @@ async fn refusals_in_the_log() -> TestResult {
     Ok(())
 }
 
+/// Spec: every write is refused while the stored shapes don't compile, so the line each leaves
+/// is bounded: it names ten problems and says how many more there are.
+#[test]
+fn a_refused_writes_line_names_ten_shape_problems_and_counts_the_rest() -> TestResult {
+    alone(many_broken_shapes())
+}
+
+async fn many_broken_shapes() -> TestResult {
+    keep_the_log();
+    let dir = tempfile::tempdir()?;
+    let (gated, _) = app_over(
+        dir.path(),
+        StoreConfig {
+            shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+            ..StoreConfig::in_memory()
+        },
+    )?;
+    let broken: String = (0..25)
+        .map(|i| format!("<urn:ex:Broken{i}> a sh:PropertyShape ; sh:path \"bad\" .\n"))
+        .collect();
+    let shapes = format!("@prefix sh: <http://www.w3.org/ns/shacl#> .\n{broken}");
+    let import = format!(
+        "{REPOSITORY}/import?graph={}",
+        DEFAULT_SHAPES_GRAPH.replace('#', "%23")
+    );
+    let shapes = Some(("text/turtle", shapes.as_str()));
+    let (status, _, body) = send(&gated, ADMIN, Method::POST, &import, shapes).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let write = "INSERT DATA { GRAPH <urn:graph:g1> { <urn:ex:c> a <urn:ex:C> } }";
+    let write = Some(("application/sparql-update", write));
+    let update = "/dataset/update";
+    let (_, _, errors) = logged(&gated, &["writer"], Method::POST, update, write).await?;
+    let named: Vec<usize> = errors
+        .iter()
+        .map(|line| line.matches("shape <urn:ex:Broken").count())
+        .collect();
+    assert_eq!(named, [10], "{errors:?}");
+    assert!(errors[0].contains("; and 15 more"), "{errors:?}");
+    Ok(())
+}
+
 /// Spec: the log names a refusal's cause only where the server wrote it. What another service
 /// answered (here the provider of query suggestions, whose error may repeat the prompt and
 /// break lines) is told to the client that asked, and stays out of the log: one error line,
