@@ -25,7 +25,7 @@
 use std::collections::HashSet;
 
 use nrese_rdf::Variable;
-use nrese_sparql_syntax::algebra::{Expression, Function, GraphPattern};
+use nrese_sparql_syntax::algebra::{Expression, Function, GraphPattern, OrderExpression};
 use nrese_sparql_syntax::internal::{self, blank_variable};
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
@@ -140,7 +140,13 @@ impl Rewriter {
             },
             GraphPattern::OrderBy { inner, expression } => GraphPattern::OrderBy {
                 inner: b(self, inner),
-                expression: expression.clone(),
+                expression: expression
+                    .iter()
+                    .map(|key| match key {
+                        OrderExpression::Asc(e) => OrderExpression::Asc(self.expression(e)),
+                        OrderExpression::Desc(e) => OrderExpression::Desc(self.expression(e)),
+                    })
+                    .collect(),
             },
             GraphPattern::Project { inner, variables } => GraphPattern::Project {
                 inner: b(self, inner),

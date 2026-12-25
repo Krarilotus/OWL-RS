@@ -1325,10 +1325,12 @@ pub(crate) fn supported(pattern: &GraphPattern) -> bool {
         }
         GraphPattern::Values { .. } => true,
         GraphPattern::OrderBy { inner, expression } => {
+            let mut outer = Vec::new();
+            bound_variables(inner, &mut outer);
             supported(inner)
-                && expression.iter().all(|e| match e {
-                    OrderExpression::Asc(e) | OrderExpression::Desc(e) => expr::supported(e),
-                })
+                && expression
+                    .iter()
+                    .all(|key| exists::supported_expression(key.expression(), &outer))
         }
         GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
@@ -6212,10 +6214,11 @@ impl<'a> Context<'a> {
     /// reordered table, charged before they are made. Keys that order nothing are left out,
     /// however many the query names: a variable no row binds (unbound in every row, all rows
     /// tie, §15.1), and an expression an earlier key has (it only meets that key's ties,
-    /// which it ties too), unless drawn per row (`RAND()`).
+    /// which it ties too), unless drawn per row (`RAND()`). An `EXISTS` in a key is a column
+    /// while the keys are read ([`Self::with_exists`]).
     fn order_by(
         &self,
-        solutions: Solutions,
+        mut solutions: Solutions,
         keys: &[OrderExpression],
         limit: Option<usize>,
     ) -> NativeResult<Solutions> {
@@ -6231,6 +6234,16 @@ impl<'a> Context<'a> {
                 && deciding.iter().any(|earlier| expression(earlier) == e);
             if !unbound && !repeated {
                 deciding.push(key.clone());
+            }
+        }
+        let mut added = 0;
+        for key in &mut deciding {
+            let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = key;
+            if contains_any_exists(e) {
+                let (with_columns, plain, columns) = self.with_exists(solutions, e)?;
+                solutions = with_columns;
+                *e = plain;
+                added += columns;
             }
         }
         let keys = &deciding[..];
@@ -6298,6 +6311,7 @@ impl<'a> Context<'a> {
         // Only the order is left of the scratch, and charged.
         held.resize(order.capacity().saturating_mul(8))
             .map_err(memory)?;
+        let solutions = self.drop_added(solutions, added)?;
         // The rows in that order: a table made of the charged one.
         let width = solutions.table.width();
         let growth = order.len().saturating_mul(8).saturating_mul(width.max(1));
