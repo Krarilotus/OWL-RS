@@ -542,6 +542,50 @@ fn a_refused_writes_line_names_ten_shape_problems_and_counts_the_rest() -> TestR
 }
 
 async fn many_broken_shapes() -> TestResult {
+    let broken: String = (0..25)
+        .map(|i| format!("<urn:ex:Broken{i}> a sh:PropertyShape ; sh:path \"bad\" .\n"))
+        .collect();
+    let (_, _, errors) = write_over(&broken, &["writer"]).await?;
+    let named: Vec<usize> = errors
+        .iter()
+        .map(|line| line.matches("shape <urn:ex:Broken").count())
+        .collect();
+    assert_eq!(named, [10], "{errors:?}");
+    assert!(errors[0].contains("; and 15 more"), "{errors:?}");
+    Ok(())
+}
+
+/// Spec: that line is one line of bounded length whatever the stored shapes say. A line break
+/// in a problem (here one a query's IRI holds escaped) is shown escaped, and a problem as long
+/// as a shape's name makes it is cut and marked. The answer to a user who may read the shapes
+/// tells it whole.
+#[test]
+fn a_shape_problem_neither_breaks_nor_floods_the_log_line() -> TestResult {
+    alone(unruly_shapes())
+}
+
+async fn unruly_shapes() -> TestResult {
+    let long = format!("<urn:ex:Long{}>", "n".repeat(20_000));
+    let shapes = format!(
+        r#"{long} a sh:PropertyShape ; sh:path "bad" .
+        <urn:ex:Breaks> a sh:NodeShape ; sh:sparql [ sh:select
+            "SELECT $this WHERE {{ $this <urn:a\\u000AERROR\\u0020forged> 1 }}" ] ."#
+    );
+    let (status, answer, errors) = write_over(&shapes, ADMIN).await?;
+    let lengths: Vec<usize> = errors.iter().map(String::len).collect();
+    assert_eq!(errors.len(), 1, "error lines of {lengths:?} bytes");
+    assert!(lengths[0] < 2_000, "a line of {lengths:?} bytes");
+    let escaped = r"<urn:a\nERROR forged> is not an absolute IRI";
+    assert!(errors[0].contains(escaped), "{errors:?}");
+    assert!(errors[0].contains("shape <urn:ex:Longnnn"), "{errors:?}");
+    assert!(errors[0].contains("nnn…"), "{errors:?}");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(answer.contains(&long), "the answer cuts the name");
+    Ok(())
+}
+
+/// A write by `roles` to a store that holds `shapes`, which don't compile: [`logged`].
+async fn write_over(shapes: &str, roles: &[&str]) -> TestResult<(StatusCode, String, Vec<String>)> {
     keep_the_log();
     let dir = tempfile::tempdir()?;
     let (gated, _) = app_over(
@@ -551,10 +595,7 @@ async fn many_broken_shapes() -> TestResult {
             ..StoreConfig::in_memory()
         },
     )?;
-    let broken: String = (0..25)
-        .map(|i| format!("<urn:ex:Broken{i}> a sh:PropertyShape ; sh:path \"bad\" .\n"))
-        .collect();
-    let shapes = format!("@prefix sh: <http://www.w3.org/ns/shacl#> .\n{broken}");
+    let shapes = format!("@prefix sh: <http://www.w3.org/ns/shacl#> .\n{shapes}");
     let import = format!(
         "{REPOSITORY}/import?graph={}",
         DEFAULT_SHAPES_GRAPH.replace('#', "%23")
@@ -565,15 +606,7 @@ async fn many_broken_shapes() -> TestResult {
 
     let write = "INSERT DATA { GRAPH <urn:graph:g1> { <urn:ex:c> a <urn:ex:C> } }";
     let write = Some(("application/sparql-update", write));
-    let update = "/dataset/update";
-    let (_, _, errors) = logged(&gated, &["writer"], Method::POST, update, write).await?;
-    let named: Vec<usize> = errors
-        .iter()
-        .map(|line| line.matches("shape <urn:ex:Broken").count())
-        .collect();
-    assert_eq!(named, [10], "{errors:?}");
-    assert!(errors[0].contains("; and 15 more"), "{errors:?}");
-    Ok(())
+    logged(&gated, roles, Method::POST, "/dataset/update", write).await
 }
 
 /// Spec: the log names a refusal's cause only where the server wrote it. What another service
