@@ -8063,6 +8063,58 @@ fn an_exists_behind_a_cast_in_an_aggregate_is_answered_as_sparql_or_refused() {
     }
 }
 
+/// `ORDER BY` a key that holds an `EXISTS`, behind a cast or not, sorts by its value for each
+/// solution (SPARQL 1.1 §15.1, §17.4.1.4). Of three subjects the second alone is marked, so
+/// neither the subjects' order nor its reverse is the answer, as it would be if the key were
+/// an error in every row.
+#[test]
+fn order_by_an_exists_sorts_by_its_value_for_each_solution() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let node = |iri: &str| NamedNode::new_unchecked(iri);
+    let mut tx = engine.transaction();
+    let mut add = |s: &str, p: &str, o: Term| {
+        tx.insert(Quad::new(node(s), node(p), o, GraphName::DefaultGraph).as_ref());
+    };
+    for (s, v) in [("urn:s1", 1_i64), ("urn:s2", 2), ("urn:s3", 3)] {
+        add(s, "urn:value", Literal::from(v).into());
+    }
+    add("urn:s2", "urn:marked", node("urn:yes").into());
+    let stated = nrese_rdf::Triple::new(node("urn:s2"), node("urn:value"), Literal::from(2_i64));
+    add("urn:note", "urn:about", stated.into());
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let int = "<http://www.w3.org/2001/XMLSchema#integer>";
+    let marked = "EXISTS { ?s <urn:marked> ?m }";
+    let noted = "EXISTS { ?note <urn:about> <<( ?s <urn:value> ?v )>> }";
+    let cases: [(String, &[&str]); 7] = [
+        (format!("DESC({int}({marked})) ?s"), &["2", "1", "3"]),
+        (format!("{int}({marked}) DESC(?s)"), &["3", "1", "2"]),
+        (format!("DESC({int}({marked})) LIMIT 1"), &["2"]),
+        (format!("DESC({int}({marked})) ?s LIMIT 2"), &["2", "1"]),
+        (format!("{int}(NOT {marked}) ?s"), &["2", "1", "3"]),
+        (format!("DESC({marked}) ?s"), &["2", "1", "3"]),
+        (format!("DESC({int}({noted})) ?s"), &["2", "1", "3"]),
+    ];
+    let as_written = QueryOptions {
+        as_written: true,
+        ..QueryOptions::default()
+    };
+    for (keys, subjects) in &cases {
+        let text = format!("SELECT ?s WHERE {{ ?s <urn:value> ?v }} ORDER BY {keys}");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let expected: Vec<String> = subjects.iter().map(|n| format!("<urn:s{n}>")).collect();
+        for (route, options) in [
+            ("planned", &QueryOptions::default()),
+            ("as written", &as_written),
+        ] {
+            let found = evaluate_query(&snapshot, &query, options)
+                .map(|results| rows(results, true))
+                .map_err(|error| error.to_string());
+            assert_eq!(found, Ok(expected.clone()), "{route}: {text}");
+        }
+    }
+}
+
 /// TIMEZONE and TZ of dates and times of every kind, the hashes, and IRI() resolved against
 /// the query's BASE equal the reference evaluator; RAND, UUID, STRUUID, BNODE() and NOW() have the
 /// properties SPARQL gives them (fresh per call, or one value per query).
