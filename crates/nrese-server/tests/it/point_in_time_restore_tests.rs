@@ -1,7 +1,9 @@
-//! Point-in-time restore through the command an operator runs (`nrese-server restore --wal`),
-//! over logs of more than one history of a store.
+//! Restores through the command an operator runs (`nrese-server restore`): point-in-time, over
+//! logs of more than one history of a store, and of an image alone into a used directory.
 
+use std::collections::BTreeSet;
 use std::error::Error;
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
@@ -58,13 +60,13 @@ fn segments(log: &Path) -> Vec<String> {
     names
 }
 
-/// `nrese-server restore backup --wal log... --until-revision until` into the data directory
-/// `config` names, ended within `limit`: its exit and output.
+/// `nrese-server restore backup --wal log... --until-revision until` (neither option where not
+/// given) into the data directory `config` names, ended within `limit`: its exit and output.
 fn restore(
     config: &Path,
     backup: &Path,
     logs: &[&Path],
-    until: u64,
+    until: Option<u64>,
     limit: Duration,
 ) -> Result<(ExitStatus, String), Box<dyn Error>> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_nrese-server"));
@@ -72,12 +74,10 @@ fn restore(
     for log in logs {
         command.arg("--wal").arg(log);
     }
-    command
-        .arg("--until-revision")
-        .arg(until.to_string())
-        .arg("--config")
-        .arg(config)
-        .env("RUST_LOG", "warn");
+    if let Some(until) = until {
+        command.arg("--until-revision").arg(until.to_string());
+    }
+    command.arg("--config").arg(config).env("RUST_LOG", "warn");
     Process::spawn(&mut command)?.finish(limit)
 }
 
@@ -111,7 +111,7 @@ fn a_restore_refuses_two_histories_under_one_segment_name() -> Result<(), Box<dy
         &configure(&path("rewound-config"), &rewound)?,
         &backup,
         &[first_log.as_path()],
-        10,
+        Some(10),
         RESTORE,
     )?;
     assert!(status.success(), "setup: the rewind to 10: {output}");
@@ -129,7 +129,7 @@ fn a_restore_refuses_two_histories_under_one_segment_name() -> Result<(), Box<dy
     let target = path("target");
     let config = configure(&path("target-config"), &target)?;
     let logs = [first_log.as_path(), rewound_log.as_path()];
-    let (status, output) = restore(&config, &backup, &logs, 11, RESTORE)?;
+    let (status, output) = restore(&config, &backup, &logs, Some(11), RESTORE)?;
     if status.success() {
         let held = holds(&target, &["first-11", "rewound-11"]);
         panic!(
@@ -146,9 +146,99 @@ fn a_restore_refuses_two_histories_under_one_segment_name() -> Result<(), Box<dy
     );
     // The rewound store's log alone restores into the same directory.
     let rewound_only = [rewound_log.as_path()];
-    let (status, output) = restore(&config, &backup, &rewound_only, 11, RESTORE)?;
+    let (status, output) = restore(&config, &backup, &rewound_only, Some(11), RESTORE)?;
     assert!(status.success(), "{output}");
     assert_eq!(holds(&target, &["first-11", "rewound-11"]), [false, true]);
+    Ok(())
+}
+
+/// The names in a directory.
+fn entries(dir: &Path) -> std::io::Result<BTreeSet<OsString>> {
+    std::fs::read_dir(dir)?
+        .map(|entry| Ok(entry?.file_name()))
+        .collect()
+}
+
+/// Spec (ops/backups.md, image backups): the image alone, without a log or a revision to stop
+/// at, restores into a data directory that holds no store, and what else is there stays: a
+/// stray file, a new disk's `lost+found`, or a server's own directory once its checkpoint and
+/// log are gone. Still refused, placing nothing: a directory with a store or with a removed
+/// store's certificate, and any used directory for a point-in-time restore.
+#[test]
+fn an_image_alone_restores_beside_other_files() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (own, log) = (path("own"), path("log"));
+    let backup = own.join("backups").join("1");
+    {
+        let store = StoreService::new(StoreConfig {
+            wal_archive: true,
+            ..StoreConfig::on_disk(&own)
+        })?;
+        assert_eq!(insert(&store, "o1"), 1, "setup: one revision per commit");
+        assert_eq!(store.backup_image(&backup)?.revision, 1);
+        assert_eq!(insert(&store, "o2"), 2);
+    }
+    // The server's own directory without its log and checkpoints.
+    std::fs::rename(own.join("wal"), &log)?;
+    for name in entries(&own)? {
+        if name.to_string_lossy().ends_with(".nck") {
+            std::fs::remove_file(own.join(name))?;
+        }
+    }
+    std::fs::create_dir_all(path("volume").join("lost+found"))?;
+    for (dir, file) in [
+        ("stray", "notes.txt"),
+        ("used", "notes.txt"),
+        ("removed", "reasoning.state"),
+    ] {
+        std::fs::create_dir_all(path(dir))?;
+        std::fs::write(path(dir).join(file), "kept")?;
+    }
+    let run = |dir: &str, logs: &[&Path], until: Option<u64>| {
+        let config = path(&format!("{dir}-config"));
+        std::fs::create_dir_all(&config)?;
+        let config = configure(&config, &path(dir))?;
+        restore(&config, &backup, logs, until, RESTORE)
+    };
+
+    let mut seen = Vec::new();
+    for dir in ["stray", "volume", "own"] {
+        let before = entries(&path(dir))?;
+        let (status, output) = run(dir, &[], None)?;
+        seen.push(if status.success() {
+            let kept = before.is_subset(&entries(&path(dir))?);
+            let held = holds(&path(dir), &["o1", "o2"]);
+            format!("{dir}: holds o1, o2: {held:?}; its files kept: {kept}")
+        } else {
+            format!("{dir}: refused: {output}")
+        });
+    }
+    assert_eq!(
+        seen,
+        ["stray", "volume", "own"]
+            .map(|dir| format!("{dir}: holds o1, o2: [true, false]; its files kept: true"))
+    );
+
+    let log = [log.as_path()];
+    let point_in_time = "must be empty for a point-in-time restore";
+    let refused: [(&str, &[&Path], Option<u64>, &str); 4] = [
+        ("stray", &[], None, "holds a store"),
+        ("removed", &[], None, "reasoning certificate"),
+        ("used", &log, None, point_in_time),
+        ("used", &[], Some(1), point_in_time),
+    ];
+    for (dir, logs, until, told) in refused {
+        let before = entries(&path(dir))?;
+        let (status, output) = run(dir, logs, until)?;
+        assert!(!status.success(), "{dir}, {until:?}: not refused: {output}");
+        assert!(output.contains(told), "{dir}, {until:?}: {output}");
+        let mut after = entries(&path(dir))?;
+        if !before.contains(&OsString::from("LOCK")) {
+            after.remove(&OsString::from("LOCK"));
+        }
+        assert_eq!(after, before, "{dir}, {until:?}: the refusal placed files");
+    }
     Ok(())
 }
 
@@ -183,7 +273,7 @@ fn a_restore_refuses_a_segment_that_is_not_a_regular_file() -> Result<(), Box<dy
     let target = path("target");
     let config = configure(&path("target-config"), &target)?;
     let logs = [log.as_path(), pipes.as_path()];
-    let (status, output) = restore(&config, &backup, &logs, 2, PIPE)?;
+    let (status, output) = restore(&config, &backup, &logs, Some(2), PIPE)?;
     assert!(!status.success(), "the restore was not refused:\n{output}");
     assert!(
         output.contains(&pipe.display().to_string()) && output.contains("regular file"),
