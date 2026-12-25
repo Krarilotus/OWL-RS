@@ -544,10 +544,10 @@ async fn hold(
 fn too_large(refused: BudgetExceeded, bound: usize) -> ApiError {
     const SHARED: &str = "(budgets.total_query_memory, NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES)";
     if refused.unread {
-        return ApiError::unavailable(format!("{refused} {SHARED}"));
+        return ApiError::out_of_memory(format!("{refused} {SHARED}"));
     }
     if refused.shared {
-        return ApiError::unavailable(format!("the server's query memory is in use {SHARED}"));
+        return ApiError::out_of_memory(format!("the server's query memory is in use {SHARED}"));
     }
     too_large_for_http10(bound)
 }
