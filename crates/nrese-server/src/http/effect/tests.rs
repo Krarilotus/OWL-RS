@@ -262,6 +262,64 @@ async fn held_value_is_dropped_after_the_end_is_recorded() {
     );
 }
 
+// Spec (docs/ops/http-api.md, status 500): the server's log has the error. Work that panics
+// leaves its panic's text there once, on one short line whatever the text holds, and the
+// answer doesn't tell it.
+#[test]
+fn a_panic_is_logged_once_on_one_short_line() {
+    use std::io::{Read, Seek};
+
+    let mut log = tempfile::tempfile().unwrap();
+    let subscriber = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.try_clone().unwrap())
+            .finish(),
+    );
+    // While a process has a single subscriber, a line that another test's thread logs first
+    // is switched off for every thread. With a second one it stays on.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            std::mem::forget(tracing::dispatcher::set_default(&subscriber));
+        })
+        .build()
+        .unwrap();
+    let long = "x".repeat(100_000);
+    let (in_write, in_other) = (long.clone(), long);
+    let (write, other) = runtime.block_on(async {
+        let write = run(
+            MutationTicket::new(),
+            Duration::from_secs(30),
+            "timeout",
+            LostCancel::AwaitEnd,
+            None::<()>,
+            move |_, _| panic!("in a write\nERROR \u{1b}[31m{in_write}"),
+        );
+        let write = write.await.map(|_| ());
+        let other =
+            untracked::<()>(move || panic!("in other work\nERROR \u{1b}[31m{in_other}")).await;
+        (write, other)
+    });
+    // Waits for the workers, which log after they answered.
+    drop(runtime);
+    log.rewind().unwrap();
+    let mut logged = String::new();
+    log.read_to_string(&mut logged).unwrap();
+
+    let texts = [r"in a write\nERROR", r"in other work\nERROR"];
+    let named = texts.map(|text| logged.lines().filter(|line| line.contains(text)).count());
+    assert_eq!(named, [1, 1], "{} bytes logged", logged.len());
+    assert_eq!(logged.lines().count(), 2, "a panic's text broke its line");
+    assert!(!logged.contains('\u{1b}'), "a control character was logged");
+    let longest = logged.lines().map(str::len).max();
+    assert!(longest < Some(1000), "{longest:?} bytes on one line");
+    for answer in [write, other] {
+        assert!(matches!(answer, Err(ApiError::Internal(told)) if !told.contains("ERROR")));
+    }
+}
+
 // Spec: the package's AwaitEnd row says a lost cancel waits through the deadline for the end.
 #[tokio::test(start_paused = true)]
 async fn plain_write_awaits_the_record_after_losing_cancel() {
