@@ -981,7 +981,8 @@ pub async fn import(
                 }
                 ImportIssue::Load(error) => {
                     // The answer keeps the store's own failure private: only the log names it.
-                    tracing::error!(%error, "the import's load failed on the server side");
+                    let repository = state.repository_id();
+                    tracing::error!(%repository, %error, "the import's load failed on the server side");
                     after_load(load, "send", None)
                         .map_or_else(super::effect::unknown, ApiError::internal)
                 }

@@ -114,6 +114,8 @@ pub(super) async fn run<H: Send + 'static>(
             Err(error) => match worker.end_pending() {
                 MutationState::Cancelled => End::Cancelled,
                 state @ (MutationState::Entered | MutationState::Published) => {
+                    // The answer says only what is known of the write: the log names the cause.
+                    tracing::error!(%error, "a write failed inside its commit");
                     End::Fallback(Some(state))
                 }
                 _ => End::Returned(Err(error)),
