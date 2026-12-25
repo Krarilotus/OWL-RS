@@ -1987,13 +1987,11 @@ impl<'a> Context<'a> {
             canonical_refused,
             reads_refused,
             model: options.read_model,
-            evaluator: Evaluator::with_base(base.cloned()).with_patterns(Arc::new(
-                pattern::Patterns::within(
-                    Arc::clone(&budget),
-                    options.resources.cancellation.clone(),
-                    options.resources.pattern_text,
-                ),
-            )),
+            evaluator: Evaluator::with_base(base.cloned()).within(
+                Arc::clone(&budget),
+                options.resources.cancellation.clone(),
+                options.resources.pattern_text,
+            ),
             aliases: RefCell::default(),
             alias_mark: Cell::default(),
             aliases_refused: Cell::new(None),
