@@ -223,8 +223,9 @@ impl StoreService {
         let compile_error = |error: StoreError, managed: bool| {
             // Stored shapes that don't compile refuse every write until an operator repairs
             // them: the log names them, also where the committer may not be told.
-            if !managed && matches!(error, StoreError::ShaclShapes(_)) {
-                tracing::error!("{error} (SHACL gate: write refused)");
+            if !managed && let StoreError::ShaclShapes(problems) = &error {
+                let problems = crate::error::shacl_shapes_logged(problems);
+                tracing::error!("{problems} (SHACL gate: write refused)");
             }
             if gate != ShaclGate::Off
                 && matches!(error, StoreError::ShaclShapes(_))

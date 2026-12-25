@@ -400,6 +400,20 @@ pub(crate) fn shacl_shapes_message(problems: &[String]) -> impl std::fmt::Displa
     std::fmt::from_fn(move |f| write!(f, "ill-formed SHACL shapes: {}", problems.join("; ")))
 }
 
+/// [`shacl_shapes_message`] for the log: the first ten problems, and how many more there are.
+/// Every write the shapes refuse logs it.
+pub(crate) fn shacl_shapes_logged(problems: &[String]) -> impl std::fmt::Display + '_ {
+    const NAMED: usize = 10;
+    let (named, more) = problems.split_at(problems.len().min(NAMED));
+    std::fmt::from_fn(move |f| {
+        write!(f, "{}", shacl_shapes_message(named))?;
+        match more.len() {
+            0 => Ok(()),
+            more => write!(f, "; and {more} more"),
+        }
+    })
+}
+
 /// What a refusal before rematerialisation says, on a primary and on a read replica.
 fn not_rematerialised(replica: &bool) -> &'static str {
     match replica {
