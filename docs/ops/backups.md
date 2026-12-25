@@ -33,7 +33,9 @@ repository's image into `DIR`.
 
 To restore, stop the server and run `nrese-server restore DIR` with the target's configuration.
 It checks the image against its manifest and places it in the data directory, which must hold no
-store. The server then opens at the image's revision.
+store: no checkpoint file (`*.nck`), nothing in `wal/`, and no `reasoning.state` of a removed
+store. Other files there stay. With `--wal`, `--until-revision` or `--until-time` the directory
+must be [empty](#point-in-time-restore). The server then opens at the image's revision.
 
 ## N-Quads exports
 
