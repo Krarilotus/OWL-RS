@@ -9,6 +9,9 @@ use axum::response::{IntoResponse, Response};
 use nrese_exec::Reservation;
 use serde::Serialize;
 use thiserror::Error;
+use tower_http::classify::{
+    ClassifiedResponse, ClassifyResponse, NeverClassifyEos, ServerErrorsFailureClass,
+};
 
 use crate::reject_view::RejectExplanationView;
 use nrese_store::service::{ConsistencyReport, UndecidedReason};
@@ -180,6 +183,7 @@ impl ApiError {
     pub(crate) fn render(self, publications: Option<PublicationEffect>) -> Response {
         // Server faults are logged once, here; the request span carries the request id,
         // which the response returns in `x-request-id` and the problem in `request_id`.
+        // Why a request was refused for now (503) is in the line of [`Failures`].
         if let Self::Internal(detail) = &self {
             tracing::error!(%detail, "request failed on the server side");
         }
@@ -300,6 +304,8 @@ impl ApiError {
         } else {
             kind(status)
         };
+        let unavailable = (status == StatusCode::SERVICE_UNAVAILABLE)
+            .then(|| Unavailable(Arc::from(detail.as_str())));
         let mut response = problem(
             status,
             &ProblemJson {
@@ -315,6 +321,9 @@ impl ApiError {
                 publications,
             },
         );
+        if let Some(unavailable) = unavailable {
+            response.extensions_mut().insert(unavailable);
+        }
         if let Some(challenge) = challenge {
             response.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
@@ -326,6 +335,40 @@ impl ApiError {
             response.headers_mut().insert(header::RETRY_AFTER, retry);
         }
         response
+    }
+}
+
+/// Why a request was refused for now (503), left on its response for the log ([`Failures`]).
+#[derive(Clone, Debug)]
+struct Unavailable(Arc<str>);
+
+/// What the request trace logs as failed, one line a response: those of status 5xx, as the
+/// framework's own classifier does, a refusal's line with its cause. A server short of memory
+/// refuses many requests, so the cause gets no line of its own.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Failures;
+
+impl ClassifyResponse for Failures {
+    type FailureClass = String;
+    type ClassifyEos = NeverClassifyEos<String>;
+
+    fn classify_response<B>(
+        self,
+        response: &axum::http::Response<B>,
+    ) -> ClassifiedResponse<Self::FailureClass, Self::ClassifyEos> {
+        let status = response.status();
+        if !status.is_server_error() {
+            return ClassifiedResponse::Ready(Ok(()));
+        }
+        let class = ServerErrorsFailureClass::StatusCode(status);
+        ClassifiedResponse::Ready(Err(match response.extensions().get::<Unavailable>() {
+            Some(Unavailable(cause)) => format!("{class}: {cause}"),
+            None => class.to_string(),
+        }))
+    }
+
+    fn classify_error<E: std::fmt::Display + 'static>(self, error: &E) -> Self::FailureClass {
+        ServerErrorsFailureClass::Error(error.to_string()).to_string()
     }
 }
 
