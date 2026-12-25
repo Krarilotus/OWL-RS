@@ -6,7 +6,7 @@ use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Variable};
 use nrese_sparql_syntax::algebra::{Expression, Function};
 
 use super::super::expr::Evaluator;
-use super::super::{FilterMask, Solutions, fast};
+use super::super::{Context, FilterMask, Solutions, fast, native_pattern};
 use super::*;
 use crate::QueryEvaluationError;
 use crate::results::Refused;
@@ -474,6 +474,35 @@ fn an_error_after_a_stop_is_the_stop() {
     assert_eq!(ends(Refused::Stopped, another()), stop);
     assert_eq!(ends(limit, QueryEvaluationError::Cancelled), stop);
     assert_eq!(ends(limit, another()), another().to_string());
+}
+
+/// Spec: a query pays for the store of its patterns only if it has one: without a regular expression
+/// none is made, with one it is.
+#[test]
+fn a_query_without_a_pattern_makes_no_store_for_patterns() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let name = NamedNode::new_unchecked("http://example.org/a");
+    let value = Literal::new_simple_literal("ab");
+    let mut tx = engine.transaction();
+    tx.insert(Quad::new(name.clone(), name, value, GraphName::DefaultGraph).as_ref());
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    for (filter, made) in [
+        ("", false),
+        ("FILTER(STRLEN(?o) = 2)", false),
+        (r#"FILTER REGEX(?o, "b$")"#, true),
+        (r#"FILTER(REPLACE(?o, "b", "") = "a")"#, true),
+    ] {
+        let query = nrese_sparql_syntax::SparqlParser::new()
+            .parse_query(&format!("SELECT * {{ ?s ?p ?o {filter} }}"))
+            .unwrap();
+        let options = Default::default();
+        let context = Context::for_query(&snapshot, &query, &options);
+        let (pattern, ..) = native_pattern(&query, &options, &context, false).unwrap();
+        let found = context.eval(&pattern).map_err(QueryEvaluationError::from);
+        assert_eq!(context.evaluator.has_patterns(), made, "{filter}");
+        assert_eq!(found.unwrap().table.len(), 1, "{filter}");
+    }
 }
 
 /// A class of so many characters, no two adjacent, and beside them `item` so many times.

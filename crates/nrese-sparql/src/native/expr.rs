@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use md5::{Digest, Md5};
+use nrese_exec::Budget;
 use nrese_rdf::Iri;
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{BlankNode, Datatype, DatatypeRef, Literal, NamedNode, Term, Variable};
@@ -29,6 +30,7 @@ use super::value::{
     Value, boolean_term, canonical, compare_rel, effective_boolean, equals, is_lang_string,
     parse_integer,
 };
+use crate::CancellationToken;
 use crate::results::Refused;
 
 /// True if the native evaluator implements every node of `expr`.
@@ -130,7 +132,13 @@ const SHARED_PATTERNS: usize = 16;
 /// parallel filters and aggregates share one.
 #[derive(Default)]
 pub struct Evaluator {
-    patterns: Arc<Patterns>,
+    /// The request's patterns, made when it first needs one ([`Self::patterns`]).
+    patterns: OnceLock<Arc<Patterns>>,
+    /// The memory they are charged to and their longest text ([`Patterns::within`]); `None`:
+    /// nobody pays for them.
+    limits: Option<(Arc<Budget>, Option<usize>)>,
+    /// The request's stop, theirs too: a filter asks it for each text.
+    stop: Option<CancellationToken>,
     /// The query's `BASE`, against which `IRI()` resolves a relative IRI.
     base: Option<Iri<String>>,
     /// `NOW()`: one instant for the whole query, taken when first asked for.
@@ -218,14 +226,40 @@ impl Evaluator {
         }
     }
 
-    /// With the patterns of a request ([`Patterns::within`]).
+    /// With the patterns of a request that has some.
     pub(super) fn with_patterns(mut self, patterns: Arc<Patterns>) -> Self {
-        self.patterns = patterns;
+        self.stop = patterns.cancellation().cloned();
+        self.patterns = patterns.into();
         self
     }
 
-    pub(super) fn patterns(&self) -> Arc<Patterns> {
-        Arc::clone(&self.patterns)
+    /// For a request that may need patterns: they are made with the first ([`Patterns::within`]).
+    pub(super) fn within(
+        mut self,
+        budget: Arc<Budget>,
+        stop: Option<CancellationToken>,
+        text: Option<usize>,
+    ) -> Self {
+        self.limits = Some((budget, text));
+        self.stop = stop;
+        self
+    }
+
+    /// The request's patterns: a query without one never asks, and pays nothing for them.
+    #[inline]
+    pub(super) fn patterns(&self) -> &Arc<Patterns> {
+        self.patterns.get_or_init(|| {
+            Arc::new(match self.limits.clone() {
+                Some((budget, text)) => Patterns::within(budget, self.stop.clone(), text),
+                None => Patterns::default(),
+            })
+        })
+    }
+
+    /// Whether the request has needed its patterns yet.
+    #[cfg(test)]
+    pub(super) fn has_patterns(&self) -> bool {
+        self.patterns.get().is_some()
     }
 
     /// Numbers for the solutions of a table of `rows` rows, the first of them: each is given once
@@ -299,7 +333,7 @@ impl Evaluator {
             true => SHARED_PATTERNS,
             false => 0,
         };
-        match self.patterns.find(pattern, flags, capture, sharing) {
+        match self.patterns().find(pattern, flags, capture, sharing) {
             Ok(pattern) => return Some(pattern),
             Err(PatternError::Limit(limit)) => self.refuse(Refused::Pattern(limit)),
             Err(PatternError::Memory(refused)) => self.refuse(Refused::Memory(refused)),
@@ -312,13 +346,13 @@ impl Evaluator {
     /// [`Self::pattern`] for a filter compiled ahead of its rows: a pattern it can't have refuses
     /// nothing yet, since no row may need it.
     pub(super) fn known_pattern(&self, pattern: &str, flags: &str) -> Option<Matcher> {
-        self.patterns.matcher(pattern, flags).ok()
+        self.patterns().matcher(pattern, flags).ok()
     }
 
     /// Whether the request is stopped before a text is matched, which is then recorded: the rows
     /// after it are missing ([`Self::refuse`]).
     pub(super) fn stopped(&self) -> bool {
-        let stopped = self.patterns.stopped();
+        let stopped = (self.stop.as_ref()).is_some_and(CancellationToken::is_cancelled);
         if stopped {
             self.refuse(Refused::Stopped);
         }
