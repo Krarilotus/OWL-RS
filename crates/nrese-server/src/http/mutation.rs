@@ -88,7 +88,7 @@ fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str)
     match error {
         MutationError::Store { kind, source } => {
             if source.is_server_memory_limit() {
-                ApiError::unavailable(format!(
+                ApiError::out_of_memory(format!(
                     "{source} (budgets.total_query_memory, NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES)"
                 ))
             } else if source.is_memory_limit() {

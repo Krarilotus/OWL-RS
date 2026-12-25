@@ -1,6 +1,7 @@
 //! A read stopped at the process's memory limit, on every read route that builds a reader's
 //! view: never the client's fault, never the server's where nothing was done. In a process
-//! of its own: the limit is process-wide, and must not stop other server tests.
+//! of its own: the limit is process-wide, and must not stop other server tests. So is the log,
+//! which names why a request was refused.
 
 use std::sync::Arc;
 
@@ -9,11 +10,11 @@ use axum::http::{Method, Request, StatusCode, header};
 use jsonwebtoken::{EncodingKey, Header, encode};
 use nrese_exec::memory::{READS_MEMORY, process_limit, set_process_limit};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
-use nrese_server::ai::AiSuggestionService;
+use nrese_server::ai::{AiConfig, AiProviderConfig, AiSuggestionService, OpenRouterConfig};
 use nrese_server::auth::{AuthConfig, JwtBearerConfig};
 use nrese_server::policy::PolicyConfig;
 use nrese_server::{AppState, DeploymentPosture, build_app};
-use nrese_store::{StoreConfig, StoreService};
+use nrese_store::{DEFAULT_SHAPES_GRAPH, GateSeverity, ShaclGate, StoreConfig, StoreService};
 use serde::Serialize;
 use tower::util::ServiceExt;
 
@@ -29,6 +30,11 @@ inferred = "visible"
 name = "one"
 read = ["urn:graph:g1"]
 default_graph = "read"
+
+[[role]]
+name = "writer"
+read = ["urn:graph:g1"]
+write = ["urn:graph:g1"]
 "#;
 const READER: &[&str] = &["nrese.read", "one"];
 const ADMIN: &[&str] = &["nrese.admin"];
@@ -91,6 +97,15 @@ fn app_over(
     dir: &std::path::Path,
     config: StoreConfig,
 ) -> TestResult<(axum::Router, StoreService)> {
+    app_with(dir, config, AiSuggestionService::disabled())
+}
+
+/// [`app_over`] with `ai` for its query suggestions.
+fn app_with(
+    dir: &std::path::Path,
+    config: StoreConfig,
+    ai: AiSuggestionService,
+) -> TestResult<(axum::Router, StoreService)> {
     let path = dir.join("access.toml");
     std::fs::write(&path, POLICY)?;
     let policy = PolicyConfig {
@@ -114,7 +129,7 @@ fn app_over(
         store.clone(),
         ReasonerService::new(reasoner),
         policy,
-        AiSuggestionService::disabled(),
+        ai,
         DeploymentPosture::OpenWorkbench,
     );
     state.mark_ready();
@@ -377,6 +392,271 @@ async fn quarantined_import() -> TestResult {
     );
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert!(body.contains("Don't send it again"), "{body}");
+    Ok(())
+}
+
+/// What this process logs from [`keep_the_log`] on.
+static LOG: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+/// Writes to [`LOG`].
+struct Kept;
+
+impl std::io::Write for Kept {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        LOG.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Logs to [`LOG`], from every thread, what `serve` logs by default.
+fn keep_the_log() {
+    static KEPT: std::sync::Once = std::sync::Once::new();
+    KEPT.call_once(|| {
+        tracing_subscriber::fmt()
+            .with_env_filter("info")
+            .with_target(false)
+            .with_ansi(false)
+            .compact()
+            .with_writer(|| Kept)
+            .init();
+    });
+}
+
+/// [`send`], with the error lines the request left in the log.
+async fn logged(
+    app: &axum::Router,
+    roles: &[&str],
+    method: Method,
+    uri: &str,
+    body: Option<(&str, &str)>,
+) -> TestResult<(StatusCode, String, Vec<String>)> {
+    LOG.lock().unwrap().clear();
+    let (status, _, answer) = send(app, roles, method, uri, body).await?;
+    let log = String::from_utf8(std::mem::take(&mut *LOG.lock().unwrap()))?;
+    let errors = log.lines().filter(|line| line.contains("ERROR"));
+    Ok((status, answer, errors.map(str::to_owned).collect()))
+}
+
+/// Spec: a request refused for memory, or because the stored shapes don't compile, leaves one
+/// error line in the server's log, and it names the cause, also where the answer keeps the
+/// cause from a user who may not read the shapes. One line a request, so that many refused
+/// requests don't log more than they need.
+#[test]
+fn the_log_names_why_a_request_was_refused_once() -> TestResult {
+    alone(refusals_in_the_log())
+}
+
+async fn refusals_in_the_log() -> TestResult {
+    if !READS_MEMORY {
+        return Ok(());
+    }
+    keep_the_log();
+    let update = "/dataset/update";
+    let sparql = "application/sparql-update";
+
+    let dir = tempfile::tempdir()?;
+    let (limited, _) = app(dir.path())?;
+    loaded(&limited).await?;
+    let ask = "ASK { <urn:ex:a> a <urn:ex:D> }";
+    let ask = Some(("application/sparql-query", ask));
+    let restore = Restore(process_limit());
+    set_process_limit(1);
+    let read = logged(&limited, READER, Method::POST, "/dataset/query", ask).await?;
+    drop(restore);
+
+    let (shared, _) = app_over(
+        dir.path(),
+        StoreConfig {
+            total_query_memory_bytes: 64 << 10,
+            ..StoreConfig::in_memory()
+        },
+    )?;
+    let statements: String = (0..20_000)
+        .map(|i| format!("<urn:ex:s{i}> <urn:ex:p> <urn:ex:o{i}> . "))
+        .collect();
+    let large = format!("INSERT DATA {{ {statements} }}");
+    let large = Some((sparql, large.as_str()));
+    let write = logged(&shared, ADMIN, Method::POST, update, large).await?;
+
+    let (gated, _) = app_over(
+        dir.path(),
+        StoreConfig {
+            shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+            ..StoreConfig::in_memory()
+        },
+    )?;
+    let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> .
+        <urn:ex:Broken> a sh:PropertyShape ; sh:targetNode <urn:ex:a> ; sh:path \"bad\" .";
+    let shapes = Some(("text/turtle", shapes));
+    let import = format!(
+        "{REPOSITORY}/import?graph={}",
+        DEFAULT_SHAPES_GRAPH.replace('#', "%23")
+    );
+    let (status, _, body) = send(&gated, ADMIN, Method::POST, &import, shapes).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let small = "INSERT DATA { GRAPH <urn:graph:g1> { <urn:ex:c> a <urn:ex:C> } }";
+    let small = Some((sparql, small));
+    let told = logged(&gated, ADMIN, Method::POST, update, small).await?;
+    let not_told = logged(&gated, &["writer"], Method::POST, update, small).await?;
+
+    let broken = "shape <urn:ex:Broken>: sh:path isn't an IRI or a path";
+    let shared_memory = "the server's query memory is in use";
+    let cases = [
+        ("a read at the process's limit", &read, AT_THE_LIMIT),
+        ("a write past the shared memory", &write, shared_memory),
+        ("a write, the shapes shown", &told, broken),
+        ("a write, the shapes not shown", &not_told, broken),
+    ];
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter(|(_, (_, _, errors), cause)| errors.len() != 1 || !errors[0].contains(cause))
+        .map(|(case, (status, _, errors), _)| format!("{case} ({status}): {errors:?}"))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "not one error line naming the cause: {wrong:#?}"
+    );
+    // The answers: the statuses, and the cause told to all but the user it is kept from.
+    let answers = cases.map(|(_, (status, body, _), cause)| (*status, body.contains(cause)));
+    assert_eq!(
+        answers,
+        [
+            (StatusCode::SERVICE_UNAVAILABLE, true),
+            (StatusCode::SERVICE_UNAVAILABLE, true),
+            (StatusCode::CONFLICT, true),
+            (StatusCode::BAD_REQUEST, false),
+        ]
+    );
+    Ok(())
+}
+
+/// Spec: every write is refused while the stored shapes don't compile, so the line each leaves
+/// is bounded: it names ten problems and says how many more there are.
+#[test]
+fn a_refused_writes_line_names_ten_shape_problems_and_counts_the_rest() -> TestResult {
+    alone(many_broken_shapes())
+}
+
+async fn many_broken_shapes() -> TestResult {
+    let broken: String = (0..25)
+        .map(|i| format!("<urn:ex:Broken{i}> a sh:PropertyShape ; sh:path \"bad\" .\n"))
+        .collect();
+    let (_, _, errors) = write_over(&broken, &["writer"]).await?;
+    let named: Vec<usize> = errors
+        .iter()
+        .map(|line| line.matches("shape <urn:ex:Broken").count())
+        .collect();
+    assert_eq!(named, [10], "{errors:?}");
+    assert!(errors[0].contains("; and 15 more"), "{errors:?}");
+    Ok(())
+}
+
+/// Spec: that line is one line of bounded length whatever the stored shapes say. A line break
+/// in a problem (here one a query's IRI holds escaped) is shown escaped, and a problem as long
+/// as a shape's name makes it is cut and marked. The answer to a user who may read the shapes
+/// tells it whole.
+#[test]
+fn a_shape_problem_neither_breaks_nor_floods_the_log_line() -> TestResult {
+    alone(unruly_shapes())
+}
+
+async fn unruly_shapes() -> TestResult {
+    let long = format!("<urn:ex:Long{}>", "n".repeat(20_000));
+    let shapes = format!(
+        r#"{long} a sh:PropertyShape ; sh:path "bad" .
+        <urn:ex:Breaks> a sh:NodeShape ; sh:sparql [ sh:select
+            "SELECT $this WHERE {{ $this <urn:a\\u000AERROR\\u0020forged> 1 }}" ] ."#
+    );
+    let (status, answer, errors) = write_over(&shapes, ADMIN).await?;
+    let lengths: Vec<usize> = errors.iter().map(String::len).collect();
+    assert_eq!(errors.len(), 1, "error lines of {lengths:?} bytes");
+    assert!(lengths[0] < 2_000, "a line of {lengths:?} bytes");
+    let escaped = r"<urn:a\nERROR forged> is not an absolute IRI";
+    assert!(errors[0].contains(escaped), "{errors:?}");
+    assert!(errors[0].contains("shape <urn:ex:Longnnn"), "{errors:?}");
+    assert!(errors[0].contains("nnn…"), "{errors:?}");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(answer.contains(&long), "the answer cuts the name");
+    Ok(())
+}
+
+/// A write by `roles` to a store that holds `shapes`, which don't compile: [`logged`].
+async fn write_over(shapes: &str, roles: &[&str]) -> TestResult<(StatusCode, String, Vec<String>)> {
+    keep_the_log();
+    let dir = tempfile::tempdir()?;
+    let (gated, _) = app_over(
+        dir.path(),
+        StoreConfig {
+            shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+            ..StoreConfig::in_memory()
+        },
+    )?;
+    let shapes = format!("@prefix sh: <http://www.w3.org/ns/shacl#> .\n{shapes}");
+    let import = format!(
+        "{REPOSITORY}/import?graph={}",
+        DEFAULT_SHAPES_GRAPH.replace('#', "%23")
+    );
+    let shapes = Some(("text/turtle", shapes.as_str()));
+    let (status, _, body) = send(&gated, ADMIN, Method::POST, &import, shapes).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let write = "INSERT DATA { GRAPH <urn:graph:g1> { <urn:ex:c> a <urn:ex:C> } }";
+    let write = Some(("application/sparql-update", write));
+    logged(&gated, roles, Method::POST, "/dataset/update", write).await
+}
+
+/// Spec: the log names a refusal's cause only where the server wrote it. What another service
+/// answered (here the provider of query suggestions, whose error may repeat the prompt and
+/// break lines) is told to the client that asked, and stays out of the log: one error line,
+/// the status alone.
+#[test]
+fn what_another_service_answered_is_not_logged() -> TestResult {
+    alone(provider_failure())
+}
+
+async fn provider_failure() -> TestResult {
+    const ANSWERED: &str = "quota used up\nERROR the-provider-wrote-this";
+    keep_the_log();
+    let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let api_base = format!("http://{}", provider.local_addr()?);
+    tokio::spawn(async move {
+        let answer = || async { (StatusCode::TOO_MANY_REQUESTS, ANSWERED) };
+        axum::serve(provider, axum::Router::new().fallback(answer)).await
+    });
+    let ai = AiSuggestionService::new(AiConfig {
+        enabled: true,
+        provider: AiProviderConfig::OpenRouter(OpenRouterConfig {
+            api_key: "key".to_owned(),
+            api_base,
+            site_url: None,
+            app_name: None,
+        }),
+        ..AiConfig::default()
+    })?;
+    let dir = tempfile::tempdir()?;
+    let (app, _) = app_with(dir.path(), StoreConfig::in_memory(), ai)?;
+
+    LOG.lock().unwrap().clear();
+    let (status, _, answer) = send(
+        &app,
+        ADMIN,
+        Method::POST,
+        "/api/v1/ai/query-suggestions",
+        Some(("application/json", r#"{"prompt":"classes"}"#)),
+    )
+    .await?;
+    let log = String::from_utf8(std::mem::take(&mut *LOG.lock().unwrap()))?;
+    assert!(!log.contains("the-provider-wrote-this"), "{log}");
+    let errors: Vec<&str> = log.lines().filter(|line| line.contains("ERROR")).collect();
+    assert_eq!(errors.len(), 1, "{log}");
+    let status_alone = "classification=Status code: 503 Service Unavailable latency=";
+    assert!(errors[0].contains(status_alone), "{log}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(answer.contains("the-provider-wrote-this"), "{answer}");
     Ok(())
 }
 

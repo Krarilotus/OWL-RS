@@ -9,6 +9,9 @@ use axum::response::{IntoResponse, Response};
 use nrese_exec::Reservation;
 use serde::Serialize;
 use thiserror::Error;
+use tower_http::classify::{
+    ClassifiedResponse, ClassifyResponse, NeverClassifyEos, ServerErrorsFailureClass,
+};
 
 use crate::reject_view::RejectExplanationView;
 use nrese_store::service::{ConsistencyReport, UndecidedReason};
@@ -69,6 +72,11 @@ pub enum ApiError {
     /// The requester's rights changed while its write waited: 503, `Retry-After`, `rights-changed`.
     #[error("rights changed: {0}")]
     RightsChanged(String),
+    /// Refused for memory: 503, with `Retry-After` where `retry`. The one 503 whose `detail` is
+    /// logged ([`Failures`]), so it is the server's own words, never what a client or another
+    /// service sent: that goes into another variant, whose line holds the status alone.
+    #[error("out of memory: {detail}")]
+    Memory { detail: String, retry: bool },
     #[error("internal server error: {0}")]
     Internal(String),
 }
@@ -160,6 +168,14 @@ impl ApiError {
         Self::ServiceUnavailable(message.into())
     }
 
+    /// 503 for want of memory all requests share ([`Self::Memory`]), without `Retry-After`.
+    pub fn out_of_memory(detail: impl Into<String>) -> Self {
+        Self::Memory {
+            detail: detail.into(),
+            retry: false,
+        }
+    }
+
     /// 503 with `Retry-After: 1`: the request may succeed when tried again.
     pub fn busy(message: impl Into<String>) -> Self {
         Self::Busy(message.into())
@@ -181,6 +197,7 @@ impl ApiError {
         // Server faults are logged here as the answer tells them; a cause kept from the answer
         // is logged where it is dropped. The log's lines don't carry the request's id,
         // which the response returns in `x-request-id` and the problem in `request_id`.
+        // Why a request was refused for memory is in the line of [`Failures`].
         if let Self::Internal(detail) = &self {
             tracing::error!(%detail, "request failed on the server side");
         }
@@ -232,6 +249,16 @@ impl ApiError {
                 }),
             );
         }
+        if let Self::Memory { detail, retry } = self {
+            let cause = MemoryRefusal(Arc::from(detail.as_str()));
+            let refused = match retry {
+                true => Self::Busy(detail),
+                false => Self::ServiceUnavailable(detail),
+            };
+            let mut response = refused.render(publications);
+            response.extensions_mut().insert(cause);
+            return response;
+        }
         let rights_changed = matches!(self, Self::RightsChanged(_));
         let shapes_unusable = matches!(self, Self::ShaclShapesUnusable(_));
         let explanation_refused = matches!(self, Self::ExplanationNeedsEveryGraph);
@@ -269,6 +296,7 @@ impl ApiError {
             Self::Rejected { .. }
             | Self::IncompleteAnswer(_)
             | Self::Busy(_)
+            | Self::Memory { .. }
             | Self::NotImplemented(..) => {
                 unreachable!("answered above")
             }
@@ -327,6 +355,41 @@ impl ApiError {
             response.headers_mut().insert(header::RETRY_AFTER, retry);
         }
         response
+    }
+}
+
+/// Why a request was refused for memory ([`ApiError::Memory`]), left on its response for the
+/// log ([`Failures`]).
+#[derive(Clone, Debug)]
+struct MemoryRefusal(Arc<str>);
+
+/// What the request trace logs as failed, one line a response: those of status 5xx, as the
+/// framework's own classifier does, a memory refusal's line with its cause. A server short of
+/// memory refuses many requests, so the cause gets no line of its own.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Failures;
+
+impl ClassifyResponse for Failures {
+    type FailureClass = String;
+    type ClassifyEos = NeverClassifyEos<String>;
+
+    fn classify_response<B>(
+        self,
+        response: &axum::http::Response<B>,
+    ) -> ClassifiedResponse<Self::FailureClass, Self::ClassifyEos> {
+        let status = response.status();
+        if !status.is_server_error() {
+            return ClassifiedResponse::Ready(Ok(()));
+        }
+        let class = ServerErrorsFailureClass::StatusCode(status);
+        ClassifiedResponse::Ready(Err(match response.extensions().get::<MemoryRefusal>() {
+            Some(MemoryRefusal(cause)) => format!("{class}: {cause}"),
+            None => class.to_string(),
+        }))
+    }
+
+    fn classify_error<E: std::fmt::Display + 'static>(self, error: &E) -> Self::FailureClass {
+        ServerErrorsFailureClass::Error(error.to_string()).to_string()
     }
 }
 

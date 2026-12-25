@@ -1,8 +1,10 @@
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
+use tower_http::classify::SharedClassifier;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
 
+use crate::error::Failures;
 use crate::http::problems::problems;
 use crate::http::request_metrics::track;
 use crate::http::router;
@@ -30,7 +32,7 @@ pub fn build_app(state: AppState) -> Router {
         // its response carries.
         .layer(axum::middleware::map_response(problems))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new(SharedClassifier::new(Failures)))
 }
 
 /// Whether a request for `path` is the default repository's: not another repository's
