@@ -1318,7 +1318,7 @@ async fn kept_quarantine_without_publication_says_when_to_send_again() {
 
 /// Spec (docs/ops/http-api.md, status 500): the server's log has the error. An upload whose
 /// unreadable line can't be recorded, a file standing where the quarantine's directory
-/// belongs: the log names that cause, and the answer gives only the advice.
+/// belongs: the log names that cause and the repository, and the answer gives only the advice.
 #[tokio::test]
 async fn an_import_the_server_cannot_finish_logs_its_cause() {
     use std::io::{Read, Seek};
@@ -1346,10 +1346,9 @@ async fn an_import_the_server_cannot_finish_logs_its_cause() {
     log.read_to_string(&mut logged).unwrap();
 
     let cause = "quarantine is not a directory";
+    let mut errors = logged.lines().filter(|line| line.contains("ERROR"));
     assert!(
-        logged
-            .lines()
-            .any(|line| line.contains("ERROR") && line.contains(cause)),
+        errors.any(|line| line.contains(cause) && line.contains("repository=nrese")),
         "{status}: {body}\n{logged}"
     );
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
@@ -1360,6 +1359,89 @@ async fn an_import_the_server_cannot_finish_logs_its_cause() {
         "{body}"
     );
     assert!(!body.contains(cause), "{body}");
+}
+
+/// Spec (docs/ops/http-api.md, status 500): the server's log has the error. An update whose
+/// commit can't be made durable, then a Graph Store write the store refuses because of it: the
+/// log names each cause once, and the answers give only the advice.
+#[test]
+fn a_write_that_fails_in_its_commit_logs_its_cause() {
+    use std::io::{Read, Seek};
+
+    let dir = tempfile::tempdir().unwrap();
+    // A store found in place, not made: its first commit syncs the log's directory.
+    drop(StoreService::new(StoreConfig::on_disk(dir.path())).unwrap());
+    let mut log = tempfile::tempfile().unwrap();
+    let subscriber = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.try_clone().unwrap())
+            .finish(),
+    );
+    let logging = tracing::dispatcher::set_default(&subscriber);
+    let wal = dir.path().join("wal");
+    // The threads that run the writes log to the same file, and can't sync that directory.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            std::mem::forget(tracing::dispatcher::set_default(&subscriber));
+            nrese_engine::fault_points::fail_dir_sync_of(Some((
+                wal.as_path(),
+                std::io::ErrorKind::Other,
+            )));
+        })
+        .build()
+        .unwrap();
+    let answers = runtime.block_on(async {
+        let app = test_app_with_store_config(
+            StoreConfig::on_disk(dir.path()),
+            PolicyConfig::default(),
+            ReasonerConfig::for_mode(nrese_reasoner::ReasoningMode::Disabled),
+        )
+        .unwrap();
+        let update = send(
+            &app,
+            Method::POST,
+            "/dataset/update",
+            Some("application/sparql-update"),
+            "INSERT DATA { <urn:ex:s> <urn:ex:p> <urn:ex:o> }",
+        )
+        .await;
+        let graph = send(
+            &app,
+            Method::PUT,
+            "/dataset/data?graph=urn:ex:g",
+            Some("application/n-triples"),
+            "<urn:ex:s> <urn:ex:p> <urn:ex:o> .",
+        )
+        .await;
+        [update, graph]
+    });
+    drop(runtime);
+    drop(logging);
+    log.rewind().unwrap();
+    let mut logged = String::new();
+    log.read_to_string(&mut logged).unwrap();
+
+    let causes = [
+        "failed (a fault point's)",
+        "the write-ahead log failed earlier",
+    ];
+    let named = causes.map(|cause| {
+        let errors = logged.lines().filter(|line| line.contains("ERROR"));
+        errors.filter(|line| line.contains(cause)).count()
+    });
+    assert_eq!(named, [1, 1], "{answers:?}\n{logged}");
+    for ((status, body), cause) in answers.iter().zip(causes) {
+        assert_eq!(*status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let problem: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            problem["detail"],
+            "whether it was applied is unknown: read the data before sending it again",
+            "{body}"
+        );
+        assert!(!body.contains(cause), "{body}");
+    }
 }
 
 /// An import job that published nothing, whose quarantine file was placed but couldn't be
