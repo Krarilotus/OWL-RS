@@ -925,7 +925,8 @@ impl Inner {
         // that, in the layout the stack will have (no holder of the compaction slot runs
         // parallel work; only commits, under the writer slot, change the layout).
         let latest = shared.versions.load();
-        let watched_graph = if changes_asserted {
+        // The watched graph is a named one.
+        let watched_graph = if record.names_a_graph() {
             shared.watched_id()
         } else {
             None

@@ -206,7 +206,7 @@ impl UpdateContext<'_> {
             cancellation: Some(self.cancellation.clone()),
             memory: self.memory.clone(),
             pattern_text: Some(self.pattern_text),
-            ..Default::default()
+            workers: Default::default(),
         }
     }
 

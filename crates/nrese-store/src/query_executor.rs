@@ -1013,7 +1013,7 @@ fn query_options(
             cancellation: Some(cancellation.clone()),
             memory: memory.clone(),
             pattern_text: Some(store.pattern_text),
-            ..Default::default()
+            workers: Default::default(),
         },
         read_model: prepared.read_model,
         as_written: prepared.as_written,
