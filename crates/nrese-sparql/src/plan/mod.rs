@@ -214,7 +214,9 @@ impl Plan {
     }
 
     /// [`Self::into_pattern`]; `split`: a join's scans may be split where paths link them
-    /// ([`parts`]), not inside a `GRAPH ?var`, where every scan shares the graph.
+    /// ([`parts`]), not inside a `GRAPH ?var`, where every scan shares the graph, nor in the
+    /// block of a `SERVICE`: the endpoint plans it, and a blank node label the split parted
+    /// would stand in two groups of the text sent, which SPARQL doesn't allow.
     fn lowered(self, split: bool) -> GraphPattern {
         #[cfg(test)]
         LOWERED_NODES.with(|count| count.set(count.get() + 1));
@@ -345,7 +347,7 @@ impl Plan {
                 silent,
             } => GraphPattern::Service {
                 name,
-                inner: lower(input),
+                inner: Box::new(input.lowered(false)),
                 silent,
             },
         }
