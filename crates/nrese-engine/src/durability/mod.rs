@@ -102,7 +102,7 @@ impl WalDamage {
 /// The format an open writes a store's log and checkpoints in from then on. The raised one says
 /// that the store holds no language string without a language that could be made a plain one
 /// ([`crate::Snapshot::untagged_language_strings`]), and that its ways of writing have refused
-/// them since; versions before 1.5.2 can't open it. The newest log file kept says whether a store
+/// them since; versions up to 1.5.2 can't open it. The newest log file kept says whether a store
 /// is raised, else its checkpoint.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StoreFormat {
@@ -819,7 +819,7 @@ impl Durable {
         wal.bytes_since_checkpoint = replayed_bytes;
         if raise && raised == Some(false) {
             tracing::warn!(
-                "The store in {} is now in the format of v1.5.2. Earlier versions can't open it. The way back is a copy of its directory or a backup from before.",
+                "The store in {} is now in a new format. Versions up to 1.5.2 can't open it. The way back is a copy of its directory or a backup from before.",
                 root.display()
             );
         }
