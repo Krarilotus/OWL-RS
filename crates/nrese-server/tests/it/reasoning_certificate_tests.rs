@@ -83,22 +83,6 @@ fn with_ontology(dir: &Path, mode: ReasoningMode, ontology: &Path) -> TestResult
     state_with(mode, config)
 }
 
-/// What the server's start does before it serves: the inferences brought up to date with
-/// the configured reasoning, or cleared without reasoning.
-fn start(state: &AppState) -> TestResult<()> {
-    let store = state.store();
-    match state.pipeline().reasoner().config().materialised_program() {
-        Some(program) if store.reasoning_is_current(program.clone()) => {}
-        Some(program) => {
-            store.rematerialise(program)?;
-        }
-        None => {
-            store.clear_inferred()?;
-        }
-    }
-    Ok(())
-}
-
 fn certified(state: &AppState) -> bool {
     let program = state.pipeline().reasoner().config().materialised_program();
     program.is_some_and(|program| state.store().reasoning_is_current(program))
@@ -171,7 +155,6 @@ fn assert_none(wrong: &[String]) {
 /// A certified store in `dir` holding `ex:C rdfs:subClassOf ex:D`.
 async fn certified_subclass(dir: &Path, mode: ReasoningMode) -> TestResult<()> {
     let state = state(dir, mode)?;
-    start(&state)?;
     update(&state, "ex:C rdfs:subClassOf ex:D .").await?;
     assert!(
         certified(&state),
@@ -214,7 +197,6 @@ async fn cut_cell(
     certified_subclass(dir, mode).await?;
     let before_cut = {
         let state = state(dir, ReasoningMode::Disabled)?;
-        start(&state)?;
         update(&state, "ex:y a ex:C .").await?;
         let at = state.store().current_revision();
         update(&state, "ex:y a ex:D .").await?;
@@ -225,13 +207,12 @@ async fn cut_cell(
         let store = StoreService::new(StoreConfig::on_disk(dir))?;
         let at = store.current_revision();
         let state = state_over(mode, store)?;
-        start(&state)?;
         assert_eq!(
             state.store().current_revision(),
             at,
-            "{cell}: the start published"
+            "{cell}: the open published"
         );
-        assert!(certified(&state), "{cell}: the start certified");
+        assert!(certified(&state), "{cell}: the open certified");
     }
     let segment = newest_segment(dir)?;
     let mut bytes = std::fs::read(&segment)?;
@@ -269,7 +250,6 @@ async fn cut_cell(
         "{cell}: recovery cut one record"
     );
     let state = state_over(mode, store)?;
-    start(&state)?;
     wrong_about(cell, "y", &state).await
 }
 
@@ -329,7 +309,6 @@ async fn a_preload_committed_in_a_failed_open_leaves_no_certificate() -> TestRes
         );
         std::fs::remove_file(&namespaces)?;
         let state = with_ontology(&dir, mode, &file)?;
-        start(&state)?;
         wrong.extend(wrong_about(mode.as_str(), "x", &state).await?);
     }
     assert_none(&wrong);
@@ -353,7 +332,6 @@ async fn a_preload_whose_certificate_removal_failed_leaves_no_certificate() -> T
         std::fs::create_dir(&dir)?;
         {
             let state = state(&dir, mode)?;
-            start(&state)?;
             update(&state, "ex:x a ex:C .").await?;
             assert!(
                 certified(&state),
@@ -372,7 +350,6 @@ async fn a_preload_whose_certificate_removal_failed_leaves_no_certificate() -> T
         );
         assert!(opened.is_err(), "{}: the open fails", mode.as_str());
         let state = with_ontology(&dir, mode, &file)?;
-        start(&state)?;
         wrong.extend(wrong_about(mode.as_str(), "x", &state).await?);
     }
     assert_none(&wrong);
@@ -400,7 +377,6 @@ async fn a_restore_beside_a_leftover_certificate_refuses_and_says_what_to_do() -
         certified_subclass(&other, mode).await?;
         {
             let state = state(&other, ReasoningMode::Disabled)?;
-            start(&state)?;
             update(&state, "ex:x a ex:C .").await?;
             state.store().backup_image(&backup)?;
         }
@@ -430,7 +406,6 @@ async fn a_restore_beside_a_leftover_certificate_refuses_and_says_what_to_do() -
                     "{cell}: restored beside a leftover reasoning.state"
                 ));
                 let state = state(&target, mode)?;
-                start(&state)?;
                 wrong.extend(wrong_about(cell, "x", &state).await?);
             }
         }
@@ -482,8 +457,8 @@ fn rewriting(dir: &Path) -> TestResult<AppState> {
     state_with(ReasoningMode::Owl2Rl, config)
 }
 
-/// A server restarted over a store its certificate keeps current skips the rebuild ([`start`]) and
-/// says of its reads of literals what it said before: `complete`, since the store records that
+/// A server restarted over a store its certificate keeps current skips the rebuild and says
+/// of its reads of literals what it said before: `complete`, since the store records that
 /// the rules equated no two literals. Once a commit equates two, they are told `sound-only`,
 /// with the reason, after a restart too.
 #[tokio::test(flavor = "multi_thread")]
@@ -491,7 +466,6 @@ async fn a_restarted_server_keeps_its_word_on_reads_of_literals() -> TestResult<
     let temp = tempfile::tempdir()?;
     {
         let state = rewriting(temp.path())?;
-        start(&state)?;
         update(&state, "ex:t ex:q 1 .").await?;
         let (word, reasons) = literal_read(&state).await?;
         assert_eq!(
@@ -500,7 +474,6 @@ async fn a_restarted_server_keeps_its_word_on_reads_of_literals() -> TestResult<
         );
     }
     let state = rewriting(temp.path())?;
-    start(&state)?;
     assert!(
         state.store().last_materialisation().is_none(),
         "the restart rebuilt the inferences"
@@ -512,7 +485,6 @@ async fn a_restarted_server_keeps_its_word_on_reads_of_literals() -> TestResult<
     update(&state, &format!("{functional} ex:s ex:p 1 , {decimal} .")).await?;
     drop(state);
     let state = rewriting(temp.path())?;
-    start(&state)?;
     let (word, reasons) = literal_read(&state).await?;
     assert_eq!(
         word, "sound-only",

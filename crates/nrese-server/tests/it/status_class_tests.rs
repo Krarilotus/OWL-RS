@@ -418,26 +418,8 @@ fn reason(state: &AppState) -> TestResult<()> {
     Ok(())
 }
 
-/// What the server's start does before it serves (not on a replica): the inferences brought
-/// up to date with the configured reasoning.
-fn start(state: &AppState) -> TestResult<()> {
-    let store = state.store();
-    match state.pipeline().reasoner().config().materialised_program() {
-        Some(program) if store.reasoning_is_current(program.clone()) => {}
-        Some(program) => {
-            store.rematerialise(program)?;
-        }
-        None => {
-            store.clear_inferred()?;
-        }
-    }
-    Ok(())
-}
-
 fn reopened(column: &Column, dir: &Path) -> TestResult<AppState> {
-    let state = column.state(dir, column.mode, None)?;
-    start(&state)?;
-    Ok(state)
+    column.state(dir, column.mode, None)
 }
 
 async fn catch_up(primary: &str, replica: &AppState) -> TestResult<()> {
@@ -564,10 +546,9 @@ async fn reach(way: &str, column: &Column, keep: &mut Keep) -> TestResult<AppSta
                 (state, served, primary_state.store().current_revision())
             };
             served.end().await;
-            // The primary restarts under the column's rules: its start reasons again, and
+            // The primary restarts under the column's rules: its open reasons again, and
             // the replica asks for its log ([`START_AGAIN`], [`FOLLOWED`]).
             let primary_state = column.state(&dir, column.mode, Some(primary()))?;
-            start(&primary_state)?;
             keep.restarted = Some((before, primary_state.store().current_revision()));
             let served = Served::start(&primary_state).await?;
             catch_up(&served.base, &state).await?;
@@ -1185,13 +1166,10 @@ async fn certificate_cell(
                 &ontology,
                 "@prefix ex: <http://example.com/> .\nex:x a ex:C .\n",
             )?;
-            let state = column.state_with(&dir, column.mode, Some(primary()), Some(&ontology))?;
-            start(&state)?;
-            state
+            column.state_with(&dir, column.mode, Some(primary()), Some(&ontology))?
         }
         "reasoning off" => {
             let state = column.state(&dir, ReasoningMode::Disabled, Some(primary()))?;
-            start(&state)?;
             update(&state, "ex:x a ex:C .").await?;
             state
         }
