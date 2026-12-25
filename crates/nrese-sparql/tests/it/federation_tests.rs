@@ -203,6 +203,52 @@ fn service_answers_equal_the_same_data_read_locally() {
     }
 }
 
+/// Spec: SPARQL 1.1 Federated Query §2: the endpoint evaluates the block, so its rows are the
+/// ones the endpoint's data gives. Here the block's two triples share no variable, only a path
+/// links them (`a/:partOf*`, then a pattern on the path's end).
+#[test]
+fn a_service_block_with_a_pattern_after_a_path_gives_its_rows() {
+    let quad = |s: &str, p: NamedNode, o: Term| Quad::new(ex(s), p, o, GraphName::DefaultGraph);
+    let a = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let label = |l: &str| Term::from(Literal::new_simple_literal(l));
+    let options = QueryOptions {
+        services: Some(Services(Arc::new(Endpoint {
+            engine: engine(&[
+                quad("rex", a.clone(), ex("Dog").into()),
+                quad("tom", a, ex("Cat").into()),
+                quad("Dog", ex("partOf"), ex("Mammal").into()),
+                quad("Cat", ex("partOf"), ex("Mammal").into()),
+                quad("Dog", ex("label"), label("dog")),
+                quad("Cat", ex("label"), label("cat")),
+                quad("Mammal", ex("label"), label("mammal")),
+            ]),
+            queries: Mutex::default(),
+            fail: false,
+        }))),
+        ..QueryOptions::default()
+    };
+    let local = engine(&[
+        quad("rex", ex("owner"), ex("ann").into()),
+        quad("tom", ex("owner"), ex("bob").into()),
+    ]);
+    let expected = Ok(vec![
+        format!("<{EX}rex> \"dog\""),
+        format!("<{EX}rex> \"mammal\""),
+        format!("<{EX}tom> \"cat\""),
+        format!("<{EX}tom> \"mammal\""),
+    ]);
+    for beside in [String::new(), format!("?x <{EX}owner> ?o .")] {
+        let answers = ["", "SILENT"].map(|silent| {
+            let query = format!(
+                "SELECT ?x ?l WHERE {{ {beside} SERVICE {silent} <{REMOTE}> \
+                 {{ ?x a/<{EX}partOf>* ?c . ?c <{EX}label> ?l }} }}"
+            );
+            rows(&local, &query, &options)
+        });
+        assert_eq!(answers, [expected.clone(), expected.clone()], "{beside}");
+    }
+}
+
 #[test]
 fn silent_services_fail_into_one_empty_solution() {
     let (local, remote) = data();
