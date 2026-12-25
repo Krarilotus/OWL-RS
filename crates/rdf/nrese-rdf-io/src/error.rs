@@ -100,7 +100,7 @@ impl RdfSyntaxError {
     }
 
     /// The error with its location's offset only: no line or column it doesn't know.
-    pub(crate) fn without_lines(mut self) -> Self {
+    pub fn without_lines(mut self) -> Self {
         self.0.lines = false;
         self
     }

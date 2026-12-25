@@ -107,9 +107,8 @@ struct Skipping<'c, 'q> {
 }
 
 impl Skipping<'_, '_> {
-    /// This for a parser that reads `file` and hasn't begun.
-    fn reading(self, file: Option<&File>) -> Self {
-        let version = file.and_then(|file| FileVersion::of(file.metadata()));
+    /// This for a parser that reads `version` and hasn't begun.
+    fn reading(self, version: Option<FileVersion>) -> Self {
         Self { version, ..self }
     }
 
@@ -457,8 +456,17 @@ impl<'a> Source<'a> {
                     .map(|(i, chunk)| {
                         let chunk_number = first + i as u32;
                         let file = chunk.reader().map(|part| part.get_ref().get_ref());
-                        let skipping = skipping.map(|skipping| skipping.reading(file));
-                        feed(load, chunk_number, chunk, blank_nodes, skipping)
+                        let version = file.and_then(|file| FileVersion::of(file.metadata()));
+                        let skipping = skipping.map(|skipping| skipping.reading(version));
+                        let fed = feed(load, chunk_number, chunk, blank_nodes, skipping);
+                        fed.map_err(|error| match error {
+                            StoreError::RdfParse(RdfParseError::Syntax(error)) => {
+                                let read = (self.format, self.path);
+                                let unplaced = FileVersion::unplaced(version, read, &error);
+                                RdfParseError::Syntax(unplaced.unwrap_or(error)).into()
+                            }
+                            other => other,
+                        })
                     })
                     .sum()
             }
@@ -471,7 +479,8 @@ impl<'a> Source<'a> {
                     false => parser.with_default_graph(graph.clone()),
                 };
                 let file = File::open(self.path)?;
-                let skipping = skipping.map(|skipping| skipping.reading(Some(&file)));
+                let version = FileVersion::of(file.metadata());
+                let skipping = skipping.map(|skipping| skipping.reading(version));
                 let quads = set(parser).for_reader(BufReader::new(file));
                 // Parse here, intern on the pool; one chunk, its batches in order.
                 let chunk = *next_chunk;

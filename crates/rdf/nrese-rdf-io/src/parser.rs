@@ -299,8 +299,7 @@ impl RdfParser {
             .map(|w| {
                 let (start, end) = (w[0] as usize, w[1] as usize);
                 self.clone().parser(
-                    Lines::from_slice(&bytes[start..end], w[0])
-                        .after(Before::Bytes(&bytes[..start])),
+                    Lines::from_slice(&bytes[start..end], w[0]).after(Before::Bytes(bytes, start)),
                 )
             })
             .collect())

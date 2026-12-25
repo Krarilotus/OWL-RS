@@ -7,6 +7,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::SystemTime;
 
+use nrese_rdf_io::{RdfFormat, RdfSyntaxError};
+
 /// What tells a file from another, and from itself once it is written again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileVersion {
@@ -32,6 +34,18 @@ impl FileVersion {
     /// Whether `path` leads to this one.
     pub(super) fn at(self, path: &Path) -> bool {
         Self::of(fs::metadata(path)) == Some(self)
+    }
+
+    /// `error` without its line, if that may have been counted in another file than `version`, the
+    /// one read: in N-Triples and N-Quads the lines before a part are counted through `path`.
+    pub(crate) fn unplaced(
+        version: Option<Self>,
+        (format, path): (RdfFormat, &Path),
+        error: &RdfSyntaxError,
+    ) -> Option<RdfSyntaxError> {
+        let counted = matches!(format, RdfFormat::NTriples | RdfFormat::NQuads);
+        let elsewhere = || !version.is_some_and(|version| version.at(path));
+        (counted && error.knows_lines() && elsewhere()).then(|| error.clone().without_lines())
     }
 
     /// The file at `path`, if it is this one. Asked before it is opened too: a pipe would wait.

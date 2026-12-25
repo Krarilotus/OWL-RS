@@ -29,38 +29,72 @@ enum Source<'a, R> {
 pub(crate) enum Before<'a> {
     /// A whole document, or a chunk whose first line is known.
     Lines(u64),
-    /// The document's bytes before the chunk.
-    Bytes(&'a [u8]),
+    /// The document's bytes, and where the chunk begins in them.
+    Bytes(&'a [u8], usize),
     /// The file's first `.1` bytes.
     File(PathBuf, u64),
 }
 
 impl Before<'_> {
-    /// The number of lines before the chunk: its line ends, `\n` or `\r` each, as
-    /// [`Lines::next`] counts them (a chunk starts after one).
+    /// The number of lines before the chunk: the line ends there, as [`Lines::next`] counts them
+    /// (a chunk starts after one, or between its `\r` and `\n`).
     fn count(&self) -> io::Result<u64> {
-        match self {
-            Before::Lines(n) => Ok(*n),
-            Before::Bytes(bytes) => Ok(memchr2_iter(b'\n', b'\r', bytes).count() as u64),
-            Before::File(_, 0) => Ok(0),
+        let (lines, last, next) = match self {
+            Before::Lines(n) => return Ok(*n),
+            Before::File(_, 0) => return Ok(0),
+            Before::Bytes(bytes, start) => {
+                let (before, chunk) = bytes.split_at(*start);
+                let last = before.last().copied().unwrap_or_default();
+                (line_ends(before, 0), last, chunk.first().copied())
+            }
             Before::File(path, length) => {
+                // Asked before it is opened: a pipe in its place would wait.
+                if !std::fs::metadata(path)?.is_file() {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
                 let mut file = File::open(path)?.take(*length);
-                let mut buffer = vec![0_u8; 1 << 20];
-                let mut lines = 0;
+                let mut buffer = vec![0_u8; COUNTED];
+                let (mut lines, mut last) = (0, 0);
                 loop {
                     match file.read(&mut buffer) {
-                        Ok(0) => return Ok(lines),
-                        Ok(n) => lines += memchr2_iter(b'\n', b'\r', &buffer[..n]).count() as u64,
+                        Ok(0) => break,
+                        Ok(n) => {
+                            lines += line_ends(&buffer[..n], last);
+                            last = buffer[n - 1];
+                        }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                         Err(error) => return Err(error),
                     }
                 }
+                let next = file.into_inner().read(&mut buffer[..1])?;
+                (lines, last, (next == 1).then_some(buffer[0]))
             }
-        }
+        };
+        // A chunk that begins between the two returns the `\n` as an empty line, and counts it.
+        Ok(lines - u64::from((last, next) == (b'\r', Some(b'\n'))))
     }
 }
 
-/// Lines of a document (ending at `\n` or `\r`, as N-Triples' `EOL` allows). A line is
+/// What is read of a file at a time to count its lines.
+const COUNTED: usize = 1 << 20;
+
+/// The line ends in `text`, which follows the byte `before`: each `\n` and each `\r`, but one
+/// for the two of `\r\n`.
+fn line_ends(text: &[u8], before: u8) -> u64 {
+    let after_return = |i: usize| i.checked_sub(1).map_or(before, |i| text[i]) == b'\r';
+    memchr2_iter(b'\n', b'\r', text)
+        .filter(|&i| text[i] == b'\r' || !after_return(i))
+        .count() as u64
+}
+
+/// Whether the byte `at` is the `\n` of a `\r\n`, whose `\r` ended the line before. Only an
+/// empty line has to ask.
+#[cold]
+fn follows_return(text: &[u8], at: usize) -> bool {
+    at > 0 && text[at - 1..=at] == *b"\r\n"
+}
+
+/// Lines of a document (ending at `\n`, `\r` or `\r\n`, as N-Triples' `EOL` allows). A line is
 /// returned as a range, to borrow with [`Lines::slice`] until the next call: callers can
 /// skip lines without holding a borrow. The reader's buffer grows for a line longer than it.
 pub(crate) struct Lines<'a, R> {
@@ -191,13 +225,19 @@ impl<R: Read> Lines<'_, R> {
     pub(crate) fn next(&mut self) -> io::Result<Option<Range<usize>>> {
         let (from, length, consumed) = match &mut self.source {
             Source::Slice(bytes) => {
-                let rest = &bytes[self.position..];
-                if rest.is_empty() {
-                    return Ok(None);
-                }
-                let (length, consumed) = match memchr2(b'\n', b'\r', rest) {
-                    Some(i) => (i, i + 1),
-                    None => (rest.len(), rest.len()),
+                let (length, consumed) = loop {
+                    let rest = &bytes[self.position..];
+                    if rest.is_empty() {
+                        return Ok(None);
+                    }
+                    match memchr2(b'\n', b'\r', rest) {
+                        Some(0) if follows_return(bytes, self.position) => {
+                            self.position += 1;
+                            self.offset += 1;
+                        }
+                        Some(i) => break (i, i + 1),
+                        None => break (rest.len(), rest.len()),
+                    }
                 };
                 let from = self.position;
                 self.position += consumed;
@@ -211,8 +251,14 @@ impl<R: Read> Lines<'_, R> {
                 eof,
             } => {
                 let found = loop {
-                    if let Some(i) = memchr2(b'\n', b'\r', &buffer[*start..*end]) {
-                        break (*start, i, i + 1);
+                    match memchr2(b'\n', b'\r', &buffer[*start..*end]) {
+                        Some(0) if follows_return(buffer, *start) => {
+                            *start += 1;
+                            self.offset += 1;
+                            continue;
+                        }
+                        Some(i) => break (*start, i, i + 1),
+                        None => {}
                     }
                     if *eof {
                         if start == end {
@@ -220,11 +266,11 @@ impl<R: Read> Lines<'_, R> {
                         }
                         break (*start, *end - *start, *end - *start);
                     }
-                    // Keep the partial line, and make room for more.
-                    if *start > 0 {
-                        buffer.copy_within(*start..*end, 0);
-                        *end -= *start;
-                        *start = 0;
+                    // Keep the partial line and the byte before it, and make room for more.
+                    if *start > 1 {
+                        buffer.copy_within(*start - 1..*end, 0);
+                        *end -= *start - 1;
+                        *start = 1;
                     }
                     if *end == buffer.len() {
                         buffer.resize(buffer.len() * 2, 0);
@@ -263,9 +309,50 @@ mod tests {
     #[test]
     fn lines_end_at_either_terminator() {
         let text = b"a\nbb\r\nccc\rd";
-        let expected = ["a", "bb", "", "ccc", "d"];
+        let expected = ["a", "bb", "ccc", "d"];
         assert_eq!(all(Lines::from_slice(text, 0)), expected);
         assert_eq!(all(Lines::from_reader(&text[..], 0)), expected);
+    }
+
+    /// `\r\n` is one line end where a buffer ends between the two, or a chunk begins there.
+    #[test]
+    fn a_line_end_in_two_pieces_is_one() {
+        /// The number, from 0, of the document's line `b`.
+        fn line<R: Read>(mut lines: Lines<'_, R>) -> u64 {
+            while let Some(range) = lines.next().unwrap() {
+                if lines.slice(range) == b"b" {
+                    return lines.lines_before().unwrap() + lines.position().0;
+                }
+            }
+            panic!("no line b")
+        }
+        let path =
+            std::env::temp_dir().join(format!("nrese-rdf-io-ends-in-{}.nt", std::process::id()));
+        let mut wrong = Vec::new();
+        for piece in [INITIAL_BUFFER, COUNTED] {
+            for length in piece - 3..=piece + 1 {
+                // Four line ends: `\r\n` twice, `\r`, and `\r\n` again.
+                let text = [&vec![b'x'; length][..], b"\r\n\r\n\r\r\nb\n"].concat();
+                std::fs::write(&path, &text).unwrap();
+                let mut told = vec![
+                    line(Lines::from_slice(&text, 0)),
+                    line(Lines::from_reader(&text[..], 0)),
+                ];
+                for start in length + 1..=length + 7 {
+                    let chunk = || Lines::from_reader(&text[start..], start as u64);
+                    told.push(line(chunk().after(Before::Bytes(&text, start))));
+                    told.push(line(
+                        chunk().after(Before::File(path.clone(), start as u64)),
+                    ));
+                }
+                if told.iter().any(|&line| line != 4) {
+                    wrong.push((length, told));
+                }
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!(line(Lines::from_reader(Trickle(b"a\r\n\r\rb\r\n"), 0)), 3);
     }
 
     #[test]
@@ -304,6 +391,25 @@ mod tests {
         lines.next().unwrap();
         lines.next().unwrap();
         assert_eq!(lines.position(), (1, 104));
+    }
+
+    /// The lines before a chunk are counted in a plain file only: opening a pipe that came to
+    /// its place would wait for somebody to write into it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_the_files_place_isnt_waited_for() {
+        let path = std::env::temp_dir().join(format!("nrese-rdf-io-pipe-{}", std::process::id()));
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success(), "setup: a pipe");
+        let (tell, told) = std::sync::mpsc::channel();
+        let pipe = path.clone();
+        std::thread::spawn(move || {
+            let lines = Lines::from_reader(io::empty(), 6).after(Before::File(pipe, 6));
+            tell.send(lines.lines_before().is_err())
+        });
+        let refused = told.recv_timeout(std::time::Duration::from_secs(10));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(refused, Ok(true), "it waited, or counted lines in a pipe");
     }
 
     /// A chunk counts the document's lines before it once, at its first error, not again at
