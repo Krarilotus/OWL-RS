@@ -16,8 +16,10 @@
 //!   decides that before the query starts.
 //!
 //! An `EXISTS` nested in an expression (`FILTER(?x || EXISTS {…})`, `BIND(EXISTS {…} AS
-//! ?b)`, an OPTIONAL's condition) becomes a boolean column that the expression reads in
-//! its place ([`Context::with_exists`]).
+//! ?b)`, an OPTIONAL's condition, an ORDER BY key) becomes a boolean column that the
+//! expression reads in its place ([`Context::with_exists`]). One in an aggregate's argument
+//! is refused as unsupported, as is one in an ORDER BY key whose pattern has a triple term
+//! with variables.
 
 use std::collections::HashMap;
 
