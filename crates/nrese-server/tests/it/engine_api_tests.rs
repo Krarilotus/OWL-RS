@@ -1316,6 +1316,52 @@ async fn kept_quarantine_without_publication_says_when_to_send_again() {
     );
 }
 
+/// Spec (docs/ops/http-api.md, status 500): the server's log has the error. An upload whose
+/// unreadable line can't be recorded, a file standing where the quarantine's directory
+/// belongs: the log names that cause, and the answer gives only the advice.
+#[tokio::test]
+async fn an_import_the_server_cannot_finish_logs_its_cause() {
+    use std::io::{Read, Seek};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = import_on_disk(dir.path(), |_| {});
+    std::fs::write(dir.path().join("quarantine"), "").unwrap();
+    let mut log = tempfile::tempfile().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(log.try_clone().unwrap())
+        .finish();
+    let logging = tracing::subscriber::set_default(subscriber);
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/repositories/nrese/import",
+        Some("application/n-triples"),
+        MIXED_UPLOAD,
+    )
+    .await;
+    drop(logging);
+    log.rewind().unwrap();
+    let mut logged = String::new();
+    log.read_to_string(&mut logged).unwrap();
+
+    let cause = "quarantine is not a directory";
+    assert!(
+        logged
+            .lines()
+            .any(|line| line.contains("ERROR") && line.contains(cause)),
+        "{status}: {body}\n{logged}"
+    );
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let problem: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        problem["detail"],
+        "whether it was applied is unknown: read the data before sending it again",
+        "{body}"
+    );
+    assert!(!body.contains(cause), "{body}");
+}
+
 /// An import job that published nothing, whose quarantine file was placed but couldn't be
 /// made durable or taken back: failed, saying when sending (an upload) or loading (the
 /// import directory's files) it again is safe, and to check again after a restart.
