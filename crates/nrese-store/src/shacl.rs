@@ -801,7 +801,8 @@ pub struct ShaclGateState {
 /// The result of compiling the watched graph, without the compiled shapes.
 pub(crate) struct ShapesCounted(pub(crate) Result<(usize, bool), Box<str>>);
 
-/// A display bound for the info response and its startup log. Validation reports all errors.
+/// A display bound for the info response and its startup log, and for each problem in a refused
+/// write's log line. Validation reports all errors.
 pub(crate) const SHAPES_DIAGNOSTIC_BYTES: usize = 512;
 const SHAPES_DONT_COMPILE: &str = "the stored shapes don't compile";
 
