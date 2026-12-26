@@ -37,6 +37,7 @@ use nrese_sparql_syntax::algebra::{
     AggregateExpression, AggregateFunction, Expression, GraphPattern, OrderExpression,
     PropertyPathExpression, QueryDataset,
 };
+use nrese_sparql_syntax::internal::is_variable;
 use nrese_sparql_syntax::term::{
     GraphNamePattern, GroundQuadPattern, GroundTermPattern, NamedNodePattern,
     QuadPattern as PatternQuad, TermPattern, TriplePattern,
@@ -974,10 +975,14 @@ impl<'d> Context<'d> {
         match aggregate {
             AggregateExpression::CountSolutions { distinct } => {
                 if *distinct {
-                    let mut seen: Vec<&Solution> = Vec::new();
+                    // A solution is the query's variables (§18.5): not a blank node's, nor
+                    // the inner node of a path.
+                    let own = |v: &Variable| !v.as_str().starts_with(BLANK) && !is_variable(v);
+                    let mut seen: Vec<HashMap<&Variable, &Term>> = Vec::new();
                     for m in members {
-                        if !seen.contains(&m) {
-                            seen.push(m);
+                        let solution = m.iter().filter(|(v, _)| own(v)).collect();
+                        if !seen.contains(&solution) {
+                            seen.push(solution);
                         }
                     }
                     Ok(integer(seen.len()))

@@ -1,6 +1,7 @@
 # Sides measured at a reviewed commit on top of them (benches/PROTOCOL.md §5, "No thread started in
 # a timed window"): the side's revision → its measurement commit, which changes nothing but its perf
-# lab (crates/nrese-store/examples/) and has the revision as its only parent. release-gate.sh build
+# lab (crates/nrese-store/examples/) and its two DL tools (crates/nrese-dl/examples/tableau_consistency.rs
+# and context_classify.rs), and has the revision as its only parent. release-gate.sh build
 # builds and times that commit for the side and refuses any other (release_gate.py measured_at); the
 # jobs take it as an input (measurement_inputs). Each commit is pushed as its ref, named for the
 # side it carries and what it adds (main3sfirst: the open printed in microseconds and each query's

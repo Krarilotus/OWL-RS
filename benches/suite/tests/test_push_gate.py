@@ -147,7 +147,9 @@ class Repo(unittest.TestCase):
             FLEET_OWNER="t3:test", NRESE_GATE_START_S="0", NRESE_GATE_POLL_S="0")
         policy = self.root / "empty-policy"
         policy.mkdir()
-        (policy / "hosts.toml").write_text("[fleet]\ngate_unconfirmed = []\n", encoding="utf-8")
+        # A push is refused where the overlay names no private term or no mark (scripts/lib/private_terms.py).
+        (policy / "hosts.toml").write_text("[host.zzkeyzz]\n[fleet]\ngate_unconfirmed = []\n", encoding="utf-8")
+        (policy / "publish-deny-added.txt").write_text("ZKNONE\n", encoding="utf-8")
         self.env["NRESE_BENCH_PRIVATE"] = policy.as_posix()
         self.origin = self.root / "origin.git"
         self.git(self.root, "init", "-q", "--bare", str(self.origin))
@@ -279,6 +281,7 @@ class PushGate(Repo):
         """An overlay whose one private name is zznamezz."""
         overlay = self.root / "overlay"
         overlay.mkdir()
+        (overlay / "publish-deny-added.txt").write_text("ZKNONE\n", newline="\n")
         (overlay / "hosts.toml").write_text('[host.zzkeyzz]\nhostname = "zznamezz"\n[fleet]\ngate_unconfirmed = []\n',
                                             newline="\n")
         self.env["NRESE_BENCH_PRIVATE"] = overlay.as_posix()
@@ -889,7 +892,8 @@ esac
         # Which hosts' failures count alone, and where a gate runs again: the private overlay's.
         overlay = self.root / "overlay"
         overlay.mkdir()
-        (overlay / "hosts.toml").write_text(FLEET_LISTS, newline="\n")
+        (overlay / "publish-deny-added.txt").write_text("ZKNONE\n", newline="\n")
+        (overlay / "hosts.toml").write_text('[host.zzkeyzz]\n' + FLEET_LISTS, newline="\n")
         self.env["NRESE_BENCH_PRIVATE"] = overlay.as_posix()
 
     def reset(self):

@@ -1,6 +1,7 @@
 """The report of an instruction count (benches/count/README.md): a row for each case, whatever the job brought.
 
     python benches/count/report.py plan           RUN CASE CALLS, one process a line (job.sh)
+    python benches/count/report.py copies         what both counts set in GLIBC_TUNABLES (job.sh, night.py)
     fleet results JOB --json | python benches/count/report.py report JOB
 
 A case's work is the median of its runs at the larger number of calls less the median at the
@@ -20,13 +21,18 @@ from pathlib import Path
 CASES = {"commit": (30, 60), "request": (60, 120), "lookup": (2000, 4000), "lateral": (30, 60), "rebuild": (50, 100),
          "classify-horn": (0, 1), "classify-tableau": (0, 1)}
 RUNS = 5
+# Above a size that the machine sets, some 2 to 32 KiB, the C library copies and fills with an instruction that callgrind counts
+# once a byte, and below it by vectors, at about a tenth. A change that moved a block across that size showed as a gain or a
+# loss that no processor sees. With both thresholds above any block, all go by vectors.
+COPIES = "glibc.cpu.x86_rep_movsb_threshold=1073741824:glibc.cpu.x86_rep_stosb_threshold=1073741824"
 THRESHOLD = 0.0025
 # Both classifications search, and equal runs of them differ more: how far, over 15 runs, their rows say.
 SEARCH_THRESHOLD = 0.01
 SEARCH = {"classify-horn": "15 equal runs differed by up to 0.8 %", "classify-tableau": "15 equal runs differed by up to 1.3 %"}
 HEAD = """\
 **Instruction counts. This report decides nothing.** It can't see time, memory, input and output, or waiting; a quiet report is
-no "no loss". It counts instructions of seven store cases, each with a thread pool of one, and nothing outside them."""
+no "no loss". A copy of memory counts about a tenth of an instruction a byte, so a change that mostly copies more shows small.
+It counts instructions of seven store cases, each with a thread pool of one, and nothing outside them."""
 
 
 def plan() -> list[str]:
@@ -129,6 +135,8 @@ def report(job: str, given: object) -> str:
 def main(argv: list[str]) -> int:
     if argv == ["plan"]:
         print("\n".join(plan()))
+    elif argv == ["copies"]:
+        print(COPIES)
     elif len(argv) == 2 and argv[0] == "report":
         try:
             given = json.load(sys.stdin)

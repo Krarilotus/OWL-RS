@@ -15,7 +15,8 @@
 #                                  commit changes in the pushed range (every crate when the
 #                                  root manifest, lock file or toolchain changed:
 #                                  changed_crates, below), on the fleet only
-#                                  (scripts/lib/fleet-gate.sh). fmt; clippy on them; all their
+#                                  (scripts/lib/fleet-gate.sh). fmt; clippy on them; the
+#                                  whole workspace's docs, as quick's; all the crates'
 #                                  tests, the dependents' fast tests; random tests on fixed
 #                                  seeds; the lock check; each of them and their dependents
 #                                  compiled alone (crates_alone); nrese-exec's unsafe code under Miri
@@ -615,10 +616,11 @@ w3c_data() {
   fi
 }
 
-# A private bench host's names (the overlay NRESE_BENCH_PRIVATE names, benches/hosts.toml's header) are
-# refused where they would be published: by the commit tier for the staged change, and on the pusher's machine
-# for the commits a push publishes, before the fleet's tier, whose remembered pass knows neither the overlay
-# nor the messages (scripts/lib/private_terms.py). With no overlay there is nothing to check and nothing is read.
+# A private bench host's names (the overlay NRESE_BENCH_PRIVATE names, benches/hosts.toml's header) are refused where
+# they would be published, and so are new marks of internal records: by the commit tier for the staged change, and on
+# the submitting machine for the commits of a quick check and those a push publishes, before the fleet's tier, whose
+# remembered pass knows neither the overlay nor the messages (scripts/lib/private_terms.py). With no overlay there is
+# nothing to check and nothing is read.
 private_terms() {
   if [ -z "${NRESE_BENCH_PRIVATE:-}" ]; then
     echo "private terms: no overlay configured (NRESE_BENCH_PRIVATE), nothing to check"
@@ -927,6 +929,9 @@ if [ "$mode" = quick ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
   [ -n "$push_base" ] || { echo "no base for the branch: no origin/refactor/engine-v2 (fetch it)" >&2; exit 2; }
   git merge-base --is-ancestor refs/remotes/origin/refactor/engine-v2 "$push_commit" 2> /dev/null \
     || echo "=== quick: origin's refactor/engine-v2 isn't merged into $(git rev-parse --short "$push_commit"): not the check to file it with"
+  # What the landing would refuse to publish is told now, before a review and a job.
+  private_terms quick "$push_base" "$push_commit" \
+    "$([ "$push_commit" != "$(git rev-parse HEAD)" ] || git symbolic-ref -q HEAD)" || exit $?
   ratchet || exit $?
   # Its job runs the commit's own gate-job.sh: one from before its quick mode (its entries under the
   # cache's quick/, out of every older sweep) would run push's in its place, or have them swept.
@@ -1118,6 +1123,9 @@ case "$mode" in
       # dependent is compiling against the new API, and the dependents' tests are built and run,
       # which checks every target of theirs.
       step clippy lint "${changed[@]}"
+      # Quick's step on the landed tree: a package's own quick may be older than the step, and two packages can
+      # break a link together.
+      step docs "$guarded" doc --locked --workspace --no-deps
       w3c_data
       step test run_tests --empty none-there "${changed[@]}" "${dependents[@]}" -- "${dependents[@]}"
       step seeds run_seeds 3 "${changed[@]}"
@@ -1236,8 +1244,7 @@ case "$mode" in
     # - receipt: one outcome per test of the inventory, each step's selection whole: no test it
     #   selected without an outcome, none with two, none outside the inventory; a known open fault
     #   that fails counted and named apart, one that passes red.
-    # - docs: the workspace's, without a warning, as in quick: two packages that each pass there can break a
-    #   link together, which would stop the next one.
+    # - docs: the workspace's, without a warning, as in quick and push, which build none where no crate changed.
     # - crate scan and suite contracts: every contract of the suite, unselected (suite_contracts with no
     #   names). Push, quick and the Windows gate run only those a change reaches, so this is where every
     #   tree the nightly runs gets them whole (a tree it passed before is carried, as for its other
@@ -1278,6 +1285,7 @@ case "$mode" in
     # nightly submits it; its references run in Docker, which the gate's job never reaches): the store's
     # owl2-dl answers against HermiT and Openllet (benches/reasoning/dl/outside.sh, its planted faults
     # first) on generated OWL 2 DL, in two blocks, each run to its end; the last step judges both:
+    # - outside build: the test binary, as outside.sh builds it, so its own build finds nothing left to do.
     # - outside (fixed seeds): seeds 0..1999, the same every night.
     # - outside (fresh seeds): 1,000 more, from the commit and the day, clear of 0..4999.
     # - outside counts (scripts/lib/outside-counts.py): each block's cases compared and dropped by reason.
@@ -1288,12 +1296,14 @@ case "$mode" in
     #   counted: a key over a property that isn't simple (outside the references' OWL 2 DL), cases where
     #   the references split, on a row or a key control (neither is an oracle then), or give no answer,
     #   writes the store declines as undecided.
-    # Budget, each block its own end, their cleanup included, or it fails: the fixed block within 30
-    # minutes of the start, the fresh block within 45. Measured over the fourteen runs of 3 to 7 Dec 2026
-    # on its host: the fixed block, a cold release build included, 741 to 1,175 s, 1,345 s under a
-    # presence cap; the fresh block 215 to 528 s; both 995 to 1,542 s, about 1,765 s capped.
+    # Budget: the build, a cold one in release, 30 minutes in a step of its own, as a full host's slow build
+    # says nothing about the answers. From its end each block has its own, its cleanup included, or it fails:
+    # the fixed block within 30 minutes, the fresh one within 45. Measured over the fourteen runs of 23 to 26 Dec
+    # 2026 on its host: the build 371 to 979 s; the fixed block after it 502 to 864 s in the eleven that ended,
+    # while three were cut 783 to 869 s after a build of 14 to 16 minutes.
     out=${FLEET_OUT:-$(mktemp -d)}/outside
     mkdir -p "$out" || exit 2
+    step "outside build" timeout --kill-after=20 1800 cargo test --locked --release -p nrese-store --test it --no-run
     began=$SECONDS
     first=$(printf '%s %s' "$(git rev-parse HEAD)" "$(date -u +%F)" | sha256sum | cut -c1-6)
     first=$((5000 + 1000 * (16#$first % 1000000)))
