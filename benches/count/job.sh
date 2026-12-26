@@ -24,7 +24,7 @@ cmp -s "$out/tools-before.txt" "$out/tools-after.txt" || refuse "the sides' tool
 count() {
   local side=$1 log=$out/logs/$1-$2-$3-$4.log code=0 ir
   (cd "$work/bin" && grep " $side\$" "$out/sha256.txt" | sha256sum -c --quiet) || code=99
-  [ "$code" -ne 0 ] || env -i RAYON_NUM_THREADS=1 VALGRIND_LIB="$work/valgrind/usr/libexec/valgrind" \
+  [ "$code" -ne 0 ] || env -i RAYON_NUM_THREADS=1 GLIBC_TUNABLES="$copies" VALGRIND_LIB="$work/valgrind/usr/libexec/valgrind" \
     timeout -k 10 600 "$work/valgrind/usr/bin/valgrind" --tool=callgrind --callgrind-out-file=/dev/null \
     "$work/bin/$side" "$2" "$3" > "$log" 2>&1 || code=$?
   ir=$(sed -n 's/.*Collected : \([0-9]*\).*/\1/p' "$log" | head -1)
@@ -33,6 +33,7 @@ count() {
 }
 # Four at once, the job's cores: a count doesn't depend on what runs beside it.
 python3 benches/count/report.py plan > "$work/plan"
+copies=$(python3 benches/count/report.py copies)
 while read -r run case calls; do
   for side in before after; do
     while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait -n || true; done

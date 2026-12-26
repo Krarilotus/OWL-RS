@@ -37,7 +37,7 @@ BOUND = 0.005
 PLANTED, FOUND = 1.02, (0.015, 0.025)
 # How a counted process is started: in its side's directory, with relative arguments and a fixed environment, as the length of a
 # path moved the shortest rows by about 1 % from job to job. A table of another START, or of none, is no best for any row.
-START = "same"
+START = "same, copies by vectors"
 # The rows that stand first, and those of which nothing is known.
 MORE, UNKNOWN = ("more", "gain shrank", "no longer fits"), ("no count", "not comparable", "not compared", "unsteady")
 # Why an earlier table is left out after the tool has changed.
@@ -48,9 +48,8 @@ TIMED = "to be timed: it mispredicts more branches"
 BESIDE = ("bound", "case", "code", "compare", "crates", "route")
 HEAD = """\
 **One thread, in memory, small data, after warm-up, no HTTP.** And instructions alone: what threads share, trips to memory
-and waiting can cost far more time, so "no more" and "fewer" are not level or faster, and only a time clears a row. A large
-copy counts byte by byte, though it takes next to no time. Both sides run the perf lab, the runner and the build settings
-(`.cargo/config.toml`) of {tool}."""
+and waiting can cost far more time, so "no more" and "fewer" are not level or faster, and only a time clears a row. Both
+sides run the perf lab, the runner and the build settings (`.cargo/config.toml`) of {tool}."""
 
 
 def release() -> dict[str, str]:
@@ -190,7 +189,7 @@ def count(key: tuple, argv: list[str], flags: list[str], hashes: dict, work: Pat
     """One counted process, of the program whose hash is on record: its line of counts.tsv."""
     (side, *what), lab, code = key, argv[0] == "./lab", 99
     log, said, place = out / "logs" / f"{'-'.join(map(str, key))}.log", f"{'-'.join(map(str, what))}.json", work / side
-    env = {"RAYON_NUM_THREADS": "1", "VALGRIND_LIB": "../valgrind/usr/libexec/valgrind"}
+    env = {"RAYON_NUM_THREADS": "1", "GLIBC_TUNABLES": report.COPIES, "VALGRIND_LIB": "../valgrind/usr/libexec/valgrind"}
     if hashlib.sha256((place / argv[0]).read_bytes()).hexdigest() == hashes[f"lab-{side}" if lab else side]:
         code = run(["../valgrind/usr/bin/valgrind", "--tool=callgrind", "--callgrind-out-file=/dev/null", *flags, *argv, *(["--json", said] if lab else [])], log, env, place)
     if (place / said).exists():

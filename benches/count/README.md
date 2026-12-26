@@ -7,6 +7,9 @@ It counts the whole process with a thread pool of one: no thread's work is lost,
 effect with more threads doesn't show. Such a change needs a run with several threads that reaches the changed
 path, or a timed run.
 
+**Large copies go by vectors** in both counts (`COPIES` in `report.py`). By itself the C library copies a block above a
+size that the machine sets, some 2 to 32 KiB, with an instruction that callgrind counts once a byte, about ten times as much.
+
     export FLEET_OWNER=t3:<your own thread>
     bash benches/count/count.sh BEFORE AFTER     # the line's tip before and after; prints "no count yet"
     bash benches/count/count.sh report JOB       # once the job has ended, from AFTER's version of the tool
