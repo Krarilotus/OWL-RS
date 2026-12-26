@@ -1,0 +1,45 @@
+# What the release comparison knows (README.md): its limits, its questions, its controls and the list of entries.
+#
+# An entry is a difference that was looked at: `says`, the sentence a user reads; `ground`, an address at
+# https://www.w3.org/ or "PATH: words" that stand in that file of the last release; and one of
+#   cases = { "owl2-dl/grid/xsd:date/none#persons" = "sound-only, 1 rows 1a2b3c4d" }     each question's new answer
+#   input, word, number, checksum     a group: the same rows, one word for another (a lost row can't stand here)
+# all as the report prints them.
+
+[limit]
+unstable = 25 # questions the last release answers differently when asked twice
+
+# What is asked, so that a changed or lost question shows; `with_rows` is the least the last release answers with rows.
+[input]
+
+# Known differences, each of which the run has to find. `against`: the releases that show it. `planted`: what the
+# candidate is asked in place of `query`, so it shows against every release.
+[control.average-of-nothing]
+against = ["1.5.0"]
+wants = "OTHER"
+data = ":rex :age 5 . :tom :age 1 ."
+query = "SELECT ?s (AVG(?v) AS ?a) { ?s :age ?o OPTIONAL { ?s :none ?v } } GROUP BY ?s"
+
+[control.sorted-by-exists]
+against = ["1.5.0"]
+wants = "MORE"
+data = ":rex :age 5 ; :nick \"rexy\" . :tom :age 1 ."
+query = "SELECT ?s { ?s :age ?o } ORDER BY DESC(EXISTS { ?s :nick ?z }) ?s"
+
+[control.exists-in-a-sum]
+against = ["1.5.0"]
+wants = "LESS"
+data = ":rex :age 5 ; :nick \"rexy\" . :tom :age 1 ."
+query = "SELECT (SUM(xsd:integer(EXISTS { ?s :nick ?z })) AS ?n) { ?s :age ?o }"
+
+[control.path-in-service]
+against = ["1.5.1"]
+wants = "MORE"
+data = ":rex a :Dog . :Dog rdfs:subClassOf :Mammal ; rdfs:label \"dog\" . :Mammal rdfs:label \"mammal\" ."
+query = "SELECT * { SERVICE <@HERE@/query> { ?x a/rdfs:subClassOf* ?c . ?c rdfs:label ?l } }"
+
+[control.planted-row-lost-in-service]
+wants = "LESS"
+data = ":rex a :Dog . :tom a :Cat ."
+query = "SELECT * { SERVICE <@HERE@/query> { ?x a ?c } }"
+planted = "SELECT * { SERVICE <@HERE@/query> { ?x a ?c FILTER(?c != :Cat) } }"
