@@ -217,6 +217,21 @@ pub fn proof(
 mod tests {
     use super::{State, failed, killed_file, refuse_a_leftover};
 
+    /// Spec: a lab built on a newer host runs in the benchmarks' image, whose C library is 2.36, so
+    /// it asks for no later version of it. Built on an older host this holds by itself.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn the_program_asks_for_no_c_library_newer_than_the_image_s() {
+        let program = std::fs::read(std::env::current_exe().expect("this program")).expect("read");
+        for minor in 37..60 {
+            let version = format!("GLIBC_2.{minor}\0");
+            let asked = program
+                .windows(version.len())
+                .any(|bytes| bytes == version.as_bytes());
+            assert!(!asked, "GLIBC_2.{minor}");
+        }
+    }
+
     const KILLED: State = State {
         held: (30, 100, 7),
         log: 500,
