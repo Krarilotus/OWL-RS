@@ -3,9 +3,8 @@
 #
 #   run.sh [CANDIDATE [RELEASE [INPUT,INPUT...]]]
 #
-# By default this checkout's HEAD, the release benches/count/night.toml names, and every input. A part, such as
-# owl2-dl/grid, never ends with 0. FLEET_OWNER is your own thread. RELEASE_DIFF_HOST names the hosts,
-# comma-separated, else the private overlay's [fleet] list `night`.
+# By default this checkout's HEAD, the release night.toml names and every input (a part never ends with 0). FLEET_OWNER is
+# your own thread; RELEASE_DIFF_HOST names the hosts, comma-separated, else the private overlay's [fleet] list `night`.
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 2
 fleet_label=release-diff
@@ -31,7 +30,6 @@ cat > "$job" << END
 id = "release-diff-${candidate:0:9}-${release:0:9}-$(date +%s)"
 group = "suite"
 kind = "owlrs.any"
-class = "shareable"
 purpose = "release"
 priority = 650
 priority_reason = "what a release candidate answers differently, before it is timed"

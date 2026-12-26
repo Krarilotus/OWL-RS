@@ -39,15 +39,14 @@ MORE = {"owl2-rl": SCHEMA + f"<{EX}p3> <{RDF}type> <{OWL}TransitiveProperty> .\n
 def dump(root):
     number = lambda p: int(re.sub(r"\D", "", p.stem) or 0)
     for d in sorted(root.glob("*/d*"), key=lambda d: (d.parent.name, number(d))):
-        lines, name = (d / "data.nq").read_text(encoding="utf-8").splitlines(keepends=True), f"{d.parent.name}/{d.name}"
+        text, name = (d / "data.nq").read_text(encoding="utf-8"), f"{d.parent.name}/{d.name}"
         asks = [query(q.stem, q.read_text(encoding="utf-8"), ordered=q.with_suffix(".ordered").exists())
                 for q in sorted(d.glob("q*.rq"), key=number)]
-        text = "".join(lines)
         yield "plain/dump", name, [["default", NT, text]], asks
         yield "plain/service", name, [["default", NT, text]], [
             query(a["id"], f"SELECT * {{ SERVICE <@HERE@/query> {{ {a['query']} }} }}", direct=a["query"]) for a in asks]
         # Every statement in one named graph, every second one in another too.
-        yield "union/dump", name, [["graph=urn:g:1", NT, text], ["graph=urn:g:2", NT, "".join(lines[::2])]], asks
+        yield "union/dump", name, [["graph=urn:g:1", NT, text], ["graph=urn:g:2", NT, "".join(text.splitlines(keepends=True)[::2])]], asks
         for mode, schema in MORE.items():
             yield f"{mode}/dump", name, [["default", NT, text + schema]], asks
 
@@ -74,7 +73,7 @@ HIERARCHY = """ :Person a owl:Class ; rdfs:subClassOf :Agent , [ a owl:Class ; o
  :Agent a owl:Class ; rdfs:subClassOf :Thing2 . :B a owl:Class ; rdfs:subClassOf :D . :C a owl:Class ; rdfs:subClassOf :D . :D a owl:Class ."""
 IN_HIERARCHY = ("xsd:date", ":Undefined", "rdf:langString", "xsd:anySimpleType", "xsd:integer")
 # GET /explain, of :p's classes: one the rules derive, one only the DL engines do, two that don't follow.
-EXPLAINED = [{"id": f"explain {name} {how}", "get": "explain?" + urllib.parse.urlencode(
+EXPLAINED = [{"id": f"explain {name} {how}".strip(), "get": "explain?" + urllib.parse.urlencode(
     {"subj": f"<{EX}p>", "pred": f"<{RDF}type>", "obj": f"<{EX}{name}>"} | ({"justifications": how} if how else {}))}
     for name, how in (("Agent", ""), ("D", ""), ("Agent", "all"), ("D", "one"), ("Other", ""), ("B", ""))]
 
@@ -114,8 +113,9 @@ def names(text):
     base = root.get("{http://www.w3.org/XML/1998/namespace}base", "http://www.w3.org/2007/OWL/test-base/")
     found = {e.tag.strip("{").replace("}", "") for e in root.iter()}
     for e in root.iter(f"{{{OWL}}}Class"):
-        found.add(urllib.parse.urljoin(base, e.get(f"{{{RDF}}}about") or "#" + e.get(f"{{{RDF}}}ID", "")))
-    return sorted(n for n in found if not n.startswith((RDF, RDFS, OWL, XSD)) and not n.endswith("#"))[:MOST_NAMES]
+        if name := e.get(f"{{{RDF}}}about") or "#" * (f"{{{RDF}}}ID" in e.attrib) + e.get(f"{{{RDF}}}ID", ""):
+            found.add(urllib.parse.urljoin(base, name))
+    return sorted(n for n in found if not n.startswith((RDF, RDFS, OWL, XSD)))[:MOST_NAMES]
 
 
 def w3c(path):
@@ -161,9 +161,8 @@ def every(dumped, all_rdf, written):
     for source, stores in (("grid", grid()), ("w3c", w3c(all_rdf)), ("random", ontologies(written))):
         for name, kind, text, asks in stores:
             for mode in STORES:
-                of_dl = mode == "owl2-dl"
-                more = [{"id": "consistency", "get": "info", "field": "dl.consistency" if of_dl else "consistency"}]
-                more += [{"id": tree, "get": tree} for tree in ("classification", "realisation") if of_dl]
+                field, trees = ("dl.consistency", ("classification", "realisation")) if mode == "owl2-dl" else ("consistency", ())
+                more = [{"id": "consistency", "get": "info", "field": field}] + [{"id": tree, "get": tree} for tree in trees]
                 yield f"{mode}/{source}", name, [["default", kind, text]], asks + more
 
 

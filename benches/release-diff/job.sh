@@ -16,8 +16,7 @@ build() { # SIDE COMMIT: that commit's release build, as bin/SIDE
     && mv "$CARGO_TARGET_DIR/release/nrese-server" "$work/bin/$1" || no_verdict "$1 doesn't build"
   echo "$1 $2 tree $(git rev-parse "$2^{tree}") sha256 $(sha256sum < "$work/bin/$1" | cut -c1-16)" >> "$out/builds.txt"
 }
-build last "$release"
-build candidate "$candidate"
+build last "$release" && build candidate "$candidate"
 
 tests=native_differential_tests all=$work/all.rdf
 cp benches/release-diff/ontologies.rs crates/nrese-owl/examples/release_diff.rs

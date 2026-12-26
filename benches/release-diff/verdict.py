@@ -107,10 +107,9 @@ def premises(known, counts, asked, controls, release):
     unstable = sum(c["unstable"] for c in counts.values())
     if unstable > known["limit"]["unstable"]:
         why.append(f"the last release disagrees with itself on {unstable} questions")
-    wanted = {n: c for n, c in known["control"].items() if release in c.get("against", [release])}
-    if all("planted" in c for c in wanted.values()):
+    if all("planted" in c for c in known["control"].values()):
         why.append(f"no known difference from {release} to find")
-    return why + [f"control {n}: wanted {c['wants']}, got {controls.get(n)}" for n, c in wanted.items() if controls.get(n) != c["wants"]]
+    return why + [f"control {n}: wanted {c['wants']}, got {controls.get(n)}" for n, c in known["control"].items() if controls.get(n) != c["wants"]]
 
 
 def main(answers, asked, commit):
@@ -118,6 +117,7 @@ def main(answers, asked, commit):
     counts, differences, controls, groups = defaultdict(Counter), [], {}, defaultdict(list)
     with gzip.open(answers, "rt", encoding="utf-8") as lines:
         versions = json.loads(next(lines))["versions"]
+        known["control"] = {n: c for n, c in known["control"].items() if versions[0] in c.get("against", versions)}
         for record in map(json.loads, lines):
             count = counts[source(record["id"])]
             if None in record.get("answers", []):
@@ -129,8 +129,8 @@ def main(answers, asked, commit):
             if found == "unstable":
                 count["unstable"] += 1
                 print(f"left out, the last release disagrees with itself: {record['id']}")
-            elif found and found["input"] == CONTROLS:
-                controls[record["id"].split("/")[2].removesuffix("#q")] = found["direction"]
+            elif found and (name := record["id"].removeprefix(CONTROLS + "/").removesuffix("#q")) in known["control"]:
+                controls[name] = found["direction"]
             elif found:
                 count[found["direction"]] += 1
                 differences.append(found)

@@ -3,10 +3,14 @@ the list of known ones may cover. Spec: benches/release-diff/README.md.
 
     python benches/suite/tests/isolation.py test_release_diff
 """
+import gzip
+import json
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 READS = ("benches/release-diff/", "crates/nrese-owl/src/vocab.rs", "crates/rdf/nrese-rdf/src/vocab.rs")
 ROOT = Path(__file__).resolve().parents[3]
@@ -75,12 +79,21 @@ class Premises(unittest.TestCase):
     def test_no_verdict_without_the_questions_the_rows_and_every_control(self):
         asked = {"questions": 2, "checksum": "c"}
         known = {"limit": {"unstable": 1}, "input": {HERE: {**asked, "with_rows": 1}},
-                 "control": {"c": {"against": ["1"], "wants": "LESS"}, "p": {"planted": "q", "wants": "LESS"}}}
+                 "control": {"c": {"wants": "LESS"}, "p": {"planted": "q", "wants": "LESS"}}}
         good = {"known": known, "counts": {HERE: {"with rows": 1, "unstable": 1}}, "asked": {HERE: asked}, "controls": {"c": "LESS", "p": "LESS"}, "release": "1"}
         self.assertEqual(verdict.premises(**good), [])
         for broken in ({"counts": {HERE: {"with rows": 0, "unstable": 0}}}, {"counts": {HERE: {"with rows": 1, "unstable": 2}}},
-                       {"asked": {HERE: {"questions": 1, "checksum": "c"}}}, {"controls": {"c": "MORE", "p": "LESS"}}, {"release": "2"}):
+                       {"asked": {HERE: {"questions": 1, "checksum": "c"}}}, {"controls": {"c": "MORE", "p": "LESS"}}, {"known": known | {"control": {"p": known["control"]["p"]}}}):
             self.assertEqual(len(verdict.premises(**good | broken)), 1, broken)
+
+    def test_a_run_ends_with_0_1_or_75(self):
+        known = {"limit": {"unstable": 0}, "input": {}, "control": {n: {"against": [v], "wants": "LESS"} for n, v in (("here", "1"), ("other", "2"))}}
+        for here, other, end in ((said("complete"), TWO, 0), (said("complete"), said("complete"), 1), (TWO, TWO, 75)):
+            with tempfile.TemporaryDirectory() as out, mock.patch("builtins.print"), mock.patch.object(verdict.tomllib, "loads", return_value=known):
+                records = [{"versions": ["1", "3"]}] + [{"id": f"plain/control/{n}#q", "ordered": False, "answers": [TWO, TWO, a, a]} for n, a in (("here", here), ("other", other))]
+                Path(out, "a.gz").write_bytes(gzip.compress("\n".join(map(json.dumps, records)).encode()))
+                Path(out, "asked").write_text('{"plain/control": {"questions": 2}}')
+                self.assertEqual(verdict.main(Path(out, "a.gz"), Path(out, "asked"), "HEAD"), end)
 
     def test_the_grid_holds_every_datatype_the_product_names(self):
         owl, rdf = (Path(ROOT, read).read_text(encoding="utf-8") for read in READS[1:])

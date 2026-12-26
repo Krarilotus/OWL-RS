@@ -48,7 +48,8 @@ this tree's exact new answer, so a second change to it shows again. Many alike m
 checksum over every question and new answer, but only where the rows are the same and one word took another's place. An entry no
 question shows any more fails. After a release the entries go, and `[input]` and the controls are brought up to date.
 
-The controls are known differences the run has to find, each against the releases that show it. One is planted: the candidate
+The controls are known differences the run has to find, each against the releases that show it; against any other release
+the same question counts like the rest. One is planted: the candidate
 is asked another question, so a row lost behind `SERVICE` is there to find whatever the release.
 
 ## What it can't see
