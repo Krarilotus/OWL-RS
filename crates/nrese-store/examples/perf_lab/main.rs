@@ -1582,8 +1582,9 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
     if args.settings {
         return Ok(());
     }
-    COUNT_ALLOCATIONS.store(args.count_allocations, Ordering::Relaxed);
-    COUNT_LIVE.store(args.count_live, Ordering::Relaxed);
+    // Both begin off. Switched on only: a run in one test must not end a count in another.
+    COUNT_ALLOCATIONS.fetch_or(args.count_allocations, Ordering::Relaxed);
+    COUNT_LIVE.fetch_or(args.count_live, Ordering::Relaxed);
     if let Some(kernel) = &args.kernel {
         report
             .sections
