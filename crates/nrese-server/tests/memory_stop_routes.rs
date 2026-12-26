@@ -316,6 +316,45 @@ async fn import() -> TestResult {
         (StatusCode::SERVICE_UNAVAILABLE, true),
         "an import that published nothing, stopped at the limit: {body}"
     );
+    assert!(body.contains("nothing was applied"), "{body}");
+    Ok(())
+}
+
+/// Spec (`docs/ops/http-api.md`, the import's answers): an import whose load was published and
+/// whose reasoning was then stopped at the process's memory limit is 500 with the published
+/// revision and "Don't send it again", and doesn't say that nothing was applied.
+#[test]
+fn an_import_that_was_published_and_stopped_reasoning_says_that_it_is_in() -> TestResult {
+    alone(published_import())
+}
+
+async fn published_import() -> TestResult {
+    if !READS_MEMORY {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let (app, store) = app(dir.path())?;
+    loaded(&app).await?;
+    let before = store.current_revision();
+    let (status, _, body) = at_the_lowest_limit(
+        &app,
+        Method::POST,
+        "/api/v1/repositories/nrese/import",
+        Some((
+            "application/n-triples",
+            "<urn:ex:n> <urn:ex:p> <urn:ex:o> .\n",
+        )),
+    )
+    .await?;
+    // The premise: the load is in, and its reasoning was stopped at the limit.
+    let revision = store.current_revision();
+    assert!(revision > before, "nothing published: {status} {body}");
+    assert!(body.contains(AT_THE_LIMIT), "{status} {body}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let told = format!("published revision {revision}");
+    assert!(body.contains(&told), "{body}");
+    assert!(body.contains("Don't send it again"), "{body}");
+    assert!(!body.contains("nothing was applied"), "{body}");
     Ok(())
 }
 

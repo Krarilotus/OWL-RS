@@ -1259,8 +1259,9 @@ fn start_import(
                 Err(JobFailure::Failed(both_failed(&load, &reasoning, retry)))
             }
             Err(ImportIssue::Settle { quarantined, error }) => Err(JobFailure::Failed(
-                rebuild_failed(load, quarantined.as_deref(), &error, retry)
-                    .unwrap_or_else(|| error.to_string()),
+                rebuild_failed(load, quarantined.as_deref(), &error, retry).unwrap_or_else(|| {
+                    format!("the load changed no data. Reasoning failed: {error}")
+                }),
             )),
         };
         job.finish(outcome);
