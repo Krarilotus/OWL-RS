@@ -33,7 +33,11 @@ python3 benches/release-diff/cases.py "$work/dump" "$all" "$work/ontologies" "$w
 cp "$work/asked.json" "$out/" && gzip -c "$work/cases.jsonl" > "$out/cases.jsonl.gz"
 timeout -k 60 7200 python3 benches/release-diff/ask.py "$work/cases.jsonl" "$work/bin/last" "$work/bin/candidate" "$work/run" \
   "$out/answers.jsonl.gz" 2>&1 | tee "$out/logs/ask.log"
-[ "${PIPESTATUS[0]}" = 0 ] || no_verdict "a server or the driver failed (logs/ask.log)"
+end=${PIPESTATUS[0]}
+for log in "$work"/run/*/*.log; do # SETTINGS/ARM.log
+  arm=${log#"$work/run/"} arm=${arm//[\/ ]/-} && tail -n 200 "$log" > "$out/logs/server-$arm"
+done
+[ "$end" = 0 ] || no_verdict "a server or the driver failed (logs/ask.log)"
 awk '{ printf "peak %d MiB\n", $1 / 1048576 }' "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.peak" >> "$out/builds.txt"
 python3 benches/release-diff/verdict.py "$out/answers.jsonl.gz" "$out/asked.json" "$release" > "$out/report.txt" 2> "$out/logs/verdict.log"
 end=$?

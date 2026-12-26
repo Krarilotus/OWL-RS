@@ -46,10 +46,12 @@ class Server(server.Server):
             print(f"{self.arm}: {error}", flush=True)
             self.attempts += [{}] * MOST_STARTS
 
-    def revived(self, told):
+    def revived(self, case, told):
         """Whether the server had ended, and so on its last answer, whatever that said; it runs again then."""
         if self.exited() is None:
             return False
+        if len(self.attempts) <= MOST_STARTS:  # a code below 0 is the signal that ended it
+            print(f"{self.arm} ended with {self.exited()} at {case['id']}#{[*told][-1]}; its log ends:\n{self.tail()}", flush=True)
         told[[*told][-1]] = failed(ENDED)
         self.launch()
         return True
@@ -101,7 +103,7 @@ class Server(server.Server):
         """This server's answers to a case, by question."""
         told = {"load": self.load(case)}
         for ask in case["asks"] if told["load"]["word"] == "accepted" else []:
-            if self.revived(told) and (again := self.load(case))["word"] != "accepted":
+            if self.revived(case, told) and (again := self.load(case))["word"] != "accepted":
                 told[ask["id"]] = again
                 continue
             planted = ask.get("planted") if self.arm.startswith("candidate") else None
@@ -110,7 +112,7 @@ class Server(server.Server):
                 alike = sorted(map(repr, answer["rows"])) == sorted(map(repr, self.ask(ask, ask["direct"])["rows"]))
                 answer["word"] = "as asked directly" if alike else "not as asked directly"
         self.send("DELETE", self.api)
-        self.revived(told)
+        self.revived(case, told)
         return told
 
 

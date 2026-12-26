@@ -87,7 +87,8 @@ class Stand(ask.Server):
 class Answers(unittest.TestCase):
     def told(self, says, *asks, arm="candidate", ends=()):
         server = Stand(arm, says, ends)
-        told = server.tell({"settings": {"reasoning": "owl2-dl"}, "data": [["default", "text/turtle", "data"]], "asks": [{"id": str(i), **a} for i, a in enumerate(asks)]})
+        with mock.patch("builtins.print") as self.said:
+            told = server.tell({"id": "a/b/c", "settings": {"reasoning": "owl2-dl"}, "data": [["default", "text/turtle", "data"]], "asks": [{"id": str(i), **a} for i, a in enumerate(asks)]})
         return server, [(a["word"], a["rows"], *([a["size"]] if "size" in a else [])) for a in told.values()][1:]
 
     def test_what_of_an_answer_is_written_down(self):
@@ -116,6 +117,7 @@ class Answers(unittest.TestCase):
         says, one, bad, end = {"GOOD": (200, {"boolean": True}), "BAD": (200, {"boolean": True}), "DELETE": (204, {})}, {"query": "GOOD"}, {"query": "BAD"}, ("the server ended", [])
         server, told = self.told(says, one, bad, one, bad, ends=("BAD",))
         self.assertEqual((told, len(server.attempts)), ([("sound-only", [["yes"]]), end, ("sound-only", [["yes"]]), end], 3))
+        self.assertIn("candidate ended with 134 at a/b/c#1;", self.said.call_args_list[0].args[0])
         self.assertEqual(self.told(says, *[bad] * 25, one, ends=("BAD",))[1], [end] * 26, "it isn't started for ever")
         self.assertEqual(self.told({**says, "/r2/data": (400, {})}, bad, one, ends=("BAD",))[1], [end, ("refused 400", [])], "the data are taken again, or it says so")
         with self.assertRaises(ask.server.LaunchError):
