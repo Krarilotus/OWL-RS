@@ -32,7 +32,7 @@ use nrese_store::{
     StatementsRequest, StoreResult, StoreService, WriteScope,
 };
 
-use crate::Phase;
+use crate::{Phase, TIME_DIGITS};
 
 /// Access to `graphs` and, where `default_graph`, to the store's own, with no right beside them.
 #[cfg(not(flat_graphs))]
@@ -113,8 +113,8 @@ impl Read {
     fn json(&self) -> String {
         let [computed, updated, computing, updating, viewing] = self.statistics;
         format!(
-            "\"read_ms\": {:.3}, \"computed\": {computed}, \"updated\": {updated}, \
-             \"computing_ms\": {:.3}, \"updating_ms\": {:.3}, \"viewing_ms\": {:.3}, \"visible\": {}",
+            "\"read_ms\": {:.TIME_DIGITS$}, \"computed\": {computed}, \"updated\": {updated}, \
+             \"computing_ms\": {:.TIME_DIGITS$}, \"updating_ms\": {:.TIME_DIGITS$}, \"viewing_ms\": {:.TIME_DIGITS$}, \"visible\": {}",
             self.read_ms,
             ms(computing),
             ms(updating),
@@ -235,9 +235,9 @@ pub fn measure(
     eprintln!("support: first restricted read {}", first.json());
     let [_, _, computing, _, viewing] = first.statistics;
     let mut samples = vec![
-        format!("\"sets\": [{:.3}]", ms(computing)),
-        format!("\"view\": [{:.3}]", ms(viewing)),
-        format!("\"first_read\": [{:.3}]", first.read_ms),
+        format!("\"sets\": [{:.TIME_DIGITS$}]", ms(computing)),
+        format!("\"view\": [{:.TIME_DIGITS$}]", ms(viewing)),
+        format!("\"first_read\": [{:.TIME_DIGITS$}]", first.read_ms),
     ];
     let mut done = Vec::new();
     let commits = lines(commits, COMMIT_PHASES.len(), "--support-commits")?;
@@ -253,10 +253,14 @@ pub fn measure(
         let after = Read::of(store, access)?;
         phases.push((COMMIT_PHASES[k], phase.json()));
         eprintln!("support: commit {commit_ms:.1} ms, then {}", after.json());
-        samples.push(format!("\"commit_{}\": [{commit_ms:.3}]", k + 1));
-        samples.push(format!("\"read_{}\": [{:.3}]", k + 1, after.read_ms));
+        samples.push(format!("\"commit_{}\": [{commit_ms:.TIME_DIGITS$}]", k + 1));
+        samples.push(format!(
+            "\"read_{}\": [{:.TIME_DIGITS$}]",
+            k + 1,
+            after.read_ms
+        ));
         done.push(format!(
-            "{{\"commit_ms\": {commit_ms:.3}, {}}}",
+            "{{\"commit_ms\": {commit_ms:.TIME_DIGITS$}, {}}}",
             after.json()
         ));
     }
@@ -299,10 +303,13 @@ pub fn measure(
             k + 1,
             after.json()
         );
-        samples.push(format!("\"pending_{}\": [{pending_ms:.3}]", k + 1));
-        samples.push(format!("\"update_{}\": [{update_ms:.3}]", k + 1));
+        samples.push(format!(
+            "\"pending_{}\": [{pending_ms:.TIME_DIGITS$}]",
+            k + 1
+        ));
+        samples.push(format!("\"update_{}\": [{update_ms:.TIME_DIGITS$}]", k + 1));
         applied.push(format!(
-            "\"u{}\": {{\"pending_ms\": {pending_ms:.3}, \"update_ms\": {update_ms:.3}, \
+            "\"u{}\": {{\"pending_ms\": {pending_ms:.TIME_DIGITS$}, \"update_ms\": {update_ms:.TIME_DIGITS$}, \
              \"pending\": {on_pending}, \"applied\": {on_applied}, {}}}",
             k + 1,
             after.json()

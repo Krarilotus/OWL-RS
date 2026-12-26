@@ -1935,6 +1935,28 @@ class BelowResolution(unittest.TestCase):
         # tie at p = 2^-3, and Holm over about 1,200 hypotheses would need 15 such blocks.
         self.assertEqual(self.dim([0.0] * 3, [5.0] * 3)["status"], "emerged")
 
+    def test_a_cost_appearing_where_a_side_printed_only_zeros_has_emerged(self):
+        """Review W3 (benches/PROTOCOL.md §5: below the step on the baseline alone, it blocks). A reading of 0 says nothing
+        of the step it was printed in; the tool does: the tableau's 0.001 ms, v1.5.0's classifier's 0.1."""
+        def run(entry):
+            def records_of(side, n):
+                new = side == "cand"
+                return [record(samples={"prepare": [0.050123 if new else 0.0] * 5, "wall": [300.0, 301.0, 299.5, 300.2, 300.4]})]
+            return run_gate(passes(records_of, blocks=3), **({"catalog": [{"name": "lab-olympics", **entry}]} if entry else {}))
+        for name, entry, status in (("no entry", None, "emerged"), ("a tableau", {"tool": "tableau"}, "emerged"),
+                                    ("a classifier of 0.1 ms", {"tool": "classify-horn"}, "below resolution")):
+            with self.subTest(name):
+                summary = run(entry)
+                self.assertEqual(summary["comparisons"]["base"]["lab-olympics"]["dimensions"]["time/prepare"]["status"], status)
+                self.assertEqual(bool(summary["emerged"]), status == "emerged")
+
+    def test_a_step_known_is_not_guessed_from_readings_that_happen_to_be_round(self):
+        """Review W3: a tableau prints 0.001 ms; a phase it reads at 0.010 every time isn't printed in 0.01 ms."""
+        def records_of(side, n):
+            return [record(samples={"prepare": [0.014 if side == "cand" else 0.01] * 5, "wall": [300.0, 301.0, 299.5, 300.2, 300.4]})]
+        summary = run_gate(passes(records_of, blocks=3), catalog=[{"name": "lab-olympics", "tool": "tableau"}])
+        self.assertEqual(summary["comparisons"]["base"]["lab-olympics"]["dimensions"]["time/prepare"]["step"], 0.001)
+
     def test_an_emerged_cost_blocks_the_verdict_unless_the_owner_s_entry_covers_it(self):
         # Spec (a blocking verdict of its own, which the owner may take out):
         # a phase at 0.0 on both baselines in every block and 5.0 on the candidate, its case's
@@ -2917,9 +2939,26 @@ class Measurement(unittest.TestCase):
         self.assertEqual(fast.scope_stalls_ms("x\nfast-scope-pressure cpu=1500 io=250000 memory=\n"),
                          {"cpu": 1.5, "io": 250.0})
 
+    def test_an_earlier_process_s_count_of_rows_differs_as_the_last_one_s_does(self):
+        """Fix check 1, W2 (benches/PROTOCOL.md §5: answers that differ and no check pins block): the last process's count
+        stood for all of a case's."""
+        def records_of(side, n):
+            one = record()
+            first = copy.deepcopy(one["observations"][0])
+            first["rows"], one["observations"][0]["rows"] = {"q01": 9 if side == "cand" else 10}, {"q01": 10}
+            return [{**one, "observations": [first, *one["observations"]]}]
+        self.assertTrue([b for b in run_gate(passes(records_of))["blocking"] if "q01: rows [9, 10] here, [10] on" in b])
+
     def test_a_series_in_coarse_steps_is_tested_at_its_step(self):
         self.assertEqual(gate_module.quantum([[[4.0, 5.0]], [[17.4, 5.5]]]), 0.1)
         self.assertEqual(gate_module.quantum([[[0.0091, 4.0]]]), 0.0)
+
+    def test_a_series_one_side_prints_coarsely_keeps_that_side_s_step(self):
+        """Spec (benches/PROTOCOL.md §5: a series reported in coarser steps has its step as resolution). The tools
+        print to the nanosecond from v1.5.2 on; the baseline's 0.1 ms steps are no finer for it."""
+        coarse = lambda side, n: [record(samples={"normalise": [0.8] * 3 if side != "cand" else [0.812345] * 3})]  # noqa: E731
+        found = run_gate(passes(coarse))["comparisons"]["base"]["lab-olympics"]["dimensions"]["time/normalise"]
+        self.assertEqual(found["step"], 0.1)
 
     def test_calibrate_buys_runs_where_cheap_and_blocks_where_noise_needs_them_within_budget(self):
         quiet = [10.0, 10.01, 9.99, 10.0, 10.0, 10.01]
@@ -3124,6 +3163,7 @@ class MeasurementSides(unittest.TestCase):
     until then the gate patched main's and v1.5's perf lab at build time, code no commit held."""
 
     PERF_LAB = "crates/nrese-store/examples/perf_lab.rs"
+    DL = "crates/nrese-dl/examples/"
     ENGINE = "crates/nrese-store/src/lib.rs"
 
     def setUp(self):
@@ -3157,6 +3197,9 @@ class MeasurementSides(unittest.TestCase):
         outside, parent = "changes more than its perf lab", "isn't a commit on"
         cases = {  # name: (its changes, the revision it is on, None if built for the side, else why not)
             "its perf lab": (loop, self.side, None),
+            "its perf lab and its two DL tools": ({**loop, f"{self.DL}tableau_consistency.rs": "fn main() {}\n",
+                                                   f"{self.DL}context_classify.rs": "fn main() {}\n"}, self.side, None),
+            "another DL example": ({**loop, f"{self.DL}dl_classify.rs": "fn main() {}\n"}, self.side, outside),
             "the engine as well": ({**loop, self.ENGINE: "pub fn engine() { faster() }\n"}, self.side, outside),
             "its lockfile": ({**loop, "Cargo.lock": "# another\n"}, self.side, outside),
             "the engine moved into the perf lab": ({self.ENGINE: None,
@@ -3167,6 +3210,11 @@ class MeasurementSides(unittest.TestCase):
         wrong = []
         for name, (changes, on, why) in cases.items():
             commit = self.commit(changes, name, on)
+            if "two DL tools" in name:  # beside a paired result: git's own list of the difference, from the side's tree
+                change = gate_module.measured_change(self.repo, self.side, commit)
+                self.assertEqual((change["tree"], sorted(change["paths"])),
+                                 (self.git("rev-parse", f"{self.side}^{{tree}}"), sorted(changes)))
+                self.assertIn("3 files changed", change["stat"])
             try:
                 got = "built" if gate_module.measured_at(self.repo, self.side, {self.side: commit}) == commit else "?"
             except SystemExit as e:
@@ -3174,7 +3222,18 @@ class MeasurementSides(unittest.TestCase):
             if (got == "built") != (why is None) or (why and why not in got):
                 wrong.append(f"{name}: {got}")
         self.assertEqual(wrong, [], "SPEC measurement side: its only parent is the side, and it changes "
-                                    "nothing outside the perf lab's sources")
+                                    "nothing outside the sources of the perf lab and the two DL tools")
+
+    def test_only_a_product_file_makes_a_new_comparison(self):
+        """Review W1: a paired look's mark is found by its trees' product files, the landing timing's own definition
+        (product_changed()): a test or a page under crates/ gave a fresh look, a root manifest none."""
+        for name, path, product in (("a test", "crates/nrese-store/tests/t.rs", False), ("a page", "README.md", False),
+                                    ("a source", self.ENGINE, True), ("an example", self.PERF_LAB, True),
+                                    ("the root manifest", "Cargo.toml", True), ("the lockfile", "Cargo.lock", True)):
+            with self.subTest(name):
+                commit = self.commit({path: f"// {name}\n"}, name, self.side)
+                self.assertEqual(gate_module.product_changed(self.repo, self.side, commit), product)
+                self.assertEqual(gate_module.product_files(self.repo, self.side) != gate_module.product_files(self.repo, commit), product)
 
     def test_a_change_outside_the_perf_lab_is_seen_whatever_the_diff_configuration(self):
         """PR #54: under a user's diff.ignoreSubmodules=all, `git diff` left a gitlink
