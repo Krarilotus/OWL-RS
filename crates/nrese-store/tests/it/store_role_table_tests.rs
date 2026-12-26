@@ -615,11 +615,13 @@ const RESTORES: [Way; 3] = [
 fn a_restore_takes_only_a_directory_that_holds_nothing() {
     let backup = image("");
     for (way, restore) in RESTORES {
-        let refused: [(&str, &str, &str); 5] = [
+        let refused: [(&str, &str, &str); 6] = [
             (FILE, SYSTEM, "holds the system store and"),
             (FILE, "role other\n", FILE),
             ("reasoning.state", "x", "reasoning.state"),
             ("store.hold", "x", "store.hold"),
+            // No directory: a log can't be ruled out, nor be made there.
+            ("wal", "x", "holds a store"),
             (
                 "quarantine/converted-00000000000000000002-1.jsonl",
                 "{}\n",
