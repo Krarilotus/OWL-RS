@@ -154,6 +154,7 @@ args = ["--reason", "owl2-rl", "--runs", "3"]
 queries = "lubm"
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 8726957, "q.q06.rows" = 1048532, "q.q14.rows" = 795970, "q.q09.rows" = 27247 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 8726942 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1)" } }
 route = { "reason.rounds" = "<= 6" }
 cap_gb = 12
 systems = ["nemo:owl2-rl", "jena:owl-horst", "graphdb:owl2-rl", "qlever:closure", "oxigraph:closure", "virtuoso:closure", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -170,6 +171,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "10", "--runs", "3"]
 queries = "owl2bench"
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 1399575, "q.q20.rows" = 1311932 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 1399563 }, why = "12 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1)" } }
 route = { "reason.rounds" = "<= 6" }
 cap_gb = 6
 systems = ["nemo:owl2-rl", "jena:owl-horst", "graphdb:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -3195,6 +3197,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "15"]
 queries = ""
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 1399575 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 1399563 }, why = "12 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1)" } }
 pinned = "rl-owl2bench's: the same data, rules and count"
 route = {}
 cap_gb = 4
@@ -3229,6 +3232,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "20"]
 queries = ""
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 830049 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830034 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1)" } }
 pinned = "LUBM 10's closure, 830,018 (Nemo's 829,971 by the W3C rules and 47 premise-free statements), and 31 statements, derived above"
 route = {}
 cap_gb = 4
@@ -3246,6 +3250,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "8"]
 queries = "eq-cascade"
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 852018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 852003 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1)" } }
 pinned = "LUBM 10's closure, 830,018 (Nemo's 829,971 by the W3C rules and 47 premise-free statements), and 1,000 x 22, derived above"
 route = {}
 cap_gb = 4
@@ -3263,6 +3268,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "3"]
 queries = "eq-cascade"
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 924018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 924003 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1)" } }
 pinned = "LUBM 10's closure, 830,018 (Nemo's 829,971 by the W3C rules and 47 premise-free statements), and 1,000 x 94, derived above"
 route = {}
 cap_gb = 4
