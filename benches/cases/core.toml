@@ -1240,6 +1240,7 @@ semantics = "dl"
 data = "dl-transitive definitions=200"
 tool = "endpoint-consistency"
 metric = "whole_ms"
+phases = ["request"]
 check = { "answer" = "expect.answer" }
 cap_gb = 6
 systems = ["konclude:dl"]
@@ -1253,6 +1254,7 @@ semantics = "dl"
 data = "dl-transitive definitions=400"
 tool = "endpoint-consistency"
 metric = "whole_ms"
+phases = ["request"]
 check = { "answer" = "expect.answer" }
 cap_gb = 6
 systems = ["konclude:dl"]
@@ -1266,6 +1268,7 @@ semantics = "dl"
 data = "dl-transitive definitions=200"
 tool = "endpoint-classify"
 metric = "whole_ms"
+phases = ["request"]
 check = { "subsumptions" = "expect.subsumptions" }
 cap_gb = 6
 systems = ["konclude:dl"]
@@ -1279,6 +1282,7 @@ semantics = "dl"
 data = "dl-transitive definitions=400"
 tool = "endpoint-classify"
 metric = "whole_ms"
+phases = ["request"]
 check = { "subsumptions" = "expect.subsumptions" }
 timeout_s = 60
 outcome = "timeout"
