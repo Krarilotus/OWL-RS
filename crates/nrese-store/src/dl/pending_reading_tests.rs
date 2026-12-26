@@ -70,52 +70,65 @@ const KEYS: &str = "the ontology has keys";
 /// one state of a transaction read its whole ontology at most once between them, and each is
 /// told what a first read of that state is told, whichever of the two questions (does OWL 2 DL
 /// read the data otherwise than the rules, does the ontology have keys) it or an earlier read
-/// asked.
+/// asked. A plain change (`nrese_owl::all_plain`) reads none for the first question.
 #[test]
 fn the_reads_of_one_pending_state_read_its_ontology_once() {
     let key = ":id a owl:DatatypeProperty . :Pet a owl:Class ; owl:hasKey ( :id ) . ";
     // (the case, the base, the pending insertion, the queries read in turn, a word of a reason
-    // each is told, where one is due)
+    // each is told, where one is due, the whole ontologies read for them)
     let cases = [
         (
             "a link by an undeclared property",
             "",
             ":rex :likes :tib .",
             [(NAMED, None), (NAMED, None)],
+            0,
+        ),
+        (
+            "a second link by an undeclared property",
+            ":tib :likes :ann . ",
+            ":rex :likes :tib .",
+            [(NAMED, None), (NAMED, None)],
+            0,
         ),
         (
             "a name of two kinds",
             ":owner rdfs:domain :Pet . :tib :owner :ann . ",
             ":rex :owner \"Rex\" .",
             [(NAMED, Some("two kinds")), (NAMED, Some("two kinds"))],
+            1,
         ),
         (
             "beside an equality",
             ":Pet a owl:Class . :a owl:sameAs :b . ",
             ":rex a :Pet .",
             [(NAMED, None), (NAMED, None)],
+            1,
         ),
         (
             "keys, each read naming an unknown individual",
             key,
             ":rex :likes :tib .",
             [(UNNAMED, Some(KEYS)), (UNNAMED, Some(KEYS))],
+            1,
         ),
         (
             "keys, asked by the second read alone",
             key,
             ":rex :likes :tib .",
             [(NAMED, None), (UNNAMED, Some(KEYS))],
+            1,
         ),
         (
             "no key, each read naming an unknown individual",
             "",
             ":rex :likes :tib .",
             [(UNNAMED, None), (UNNAMED, None)],
+            1,
         ),
     ];
     let mut wrong = Vec::new();
-    for (case, base, change, queries) in cases {
+    for (case, base, change, queries, due_reads) in cases {
         let open = Open::on(base);
         open.insert(change);
         let mut reads = 0;
@@ -137,8 +150,10 @@ fn the_reads_of_one_pending_state_read_its_ontology_once() {
                 }
             }
         }
-        if reads != 1 {
-            wrong.push(format!("{case}: {reads} whole ontologies read"));
+        if reads != due_reads {
+            wrong.push(format!(
+                "{case}: {reads} whole ontologies read, {due_reads} due"
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
