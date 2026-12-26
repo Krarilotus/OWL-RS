@@ -586,7 +586,7 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `horn-classify` | dl | dl | hermit: dl, konclude: dl, openllet: dl | Konclude | classification of 1,500 Horn classes beyond EL (inverse roles, universals) by the context core |
 | `canon-twins` | dl | canonical | none: NRESE's own column |  | blank-node canonicalisation: 3,000 equal children and 200 rings of 12, under two labellings (time grows with the square of the twins: 2,000 0.6 s, 8,000 12.7 s on 6 Oct 2026) |
 | `mem-load-2g` | memory | none | none: NRESE's own column |  | a 10 M-statement bulk load into memory in a 2 GiB container: its 256 MiB budget has no effect without a store on disk, so nothing spills (mem-load-2g-spill spills) |
-| `mem-load-20m-2g` | memory | none | none: NRESE's own column |  | a 20 M-statement load into memory in 2 GiB (the frontier): its 512 MiB budget has no effect without a store on disk, so nothing spills (mem-load-20m-2g-spill spills) |
+| `mem-load-20m-2g` | memory | none | none: NRESE's own column |  | a 20 M-statement load into memory in 2 GiB: its 512 MiB budget has no effect without a store on disk, so nothing spills (mem-load-20m-2g-spill spills) |
 | `mem-load-2g-spill` | memory | none | none: NRESE's own column |  | a 10 M-statement bulk load into a new store on disk in a 2 GiB container, spilling past a 256 MiB budget |
 | `mem-load-20m-2g-spill` | memory | none | none: NRESE's own column |  | a 20 M-statement bulk load into a new store on disk in 2 GiB, spilling past a 512 MiB budget |
 | `mem-reason-2g` | memory | owl2-rl | none: NRESE's own column |  | LUBM 10 materialised (OWL 2 RL) and queried in a 2 GiB container |
