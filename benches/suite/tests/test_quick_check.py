@@ -88,6 +88,13 @@ class QuickOnTheFleet(fixture.Repo):
         refused = self.quick(NRESE_BENCH_PRIVATE=overlay.as_posix())
         self.assertEqual((refused.returncode, "a private bench name would be published" in refused.stdout, self.submitted()),
                          (1, True, []), f"SPEC quick-publish: a private name\n{refused.stdout}{refused.stderr}")
+        self.git(self.repo, "reset", "-q", "--hard", "refs/remotes/origin/refactor/engine-v2")
+        self.commit("a.txt", "plain\n")
+        self.git(self.repo, "checkout", "-q", "-b", "pkg/ends-zk-7")
+        refused = self.quick(NRESE_BENCH_PRIVATE=overlay.as_posix())
+        self.assertEqual((refused.returncode, "the branch name matches" in refused.stdout, self.submitted()), (1, True, []),
+                         f"SPEC quick-publish: the branch's name\n{refused.stdout}{refused.stderr}")
+        self.git(self.repo, "checkout", "-q", "--detach")
         self.quick()
         self.assertEqual(len(self.submitted()), 1, "SPEC quick-publish: no overlay, nothing to check")
 
