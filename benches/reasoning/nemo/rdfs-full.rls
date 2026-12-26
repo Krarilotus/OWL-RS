@@ -1,0 +1,87 @@
+%! RDFS entailment (W3C RDF 1.1 Semantics) for Nemo: every pattern of section 9.2.1 and rdfD2 of
+%! section 8.1.1 as rules, on the axiomatic triples of sections 8 and 9.
+%!
+%! Input:  input.nt in the import directory (asserted triples, schema and data together).
+%! Output: inferred.nt (derived triples that aren't in the input).
+%!
+%! Left out: rdfD1, which makes a new blank node for every typed literal; and the axioms of rdf:_1,
+%! rdf:_2, ..., which are infinitely many. NRESE leaves out both too.
+%! A literal can become a subject here (rdfs3, rdfs4b), which is no RDF triple: a reader drops those.
+
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+@import INPUT :- ntriples { resource = "input.nt" } .
+T(?s, ?p, ?o) :- INPUT(?s, ?p, ?o) .
+
+%% Section 8: the RDF axioms
+T(rdf:type, rdf:type, rdf:Property) .
+T(rdf:subject, rdf:type, rdf:Property) .
+T(rdf:predicate, rdf:type, rdf:Property) .
+T(rdf:object, rdf:type, rdf:Property) .
+T(rdf:first, rdf:type, rdf:Property) .
+T(rdf:rest, rdf:type, rdf:Property) .
+T(rdf:value, rdf:type, rdf:Property) .
+T(rdf:nil, rdf:type, rdf:List) .
+
+%% Section 9: the RDFS axiomatic triples
+T(rdf:type, rdfs:domain, rdfs:Resource) .
+T(rdfs:domain, rdfs:domain, rdf:Property) .
+T(rdfs:range, rdfs:domain, rdf:Property) .
+T(rdfs:subPropertyOf, rdfs:domain, rdf:Property) .
+T(rdfs:subClassOf, rdfs:domain, rdfs:Class) .
+T(rdf:subject, rdfs:domain, rdf:Statement) .
+T(rdf:predicate, rdfs:domain, rdf:Statement) .
+T(rdf:object, rdfs:domain, rdf:Statement) .
+T(rdfs:member, rdfs:domain, rdfs:Resource) .
+T(rdf:first, rdfs:domain, rdf:List) .
+T(rdf:rest, rdfs:domain, rdf:List) .
+T(rdfs:seeAlso, rdfs:domain, rdfs:Resource) .
+T(rdfs:isDefinedBy, rdfs:domain, rdfs:Resource) .
+T(rdfs:comment, rdfs:domain, rdfs:Resource) .
+T(rdfs:label, rdfs:domain, rdfs:Resource) .
+T(rdf:value, rdfs:domain, rdfs:Resource) .
+T(rdf:type, rdfs:range, rdfs:Class) .
+T(rdfs:domain, rdfs:range, rdfs:Class) .
+T(rdfs:range, rdfs:range, rdfs:Class) .
+T(rdfs:subPropertyOf, rdfs:range, rdf:Property) .
+T(rdfs:subClassOf, rdfs:range, rdfs:Class) .
+T(rdf:subject, rdfs:range, rdfs:Resource) .
+T(rdf:predicate, rdfs:range, rdfs:Resource) .
+T(rdf:object, rdfs:range, rdfs:Resource) .
+T(rdfs:member, rdfs:range, rdfs:Resource) .
+T(rdf:first, rdfs:range, rdfs:Resource) .
+T(rdf:rest, rdfs:range, rdf:List) .
+T(rdfs:seeAlso, rdfs:range, rdfs:Resource) .
+T(rdfs:isDefinedBy, rdfs:range, rdfs:Resource) .
+T(rdfs:comment, rdfs:range, rdfs:Literal) .
+T(rdfs:label, rdfs:range, rdfs:Literal) .
+T(rdf:value, rdfs:range, rdfs:Resource) .
+T(rdf:Alt, rdfs:subClassOf, rdfs:Container) .
+T(rdf:Bag, rdfs:subClassOf, rdfs:Container) .
+T(rdf:Seq, rdfs:subClassOf, rdfs:Container) .
+T(rdfs:ContainerMembershipProperty, rdfs:subClassOf, rdf:Property) .
+T(rdfs:isDefinedBy, rdfs:subPropertyOf, rdfs:seeAlso) .
+T(rdfs:Datatype, rdfs:subClassOf, rdfs:Class) .
+
+%% Sections 8.1.1 and 9.2.1: the patterns, D = {rdf:langString, xsd:string}
+T(?a, rdf:type, rdf:Property) :- T(?x, ?a, ?y) .                                          % rdfD2
+T(rdf:langString, rdf:type, rdfs:Datatype) .                                              % rdfs1
+T(xsd:string, rdf:type, rdfs:Datatype) .                                                  % rdfs1
+T(?y, rdf:type, ?x) :- T(?a, rdfs:domain, ?x), T(?y, ?a, ?z) .                            % rdfs2
+T(?z, rdf:type, ?x) :- T(?a, rdfs:range, ?x), T(?y, ?a, ?z) .                             % rdfs3
+T(?x, rdf:type, rdfs:Resource) :- T(?x, ?a, ?y) .                                         % rdfs4a
+T(?y, rdf:type, rdfs:Resource) :- T(?x, ?a, ?y) .                                         % rdfs4b
+T(?x, rdfs:subPropertyOf, ?z) :- T(?x, rdfs:subPropertyOf, ?y), T(?y, rdfs:subPropertyOf, ?z) .   % rdfs5
+T(?x, rdfs:subPropertyOf, ?x) :- T(?x, rdf:type, rdf:Property) .                          % rdfs6
+T(?x, ?b, ?y) :- T(?a, rdfs:subPropertyOf, ?b), T(?x, ?a, ?y) .                           % rdfs7
+T(?x, rdfs:subClassOf, rdfs:Resource) :- T(?x, rdf:type, rdfs:Class) .                    % rdfs8
+T(?z, rdf:type, ?y) :- T(?x, rdfs:subClassOf, ?y), T(?z, rdf:type, ?x) .                  % rdfs9
+T(?x, rdfs:subClassOf, ?x) :- T(?x, rdf:type, rdfs:Class) .                               % rdfs10
+T(?x, rdfs:subClassOf, ?z) :- T(?x, rdfs:subClassOf, ?y), T(?y, rdfs:subClassOf, ?z) .    % rdfs11
+T(?x, rdfs:subPropertyOf, rdfs:member) :- T(?x, rdf:type, rdfs:ContainerMembershipProperty) .     % rdfs12
+T(?x, rdfs:subClassOf, rdfs:Literal) :- T(?x, rdf:type, rdfs:Datatype) .                  % rdfs13
+
+INFERRED(?s, ?p, ?o) :- T(?s, ?p, ?o), ~INPUT(?s, ?p, ?o) .
+@export INFERRED :- ntriples { resource = "inferred.nt" } .
