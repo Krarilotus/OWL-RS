@@ -1467,8 +1467,8 @@ fn an_import_the_server_cannot_finish_logs_its_cause() {
 
 /// Spec (docs/ops/http-api.md, status 500): the server's log has the error. An update whose
 /// commit can't be made durable, then a Graph Store write the store refuses because of it: the
-/// log names each cause once, and each write's repository once, and the answers give only the
-/// advice.
+/// log names each cause once. Whether the first is in isn't known: its answer gives only the
+/// advice, and the log its repository. The second is refused before it begins: its answer says why.
 #[test]
 fn a_write_that_fails_in_its_commit_logs_its_cause() {
     let dir = tempfile::tempdir().unwrap();
@@ -1517,16 +1517,13 @@ fn a_write_that_fails_in_its_commit_logs_its_cause() {
         errors.filter(|line| line.contains(text)).count()
     };
     assert_eq!(causes.map(count), [1, 1], "{answers:?}\n{logged}");
-    assert_eq!(count("repository=nrese"), 2, "{answers:?}\n{logged}");
-    for ((status, body), cause) in answers.iter().zip(causes) {
+    assert_eq!(count("repository=nrese"), 1, "{answers:?}\n{logged}");
+    let unknown = "whether it was applied is unknown: read the data before sending it again";
+    let refused = "graph write failed: storage engine error: the write-ahead log failed earlier; reopen the engine to recover";
+    for ((status, body), told) in answers.iter().zip([unknown, refused]) {
         assert_eq!(*status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         let problem: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(
-            problem["detail"],
-            "whether it was applied is unknown: read the data before sending it again",
-            "{body}"
-        );
-        assert!(!body.contains(cause), "{body}");
+        assert_eq!(problem["detail"], told, "{body}");
     }
 }
 
