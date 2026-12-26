@@ -517,6 +517,9 @@ def differing_rows(cand: dict, base: dict, side: str) -> dict[str, str]:
     return out
 
 
+NO_READING = "reports none (unsupported by this baseline)"
+
+
 def compare_case(cand: dict, base: dict, side: str, checked_queries: set[str], floor: dict | None = None,
                  entry: dict | None = None, names: frozenset[str] = frozenset()) -> dict:
     """The candidate's case against one baseline's (NAMES: cases.entry_names()), dimension by dimension, by blocks; `floor`:
@@ -596,7 +599,7 @@ def compare_case(cand: dict, base: dict, side: str, checked_queries: set[str], f
         on_base = [v is not None for v in base[field]]
         on_cand = [v is not None for v in cand[field]]
         if not any(on_base):
-            row["not_compared"][name] = f"{side} reports none (unsupported by this baseline)"
+            row["not_compared"][name] = f"{side} {NO_READING}"
             if any(on_cand):
                 row["notes"].append(f"{name}: {side} reports none, not compared")
         elif not all(on_cand):
@@ -1471,7 +1474,8 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
         if same is not None:
             aliases[s] = same
     releases = dict(releases or {})
-    tells = cases_registry.only_tell(releases)
+    untimed = sorted(set(releases) - set(baselines))
+    tells = cases_registry.only_tell({s: r for s, r in releases.items() if s in baselines})
     names = names_of({s: sides[s] for s in baselines}, releases)
     context = dict(context or {})
     ordered_passes = sorted(passes, key=lambda p: p["n"])
@@ -1493,6 +1497,8 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
         summary["errors"].append(f"required baselines missing: {', '.join(missing)}")
     if len(baselines) < 1:
         summary["errors"].append("no baseline")
+    if untimed:
+        summary["errors"].append(f"GATE_RELEASES names {', '.join(untimed)}: no baseline of this round")
     summary["errors"] += [f"{p['path']}: {r['case']} was held to {r['held_to']}'s own count, and {p['side']} isn't that release"
                           for p in passes for r in p["report"].get("records", [])
                           if r.get("held_to") not in (None, releases.get(p["side"]))]
@@ -1584,7 +1590,9 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
     for side, case, row in ((s, c, r) for s, rows in summary["comparisons"].items() for c, r in rows.items()
                             if family is not None and c not in status_only):
         planned_here = any(h.startswith(hypothesis(side, case, "")) for h in declared)
-        row["unplanned"] = [d for d in row["dimensions"] if hypothesis(side, case, d) in given - set(declared)] if planned_here else [""]
+        # A series one pass lacks is "not compared", planned or not; one the side reports nowhere is no reading.
+        read = [*row["dimensions"], *(d for d, why in row["not_compared"].items() if why != f"{side} {NO_READING}")]
+        row["unplanned"] = [d for d in read if hypothesis(side, case, d) in given - set(declared)] if planned_here else [""]
         summary["errors"] += [f"{case} against {side}: {d or 'every row'}: not in the plan, though it was timed and {side} decides"
                               for d in row["unplanned"] if side not in tells]
     for side, rows in summary["comparisons"].items():
