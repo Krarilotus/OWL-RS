@@ -2195,14 +2195,18 @@ impl<'a> Context<'a> {
     /// terms lets go and they are charged once more: what is kept for speed doesn't decide whether
     /// the query is answered. The first try records no refusal.
     ///
-    /// The one place that lets the cache go, and not for every charge of a query. It doesn't reach
-    /// an index scan's, the growing table's of an index join, CONSTRUCT's triples, nor the cache of
-    /// an outer query from a part with a context of its own: those meet the cache as it is.
-    fn charge(&self, held: &mut Reservation<&Budget>, bytes: usize) -> NativeResult<()> {
+    /// Beside a join's row limit ([`Self::max_rows`]) the one place that lets the cache go, and not
+    /// for every charge of a query. It doesn't reach an index scan's, the growing table's of an index
+    /// join nor CONSTRUCT's triples; and a late equality expansion ([`late`]), the one part with a
+    /// context of its own (an EXISTS and a LATERAL's right side have none), lets go of its own cache,
+    /// not of the outer query's. Those meet the cache as it is.
+    fn charge(
+        &self,
+        held: &mut Reservation<impl std::ops::Deref<Target = Budget>>,
+        bytes: usize,
+    ) -> NativeResult<()> {
         if held.charge_unrecorded(bytes).is_err() {
-            if let Ok(mut decoded) = self.decoded.try_borrow_mut() {
-                decoded.give_way();
-            }
+            self.let_cache_go();
             held.charge(bytes)
                 .map_err(QueryEvaluationError::MemoryLimit)?;
         }
@@ -2211,17 +2215,35 @@ impl<'a> Context<'a> {
 
     /// The most rows a table `width` columns wide may grow to within the remaining budget.
     /// Half of what the bytes would hold: a table that grows reallocates, and a join's
-    /// parallel parts are copied into one table, so for a moment the rows exist twice. The cache
-    /// of decoded terms counts as free: it lets go for the table's charge.
+    /// parallel parts are copied into one table, so for a moment the rows exist twice.
+    ///
+    /// The cache of decoded terms counts as free: it lets go for the table's charge. That comes
+    /// once the rows are made, so till then they may pass the limit by what the cache holds: more
+    /// than a sixteenth of the free room, and it lets go here already.
     fn max_rows(&self, width: usize) -> usize {
-        let Ok(room) = self.budget.room() else {
+        let kept = self.kept_for_speed();
+        let room = self.budget.room().and_then(|room| {
+            if kept <= room / 16 {
+                return Ok(room.saturating_add(kept));
+            }
+            self.let_cache_go();
+            self.budget.room()
+        });
+        let Ok(room) = room else {
             self.room_unread.set(true);
             return 0;
         };
-        room.saturating_add(self.kept_for_speed()) / (width.max(1) * 8 * 2)
+        room / (width.max(1) * 8 * 2)
     }
 
-    /// The bytes [`Self::charge`] would have let go of: none of a cache in use just now.
+    /// Has the cache of decoded terms let go of everything, unless it is in use just now.
+    fn let_cache_go(&self) {
+        if let Ok(mut decoded) = self.decoded.try_borrow_mut() {
+            decoded.give_way();
+        }
+    }
+
+    /// The bytes [`Self::let_cache_go`] would let go of: none of a cache in use just now.
     fn kept_for_speed(&self) -> usize {
         let decoded = self.decoded.try_borrow_mut();
         decoded.map_or(0, |decoded| decoded.held())
@@ -2272,7 +2294,7 @@ impl<'a> Context<'a> {
         QueryEvaluationError::MemoryLimit(BudgetExceeded {
             limit: self.budget.used().saturating_add(room),
             requested,
-            used: self.budget.used() - self.kept_for_speed(),
+            used: self.budget.used().saturating_sub(self.kept_for_speed()),
             shared: self.budget.bounded_by_shared(),
             unread: false,
             for_held: false,

@@ -199,6 +199,27 @@ fn undone_attempts_leave_no_charge_and_one_fresh_start() {
     assert_eq!(fills, 1 + 2);
 }
 
+/// Spec: a join may make the rows that have room without the cache of decoded terms, whatever it
+/// holds. They are charged once they are made, so what the cache keeps meanwhile is past the limit:
+/// no more than a sixteenth of the free room, else it lets go before.
+#[test]
+fn a_join_counts_a_small_cache_as_free_and_lets_a_large_one_go() {
+    let snapshot = snapshot();
+    let options = within(1 << 20);
+    let ctx = Context::new(&snapshot, &options, None, None);
+    let before = ctx.budget.used();
+    decode(&ctx, 50);
+    let kept = ctx.budget.used() - before;
+    assert!(kept > 0);
+    for (free, left) in [(17 * kept, kept), (15 * kept, 0)] {
+        let mut others = Reservation::new(&*ctx.budget);
+        others.charge(ctx.budget.remaining() - free).unwrap();
+        // Two columns of eight bytes, twice.
+        assert_eq!(ctx.max_rows(2), (free + kept) / 32);
+        assert_eq!(ctx.budget.used() - before - others.bytes(), left);
+    }
+}
+
 /// Spec: a join counts the cache of decoded terms as free, since its table has it let go. A cache
 /// in use just then can't: it isn't counted, and a table that has room only without it is refused,
 /// at once and as any is; once it can, the table has room.

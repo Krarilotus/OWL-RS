@@ -11,7 +11,9 @@
 //!   share: the cache lets go of everything it keeps and starts afresh, and that term is
 //!   decoded again as it is needed.
 //! - A charge of its context's that has no room beside it has it let go of everything
-//!   ([`super::Context::charge`]) and start afresh, once; the next time it keeps nothing more.
+//!   ([`super::Context::charge`]), and so has a join, where it holds much of the room the rows may
+//!   take ([`super::Context::max_rows`]). It starts afresh, once; the next time it keeps nothing
+//!   more.
 //! - Residual: a charge made elsewhere, as an index scan's, still meets the cache as it was,
 //!   holding at most what it left free when it last kept a term.
 //! - Where the budget refuses an entry anyway, the cache lets go of everything it keeps, with
@@ -139,11 +141,11 @@ impl DecodeCache {
         }
     }
 
-    /// The bytes it holds, table and texts.
+    /// The bytes that are free once it lets go: its table, its texts and the spare for more.
     pub(super) fn held(&self) -> usize {
-        self.kept
-            .as_ref()
-            .map_or(0, |kept| kept.terms.charged() + kept.text.bytes())
+        self.kept.as_ref().map_or(0, |kept| {
+            kept.terms.charged() + kept.text.bytes_with_spare()
+        })
     }
 
     /// Lets go of everything for a charge of the query's; the second time for good.

@@ -1603,6 +1603,11 @@ impl<B: Deref<Target = Budget>> Grant<B> {
         self.own
     }
 
+    /// What is released once the grant ends: its items' charge and its spare.
+    pub fn bytes_with_spare(&self) -> usize {
+        self.own + self.spare
+    }
+
     /// The spare set to `spare`, its budget's [`Budget::ahead`] following: one atomic, at a
     /// refill, a give-back or the end, never per item.
     fn set_spare(&mut self, spare: usize) {
