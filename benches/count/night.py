@@ -35,12 +35,13 @@ SLOTS = 4
 BOUND = 0.005
 # What the planted row runs too often, and between which figures the report has to find it.
 PLANTED, FOUND = 1.02, (0.015, 0.025)
-# How a counted process is started: in its side's directory, with relative arguments and two variables. The length of a path
-# among the arguments moved the shortest rows by about 1 % from job to job; a table made before says no START, and is no best
-# for a row of fewer instructions a call than SHORT, nor for one of different queries, each a file with a path.
-START, SHORT = "same", 25_000
+# How a counted process is started: in its side's directory, with relative arguments and a fixed environment, as the length of a
+# path moved the shortest rows by about 1 % from job to job. A table of another START, or of none, is no best for any row.
+START = "same"
 # The rows that stand first, and those of which nothing is known.
 MORE, UNKNOWN = ("more", "gain shrank", "no longer fits"), ("no count", "not comparable", "not compared", "unsteady")
+# Why an earlier table is left out after the tool has changed.
+OTHERWISE = "started its processes otherwise"
 # What stands in place of "no time here".
 TIMED = "to be timed: it mispredicts more branches"
 # What of a row's definition changes nothing of its count.
@@ -353,8 +354,9 @@ def stands_for(rows: dict, tool: str) -> str:
     return f"{len({row['case'] for row in rows.values() if 'case' in row})} of {of or 'an unknown number of'} catalogued cases"
 
 
-def earlier(files: list[str], pair: str) -> tuple[list[dict], list[str]]:
-    """The tables of FILES that PAIR can be held against, and why each of the others can't. ValueError for a file that is no table."""
+def earlier(files: list[str], pair: str, start: str) -> tuple[list[dict], list[str]]:
+    """The tables of FILES that PAIR, its processes started as START says, can be held against, and why each of the others can't.
+    ValueError for a file that is no table."""
     tables, left, (release, _, head) = [], [], pair.partition(" to ")
     for file in files:
         try:
@@ -367,26 +369,26 @@ def earlier(files: list[str], pair: str) -> tuple[list[dict], list[str]]:
             left.append(f"{name} is against another release")
         elif git("merge-base", "--is-ancestor", counted, head) is None:
             left.append(f"{name} counted {counted}, which isn't in this head's history")
+        elif table.get("start", "") != start:
+            left.append(f"{name} {OTHERWISE}")
         else:
             tables.append(table)
     return tables, left
 
 
-def holds(then: dict, row: dict, alike: bool) -> bool:
-    """Whether THEN, the same row in an earlier table, can be ROW's best; ALIKE: its processes started as today's. A row that isn't
-    comparable with the release, as its head rightly answers otherwise, is held against such a night: nothing else shows its rise."""
-    steady = then["says"] not in UNKNOWN or then["says"] == row["says"] == "not comparable"
-    definition = then["definition"]
-    return steady and (alike or "landing" in definition or then.get("after", 0) >= SHORT and "subject" not in definition)
+def holds(then: dict, row: dict) -> bool:
+    """Whether THEN, the same row in an earlier table, can be ROW's best. A row that isn't comparable with the release, as its head
+    rightly answers otherwise, is held against such a night: nothing else shows its rise."""
+    return then["says"] not in UNKNOWN or then["says"] == row["says"] == "not comparable"
 
 
-def above_best(row: dict, tables: list[dict], lab: str, start: str) -> dict:
+def above_best(row: dict, tables: list[dict], lab: str) -> dict:
     """How far the row's ratio to the release stands above its lowest in TABLES, and whose that was; and whether it rose against
     any of them by more than the bound, both spreads taken off: a noisy lowest one hides nothing. Nothing where no table has
     the same row with the same answer of the head, or none that `holds`."""
     same = [(then["ratio"], then["spread"], table) for table in tables for then in table["rows"]
             if "ratio" in row and "ratio" in then and row["definition"]["texts"] is not None
-            and all(row[x] == then.get(x) for x in ("row", "definition", "answered")) and holds(then, row, table.get("start", "") == start)]
+            and all(row[x] == then.get(x) for x in ("row", "definition", "answered")) and holds(then, row)]
     if not same or row["says"] == "planted":
         return {}
     lowest, apart, table = min(same, key=lambda one: one[0])
@@ -449,17 +451,17 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             found = report.alike("no count: the job's result isn't complete or can't be read", rows)
     said["cases"], files = stands_for(rows, tool), texts(tool)
-    tables, left = earlier(best, said["pair"])
+    tables, left = earlier(best, said["pair"], said["start"])
     for name, (compared, row) in found.items():
         if isinstance(row, str):
             says, _, why = row.partition(": ")
             row = {"says": says, "why": [why]}
         row = {"row": name, "case": rows[name].get("case", "landing"), "crates": rows[name]["crates"], "bound": rows[name]["bound"],
                "definition": {x: y for x, y in rows[name].items() if x not in BESIDE} | {"texts": made_of(rows[name], files)}, "time": "no time here", "compared": compared, **row}
-        said["rows"].append(row | above_best(row, tables, said["lab"], said["start"]))
+        said["rows"].append(row | above_best(row, tables, said["lab"]))
+    said["changed"] = not tables and any(why.endswith(OTHERWISE) for why in left) and any("ratio" in row for row in said["rows"])
     said["best"] = "; ".join([f"{sum('best' in row for row in said['rows'])} of {len(rows)} rows have a best to compare with, from {len(tables)} earlier tables",
-                              *(f"{table['job']} has only the rows for {table['crates']}" for table in tables if table["crates"] != "all"),
-                              *(f"{table['job']} started its processes otherwise, so it is no best for the short rows" for table in tables if table.get("start", "") != said["start"]), *left])
+                              *(f"{table['job']} has only the rows for {table['crates']}" for table in tables if table["crates"] != "all"), *left])
     said["rows"].sort(key=lambda row: (0 if row["says"] in MORE or row.get("rose") else 1 if row["time"] == TIMED else 2 if row["says"] in UNKNOWN else 4 if row["says"] == "planted" else 3,
                                        -max(row.get("change", 0), row.get("above", 0))))
     return said
@@ -473,7 +475,7 @@ def table(said: dict) -> str:
     part = "" if said["crates"] == "all" else f"Only {said['crates']}: "
     of = f" of {said['of']}" if part else ""
     held = [row["rose"] for row in rows if "rose" in row]
-    best = f"{sum(held)} of the {len(held)} rows with a best rose above it" if held else "no row has a best to compare with"
+    best = f"{sum(held)} of the {len(held)} rows with a best rose above it" if held else f"{'the tool has changed since the earlier tables, so ' if said['changed'] else ''}no row has a best to compare with"
     timed = [row["row"] for row in rows if row["time"] == TIMED]
     known, lost = ([row["row"] for row in rows if "branches" in row and bool(row["branches"]) == there] for there in (True, False))
     waits = f"{len(timed)} of {len(known)} simulated rows to be timed{': ' * bool(timed)}{', '.join(timed)}{', not known: ' * bool(lost)}{', '.join(lost)}; " if known or lost else ""

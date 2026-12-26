@@ -88,8 +88,9 @@ accepts everything they hold, the other rows' rises too. A row with a wider boun
 - Only the same row counts: its definition, its query's and update's text, for a landing row the runner's source, and
   the head's own answer. A row that isn't comparable with the release is held against a night when it wasn't either. If the
   perf lab has changed, the row says so: the change may then be the lab's.
-- The shortest rows need a table whose processes started like today's: relative paths, a fixed environment. The
-  length of a path among a program's arguments moves them by about 1 %.
+- Only a table whose processes started like today's counts: relative paths, a fixed environment, the same settings of the C
+  library. After a change of these the first table says in its first line that the tool has changed; count the heads that
+  hold a best once more.
 - Only a head in this head's history counts, so a package isn't held against a line it doesn't hold.
 - "Not known" is not "unchanged". Under the table stands how many rows have a best, and which tables were left out.
 
