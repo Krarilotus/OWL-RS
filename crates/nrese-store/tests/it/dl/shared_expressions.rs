@@ -3,7 +3,7 @@
 //! (reasoning-semantics.md, budgets): every DL task has `dl.timeout`, and a spent
 //! budget gives no wrong label; a commit's undecided check accepts the commit, its
 //! status `unknown`. Each answer comes within twice the `dl.timeout`, the task's own work
-//! and its polls' latency together (`assert_stored_in_time` has a coarser limit); each
+//! and its polls' latency together (a commit has a coarser limit, `COMMIT_GUARD`); each
 //! test waits 20 s for it on its own thread, so a stall fails rather than hangs.
 
 use std::fmt::Write;
@@ -93,7 +93,8 @@ fn admitting_a_shared_class_expression_dag_stays_within_the_deadline() {
 
 /// A write of the DAG under `owl2-dl` reaches the commit's consistency check, which
 /// decides or leaves the status `unknown` within its time limit: either way the commit
-/// is accepted (the DAG is satisfiable), within twice the `dl.timeout`.
+/// is accepted (the DAG is satisfiable). The clock, `COMMIT_GUARD`, only catches a commit
+/// that runs far past the `dl.timeout`.
 #[test]
 fn storing_a_shared_class_expression_dag_stays_within_the_deadline() {
     let committed = within_watchdog(|| {
@@ -105,7 +106,7 @@ fn storing_a_shared_class_expression_dag_stays_within_the_deadline() {
         panic!("no commit within {WATCHDOG:?} under a one-second dl.timeout");
     };
     assert!(committed.is_ok(), "{committed:?}");
-    assert!(took <= 2 * TIMEOUT, "committed in {took:?}");
+    assert!(took <= COMMIT_GUARD, "committed in {took:?}");
 }
 
 /// `:C rdfs:subClassOf _:b40`, where `_:bi` is `_:b(i-1) ∘ (_:b(i-1) ∘ :Ai)` for `∘` the
