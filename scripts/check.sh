@@ -1281,6 +1281,7 @@ case "$mode" in
     # nightly submits it; its references run in Docker, which the gate's job never reaches): the store's
     # owl2-dl answers against HermiT and Openllet (benches/reasoning/dl/outside.sh, its planted faults
     # first) on generated OWL 2 DL, in two blocks, each run to its end; the last step judges both:
+    # - outside build: the test binary, as outside.sh builds it, so its own build finds nothing left to do.
     # - outside (fixed seeds): seeds 0..1999, the same every night.
     # - outside (fresh seeds): 1,000 more, from the commit and the day, clear of 0..4999.
     # - outside counts (scripts/lib/outside-counts.py): each block's cases compared and dropped by reason.
@@ -1291,12 +1292,14 @@ case "$mode" in
     #   counted: a key over a property that isn't simple (outside the references' OWL 2 DL), cases where
     #   the references split, on a row or a key control (neither is an oracle then), or give no answer,
     #   writes the store declines as undecided.
-    # Budget, each block its own end, their cleanup included, or it fails: the fixed block within 30
-    # minutes of the start, the fresh block within 45. Measured over the fourteen runs of 3 to 7 Dec 2026
-    # on its host: the fixed block, a cold release build included, 741 to 1,175 s, 1,345 s under a
-    # presence cap; the fresh block 215 to 528 s; both 995 to 1,542 s, about 1,765 s capped.
+    # Budget: the build, a cold one in release, 30 minutes in a step of its own, as a full host's slow build
+    # says nothing about the answers. From its end each block has its own, its cleanup included, or it fails:
+    # the fixed block within 30 minutes, the fresh one within 45. Measured over the fourteen runs of 23 to 26 Dec
+    # 2026 on its host: the build 371 to 979 s; the fixed block after it 502 to 864 s in the eleven that ended,
+    # while three were cut 783 to 869 s after a build of 14 to 16 minutes.
     out=${FLEET_OUT:-$(mktemp -d)}/outside
     mkdir -p "$out" || exit 2
+    step "outside build" timeout --kill-after=20 1800 cargo test --locked --release -p nrese-store --test it --no-run
     began=$SECONDS
     first=$(printf '%s %s' "$(git rev-parse HEAD)" "$(date -u +%F)" | sha256sum | cut -c1-6)
     first=$((5000 + 1000 * (16#$first % 1000000)))
