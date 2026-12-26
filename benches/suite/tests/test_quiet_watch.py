@@ -12,6 +12,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 READS = ("benches/suite/suitekit/__init__.py", "benches/suite/suitekit/lock.py",
@@ -271,7 +272,6 @@ class Watch(unittest.TestCase):
         """COT-14 (20 Oct 2026): the suspension came before its record, and the record was a bare
         pid: a watcher killed between them stranded the process, and a resume could continue a
         reused pid. A line that can't be settled stays for the next holder."""
-        from types import SimpleNamespace
         owner, mine = watch.Owner({"FLEET_JOB": "job-a"}), (lambda pid: {"FLEET_JOB": "job-a"})
         with tempfile.TemporaryDirectory() as tmp:
             frozen = Path(tmp) / "frozen"
@@ -326,6 +326,37 @@ class Verdict(unittest.TestCase):
         the same load in 1 of 10 samples (a tenth, not more) reads quiet."""
         self.assertEqual(self.verdict(10, {2, 5, 8})["verdict"], "disturbed")
         self.assertEqual(self.verdict(10, {5})["verdict"], "quiet")
+
+    def beside(self, running: list[str], busy: dict[int, float]) -> dict:
+        """The verdict over ten samples with an engine (70) in a container, an unlabelled container's process (80) and a
+        process that only names the engine's container (90), each using `busy` cores; `running`: docker ps's lines."""
+        engine, other = "a" * 64, "b" * 64
+        cgroups = {70: f"0::/system.slice/docker-{engine}.scope\n", 80: f"0::/docker/{other}\n", 90: f"0::/user.slice/{engine[:12]}\n"}
+        names = {70: "engine", 80: "postgres", 90: "stress"}
+        tables = [{**TABLE, **{pid: (1, ROOT, int(k * 2 * busy.get(pid, 0) * watch.TICKS), name) for pid, name in names.items()}}
+                  for k in range(11)]
+        clock = iter(range(0, 1000, 2))
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(watch, "processes", side_effect=[*tables, {}]), patch.object(watch, "cgroup_of", lambda pid: cgroups.get(pid, "")), \
+                patch.object(watch.time, "sleep"), patch.object(watch.time, "monotonic", lambda: float(next(clock))), \
+                patch.object(watch.signal, "signal"), patch.object(watch, "Owner", return_value=watch.Owner({})), \
+                patch.object(watch.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="\n".join(running))):
+            self.assertEqual(watch.watch(Path(tmp), 20, "tok"), 0)
+            return json.loads((Path(tmp) / "verdict.json").read_text(encoding="utf-8"))
+
+    def test_the_measured_engine_in_its_own_container_is_no_foreign_work_and_whatever_is_is_named(self):
+        """A container's processes descend from Docker, not from the measurement: the engine under measurement read as
+        work not ours, and every measurement in a container as disturbed. Its own is what carries the slot's token, nothing else."""
+        ours, theirs = "a" * 64 + "\ttok\t\tour-engine", "b" * 64 + "\t\t\tdatabase"
+        found = self.beside([ours, theirs], {70: 8})
+        self.assertEqual((found["verdict"], found["unowned_share"], found["disturbers"]), ("quiet", 0.0, {}))
+        # The same with another container's process or a plain one beside it: disturbed, and by whom, the most first.
+        found = self.beside([ours, theirs], {70: 8, 80: 3, 90: 2})
+        self.assertEqual((found["verdict"], found["disturbers"]), ("disturbed", {"postgres in database": 60, "stress": 40}))
+        # Without the token, or with another slot's, or where Docker names no container, the engine is as foreign as any.
+        for running in ([ours.replace("tok", ""), theirs], [ours.replace("tok", "tok-2"), theirs], []):
+            with self.subTest(running=running):
+                self.assertEqual(self.beside(running, {70: 8})["verdict"], "disturbed")
 
     def test_a_watch_that_took_no_sample_is_unwatched_never_quiet(self):
         """Spec (timing-guard proposal §2, the watcher's holes): a measurement that ended before the
