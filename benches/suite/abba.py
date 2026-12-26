@@ -199,7 +199,7 @@ def load_family(path: str | Path, repo: Path, catalog: list[dict] | None = None,
             problems.append(f"{where}: no content check (`check`): its times would count whatever it answered")
         if case.get("outcome", "ok") != "ok":
             problems.append(f"{where}: a case with a declared outcome ({case['outcome']}) isn't timed")
-        offered = [h.split("|", 2)[2] for h in rg.family_of(catalog, [case["name"]], baselines=("a",))]
+        offered = [h.split("|", 2)[2] for h in rg.family_of(catalog, [case["name"]], {"a": ""})]
         wanted = entry.get("dimensions") or offered
         unknown = sorted(set(wanted) - set(offered))
         if unknown:
@@ -436,7 +436,7 @@ def record_check(catalog: list[dict], record: dict, floor: int = 1, off_route_ok
         problems.append(f"{name}: {', '.join(map(str, sorted(set(map(str, e['status'])))))}"
                         + (f" ({'; '.join(map(str, why))})" if why else "")
                         + (f", {e['unchecked']} checks unchecked" if e["unchecked"] else ""))
-    series = [d[len("time/"):] for d in (h.split("|", 2)[2] for h in rg.family_of(catalog, [name], baselines=("a",)))
+    series = [d[len("time/"):] for d in (h.split("|", 2)[2] for h in rg.family_of(catalog, [name], {"a": ""}))
               if d.startswith("time/")]
     unchecked, short = record_problems(record, series, floor, sorted(case.get("check") or {}),
                                        case.get("tool", "perf_lab") == "perf_lab")

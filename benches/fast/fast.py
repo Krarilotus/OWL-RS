@@ -1745,11 +1745,10 @@ def timed_metric(case: dict) -> str:
 # "Loaded and ready" (D16-606, decided on 14 Nov 2026): a load case's load plus
 # the planner statistics the load command builds before it returns (perf_lab's `statistics_ms`,
 # timed apart from `load_s`, which stays as it is), where the side reports such a build; a side
-# without one (main's has no such step) is ready when loaded. Compared against main only: base's
-# perf_lab never builds them while base's server does (0dcc8e70f), so its `ready` through perf_lab
-# would leave out a step its product runs (release_gate.py family_of, compare_case).
+# without one (main's has no such step) is ready when loaded. Compared against every build but the one entries
+# call `base` (cases.py ENTRY_BUILDS): its perf_lab never builds them while its server does (0dcc8e70f), so its
+# `ready` through perf_lab would leave out a step its product runs (release_gate.py family_of, compare_case).
 READY = "ready"
-READY_SIDES = ("main",)
 
 
 def ready_timed(case: dict) -> bool:
@@ -1773,9 +1772,10 @@ def ready_series(case: dict, result: dict) -> dict[str, list[float]]:
     return out
 
 
-def ready_not_compared(dimension: str, side: str) -> str | None:
-    """Why a `ready` dimension isn't compared against `side`; None for any other, or a side it is."""
-    if dimension.split(" ")[0] != f"time/{READY}" or side in READY_SIDES:
+def ready_not_compared(dimension: str, side: str, names: frozenset[str]) -> str | None:
+    """Why a `ready` dimension isn't compared against `side` (NAMES: cases.entry_names()); None for any other, or a
+    side it is."""
+    if dimension.split(" ")[0] != f"time/{READY}" or "base" not in names:
         return None
     return (f"not comparable against {side}: its perf lab leaves out the statistics build its server runs at load "
             "(load_s, the case's other series, compares the load proper)")
@@ -2893,17 +2893,17 @@ def block(args) -> int:
         cases = list(cases)
         random.Random(drawn(seed, "cases", args.block)).shuffle(cases)
     with block_copies(sides, args.fresh_copies, args.block) as timed:
-        return timed_block(args, timed, catalog, cases, prepared, order, place, seed, absent_sides(catalog))
+        return timed_block(args, timed, catalog, cases, prepared, order, place, seed, absent_sides(catalog, sides))
 
 
-def absent_sides(catalog: list[dict]) -> dict[tuple[str, str], str]:
+def absent_sides(catalog: list[dict], sides: list[dict]) -> dict[tuple[str, str], str]:
     """Each (case, baseline) the block doesn't run, and why (release_gate.declared_absent): the
-    catalogue's product gaps and the owner's absences in this tree's policy file; of a paired job's `base`, its own."""
+    catalogue's product gaps and the owner's absences in this tree's policy file."""
     import release_gate
     path = ROOT / release_gate.POLICY_FILE
     policy = release_gate.load_policy(path.read_text(encoding="utf-8")) if path.is_file() else release_gate.NO_POLICY
-    declared = os.environ.get("GATE_PAIRED")
-    return release_gate.declared_absent(catalog, policy, json.loads(declared)["reference"] if declared else None)
+    return release_gate.declared_absent(catalog, policy, {s["name"]: s["revision"] for s in sides if s["name"] != "cand"},
+                                        release_gate.stated_releases())
 
 
 @hosts.run_snapshot
