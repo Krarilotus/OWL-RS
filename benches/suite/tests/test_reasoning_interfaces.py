@@ -143,6 +143,22 @@ class RuleKit(unittest.TestCase):
                 self.assertEqual((code, [(r["task"], r["status"]) for r in rows]), (0, [("load", "ok"), ("reason", "ok")]))
         self.assertEqual(float(rows[-1]["ms"]), 1500)  # FlowLog's own: its dataflow's
 
+    def test_two_engines_that_count_a_relation_differently_fail_the_run_and_none_is_called_right(self):
+        """Two of three can share a mistake: every engine's count is named, and none of the three keeps a total to be timed by."""
+        def short(engines, spec, log, timeout_s, run=Engines.run):
+            measured = run(engines, spec, log, timeout_s)
+            if "vlog" in spec.image:
+                next(Path(m.source) for m in spec.mounts if m.target == "/work").joinpath("out/Tc.csv").write_text("1,2\n1,3\n", encoding="utf-8")
+            return measured
+        with mock.patch.object(Engines, "run", short):
+            code, rows, last = self.kit("differ", "--systems", "souffle,vlog,flowlog", "--qualify")
+            self.assertEqual((code, {r["status"] for r in rows}), (1, {"ok"}))
+            self.assertRegex(last, "counted differently: Tc on tc: souffle 3, vlog 2, flowlog 3")
+            self.assertEqual(json.loads((self.root / "differ/qualified.json").read_text(encoding="utf-8")), {})
+            # One at a time into the same results: the second is held against the first.
+            self.assertEqual(self.kit("one-by-one", "--systems", "souffle", "--qualify")[0], 0)
+            self.assertEqual(self.kit("one-by-one", "--systems", "vlog", "--qualify")[0], 1)
+
     def test_a_system_without_a_checked_total_fails_the_run_by_name(self):
         totals = self.root / "qualified.json"
         totals.write_text('{"tc/souffle": 3}', encoding="utf-8")
