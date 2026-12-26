@@ -17,9 +17,12 @@ and named by its field, never matched alone (a pattern in the list can cover it)
 line: a pattern's ^ and $ are a line's ends.
 
 It prints where a term was found, never the term or the line. Exit 0: none found; 1: found; 2: could not check
-(an overlay that is set and can't be read, a list that can't be used, a failed git read: never "clean").
+(an overlay that is set and can't be read, a list that can't be used, a failed git read: never "clean"). It counts the
+terms and the kinds of marks it has. An overlay with none of either is told in a line of its own; a push is refused then.
 
     python scripts/lib/private_terms.py commit
+    python scripts/lib/private_terms.py quick BASE HEAD
+        as push, for the quick check, which goes on where the overlay lacks a list
     python scripts/lib/private_terms.py push BASE HEAD [REF [SHOWN]]
         the commits in HEAD that BASE doesn't hold (the hook's BASE: the remote's own head for a branch it has):
         each commit's message, and what it adds to its parent; a merge's, what none of its parents holds
@@ -300,14 +303,13 @@ class Marks:
         try:
             if listed.exists() or listed.is_symlink():
                 lines = [line for line in listed.read_text(encoding="utf-8-sig").splitlines() if line]
-            every = "|".join(f"(?:{line})" for line in lines)
-            self.mark = re.compile(every, re.IGNORECASE | re.MULTILINE) if lines else None
+            self.kinds = [re.compile(line, re.IGNORECASE | re.MULTILINE) for line in lines]  # alone: one can't open the next
         except (OSError, ValueError, re.error) as error:
             raise Unreadable(f"the overlay's {MARKS}") from error
         self.said = []
 
     def found(self, value: str) -> list[str]:
-        return [m[0].upper() for m in self.mark.finditer(value)] if self.mark else []
+        return [m[0].upper() for kind in self.kinds for m in kind.finditer(value)]
 
     def more(self, *patches: str) -> dict[str, set[str]]:
         """The marks each of PATCHES, one change seen from several commits, brings more of than it takes away, with the
@@ -315,7 +317,7 @@ class Marks:
         new = []
         for patch in patches:
             net, files = Counter(), defaultdict(set)
-            for path, gains, losses in by_file(patch) if self.mark else []:
+            for path, gains, losses in by_file(patch) if self.kinds else []:
                 for mark in self.found(gains):
                     net[mark] += 1
                     files[mark].add(path)
@@ -358,11 +360,10 @@ def scan(label: str, paths: list[str], everything: str, of, terms: Terms, fresh:
     return found
 
 
-def staged(terms: Terms, folder: str) -> tuple[list[str], int, list[str]]:
+def staged(terms: Terms, marks: Marks) -> tuple[list[str], int, list[str]]:
     paths = [p for p in text(git("diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=d"))
              .split("\0") if p]
     patch = text(git("diff", "--cached", *DIFF))
-    marks = Marks(folder)
     # A merge brings only what is new to every side. Git names the others to the hook by its environment where it commits
     # the merge itself, else in MERGE_HEAD.
     others = [name[8:].lower() for name in os.environ
@@ -406,8 +407,8 @@ def unshown(base: str, head: str, shown: str) -> list[list[str]]:
     return new
 
 
-def pushed(terms: Terms, folder: str, base: str, head: str, ref: str, shown: str) -> tuple[list[str], int, list[str]]:
-    found, marks = [], Marks(folder)
+def pushed(terms: Terms, marks: Marks, base: str, head: str, ref: str, shown: str) -> tuple[list[str], int, list[str]]:
+    found = []
     if ref and terms.search(ref.removeprefix("refs/heads/")):
         found.append("the branch name matches")
     commits = unshown(base, head, shown)
@@ -429,7 +430,7 @@ def pushed(terms: Terms, folder: str, base: str, head: str, ref: str, shown: str
                       lambda p: added(text(git("diff-tree", "-r", "-p", "--no-commit-id", *DIFF, *trees, "--", p))),
                       terms)
     left = [text(git("merge-base", held, head)).strip() for held in [base, *[shown] * is_commit(shown)]]
-    more = marks.more(*(text(git("diff", *DIFF, commit, head)) for commit in left)) if marks.mark else {}
+    more = marks.more(*(text(git("diff", *DIFF, commit, head)) for commit in left)) if marks.kinds else {}
     return found, len(commits), marks.told(terms, more)
 
 
@@ -468,21 +469,25 @@ def main(argv: list[str]) -> int:
     if not folder:
         print(f"private terms: no overlay configured ({PRIVATE}), nothing to check")
         return 0
-    if argv[:1] != ["commit"] and not (argv[:1] == ["push"] and len(argv) in (3, 4, 5)):
-        print("usage: private_terms.py commit | push BASE HEAD [REF [SHOWN]]", file=sys.stderr)
+    if len(argv) not in {"commit": range(1, 99), "quick": (3,), "push": (3, 4, 5)}.get(argv[0] if argv else "", ()):
+        print("usage: private_terms.py commit | quick BASE HEAD | push BASE HEAD [REF [SHOWN]]", file=sys.stderr)
         return 2
     try:
+        marks = Marks(folder)
         terms, held = matcher(folder)
+        lacks = [f"private names: the overlay's hosts.toml and {LIST} give none"] * (not terms.words and not terms.listed)
+        lacks += [f"marks of internal records: the overlay's {MARKS} is missing or empty"] * (not marks.kinds)
         try:
-            found, commits, marked = (staged(terms, folder) if argv[0] == "commit"
-                                      else pushed(terms, folder, *(argv[1:] + ["", ""])[:4]))
+            found, commits, marked = (staged(terms, marks) if argv[0] == "commit"
+                                      else pushed(terms, marks, *(argv[1:] + ["", ""])[:4]))
         finally:
             terms.close()
     except Unreadable as error:
         print(f"private terms: could not check: {error}: refused")
         return 2
-    print(f"private terms: {held}" + (f"; {commits} commits" if argv[0] == "push" else ""))
-    for line in found + marked:
+    print(f"private terms: {held}; {len(marks.kinds)} kinds of marks from {MARKS}"
+          + (f"; {commits} commits" if argv[0] != "commit" else ""))
+    for line in [f"NOT CHECKED: {what}" for what in lacks] + found + marked:
         print(f"private terms: {line}")
     if found:
         print("private terms: refused: a private bench name would be published")
@@ -490,7 +495,10 @@ def main(argv: list[str]) -> int:
     if marked:
         print("private terms: refused: a mark of an internal record would be published: say what it stands for")
         return 1
-    print("private terms: none found")
+    if lacks and argv[0] == "push":
+        print("private terms: could not check everything: refused: what lands is read for both")
+        return 2
+    print("private terms: none found" + (" of what was checked" if lacks else ""))
     return 0
 
 

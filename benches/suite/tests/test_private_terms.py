@@ -60,6 +60,7 @@ class PrivateTerms(unittest.TestCase):
         self.overlay = self.root / "overlay"
         self.overlay.mkdir()
         (self.overlay / "hosts.toml").write_text(HOSTS, newline="\n")
+        (self.overlay / "publish-deny-added.txt").write_text("ZKNONE\n", newline="\n")
         gitconfig = self.root / "gitconfig"
         gitconfig.write_text("[user]\n\tname = t\n\temail = t@t\n[core]\n\tautocrlf = false\n", newline="\n")
         self.env = isolation.inherit("NRESE_", git={"GIT_CONFIG_NOSYSTEM": "1",
@@ -269,6 +270,7 @@ class PrivateTerms(unittest.TestCase):
         temp = self.root / "temp"
         temp.mkdir()
         for name, spoil in (("no expression", lambda: listed.write_text("ok\nzk(\n")), ("a folder", listed.mkdir),
+                            ("a bracket the next line closes", lambda: listed.write_text("ZK-[0-9\nZK-[0-9]+\n")),
                             ("a link to nothing", lambda: os.symlink(self.root / "gone", listed))):
             with self.subTest(name):
                 listed.rmdir() if listed.is_dir() else listed.unlink(missing_ok=True)
@@ -279,6 +281,29 @@ class PrivateTerms(unittest.TestCase):
                 done = self.check("commit", env={**self.env, "TMPDIR": str(temp), "TEMP": str(temp), "TMP": str(temp)})
                 self.assertEqual((done.returncode, "could not check" in done.stdout, list(temp.iterdir())), (2, True, []),
                                  f"SPEC marks-list: a refusal, and no pattern file left\n{done.stdout}{done.stderr}")
+
+    # Spec (the master, 26 Dec 2026: a gate that passes unchecked looks like one that checked): the output counts the
+    # private terms and the kinds of marks it read. With none of either it says so in a line of its own, never a bare
+    # "none found"; a commit and a quick check go on, a push, which lands, is refused.
+    def test_what_was_not_checked_is_said_and_stops_a_push(self):
+        listed, hosts = self.overlay / "publish-deny-added.txt", self.overlay / "hosts.toml"
+        for name, spoil, lacks in (("no list", listed.unlink, "marks"), ("an empty list", lambda: listed.write_text("\n"), "marks"),
+                                   ("no private term", lambda: hosts.write_text("[fleet]\n"), "private names")):
+            with self.subTest(name):
+                hosts.write_text(HOSTS, newline="\n")
+                listed.write_text("ZK-[0-9]+\nQQ[0-9]\n", newline="\n")
+                self.write("b.txt", name + "\n")
+                self.commit(name)
+                for tier in (("commit",), ("quick", self.base, "HEAD"), ("push", self.base, "HEAD")):
+                    done = self.check(*tier)
+                    self.assertEqual((done.returncode, done.stdout.splitlines()[-1]), (0, "private terms: none found"), "SPEC checked")
+                    self.assertIn("; 2 kinds of marks from publish-deny-added.txt", done.stdout, "SPEC counted")
+                spoil()
+                for tier, want in ((("commit",), 0), (("quick", self.base, "HEAD"), 0), (("push", self.base, "HEAD"), 2)):
+                    done = self.check(*tier)
+                    self.assertEqual((done.returncode, done.stdout.count(f"private terms: NOT CHECKED: {lacks}")), (want, 1),
+                                     f"SPEC unchecked: {tier[0]}\n{done.stdout}{done.stderr}")
+                    self.assertNotIn("private terms: none found\n", done.stdout, "SPEC unchecked: no bare word")
 
     def test_a_push_reads_the_marks_its_commits_bring_together(self):
         old = self.marked()
