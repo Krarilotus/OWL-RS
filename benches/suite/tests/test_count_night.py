@@ -362,6 +362,18 @@ class Report(unittest.TestCase):
                 self.assertEqual((rows["other"]["says"], rows["other"]["lines"], rows["other"]["time"]), ("no more", None, "no time here"))
                 self.assertIn("| not known | not known | no time here |", night.table(self.said))
 
+    def test_a_row_to_be_timed_is_named_in_the_first_line_and_stands_under_those_that_say_more(self):
+        self.rows["other"], self.rows["after"] = {**self.rows["other"], "code": True}, {**self.rows["after"], "code": True}
+        self.wrong, self.calls["after", "star"], self.calls["after", "planted"] = (5000, 5800), 1010, 1030
+        self.asked["fits"]["after"] = {"answer": "", "error": "memory limit"}
+        self.asked["after"]["after"] = {"answer": "", "error": "refused"}
+        self.report()
+        self.assertIn("; 1 of 1 simulated rows to be timed: other; ", night.table(self.said).splitlines()[0])
+        self.assertEqual([row["row"] for row in self.said["rows"]], ["star", "fits", "other", "after", "planted"])
+        self.wrong = (5000, 5000)
+        self.report()
+        self.assertIn("; 0 of 1 simulated rows to be timed; ", night.table(self.said).splitlines()[0])
+
     def test_another_route_stands_beside_the_figure(self):
         self.asked["other"]["after"]["operators"] = ["merge join"]
         self.asked["after"]["before"]["runs"] = 1
