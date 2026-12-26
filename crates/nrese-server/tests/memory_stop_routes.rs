@@ -91,6 +91,15 @@ fn app_over(
     dir: &std::path::Path,
     config: StoreConfig,
 ) -> TestResult<(axum::Router, StoreService)> {
+    let (app, store, _) = served(dir, config)?;
+    Ok((app, store))
+}
+
+/// [`app_over`], with the app's state.
+fn served(
+    dir: &std::path::Path,
+    config: StoreConfig,
+) -> TestResult<(axum::Router, StoreService, AppState)> {
     let path = dir.join("access.toml");
     std::fs::write(&path, POLICY)?;
     let policy = PolicyConfig {
@@ -118,7 +127,7 @@ fn app_over(
         DeploymentPosture::OpenWorkbench,
     );
     state.mark_ready();
-    Ok((build_app(state), store))
+    Ok((build_app(state.clone()), store, state))
 }
 
 /// `roles`' request: its status, whether it says when to try again, and its body.
@@ -416,6 +425,90 @@ async fn quarantined_import() -> TestResult {
     );
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert!(body.contains("Don't send it again"), "{body}");
+    Ok(())
+}
+
+/// What this process logs at `ERROR` once [`quarantined_write`] listens.
+static LOG: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+struct Logged;
+
+impl std::io::Write for Logged {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        LOG.lock().expect("the log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Spec (`docs/spec/reasoning-semantics.md`, a store in quarantine: the commit stands and is
+/// answered as a success, also where the check after it fails): a write that is in, and whose
+/// check of the whole store was then stopped at the process's memory limit, is 204. The store
+/// is still in quarantine, and the log says why the check failed.
+#[test]
+fn a_write_in_quarantine_is_a_success_though_the_check_after_it_is_stopped() -> TestResult {
+    alone(quarantined_write())
+}
+
+async fn quarantined_write() -> TestResult {
+    if !READS_MEMORY {
+        return Ok(());
+    }
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::ERROR)
+            .with_ansi(false)
+            .with_writer(|| Logged)
+            .finish(),
+    )?;
+    let dir = tempfile::tempdir()?;
+    let (app, store, state) = served(dir.path(), StoreConfig::in_memory())?;
+    let clash = "<urn:ex:A> <http://www.w3.org/2002/07/owl#disjointWith> <urn:ex:B> .\n\
+                 <urn:ex:x> a <urn:ex:A> , <urn:ex:B> .\n";
+    let uri = "/api/v1/repositories/nrese/import";
+    send(&app, ADMIN, Method::POST, uri, Some(("text/turtle", clash))).await?;
+    assert!(state.is_quarantined(), "setup: the import's clash");
+    let before = store.current_revision();
+    LOG.lock().expect("the log").clear();
+
+    // The limit is reached after the write's own checks: the write is held at its claim.
+    let hold = state.pipeline().hold_before_commit_claim();
+    let writer = app.clone();
+    let write = tokio::spawn(async move {
+        let repair = "DELETE DATA { <urn:ex:x> a <urn:ex:B> }";
+        let update = Some(("application/sparql-update", repair));
+        send(&writer, ADMIN, Method::POST, "/dataset/update", update)
+            .await
+            .map_err(|error| error.to_string())
+    });
+    hold.wait(DEADLINE);
+    let answer = {
+        let _restore = Restore(process_limit());
+        set_process_limit(1);
+        assert!(hold.release(DEADLINE), "the write resumed by itself");
+        write.await??
+    };
+
+    let (status, _, body) = answer;
+    assert_eq!((status, body.as_str()), (StatusCode::NO_CONTENT, ""));
+    assert_eq!(store.current_revision(), before + 1, "the write is in");
+    let left = store.execute_query_str("ASK { <urn:ex:x> a <urn:ex:B> }")?;
+    let left = String::from_utf8(left.payload)?;
+    assert!(left.contains("false"), "the write is in: {left}");
+    // The data is repaired: only a check that ended would have let the store out.
+    assert!(state.is_quarantined(), "the check after the write ended");
+    let (status, _, body) = send(&app, ADMIN, Method::GET, "/readyz", None).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("quarantined"), "{body}");
+    let log = String::from_utf8(std::mem::take(&mut *LOG.lock().expect("the log")))?;
+    let told = "revalidation after a commit in quarantine failed";
+    let lines: Vec<&str> = log.lines().filter(|line| line.contains(told)).collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(lines[0].contains(AT_THE_LIMIT), "{log}");
     Ok(())
 }
 
