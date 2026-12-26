@@ -10,8 +10,8 @@ The terms come only from the private overlay NRESE_BENCH_PRIVATE names (benches/
 - and, in the optional publish-deny-added.txt, the marks (a Python regular expression per line, ignoring case) of records
   that aren't public. Older published lines hold some, so only a change that brings more of one than it takes away is
   refused, in lines and in the names of files: at commit the staged change, at push all the commits as one change since
-  they left BASE (and SHOWN). So is any message with one. A mark names nobody: it is printed, with the files that add it,
-  but for a name a term matches.
+  they left BASE (and SHOWN). So is any message with one, and a branch's name. A mark names nobody: it is printed, with
+  the files that add it, but for a name a term matches.
 A derived term matches as a whole word. One shorter than SHORTEST can't be matched safely that way: it is counted
 and named by its field, never matched alone (a pattern in the list can cover it). Every term is matched line by
 line: a pattern's ^ and $ are a line's ends.
@@ -21,7 +21,7 @@ It prints where a term was found, never the term or the line. Exit 0: none found
 terms and the kinds of marks it has. An overlay with none of either is told in a line of its own; a push is refused then.
 
     python scripts/lib/private_terms.py commit
-    python scripts/lib/private_terms.py quick BASE HEAD
+    python scripts/lib/private_terms.py quick BASE HEAD [REF]
         as push, for the quick check, which goes on where the overlay lacks a list
     python scripts/lib/private_terms.py push BASE HEAD [REF [SHOWN]]
         the commits in HEAD that BASE doesn't hold (the hook's BASE: the remote's own head for a branch it has):
@@ -411,6 +411,8 @@ def pushed(terms: Terms, marks: Marks, base: str, head: str, ref: str, shown: st
     found = []
     if ref and terms.search(ref.removeprefix("refs/heads/")):
         found.append("the branch name matches")
+    if named := sorted(set(marks.found(ref))):
+        marks.said.append(f"the branch's name has the mark {', '.join(named)}: rename the branch")
     commits = unshown(base, head, shown)
     for commit, *parents in commits:
         short = commit[:9]
@@ -469,8 +471,8 @@ def main(argv: list[str]) -> int:
     if not folder:
         print(f"private terms: no overlay configured ({PRIVATE}), nothing to check")
         return 0
-    if len(argv) not in {"commit": range(1, 99), "quick": (3,), "push": (3, 4, 5)}.get(argv[0] if argv else "", ()):
-        print("usage: private_terms.py commit | quick BASE HEAD | push BASE HEAD [REF [SHOWN]]", file=sys.stderr)
+    if len(argv) not in {"commit": range(1, 99), "quick": (3, 4), "push": (3, 4, 5)}.get(argv[0] if argv else "", ()):
+        print("usage: private_terms.py commit | quick BASE HEAD [REF] | push BASE HEAD [REF [SHOWN]]", file=sys.stderr)
         return 2
     try:
         marks = Marks(folder)

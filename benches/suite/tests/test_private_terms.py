@@ -249,7 +249,23 @@ class PrivateTerms(unittest.TestCase):
                 self.assertEqual((done.returncode, "the change adds the mark" in done.stdout), (1, True) if want else (0, False),
                                  f"SPEC marks\n{done.stdout}{done.stderr}")
                 self.assertIn(want or "none found", done.stdout, "SPEC marks-shown")
+        blob, here = (subprocess.run(["git", "-C", str(self.repo), *args], input=text, check=True, capture_output=True, text=True,
+                                     env=self.env).stdout.strip() for args, text in
+                      ((("hash-object", "-w", "--stdin"), "../ZK-2/x"), (("rev-parse", "HEAD"), "")))
+        for name, index, want in (("nothing changed", None, 0), ("a mode alone", ("--chmod=+x", "old.txt"), 0),
+                                  ("a link's target", ("--add", "--cacheinfo", f"120000,{blob},link"), 1),
+                                  ("a submodule's path", ("--add", "--cacheinfo", f"160000,{here},ZK-2/mod"), 1),
+                                  ("a binary file", "raw.bin", 1)):
+            with self.subTest(name):
+                self.git("reset", "-q", "--hard", old)
+                if index == "raw.bin":
+                    (self.repo / index).write_bytes(b"\x00\xff ZK-2\x00\n")
+                    index = ("--add", "raw.bin")
+                if index:
+                    self.git("update-index", *index)
+                self.assertEqual(self.check("commit").returncode, want, "SPEC marks: whatever kind of change")
         self.git("reset", "-q", "--hard", old)
+        self.git("clean", "-qfd")
         self.git("mv", "old.txt", "ZK-3.txt")
         self.commit("a name with a mark")
         self.git("mv", "ZK-3.txt", "docs-of-ZK-3.txt")
@@ -316,11 +332,16 @@ class PrivateTerms(unittest.TestCase):
         self.assertEqual(push(old).returncode, 0, "SPEC marks-net: taken out again")
         self.git("branch", "unknown", line)
         self.merge(line)
-        for name, base, shown in (("a base before the merge", first, (line,)), ("the line itself", line, ()),
+        # A push to main leaves out what SHOWN, the remote's line, holds; the gate gives it for no other push.
+        for name, base, shown in (("to main, a base before the merge", first, (line,)), ("the line itself", line, ()),
                                   ("no SHOWN to be had", line, ("unknown",))):
             with self.subTest(name):
                 done = push(base, *shown)
                 self.assertEqual(done.returncode, 0, f"SPEC marks-merge: the line's own\n{done.stdout}{done.stderr}")
+        self.assertIn("adds the mark ZK-3, in ", push(first).stdout, "SPEC marks: a package's published branch is read whole")
+        for tier in ("quick", "push"):
+            done = self.check(tier, line, "HEAD", "refs/heads/fix/zk-7-again")
+            self.assertEqual((done.returncode, "the branch's name has the mark ZK-7" in done.stdout), (1, True), f"SPEC marks-branch: {tier}")
         self.git("tag", "clean")
         told = self.commit_message("the repair of ZK-5")
         self.assertIn(f"commit {told[:9]}: message has the mark ZK-5\n", push(line).stdout, "SPEC marks-message")
