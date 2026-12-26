@@ -471,6 +471,14 @@ class Repeats(unittest.TestCase):
         self.assertRegex(dl["nrese_runs"][0]["detail"], "missing input: .*expect.json.* answer")
         self.assertEqual(sides.order, ["hermit", "nrese", "hermit"])
 
+    def test_a_run_of_ours_that_failed_fails_the_comparison_unless_the_case_declares_it(self):
+        for status, declared, code in (("ok", None, 0), ("off-route", None, 0), ("gave-up", "gave-up", 0), ("ok", "gave-up", 0),
+                                       ("failed", None, 1), ("wrong", None, 1), ("gave-up", None, 1), ("failed", "gave-up", 1)):
+            with self.subTest(status=status, declared=declared):
+                sides = Sides([(status, 2.0, "consistent")], hermit=[("consistent", 30)])
+                case = {**DL, "systems": ["hermit:dl"], **({"outcome": declared} if declared else {})}
+                self.assertEqual(competed(case, 1, sides.run_case, sides.docker)[0]["exit"], code)
+
     def test_nemo_and_nrese_reason_once_in_every_repetition(self):
         sides = Sides([("ok", ms, "42") for ms in (3.0, 1.0, 2.0)], nemo=[(30, 42), (10, 42), (20, 42)])
         found = competed(RULES, 3, sides.run_case, sides.docker)[0]["comparisons"]["nemo:custom"]
