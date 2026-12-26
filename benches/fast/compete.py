@@ -653,6 +653,7 @@ def compete(args) -> int:
     batch = fast.hosts.evidence_path(results_home() / stamp, fast.hosts.private_session(), fast.ROOT)
     report_path = fast.hosts.evidence_path(batch / "compete.json", fast.hosts.private_session(), fast.ROOT)
     batch.mkdir(parents=True, exist_ok=True)
+    fast.SLOT_LOG = fast.hosts.evidence_path(batch / "watch.jsonl", fast.hosts.private_session(), fast.ROOT)
 
     def save():
         fast.hosts.evidence_path(report_path).write_text(json.dumps(report, indent=1), encoding="utf-8")

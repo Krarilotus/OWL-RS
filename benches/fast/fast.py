@@ -230,6 +230,10 @@ def queue_label() -> list[str]:
     return ["--label", f"nrese.queue={os.environ['QUEUE_JOB']}"] if os.environ.get("QUEUE_JOB") else []
 
 
+# Where each slot's reading is kept, a line a slot (compete.py: watch.jsonl beside its record); None: with the case's record alone.
+SLOT_LOG: Path | None = None
+
+
 @contextlib.contextmanager
 def quiet_slot(what: str):
     """Holds the machine's quiet slot (scripts/quiet-slot.sh: one timing at a time, no build of
@@ -263,12 +267,15 @@ def quiet_slot(what: str):
         holder.wait(timeout=60)
         reading.update(watch_record(kept, "case", unwatchable(slot=True)))
         kept.unlink(missing_ok=True)
+        if SLOT_LOG:
+            with open(SLOT_LOG, "a", encoding="utf-8") as log:
+                log.write(json.dumps({"what": what, **reading}) + "\n")
 
 
 def unwatchable(slot: bool = False) -> str | None:
     """Why what this process times can't be watched here, if it can't. The Docker runtime's own
-    containers aren't the measurement's process family, so the watcher would count them as load."""
-    return ("docker runtime" if runtime() != "native"
+    containers aren't the measurement's process family: the watcher knows them by a slot's token alone."""
+    return ("docker runtime" if runtime() != "native" and not slot
             else "GATE_QUIET=0" if not slot and os.environ.get("GATE_QUIET") == "0"
             else None if Path("/proc").is_dir() else "not Linux")
 
@@ -281,7 +288,7 @@ def watch_record(verdict: Path, scope: str, why: str | None = None) -> dict:
     except (OSError, ValueError):
         found = {}
     watch = {"verdict": found.get("verdict", "unwatched"), "watcher": found.get("watcher", 1) if found else 2,
-             "scope": scope, "samples": found.get("samples", 0), "unowned_share": found.get("unowned_share", 0.0)}
+             "scope": scope, "samples": found.get("samples", 0), "unowned_share": found.get("unowned_share", 0.0), **({"disturbers": found["disturbers"]} if found.get("disturbers") else {})}
     if watch["verdict"] == "unwatched":
         watch["why"] = why or found.get("why") or "the watcher wrote no verdict"
     return watch
