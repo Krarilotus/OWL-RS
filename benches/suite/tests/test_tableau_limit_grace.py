@@ -90,6 +90,24 @@ class RepeatedFiles(unittest.TestCase):
     def test_a_tool_that_ignores_every_limit_is_still_killed(self):
         self.assertEqual(measured(self.case(), float("inf"))["status"], "timeout")
 
+    def killed_after(self, case: dict) -> float:
+        with patch.object(fast, "native", side_effect=lambda text: text), \
+                patch.object(fast, "container", return_value=(124, "", "timed out", 1)) as run:
+            fast.measure(case, "contract", 1, {}, {}, DATA)
+        return run.call_args.kwargs["timeout"]
+
+    def test_many_files_are_killed_after_an_hour_at_most(self):
+        # dl-datatypes hands over 600 files of 300 s each: 50 hours, if every one used its limit.
+        case = next(c for c in cases.load() if c["name"] == "dl-datatypes")
+        self.assertEqual((case["repeat"], "data_alt" in case, "timeout_s" in case), (300, True, False))
+        self.assertEqual(self.killed_after(case), 3600)
+
+    def test_a_file_s_own_limit_is_never_cut_by_the_hour(self):
+        for repeat in (1, 12):
+            with self.subTest(files=repeat):
+                case = {**self.case(), "timeout_s": 7200, "repeat": repeat}
+                self.assertEqual(self.killed_after(case), 7200 + fast.TOOL_GRACE_S)
+
 
 if __name__ == "__main__":
     unittest.main()
