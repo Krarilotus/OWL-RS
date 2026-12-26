@@ -675,6 +675,47 @@ fn a_restore_over_a_store_with_reasoning_names_the_store() {
     }
 }
 
+/// Spec (`docs/ops/backups.md`): a restore goes into a directory that holds no store. One that
+/// can't be listed may hold one: it is refused by its own name, and a checkpoint in it stays.
+/// Unix only; as root, where the mode doesn't keep the directory closed, nothing is checked.
+#[cfg(unix)]
+#[test]
+fn a_restore_refuses_a_directory_it_cannot_list() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let backup = image("");
+    let mode = |dir: &Path, bits| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(bits)).expect("a mode")
+    };
+    for (way, restore) in RESTORES {
+        let dir = tempfile::tempdir().expect("dir");
+        restore(backup.path(), dir.path()).unwrap_or_else(|error| panic!("{way}: {error}"));
+        let mut held = contents(dir.path()).into_keys();
+        let checkpoint = held.find(|name| name.extension().is_some_and(|end| end == "nck"));
+        let checkpoint = dir.path().join(checkpoint.expect("a checkpoint"));
+        std::fs::remove_file(&checkpoint).expect("removed");
+        std::fs::write(&checkpoint, "another store's").expect("written");
+        let before = contents(dir.path());
+        mode(dir.path(), 0o300);
+        let listed = std::fs::read_dir(dir.path()).is_ok();
+        let restored = restore(backup.path(), dir.path());
+        mode(dir.path(), 0o700);
+        if listed {
+            eprintln!("not checked (the directory opens: root?)");
+            return;
+        }
+        assert!(
+            contents(dir.path()) == before,
+            "{way}: changed: {restored:?}"
+        );
+        let error = restored.expect_err(way);
+        let path = format!("{}: ", dir.path().display());
+        assert!(
+            error.contains(&path) && error.contains("denied"),
+            "{way}: {error}"
+        );
+    }
+}
+
 /// Spec (`docs/ops/backups.md`): an image that holds only the server's own graphs is restored,
 /// since the restore can't know what the directory will be opened as. It opens as the server's own
 /// store; as a repository, once its file says that it is one.
