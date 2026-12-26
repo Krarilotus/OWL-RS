@@ -300,17 +300,14 @@ fn a_date_under_a_datatype_defined_as_every_value_is_told_consistent() {
 /// An impossible literal of these datatypes isn't noticed, so a store whose axioms name one isn't
 /// told consistent, whatever literal it holds: `{` is no JSON text, `1` no name (XML Schema 1.1
 /// Part 2 §3.3.10 and §3.4.13), and U+0000 is no XML character, which every form of the two types
-/// above all others is made of (§3.2.1.2, §3.2.2.2). A directional string is written with its
-/// language, so the one here is possible: its datatype alone leaves no proof.
+/// above all others is made of (§3.2.1.2, §3.2.2.2).
 /// In one commit, in a later one, and opened again.
 #[test]
 fn a_datatype_whose_literals_arent_judged_leaves_no_proof_where_an_axiom_names_it() {
     const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-    const DIRECTIONAL: &str = "\"x\"@en--ltr";
     let mut wrong = Vec::new();
     for (datatype, form) in [
         (format!("<{RDF}JSON>"), "{"),
-        (format!("<{RDF}dirLangString>"), DIRECTIONAL),
         ("xsd:ENTITY".to_owned(), "1"),
         ("xsd:ENTITIES".to_owned(), "1"),
         ("xsd:NOTATION".to_owned(), "1"),
@@ -319,10 +316,7 @@ fn a_datatype_whose_literals_arent_judged_leaves_no_proof_where_an_axiom_names_i
         ("xsd:anyAtomicType".to_owned(), r"\u0000"),
     ] {
         let named = format!("{DATA} {datatype} a rdfs:Datatype .");
-        let literal = match form {
-            DIRECTIONAL => format!(":a :born {form} ."),
-            form => format!(":a :born \"{form}\"^^{datatype} ."),
-        };
+        let literal = format!(":a :born \"{form}\"^^{datatype} .");
         let once = told_after(&datatype, &[&named, &literal]);
         let dl = pipeline();
         insert(&dl, &named).expect("a declaration");

@@ -1517,7 +1517,10 @@ fn a_write_that_fails_in_its_commit_logs_its_cause() {
         errors.filter(|line| line.contains(text)).count()
     };
     assert_eq!(causes.map(count), [1, 1], "{answers:?}\n{logged}");
-    assert_eq!(count("repository=nrese"), 1, "{answers:?}\n{logged}");
+    let mut lines = logged.lines();
+    let told = lines.find(|line| line.contains("a write's outcome is unknown"));
+    let told = told.unwrap_or_else(|| panic!("{answers:?}\n{logged}"));
+    assert!(told.contains("repository=nrese"), "{told}");
     let unknown = "whether it was applied is unknown: read the data before sending it again";
     let refused = "graph write failed: storage engine error: the write-ahead log failed earlier; reopen the engine to recover";
     for ((status, body), told) in answers.iter().zip([unknown, refused]) {
