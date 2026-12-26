@@ -1,7 +1,7 @@
 # Datalog programs on the rule engines' home turf
 
 The same Datalog program on the same facts, on NRESE and on the engines whose strength it
-is: Soufflé, Nemo, VLog and GLog. Every engine runs in its own
+is: Soufflé, Nemo, VLog, GLog and FlowLog. Every engine runs in its own
 language and its own documented configuration; every answer is checked before a time
 counts.
 
@@ -19,7 +19,10 @@ NRESE_BIN=.../nrese-server python3 datalog.py run --cases cspa-httpd --threads 4
 | `program.py` | one program read once (FlowLog's syntax, or VLog's over triples) and written for each engine |
 | `datalog.py` | the driver: prepare, translate, run; rows in the suite's schema |
 | `programs/flowlog/` | FlowLog's benchmark programs, vendored (Apache-2.0, `flowlog-rs/vldb26-artifact` at `abf3e47`) |
-| `souffle/`, `vlog/` | the images: Soufflé 2.5 from the checksummed release; VLog 1.3.7 and GLog from pinned commits, their Trident and KOGNAC pinned too |
+| `souffle/`, `vlog/`, `flowlog/` | the images: Soufflé 2.5 from the checksummed release; FlowLog 0.7.0, VLog 1.3.7 and GLog from pinned commits, their Trident and KOGNAC pinned too |
+
+The images are built once per host, before any timed step: `docker build -t nrese-bench/flowlog:0.7.0
+benches/reasoning/datalog/flowlog`, the others alike (`IMAGES` in `datalog.py`).
 
 ## The cases
 
@@ -42,6 +45,7 @@ NRESE_BIN=.../nrese-server python3 datalog.py run --cases cspa-httpd --threads 4
 | Soufflé 2.5 | CSV (programs over triples: a table of N-Triples terms) | `souffle -o` (compiled; compilation timed apart), then the binary with `-j N` | N |
 | Nemo 0.10.1 | CSV, or the N-Triples | `nmo -e none` | one, by design |
 | VLog 1.3.7 | CSV in memory, or a Trident store (`vlog load`) | `vlog mat` | one (its default; `--vlog-threads` runs `--multithreaded 1 --nthreads N`) |
+| FlowLog 0.7.0 | CSV; its own suite's programs only | `flowlog-compiler` (compilation timed apart), then the binary with `-w N` | N |
 | GLog | as VLog | `vlog tgchase --querycont 1 --edbcheck 1 --rewritecliques 0 --delProofs 0` (`GLOG_OPTIONS`) | one |
 
 VLog and GLog print no count of what they derived: every run stores the materialisation
@@ -71,11 +75,14 @@ Peak memory is sampled from `docker stats`.
 ### What is checked
 
 `--qualify` (a run before the timed ones) counts every derived
-relation: NRESE by a SPARQL count over its closure, Soufflé by `.printsize`, Nemo and VLog
+relation: NRESE by a SPARQL count over its closure, Soufflé and FlowLog by `.printsize`, Nemo and VLog
 by the exported relation. Each count is a `query` row `count:REL`, compared with the
 published count where there is one and across the engines (the suite's disputes). A timed
 run's total of derived facts must equal the published total or the engine's own qualified
-one (`qualified.json`); otherwise the row is `wrong`, never a time.
+one (`qualified.json`); otherwise the row is `wrong`, never a time. A system without such a
+total isn't timed, and the run fails and names it. So does a qualifying run in which two engines
+count a relation differently: it names each engine's count and keeps no total of theirs. Which of them
+is right it doesn't say; two can share a mistake.
 
 ### What an engine can't express is reported, never approximated
 
@@ -83,7 +90,8 @@ NRESE's user rules are
 over triples, so relations of arity 3 or more (Galen, Doop) and negation (Doop) are `not
 expressible`; VLog has no comparisons (same generation's `x != y`), and the wildcard in
 Doop is left out until a run confirms its negation. Each such pair is a `skipped` row with
-the reason.
+the reason, and where the system was named (`--systems` without `--able`) the run fails and
+names it too.
 
 ## Licences
 

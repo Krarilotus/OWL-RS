@@ -47,6 +47,18 @@ the backlog.
 Licensed systems run on our machines only; their rows carry
 `publish = permission` and their numbers are never committed ([competitors/README.md](../competitors/README.md)).
 
+## Geographica 2: the form every store is asked in
+
+The real-world data and queries aren't the published files as they stand: those left some stores without an answer.
+
+- **Data:** the archives write each WKT literal with a reference-system prefix as Strabon spells it. RDF4J evaluates no
+  such literal, and the paper loaded every store but Strabon without it. [prepare.sh](geographica2/prepare.sh) removes the
+  prefix from 123,842 literals and changes nothing else.
+- **Queries:** the published lists are one store's dialect of the micro queries (`ext:area`, buffers in degrees) and another
+  draw of the macro queries' parameters. `queries/real` and `queries/census` hold what the benchmark's own runtime (commit
+  `8bc1fe1`) sends RDF4J, GeoSPARQL's functions with metres, and every store gets the same text. One query keeps Strabon's
+  `strdf:extent`, which GeoSPARQL has no function for.
+
 ## Findings so far
 
 - Vector search, filtered recall (defect, fixed 12 October): `vector-knn-filtered`'s

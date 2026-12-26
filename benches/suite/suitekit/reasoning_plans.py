@@ -1,5 +1,5 @@
 """The reasoning group's workloads whose kits run their own drivers (Plan kind `driver`):
-the rule engines' programs (benches/reasoning/datalog: Soufflé, Nemo, VLog, GLog and NRESE on
+the rule engines' programs (benches/reasoning/datalog: Soufflé, Nemo, VLog, GLog, FlowLog and NRESE on
 the same program and facts), view maintenance under readers (benches/reasoning/maintenance)
 and LDBC SPB (benches/reasoning/spb). `suite.py run --workloads claros` runs them as it runs
 any workload, their rows in the run's results.csv, regime `custom` (a named rule program).
@@ -17,7 +17,7 @@ from pathlib import Path
 DATALOG = "benches/reasoning/datalog/datalog.py"
 MAINTENANCE = "benches/reasoning/maintenance/maintenance.py"
 SPB = "benches/reasoning/spb/spb.py"
-RULE_ENGINES = {"nrese", "souffle", "nemo", "vlog", "glog"}
+RULE_ENGINES = {"nrese", "souffle", "nemo", "vlog", "glog", "flowlog"}
 
 
 def Plan(*args, **kwargs):
@@ -39,12 +39,12 @@ def rules(workload: str):
     """A workload of the datalog kit: prepare, qualify (untimed), then the timed repetitions."""
     def make(root: Path, tier: str, settings: dict):
         case = datalog_case(root, workload, tier)
-        plan = Plan(workload, tier, kind="driver", systems=set(RULE_ENGINES), regimes=["custom"],
+        plan = Plan(workload, tier, kind="driver", systems=RULE_ENGINES - ({"flowlog"} if workload != "datalog-graphs" else set()), regimes=["custom"],
                     note="the datalog kit's driver: qualified counts first, then timed")
         if case is None:
             plan.unavailable = f"no case of benches/reasoning/datalog/cases.toml is {workload} {tier}"
             return plan
-        run = [sys.executable, DATALOG, "run", "--cases", case, "--systems", "{systems}"]
+        run = [sys.executable, DATALOG, "run", "--cases", case, "--systems", "{systems}", "--able"]
         plan.driver = [[sys.executable, DATALOG, "prepare", "--cases", case],
                        [*run, "--qualify", "--runs", "1", "--results", "{results}/qualify"],
                        [*run, "--runs", "{runs}", "--qualified", "{results}/qualify/qualified.json",
