@@ -98,6 +98,9 @@ REPORTS = Path(os.environ.get("NRESE_BENCH_REPORTS") or Path.home() / "nrese-ben
 CASE_TIMEOUT_S = 900
 # A tool handed the case's limit stopped itself up to 1.7 s past it (the tableau, October 2026).
 TOOL_GRACE_S = 10
+# A DL tool's process is killed after this at most, however many files it is handed: each within its
+# limit, they could take days. One file's limit is never cut. The catalogue's longest needs minutes.
+TOOL_KILL_S = 3600
 ENV = {**os.environ, "MSYS_NO_PATHCONV": "1"}
 
 
@@ -1436,8 +1439,10 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                    "--memory-mib", envelope, *files]
         # The tool stops itself at its limit and says so (`gave-up`); its clock starts after
         # reading and normalising, each file's anew. The harness's kill is the backstop, that limit
-        # and TOOL_GRACE_S for every file: a tool that ignores it still ends as `timeout`.
-        backstop = timeout_s and max(timeout_s, (int(timeout) + TOOL_GRACE_S) * len(files))
+        # and TOOL_GRACE_S for every file, TOOL_KILL_S at most: a tool that ignores it still ends
+        # as `timeout`.
+        one = int(timeout) + TOOL_GRACE_S
+        backstop = timeout_s and max(timeout_s, one, min(one * len(files), TOOL_KILL_S))
         # Fresh processes (`processes`), their rows pooled; a failing one ends the case.
         rows, wall = [], 0.0
         for _ in range(int(case.get("processes", 1))):

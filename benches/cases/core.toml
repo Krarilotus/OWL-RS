@@ -3113,6 +3113,9 @@ guards = ["investigation #1, #2, B2"]
 # - eq-cascade-D: 6 D - 2 for each of 1,000 chains. prp-fp equates b_i and c_i at each depth: 4 D
 #   sameAs statements. Between two depths b_i and c_i each have one value and get the other's:
 #   2 (D - 1). The chain's head has both values asserted. No other rule reads these terms.
+# eq-ref is left out, by NRESE and by Nemo's rule file alike: `x sameAs x` for every term of the data
+# would double the store and says nothing (docs/spec/reasoning-semantics.md). So a member is stated the
+# same as itself only where eq-sym and eq-trans give it, in a class of two.
 [[case]]
 name = "eq-lubm10-one"
 area = "reasoning"
