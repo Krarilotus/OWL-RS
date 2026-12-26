@@ -56,7 +56,7 @@ import program as P  # noqa: E402
 from suitekit import hosts, ns, quiet  # noqa: E402
 from suitekit.manifest import Manifest  # noqa: E402
 from suitekit.runtime import DockerRuntime, Mount, Spec, memory_fields  # noqa: E402
-from suitekit.schema import Result, Writer  # noqa: E402
+from suitekit.schema import Result, Writer, read  # noqa: E402
 
 # RDFox isn't among them: we hold no licence for it, so it runs nowhere here. Its
 # home turf runs NRESE against VLog and GLog on RDFox's own programs; RDFox's published
@@ -383,8 +383,7 @@ class Run:
     def counts(self, counts: dict[str, int | None], note: str):
         """The qualifying counts, one row per derived relation; where every count is there
         and none contradicts a published one, the engine's total becomes the one its timed
-        runs must reproduce (qualified.json). Counts that differ between engines without a
-        published one are the suite's disputes (benches/suite/suitekit/summary.py)."""
+        runs must reproduce (qualified.json), unless another engine counts otherwise (differing())."""
         passed = True
         for rel in self.program.derived:
             n = counts.get(rel)
@@ -584,6 +583,22 @@ class Run:
             self.counts(counts, "the stored materialisation's lines")
 
 
+def differing(results: Path, case: dict) -> list[str]:
+    """The case's relations that two engines count differently, by every qualifying run in `results`: each engine and its count.
+    Who is right isn't said, two may share a mistake; none of them keeps a total its timed runs could be checked by."""
+    found: dict[str, dict[str, str]] = {}
+    for r in read(results / "results.csv"):
+        if r["task"] == "count" and r["item"] and r["rows"] != "" and (r["workload"], r["tier"]) == (workload(case), tier(case)):
+            found.setdefault(r["item"].removeprefix("count:"), {})[r["system"]] = r["rows"]
+    found = {rel: by for rel, by in found.items() if len(set(by.values())) > 1}
+    totals = results / "qualified.json"
+    if found and totals.exists():
+        out = {f"{case['name']}/{system}" for by in found.values() for system in by}
+        kept = {k: v for k, v in json.loads(totals.read_text(encoding="utf-8")).items() if k not in out}
+        hosts.evidence_path(totals).write_text(json.dumps(kept, indent=1) + "\n", encoding="utf-8")
+    return [f"{rel} on {case['name']}: {', '.join(f'{system} {n}' for system, n in by.items())}" for rel, by in found.items()]
+
+
 def line_count(path: Path) -> int | None:
     if not path.exists():
         return None
@@ -724,7 +739,10 @@ def cmd_run(args):
         print(f"{writer.bad} rows wrong, failed or timed out")
     if missing:
         print(f"asked for and not run: {'; '.join(missing)}")
-    return int(bool(writer.bad or missing))
+    differ = [line for name in selected(args.cases) for line in differing(results, cases()[name])] if args.qualify else []
+    if differ:
+        print(f"counted differently: {'; '.join(differ)}")
+    return int(bool(writer.bad or missing or differ))
 
 
 class CountingWriter(Writer):

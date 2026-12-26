@@ -80,7 +80,9 @@ by the exported relation. Each count is a `query` row `count:REL`, compared with
 published count where there is one and across the engines (the suite's disputes). A timed
 run's total of derived facts must equal the published total or the engine's own qualified
 one (`qualified.json`); otherwise the row is `wrong`, never a time. A system without such a
-total isn't timed, and the run fails and names it.
+total isn't timed, and the run fails and names it. So does a qualifying run in which two engines
+count a relation differently: it names each engine's count and keeps no total of theirs. Which of them
+is right it doesn't say; two can share a mistake.
 
 ### What an engine can't express is reported, never approximated
 
