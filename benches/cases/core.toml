@@ -2933,6 +2933,21 @@ systems = []
 est_min = 1
 
 [[case]]
+name = "tiny-ql"
+area = "query"
+what = "three questions of 2 to 20 rows under OWL 2 QL over a property that an axiom generates: a join, a join with a text search, and a FILTER EXISTS with a text search inside. So short that preparing one shows, which longer queries hide. In each some rows fail"
+semantics = "owl2-ql"
+data = "tiny things=2000"
+args = ["--reason", "owl2-ql", "--runs", "50", "--batch", "100"]
+queries = "tiny-ql"
+metric = "sum_p50_ms"
+check = { "q.join.rows" = "expect.few", "q.search.rows" = "expect.rare", "q.search-exists.rows" = "expect.found" }
+route = { "q.join.operators" = "has union", "q.search.operators" = "has text search", "q.search-exists.operators" = "has semi join" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "filter-pattern"
 area = "operator"
 what = "a FILTER with one regular expression, a word in ing and a word in small letters after it, over 65,536 short texts, one thread. Read by time, not by count: what a search costs here lies in memory and shared tables, which instructions don't show"

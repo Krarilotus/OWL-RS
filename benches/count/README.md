@@ -82,10 +82,14 @@ share can cost far more time than instructions, so only a time beside a row clea
 ratio to the release stands above its lowest in them, and at which commit that was. A row that is above it by more
 than its bound, or above any other of them, both spreads taken off, stands first every night, whatever it says against
 the release, until it is back or somebody accepts it: from then on, the tables before that day are no longer given. That
-accepts everything they hold, the other rows' rises too.
+accepts everything they hold, the other rows' rises too. A row with a wider bound that is above its best by more than
+0.5 % says so in words, whatever else it says.
 
 - Only the same row counts: its definition, its query's and update's text, for a landing row the runner's source, and
-  the head's own answer. If the perf lab has changed, the row says so: the change may then be the lab's.
+  the head's own answer. A row that isn't comparable with the release is held against a night when it wasn't either. If the
+  perf lab has changed, the row says so: the change may then be the lab's.
+- The shortest rows need a table whose processes started like today's: relative paths, a fixed environment. The
+  length of a path among a program's arguments moves them by about 1 %.
 - Only a head in this head's history counts, so a package isn't held against a line it doesn't hold.
 - "Not known" is not "unchanged". Under the table stands how many rows have a best, and which tables were left out.
 
@@ -93,7 +97,7 @@ accepts everything they hold, the other rows' rises too.
 
 | It says | When |
 |---|---|
-| **more** | by more than the bound (0.5 %; 1 % for the classifications), the spread taken off |
+| **more** | by more than the bound (0.5 %; 1 % for the classifications, 1.5 % for two repeated LIMIT queries), the spread taken off |
 | fewer | by more than the spread and more than the bound |
 | more, within its bound | by more than the spread |
 | no more | the rest that was compared |
@@ -103,6 +107,12 @@ accepts everything they hold, the other rows' rises too.
 | not comparable, not compared | the sides answer differently, or one of them doesn't build; both are one program |
 | no count | a run failed or answered wrongly; every row, if the job didn't end well or a file is missing |
 
+- **Code lines missed, branches mispredicted,** the release to the head, a call: for the smallest rows, simulated in three
+  runs beside the five, with a second-level cache (`[code]` in `night.toml`). A query can be slower at the same count because the
+  processor waits for code. They don't change what the row says. It is **to be timed** where it mispredicts 5 % more branches, and
+  more by 200 or by 3 for each 1,000 instructions of the release, whichever is less: the first line names it. All three
+  numbers are provisional. **A row without the mark isn't cleared:** a query can be slower with no more instructions and no more
+  mispredicted branches, so only a time clears it.
 - **The planted loss:** one row's query runs 2 % more often on the head than the row says. If the report
   doesn't find that, beyond what the same query's own row shows, no row counts.
 - **The route:** where a side's plan lacks an operator the row names, the row says so beside its figure, which

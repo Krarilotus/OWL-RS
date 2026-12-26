@@ -100,6 +100,14 @@ TOOL_PHASES = {"classify-el": ("read", "normalise", "prepare", "saturate", "asse
                # The server's answer to GET /dataset/classification (fast.py endpoint_script).
                "endpoint-classify": ("request",)}
 WHOLE_RUN = "wall"
+
+
+def seconds_step_ms(metric: str) -> float:
+    """What a time the perf lab prints in seconds (fast.py ms_scale()) moves in, in ms: six decimals of a second, but
+    three for the commits' whole time."""
+    return 1.0 if metric == "commits.whole_s" else 1e-3
+
+
 REQUIRED = ("name", "area", "what", "semantics", "data", "metric", "cap_gb", "systems")
 
 
