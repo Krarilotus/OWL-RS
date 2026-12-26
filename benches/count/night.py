@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import statistics
+import string
 import subprocess
 import sys
 import tomllib
@@ -85,7 +86,8 @@ def generate(rows: dict, work: Path) -> dict[str, Path]:
     files = {}
     for spec in dict.fromkeys(x for row in rows.values() if "landing" not in row for x in (row["data"], row.get("twice")) if x):
         kind, *settings = spec.split()
-        files[spec] = work / f"data-{len(files)}.{'ttl' if 'turtle' in kind else 'nt'}"
+        # One character each: a name's length is a part of what a process sees at its start.
+        files[spec] = work / f"data-{(string.digits + string.ascii_lowercase)[len(files)]}.{'ttl' if 'turtle' in kind else 'nt'}"
         subprocess.run([work / "bin/lab-after", "generate", kind, files[spec], *settings], check=True, timeout=900, stdout=subprocess.DEVNULL)
     return files
 
@@ -373,10 +375,10 @@ def earlier(files: list[str], pair: str) -> tuple[list[dict], list[str]]:
 def above_best(row: dict, tables: list[dict], lab: str, start: str) -> dict:
     """How far the row's ratio to the release stands above its lowest in TABLES, and whose that was; and whether it rose against
     any of them by more than the bound, both spreads taken off: a noisy lowest one hides nothing. Nothing where no table has
-    the same row, steady and with the same answer of the head, nor for a short row where the processes started otherwise."""
+    the same row, comparable, steady and with the same answer of the head, nor for a short row where the processes started otherwise."""
     same = [(then["ratio"], then["spread"], table) for table in tables for then in table["rows"]
-            if "ratio" in row and "ratio" in then and then["says"] != "unsteady" and row["definition"]["texts"] is not None
-            and (table.get("start", "") == start or then.get("after", SHORT) >= SHORT and "subject" not in then["definition"]) and all(row[x] == then.get(x) for x in ("row", "definition", "answered"))]
+            if "ratio" in row and "ratio" in then and then["says"] not in UNKNOWN and row["definition"]["texts"] is not None
+            and (table.get("start", "") == start or then["after"] >= SHORT and "subject" not in then["definition"]) and all(row[x] == then.get(x) for x in ("row", "definition", "answered"))]
     if not same or row["says"] == "planted":
         return {}
     lowest, _, table = min(same, key=lambda one: one[0])
