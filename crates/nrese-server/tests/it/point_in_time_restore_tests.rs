@@ -168,7 +168,8 @@ fn entries(dir: &Path) -> std::io::Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
 }
 
 /// Spec (ops/backups.md, image backups): the image alone, without a log or a revision to stop
-/// at, restores into a data directory that holds no store, and what else is there stays: a
+/// at, restores into a data directory that holds no store, and what else is there stays, but for
+/// `store.role`, which the next open writes for what was restored: a
 /// stray file, a new disk's `lost+found`, or a server's own directory once its checkpoint and
 /// log are gone. Still refused, placing nothing: a directory with a store or with a removed
 /// store's certificate, and any used directory for a point-in-time restore.
@@ -217,7 +218,8 @@ fn an_image_alone_restores_beside_other_files() -> Result<(), Box<dyn Error>> {
         let (status, output) = run(dir, &[], None)?;
         seen.push(if status.success() {
             let after = entries(&path(dir))?;
-            let kept = before.iter().all(|(at, held)| after.get(at) == Some(held));
+            let mut others = before.iter().filter(|(at, _)| !at.ends_with("store.role"));
+            let kept = others.all(|(at, held)| after.get(at) == Some(held));
             let held = holds(&path(dir), &["o1", "o2"]);
             format!("{dir}: holds o1, o2: {held:?}; its files kept: {kept}")
         } else {

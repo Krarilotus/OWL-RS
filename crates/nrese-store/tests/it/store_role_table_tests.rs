@@ -587,16 +587,21 @@ fn image(graph: &'static str) -> tempfile::TempDir {
     backup
 }
 
-/// Both restores: of an image, and of one with a log up to a point.
-const RESTORES: [Way; 2] = [
-    // The first takes a directory with a repository's settings, the second none.
+/// Every restore: of an image, by itself or as the command does it, and up to a point.
+const RESTORES: [Way; 3] = [
+    // The first two take a directory with a repository's settings, the last none.
     ("of an image", |backup, dir| {
         nrese_store::image_backup::restore_image(backup, dir)
             .map(drop)
             .map_err(text)
     }),
-    ("up to a point", |backup, dir| {
+    ("of an image, by the command", |backup, dir| {
         nrese_store::restore_until(backup, dir, &[], None, None)
+            .map(drop)
+            .map_err(text)
+    }),
+    ("up to a point", |backup, dir| {
+        nrese_store::restore_until(backup, dir, &[], Some(1), None)
             .map(drop)
             .map_err(text)
     }),
@@ -649,6 +654,25 @@ fn a_restore_takes_only_a_directory_that_holds_nothing() {
     }
 }
 
+/// Spec (`docs/ops/backups.md`): a restore refuses a directory that holds a store and says so. It
+/// never takes that store's reasoning certificate for a removed store's, which is to be removed.
+#[test]
+fn a_restore_over_a_store_with_reasoning_names_the_store() {
+    let backup = image("");
+    for (way, restore) in RESTORES {
+        let dir = tempfile::tempdir().expect("dir");
+        restore(backup.path(), dir.path()).unwrap_or_else(|error| panic!("{way}: {error}"));
+        std::fs::write(dir.path().join("reasoning.state"), "x").expect("written");
+        let before = contents(dir.path());
+        let Err(error) = restore(backup.path(), dir.path()) else {
+            panic!("{way}: restored over a store");
+        };
+        assert!(error.contains("holds a store"), "{way}: {error}");
+        assert!(!error.contains("reasoning certificate"), "{way}: {error}");
+        assert!(contents(dir.path()) == before, "{way}: changed");
+    }
+}
+
 /// Spec (`docs/ops/backups.md`): an image that holds only the server's own graphs is restored,
 /// since the restore can't know what the directory will be opened as. It opens as the server's own
 /// store; as a repository, once its file says that it is one.
@@ -677,7 +701,7 @@ fn settings_do_not_speak_for_an_image_of_the_servers_own_graphs() {
     let backup = image(STATE_GRAPH);
     let dir = tempfile::tempdir().expect("dir");
     std::fs::write(dir.path().join("repository.json"), "{}").expect("settings");
-    let [(way, restore), _] = RESTORES;
+    let [(way, restore), ..] = RESTORES;
     restore(backup.path(), dir.path()).unwrap_or_else(|error| panic!("{way}: {error}"));
     let error = as_repository(dir.path(), |_| {}).expect_err("not known");
     assert!(error.contains("`role repository`"), "{error}");
