@@ -506,3 +506,10 @@ data: :g { :a :p :b . :a :p :c . :b :q :z . :c :q :z . }
 query: SELECT ?g ?n WHERE { GRAPH ?g { SELECT (COUNT(DISTINCT *) AS ?n) WHERE { ?x :p/:q ?z } } }
 oracle: SELECT ?g ?n WHERE { GRAPH ?g { SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { ?x :p/:q ?z } } }
 hand: :g 1
+
+name: COUNT(DISTINCT *) above an EXISTS with a path to an end it doesn't see
+data: :a a :C .
+query: SELECT (COUNT(DISTINCT *) AS ?d) WHERE { ?x a :C FILTER EXISTS { ?x :p _:m . _:m :q* ?w } }
+oracle: SELECT (COUNT(DISTINCT ?x) AS ?d) WHERE { ?x a :C FILTER EXISTS { ?x :p _:m . _:m :q* ?w } }
+kept: ?x
+hand: 1

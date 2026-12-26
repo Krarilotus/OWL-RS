@@ -76,8 +76,8 @@ pub(crate) fn gathered(
 }
 
 /// The variables of `pattern` that somebody may read: `returned` ([`gathered`]) or mentioned twice.
-/// `COUNT(DISTINCT *)` reads all of them, and names none. What an expression with an `EXISTS` binds
-/// counts as read: such a one may call, search or fail by the values it is given.
+/// `COUNT(DISTINCT *)` reads all that its group binds, and names none. What an expression with an
+/// `EXISTS` binds counts as read: such a one may call, search or fail by the values it is given.
 fn read(pattern: &GraphPattern, returned: Option<&[Variable]>) -> HashSet<Variable> {
     let (mut seen, mut read) = (HashSet::new(), HashSet::new());
     match returned {
@@ -86,19 +86,20 @@ fn read(pattern: &GraphPattern, returned: Option<&[Variable]>) -> HashSet<Variab
     }
     pattern.on_used_variable(&mut |v| read.extend(seen.replace(v.clone())));
     let all = AggregateExpression::CountSolutions { distinct: true };
-    let counts = |n: Node<'_>| {
-        matches!(n, Node::Pattern(GraphPattern::Group { aggregates, .. })
-        if aggregates.iter().any(|(_, a)| *a == all))
-    };
-    if pattern.find(&mut { counts }) {
-        read.extend(seen);
-    }
     pattern.find(&mut |n| {
-        if let Node::Pattern(GraphPattern::Extend { bindings, .. }) = n {
-            let asks = bindings
-                .iter()
-                .filter(|(_, e)| crate::native::contains_any_exists(e));
-            read.extend(asks.map(|(v, _)| v.clone()));
+        match n {
+            Node::Pattern(GraphPattern::Extend { bindings, .. }) => {
+                let asks = bindings
+                    .iter()
+                    .filter(|(_, e)| crate::native::contains_any_exists(e));
+                read.extend(asks.map(|(v, _)| v.clone()));
+            }
+            Node::Pattern(GraphPattern::Group {
+                inner, aggregates, ..
+            }) if aggregates.iter().any(|(_, a)| *a == all) => {
+                inner.on_in_scope_variable(|v| read.extend([v.clone()]));
+            }
+            _ => {}
         }
         false
     });
