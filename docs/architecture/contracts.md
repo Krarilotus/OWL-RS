@@ -140,7 +140,8 @@ What stays outside a request's envelope in v1.5, by design (users read the short
 - The planner's distinct-value counts live in a table of 16,384 entries charged to the engine's budget, not the
   request's, and a count stops when its query does. What a characteristic-set build holds isn't charged, a view of
   the data builds sets of its own that no budget limits, and closing the store doesn't stop a rebuild.
-- A join's cap, half the room left at its start, is checked every 1,024 rows, and the capacity of its vectors and
+- A join's cap, half the room left at its start with what the cache of decoded terms holds (it lets go for the
+  join's table), is checked every 1,024 rows, and the capacity of its vectors and
   the joining of its parts can exceed it.
 - A cached decoding near the limit can refuse while the cache holds memory it could give back.
 

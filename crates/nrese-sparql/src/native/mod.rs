@@ -54,6 +54,8 @@ mod budget_tests;
 #[cfg(test)]
 mod column_read_tests;
 #[cfg(test)]
+mod give_way_tests;
+#[cfg(test)]
 mod graph_scope_tests;
 #[cfg(test)]
 mod graph_tests;
@@ -2182,23 +2184,47 @@ impl<'a> Context<'a> {
         self.check()?;
         let bytes = solutions.table.memory_bytes();
         if bytes > 0 {
-            self.budget
-                .charge(bytes)
-                .map_err(QueryEvaluationError::MemoryLimit)?;
-            self.returned_table_charge(bytes);
+            let mut held = Reservation::new(&*self.budget);
+            self.charge(&mut held, bytes)?;
+            self.transfer_table_charge(held);
         }
         Ok(solutions)
     }
 
+    /// Charges `bytes` of the context's own to `held`. Where they have no room, the cache of decoded
+    /// terms lets go and they are charged once more: what is kept for speed doesn't decide whether
+    /// the query is answered. The first try records no refusal.
+    ///
+    /// The one place that lets the cache go, and not for every charge of a query. It doesn't reach
+    /// an index scan's, the growing table's of an index join, CONSTRUCT's triples, nor the cache of
+    /// an outer query from a part with a context of its own: those meet the cache as it is.
+    fn charge(&self, held: &mut Reservation<&Budget>, bytes: usize) -> NativeResult<()> {
+        if held.charge_unrecorded(bytes).is_err() {
+            if let Ok(mut decoded) = self.decoded.try_borrow_mut() {
+                decoded.give_way();
+            }
+            held.charge(bytes)
+                .map_err(QueryEvaluationError::MemoryLimit)?;
+        }
+        Ok(())
+    }
+
     /// The most rows a table `width` columns wide may grow to within the remaining budget.
     /// Half of what the bytes would hold: a table that grows reallocates, and a join's
-    /// parallel parts are copied into one table, so for a moment the rows exist twice.
+    /// parallel parts are copied into one table, so for a moment the rows exist twice. The cache
+    /// of decoded terms counts as free: it lets go for the table's charge.
     fn max_rows(&self, width: usize) -> usize {
         let Ok(room) = self.budget.room() else {
             self.room_unread.set(true);
             return 0;
         };
-        room / (width.max(1) * 8 * 2)
+        room.saturating_add(self.kept_for_speed()) / (width.max(1) * 8 * 2)
+    }
+
+    /// The bytes [`Self::charge`] would have let go of: none of a cache in use just now.
+    fn kept_for_speed(&self) -> usize {
+        let decoded = self.decoded.try_borrow_mut();
+        decoded.map_or(0, |decoded| decoded.held())
     }
 
     /// Charges a join's hash table over `rows` build rows (a key, a row number and the
@@ -2206,8 +2232,7 @@ impl<'a> Context<'a> {
     /// join's error path too.
     fn charge_hash_table(&self, rows: usize) -> NativeResult<Reservation<&Budget>> {
         let mut held = Reservation::new(&*self.budget);
-        held.charge(rows.saturating_mul(32))
-            .map_err(QueryEvaluationError::MemoryLimit)?;
+        self.charge(&mut held, rows.saturating_mul(32))?;
         Ok(held)
     }
 
@@ -2247,7 +2272,7 @@ impl<'a> Context<'a> {
         QueryEvaluationError::MemoryLimit(BudgetExceeded {
             limit: self.budget.used().saturating_add(room),
             requested,
-            used: self.budget.used(),
+            used: self.budget.used() - self.kept_for_speed(),
             shared: self.budget.bounded_by_shared(),
             unread: false,
             for_held: false,
@@ -2323,9 +2348,9 @@ impl<'a> Context<'a> {
         let bytes = from.charged();
         self.take_table_charge(bytes);
         let mut held = Reservation::adopt(&*self.budget, bytes);
-        if let Err(error) = held.charge(growth) {
+        if let Err(error) = self.charge(&mut held, growth) {
             drop(from);
-            return Err(QueryEvaluationError::MemoryLimit(error).into());
+            return Err(error);
         }
         // Declared after `held`: dropped before it.
         let solutions = reshape(from);
@@ -2344,8 +2369,7 @@ impl<'a> Context<'a> {
         make: impl FnOnce() -> NativeResult<Solutions>,
     ) -> NativeResult<Solutions> {
         let mut held = Reservation::new(&*self.budget);
-        held.charge(bytes)
-            .map_err(QueryEvaluationError::MemoryLimit)?;
+        self.charge(&mut held, bytes)?;
         // Declared after `held`: dropped before it.
         let solutions = make()?;
         self.check()?;
@@ -5878,9 +5902,7 @@ impl<'a> Context<'a> {
         }
         if !result.ordered && !result.table.is_sorted_on(&key_columns) {
             let mut scratch = Reservation::new(&*self.budget);
-            scratch
-                .charge(sort_scratch_bytes(&result.table))
-                .map_err(QueryEvaluationError::MemoryLimit)?;
+            self.charge(&mut scratch, sort_scratch_bytes(&result.table))?;
             result.table.sort_by(&key_columns);
         }
         let new_vars: Vec<Variable> = scan
@@ -6693,7 +6715,7 @@ impl<'a> Context<'a> {
             if let Expression::Variable(v) = e
                 && let Some(column) = solutions.column(v)
             {
-                held.charge(rows.len().saturating_mul(8)).map_err(memory)?;
+                self.charge(held, rows.len().saturating_mul(8))?;
                 let column = solutions.table.column(column);
                 let values: Vec<u64> = rows.iter().map(|&row| column[row]).collect();
                 // With a limit, the first key needs only its first values told apart
@@ -6706,8 +6728,7 @@ impl<'a> Context<'a> {
                 continue;
             }
             let slot = std::mem::size_of::<Option<Term>>();
-            held.charge(rows.len().saturating_mul(slot))
-                .map_err(memory)?;
+            self.charge(held, rows.len().saturating_mul(slot))?;
             let mut terms = Vec::with_capacity(rows.len());
             // A term at a time through a grant (no budget call within its spare), its charge
             // then held with the keys'. One thread.
@@ -6778,7 +6799,7 @@ impl<'a> Context<'a> {
         // other keys are computed for those only. Olympics q4 ranked 28 k athletes' IRIs
         // to break ties among the top 10 medal counts.
         // The rows' positions and their order: a word a row each.
-        held.charge(n.saturating_mul(16)).map_err(memory)?;
+        self.charge(&mut held, n.saturating_mul(16))?;
         let mut rows: Vec<usize> = (0..n).collect();
         if let Some(k) = limit
             && k > 0
@@ -6786,7 +6807,7 @@ impl<'a> Context<'a> {
             && keys.len() > 1
         {
             let before = held.bytes();
-            held.charge(n.saturating_mul(8)).map_err(memory)?;
+            self.charge(&mut held, n.saturating_mul(8))?;
             let first = self.sort_keys(&solutions, &keys[..1], &rows, Some(k), &mut held)?;
             let cmp = |a: &usize, b: &usize| by_keys(&keys[..1], &first, *a, *b);
             let mut positions = rows.clone();
@@ -7292,9 +7313,7 @@ impl<'a> Context<'a> {
         // The keyed rows' order and the sort's buffer: a word a row each, charged before
         // they are made. Declared before `order`: dropped after it.
         let mut scratch = Reservation::new(&*self.budget);
-        scratch
-            .charge(keyed.table.len().saturating_mul(16))
-            .map_err(memory)?;
+        self.charge(&mut scratch, keyed.table.len().saturating_mul(16))?;
         let mut order: Vec<usize> = (0..keyed.table.len()).collect();
         if keyed.table.len() > per_chunk {
             // Stable: rows of a key keep their order, as the groups' members do.
