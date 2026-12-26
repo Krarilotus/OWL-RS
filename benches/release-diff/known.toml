@@ -1,0 +1,37 @@
+# What the release comparison knows (README.md): its limit, its questions, its controls and the list of entries.
+# An entry is a difference that was looked at: `says`, the sentence a user reads; `ground`, an address at
+# https://www.w3.org/ or "PATH: a passage" of 20 characters or more in that file of the last release; and one of
+#   cases = { "owl2-dl/grid/xsd:date/none#persons" = "sound-only, 1 rows 1a2b3c4d" }     each question's new answer
+#   input, word, number, checksum     a group that lost no row (README.md). All as the report prints them.
+
+[limit] # above it a run has no verdict
+unstable = 2 # questions the last release answers in two ways, and the candidate in one of them
+unanswered = 3 # questions neither release answers
+
+# What is asked, so that a changed or lost question shows; `with_rows` is the least the last release answers with rows.
+[input]
+"plain/dump" = { questions = 9660, checksum = "20fd6bd7a452253d", with_rows = 4489 }
+"plain/service" = { questions = 9660, checksum = "da183fb4ad8817ec", with_rows = 4489 }
+"union/dump" = { questions = 9660, checksum = "cd70d53ff7e1e2ed", with_rows = 4489 }
+"owl2-rl/dump" = { questions = 9660, checksum = "3ebfb3415733be5a", with_rows = 4820 }
+"owl2-ql/dump" = { questions = 9660, checksum = "713e322aeeb89f8d", with_rows = 4821 }
+"owl2-dl/grid" = { questions = 2871, checksum = "3d66cb5b105674d0", with_rows = 994 }
+"owl2-rl/grid" = { questions = 2065, checksum = "228bf1d842db0eb3", with_rows = 804 }
+"owl2-ql/grid" = { questions = 2065, checksum = "71132b697fd7cf35", with_rows = 973 }
+"owl2-dl/w3c" = { questions = 4278, checksum = "448621ca5999087e", with_rows = 787 }
+"owl2-rl/w3c" = { questions = 3366, checksum = "24feb801c2c6df0f", with_rows = 778 }
+"owl2-ql/w3c" = { questions = 3366, checksum = "0ab6ed552c5bf404", with_rows = 781 }
+"owl2-dl/random" = { questions = 2092, checksum = "9fb39e54c1809de5", with_rows = 784 }
+"owl2-rl/random" = { questions = 1492, checksum = "7a34b2c948c0fe2c", with_rows = 438 }
+"owl2-ql/random" = { questions = 1492, checksum = "7753e3cea84d6369", with_rows = 463 }
+
+# Known differences with the candidate's exact answer. `against`: the releases that show it. `planted`: what the candidate
+# is asked in place of `query`, so it shows against every release and proves that the run can see a loss.
+[control]
+average-of-nothing = { against = ["1.5.0"], new = "complete, 2 rows cb92363b", data = ":rex :age 5 ; :nick 'rexy' . :tom :age 1 .", query = "SELECT ?s (AVG(?v) AS ?a) { ?s :age ?o OPTIONAL { ?s :none ?v } } GROUP BY ?s" }
+spaces-in-a-cast = { against = ["1.5.0"], new = "complete, 1 rows 8bb99dcf", data = ":rex :age 5 ; :nick 'rexy' . :tom :age 1 .", query = "SELECT (xsd:integer(' 5 ') AS ?v) {}" }
+sorted-by-exists = { against = ["1.5.0"], new = "complete, 2 rows d241d641", data = ":rex :age 5 ; :nick 'rexy' . :tom :age 1 .", query = "SELECT ?s { ?s :age ?o } ORDER BY DESC(EXISTS { ?s :nick ?z }) ?s" }
+exists-in-a-sum = { against = ["1.5.0"], new = "refused 400 bad-request, 0 rows e3b0c442", data = ":rex :age 5 ; :nick 'rexy' . :tom :age 1 .", query = "SELECT (SUM(xsd:integer(EXISTS { ?s :nick ?z })) AS ?n) { ?s :age ?o }" }
+path-in-service = { against = ["1.5.1"], new = "complete, 2 rows d9003b4b", data = ":rex a :Dog . :Dog rdfs:subClassOf :Mammal ; rdfs:label 'dog' . :Mammal rdfs:label 'mammal' .", query = "SELECT * { SERVICE <@HERE@/query> { ?x a/rdfs:subClassOf* ?c . ?c rdfs:label ?l } }" }
+path-in-silent-service = { against = ["1.5.1"], new = "complete, 2 rows d9003b4b", data = ":rex a :Dog . :Dog rdfs:subClassOf :Mammal ; rdfs:label 'dog' . :Mammal rdfs:label 'mammal' .", query = "SELECT * { SERVICE SILENT <@HERE@/query> { ?x a/rdfs:subClassOf* ?c . ?c rdfs:label ?l } }" }
+row-lost-in-service = { new = "complete, 0 rows e3b0c442", data = ":rex a :Dog . :Dog rdfs:subClassOf :Mammal ; rdfs:label 'dog' . :Mammal rdfs:label 'mammal' .", query = "SELECT * { SERVICE <@HERE@/query> { ?x a ?c } }", planted = "SELECT * { SERVICE <@HERE@/query> { ?x a ?c FILTER(?c != :Dog) } }" }
