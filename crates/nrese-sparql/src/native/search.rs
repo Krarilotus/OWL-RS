@@ -1058,6 +1058,7 @@ impl Context<'_> {
         // the result no longer holds is released.
         let mut held = nrese_exec::Reservation::adopt(&*self.budget, charged);
         held.release(charged.saturating_sub(solutions.table.memory_bytes()));
+        debug_assert_eq!(held.bytes(), solutions.table.memory_bytes(), "its charge");
         super::fitted(&mut solutions.table, &mut held);
         self.transfer_table_charge(held);
         Ok(solutions)
