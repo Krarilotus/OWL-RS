@@ -483,6 +483,44 @@ fn malformed_searches_are_explained() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// Spec: what is wrong with a search in an `EXISTS` of an `EXISTS` is told whether or not the outer
+/// one has a row left to test, and in the same words.
+#[test]
+fn a_malformed_search_is_explained_where_no_row_is_left() {
+    let engine = engine();
+    let near = near(0.0);
+    let mut wrong = Vec::new();
+    for (block, expected) in [
+        (format!("?own nrv:near {near} ; nrv:k 0"), "nrv:k is from 1"),
+        ("?own nrv:k 3".to_owned(), "nrv:near gives the query vector"),
+        ("?own nrv:near ?q".to_owned(), "has no value"),
+        (
+            format!("?own nrv:near {near} ; nrv:bogus 1"),
+            "unknown option nrv:bogus",
+        ),
+    ] {
+        for not in ["", "NOT "] {
+            // Each item has one kind.
+            let [some, none] = ["", "?x ex:kind ex:odd ."].map(|second| {
+                error_of(
+                    &engine,
+                    &format!(
+                        "SELECT * WHERE {{ ?x ex:kind ex:even . {second} FILTER {not}EXISTS {{
+                           ?x ex:embedding ?z FILTER EXISTS {{ SERVICE nrv:search {{ {block} }} }}
+                         }} }}"
+                    ),
+                )
+            });
+            if none != some || !some.as_ref().is_some_and(|told| told.contains(expected)) {
+                wrong.push(format!(
+                    "{not}EXISTS, {block}: with rows {some:?}, without {none:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// `nrv:k` and `nrv:searchBudget` at their largest are taken as given: every one of the
 /// 36 vectors the default graph uses, the widest beam answering as a narrow one.
 #[test]
