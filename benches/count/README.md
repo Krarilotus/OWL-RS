@@ -86,7 +86,8 @@ accepts everything they hold, the other rows' rises too. A row with a wider boun
 0.5 % says so in words, whatever else it says.
 
 - Only the same row counts: its definition, its query's and update's text, for a landing row the runner's source, and
-  the head's own answer. If the perf lab has changed, the row says so: the change may then be the lab's.
+  the head's own answer. A row that isn't comparable with the release is held against a night when it wasn't either. If the
+  perf lab has changed, the row says so: the change may then be the lab's.
 - The shortest rows need a table whose processes started like today's: relative paths, a fixed environment. The
   length of a path among a program's arguments moves them by about 1 %.
 - Only a head in this head's history counts, so a package isn't held against a line it doesn't hold.

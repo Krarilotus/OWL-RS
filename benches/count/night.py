@@ -372,13 +372,21 @@ def earlier(files: list[str], pair: str) -> tuple[list[dict], list[str]]:
     return tables, left
 
 
+def holds(then: dict, row: dict, alike: bool) -> bool:
+    """Whether THEN, the same row in an earlier table, can be ROW's best; ALIKE: its processes started as today's. A row that isn't
+    comparable with the release, as its head rightly answers otherwise, is held against such a night: nothing else shows its rise."""
+    steady = then["says"] not in UNKNOWN or then["says"] == row["says"] == "not comparable"
+    definition = then["definition"]
+    return steady and (alike or "landing" in definition or then.get("after", 0) >= SHORT and "subject" not in definition)
+
+
 def above_best(row: dict, tables: list[dict], lab: str, start: str) -> dict:
     """How far the row's ratio to the release stands above its lowest in TABLES, and whose that was; and whether it rose against
     any of them by more than the bound, both spreads taken off: a noisy lowest one hides nothing. Nothing where no table has
-    the same row, comparable, steady and with the same answer of the head, nor for a short row where the processes started otherwise."""
+    the same row with the same answer of the head, or none that `holds`."""
     same = [(then["ratio"], then["spread"], table) for table in tables for then in table["rows"]
-            if "ratio" in row and "ratio" in then and then["says"] not in UNKNOWN and row["definition"]["texts"] is not None
-            and (table.get("start", "") == start or then["after"] >= SHORT and "subject" not in then["definition"]) and all(row[x] == then.get(x) for x in ("row", "definition", "answered"))]
+            if "ratio" in row and "ratio" in then and row["definition"]["texts"] is not None
+            and all(row[x] == then.get(x) for x in ("row", "definition", "answered")) and holds(then, row, table.get("start", "") == start)]
     if not same or row["says"] == "planted":
         return {}
     lowest, _, table = min(same, key=lambda one: one[0])
