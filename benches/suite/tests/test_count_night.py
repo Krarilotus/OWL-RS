@@ -113,6 +113,8 @@ class Job(unittest.TestCase):
                 self.assertEqual(set(env), {"RAYON_NUM_THREADS", "VALGRIND_LIB", "GLIBC_TUNABLES"})
                 # As in a landing's count (job.sh): a block that the library copies by the byte counts ten times as much.
                 self.assertEqual(env["GLIBC_TUNABLES"], report.COPIES)
+                # And a table tells by its START that another setting was there.
+                self.assertIn(report.COPIES, night.START)
                 self.assertEqual([], [x for x in (*argv, *env.values()) if Path(x).is_absolute() or scratch in str(x)])
             self.assertEqual(started[0][:2], started[2][:2])
             self.assertEqual(started[1][:2], started[3][:2])
