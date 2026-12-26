@@ -294,17 +294,20 @@ class Report(unittest.TestCase):
         self.assertFalse(any("above" in row for row in self.report(best=best).values()), "nobody knows the texts")
 
     def test_a_table_whose_processes_started_otherwise_is_no_best_and_the_first_one_after_it_says_so(self):
-        # What a process sees at its start, and how it copies large blocks, moves any row, and not alike on both sides.
+        # What a process sees at its start, and how it copies large blocks, moves any row, and not alike on both sides: a long one and a
+        # landing row too.
+        self.rows["landing"] = {"case": "c", "crates": ["nrese-store"], "landing": "rebuild", "bound": 0.005, "sizes": [100, 200]}
+        self.calls |= {(side, name): 30_000 for side in night.SIDES for name in ("other", "landing")}
         changed = "the tool has changed since the earlier tables, so no row has a best to compare with"
         self.start = ""
         self.report()
         before, self.start = self.kept("before"), "same"
-        self.assertFalse(any("above" in row for row in self.report(best=[before]).values()))
+        self.assertEqual([], [name for name, row in self.report(best=[before]).items() if "above" in row])
         self.assertIn(changed, night.table(self.said).splitlines()[0])
         self.assertIn("; before started its processes otherwise", self.said["best"])
         now = self.kept("now")
         rows = self.report(best=[before, now])
-        self.assertTrue(all("above" in rows[name] for name in ("star", "other", "after")))
+        self.assertTrue(all("above" in rows[name] for name in ("star", "other", "after", "landing")))
         self.assertNotIn(changed, night.table(self.said))
         self.assertIn("; before started its processes otherwise", self.said["best"])
         # A job without a count has no start of its own to hold against theirs.
