@@ -157,19 +157,26 @@ fn walked_groups_leave_their_room_to_the_patterns_after_them() {
     answered_within(&engine, text, 163, 16_384, limits);
 }
 
-/// Spec: see the module, for the rows of a text search in each named graph.
+/// Spec: see the module, for the rows of a text search, in each named graph and in the default
+/// graph.
 ///
-/// - Input: 1,050 literals with the word searched for, in one named graph, sorted. Their rows
-///   and graphs need 16,800 bytes and grow into about twice that.
-/// - Expected: 1,050 rows within every limit from 45,056 bytes.
+/// - Input: 1,050 literals with the word searched for, in one graph, sorted. Their rows grow
+///   into room for 2,048: 16,384 bytes a column, where 8,400 are needed; a named graph is a
+///   column too.
+/// - Expected: 1,050 rows within every limit from 45,056 bytes, and from 34,816 with one column.
 #[test]
 fn a_text_search_leaves_its_spare_room_to_the_step_after_it() {
-    let engine = engine((0..1_050).map(|i| {
-        let text = Literal::new_simple_literal(format!("alpha w{i}"));
-        Quad::new(node(&format!("s{i}")), node("p"), text, node("g"))
-    }));
-    let text = "SELECT ?g ?o WHERE { GRAPH ?g { ?o <http://www.bigdata.com/rdf/search#search> \
-                \"alpha\" } } ORDER BY ?o";
-    let limits = (45_056..=65_536).step_by(1_024);
-    answered_within(&engine, text, 1_050, 16_384, limits);
+    let search = "?o <http://www.bigdata.com/rdf/search#search> \"alpha\"";
+    for (graph, pattern, least) in [
+        (GraphName::DefaultGraph, search.to_owned(), 34_816),
+        (node("g").into(), format!("GRAPH ?g {{ {search} }}"), 45_056),
+    ] {
+        let engine = engine((0..1_050).map(|i| {
+            let text = Literal::new_simple_literal(format!("alpha w{i}"));
+            Quad::new(node(&format!("s{i}")), node("p"), text, graph.clone())
+        }));
+        let text = format!("SELECT * WHERE {{ {pattern} }} ORDER BY ?o");
+        let limits = (least..=65_536).step_by(1_024);
+        answered_within(&engine, &text, 1_050, 8_192, limits);
+    }
 }
