@@ -180,23 +180,21 @@ class Owner:
         return bool(self.namespace) and ns_label == self.namespace
 
 
-def container_of(pid: int, cgroup_of=cgroup_of) -> str:
+def container_of(pid: int) -> str:
     """The id of the Docker container the process runs in, from its cgroup's path; "" outside any."""
     found = re.search(r"\b[0-9a-f]{64}\b", cgroup_of(pid))
     return found[0] if found else ""
 
 
 def busy(before: dict, now: dict, interval_s: float, keep: set[int], owner: Owner,
-         environ_of=environ_of, cgroup_of=cgroup_of, own=frozenset()) -> tuple[list[int], float, list[int]]:
-    """Busy processes outside `keep` and the measurement's own containers (`own`, their ids): the
-    owned ones (to suspend), the cores the unowned used, and the busy unowned ones (to name)."""
+         environ_of=environ_of, cgroup_of=cgroup_of) -> tuple[list[int], float, list[int]]:
+    """Busy processes outside `keep`: the owned ones (to suspend), the cores the unowned used,
+    and the busy unowned ones (to name)."""
     owned, unowned_cores, unowned = [], 0.0, []
     for pid, (_ppid, _uid, ticks, _name) in now.items():
         if pid not in before or pid in keep:
             continue
         cores = max((ticks - before[pid][2]) / TICKS / interval_s, 0.0)
-        if cores and container_of(pid, cgroup_of) in own:
-            continue
         if cores > HEAVY_CORES and owner.owns(pid, environ_of, cgroup_of):
             owned.append(pid)
             continue
@@ -385,6 +383,7 @@ def watch(state: Path, root: int, token: str) -> int:
     unowned_containers: set[str] = set()
     own: set[str] = set()  # kept once seen: one that ends, or a Docker that doesn't answer, makes no own work foreign
     names: dict[str, str] = {}
+    inside: dict[int, str] = {}  # each process's container, kept while it lives: its cgroup can't be read any more once it ends
     used: Counter = Counter()
     samples = disturbed = 0
     before, last = processes(), time.monotonic()
@@ -401,15 +400,16 @@ def watch(state: Path, root: int, token: str) -> int:
             running = containers(token)
             own |= {cid for cid, _, measured, _ in running if measured}
             names.update({cid: name for cid, _, _, name in running})
+            inside = {pid: inside.get(pid) or container_of(pid) for pid in now}
+            ours = {pid for pid, cid in inside.items() if cid in own}
             # A stopped process uses no CPU; one another watcher resumed is stopped again.
-            owned, unowned_cores, unowned = busy(before, now, at - last, mine | ancestors | {me} | stopped, owner,
-                                                 environ_of, cgroup_of, own)
+            owned, unowned_cores, unowned = busy(before, now, at - last, mine | ours | ancestors | {me} | stopped, owner)
             for pid in owned:
                 if not spared(pid) and suspend(pid, frozen, boot, stopped, owner):
                     say(f"stopped {pid} {now[pid][3]} (ours)")
             for pid in unowned:
-                inside = container_of(pid, cgroup_of)
-                who = now[pid][3] + (f" in {names.get(inside) or inside[:12]}" if inside else "")
+                cid = inside[pid]
+                who = now[pid][3] + (f" in {names.get(cid) or cid[:12]}" if cid else "")
                 used[who] += (now[pid][2] - before[pid][2]) / TICKS
                 if pid not in named:
                     named.add(pid)

@@ -268,7 +268,7 @@ def quiet_slot(what: str):
         reading.update(watch_record(kept, "case", unwatchable(slot=True)))
         kept.unlink(missing_ok=True)
         if SLOT_LOG:
-            with open(SLOT_LOG, "a", encoding="utf-8") as log:
+            with open(hosts.evidence_path(SLOT_LOG), "a", encoding="utf-8") as log:
                 log.write(json.dumps({"what": what, **reading}) + "\n")
 
 
