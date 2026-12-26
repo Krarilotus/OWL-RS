@@ -175,6 +175,14 @@ cap_gb = 6
 systems = ["nemo:owl2-rl", "jena:owl-horst", "graphdb:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 hangs = { "jena:owl-horst" = "6 Oct 2026: Jena's OWL rules gave no answer to the count within 900 s nor to q01 after 27 min in all (lazy reasoning over a 1.3 M-pair clique); stopped, recorded, not run again" }
 pinned = "NRESE 5 Oct 2026, the closure Nemo and owlrl agree with (run record office-b); 21 Nov 2026 +12 (1,399,563 to 1,399,575): the rule table's premise-free statements this data doesn't already hold (prp-ap, cls-nothing1) and owl:Nothing's scm-cls statements, by a diff of both closures"
+# LUBM 10 under OWL 2 RL infers 830,018 statements: rl-single-thread, mem-reason-2g, alloc-lubm10 and
+# rule-work-lubm10 check it, and the three equality cases build on it. Nemo, another engine, derives
+# 829,971 of them with the W3C tables as rules (../reasoning/nemo/README.md). Its rule file leaves out
+# the other 47 and says so:
+# - 32 of dt-type1, `dt rdf:type rdfs:Datatype` for each datatype of OWL 2 RL: the file has no Table 8;
+# - 15 that need no premise, axioms to it: prp-ap's nine annotation properties, cls-thing and
+#   cls-nothing1 (owl:Thing and owl:Nothing are classes), and scm-cls for these two, each its own
+#   subclass and equivalent class.
 [[case]]
 name = "rl-single-thread"
 area = "reasoning"
@@ -185,7 +193,8 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl2-rl", "--reason-runs", "6", "--threads", "1"]
 queries = ""
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830018 }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out, explained above rl-single-thread"
 route = {}
 cap_gb = 4
 systems = ["nemo:owl2-rl"]
@@ -206,6 +215,8 @@ route = {}
 cap_gb = 4
 systems = ["qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 
+# No answer check: RDFS-Plus is a named selection of rules, not a specification, so no other engine's rules
+# could be written for it but from ours, and they would only repeat us.
 [[case]]
 name = "rdfs-plus-lubm10"
 area = "reasoning"
@@ -1552,7 +1563,8 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl2-rl", "--reason-runs", "30", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830018 }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out, explained above rl-single-thread"
 route = { "peak_mib" = "<= 2048" }
 cap_gb = 2
 systems = []
@@ -2589,7 +2601,8 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl2-rl", "--reason-runs", "30", "--runs", "30", "--count-allocations"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830018 }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out, explained above rl-single-thread"
 route = {}
 cap_gb = 4
 systems = []
@@ -3063,7 +3076,8 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl2-rl", "--reason-runs", "30"]
 queries = ""
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830018 }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out, explained above rl-single-thread"
 route = {}
 cap_gb = 4
 systems = []
@@ -3086,10 +3100,8 @@ systems = []
 guards = ["investigation #1, #2, B2"]
 
 # What the three equality cases infer, derived from the OWL 2 RL rules (Profiles, section 4.3), not read
-# from a run. LUBM 10 alone gives 830,018 statements: 829,971 that Nemo derives with the W3C tables
-# (benches/reasoning/nemo/README.md), 32 of dt-type1 (one a datatype), and 15 that need no premise:
-# prp-ap's nine annotation properties, cls-thing and cls-nothing1, and scm-cls for Thing and Nothing
-# (each its own subclass and equivalent). An equality adds, by eq-sym and eq-trans, four sameAs
+# from a run: LUBM 10's 830,018 statements (explained above rl-single-thread) and what the equality
+# adds. An equality adds, by eq-sym and eq-trans, four sameAs
 # statements for a class of two (both directions, and each member to itself), and by eq-rep-s and
 # eq-rep-o every statement of one member to the other.
 # - eq-lubm10-one, GraduateStudent1 and 2 of Department0: 31. sameAs: 3, the fourth is asserted.
