@@ -97,6 +97,20 @@ accepts everything they hold, the other rows' rises too. A row with a wider boun
 - Only a head in this head's history counts, so a package isn't held against a line it doesn't hold.
 - "Not known" is not "unchanged". Under the table stands how many rows have a best, and which tables were left out.
 
+**Two releases.** The word in a table is always against the last release. While `night.toml` also names a `[first]` one, each
+row has a second figure against that: the head's ratio to the last release times the last release's own ratio to the first,
+which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh <last release>`). Give that table with `--best`.
+
+- A row above the first release by more than its bound is **open**. The first line names these rows, and they stand above
+  the quiet ones, but without a cry, except in the first table that shows one: it stands on top, marked "new".
+- The figure carries two spreads, so within half a bound of the limit it says "about level". A direct count of the head against
+  the first release (`COUNT_BEFORE=<first> night.sh`), given with `--best` too, takes its place; do one each week and for each
+  release candidate.
+- **"To be counted again":** the last release counts otherwise tonight than in its tag's table, though it is the same program, or
+  the direct count and the product differ by more than the bound. "Not counted": the row is new or has changed. Count the
+  tag's table again.
+- The best of a row stays its lowest ratio to the first release, so a new release throws no best away.
+
 **A table clears only what its rows run.** A change in code that no row runs shows as no more.
 
 | It says | When |
