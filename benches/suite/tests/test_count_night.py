@@ -7,6 +7,7 @@ Spec: benches/count/README.md, "The night plan".
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -105,6 +106,8 @@ class Report(unittest.TestCase):
         self.lab = "d" * 40
         self.lab_sums, self.features, self.crates = "3" * 64 + "  lab-before\n" + "4" * 64 + "  lab-after", ("one\ntwo", "two\nthree"), "all"
         self.start = "same"
+        # Of a row that asks for it: the code lines a call misses on each side.
+        self.missed = (112, 112)
         # What git knows: each text at the tool's commit, and whether an earlier head is in this one's history.
         self.texts, self.history = {"fast/queries/s/q.rq": "1", "fast/queries/s/other.rq": "2", "fast/updates/after-load/hundred.ru": "3", "count/src/main.rs": "4"}, True
         patch = mock.patch.object(night, "git", lambda asked, *_: {
@@ -123,9 +126,14 @@ class Report(unittest.TestCase):
         counts = ["\t".join(map(str, (side, name, calls, run, 1_000_000 + calls * each + (self.noise.get((side, name), 0) if calls == 200 and run < 3 else 0), 0, self.said_by.get((side, name, calls), "rows 7"))))
                   for (side, name), each in self.calls.items() for calls in (100, 200) for run in range(1, self.runs + 1)]
         for name, text in {"pair.txt": self.pair, "sha256.txt": self.sums, "host.txt": "host h", "tools-after.txt": "release: 1", "tool.txt": "c" * 40 + "\n" + self.lab,
-                           "plan.json": json.dumps({"start": self.start, "runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "crates": self.crates, "of": 9, "rows": self.rows}),
+                           "plan.json": json.dumps({"start": self.start, "code": {"runs": 3, "more": 0.5, "least": 100}, "runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "crates": self.crates, "of": 9, "rows": self.rows}),
                            "lab-sha256.txt": self.lab_sums, "lab-features-before.txt": self.features[0], "lab-features-after.txt": self.features[1], "asked.json": json.dumps(self.asked), "counts.tsv": "\n".join(counts), "complete": ""}.items():
             (self.out / name).write_text(text + "\n", encoding="utf-8")
+        (self.out / "logs").mkdir(exist_ok=True)
+        for name in (name for name, row in self.rows.items() if "code" in row):
+            for (side, each), calls, run in itertools.product(zip(night.SIDES, self.missed), (100, 200), (1, 2, 3)):
+                (self.out / f"logs/{side}-{name}-{calls}-{run}.log").write_text(
+                    f"==7== Events    : Ir I1mr ILmr Bcm Bim\n==7== Collected : 9 9 {5000 + calls * each} {calls * 80} {calls * 20}\n", encoding="utf-8")
 
     def report(self, result=DONE, write=True, best=()) -> dict[str, dict]:
         if write:
@@ -328,6 +336,18 @@ class Report(unittest.TestCase):
     def test_a_read_that_fits_with_other_rows_is_not_comparable(self):
         self.asked["fits"]["after"] = {**self.asked["fits"]["before"], "digest": "e"}
         self.assertEqual(self.report()["fits"]["says"], "not comparable")
+
+    def test_missing_code_lines_put_a_row_among_those_to_be_timed_and_judge_nothing(self):
+        self.rows["other"] = {**self.rows["other"], "code": True}
+        # By half and by 100 a call at least: 3.5 times; 88 more; 40 % more.
+        for self.missed, timed in (((112, 396), True), ((112, 200), False), ((1000, 1400), False)):
+            with self.subTest(self.missed):
+                row = self.report()["other"]
+                self.assertEqual((row["says"], row["lines"], row["branches"], row["time"].startswith("to be timed")), ("no more", list(self.missed), [100, 100], timed))
+                self.assertIn(f"| {self.missed[0]:,} to {self.missed[1]:,} | 100 to 100 |", night.table(self.said))
+        # The three runs are the job's own: without one, no row counts.
+        (self.out / "logs/after-other-200-3.log").unlink()
+        self.assert_none("isn't complete", write=False)
 
     def test_another_route_stands_beside_the_figure(self):
         self.asked["other"]["after"]["operators"] = ["merge join"]
