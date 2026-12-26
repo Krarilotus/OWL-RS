@@ -85,6 +85,12 @@ class Job(unittest.TestCase):
             for option in ("--commits", "--queries"):
                 self.assertTrue(all((work / side / before[before.index(option) + 1]).exists() for side in night.SIDES), option)
 
+    def test_the_data_files_names_have_one_length_however_many_there_are(self):
+        with mock.patch.object(night.subprocess, "run"):
+            files = night.generate(night.listed(), Path("work"))
+        self.assertGreater(len(files), 10)
+        self.assertEqual((len({file.stem for file in files.values()}), len({len(file.stem) for file in files.values()})), (len(files), 1))
+
     def test_a_counted_process_sees_nothing_of_where_its_job_stands(self):
         with tempfile.TemporaryDirectory() as scratch:
             work, out, started = Path(scratch) / "work", Path(scratch) / "out", []
@@ -228,6 +234,13 @@ class Report(unittest.TestCase):
         self.assertEqual((row["says"], row.get("rose")), ("unsteady", True))
         self.assertAlmostEqual(row["above"], 0.255)
         self.assertNotIn("above", self.report(best=[self.kept("unsteady")])["other"])
+
+    def test_a_row_that_was_not_comparable_is_no_best(self):
+        self.said_by = {("before", "other", 200): "rows 8"}
+        self.assertEqual(self.report()["other"]["says"], "not comparable")
+        best, self.said_by = self.kept("best"), {}
+        rows = self.report(best=[best])
+        self.assertEqual([name for name in ("star", "other", "after") if "above" in rows[name]], ["star", "after"])
 
     def test_a_noisy_best_hides_no_rise_against_another_night(self):
         nights = []
