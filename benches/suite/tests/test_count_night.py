@@ -68,15 +68,20 @@ class List(unittest.TestCase):
 
 
 class Job(unittest.TestCase):
-    def test_no_side_reads_a_file_that_is_written_for_the_other(self):
-        # The sides run at the same time, and a command writes its files when it is made.
-        row = {"query": "lookups/person", "subject": "u4711", "commits": ".ru", "data": "d", "sizes": (2, 4)}
+    def test_both_sides_get_the_same_arguments_and_none_names_a_place_of_the_host(self):
+        # The length of a path among the arguments moves the count of a short query (26 Dec 2026: by 0.6 %).
+        row = {"query": "lookups/person", "subject": "u4711", "commits": ".ru", "after": "hundred", "data": "d", "sizes": (2, 4)}
         with tempfile.TemporaryDirectory() as scratch:
             work = Path(scratch)
             (work / "d.ru").write_text("one\ntwo\n", encoding="utf-8")
+            for side in night.SIDES:
+                (work / side).mkdir()
             before, after = (night.command("row", row, side, 2, {"d": work / "d"}, work) for side in night.SIDES)
-        for option in ("--commits", "--queries"):
-            self.assertNotEqual(before[before.index(option) + 1], after[after.index(option) + 1])
+            self.assertEqual(before, after)
+            self.assertEqual([], [x for x in before if Path(x).is_absolute() or scratch in x])
+            # The sides run at the same time, so each has its own files, in the directory it is started in.
+            for option in ("--commits", "--queries"):
+                self.assertTrue(all((work / side / before[before.index(option) + 1]).exists() for side in night.SIDES), option)
 
 
 class Report(unittest.TestCase):
@@ -99,6 +104,7 @@ class Report(unittest.TestCase):
         self.pair, self.sums = "a" * 40 + " " + "b" * 40, "1" * 64 + "  before\n" + "2" * 64 + "  after"
         self.lab = "d" * 40
         self.lab_sums, self.features, self.crates = "3" * 64 + "  lab-before\n" + "4" * 64 + "  lab-after", ("one\ntwo", "two\nthree"), "all"
+        self.start = "same"
         # What git knows: each text at the tool's commit, and whether an earlier head is in this one's history.
         self.texts, self.history = {"fast/queries/s/q.rq": "1", "fast/queries/s/other.rq": "2", "fast/updates/after-load/hundred.ru": "3", "count/src/main.rs": "4"}, True
         patch = mock.patch.object(night, "git", lambda asked, *_: {
@@ -117,7 +123,7 @@ class Report(unittest.TestCase):
         counts = ["\t".join(map(str, (side, name, calls, run, 1_000_000 + calls * each + (self.noise.get((side, name), 0) if calls == 200 and run < 3 else 0), 0, self.said_by.get((side, name, calls), "rows 7"))))
                   for (side, name), each in self.calls.items() for calls in (100, 200) for run in range(1, self.runs + 1)]
         for name, text in {"pair.txt": self.pair, "sha256.txt": self.sums, "host.txt": "host h", "tools-after.txt": "release: 1", "tool.txt": "c" * 40 + "\n" + self.lab,
-                           "plan.json": json.dumps({"runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "crates": self.crates, "of": 9, "rows": self.rows}),
+                           "plan.json": json.dumps({"start": self.start, "runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "crates": self.crates, "of": 9, "rows": self.rows}),
                            "lab-sha256.txt": self.lab_sums, "lab-features-before.txt": self.features[0], "lab-features-after.txt": self.features[1], "asked.json": json.dumps(self.asked), "counts.tsv": "\n".join(counts), "complete": ""}.items():
             (self.out / name).write_text(text + "\n", encoding="utf-8")
 
@@ -202,6 +208,18 @@ class Report(unittest.TestCase):
         self.assertEqual(self.report(best=best)["star"]["best"], "bbbbbbbbb, another perf lab")
         self.texts.clear()
         self.assertFalse(any("above" in row for row in self.report(best=best).values()), "nobody knows the texts")
+
+    def test_a_table_from_before_the_same_start_is_no_best_for_the_shortest_rows(self):
+        # Its short rows, and one of different queries, moved with the length of the job's name.
+        self.calls |= {(side, name): 30_000 for side in night.SIDES for name in ("other", "after")}
+        self.rows["after"] = {**self.rows["after"], "subject": "u1"}
+        self.start = ""
+        self.report()
+        before, self.start = [self.kept("before")], "same"
+        rows = self.report(best=before)
+        self.assertEqual([name for name in ("star", "other", "after") if "above" in rows[name]], ["other"])
+        rows = self.report(best=[self.kept("now")])
+        self.assertTrue(all("above" in rows[name] for name in ("star", "other", "after")))
 
     def test_a_table_that_is_no_basis_is_left_out_and_named(self):
         self.report()
