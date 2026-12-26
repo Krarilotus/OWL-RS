@@ -442,11 +442,14 @@ class Report(unittest.TestCase):
         self.asked["fits"]["after"] = {"answer": "", "error": "memory limit"}
         self.asked["after"]["after"] = {"answer": "", "error": "refused"}
         self.report()
-        self.assertIn("; 1 of 1 simulated rows to be timed: other; ", night.table(self.said).splitlines()[0])
+        self.assertIn("; 1 of 1 simulated rows to be timed: other, not known: after; ", night.table(self.said).splitlines()[0])
         self.assertEqual([row["row"] for row in self.said["rows"]], ["star", "fits", "other", "after", "planted"])
         self.wrong = (5000, 5000)
         self.report()
-        self.assertIn("; 0 of 1 simulated rows to be timed; ", night.table(self.said).splitlines()[0])
+        self.assertIn("; 0 of 1 simulated rows to be timed, not known: after; ", night.table(self.said).splitlines()[0])
+        self.last = "1\trows 7"
+        self.report()
+        self.assertIn("; 0 of 0 simulated rows to be timed, not known: after, other; ", night.table(self.said).splitlines()[0])
 
     def test_another_route_stands_beside_the_figure(self):
         self.asked["other"]["after"]["operators"] = ["merge join"]
