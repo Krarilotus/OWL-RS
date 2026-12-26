@@ -102,7 +102,7 @@ class Family(unittest.TestCase):
         # Spec: "No row against base is to turn into a loss from a step only one side's harness
         # runs": the candidate's build (a third of its load) against base's perf lab, which has none.
         cand, base = side("load-entities", loads(2.0, 1000.0)), side("load-entities", loads(2.0, None))
-        row = rg.compare_case(cand, base, "base", set())
+        row = rg.compare_case(cand, base, "base", set(), names=frozenset({"base"}))
         self.assertNotIn("time/ready", row["dimensions"])
         self.assertIn("not comparable against base", row["not_compared"]["time/ready"])
         self.assertNotEqual(row["dimensions"]["time/_"]["status"], "loss shown")
@@ -110,7 +110,7 @@ class Family(unittest.TestCase):
     def test_against_main_ready_is_compared(self):
         # Spec: against main, whose server has no build, ready is the load the user waits for.
         cand, main = side("load-entities", loads(2.0, 1000.0)), side("load-entities", loads(2.0, None))
-        row = rg.compare_case(cand, main, "main", set())
+        row = rg.compare_case(cand, main, "main", set(), names=frozenset({"main"}))
         self.assertNotIn("time/ready", row["not_compared"])
         self.assertGreater(row["dimensions"]["time/ready"]["ratio"], 1.4)
 

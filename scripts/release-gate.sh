@@ -870,8 +870,8 @@ verdict)
   # candidate's tree's (release_gate.py verdict); a directory without its result, or a checks'
   # directory with more than one of a kind (a rerun beside the first), is refused, never one taken.
   # The earlier verdict goes first: a step stopped at any point leaves none, never an earlier PASSED.
-  { rm -f "$OUT/verdict.md" && [ ! -e "$OUT/verdict.md" ]; } \
-    || { echo "release-gate.sh verdict: the earlier $OUT/verdict.md can't be removed: no verdict" >&2; exit 2; }
+  { rm -f "$OUT/verdict.md" "$OUT/verdict.json" && [ ! -e "$OUT/verdict.md" ] && [ ! -e "$OUT/verdict.json" ]; } \
+    || { echo "release-gate.sh verdict: the earlier $OUT/verdict.md or .json can't be removed: no verdict" >&2; exit 2; }
   shift
   cd "$launch" || exit 2
   [ $# -ge 3 ] || { echo "usage: release-gate.sh verdict CAND TIMED_DIR... CHECKS_DIR" >&2; exit 2; }
@@ -892,7 +892,7 @@ verdict)
   }
   w3c=$(one w3c.json "$1") && guards=$(one guards.json "$1") || exit 2
   py "$CODE/benches/fast/release_gate.py" verdict --checkout "$launch" --candidate "$candidate" "${args[@]}" \
-    --w3c "$w3c" --guards "$guards" ${GATE_FULL_CORRECTNESS:+--full-correctness} --out "$OUT/verdict.md"
+    --w3c "$w3c" --guards "$guards" ${GATE_FULL_CORRECTNESS:+--full-correctness} --out "$OUT/verdict.md" --json "$OUT/verdict.json"
   ;;
 
 pack)

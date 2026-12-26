@@ -70,6 +70,34 @@ class QuickOnTheFleet(fixture.Repo):
                                             ("push", tree, ["b.txt"])],
                          "SPEC quick-branch: quick wasn't told the branch's files against the line")
 
+    def test_what_may_not_be_published_is_told_before_the_job(self):
+        # Spec (26 Dec 2026: a package was filed, read and green, and the landing refused a mark in it): quick reads the
+        # branch's commits as the landing's push does (scripts/lib/private_terms.py), on the submitting machine, and a
+        # refusal sends no job; without the private overlay nothing is asked.
+        overlay = self.repo.parent / "overlay"
+        overlay.mkdir()
+        (overlay / "hosts.toml").write_text("", newline="\n")
+        (overlay / "publish-deny-added.txt").write_text("ZK-[0-9]+\n", newline="\n")
+        self.commit("a.txt", "see ZK-7\n")
+        self.fleet("pending")
+        refused = self.quick(NRESE_BENCH_PRIVATE=overlay.as_posix())
+        self.assertEqual((refused.returncode, "adds the mark ZK-7" in refused.stdout, self.submitted()), (1, True, []),
+                         f"SPEC quick-publish\n{refused.stdout}{refused.stderr}")
+        (overlay / "publish-deny-added.txt").unlink()
+        (overlay / "hosts.toml").write_text('[host.zzkeyzz]\nhostname = "zk-7"\n', newline="\n")
+        refused = self.quick(NRESE_BENCH_PRIVATE=overlay.as_posix())
+        self.assertEqual((refused.returncode, "a private bench name would be published" in refused.stdout, self.submitted()),
+                         (1, True, []), f"SPEC quick-publish: a private name\n{refused.stdout}{refused.stderr}")
+        self.git(self.repo, "reset", "-q", "--hard", "refs/remotes/origin/refactor/engine-v2")
+        self.commit("a.txt", "plain\n")
+        self.git(self.repo, "checkout", "-q", "-b", "pkg/ends-zk-7")
+        refused = self.quick(NRESE_BENCH_PRIVATE=overlay.as_posix())
+        self.assertEqual((refused.returncode, "the branch name matches" in refused.stdout, self.submitted()), (1, True, []),
+                         f"SPEC quick-publish: the branch's name\n{refused.stdout}{refused.stderr}")
+        self.git(self.repo, "checkout", "-q", "--detach")
+        self.quick()
+        self.assertEqual(len(self.submitted()), 1, "SPEC quick-publish: no overlay, nothing to check")
+
     def test_it_is_a_quick_job_of_the_gate_kind_and_never_a_merge_gate(self):
         # Spec (design §3, §7; sizes of 24 Dec 2026): kind owlrs.gate, est_min 25, no step deadline (the wait for
         # its lane's lock would count) and, off a terminal, push's window and limit: a day, as a check withdrawn from the

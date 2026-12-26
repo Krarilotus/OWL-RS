@@ -7,6 +7,9 @@ It counts the whole process with a thread pool of one: no thread's work is lost,
 effect with more threads doesn't show. Such a change needs a run with several threads that reaches the changed
 path, or a timed run.
 
+**Large copies go by vectors** in both counts (`COPIES` in `report.py`). By itself the C library copies a block above a
+size that the machine sets, some 2 to 32 KiB, with an instruction that callgrind counts once a byte, about ten times as much.
+
     export FLEET_OWNER=t3:<your own thread>
     bash benches/count/count.sh BEFORE AFTER     # the line's tip before and after; prints "no count yet"
     bash benches/count/count.sh report JOB       # once the job has ended, from AFTER's version of the tool
@@ -88,8 +91,9 @@ accepts everything they hold, the other rows' rises too. A row with a wider boun
 - Only the same row counts: its definition, its query's and update's text, for a landing row the runner's source, and
   the head's own answer. A row that isn't comparable with the release is held against a night when it wasn't either. If the
   perf lab has changed, the row says so: the change may then be the lab's.
-- The shortest rows need a table whose processes started like today's: relative paths, a fixed environment. The
-  length of a path among a program's arguments moves them by about 1 %.
+- Only a table whose processes started like today's counts: relative paths, a fixed environment, the same settings of the C
+  library. After a change of these the first table says in its first line that the tool has changed; count the heads that
+  hold a best once more.
 - Only a head in this head's history counts, so a package isn't held against a line it doesn't hold.
 - "Not known" is not "unchanged". Under the table stands how many rows have a best, and which tables were left out.
 
@@ -130,6 +134,7 @@ accepts everything they hold, the other rows' rises too. A row with a wider boun
   smaller there. An ASK and a LIMIT with changing subjects aren't counted: equal runs lay too far apart.
 
 **What reads as no more here and may be slower,** besides time, memory, disk, waiting and HTTP: what a process
-does once (its start, the first execution, the first half of a load); parsing, in the rows of a repeated query;
+does once (its start, the first execution, the first half of a load); copying more memory, which counts about a tenth of an
+instruction a byte; parsing, in the rows of a repeated query;
 work on more threads than one: equal runs lie too far apart there; a change of `.cargo/config.toml` or of a setting only
 the server has; a wrong answer with the right number of rows where a row compares only that.

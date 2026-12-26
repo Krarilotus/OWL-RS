@@ -1074,6 +1074,39 @@ fn a_named_endpoint_beside_no_rows_is_asked_once_for_one_row() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// An `EXISTS` that no row is left to be tested by asks an endpoint for none, whose call would be
+/// made for each row. An `EXISTS` inside it is tested by the rows of the pattern around it, so its
+/// call is made as for any row (SPARQL 1.1 Federated Query §2.3: once, and a failure fails the
+/// query unless SILENT).
+#[test]
+fn an_exists_that_tests_no_row_makes_the_calls_of_the_one_inside_it_alone() {
+    let (local, endpoints) = items_and_endpoints();
+    let mut wrong = Vec::new();
+    for (name, silent) in [
+        ("down", ""),
+        ("up", ""),
+        ("down", "SILENT "),
+        ("up", "SILENT "),
+    ] {
+        for not in ["", "NOT "] {
+            let call = format!("SERVICE {silent}<http://{name}.example/> {{ ?a :type ?c }}");
+            let inside = format!("?z :in :list FILTER EXISTS {{ {call} }}");
+            for (inner, made) in [(call, 0), (inside, 1)] {
+                let query = format!("SELECT * {{ ?x :none ?y FILTER {not}EXISTS {{ {inner} }} }}");
+                let (answer, calls) = asked(&local, &endpoints, &query);
+                let right = match (name, silent, made) {
+                    ("down", "", 1) => answer.as_ref().is_err_and(|e| e.contains("down")),
+                    _ => none(&answer),
+                };
+                if !right || calls.len() != made {
+                    wrong.push(format!("{query}: {answer:?}, asked for {calls:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Spec: SEP-0006: LATERAL evaluates its right side for each solution of its left. So a call in it
 /// is made for a solution, though no row stands beside the call in there, and for none it is not
 /// made: its endpoint may be down.

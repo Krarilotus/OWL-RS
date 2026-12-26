@@ -53,6 +53,7 @@ machines: `push` for every pull request before it merges ([below](#what-runs-onl
   kept for comparison is rebuilt after its source changes or is reverted.
 - `.cargo/config.toml` sets `SOURCE_DATE_EPOCH` for the time GCC embeds in mimalloc's C build: the
   tested Linux release recipe builds a commit to the same bytes. MSVC ignores it; an exported value wins.
+  It also has the dependencies' C code compiled as C17 on Linux, which needs GCC 8 or later.
 - Keep a separate Cargo target directory for each worktree; share downloaded registry dependencies
   through `CARGO_HOME`, never build artifacts of different revisions.
 
