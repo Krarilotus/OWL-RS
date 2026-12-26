@@ -214,6 +214,8 @@ pub fn restore_until_within(
     place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
     let lock = StoreLock::acquire(data_dir)?;
     check_unfinished_restore(data_dir)?;
+    // A store that is there first: its files aren't a removed store's.
+    check_holds_no_store(data_dir)?;
     check_target(data_dir)?;
     let wal = data_dir.join("wal");
     // The image alone is one file, there whole or not at all: other files may stay, and an
@@ -226,8 +228,6 @@ pub fn restore_until_within(
             manifest.revision
         );
         place_bytes(data_dir, RESTORE_PENDING, pending.as_bytes())?;
-    } else {
-        check_holds_no_store(data_dir)?;
     }
     forget_role(data_dir)?;
     place::copy(&image, &data_dir.join(name)).map_err(|e| io(e, &image))?;
