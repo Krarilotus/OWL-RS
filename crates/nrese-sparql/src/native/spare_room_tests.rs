@@ -74,6 +74,30 @@ fn answered_within(
     }
 }
 
+/// Spec: only a column with spare room moves; one without is left where it is.
+///
+/// - Input: 1,000 rows of two columns, the first with room for them alone, the second for 2,000.
+/// - Expected: the first column where it was, the second in room for its rows, the same values,
+///   and a charge of 16,000 bytes.
+#[test]
+fn a_column_without_spare_room_is_not_moved() {
+    let engine = engine([]);
+    let snapshot = engine.snapshot();
+    let options = QueryOptions::default();
+    let ctx = Context::new(&snapshot, &options, None, None);
+    let exact: Vec<u64> = (0..1_000).collect();
+    let mut doubled = Vec::with_capacity(2_000);
+    doubled.extend(1_000..2_000u64);
+    let (at, values) = (exact.as_ptr(), [exact.clone(), doubled.clone()]);
+    let mut table = IdTable::from_columns(vec![exact, doubled]);
+    let mut held = Reservation::new(&*ctx.budget);
+    held.charge(table.memory_bytes()).unwrap();
+    fitted(&mut table, &mut held);
+    assert_eq!(table.column(0).as_ptr(), at, "the first column moved");
+    assert_eq!(table.columns(), values);
+    assert_eq!((table.memory_bytes(), held.bytes()), (16_000, 16_000));
+}
+
 /// Spec: see the module, for an index join's table.
 ///
 /// - Input: `a r ?x` (50 values), `?x s ?z` (20 for each, and one for each of 2,000 others),

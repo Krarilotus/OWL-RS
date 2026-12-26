@@ -8508,7 +8508,7 @@ fn fitted<B: std::ops::Deref<Target = Budget>>(table: &mut IdTable, held: &mut R
         return;
     }
     let mut columns = std::mem::take(table).into_columns();
-    for column in &mut columns {
+    for column in columns.iter_mut().filter(|c| c.capacity() > c.len()) {
         if held.charge_unrecorded(size_of_val(&column[..])).is_err() {
             break;
         }
