@@ -485,6 +485,15 @@ class QuickTier(unittest.TestCase):
                 self.assertIn(step, steps, f"SPEC quick-fails: no {step} step\n{out}")
                 self.assertEqual((code, steps[step] != 0), (want, want != 0), f"SPEC quick-fails\n{out}")
 
+    def test_a_landing_builds_the_whole_workspaces_docs_as_quick_does(self):
+        # Spec (24 Dec 2026: a package whose check.sh was older than quick's docs step landed a broken doc link, and every
+        # next package's quick was red): push builds the same docs where a crate changed, and is red on a warning.
+        docs = "guarded doc --locked --workspace --no-deps"
+        for files, plant, built, want in ((ALPHA, "", 1, 0), (ALPHA, docs.removeprefix("guarded "), 1, 1), (["docs/a.md"], "", 0, 0)):
+            with self.subTest(files=files, plant=plant):
+                code, steps, calls, out = self.tier("push", files, **({"FAIL": plant} if plant else {}))
+                self.assertEqual((code, calls.count(docs), steps.get("docs", 0) != 0), (want, built, want != 0), f"SPEC push-docs\n{out}")
+
     def test_no_tests_pass_and_no_drift_test_fails_under_both_runners(self):
         # Spec (review r1, 3): a changed crate with no tests passes that step; the generated views' test gone
         # fails its step; the same under nextest and cargo test, whose runs of alpha's tests end differently.
