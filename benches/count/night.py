@@ -13,6 +13,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+import statistics
+import string
 import subprocess
 import sys
 import tomllib
@@ -32,10 +35,16 @@ SLOTS = 4
 BOUND = 0.005
 # What the planted row runs too often, and between which figures the report has to find it.
 PLANTED, FOUND = 1.02, (0.015, 0.025)
+# How a counted process is started: in its side's directory, with relative arguments and two variables. The length of a path
+# among the arguments moved the shortest rows by about 1 % from job to job; a table made before says no START, and is no best
+# for a row of fewer instructions a call than SHORT, nor for one of different queries, each a file with a path.
+START, SHORT = "same", 25_000
 # The rows that stand first, and those of which nothing is known.
 MORE, UNKNOWN = ("more", "gain shrank", "no longer fits"), ("no count", "not comparable", "not compared", "unsteady")
+# What stands in place of "no time here".
+TIMED = "to be timed: it mispredicts more branches"
 # What of a row's definition changes nothing of its count.
-BESIDE = ("bound", "case", "compare", "crates", "route")
+BESIDE = ("bound", "case", "code", "compare", "crates", "route")
 HEAD = """\
 **One thread, in memory, small data, after warm-up, no HTTP.** And instructions alone: what threads share, trips to memory
 and waiting can cost far more time, so "no more" and "fewer" are not level or faster, and only a time clears a row. A large
@@ -45,6 +54,10 @@ copy counts byte by byte, though it takes next to no time. Both sides run the pe
 
 def release() -> dict[str, str]:
     return tomllib.loads((HERE / "night.toml").read_text(encoding="utf-8"))["release"]
+
+
+def simulated() -> dict:
+    return tomllib.loads((HERE / "night.toml").read_text(encoding="utf-8"))["code"]
 
 
 def listed(crates: str = "all") -> dict[str, dict]:
@@ -73,28 +86,30 @@ def generate(rows: dict, work: Path) -> dict[str, Path]:
     files = {}
     for spec in dict.fromkeys(x for row in rows.values() if "landing" not in row for x in (row["data"], row.get("twice")) if x):
         kind, *settings = spec.split()
-        files[spec] = work / f"data-{len(files)}.{'ttl' if 'turtle' in kind else 'nt'}"
+        # One character each: a name's length is a part of what a process sees at its start.
+        files[spec] = work / f"data-{(string.digits + string.ascii_lowercase)[len(files)]}.{'ttl' if 'turtle' in kind else 'nt'}"
         subprocess.run([work / "bin/lab-after", "generate", kind, files[spec], *settings], check=True, timeout=900, stdout=subprocess.DEVNULL)
     return files
 
 
 def command(name: str, row: dict, side: str, calls: int, files: dict, work: Path) -> list[str]:
-    """The program of bin/ and its arguments that make CALLS calls of the row."""
+    """The program and its arguments that make CALLS calls of the row, as seen from SIDE's directory in WORK (START)."""
     if "landing" in row:
-        return [side, row["landing"], str(calls)]
-    data = f"{files[row['twice'] if 'twice' in row and calls == row['sizes'][1] else row['data']]}{row.get('beside', '')}"
+        return ["./runner", row["landing"], str(calls)]
+    source = files[row["twice"] if "twice" in row and calls == row["sizes"][1] else row["data"]]
+    data = f"../{source.name}{row.get('beside', '')}"
     if "read" in row:
-        return [f"lab-{side}", row["read"], data, "--runs", str(calls)]
-    args = [f"lab-{side}", "--load", data, "--threads", "1", "--timeout-s", "800", *row.get("args", [])]
+        return ["./lab", row["read"], data, "--runs", str(calls)]
+    args = ["./lab", "--load", data, "--threads", "1", "--timeout-s", "800", *row.get("args", [])]
     if "commits" in row:
-        lines = Path(f"{data}{row['commits']}").read_text(encoding="utf-8").splitlines()[:calls]
+        lines = Path(f"{source}{row['commits']}").read_text(encoding="utf-8").splitlines()[:calls]
         if len(lines) != calls:
             raise ValueError(f"{name}: {len(lines)} commits, not {calls}")
-        cut = work / f"{side}-{name}-{calls}.ru"
+        cut = work / side / f"{name}-{calls}.ru"
         cut.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        args += ["--commits", str(cut)]
+        args += ["--commits", cut.name]
     if "query" in row:
-        folder, texts = work / "queries" / side / f"{name}-{calls}", [(FAST / "queries" / f"{row['query']}.rq").read_text(encoding="utf-8")]
+        folder, texts = work / side / f"{name}-{calls}", [(FAST / "queries" / f"{row['query']}.rq").read_text(encoding="utf-8")]
         folder.mkdir(parents=True, exist_ok=True)
         often = round(calls * PLANTED) if "planted" in row and side == "after" and calls > 1 else calls
         runs = ["--batch", str(often)]
@@ -103,9 +118,9 @@ def command(name: str, row: dict, side: str, calls: int, files: dict, work: Path
             texts, runs = [texts[0].replace(row["subject"], f"{stem}{n}") for n in range(calls)], ["--warmup", "0"]
         for n, text in enumerate(texts):
             (folder / f"{n:05}.rq").write_text(text, encoding="utf-8")
-        args += ["--queries", str(folder), "--runs", "1", *runs, *(["--cache-bytes", "default"] if "cache" in row else [])]
+        args += ["--queries", folder.name, "--runs", "1", *runs, *(["--cache-bytes", "default"] if "cache" in row else [])]
         if "after" in row:
-            args += ["--then-commits", str(FAST / "updates/after-load" / f"{row['after']}.ru"), "--after-only"]
+            args += ["--then-commits", f"../after-load/{row['after']}.ru", "--after-only"]
     return args
 
 
@@ -133,10 +148,10 @@ def unexpected(row: dict, said: str) -> str | None:
     return None if (rows is None or said.split()[-1] == str(rows)) and said.startswith(hits) else f"answered {said}, not {f'{hits}, ' if hits else ''}{rows}"
 
 
-def run(argv: list, log: Path, env: dict) -> int:
+def run(argv: list, log: Path, env: dict, place: Path) -> int:
     with log.open("w", encoding="utf-8") as out:
         try:
-            return subprocess.run(argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, timeout=900).returncode
+            return subprocess.run(argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, cwd=place, timeout=900).returncode
         except subprocess.TimeoutExpired:
             return 124
 
@@ -153,7 +168,7 @@ def ask(name: str, row: dict, side: str, argv: list[str], work: Path, out: Path)
     runs after its commits, and a digest of the whole answer."""
     results, log = work / "results" / side / name, out / "logs" / f"{side}-{name}-asked"
     env = {"RAYON_NUM_THREADS": "1"} | ({"NRESE_MAX_QUERY_MEMORY_BYTES": str(row["fits"])} if "fits" in row else {})
-    run([work / "bin" / argv[0], *argv[1:], "--routes", *(["--cache-hits"] if "cache" in row else []), "--results", str(results), "--json", f"{log}.json"], Path(f"{log}.log"), env)
+    run([*argv, "--routes", *(["--cache-hits"] if "cache" in row else []), "--results", str(results), "--json", f"{log}.json"], Path(f"{log}.log"), env, work / side)
     said = said_by(Path(f"{log}.json"))
     found = {"answer": answer(said)}
     if not found["answer"]:
@@ -170,14 +185,15 @@ def ask(name: str, row: dict, side: str, argv: list[str], work: Path, out: Path)
     return found
 
 
-def count(key: tuple, argv: list[str], hashes: dict, work: Path, out: Path) -> str:
+def count(key: tuple, argv: list[str], flags: list[str], hashes: dict, work: Path, out: Path) -> str:
     """One counted process, of the program whose hash is on record: its line of counts.tsv."""
-    log = out / "logs" / f"{'-'.join(map(str, key))}.log"
-    program, lab, code = work / "bin" / argv[0], argv[0].startswith("lab-"), 99
-    env = {"RAYON_NUM_THREADS": "1", "VALGRIND_LIB": str(work / "valgrind/usr/libexec/valgrind")}
-    if hashlib.sha256(program.read_bytes()).hexdigest() == hashes[argv[0]]:
-        code = run([work / "valgrind/usr/bin/valgrind", "--tool=callgrind", "--callgrind-out-file=/dev/null", program, *argv[1:],
-                    *(["--json", f"{log}.json"] if lab else [])], log, env)
+    (side, *what), lab, code = key, argv[0] == "./lab", 99
+    log, said, place = out / "logs" / f"{'-'.join(map(str, key))}.log", f"{'-'.join(map(str, what))}.json", work / side
+    env = {"RAYON_NUM_THREADS": "1", "VALGRIND_LIB": "../valgrind/usr/libexec/valgrind"}
+    if hashlib.sha256((place / argv[0]).read_bytes()).hexdigest() == hashes[f"lab-{side}" if lab else side]:
+        code = run(["../valgrind/usr/bin/valgrind", "--tool=callgrind", "--callgrind-out-file=/dev/null", *flags, *argv, *(["--json", said] if lab else [])], log, env, place)
+    if (place / said).exists():
+        shutil.move(place / said, f"{log}.json")
     text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
     counted, own = re.search(r"Collected : (\d+)", text), re.search(r"(?m)^answer (.*)$", text)
     says = answer(said_by(Path(f"{log}.json"))) if lab else own[1] if own else ""
@@ -187,20 +203,29 @@ def count(key: tuple, argv: list[str], hashes: dict, work: Path, out: Path) -> s
 def job(crates: str, work: Path, out: Path) -> None:
     rows = listed(crates)
     # What this job counts, for its report: the list may have changed by then.
-    (out / "plan.json").write_text(json.dumps({"runs": RUNS, "release": release(), "crates": crates, "of": len(listed()), "rows": rows}, indent=1) + "\n", encoding="utf-8")
+    (out / "plan.json").write_text(json.dumps({"start": START, "code": simulated(), "runs": RUNS, "release": release(), "crates": crates, "of": len(listed()), "rows": rows}, indent=1) + "\n", encoding="utf-8")
     hashes = dict(reversed(line.split()) for file in ("sha256.txt", "lab-sha256.txt")
                   for line in (out / file).read_text(encoding="utf-8").splitlines())
     files = generate(rows, work)
+    shutil.copytree(FAST / "updates/after-load", work / "after-load")
+    for side in SIDES:
+        (work / side).mkdir()
+        (work / side / "lab").hardlink_to(work / f"bin/lab-{side}")
+        (work / side / "runner").hardlink_to(work / f"bin/{side}")
     with ThreadPoolExecutor(SLOTS) as pool:
         asked = {(name, side): pool.submit(ask, name, row, side, command(name, row, side, 1 if "query" in row and "subject" not in row else row["calls"], files, work), work, out)
                  for name, row in rows.items() if "landing" not in row for side in SIDES}
         found = {name: {side: asked[name, side].result() for side in SIDES} for name, side in asked if side == "before"}
         (out / "asked.json").write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
         # Both sides in turns; every command is ready before the first run, as some write its files.
-        planned = [((side, name, calls, run), command(name, row, side, calls, files, work))
-                   for run in range(1, RUNS + 1) for name, row in rows.items() if "fits" not in row for calls in row["sizes"] for side in SIDES]
+        # The simulated runs stand beside the plain ones, never for them: they count more, point-each by 0.5 % a call (why isn't
+        # known), and mixed with plain ones they took its spread from 0.4 to 3.3 %.
+        planned = [((side, name, calls, run), command(name, row, side, calls, files, work), simulated()["flags"] if run > RUNS else [])
+                   for run in range(1, RUNS + simulated()["runs"] + 1) for name, row in rows.items() if "fits" not in row and (run <= RUNS or "code" in row)
+                   for calls in row["sizes"] for side in SIDES]
         lines = list(pool.map(lambda one: count(*one, hashes, work, out), planned))
-    (out / "counts.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for file, plain in (("counts.tsv", True), ("simulated.tsv", False)):
+        (out / file).write_text("".join(f"{line}\n" for line, (key, *_) in zip(lines, planned) if (key[3] <= RUNS) == plain), encoding="utf-8")
 
 
 # The report.
@@ -279,6 +304,30 @@ def plant(rows: dict, found: dict) -> str | None:
     return None if says == "more" and FOUND[0] <= beyond <= FOUND[1] else f"the planted loss came out as {100 * beyond:+.2f} %, {says}"
 
 
+def missed(out: Path, name: str, row: dict, plan: dict) -> dict:
+    """The code lines a call of the row misses in the last level and the branches it mispredicts, on both sides, by its simulated
+    runs; None where one of them is missing, or didn't end and answer as the row's first plain one did."""
+    each, code, plain = [], plan["code"], plan["runs"]
+    try:
+        ended = {tuple(line.split("\t")[:4]): line.split("\t")[5:] for file in ("counts.tsv", "simulated.tsv") for line in (out / file).read_text(encoding="utf-8").splitlines()}
+        for side in SIDES:
+            medians = []
+            for calls in row["sizes"]:
+                runs = [f"{run}" for run in range(plain + 1, plain + code["runs"] + 1)]
+                if any(ended[side, name, f"{calls}", run] != ended[side, name, f"{calls}", "1"] for run in runs):
+                    raise ValueError(name)
+                texts = [(out / f"logs/{side}-{name}-{calls}-{run}.log").read_text(encoding="utf-8", errors="replace") for run in runs]
+                seen = [dict(zip(*(re.search(rf"{line}\s*: (.+)", text)[1].split() for line in ("Events", "Collected")))) for text in texts]
+                medians.append([statistics.median(sum(int(x[event]) for event in events) for x in seen) for events in (("ILmr",), ("Bcm", "Bim"), ("Ir",))])
+            each.append([(large - small) / (row["sizes"][1] - row["sizes"][0]) for small, large in zip(*medians)])
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"lines": None, "branches": None}
+    lines, branches, work = map(list, zip(*each))
+    least = min(code["least"], code.get("per_thousand", float("inf")) * work[0] / 1000)
+    timed = branches[1] - branches[0] >= max(least, code["more"] * branches[0])
+    return {"lines": lines, "branches": branches} | ({"time": TIMED} if timed else {})
+
+
 def git(*args: str) -> str | None:
     done = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, encoding="utf-8", timeout=60)
     return done.stdout if done.returncode == 0 else None
@@ -323,17 +372,30 @@ def earlier(files: list[str], pair: str) -> tuple[list[dict], list[str]]:
     return tables, left
 
 
-def above_best(row: dict, tables: list[dict], lab: str) -> dict:
+def holds(then: dict, row: dict, alike: bool) -> bool:
+    """Whether THEN, the same row in an earlier table, can be ROW's best; ALIKE: its processes started as today's. A row that isn't
+    comparable with the release, as its head rightly answers otherwise, is held against such a night: nothing else shows its rise."""
+    steady = then["says"] not in UNKNOWN or then["says"] == row["says"] == "not comparable"
+    definition = then["definition"]
+    return steady and (alike or "landing" in definition or then.get("after", 0) >= SHORT and "subject" not in definition)
+
+
+def above_best(row: dict, tables: list[dict], lab: str, start: str) -> dict:
     """How far the row's ratio to the release stands above its lowest in TABLES, and whose that was; and whether it rose against
     any of them by more than the bound, both spreads taken off: a noisy lowest one hides nothing. Nothing where no table has
-    the same row, steady and with the same answer of the head."""
+    the same row with the same answer of the head, or none that `holds`."""
     same = [(then["ratio"], then["spread"], table) for table in tables for then in table["rows"]
-            if "ratio" in row and "ratio" in then and then["says"] != "unsteady" and row["definition"]["texts"] is not None and all(row[x] == then.get(x) for x in ("row", "definition", "answered"))]
+            if "ratio" in row and "ratio" in then and row["definition"]["texts"] is not None
+            and all(row[x] == then.get(x) for x in ("row", "definition", "answered")) and holds(then, row, table.get("start", "") == start)]
     if not same or row["says"] == "planted":
         return {}
-    lowest, _, table = min(same, key=lambda one: one[0])
+    lowest, apart, table = min(same, key=lambda one: one[0])
     bound = row["bound"] if row["bound"] > 0 else BOUND
-    return {"above": row["ratio"] / lowest - 1, "rose": any(row["ratio"] / ratio - 1 - row["spread"] - spread > bound for ratio, spread, _ in same),
+    above, rose = row["ratio"] / lowest - 1, any(row["ratio"] / ratio - 1 - row["spread"] - spread > bound for ratio, spread, _ in same)
+    # What a wider bound lets through, a reader has to see.
+    why = f"within its own bound of {100 * bound:g} %" if above <= bound else f"beyond its own bound of {100 * bound:g} %, but equal runs lie {100 * (row['spread'] + apart):.2f} % apart"
+    let = [f"{100 * above:+.2f} % above its best, {why}"] if above > BOUND and bound > BOUND and not rose else []
+    return {"above": above, "rose": rose, "why": row["why"] + let,
             "best": table["pair"].partition(" to ")[2] + ("" if table["lab"] == lab else ", another perf lab")}
 
 
@@ -350,7 +412,7 @@ def labs(out: Path) -> str:
 def night(job_id: str, given: object, best: list[str] = ()) -> dict:
     """The report of JOB from the fleet's answer, as data: its pair, tools, and every row in the table's order, each held
     against its best in the files BEST, earlier reports."""
-    said = {"job": job_id, "pair": "", "itself": False, "where": "", "tool": "", "lab": "", "labs": "", "planted": "", "crates": "all", "release": release(), "rows": []}
+    said = {"job": job_id, "pair": "", "itself": False, "where": "", "tool": "", "lab": "", "labs": "", "planted": "", "crates": "all", "start": "", "release": release(), "rows": []}
     given, rows, tool = given if isinstance(given, dict) else {}, listed(), ""
     said["of"] = len(rows)
     state = (given.get("result") or {}).get("state")
@@ -363,7 +425,7 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
             ended = (out / "refused.txt").exists() or (out / "broken.txt").exists()
             plan = {"runs": RUNS, "release": release(), "rows": rows} if ended else json.loads((out / "plan.json").read_text(encoding="utf-8"))
             rows, said["release"], said["crates"] = plan["rows"], plan["release"], plan.get("crates", "all")
-            said["of"] = plan.get("of", len(rows))
+            said["of"], said["start"] = plan.get("of", len(rows)), plan.get("start", "")
             (tool, said["lab"]), said["labs"] = ((out / "tool.txt").read_text(encoding="utf-8").split() + [""])[:2], labs(out)
             said["tool"] = tool[:9]
             before, after = (out / "pair.txt").read_text(encoding="utf-8").split()
@@ -380,6 +442,8 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
             else:
                 found |= {name: judge({}, name, plan, asked) for name, row in rows.items() if "fits" in row}
                 said["planted"] = plant(rows, found) or "found"
+                for name in (name for name, row in rows.items() if "code" in row):
+                    found[name][1].update(missed(out, name, rows[name], plan) if "ratio" in found[name][1] else {"lines": None, "branches": None})
                 if said["planted"] != "found":
                     found = report.alike(f"no count: {said['planted']}", rows)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -392,10 +456,11 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
             row = {"says": says, "why": [why]}
         row = {"row": name, "case": rows[name].get("case", "landing"), "crates": rows[name]["crates"], "bound": rows[name]["bound"],
                "definition": {x: y for x, y in rows[name].items() if x not in BESIDE} | {"texts": made_of(rows[name], files)}, "time": "no time here", "compared": compared, **row}
-        said["rows"].append(row | above_best(row, tables, said["lab"]))
+        said["rows"].append(row | above_best(row, tables, said["lab"], said["start"]))
     said["best"] = "; ".join([f"{sum('best' in row for row in said['rows'])} of {len(rows)} rows have a best to compare with, from {len(tables)} earlier tables",
-                              *(f"{table['job']} has only the rows for {table['crates']}" for table in tables if table["crates"] != "all"), *left])
-    said["rows"].sort(key=lambda row: (0 if row["says"] in MORE or row.get("rose") else 1 if row["says"] in UNKNOWN else 3 if row["says"] == "planted" else 2,
+                              *(f"{table['job']} has only the rows for {table['crates']}" for table in tables if table["crates"] != "all"),
+                              *(f"{table['job']} started its processes otherwise, so it is no best for the short rows" for table in tables if table.get("start", "") != said["start"]), *left])
+    said["rows"].sort(key=lambda row: (0 if row["says"] in MORE or row.get("rose") else 1 if row["time"] == TIMED else 2 if row["says"] in UNKNOWN else 4 if row["says"] == "planted" else 3,
                                        -max(row.get("change", 0), row.get("above", 0))))
     return said
 
@@ -409,17 +474,22 @@ def table(said: dict) -> str:
     of = f" of {said['of']}" if part else ""
     held = [row["rose"] for row in rows if "rose" in row]
     best = f"{sum(held)} of the {len(held)} rows with a best rose above it" if held else "no row has a best to compare with"
+    timed = [row["row"] for row in rows if row["time"] == TIMED]
+    known, lost = ([row["row"] for row in rows if "branches" in row and bool(row["branches"]) == there] for there in (True, False))
+    waits = f"{len(timed)} of {len(known)} simulated rows to be timed{': ' * bool(timed)}{', '.join(timed)}{', not known: ' * bool(lost)}{', '.join(lost)}; " if known or lost else ""
     text = [f"**{'A check of the tool, one commit against itself, no comparison: ' if said['itself'] else ''}{pair or 'No pair'}. "
             f"{part}{len(rows)}{of} rows for {said['cases']}. {more} counted more than their bound against {pair.partition(' to ')[0] or 'the release'}, "
-            f"{best}; {within} more, within their bound; {unknown} not known{f'; {astray} off their route' if astray else ''}.** "
+            f"{best}; {waits}{within} more, within their bound; {unknown} not known{f'; {astray} off their route' if astray else ''}.** "
             f"Planted loss: {said['planted'] or 'not looked for'}. Job {said['job']}.", "", HEAD.format(tool=said["tool"] or "one commit"), "",
-            "| row | instructions | change | above its best | spread | before, a call | after | time | |", "|---|---|---|---|---|---|---|---|---|"]
+            "| row | instructions | change | above its best | spread | before, a call | after | code lines missed | branches mispredicted | time | |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for row in rows:
         above = f"{100 * row['above']:+.2f} % ({row['best']})" if "above" in row else "not known"
         above = f"**{above}**" if row.get("rose") else above
         figures = [f"{100 * row['change']:+.2f} %", above, f"{100 * row['spread']:.2f} %", f"{row['before']:,.0f}", f"{row['after']:,.0f}"] if "change" in row else ["-", above, "-", "-", "-"]
         says = f"**{row['says']}**" if row["says"] in MORE + UNKNOWN else row["says"]
-        text.append(f"| {row['row']} | {says} | {' | '.join(figures)} | {row['time']} | {'; '.join(row.get('why', []))} |")
+        figures += [f"{round(row[x][0]):,} to {round(row[x][1]):,}" if row.get(x) else "not known" if x in row else "-" for x in ("lines", "branches")]
+        time = f"**{TIMED}**" if row["time"] == TIMED else row["time"]
+        text.append(f"| {row['row']} | {says} | {' | '.join(figures)} | {time} | {'; '.join(row.get('why', []))} |")
     return "\n".join([*text, "", f"{said['best']}. {said['labs']}", "", said["where"]]).rstrip() + "\n"
 
 
