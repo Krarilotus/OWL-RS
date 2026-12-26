@@ -5,8 +5,8 @@
 # `other` (both, or another header), `refused`. A run fails on a red not listed here, on a listed one that
 # passes, and on a listed one of another kind.
 # A `carried:` line belongs to another change and is listed so that this one's runs stay readable.
-# A `named-form-through-path:`, `label-across-bind:` or `subquery-scope:` line is a known fault of its own kind,
-# listed until its own change.
+# A `named-form-through-path:`, `label-across-bind:`, `path-node-named:` or `subquery-scope:` line is a
+# known fault of its own kind, listed until its own change.
 both-ends/label-across-minus native/off # refused: carried: a label across OPTIONAL or MINUS
 both-ends/label-across-minus native/on # refused: carried: a label across OPTIONAL or MINUS
 both-ends/label-across-minus store/off # refused: carried: a label across OPTIONAL or MINUS
@@ -84,7 +84,6 @@ triple-term/label-across-optional written/on # refused: carried: a label across 
 prepared SELECT ?x WHERE { ?x :worksFor [] } # refused: carried: the prepared query's own text doesn't read back
 witness-08 print/on # refused: the printer states it can't express it: a negated property set in a path would read inferred properties
 witness-09 print/on # refused: the printer states it can't express it: a negated property set in a path would read inferred properties
-witness-15 print/on # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
 witness-32 display/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
 witness-32 native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
 witness-32 print/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
@@ -108,6 +107,8 @@ witness-48 written/on # short: label-in-a-path: a blank node a path to another n
 witness-53 print/on # refused: the printer states it can't express it: rdf:first and rdf:rest are of the schema vocabulary
 witness-66 print/on # refused: the printer states it can't express it: rdf:first and rdf:rest are of the schema vocabulary
 witness-67 print/on # refused: the printer states it can't express it: a variable predicate
+witness-77 display/off # other: path-node-named: a query's text names a path's inner node, and COUNT(DISTINCT *) over the text read back counts it
+witness-77 display/on # other: path-node-named: a query's text names a path's inner node, and COUNT(DISTINCT *) over the text read back counts it
 record-091 native/on # count: two anonymous chains project to one added empty mapping, the chase keeps both
 record-091 store/on # count: two anonymous chains project to one added empty mapping, the chase keeps both
 record-091 written/on # count: two anonymous chains project to one added empty mapping, the chase keeps both

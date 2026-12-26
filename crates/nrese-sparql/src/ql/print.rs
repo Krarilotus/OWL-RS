@@ -33,6 +33,7 @@ use nrese_sparql_syntax::algebra::{
     AggregateExpression, Expression, GraphPattern, OrderExpression,
     PropertyPathExpression as PathExpr,
 };
+use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::NodeMut;
 
@@ -1185,7 +1186,14 @@ impl Printer<'_> {
                 variables,
                 aggregates,
             } => GraphPattern::Group {
-                inner: b(self, inner),
+                inner: Box::new({
+                    let inner = self.pattern(inner);
+                    let all = AggregateExpression::CountSolutions { distinct: true };
+                    match aggregates.iter().any(|(_, a)| *a == all) {
+                        true => self.own_variables(inner),
+                        false => inner,
+                    }
+                }),
                 variables: variables.clone(),
                 aggregates: aggregates
                     .iter()
@@ -1206,6 +1214,30 @@ impl Printer<'_> {
                     })
                     .collect(),
             },
+        }
+    }
+
+    /// `pattern` for a `COUNT(DISTINCT *)`, which compares the query's variables: where text would
+    /// name one the engine made, a subquery that hands out the others, row for row; where there is
+    /// no other, a constant, for text can't hand out nothing.
+    fn own_variables(&mut self, mut pattern: GraphPattern) -> GraphPattern {
+        let (mut own, mut made) = (Vec::new(), false);
+        pattern.on_in_scope_variable(|v| match internal::is_variable(v) {
+            true => made = true,
+            false if own.contains(v) => {}
+            false => own.push(v.clone()),
+        });
+        if !made {
+            return pattern;
+        }
+        if own.is_empty() {
+            own.push(self.fresh());
+            let one = Expression::Literal(nrese_rdf::Literal::from(1));
+            pattern = pattern.extend(own[0].clone(), one);
+        }
+        GraphPattern::Project {
+            inner: Box::new(pattern),
+            variables: own,
         }
     }
 

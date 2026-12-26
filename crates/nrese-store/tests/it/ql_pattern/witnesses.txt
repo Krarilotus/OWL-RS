@@ -99,7 +99,6 @@ query: SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d) WHERE { ?x :p [] }
 oracle: SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?x) AS ?d) WHERE { ?x :p [] }
 kept: ?x
 hand: 1 2
-carried: COUNT(DISTINCT *) counts a blank node's column: its own change
 
 name: a label inside a triple term
 data: :s :p :o1 . :t :p :o2 . :x :q <<( :s :r :z1 )>> .
@@ -475,3 +474,16 @@ data: :a a :C . :b <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://
 query: SELECT ?l WHERE { VALUES ?l { :b } FILTER EXISTS { ?l <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> _:m . :a :p [] . VALUES ?k { 1 } _:m :tag :t . BIND(BNODE() AS ?r) } }
 kept: ?l
 hand: none
+
+name: COUNT(DISTINCT *) over a path's inner node
+data: :a :p :b . :a :p :c . :b :q :z . :c :q :z .
+query: SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d) WHERE { ?x :p/:q ?y }
+oracle: SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?x) AS ?d) WHERE { ?x :p/:q ?y }
+kept: ?x ?y
+hand: 1 2
+
+name: COUNT(DISTINCT *) over a pattern that names no variable
+data: :a :p :b . :a :p :c .
+query: SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d) WHERE { [] :p [] }
+oracle: SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?k) AS ?d) WHERE { ?x :p [] BIND(1 AS ?k) }
+hand: 1 2
