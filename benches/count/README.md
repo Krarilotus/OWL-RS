@@ -107,7 +107,7 @@ accepts everything they hold, the other rows' rises too.
 
 - **Code lines missed, branches mispredicted,** v1.5.0 to the head, a call: for the smallest rows, simulated in three
   runs beside the five, with a second-level cache (`[code]` in `night.toml`). A query can be slower at the same count because the
-  processor waits for code. The figures judge nothing; where a row misses clearly more lines, it is to be timed.
+  processor waits for code. The figures judge nothing; where a row mispredicts clearly more branches, it is to be timed.
 - **The planted loss:** one row's query runs 2 % more often on the head than the row says. If the report
   doesn't find that, beyond what the same query's own row shows, no row counts.
 - **The route:** where a side's plan lacks an operator the row names, the row says so beside its figure, which

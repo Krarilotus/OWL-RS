@@ -42,12 +42,14 @@ classify = ["nrese-dl", "nrese-owl", "nrese-store", "nrese-exec", "nrese-xsd"]
 
 # A row with `code` has `runs` simulated ones beside its five: what a count can't see is code that the processor waits
 # for. The last level is the second level of the processor the timed runs have, an AMD Ryzen 7 7800X3D: 1 MiB, 8 ways.
-# It is to be timed where the head misses `more` as much again and `least` more lines a call. Both provisional: seen on four rows.
+# It is to be timed where the head mispredicts `more` as much again and `least` more branches a call. Both are provisional: chosen
+# on twelve tiny queries of known times, and the next ones timed are their first test. The missed code lines judge nothing:
+# they move with the place of the code, by half and more between two builds of one product.
 [code]
 runs = 3
 flags = ["--cache-sim=yes", "--branch-sim=yes", "--I1=32768,8,64", "--D1=32768,8,64", "--LL=1048576,8,64"]
-more = 0.5
-least = 100
+more = 0.05
+least = 200
 
 [row]
 point-again = { code = true, case = "clients-lookups", crates = "query", query = "lookups/person", calls = 60000, compare = "bag", cache = "all hits", rows = 13 }

@@ -319,8 +319,8 @@ def missed(out: Path, name: str, row: dict, plan: dict) -> dict:
     except (OSError, ValueError, KeyError, TypeError):
         return {"lines": None, "branches": None}
     lines, branches = map(list, zip(*each))
-    timed = lines[1] - lines[0] >= max(code["least"], code["more"] * lines[0])
-    return {"lines": lines, "branches": branches} | ({"time": "to be timed: it misses more code lines"} if timed else {})
+    timed = branches[1] - branches[0] >= max(code["least"], code["more"] * branches[0])
+    return {"lines": lines, "branches": branches} | ({"time": "to be timed: it mispredicts more branches"} if timed else {})
 
 
 def git(*args: str) -> str | None:
