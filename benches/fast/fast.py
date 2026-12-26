@@ -1435,9 +1435,9 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         command = ["/target/release/examples/tableau_consistency", "--timeout", timeout,
                    "--memory-mib", envelope, *files]
         # The tool stops itself at its limit and says so (`gave-up`); its clock starts after
-        # reading and normalising, each file's anew. The harness's kill is the backstop,
-        # TOOL_GRACE_S after that limit: a tool that ignores it still ends as `timeout`.
-        backstop = timeout_s and max(timeout_s, int(timeout) + TOOL_GRACE_S)
+        # reading and normalising, each file's anew. The harness's kill is the backstop, that limit
+        # and TOOL_GRACE_S for every file: a tool that ignores it still ends as `timeout`.
+        backstop = timeout_s and max(timeout_s, (int(timeout) + TOOL_GRACE_S) * len(files))
         # Fresh processes (`processes`), their rows pooled; a failing one ends the case.
         rows, wall = [], 0.0
         for _ in range(int(case.get("processes", 1))):
