@@ -950,7 +950,7 @@ impl Snapshot {
         let mut scratch = nrese_exec::Reservation::new(Arc::clone(budget));
         // Read once: the slices charged are the slices walked.
         let per = slice_words(words, self.walk_slice_words());
-        let (running, bytes) = self.walk_scratch(words, per, budget.remaining());
+        let (per, running, bytes) = self.walk_scratch(words, per, budget.remaining());
         scratch.charge(bytes)?;
         // Per graph, each kind's walk; a scan (where the index can't walk them) marks every
         // kind at once. Only the count needs the index: on a pool thread it is covered
@@ -1100,25 +1100,30 @@ impl Snapshot {
         }
     }
 
-    /// How many slices of a corpus walk over `words` words of bits run at once, and the most
+    /// How wide the slices of a corpus walk over `words` words of bits are, `per` words where
+    /// `room` holds one, how many run at once, and the most
     /// they hold besides the bits: per slice its group counts (16 bytes a term, 64 terms a
     /// word of the slice) from each run, and as many again where they are merged or
     /// compared; and the parts a large range's grouping is cut into
     /// ([`crate::index::GROUP_PART`] entries each: a cut, a vector and at least four counts).
     /// The slices running at once cover disjoint ranges, so their parts are at most the
     /// runs' entries over a part, and two more a run and slice. As many at once as `room`
-    /// holds, at least one, no more than the pool's threads nor than there are slices.
-    fn walk_scratch(&self, words: usize, per: usize, room: usize) -> (usize, usize) {
+    /// holds, at least one, no more than the pool's threads nor than there are slices. So a
+    /// walk is refused only where a slice of one word has no room, on any number of threads.
+    fn walk_scratch(&self, words: usize, per: usize, room: usize) -> (usize, usize, usize) {
         let runs = self.version.runs().count().max(1);
-        let slice = per * 64 * 16 * runs * 2;
-        let most = words.div_ceil(per).min(rayon::current_num_threads()).max(1);
-        let running = (room / slice).clamp(1, most);
         let entries: u64 = self.version.runs().map(|run| run.entries()).sum();
-        let parts = entries as usize / crate::index::GROUP_PART + 2 * runs * running;
         let part = std::mem::size_of::<usize>()
             + std::mem::size_of::<Vec<(u64, i64)>>()
             + 4 * std::mem::size_of::<(u64, i64)>();
-        (running, running * slice + parts * part)
+        let shared = entries as usize / crate::index::GROUP_PART * part;
+        let (word, own) = (64 * 16 * runs * 2, 2 * runs * part);
+        let room = room.saturating_sub(shared);
+        let per = per.min(room.saturating_sub(own) / word).max(1);
+        let slice = per * word + own;
+        let most = words.div_ceil(per).min(rayon::current_num_threads()).max(1);
+        let running = (room / slice).clamp(1, most);
+        (per, running, shared + running * slice)
     }
 
     /// Whether a statement this snapshot shows in `scope`'s graphs in `model` has `id` at
@@ -1450,5 +1455,49 @@ mod corpus_walk_tests {
         assert!(!budget.refused(), "no refusal recorded on the budget");
         assert_eq!(budget.used(), earlier);
         budget.release(earlier);
+    }
+    /// Spec (`docs/limits.md`, "Memory and stopping"): a query is refused only where what it needs
+    /// doesn't fit. A walk over 10,000 literals needs its bits, 8 bytes a word, and one slice of
+    /// one word: its counts and as many again (2,048 bytes), its two parts (192), and the parts
+    /// the run is grouped in. With that room and with any more it is answered, on one thread as on
+    /// sixteen; a byte less, and it is refused.
+    #[test]
+    fn a_corpus_walk_is_answered_wherever_one_word_fits_on_any_number_of_threads() {
+        let ex = |local: &str| NamedNode::new_unchecked(format!("http://example.com/{local}"));
+        let engine = crate::Engine::new(crate::EngineConfig {
+            background_maintenance: false,
+            ..crate::EngineConfig::default()
+        })
+        .unwrap();
+        let mut tx = engine.transaction();
+        for i in 0..10_000 {
+            let text = Literal::new_simple_literal(format!("text {i}"));
+            tx.insert(Quad::new(ex("s"), ex("p"), text, GraphName::DefaultGraph).as_ref());
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let words = snapshot.version.dictionary_len.div_ceil(64) as usize;
+        let runs: Vec<_> = snapshot.version.runs().collect();
+        assert_eq!(runs.len(), 1);
+        let parts = runs[0].entries() as usize / crate::index::GROUP_PART * 96;
+        let least = words * 8 + 2_048 + 192 + parts;
+        for threads in [1, 16] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let documents = |limit: usize| {
+                let budget = Arc::new(nrese_exec::Budget::new(limit));
+                let walk = || {
+                    let every = &TextScope::EVERY;
+                    snapshot.walk_corpus(Documents::Literals, ReadModel::Asserted, every, &budget)
+                };
+                pool.install(walk).ok().map(|corpus| corpus.documents)
+            };
+            assert_eq!(documents(least - 1), None, "{threads} threads");
+            for limit in (least..least + (128 << 10)).step_by(1_000) {
+                assert_eq!(documents(limit), Some(10_000), "{limit}, {threads} threads");
+            }
+        }
     }
 }
