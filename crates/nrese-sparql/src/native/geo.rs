@@ -399,6 +399,23 @@ fn planar_factor(unit: &str) -> Option<Option<f64>> {
     }
 }
 
+/// The geodesic area of a geographic shape in square metres. The library measures what lies to the
+/// left of a polygon's outer ring on the globe.
+fn geodesic_area(shape: &Geometry<f64>) -> f64 {
+    let polygon = |p: &geo::Polygon<f64>| match p.bounding_rect() {
+        // Within half a turn of longitude it lies within half of the Earth: the smaller side,
+        // whichever way its rings are written.
+        Some(r) if r.width() <= 180.0 => p.geodesic_area_signed().abs(),
+        _ => p.geodesic_area_unsigned(),
+    };
+    match shape {
+        Geometry::Polygon(p) => polygon(p),
+        Geometry::MultiPolygon(m) => m.iter().fold(0.0, |sum, p| sum + polygon(p)),
+        Geometry::GeometryCollection(c) => c.iter().fold(0.0, |sum, g| sum + geodesic_area(g)),
+        shape => shape.geodesic_area_unsigned(),
+    }
+}
+
 /// The geodesic distance in metres between the nearest points of two geographic shapes.
 fn geodesic_distance(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64> {
     if a.relate(b).is_intersects() {
@@ -828,7 +845,7 @@ pub(crate) fn call(name: &str, args: &[Term]) -> Option<Term> {
             let unit = unit(args.get(1)?)?;
             let square_metres = matches!(unit, "metre" | "meter" | "squareMetre" | "squareMeter");
             match a.units() {
-                Units::Geographic if square_metres => double(a.geometry.geodesic_area_unsigned()),
+                Units::Geographic if square_metres => double(geodesic_area(&a.geometry)),
                 Units::Metres if square_metres => double(a.geometry.unsigned_area()),
                 _ => None,
             }
