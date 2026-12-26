@@ -83,6 +83,12 @@ pub fn principal(identity: &Identity) -> Principal {
     }
 }
 
+/// The answer to a write whose outcome is unknown, `detail` logged: it names what to repair.
+pub(crate) fn unsettled(detail: &str) -> ApiError {
+    tracing::error!(%detail, "a write's outcome is unknown until the server starts again");
+    crate::http::unknown_outcome()
+}
+
 impl From<AccessError> for ApiError {
     fn from(error: AccessError) -> Self {
         match error {
@@ -93,6 +99,7 @@ impl From<AccessError> for ApiError {
             AccessError::Throttled(message) => ApiError::too_many_requests(message),
             AccessError::Busy(message) => ApiError::busy(message),
             AccessError::Store(message) => ApiError::internal(message),
+            AccessError::Unsettled(detail) => unsettled(&detail),
             AccessError::MemoryLimit(exceeded) => {
                 crate::http::refused_or(exceeded.into(), ApiError::internal)
             }

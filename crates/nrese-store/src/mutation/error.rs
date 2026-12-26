@@ -5,8 +5,9 @@ use super::attribution::RejectAttribution;
 use super::command::MutationKind;
 use crate::error::{StoreError, shacl_shapes_message};
 
-/// Why a mutation was not committed. Transport layers map these to protocol responses;
-/// they never need to inspect error strings.
+/// Why a mutation was not committed, or, with [`StoreError::Installed`] as its source, what
+/// failed after it was. Transport layers map these to protocol responses; they never need to
+/// inspect error strings.
 #[derive(Debug, Error)]
 pub enum MutationError {
     /// The request itself is invalid or could not be applied (parse errors, bad graph IRIs,

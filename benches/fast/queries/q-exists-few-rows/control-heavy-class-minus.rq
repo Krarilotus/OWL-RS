@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?k WHERE { e:u7 a ?k MINUS { ?v a ?k } }

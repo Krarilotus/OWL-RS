@@ -8,20 +8,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nrese_store::{
-    CancellationToken, MutationCommand, MutationPipeline, MutationTicket, PreparedQuery, Requester,
-    SparqlUpdateRequest, StoreService,
+    CancellationToken, MutationCommand, MutationPipeline, MutationTicket, PreparedQuery, ReadScope,
+    Requester, ShaclGate, ShaclValidation, ShaclValidationRequest, SparqlUpdateRequest,
+    StoreService,
 };
 
-use crate::CountingSink;
+use crate::{CountingSink, TIME_DIGITS};
 
 /// `p50`, `p99` and `max` of `times`, in ms (sorted here).
 pub fn percentiles(times: &mut [Duration]) -> (f64, f64, f64) {
-    if times.is_empty() {
-        return (0.0, 0.0, 0.0);
-    }
     times.sort();
-    let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize].as_secs_f64() * 1e3;
+    let at = |share| at_share(times, share);
     (at(0.5), at(0.99), at(1.0))
+}
+
+/// The value at `share` of `sorted` times, in ms; 0 where there are none.
+fn at_share(sorted: &[Duration], share: f64) -> f64 {
+    let last = sorted.len().saturating_sub(1) as f64;
+    let time = sorted.get((last * share).round() as usize);
+    time.map_or(0.0, |time| time.as_secs_f64() * 1e3)
 }
 
 /// Readers cycling through `queries` until `stop`, each from its own offset; their
@@ -76,6 +81,223 @@ fn join_readers(
     Ok(all)
 }
 
+/// The store a query set was measured on (`--then-commits`): as loaded, or as a file's commits
+/// left it.
+pub struct State {
+    pub name: String,
+    commits: usize,
+    /// The statements the commits took away: by how many the visible ones fell, summed over the
+    /// commits. A commit that adds as many as it deletes hides them, so a file deletes in a
+    /// commit of its own. Where the last commit deleted loaded statements and more than one run
+    /// is left, their deletions lie in the index: only a merge with the loaded run, which
+    /// leaves one, drops them.
+    removed: u64,
+    /// Merges of runs during the commits.
+    merges: u64,
+    /// The index's runs, the fewer of those after the commits and after the measurement: 1 is a
+    /// store without a trace of its commits.
+    runs: usize,
+}
+
+impl State {
+    pub fn loaded(store: &StoreService) -> Self {
+        Self {
+            name: "loaded".into(),
+            commits: 0,
+            removed: 0,
+            merges: 0,
+            runs: store.engine_stats().runs,
+        }
+    }
+
+    /// Applies every line of `file`, one SPARQL update each, as a commit. A refused one is an
+    /// error: the state would not be the one named.
+    pub fn after(
+        pipeline: &MutationPipeline,
+        file: &Path,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let store = pipeline.store();
+        let before = store.engine_stats();
+        let (mut commits, mut removed, mut quads) = (0, 0, before.quads);
+        let updates = std::fs::read_to_string(file)?;
+        for update in updates.lines().filter(|l| !l.trim().is_empty()) {
+            pipeline.apply(
+                MutationCommand::Update(SparqlUpdateRequest::new(update.to_owned())),
+                &Requester::all(),
+                &MutationTicket::new(),
+            )?;
+            commits += 1;
+            let now = store.engine_stats().quads;
+            removed += quads.saturating_sub(now);
+            quads = now;
+        }
+        let stats = store.engine_stats();
+        Ok(Self {
+            name: file
+                .file_stem()
+                .ok_or("--then-commits needs a file")?
+                .to_string_lossy()
+                .into_owned(),
+            commits,
+            removed,
+            merges: stats.compactions - before.compactions,
+            runs: stats.runs,
+        })
+    }
+
+    /// The queries ran: a merge meanwhile counts.
+    pub fn measured(&mut self, store: &StoreService) {
+        self.runs = self.runs.min(store.engine_stats().runs);
+    }
+
+    /// A member of the report's `states`.
+    pub fn json(&self) -> String {
+        format!(
+            "\"{}\": {{\"commits\": {}, \"runs\": {}, \"removed\": {}, \"merges\": {}}}",
+            self.name, self.commits, self.runs, self.removed, self.merges
+        )
+    }
+}
+
+/// The commits applied, those that moved the store's revision, and those of them that the SHACL
+/// gate checked, by the receipt each left: an update that changes nothing leaves the one before.
+/// `kept`: whether the store has receipts at all.
+#[derive(Default)]
+pub struct Receipts {
+    pub commits: usize,
+    pub moved: usize,
+    pub checked: usize,
+    pub kept: bool,
+}
+
+/// The lab is also built over v1.5.0, whose store has no receipts: there this method answers. A
+/// store's own `published_receipt` goes before it, and then nothing calls it.
+#[allow(dead_code)]
+trait WithoutReceipts {
+    fn published_receipt(&self) -> NoReceipt {
+        NoReceipt
+    }
+}
+impl WithoutReceipts for StoreService {}
+
+#[derive(Debug)]
+struct NoReceipt;
+
+#[allow(dead_code)]
+impl NoReceipt {
+    fn kind(self) -> Self {
+        self
+    }
+}
+
+/// The name of the last commit's receipt, `Checked` where the gate checked it: by name, since
+/// v1.5.0 has no type for it.
+fn receipt(store: &StoreService) -> String {
+    format!("{:?}", store.published_receipt().kind())
+}
+
+/// The proof's word: the points that failed; else `held`, but only over a store with receipts.
+pub fn verdict(failed: &[String], kept: bool) -> String {
+    match (failed.is_empty(), kept) {
+        (true, true) => "held".to_owned(),
+        (true, false) => "no receipts: this store doesn't say which commits its gate checked; the \
+                          update and the data are as they should be"
+            .to_owned(),
+        (false, _) => format!("failed: {}", failed.join("; ")),
+    }
+}
+
+/// The `gate` section, after the commits of `receipts`: whether the SHACL gate did what `policy`
+/// says. `proof` is `held`, or says which of three points failed:
+/// 1. the receipts: every commit changed the store, and was checked under a gate that is on, none
+///    under one that is off;
+/// 2. the update of the first of `probes`, which violates a shape: refused at its node, the first
+///    it names, or let through by a gate that is off; and that of the second, which violated a
+///    shape until the commits changed it: let through. One let through must change the store;
+/// 3. the data: a validation of the whole store finds after the commits what `before` found.
+///
+/// Where the store keeps no receipts and nothing else failed, it says that instead of `held`.
+pub fn gate(
+    pipeline: &MutationPipeline,
+    policy: ShaclGate,
+    receipts: &Receipts,
+    before: Option<&ShaclValidation>,
+    probes: [Option<&Path>; 2],
+) -> Result<String, Box<dyn std::error::Error>> {
+    let store = pipeline.store();
+    let on = policy != ShaclGate::Off;
+    let Receipts {
+        commits,
+        moved,
+        checked,
+        kept,
+    } = *receipts;
+    let mut failed = Vec::new();
+    if moved != commits || (kept && checked != if on { commits } else { 0 }) {
+        failed.push(format!(
+            "1 the receipts: {checked} of {commits} commits checked, {moved} changed the store"
+        ));
+    }
+    let found = |validation: &ShaclValidation| {
+        let results = validation.report.results.iter();
+        let mut found: Vec<String> = results.map(|result| format!("{result:?}")).collect();
+        found.sort();
+        found
+    };
+    let left = found(&store.validate_shacl(
+        &ReadScope::All,
+        &ShaclValidationRequest::default(),
+        &CancellationToken::new(),
+    )?);
+    let mut outcomes = Vec::new();
+    for (file, refused) in probes.into_iter().zip([on, false]) {
+        let Some(file) = file else { continue };
+        let update = std::fs::read_to_string(file)?;
+        let pattern = update.split_once('{').map_or("", |(_, pattern)| pattern);
+        let node = pattern.split(['<', '>']).nth(1).unwrap_or_default();
+        let revision = store.current_revision();
+        let outcome = pipeline.apply(
+            MutationCommand::Update(SparqlUpdateRequest::new(update.clone())),
+            &Requester::all(),
+            &MutationTicket::new(),
+        );
+        let (as_it_should, outcome) = match outcome {
+            Ok(_) if store.current_revision() == revision => (false, "changed nothing".to_owned()),
+            Ok(_) => (!refused, "let through".to_owned()),
+            Err(e) => {
+                let why = e.to_string();
+                let there = !node.is_empty() && why.contains(&format!("<{node}>"));
+                (refused && there, format!("refused: {why}"))
+            }
+        };
+        if !as_it_should {
+            failed.push(format!("2 the update at <{node}>: {outcome}"));
+        }
+        outcomes.push(outcome);
+    }
+    if outcomes.is_empty() {
+        failed.push("2 the update: none to ask the gate with".into());
+    }
+    match before {
+        Some(before) if before.applicable && found(before) == left => {}
+        Some(before) => failed.push(format!(
+            "3 the data: {} results before the commits, {} after; anything checked before: {}",
+            before.report.results.len(),
+            left.len(),
+            before.applicable
+        )),
+        None => failed.push("3 the data: no validation before the commits".into()),
+    }
+    let (results, outcome) = (left.len(), outcomes.join("; "));
+    let proof = verdict(&failed, kept);
+    let policy = if on { "enforce" } else { "off" };
+    eprintln!("SHACL gate {policy}: {proof}");
+    Ok(format!(
+        "{{\"policy\": {policy:?}, \"commits\": {commits}, \"checked\": {checked}, \"results\": {results}, \
+         \"probe\": {outcome:?}, \"proof\": {proof:?}}}"
+    ))
+}
+
 /// Applies every line of `file` (one SPARQL update each) as a commit through `pipeline`,
 /// with `readers` threads running `queries` meanwhile. The `commits` section: commit and read
 /// latencies, whether every commit was maintained incrementally (no full rematerialisation
@@ -83,13 +305,17 @@ fn join_readers(
 /// the run). With `first_read` the thread that committed also reads after each commit, the
 /// queries in turn, and the same query once more: the `first_reads` section. The first reads'
 /// rows are summed apart after the commits that insert and after the others, since a read that
-/// lags behind its commit finds too few after the ones and too many after the others.
+/// lags behind its commit finds too few after the ones and too many after the others. `receipts`
+/// counts the commits and those the SHACL gate checked, read after each commit's time is taken.
+/// `watch` sees each commit's syncs of a file's data, and probes the disk between the commits.
 pub fn commits(
     pipeline: &MutationPipeline,
     file: &Path,
     queries: &[String],
     readers: usize,
     first_read: bool,
+    mut receipts: Option<&mut Receipts>,
+    mut watch: Option<&mut crate::disk::Watch>,
 ) -> Result<Vec<(&'static str, String)>, Box<dyn std::error::Error>> {
     let store = Arc::clone(pipeline.store());
     let after: Vec<PreparedQuery> = queries
@@ -115,7 +341,12 @@ pub fn commits(
     let mut work = [0u64; 9];
     let started = Instant::now();
     let mut failure = None;
+    let mut revision = store.current_revision();
+    if let Some(receipts) = &mut receipts {
+        receipts.kept = receipt(&store) != format!("{NoReceipt:?}");
+    }
     for update in &updates {
+        let syncs_before = crate::disk::syncs();
         let at = Instant::now();
         match pipeline.apply(
             MutationCommand::Update(SparqlUpdateRequest::new(update.clone())),
@@ -129,6 +360,17 @@ pub fn commits(
             }
         }
         times.push(at.elapsed());
+        if let Some(watch) = &mut watch {
+            watch.commit(syncs_before)?;
+        }
+        if let Some(receipts) = &mut receipts {
+            let before = std::mem::replace(&mut revision, store.current_revision());
+            let moved = revision != before;
+            let checked = receipt(&store) == "Checked";
+            receipts.commits += 1;
+            receipts.moved += usize::from(moved);
+            receipts.checked += usize::from(moved && checked);
+        }
         if !after.is_empty() {
             let query = &after[first_reads.len() % after.len()];
             let read = || -> Result<(Duration, u64), Box<dyn std::error::Error>> {
@@ -177,10 +419,11 @@ pub fn commits(
     let read_qps = reads.len() as f64 / whole.as_secs_f64();
     let incremental = store.last_materialisation().map(|m| m.revision) == rematerialised_before;
     let (p50, p99, max) = percentiles(&mut times);
+    let p95 = at_share(&times, 0.95);
     let samples = samples_ms(&times);
     let (r50, r99, _) = percentiles(&mut reads);
     eprintln!(
-        "commits: {} in {:.2} s, p50 {p50:.3} ms, p99 {p99:.3} ms, max {max:.1} ms; inferred +{inserted} -{deleted}; \
+        "commits: {} in {:.2} s, p50 {p50:.3} ms, p95 {p95:.3} ms, p99 {p99:.3} ms, max {max:.1} ms; inferred +{inserted} -{deleted}; \
          {} reads (p50 {r50:.2} ms, p99 {r99:.2} ms) by {readers} readers; incremental: {incremental}",
         times.len(),
         whole.as_secs_f64(),
@@ -203,10 +446,10 @@ pub fn commits(
         .map(|(name, count)| format!("\"{name}\": {count}"))
         .collect();
     let commits = format!(
-        "{{\"commits\": {}, \"whole_s\": {:.3}, \"p50_ms\": {p50:.4}, \"p99_ms\": {p99:.4}, \"max_ms\": {max:.3}, \
+        "{{\"commits\": {}, \"whole_s\": {:.3}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"p95_ms\": {p95:.TIME_DIGITS$}, \"p99_ms\": {p99:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \
          \"inferred_inserted\": {inserted}, \"inferred_deleted\": {deleted}, \"max_rounds\": {rounds}, \
-         \"incremental\": {incremental}, \"readers\": {readers}, \"reads\": {}, \"read_p50_ms\": {r50:.3}, \
-         \"read_p99_ms\": {r99:.3}, \"read_qps\": {read_qps:.1}, \"checkpoints\": {checkpoints}, \
+         \"incremental\": {incremental}, \"readers\": {readers}, \"reads\": {}, \"read_p50_ms\": {r50:.TIME_DIGITS$}, \
+         \"read_p99_ms\": {r99:.TIME_DIGITS$}, \"read_qps\": {read_qps:.1}, \"checkpoints\": {checkpoints}, \
          \"samples_ms\": [{}], \"work\": {{{}}}{}}}",
         times.len(),
         whole.as_secs_f64(),
@@ -214,7 +457,7 @@ pub fn commits(
         samples,
         work.join(", "),
         failure.map_or(String::new(), |(took, why)| format!(
-            ", \"refused_ms\": {:.4}, \"error\": {why:?}",
+            ", \"refused_ms\": {:.TIME_DIGITS$}, \"error\": {why:?}",
             took.as_secs_f64() * 1e3
         ))
     );
@@ -233,9 +476,9 @@ pub fn commits(
             "first_reads",
             format!(
                 "{{\"reads\": {}, \"rows_after_adding\": {adding_rows}, \"rows_after_removing\": {removing_rows}, \
-                 \"p50_ms\": {p50:.4}, \"p99_ms\": {p99:.4}, \"max_ms\": {max:.3}, \
-                 \"again_reads\": {}, \"again_rows\": {again_rows}, \"again_p50_ms\": {a50:.4}, \
-                 \"again_p99_ms\": {a99:.4}, \"samples_ms\": [{samples}]}}",
+                 \"p50_ms\": {p50:.TIME_DIGITS$}, \"p99_ms\": {p99:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \
+                 \"again_reads\": {}, \"again_rows\": {again_rows}, \"again_p50_ms\": {a50:.TIME_DIGITS$}, \
+                 \"again_p99_ms\": {a99:.TIME_DIGITS$}, \"samples_ms\": [{samples}]}}",
                 first_reads.len(),
                 again.len(),
             ),
@@ -248,7 +491,7 @@ pub fn commits(
 fn samples_ms(times: &[Duration]) -> String {
     let samples: Vec<String> = times
         .iter()
-        .map(|t| format!("{:.4}", t.as_secs_f64() * 1e3))
+        .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
         .collect();
     samples.join(", ")
 }
@@ -273,7 +516,7 @@ pub fn clients(
         times.len()
     );
     Ok(format!(
-        "{{\"clients\": {clients}, \"queries\": {}, \"qps\": {qps:.1}, \"p50_ms\": {p50:.3}, \"p99_ms\": {p99:.3}, \"max_ms\": {max:.3}}}",
+        "{{\"clients\": {clients}, \"queries\": {}, \"qps\": {qps:.1}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"p99_ms\": {p99:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}}}",
         times.len()
     ))
 }
@@ -313,7 +556,7 @@ pub fn canonicalize(
         graphs.len()
     );
     Ok(format!(
-        "{{\"graphs\": {}, \"runs\": {runs}, \"p50_ms\": {p50:.3}, \"max_ms\": {max:.3}, \"equal\": {equal}}}",
+        "{{\"graphs\": {}, \"runs\": {runs}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \"equal\": {equal}}}",
         graphs.len()
     ))
 }
@@ -359,7 +602,7 @@ pub fn kernel(name: &str, runs: usize) -> Result<String, Box<dyn std::error::Err
     }
     let samples: Vec<String> = table_times
         .iter()
-        .map(|t| format!("{:.3}", t.as_secs_f64() * 1e3))
+        .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
         .collect();
     let (p50, _, _) = percentiles(&mut table_times);
     let (std50, _, _) = percentiles(&mut std_times);
@@ -369,7 +612,7 @@ pub fn kernel(name: &str, runs: usize) -> Result<String, Box<dyn std::error::Err
         megabytes / (p50 / 1e3)
     );
     Ok(format!(
-        "{{\"name\": {name:?}, \"rows\": {rows}, \"p50_ms\": {p50:.3}, \"mb_per_s\": {:.1}, \"std_p50_ms\": {std50:.3}, \
+        "{{\"name\": {name:?}, \"rows\": {rows}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"mb_per_s\": {:.1}, \"std_p50_ms\": {std50:.TIME_DIGITS$}, \
          \"sorted\": {sorted}, \"samples_ms\": [{}]}}",
         megabytes / (p50 / 1e3),
         samples.join(", ")
@@ -401,8 +644,40 @@ pub fn parse_turtle(file: &Path, runs: usize) -> Result<String, Box<dyn std::err
         bytes.len()
     );
     Ok(format!(
-        "{{\"quads\": {quads}, \"bytes\": {}, \"runs\": {runs}, \"p50_ms\": {p50:.3}, \"max_ms\": {max:.3}}}",
+        "{{\"quads\": {quads}, \"bytes\": {}, \"runs\": {runs}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}}}",
         bytes.len()
+    ))
+}
+
+/// The file read `runs` times on this thread as a bulk load reads a format that it doesn't split
+/// (its format by its ending, from a reader, recovering, each statement its own copy), nothing
+/// stored: the reader's own cost. A statement that can't be read fails the run.
+pub fn read(file: &Path, runs: usize) -> Result<String, Box<dyn std::error::Error>> {
+    use nrese_rdf_io::{RdfFormat, RdfParser};
+    let ending = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    let format = RdfFormat::from_extension(ending).ok_or(format!("no format: .{ending}"))?;
+    let (mut times, mut quads) = (Vec::new(), 0u64);
+    for _ in 0..runs {
+        let at = Instant::now();
+        let parser = RdfParser::from_format(format)
+            .with_base_iri("file:///data")?
+            .recovering()
+            .for_reader(std::io::BufReader::new(std::fs::File::open(file)?));
+        quads = 0;
+        for quad in parser {
+            std::hint::black_box(quad?);
+            quads += 1;
+        }
+        times.push(at.elapsed());
+    }
+    let samples = samples_ms(&times);
+    let (p50, _, max) = percentiles(&mut times);
+    eprintln!("read {quads} quads × {runs}: p50 {p50:.2} ms, max {max:.2} ms");
+    Ok(format!(
+        "{{\"quads\": {quads}, \"runs\": {runs}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \"samples_ms\": [{samples}]}}"
     ))
 }
 
@@ -432,7 +707,7 @@ pub fn split_turtle(
         bytes.len()
     );
     Ok(format!(
-        "{{\"chunks\": {chunks}, \"parts\": {parts}, \"bytes\": {}, \"runs\": {runs}, \"p50_ms\": {p50:.3}, \"max_ms\": {max:.3}}}",
+        "{{\"chunks\": {chunks}, \"parts\": {parts}, \"bytes\": {}, \"runs\": {runs}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}}}",
         bytes.len()
     ))
 }
@@ -459,12 +734,12 @@ pub fn parse_and_plan(
     }
     let samples: Vec<String> = times
         .iter()
-        .map(|t| format!("{:.3}", t.as_secs_f64() * 1e3))
+        .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
         .collect();
     let (p50, _, max) = percentiles(&mut times);
     println!("{name:<28} parse and plan p50 {p50:.2} ms, {steps} steps, {rewrites} rewrites");
     let json = format!(
-        "    {{\n      \"name\": \"{name}\",\n      \"p50_ms\": {p50:.3},\n      \"max_ms\": {max:.3},\n      \"steps\": {steps},\n      \"rewrites\": {rewrites},\n      \"samples_ms\": [{}]\n    }}",
+        "    {{\n      \"name\": \"{name}\",\n      \"p50_ms\": {p50:.TIME_DIGITS$},\n      \"max_ms\": {max:.TIME_DIGITS$},\n      \"steps\": {steps},\n      \"rewrites\": {rewrites},\n      \"samples_ms\": [{}]\n    }}",
         samples.join(", ")
     );
     Ok((json, p50))
@@ -487,7 +762,7 @@ pub fn classification(
     let report = last.ok_or("--runs must be > 0")?;
     let samples: Vec<String> = times
         .iter()
-        .map(|t| format!("{:.3}", t.as_secs_f64() * 1e3))
+        .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
         .collect();
     let (p50, _, max) = percentiles(&mut times);
     eprintln!(
@@ -505,7 +780,7 @@ pub fn classification(
     };
     Ok(format!(
         "{{\"engine\": {:?}, \"subsumptions\": {}, \"unsatisfiable\": {}, \"consistency\": {:?}, \
-         \"consistent\": {consistent}, \"incomplete\": {}, \"p50_ms\": {p50:.3}, \"max_ms\": {max:.3}, \
+         \"consistent\": {consistent}, \"incomplete\": {}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \
          \"samples_ms\": [{}]}}",
         report.engine,
         report.subsumptions.len(),
@@ -641,7 +916,7 @@ pub fn replication(
     let ms = |times: &[Duration]| -> Vec<String> {
         times
             .iter()
-            .map(|t| format!("{:.3}", t.as_secs_f64() * 1e3))
+            .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
             .collect()
     };
     let (feed_samples, apply_samples) = (ms(&feed_times), ms(&apply_times));
@@ -657,7 +932,7 @@ pub fn replication(
     );
     Ok(format!(
         "{{\"commits\": {commits}, \"quads_per_commit\": {quads}, \"records\": {records}, \"frames_mib\": {mib:.3}, \
-         \"commit_s\": {commit_s:.3}, \"feed_p50_ms\": {feed_p50:.3}, \"apply_p50_ms\": {apply_p50:.3}, \
+         \"commit_s\": {commit_s:.3}, \"feed_p50_ms\": {feed_p50:.TIME_DIGITS$}, \"apply_p50_ms\": {apply_p50:.TIME_DIGITS$}, \
          \"feed_records_per_s\": {:.1}, \"apply_records_per_s\": {:.1}, \"caught_up\": {caught_up}, \"content_ok\": {content_ok}, \
          \"feed_samples_ms\": [{}], \"apply_samples_ms\": [{}], \"catch_up\": [{}]}}",
         per_s(feed_p50),
@@ -847,7 +1122,7 @@ pub fn upload(
     let (p50, _, max) = percentiles(&mut times);
     let min = times.first().map_or(0.0, |t| t.as_secs_f64() * 1e3);
     Ok(format!(
-        "{{\"p50_ms\": {p50:.3}, \"min_ms\": {min:.3}, \"max_ms\": {max:.3}, \"runs\": {runs}, \"statements\": {statements}, \"bytes\": {}, \"memory\": {peak}}}",
+        "{{\"p50_ms\": {p50:.TIME_DIGITS$}, \"min_ms\": {min:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \"runs\": {runs}, \"statements\": {statements}, \"bytes\": {}, \"memory\": {peak}}}",
         payload.len()
     ))
 }
@@ -871,7 +1146,8 @@ mod commit_tests {
         let file = std::env::temp_dir().join(format!("nrese-{name}-{}.ru", std::process::id()));
         std::fs::write(&file, updates.join("\n")).expect("the updates written");
         let queries: Vec<String> = query.into_iter().collect();
-        let measured = super::commits(&pipeline, &file, &queries, 0, !queries.is_empty());
+        let first_read = !queries.is_empty();
+        let measured = super::commits(&pipeline, &file, &queries, 0, first_read, None, None);
         std::fs::remove_file(&file).expect("the updates removed");
         let sections = measured.expect("measured").into_iter();
         let section = |json: String| serde_json::from_str(&json).expect("a JSON object");
@@ -932,6 +1208,15 @@ mod commit_tests {
     }
 }
 
+/// Spec: the value that a share of the times doesn't exceed, whatever order they come in.
+#[test]
+fn percentiles_are_of_the_sorted_times() {
+    let mut times: Vec<_> = (1..=101).rev().map(Duration::from_secs).collect();
+    assert_eq!(percentiles(&mut times), (51e3, 100e3, 101e3));
+    assert_eq!(at_share(&times, 0.95), 96e3);
+    assert_eq!(percentiles(&mut []), (0.0, 0.0, 0.0));
+}
+
 /// `parse_and_plan`'s query object: the plan's counts and no `rows`, since no query runs (the
 /// gate would compare rows as an answer).
 #[cfg(test)]
@@ -946,5 +1231,190 @@ mod parse_only_tests {
         let query: serde_json::Value = serde_json::from_str(&json).expect("a JSON object");
         assert_eq!(query.get("rows"), None, "rows of a query that never ran");
         assert!(query["steps"].as_u64().is_some(), "the plan's steps");
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    /// Spec: `--read` reads the whole file by its ending, `runs` times, and a statement it can't
+    /// read fails the run instead of being passed over.
+    #[test]
+    fn a_file_is_read_whole_or_not_measured() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let read = |name: &str, text: &str| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, text).expect("written");
+            super::read(&file, 3).map_err(|e| e.to_string())
+        };
+        let two = read("two.nt", "<e:a> <e:p> <e:b> .\n<e:b> <e:p> <e:c> .\n").expect("read");
+        let two: serde_json::Value = serde_json::from_str(&two).expect("a JSON object");
+        assert_eq!((&two["quads"], &two["runs"]), (&2.into(), &3.into()));
+        assert!(read("bad.nt", "<e:a> <e:p> <e:b> .\n<e:b> nonsense\n").is_err());
+        assert!(read("two.unknown", "").is_err());
+    }
+}
+
+/// What proves that the SHACL gate did what `--shacl-gate` says.
+#[cfg(test)]
+mod gate_tests {
+    use std::sync::Arc;
+
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    use nrese_store::{MutationPipeline, ShaclGate, StoreConfig, StoreService};
+
+    const SHAPES: &str = "PREFIX sh: <http://www.w3.org/ns/shacl#>
+        <e:S> a sh:NodeShape ; sh:targetClass <e:Person> ;
+            sh:property [ sh:path <e:name> ; sh:minCount 1 ] .";
+    const TWO: &str = "INSERT DATA { <e:a> <e:note> 1 }\nINSERT DATA { <e:a> <e:name> \"b\" }\n";
+    const NAMELESS: &str = "INSERT DATA { <e:new> a <e:Person> }";
+
+    /// The report's `gate` after `commits` on a store of one person and `more`, asked with `probe`:
+    /// a flag and its update.
+    fn gate(
+        name: &str,
+        policy: &str,
+        more: &str,
+        commits: &str,
+        probe: (&str, &str),
+    ) -> serde_json::Value {
+        let dir = std::env::temp_dir().join(format!("nrese-gate-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let person = "<e:a> a <e:Person> ; <e:name> \"a\" .";
+        let files = [
+            ("--load", "data.ttl", format!("{person} {more}")),
+            ("--shapes", "shapes.ttl", SHAPES.to_owned()),
+            ("--commits", "commits.ru", commits.to_owned()),
+            (probe.0, "probe.ru", probe.1.to_owned()),
+        ];
+        let mut raw = ["--runs", "1", "--shacl-gate", policy]
+            .map(str::to_owned)
+            .to_vec();
+        for (flag, file, text) in files {
+            std::fs::write(dir.join(file), text).expect("written");
+            raw.extend([flag.to_owned(), dir.join(file).display().to_string()]);
+        }
+        let mut report = crate::Report::default();
+        let ended = crate::parse_args(raw)
+            .and_then(|args| crate::run(&args, &mut report).map_err(|e| e.to_string()));
+        std::fs::remove_dir_all(&dir).expect("removed");
+        assert_eq!(ended, Ok(()));
+        let gate = report.sections.iter().find(|(name, _)| *name == "gate");
+        serde_json::from_str(&gate.expect("the gate's section").1).expect("JSON")
+    }
+
+    const REFUSED: (&str, &str) = ("--gate-probe", NAMELESS);
+    const PASSES: (&str, &str) = ("--gate-passes", NAMELESS);
+    const OLD: &str = "<e:old> a <e:Person> .";
+
+    /// The commit that switches the one shape off.
+    fn switched_off() -> String {
+        let graph = nrese_store::DEFAULT_SHAPES_GRAPH;
+        let off = "<http://www.w3.org/ns/shacl#deactivated> true";
+        format!("INSERT DATA {{ GRAPH <{graph}> {{ <e:S> {off} }} }}")
+    }
+
+    /// Spec: the proof holds when every commit was checked with the gate on and none with it off,
+    /// when the gate refuses an update that violates a shape at its node, or lets it through where
+    /// it is off or the commits switched the shape off, and when a validation of the whole store
+    /// finds after the commits exactly what it found before, an old violation included.
+    #[test]
+    fn the_proof_holds_for_what_the_gate_should_do() {
+        let touched = "INSERT DATA { <e:old> <e:note> 1 }\nINSERT DATA { <e:old> <e:note> 2 }";
+        let off = switched_off();
+        for (name, policy, more, commits, probe, seen) in [
+            ("on", "enforce", "", TWO, REFUSED, (2, 2, 0)),
+            ("off", "off", "", TWO, REFUSED, (2, 0, 0)),
+            ("old", "enforce", OLD, touched, REFUSED, (2, 2, 1)),
+            ("switched", "enforce", "", off.as_str(), PASSES, (1, 1, 0)),
+        ] {
+            let gate = gate(name, policy, more, commits, probe);
+            assert_eq!(gate["proof"], "held", "{name}: {gate}");
+            let counts = ["commits", "checked", "results"].map(|count| gate[count].as_u64());
+            assert_eq!(counts, [Some(seen.0), Some(seen.1), Some(seen.2)], "{name}");
+        }
+    }
+
+    /// Spec: over a store without receipts the proof never holds. It says so, and names the points
+    /// that failed where any did; that no commit is known to be checked is none of them.
+    #[test]
+    fn a_store_without_receipts_is_never_proven() {
+        assert_eq!(super::verdict(&[], true), "held");
+        assert!(super::verdict(&[], false).starts_with("no receipts: "));
+        for kept in [true, false] {
+            assert_eq!(super::verdict(&["2 it".into()], kept), "failed: 2 it");
+        }
+        let store = StoreService::new(StoreConfig::in_memory()).expect("an in-memory store");
+        let rules = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
+        let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(rules));
+        let on = ShaclGate::Enforce(nrese_store::GateSeverity::Violation);
+        for (moved, first) in [(2, "failed: 2 the update"), (1, "failed: 1 the receipts")] {
+            let receipts = super::Receipts {
+                commits: 2,
+                moved,
+                ..Default::default()
+            };
+            let gate = super::gate(&pipeline, on, &receipts, None, [None, None]);
+            let gate = gate.expect("measured");
+            assert!(gate.contains(first), "{gate}");
+        }
+    }
+
+    /// Spec: an update that changes nothing is no commit, and the gate isn't asked about it. The
+    /// proof fails at the point that rests on it, whether the gate is on or off.
+    #[test]
+    fn an_update_that_changes_nothing_proves_nothing() {
+        let twice = "INSERT DATA { <e:a> <e:note> 1 }\n".repeat(2);
+        let there = "INSERT DATA { <e:a> <e:name> \"a\" }";
+        let proofs = [
+            ("twice-on", "enforce", twice.as_str(), REFUSED),
+            ("twice-off", "off", twice.as_str(), REFUSED),
+            ("probe", "off", TWO, ("--gate-probe", there)),
+            ("passes", "enforce", TWO, ("--gate-passes", there)),
+        ]
+        .map(|(name, policy, commits, probe)| {
+            let gate = gate(name, policy, "", commits, probe);
+            let proof = gate["proof"].as_str().expect("text");
+            proof.chars().take("failed: 1".len()).collect::<String>()
+        });
+        assert_eq!(proofs, ["failed: 1", "failed: 1", "failed: 2", "failed: 2"]);
+    }
+
+    /// Spec: a proof that fails says which point did.
+    #[test]
+    fn a_proof_that_fails_names_the_point() {
+        let harmless = ("--gate-probe", "INSERT DATA { <e:a> <e:note> 2 }");
+        let elsewhere = "INSERT DATA { <e:a> <e:note> 2 . <e:new> a <e:Person> }";
+        let nameless = NAMELESS.replace("new", "newer");
+        for (name, policy, commits, probe, point) in [
+            ("harmless", "enforce", TWO, harmless, "2 the update"),
+            (
+                "elsewhere",
+                "enforce",
+                TWO,
+                ("--gate-probe", elsewhere),
+                "2 the update",
+            ),
+            ("still-on", "enforce", TWO, PASSES, "2 the update"),
+            ("violated", "off", nameless.as_str(), REFUSED, "3 the data"),
+        ] {
+            let gate = gate(name, policy, "", commits, probe);
+            let proof = gate["proof"].as_str().expect("text");
+            assert!(
+                proof.starts_with(&format!("failed: {point}")),
+                "{name}: {proof}"
+            );
+        }
+        let store = StoreService::new(StoreConfig::in_memory()).expect("an in-memory store");
+        let rules = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
+        let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(rules));
+        let receipts = super::Receipts {
+            commits: 2,
+            moved: 2,
+            checked: 1,
+            kept: true,
+        };
+        let gate = super::gate(&pipeline, ShaclGate::Off, &receipts, None, [None, None])
+            .expect("measured");
+        assert!(gate.contains("failed: 1 the receipts"), "{gate}");
     }
 }

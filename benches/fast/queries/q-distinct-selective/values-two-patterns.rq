@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?u ?p ?s WHERE { VALUES ?u { e:u7 e:u20018 e:u40029 e:u60040 e:u80051 e:u100062 e:u120073 e:u140084 e:u160095 e:u180106 e:u200117 e:u220128 e:u240139 e:u260150 e:u280161 } ?p e:author ?u . ?p e:score ?s }

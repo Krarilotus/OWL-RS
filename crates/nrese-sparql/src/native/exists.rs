@@ -27,6 +27,7 @@ use nrese_sparql_syntax::algebra::{
     AggregateExpression, Expression, GraphPattern, OrderExpression,
 };
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern};
+use nrese_sparql_syntax::visit::Node;
 
 use nrese_engine::{Seek, TermId};
 use nrese_exec::join::{
@@ -147,6 +148,13 @@ pub(super) fn correlation_safe(pattern: &GraphPattern, outer: &[Variable]) -> bo
     }
 }
 
+/// Whether evaluation puts the values of the solutions outside, over `outer`, into an `EXISTS`
+/// instead of joining it: where it draws (`draws`), or `pattern`, the part of it that is
+/// evaluated, isn't [`correlation_safe`].
+pub(super) fn puts_in(pattern: &GraphPattern, draws: bool, outer: &[Variable]) -> bool {
+    draws || !correlation_safe(pattern, outer)
+}
+
 /// Every variable `pattern` mentions where the outside can see it (a subquery's own
 /// variables only if it projects them).
 pub(super) fn mentioned(pattern: &GraphPattern) -> Vec<Variable> {
@@ -225,7 +233,9 @@ fn walk_pattern(pattern: &GraphPattern, out: &mut Walk) {
         GraphPattern::Extend { inner, bindings } => {
             walk_pattern(inner, out);
             for (variable, expression) in bindings {
-                push(out, variable);
+                if !super::substitute::compares(variable) {
+                    push(out, variable);
+                }
                 walk_expression(expression, out);
             }
         }
@@ -457,7 +467,7 @@ impl Context<'_> {
         let mask = if correlated {
             self.exists_mask(&solutions, pattern)?
         } else {
-            if per_row || !correlation_safe(inner, &solutions.vars) {
+            if puts_in(inner, per_row, &solutions.vars) {
                 let mask = self.exists_substituted(&solutions, pattern, per_row)?;
                 solutions
                     .table
@@ -467,6 +477,19 @@ impl Context<'_> {
                     false => "the pattern per distinct value of the row it reads",
                 };
                 note("exists per value", detail.to_owned(), solutions.table.len());
+                return Ok(solutions);
+            }
+            // No row is left to test. The pattern is evaluated all the same where an `EXISTS` in it
+            // has a `SERVICE`: that one's rows are the pattern's, so its requests are made, and
+            // what is wrong with a vector search is told.
+            let mut calls =
+                |node: Node<'_>| matches!(node, Node::Pattern(GraphPattern::Service { .. }));
+            if solutions.table.is_empty() && !pattern.find(&mut calls) {
+                note(
+                    joined,
+                    "EXISTS not read: no row is left to test".to_owned(),
+                    0,
+                );
                 return Ok(solutions);
             }
             // One evaluation, one semi- or anti-join. Only the shared variables' distinct
@@ -782,7 +805,7 @@ impl Context<'_> {
         }
         let (conjuncts, inner) = top_filters(pattern);
         let per_row = self.draws_in(pattern);
-        if per_row || !correlation_safe(inner, &solutions.vars) {
+        if puts_in(inner, per_row, &solutions.vars) {
             return self.exists_substituted(solutions, pattern, per_row);
         }
         let (local, correlated): (Vec<&Expression>, Vec<&Expression>) = conjuncts

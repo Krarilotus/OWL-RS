@@ -72,10 +72,18 @@ class CaseTimeouts(unittest.TestCase):
         scratch = f"{fast.VOLUME_SCRATCH}/timeout-contract"
         for call in calls[:3]:
             shell = call.args[2][-1]
-            self.assertTrue(shell.startswith(f"rm -rf {scratch} && mkdir -p {scratch} && "), shell)
+            self.assertTrue(shell.startswith(f"rm -rf '{scratch}' && mkdir -p '{scratch}' && "), shell)
             self.assertIn(f"'{scratch}/store'", shell)
         self.assertEqual(len(calls), 4)  # three processes, then the scratch removed
         self.assertEqual(calls[-1].args[2], ["rm", "-rf", scratch])
+
+    def test_a_sweep_s_entry_names_files_beside_the_data_as_args_do(self):
+        # Spec (benches/cases/README.md, `sweep`): `{data}` stands for the data's path in an entry
+        # too, and the entry's rows keep the name that the case gives them, on every machine.
+        entry = ["--shapes", "{data}.active.ttl"]
+        record, calls = self.measure("perf_lab", 1800, args=["--load", "{data}"], sweep=[entry, []])
+        self.assertIn("'--load' 'none' '--shapes' 'none.active.ttl'", calls[0].args[2][-1])
+        self.assertEqual([r["_sweep"] for r in record["repetitions"]], [" ".join(entry), ""])
 
 
 class Repetitions(unittest.TestCase):

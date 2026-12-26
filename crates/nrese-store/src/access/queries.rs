@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use nrese_rdf::vocab::xsd;
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
 use serde::{Deserialize, Serialize};
 
@@ -25,13 +26,11 @@ use nrese_exec::Envelope;
 
 use super::{AccessError, AccessState, Level, Principal};
 use crate::query_executor::ParseCharge;
-use crate::{NamespaceMap, SparqlUpdateRequest, SystemStore};
+use crate::{NamespaceMap, SystemStore};
 
 /// The graph of the saved queries in the system store.
 pub const QUERIES_GRAPH: &str = "urn:nrese:system:queries";
 const QUERY: &str = "urn:nrese:query:";
-const XSD_DATE_TIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
-const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
 /// A saved query.
@@ -199,10 +198,7 @@ fn quads(query: &SavedQuery) -> Vec<Quad> {
         (term("author"), text(&query.author)),
         (
             term("time"),
-            Term::Literal(Literal::new_typed_literal(
-                &query.time,
-                NamedNode::new_unchecked(XSD_DATE_TIME),
-            )),
+            Term::Literal(Literal::new_typed_literal(&query.time, xsd::DATE_TIME)),
         ),
     ];
     for (local, value) in [
@@ -217,10 +213,7 @@ fn quads(query: &SavedQuery) -> Vec<Quad> {
     if let Some(id) = query.space_id {
         out.push((
             term("spaceId"),
-            Term::Literal(Literal::new_typed_literal(
-                id.to_string(),
-                NamedNode::new_unchecked(XSD_INTEGER),
-            )),
+            Term::Literal(Literal::new_typed_literal(id.to_string(), xsd::INTEGER)),
         ));
     }
     out.into_iter()
@@ -381,9 +374,9 @@ impl super::AccessControl {
         };
         let key = saved.key();
         let mut queries = self.queries.write().expect("queries");
-        self.write_query(&key, Some(&saved))?;
+        let later = self.write_query(&key, Some(&saved))?;
         queries.insert(key, saved.clone());
-        Ok(saved)
+        later.map(|()| saved)
     }
 
     /// Removes saved query `name` from `space` (its editors and owners).
@@ -404,17 +397,18 @@ impl super::AccessControl {
         }
         let key = found.key();
         let mut queries = self.queries.write().expect("queries");
-        self.write_query(&key, None)?;
+        let later = self.write_query(&key, None)?;
         queries.remove(&key);
-        Ok(())
+        later
     }
 
-    /// Replaces the query `key` names in the system store by `query` (`None`: removes it).
+    /// Replaces the query `key` names in the system store by `query` (`None`: removes it),
+    /// answering as [`Self::write`] does.
     fn write_query(
         &self,
         key: &(String, String),
         query: Option<&SavedQuery>,
-    ) -> Result<(), AccessError> {
+    ) -> Result<Result<(), AccessError>, AccessError> {
         let mut update = format!(
             "DELETE WHERE {{ GRAPH <{QUERIES_GRAPH}> {{ {} ?p ?o }} }}",
             resource(key)
@@ -425,9 +419,6 @@ impl super::AccessControl {
                 super::control::data(&quads(query))
             ));
         }
-        self.store
-            .update_ungated(&SparqlUpdateRequest::new(update))
-            .map(drop)
-            .map_err(|error| AccessError::Store(error.to_string()))
+        self.write(update)
     }
 }

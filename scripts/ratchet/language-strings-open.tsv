@@ -1,0 +1,2 @@
+lint-exceptions	+1	a triple term an early version keyed by its text is read with the datatype it was stored with
+large-file-lines	+250	a store converts and raises itself at its open. The code went to language_strings.rs (the conversion) and term/dictionary/untagged.rs (the old keys); in the large files stand only the format's fields and what reads them

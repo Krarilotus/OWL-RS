@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     GateSeverity, MutationCommand, MutationError, MutationPipeline, MutationReject, MutationTicket,
     ReadScope, RejectKind, Requester, ShaclGate, SparqlUpdateRequest, StoreConfig, StoreService,
@@ -26,7 +26,10 @@ fn update(text: &str) -> MutationCommand {
 /// May read and write `:open` only.
 fn open_reader() -> Requester {
     let access = Arc::new(GraphAccess {
-        graphs: vec!["http://example.com/open".into()],
+        patterns: GraphPatterns {
+            graphs: vec!["http://example.com/open".into()],
+            ..GraphPatterns::default()
+        },
         ..GraphAccess::default()
     });
     Requester::new(
@@ -311,10 +314,13 @@ fn dl_rejection_shows_each_source_triple_once() {
 /// May read `:open` and the shapes graph.
 fn shapes_reader() -> Requester {
     let access = Arc::new(GraphAccess {
-        graphs: vec![
-            "http://example.com/open".into(),
-            StoreConfig::in_memory().shapes_graph,
-        ],
+        patterns: GraphPatterns {
+            graphs: vec![
+                "http://example.com/open".into(),
+                StoreConfig::in_memory().shapes_graph,
+            ],
+            ..GraphPatterns::default()
+        },
         ..GraphAccess::default()
     });
     Requester::new(
@@ -538,10 +544,13 @@ fn rl_rejection_in_quarantine_depends_only_on_the_readable_graphs() {
 fn rl_attribution_depends_only_on_the_readable_graphs() {
     let graphs = |names: &[&str]| {
         Arc::new(GraphAccess {
-            graphs: names
-                .iter()
-                .map(|g| format!("http://example.com/{g}"))
-                .collect(),
+            patterns: GraphPatterns {
+                graphs: names
+                    .iter()
+                    .map(|g| format!("http://example.com/{g}"))
+                    .collect(),
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })
     };
@@ -743,14 +752,20 @@ fn shapes_refusal(secret: &str, requester: &Requester) -> String {
 /// May read `:open`, and write `:open` and the shapes graph.
 fn shapes_writer() -> Requester {
     let read = Arc::new(GraphAccess {
-        graphs: vec!["http://example.com/open".into()],
+        patterns: GraphPatterns {
+            graphs: vec!["http://example.com/open".into()],
+            ..GraphPatterns::default()
+        },
         ..GraphAccess::default()
     });
     let write = Arc::new(GraphAccess {
-        graphs: vec![
-            "http://example.com/open".into(),
-            StoreConfig::in_memory().shapes_graph,
-        ],
+        patterns: GraphPatterns {
+            graphs: vec![
+                "http://example.com/open".into(),
+                StoreConfig::in_memory().shapes_graph,
+            ],
+            ..GraphPatterns::default()
+        },
         ..GraphAccess::default()
     });
     Requester::new(ReadScope::Graphs(read), WriteScope::Graphs(write))

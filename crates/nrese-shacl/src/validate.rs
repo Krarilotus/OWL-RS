@@ -423,6 +423,9 @@ pub(crate) struct Validator<'a, V: ReadView> {
     rdf_type: Option<TermId>,
     /// Each class the shapes name, with its subclasses (itself included).
     classes: HashMap<TermId, BTreeSet<TermId>>,
+    /// Whether each shape nests none: as a `sh:property` it is checked in place, without a
+    /// frame of the walk ([`nesting`]).
+    leaves: Vec<bool>,
 }
 
 /// A frontier view's lookup ([`ResultTerm`]): the id of a term it knows.
@@ -503,6 +506,14 @@ impl<'a, V: ReadView> Validator<'a, V> {
             compares: false,
             reports: false,
             classes: HashMap::new(),
+            leaves: (shapes.shapes.iter())
+                .map(|shape| {
+                    !shape
+                        .constraints
+                        .iter()
+                        .any(|c| matches!(c, Constraint::Nested(_)))
+                })
+                .collect(),
         };
         let sub_class_of = graph.iri(RDFS_SUB_CLASS_OF);
         for shape in &shapes.shapes {
@@ -770,7 +781,8 @@ impl<'a, V: ReadView> Validator<'a, V> {
     /// The results of validating each `(shape, focus node)` of `work`, in that order: in
     /// parallel, a few dozen nodes per task. Each task reuses its walk and charges results
     /// to its own reservation, taken over by the validation's when it ends
-    /// ([`Validator::adopt`]).
+    /// ([`Validator::adopt`]). The fold hands its value on at every node: boxed, that is a
+    /// pointer, not the walk's few hundred bytes.
     pub(crate) fn validate_all(&self, work: &[(ShapeRef, TermId)]) -> Vec<RawResult>
     where
         V: Sync,
@@ -780,17 +792,18 @@ impl<'a, V: ReadView> Validator<'a, V> {
             .with_min_len(32)
             .fold(
                 || {
-                    (
+                    Box::new((
                         TaskResults::new(&self.results_budget),
                         nesting::Walk::new(&self.results_budget),
-                    )
+                    ))
                 },
-                |(mut task, mut walk), &(shape, focus)| {
-                    self.validate_node(shape, focus, &mut task, &mut walk);
-                    (task, walk)
+                |mut task, &(shape, focus)| {
+                    let (results, walk) = &mut *task;
+                    self.validate_node(shape, focus, results, walk);
+                    task
                 },
             )
-            .map(|(task, _)| self.adopt(task))
+            .map(|task| self.adopt(task.0))
             .flat_map_iter(|list| list)
             .collect()
     }
@@ -975,7 +988,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                     .is_some_and(|s| s.chars().count() as u64 <= *max)
             }),
             Constraint::Pattern(regex) => each(Component::Pattern, &mut |v| {
-                self.string(v).is_some_and(|s| regex.is_match(&s))
+                self.stopped() || self.string(v).is_some_and(|s| regex.is_match(&s))
             }),
             Constraint::LanguageIn(ranges) => each(Component::LanguageIn, &mut |v| {
                 self.language(v)
@@ -1089,7 +1102,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
     /// too: there it is a failure of its constraint.
     fn taken(&self, problem: sparql::Problem) -> sparql::Problem {
         match problem {
-            sparql::Problem::Stopped(refused @ QueryEvaluationError::RegexTooLarge)
+            sparql::Problem::Stopped(refused @ QueryEvaluationError::Pattern(_))
                 if !self.reports =>
             {
                 sparql::Problem::Failed(refused.to_string())

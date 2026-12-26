@@ -112,7 +112,7 @@ impl Engine {
     /// Registers the asserted named graph to watch, once, before the caller's first write.
     /// The current (possibly recovered) revision starts with an empty cell.
     pub fn watch_graph(&self, iri: NamedNode) -> EngineResult<()> {
-        let _slot = super::admit(&self.inner.writer, "writer")?;
+        let _slot = self.admit_writer()?;
         let shared = &self.inner.shared;
         let id = shared.dictionary.lookup(iri.as_ref().into());
         let graph = WatchedGraph {

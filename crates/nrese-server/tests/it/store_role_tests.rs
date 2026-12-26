@@ -8,7 +8,7 @@ use std::sync::Arc;
 use nrese_store::access::AccessControl;
 use nrese_store::{Runtime, StoreConfig, StoreRole, StoreService, SystemStore};
 
-use super::upgrade_tests::{Server, configure};
+use super::upgrade_tests::{Process, Server, configure};
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
 
@@ -138,5 +138,119 @@ async fn a_server_starts_on_a_store_only_in_its_role_whichever_it_is() -> Outcom
         "the refused open wrote there"
     );
     assert_eq!(changes(&root)?, 1);
+    Ok(())
+}
+
+/// What a server started with `config` says, which must end by itself.
+fn failed_start(config: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let process = Process::spawn(
+        std::process::Command::new(env!("CARGO_BIN_EXE_nrese-server"))
+            .arg("--config")
+            .arg(config),
+    )?;
+    let (status, output) = process.finish(std::time::Duration::from_secs(60))?;
+    assert!(!status.success(), "it started: {output}");
+    Ok(output)
+}
+
+/// A store in `dir` as an earlier version left it, with one statement in the default graph.
+fn earlier_store(dir: &Path) -> Outcome {
+    let engine = nrese_engine::Engine::open(dir, nrese_engine::EngineConfig::default())?;
+    let iri = |name: &str| nrese_rdf::NamedNode::new_unchecked(name);
+    let graph = nrese_rdf::GraphName::DefaultGraph;
+    let mut tx = engine.transaction();
+    assert!(
+        tx.insert(nrese_rdf::Quad::new(iri("urn:s"), iri("urn:p"), iri("urn:o"), graph).as_ref())
+    );
+    tx.commit()?;
+    Ok(())
+}
+
+/// [`entries`] of `data` but for the lock files.
+fn unlocked(data: &Path) -> std::io::Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
+    let mut found = entries(data)?;
+    found.retain(|path, _| path.file_name().is_none_or(|name| name != "LOCK"));
+    Ok(found)
+}
+
+/// Spec (`docs/ops/server-setup.md`): a server judges the directory of its own store before it opens
+/// the default repository, which an upgrade would change for good. Where that directory holds
+/// something else, says so or can't be read, the server doesn't start and neither is changed. After
+/// the right line in `store.role` it starts.
+#[tokio::test]
+async fn a_server_judges_its_own_store_before_it_opens_the_repository() -> Outcome {
+    for file in [None, Some("role repository\n"), Some("role other\n")] {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        let system = data.join("system");
+        std::fs::create_dir_all(&system)?;
+        earlier_store(&data)?;
+        earlier_store(&system)?;
+        if let Some(file) = file {
+            std::fs::write(system.join("store.role"), file)?;
+        }
+        let before = unlocked(&data)?;
+        let config = configure(dir.path(), &data)?;
+        let output = failed_start(&config)?;
+        assert!(output.contains("store.role"), "{file:?}: {output}");
+        assert!(unlocked(&data)? == before, "{file:?}: changed");
+        std::fs::write(system.join("store.role"), "role system\n")?;
+        drop(Server::start(&config).await?);
+    }
+    Ok(())
+}
+
+/// Spec: so does a replica, before it asks its primary for an image: placed, it would be the
+/// largest change there is.
+#[tokio::test]
+async fn a_replica_judges_its_own_store_before_it_asks_for_an_image() -> Outcome {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let system = data.join("system");
+    std::fs::create_dir_all(&system)?;
+    earlier_store(&system)?;
+    let before = unlocked(&data)?;
+    let config = configure(dir.path(), &data)?;
+    let mut text = std::fs::read_to_string(&config)?;
+    // Nothing answers there: a start that asked it would say so.
+    text.push_str(
+        "[replication]\nmode = \"replica\"\nprimary = \"http://127.0.0.1:9\"\ntoken = \"x\"\n",
+    );
+    std::fs::write(&config, text)?;
+    let output = failed_start(&config)?;
+    assert!(output.contains("store.role"), "{output}");
+    assert!(
+        !output.contains("for an image"),
+        "the primary was asked: {output}"
+    );
+    assert!(unlocked(&data)? == before, "changed");
+    Ok(())
+}
+
+/// Spec: a repository's directory that isn't known to be one is listed as unavailable with what
+/// to do about it, and the server runs on. The log doesn't call the repository unavailable.
+#[tokio::test]
+async fn a_directory_that_is_not_known_is_listed_with_what_to_do() -> Outcome {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let other = data.join("repositories").join("r");
+    record_a_change(dir.path(), &dir.path().join("other")).await?;
+    std::fs::create_dir_all(data.join("repositories"))?;
+    std::fs::rename(dir.path().join("other/system"), &other)?;
+    for name in ["store.role", "role.provisional"] {
+        let _ = std::fs::remove_file(other.join(name));
+    }
+    let before = unlocked(&other)?;
+    let server = Server::start(&configure(dir.path(), &data)?).await?;
+    let query = "/api/v1/repositories/r/query";
+    let status = server
+        .status_of(reqwest::Method::POST, query, "SELECT * WHERE {}")
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let output = server.output();
+    assert!(output.contains("`role repository`"), "{output}");
+    assert!(!output.contains("repository unavailable"), "{output}");
+    drop(server);
+    assert!(unlocked(&other)? == before, "changed");
     Ok(())
 }

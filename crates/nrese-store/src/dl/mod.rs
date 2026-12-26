@@ -100,6 +100,17 @@ impl Dl {
             .store(active && user_rules, Ordering::Release);
     }
 
+    /// Whether the mode is on, and whether user rules run with it.
+    pub(crate) fn mode(&self) -> (bool, bool) {
+        (self.active(), self.user_rules())
+    }
+
+    /// The mode `program`'s closure is read under: the one it names, else the store's now.
+    pub(crate) fn mode_of(&self, program: &nrese_reasoner::RuleProgram) -> (bool, bool) {
+        let named = program.dl.map(|dl| (dl, dl && program.user().is_some()));
+        named.unwrap_or_else(|| self.mode())
+    }
+
     pub(crate) fn set_replica(&self) {
         self.replica.store(true, Ordering::Release);
     }
@@ -136,6 +147,8 @@ impl Dl {
         treatments: &nrese_owl::Treatments,
         stop: &dyn Fn() -> bool,
     ) -> Option<WhyUndecided> {
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::ClashRead, 1);
         why(source::fold_snapshot(snapshot, treatments, None, stop).map(|read| read.ontology))
     }
 

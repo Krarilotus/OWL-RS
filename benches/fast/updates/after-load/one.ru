@@ -1,0 +1,1 @@
+PREFIX e: <http://example.org/fast/> INSERT DATA { e:new0 e:author e:u1000 ; e:tag e:t0 ; e:score 50 ; e:created "2026-01-01T00:00:00"^^<http://www.w3.org/2001/XMLSchema#dateTime> ; e:title "new post 0" }

@@ -19,6 +19,7 @@ pub mod n3;
 mod ntriples;
 mod parser;
 mod rdfxml;
+mod repair;
 mod serializer;
 mod text;
 mod turtle;

@@ -96,15 +96,18 @@ pub(crate) fn check(
     for &t in &ontology.annotation_axioms {
         check.mark(t, EntityKind::AnnotationProperty, true);
     }
-    // The built-in properties are declared by OWL 2 itself (Table 5), where they are used.
+    // The built-in properties and classes are declared by OWL 2 itself (Table 5), where they
+    // are used.
     let builtin = ontology.builtin;
-    for (property, kind) in [
+    for (term, kind) in [
         (builtin.top_object, EntityKind::ObjectProperty),
         (builtin.bottom_object, EntityKind::ObjectProperty),
         (builtin.top_data, EntityKind::DataProperty),
         (builtin.bottom_data, EntityKind::DataProperty),
+        (builtin.thing, EntityKind::Class),
+        (builtin.nothing, EntityKind::Class),
     ] {
-        if let Some(t) = property
+        if let Some(t) = term
             && check.uses.contains_key(&t)
         {
             check.mark(t, kind, true);

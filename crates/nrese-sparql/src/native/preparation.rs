@@ -165,6 +165,15 @@ fn ql_stage(
             ..options.clone()
         },
     });
+    // Labels are gathered before a triple term's parts wrap the pattern that holds it.
+    let gathered = ql::gathered(pattern_and_form(query).0, needed.as_deref()).map(|p| {
+        if triple_terms::has_open(&p) {
+            triple_terms::rewrite(&p)
+        } else {
+            p
+        }
+    });
+    let pattern = gathered.as_ref().unwrap_or(pattern);
     let (out, mut report) = ql::rewrite_query(
         pattern,
         &tbox,

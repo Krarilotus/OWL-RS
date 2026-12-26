@@ -119,7 +119,7 @@ RULES = {
     # The answer contract's own classes (benches/suite/suitekit/answers.py): not agreements.
     "blank-nodes": "blank nodes: the answers need an isomorphism check, which this comparison doesn't make (answers.py: unqualified)",
     "division": "the rows agree but for the decimal results of a division (AVG, /), which only an exact oracle decides, and none is given here; their digits don't rule each other out (answers.py: unqualified)",
-    "cross-type": "the same numbers in other datatypes, or a COUNT not in xsd:integer (answers.py: deviates): reported, not the same answer",
+    "cross-type": "the same numbers in other datatypes, or a COUNT not in xsd:integer (answers.py: integer-type, deviates): reported, not the same answer",
 }
 
 DATE = re.compile(r'^"(-?\d{4,}-\d\d-\d\d(?:T[0-9:.]+)?)(Z|[+-]\d\d:\d\d)?"\^\^<http://www\.w3\.org/2001/XMLSchema#date(?:Time)?>$')
@@ -153,7 +153,7 @@ def classify(query: str, variables: list[str], our_rows: list[str], raw: list[li
         return "agree"
     if verdicts[1:] == ["ok"]:
         return "agree on canonical numbers"
-    return "division" if "unqualified" in verdicts else "cross-type" if "deviates" in verdicts else None
+    return "division" if "unqualified" in verdicts else "cross-type" if {"deviates", contract.INTEGER_TYPE} & set(verdicts) else None
 
 
 def explain(query: str, variables: list[str], ours: list[str], answers: list[list[str]],

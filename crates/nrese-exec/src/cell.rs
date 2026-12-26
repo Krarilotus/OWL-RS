@@ -15,7 +15,7 @@
 //!   is done (it holds no pool work); a pool thread never waits for it ([`Busy`]).
 //!
 //! Every build ends once, through its [`Builder`]'s drop, in one step under the cell's lock
-//! ([`step`]): the end its builder named ([`End`]), or [`Ended::Abandoned`] where it named
+//! (`step`): the end its builder named ([`End`]), or [`Ended::Abandoned`] where it named
 //! none (a panic, a slice's panic raised again in the builder, an early return, a spawn
 //! that failed). The key is free before any waiter hears the end, so the next caller builds
 //! again, and every end is counted by its kind ([`BuildCell::ends`]). A waiter waits with

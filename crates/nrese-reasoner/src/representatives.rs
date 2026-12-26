@@ -50,7 +50,7 @@ pub struct RepresentativeClosure {
 }
 
 /// `same_as`, the id of `owl:sameAs`, if `rules` do equality reasoning over it: they hold
-/// the equality rules by what they say ([`super::equality_rules::of`]).
+/// the equality rules by what they say (`equality_rules::of`).
 pub fn same_as(rules: &[Rule], same_as: u64) -> Option<u64> {
     super::equality_rules::of(rules, same_as)
 }

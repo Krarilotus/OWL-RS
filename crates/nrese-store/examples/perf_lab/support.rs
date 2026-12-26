@@ -32,21 +32,46 @@ use nrese_store::{
     StatementsRequest, StoreResult, StoreService, WriteScope,
 };
 
-use crate::Phase;
+use crate::{Phase, TIME_DIGITS};
+
+/// Access to `graphs` and, where `default_graph`, to the store's own, with no right beside them.
+#[cfg(not(flat_graphs))]
+pub fn access(graphs: Vec<String>, default_graph: bool) -> GraphAccess {
+    GraphAccess {
+        patterns: nrese_sparql::GraphPatterns {
+            graphs,
+            default_graph,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// The same over v1.5.0, whose access holds its graphs itself (`--cfg flat_graphs`).
+#[cfg(flat_graphs)]
+pub fn access(graphs: Vec<String>, default_graph: bool) -> GraphAccess {
+    GraphAccess {
+        graphs,
+        default_graph,
+        ..Default::default()
+    }
+}
+
+/// The named graphs of `access`.
+fn graphs(access: &GraphAccess) -> &[String] {
+    #[cfg(not(flat_graphs))]
+    let access = &access.patterns;
+    &access.graphs
+}
 
 /// The reader of the default graph and the named graphs listed in `file`, one per line.
 pub fn reader(file: &Path) -> Result<Arc<GraphAccess>, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("--support-reader: {e}"))?;
+    let named = text.lines().filter(|l| !l.is_empty()).map(str::to_owned);
     Ok(Arc::new(GraphAccess {
-        graphs: text
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect(),
-        default_graph: true,
         inferred: true,
         inferred_by_support: true,
-        ..GraphAccess::default()
+        ..self::access(named.collect(), true)
     }))
 }
 
@@ -88,8 +113,8 @@ impl Read {
     fn json(&self) -> String {
         let [computed, updated, computing, updating, viewing] = self.statistics;
         format!(
-            "\"read_ms\": {:.3}, \"computed\": {computed}, \"updated\": {updated}, \
-             \"computing_ms\": {:.3}, \"updating_ms\": {:.3}, \"viewing_ms\": {:.3}, \"visible\": {}",
+            "\"read_ms\": {:.TIME_DIGITS$}, \"computed\": {computed}, \"updated\": {updated}, \
+             \"computing_ms\": {:.TIME_DIGITS$}, \"updating_ms\": {:.TIME_DIGITS$}, \"viewing_ms\": {:.TIME_DIGITS$}, \"visible\": {}",
             self.read_ms,
             ms(computing),
             ms(updating),
@@ -210,9 +235,9 @@ pub fn measure(
     eprintln!("support: first restricted read {}", first.json());
     let [_, _, computing, _, viewing] = first.statistics;
     let mut samples = vec![
-        format!("\"sets\": [{:.3}]", ms(computing)),
-        format!("\"view\": [{:.3}]", ms(viewing)),
-        format!("\"first_read\": [{:.3}]", first.read_ms),
+        format!("\"sets\": [{:.TIME_DIGITS$}]", ms(computing)),
+        format!("\"view\": [{:.TIME_DIGITS$}]", ms(viewing)),
+        format!("\"first_read\": [{:.TIME_DIGITS$}]", first.read_ms),
     ];
     let mut done = Vec::new();
     let commits = lines(commits, COMMIT_PHASES.len(), "--support-commits")?;
@@ -228,10 +253,14 @@ pub fn measure(
         let after = Read::of(store, access)?;
         phases.push((COMMIT_PHASES[k], phase.json()));
         eprintln!("support: commit {commit_ms:.1} ms, then {}", after.json());
-        samples.push(format!("\"commit_{}\": [{commit_ms:.3}]", k + 1));
-        samples.push(format!("\"read_{}\": [{:.3}]", k + 1, after.read_ms));
+        samples.push(format!("\"commit_{}\": [{commit_ms:.TIME_DIGITS$}]", k + 1));
+        samples.push(format!(
+            "\"read_{}\": [{:.TIME_DIGITS$}]",
+            k + 1,
+            after.read_ms
+        ));
         done.push(format!(
-            "{{\"commit_ms\": {commit_ms:.3}, {}}}",
+            "{{\"commit_ms\": {commit_ms:.TIME_DIGITS$}, {}}}",
             after.json()
         ));
     }
@@ -240,10 +269,7 @@ pub fn measure(
     let scope = ReadScope::Graphs(Arc::clone(access));
     let writer = Requester::new(
         scope.clone(),
-        WriteScope::Graphs(Arc::new(GraphAccess {
-            graphs: access.graphs.clone(),
-            ..GraphAccess::default()
-        })),
+        WriteScope::Graphs(Arc::new(self::access(graphs(access).to_vec(), false))),
     );
     let mut request = SparqlQueryRequest::new(tally(), scope);
     request.solutions_format = SolutionsResultFormat::Tsv;
@@ -277,10 +303,13 @@ pub fn measure(
             k + 1,
             after.json()
         );
-        samples.push(format!("\"pending_{}\": [{pending_ms:.3}]", k + 1));
-        samples.push(format!("\"update_{}\": [{update_ms:.3}]", k + 1));
+        samples.push(format!(
+            "\"pending_{}\": [{pending_ms:.TIME_DIGITS$}]",
+            k + 1
+        ));
+        samples.push(format!("\"update_{}\": [{update_ms:.TIME_DIGITS$}]", k + 1));
         applied.push(format!(
-            "\"u{}\": {{\"pending_ms\": {pending_ms:.3}, \"update_ms\": {update_ms:.3}, \
+            "\"u{}\": {{\"pending_ms\": {pending_ms:.TIME_DIGITS$}, \"update_ms\": {update_ms:.TIME_DIGITS$}, \
              \"pending\": {on_pending}, \"applied\": {on_applied}, {}}}",
             k + 1,
             after.json()
@@ -293,7 +322,7 @@ pub fn measure(
     let support = format!(
         "{{\"cap\": {cap}, \"reader_graphs\": {}, \"inferred\": {inferred}, \"first\": {{{}}}, \
          \"commits\": [{}], \"updates\": {{{}}}}}",
-        access.graphs.len(),
+        graphs(access).len(),
         first.json(),
         done.join(", "),
         applied.join(", ")

@@ -254,9 +254,12 @@ impl Preparation {
     fn build(&self, pinned: &mut GroundKey, requested: bool) -> End<Built> {
         let rules = self.rules.as_ref().expect("preparation requires rules");
         let mut pin = |store: &StoreService| {
+            // Asked first: a log that takes no more writes has no idle slot to wait for.
+            if store.engine().check_writable().is_err() {
+                return Err(Some(End::Later));
+            }
             let tx = store.engine().transaction_if_idle().ok_or(None)?;
-            if store.engine().check_writable().is_err()
-                || self.is_retired()
+            if self.is_retired()
                 || !store.reasoning_is_current_held(tx.writer().expect("writer"), rules)
             {
                 return Err(Some(End::Later));

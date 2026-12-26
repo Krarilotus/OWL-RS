@@ -14,7 +14,8 @@ use std::sync::Arc;
 use nrese_engine::{Engine, EngineConfig, Snapshot};
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
 use nrese_sparql::{
-    GraphAccess, QueryOptions, QueryResults, ResultCache, SearchScope, evaluate_query,
+    GraphAccess, GraphPatterns, QueryOptions, QueryResults, ResultCache, SearchScope,
+    evaluate_query,
 };
 use nrese_sparql_syntax::SparqlParser;
 
@@ -212,8 +213,11 @@ fn an_unreadable_graph_changes_no_score() {
     let restricted = |union: bool| QueryOptions {
         union_default_graph: union,
         access: Some(Arc::new(GraphAccess {
-            default_graph: true,
-            graphs: vec![format!("{EX}H")],
+            patterns: GraphPatterns {
+                default_graph: true,
+                graphs: vec![format!("{EX}H")],
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
         ..reader()
@@ -255,8 +259,11 @@ fn a_readers_graph_search_binds_only_graphs_it_may_read() {
     tx.commit().unwrap();
     let options = QueryOptions {
         access: Some(Arc::new(GraphAccess {
-            default_graph: true,
-            graphs: vec![format!("{EX}H")],
+            patterns: GraphPatterns {
+                default_graph: true,
+                graphs: vec![format!("{EX}H")],
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
         ..reader()
@@ -280,7 +287,10 @@ fn the_setting_chooses_what_relevance_counts() {
     let restricted = |scope: SearchScope| QueryOptions {
         search_scope: scope,
         access: Some(Arc::new(GraphAccess {
-            default_graph: true,
+            patterns: GraphPatterns {
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
         ..QueryOptions::default()
@@ -370,7 +380,10 @@ fn a_cached_result_equals_a_fresh_one() {
         search_scope: scope,
         result_cache: cached.then(|| Arc::clone(&cache)),
         access: Some(Arc::new(GraphAccess {
-            default_graph: true,
+            patterns: GraphPatterns {
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
         ..QueryOptions::default()

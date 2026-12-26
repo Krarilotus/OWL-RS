@@ -1012,6 +1012,41 @@ fn shapes_removed(store: &Engine, removed: &str) -> (Snapshot, Shapes, Snapshot,
     (before, shapes_before, after, shapes_after)
 }
 
+/// Spec: shapes that don't compile beside others leave nothing charged for the validation after
+/// them, whether they are ill-formed or one of their patterns has no room.
+#[test]
+fn shapes_that_do_not_compile_beside_others_leave_nothing_charged() {
+    let store = engine(
+        "ex:a ex:p ex:b .",
+        "ex:S sh:targetNode ex:a ; sh:pattern \"^a\" .",
+    );
+    let view = store.snapshot();
+    let many: Vec<String> = (0..20).map(|i| format!("\"^b{i}\"")).collect();
+    let many = format!("ex:S sh:targetNode ex:a ; sh:pattern {}", many.join(", "));
+    for (old, for_memory) in [
+        (format!("{many} ; sh:nodeKind ex:Thing ."), false),
+        (format!("{many}, \"{}\" .", "b".repeat(20 << 10)), true),
+    ] {
+        let resources = Resources {
+            memory: nrese_exec::Envelope::new(Some(16 << 20), None),
+            ..Resources::default()
+        };
+        let shapes = nrese_shacl::compile_within(&view, shapes_selection(&view), &resources);
+        let shapes = shapes.expect("has room").expect("shapes");
+        let charged = resources.memory.used();
+        let store = engine("ex:a ex:p ex:b .", &old);
+        let old = store.snapshot();
+        let selection = shapes_selection(&old);
+        let refused = match nrese_shacl::compile_change_shapes_beside(&old, selection, &shapes) {
+            Err(QueryEvaluationError::MemoryLimit(_)) => Some(true),
+            Ok(Err(_)) => Some(false),
+            _ => None,
+        };
+        assert_eq!(refused, Some(for_memory));
+        assert_eq!(resources.memory.used(), charged, "{for_memory}");
+    }
+}
+
 fn small_envelope() -> Resources {
     Resources {
         memory: nrese_exec::Envelope::new(Some(64 * 1024), None),

@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { e:u0 e:follows+ ?x }

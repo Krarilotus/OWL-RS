@@ -211,9 +211,10 @@ def from_results(directory: Path, root: Path) -> dict:
     restricted = any(p.publish == "permission" for p in summarised.values())
     record["publishable"] = "free systems only" if restricted else "all"
     from . import cases
-    from .versus import versus
+    from .versus import planned, versus
     turfs = {c["name"]: c.get("home_turf", "") for c in cases.load(root / "benches/cases")}
-    entries = versus(directory, turfs)
+    # Each folder with a plan is judged by itself, its entries naming it; a batch from before the plans as one.
+    entries = [e for d in (runs if any(map(planned, runs)) else [directory]) for e in versus(d, turfs)]
     record["versus"] = [{k: v for k, v in e.items() if k != "publish"} for e in entries if e["publish"] == "free"]
     return record
 

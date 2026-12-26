@@ -53,17 +53,6 @@ come with. What is in is on
   ([full-text search](ops/http-api.md#sparql)). Words without `AND` match as any of them, as
   `OR` would. To require words, join them with `AND` (every word is then needed), and to search
   one property, name it in `text:query`'s list.
-- A full-text search in the same group as a spatial relation with a fixed side
-  (`{ ?g geo:sfWithin ex:box . ?g text:query "needle" }`) can miss matches: the search is read
-  there as a stored statement. Not fixed yet.
-- A full-text search joined with a vector search (`SERVICE nrv:search`) can miss its matches
-  when the vector search runs first over many candidates: the search is then read as a stored
-  statement. Not fixed yet.
-- Two groups written side by side, `{ { … } { … } }`, are read as one group, so a full-text
-  search and the other group's triples are taken together. For one,
-  `SELECT ?o ?r { { ?o bds:search "alpha" } { ?o bds:relevance ?r } }` applies the second
-  group's option to the search and gives each match with its relevance, where the groups as
-  written give no row (with no `bds:relevance` statement stored). Not fixed yet.
 - Under `SELECT DISTINCT`, a vector search (`SERVICE nrv:search`) whose query vector comes from
   outside the `SERVICE` (a `VALUES`, say) can fail with an argument error: the vector isn't
   passed in. Not fixed yet.
@@ -127,11 +116,37 @@ come with. What is in is on
   update applied. A triple term pattern only matches stored terms, so it matches none deeper
   and refuses nothing. Another server's refusal over `SERVICE` follows SERVICE's own rules,
   `SILENT` included. A query or update is refused even where the deeper term is only built for
-  a row a later step drops, but not for one that a `LIMIT` or an `ASK` never reaches.
-  RDF 1.2 sets no such limit: the refusal is this server's. The SPARQL
-  results readers (XML, TSV, JSON) read a triple term to about 64 levels only: a deeper
+  a row a later step drops, but not for one that a `LIMIT` or an `ASK` never reaches. RDF 1.2
+  sets no such limit: the refusal is this server's. The SPARQL
+  results readers (XML, TSV, JSON) read a triple term to the same 128 levels: a deeper
   binding returned by another server over `SERVICE` fails the call, and under `SERVICE SILENT`
   its bindings are dropped.
+- <a id="language-datatypes"></a>`"x"^^rdf:langString` is no literal: a literal has
+  `rdf:langString` only with a language tag, and `rdf:dirLangString` only with a tag and a base
+  direction. Every RDF format, every results format, and a constant in a query, an update or a
+  new rule refuses one without, and `STRDT` gives no value for the two. A file an earlier
+  version exported still loads: a restore, `load --replace`, a load or import of RDF/XML,
+  JSON-LD or Binary RDF, and the configured ontology file in one of these three read the plain
+  string `"x"` and say so ([older exports](ops/backups.md#older-exports)). A repository's stored
+  GraphDB ruleset, or the server's configured one, that names one, or a literal with a malformed
+  language tag (`"x"@`), still opens and matches as it did, and the log warns of it at each
+  start: correct the rule. A store written by an earlier version can hold such a literal. The open
+  that [upgrades such a store](ops/server-setup.md#upgrading) makes each the plain string `"x"`,
+  inside triple terms too, once, and keeps the originals
+  ([the quarantine's directory](design/quarantine.md#3-where-it-is-kept)). A store whose GraphDB
+  ruleset, its own or the server's configured one, names such a literal isn't converted, so that its
+  rules match as before ([upgrading](ops/server-setup.md#upgrading)). A shape that asks for
+  `rdf:langString` stops nothing: the log names the violation. One in a triple term nested more than
+  128 levels deep stays. A replica gets
+  the change with a new image of its primary, and `print-query` and `backup` don't convert and give the
+  count. Until then the literal is answered as it was stored, and an update whose `INSERT` template
+  takes it from the data writes the plain string `"x"`. `DELETE DATA` can't name it: remove it with
+  `DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(DATATYPE(?o) = rdf:langString && LANG(?o) = "") }`.
+  A stored ruleset that names such a
+  literal keeps its meaning and can still derive it. An application that embeds the store derives
+  the inferences again after such an open, as after an ontology preload
+  (`MutationPipeline::open` does it): until then, reads see
+  the old ones, not certified.
 - N3 has no form for a triple term, so the library's two N3 writers (`n3::N3Serializer`,
   and `RdfSerializer` for `RdfFormat::N3`) refuse a graph that holds one, and the error names
   the term. N-Triples, N-Quads, Turtle and TriG write and read triple terms.
@@ -297,7 +312,7 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   cardinality, or compared), the consistency is `unknown` and no read is `complete`; a date
   nothing reads changes nothing. Use `xsd:dateTime`, which is in the map, where you can
   ([`owl2-dl`](spec/reasoning-semantics.md#owl2-dl-owl-2-dl-answers-with-their-completeness)).
-- Under `reasoner.equality = "compact"`, three cases are checked less than under the default
+- Under `reasoner.equality = "compact"`, two cases are checked less than under the default
   (`representatives`) and `replicate`. Where they matter, use the default
   ([`reasoner.equality`](ops/config-reference.md#reasoner.equality)).
   - A commit that makes two different data values the same can be accepted where one value
@@ -307,9 +322,6 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   - A full rebuild doesn't check a literal against a datatype it reaches only through an
     `owl:sameAs` alias of the datatype's IRI, so it finds such data consistent. Commits refuse
     that data in every setting, and the other settings' rebuilds find it.
-  - After a full rebuild, a key whose list is reached through `owl:sameAs rdf:nil`
-    (`:C owl:hasKey :l . :l owl:sameAs rdf:nil`) doesn't make two instances of `:C` the same,
-    where a commit, and `owl:hasKey rdf:nil` written directly, do in every setting.
 - A store whose ontology uses an inverse property expression (`ObjectInverseOf`, written
   `_:x owl:inverseOf :p`) rebuilds its inferences at every commit that changes its data, so a
   commit's time grows with the store: at 100,000 individuals, a one-fact commit takes about 40
@@ -421,7 +433,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   super-property of an annotation property, or another kind of property made its
   sub-property; `rdfs:label`, `rdfs:comment` and the other built-in ones count without a
   declaration), a punned name (one IRI as a class or
-  property and as an individual), or an empty intersection or union (`owl:intersectionOf
+  property and as an individual, or one blank node as the description of a class, property or
+  data range and as an individual), or an empty intersection or union (`owl:intersectionOf
   rdf:nil`, used or not) leaves the rules-only route: reads that were `complete` by the rules
   alone lose that or take a slower way. Where none of the SHACL properties used as predicates also
   has an OWL use, their statements are read as SHACL content, with no OWL meaning: a shape's
@@ -732,8 +745,30 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   header already sent, and its body is cut: on HTTP/1.1 the chunked body never gets its last chunk. Treat a body without its end as no answer, whatever its status and header say.
   Over HTTP/1.0, SPARQL query, EXPLAIN, Graph Store and RDF4J statements reads return `426 Upgrade Required` for readers without access to every graph, so set the proxy's upstream protocol to HTTP/1.1 if it defaults to HTTP/1.0 (as nginx does before 1.29.7).
 - Some phases run to their end after a stop: the executor's selection and sorting (seconds at 10 M rows on a term
-  key), one call of a regular expression (seconds for adversarial megabyte literals), and the graph kernel's
-  sorts and set-up arrays.
+  key), one call of a regular expression (seconds for adversarial megabyte literals), the compilation of one (under
+  a second at the default of `budgets.pattern_text`, by measurement; longer for a longer text), and the graph
+  kernel's sorts and set-up arrays.
+- A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is refused by name where its text is longer than
+  [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (by default 256 KiB, a list of about 29,000
+  words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. In a text of more than 128 bytes its
+  classes (`\W`, `\p{L}`, `[…]`) are estimated before they are expanded, rather too high, and refused past about a
+  million ranges of characters, every other case under the flag `i` counted as one, or past 134 million characters
+  looked up for another case: some 1,400 times `\W`, 280 times `\p{L}` under `i`, or 40 times `[\S&&[^,]]` under `i`.
+  Classes in nested brackets are counted again at each bracket: 6,000 times `\d` in 180 of them are refused under `i`.
+  The second limit also counts the work of joining classes: for each class with a name or in brackets, each `&&`, `--`
+  or `~~`, and each alternative at each level of alternatives it stands in, at least twice the number of different
+  characters and ranges in the whole pattern, with their other cases and the ranges of `\w` and its like. 16,000
+  characters, no two adjacent, beside 4,500 times `\s` are refused, with `i` or without. No setting changes these two.
+- Compiled patterns count toward the memory of their request. While it compiles one, a request needs about 5 MiB
+  free, 10 MiB for a text of more than 128 bytes or one that compiles to more than 128 KiB, and about 1 KiB for each
+  byte of its text; many large classes take up to 30 MiB more. With plenty of memory free it can take the 10 MiB for
+  a short text too, until the pattern is compiled.
+- The tables that the searches of a regular expression fill don't count against the memory of their request: some 20
+  to 100 KiB for an ordinary pattern and at most about 9 MiB, for each place where a pattern stands in a query or in
+  shapes, and each thread that has searched there. One that starts with a run and a fixed text that the run could
+  also be (`\w+ing\s`) may keep twice the usual. A query can hold those of up to 16 patterns until it ends. A
+  replacement that refers to groups (`$1`) can be charged for the places of its pattern's groups; such a pattern then
+  serves one thread at a time.
 
 ## Storage and transactions
 
@@ -754,9 +789,12 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   other, so a check made inside one of them (is this item still unclaimed?) can pass in both. A read, then a write
   that depends on it, fits in one SPARQL update (`DELETE … INSERT … WHERE`), which is one
   commit.
-- The [quarantine](design/quarantine.md#2-what-is-kept) keeps at most 256 MiB of contexts (prefixes, a JSON-LD
-  `@context`) for one load. A statement quarantined past that keeps its text without its context, and re-admitting
-  it takes a corrected text that needs none or brings its own.
+- The [quarantine](design/quarantine.md#2-what-is-kept) keeps the first 1 MiB of a statement's text, or what
+  [`store.quarantine_text_bytes`](ops/config-reference.md#store.quarantine_text_bytes) says; a longer statement is re-admitted
+  with its text given again. It keeps at most 256 MiB of contexts (prefixes, a JSON-LD `@context`) for one load, or
+  what [`store.quarantine_context_bytes`](ops/config-reference.md#store.quarantine_context_bytes) says. A statement
+  quarantined past that keeps its text without its context, and re-admitting it takes a corrected text that needs none or
+  brings its own.
 - A stop signal during start-up acts as a kill, and on Windows a service stop or
   `taskkill /F` ends the server without letting its requests finish. Acknowledged commits
   are kept either way ([stopping](ops/server-setup.md#stopping)). On Windows, stop it

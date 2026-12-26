@@ -124,14 +124,20 @@ impl ReasonerConfig {
         Ok(self)
     }
 
+    /// Whether the rules name a language string without its tag, as only stored ones can.
+    pub fn names_untagged(&self) -> bool {
+        self.rules.as_ref().is_some_and(|rules| rules.untagged)
+    }
+
     pub const fn mode(&self) -> ReasoningMode {
         self.mode
     }
 
-    /// The program whose closure the store materialises, if any.
+    /// The program whose closure the store materialises, if any. It names the mode.
     pub fn materialised_program(&self) -> Option<RuleProgram> {
-        RuleProgram::new(self.mode.ruleset(), self.rules.clone())
-            .map(|program| program.with_named_keys(self.mode.is_dl()))
+        let mut program = RuleProgram::new(self.mode.ruleset(), self.rules.clone())?;
+        program.dl = Some(self.mode.is_dl());
+        Some(program.with_named_keys(self.mode.is_dl()))
     }
 
     /// Which statements reads see: `materialised` (asserted and inferred) with reasoning,

@@ -689,10 +689,7 @@ fn literals_a_change_reads_by_value_are_kept_only_once_its_commit_happens() {
         nrese_rdf::Quad::new(
             nrese_rdf::NamedNode::new_unchecked(q),
             nrese_rdf::NamedNode::new_unchecked("urn:test:k"),
-            nrese_rdf::Literal::new_typed_literal(
-                "8",
-                nrese_rdf::NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
-            ),
+            nrese_rdf::Literal::new_typed_literal("8", nrese_rdf::vocab::xsd::INTEGER),
             nrese_rdf::GraphName::DefaultGraph,
         )
     };

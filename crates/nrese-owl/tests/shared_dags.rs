@@ -307,11 +307,14 @@ fn the_longest_gap_between_polls_is_short_against_a_second() {
 /// A chain of single-operand intersections `⊓(⊓(… A))`, each level in its own axiom: as a
 /// superclass, a complemented superclass, a subclass and an asserted class. The profile
 /// walk decides each level once per position, not each level's whole chain below it, so
-/// 200,000 levels (2·10^10 steps unwrapped level by level) count at most 16 units each; the
-/// time is printed, a measurement. On a thread, so a quadratic walk fails rather than hangs.
+/// 200,000 levels (2·10^10 steps unwrapped level by level) count at most 16 units each. A
+/// quadratic walk that leaves its steps uncounted fails by `LIMIT` alone, far above the linear
+/// walk's time and, in the unoptimised test profile, far below the quadratic one's; on a thread,
+/// so it fails rather than hangs.
 #[test]
 fn a_chain_of_single_operand_intersections_is_walked_once_a_level() {
     const LENGTH: u64 = 200_000;
+    const LIMIT: Duration = Duration::from_secs(120);
     type Place = fn(&mut Ontology, ExprId, ExprId, u64) -> Axiom;
     let places: [(&str, Place); 4] = [
         ("superclass", |_, c, x, _| Axiom::SubClassOf(c, x)),
@@ -339,8 +342,8 @@ fn a_chain_of_single_operand_intersections_is_walked_once_a_level() {
             send.send((started.elapsed(), counted)).ok();
         });
         let (took, counted) = receive
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap_or_else(|_| panic!("{name}: no answer within 20 s"));
+            .recv_timeout(LIMIT)
+            .unwrap_or_else(|_| panic!("{name}: no answer within {LIMIT:?}"));
         println!("profile of a {LENGTH}-level chain as {name}: {took:?}, {counted} units");
         assert!(counted <= 16 * LENGTH, "{name}: {counted} units");
     }

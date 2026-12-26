@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?u WHERE { VALUES ?u { e:u7 } FILTER EXISTS { ?p e:author ?u } }

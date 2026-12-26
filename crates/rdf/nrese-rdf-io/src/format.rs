@@ -135,6 +135,24 @@ impl fmt::Display for RdfFormat {
 mod tests {
     use super::*;
 
+    /// Spec ([`RdfFormat::ALL`]): every format there is, once. A new one doesn't compile here
+    /// without an arm, nor its arm, `PLACES[8]`, without its place in the list.
+    #[test]
+    fn all_holds_every_format() {
+        const PLACES: [usize; RdfFormat::ALL.len()] = [0, 1, 2, 3, 4, 5, 6, 7];
+        let place = |format| match format {
+            RdfFormat::NTriples => PLACES[0],
+            RdfFormat::NQuads => PLACES[1],
+            RdfFormat::Turtle => PLACES[2],
+            RdfFormat::TriG => PLACES[3],
+            RdfFormat::RdfXml => PLACES[4],
+            RdfFormat::JsonLd => PLACES[5],
+            RdfFormat::N3 => PLACES[6],
+            RdfFormat::BinaryRdf => PLACES[7],
+        };
+        assert_eq!(RdfFormat::ALL.map(place), PLACES);
+    }
+
     #[test]
     fn names_round_trip() {
         for format in RdfFormat::ALL {

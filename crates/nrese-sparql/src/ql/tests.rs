@@ -1,5 +1,5 @@
 use super::*;
-use crate::{QueryOptions, QueryResults, evaluate_query, plan_query};
+use crate::{GraphPatterns, QueryOptions, QueryResults, evaluate_query, plan_query};
 use nrese_engine::{EncodedQuad, Engine, EngineConfig, InferredSubset};
 use nrese_rdf::{GraphName, NamedNode, Quad};
 use nrese_rdf_io::{RdfFormat, RdfParser};
@@ -602,7 +602,10 @@ fn graph_restricted_readers_keep_no_probes() {
     let ql = Arc::new(QlRewriting::new(Closure { lists: true }));
     let options = QueryOptions {
         access: Some(Arc::new(GraphAccess {
-            default_graph: true,
+            patterns: GraphPatterns {
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             inferred_by_support: true,
             ..GraphAccess::default()
@@ -1294,10 +1297,13 @@ fn intersection(names: &[String]) -> (Engine, TermId, TermId, Vec<TermId>) {
 /// A reader of `graph` and the default graph who sees the inferences its graphs support.
 fn reader_of(graph: &str) -> GraphAccess {
     GraphAccess {
-        default_graph: true,
+        patterns: GraphPatterns {
+            default_graph: true,
+            graphs: vec![format!("{EX}{graph}")],
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
-        graphs: vec![format!("{EX}{graph}")],
         ..GraphAccess::default()
     }
 }
@@ -1318,7 +1324,8 @@ fn kept_and_fresh(
         .members
         .of[&e.raw()];
     drop(cached);
-    let keep = |graph: u64| access.is_none_or(|a| a.allows_id(snapshot, TermId::from_raw(graph)));
+    let keep =
+        |graph: u64| access.is_none_or(|a| a.patterns.allows_id(snapshot, TermId::from_raw(graph)));
     (kept, member_of(snapshot, e.raw(), &keep))
 }
 
@@ -1554,10 +1561,13 @@ fn a_kept_rewriting_reads_as_a_fresh_one_over_random_histories() {
     .map(|q| SparqlParser::new().parse_query(q).unwrap())
     .collect();
     let supported = |graph: &str| GraphAccess {
-        default_graph: true,
+        patterns: GraphPatterns {
+            default_graph: true,
+            graphs: vec![format!("{EX}{graph}")],
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
-        graphs: vec![format!("{EX}{graph}")],
         ..GraphAccess::default()
     };
     let readers = [None, Some(supported("g0")), Some(supported("g1"))].map(|a| a.map(Arc::new));
@@ -1796,13 +1806,19 @@ fn supported_graph_readers_keep_separate_schema_entries() {
     let engine = engine("");
     let ql = QlRewriting::new(Closure { lists: true });
     let visible = GraphAccess {
-        default_graph: true,
+        patterns: GraphPatterns {
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
     };
     let hidden = GraphAccess {
-        default_graph: false,
+        patterns: GraphPatterns {
+            default_graph: false,
+            ..visible.patterns.clone()
+        },
         ..visible.clone()
     };
     let snapshot = engine.snapshot();

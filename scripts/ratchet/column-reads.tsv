@@ -1,0 +1,1 @@
+large-file-lines	+128	A read of whole columns is extended where it stands: which runs a range has entries in (index/mod.rs), how two stacks are read and joined (engine/snapshot.rs), how a scan falls back to rows near its limit (native/mod.rs), and how a charge moves between two parts of a request (budget.rs), beside the fields each of them reads.

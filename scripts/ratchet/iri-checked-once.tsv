@@ -1,1 +1,0 @@
-file-steps	+1	turtle/parser.rs was 14 lines short of a step; the 16 lines that take an accepted IRI without reading it twice belong beside the code they skip, and save 16 % of the Turtle reader's instructions

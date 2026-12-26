@@ -822,6 +822,26 @@ pub(super) const INVALID_STATEMENTS: Setting = setting(
      rest, or stop.",
 );
 
+pub(super) const QUARANTINE_CONTEXT_BYTES: Setting = setting(
+    "store.quarantine_context_bytes",
+    "NRESE_QUARANTINE_CONTEXT_BYTES",
+    Amount(Bytes),
+    Unset::Bytes(nrese_store::config::DEFAULT_QUARANTINE_CONTEXT_BYTES),
+    "The most the contexts (prefixes, a JSON-LD @context) of one load's quarantined \
+     statements take together; past it a statement is kept without its context, and \
+     marked so.",
+);
+
+pub(super) const QUARANTINE_TEXT_BYTES: Setting = setting(
+    "store.quarantine_text_bytes",
+    "NRESE_QUARANTINE_TEXT_BYTES",
+    Amount(Bytes),
+    Unset::Bytes(nrese_store::config::DEFAULT_QUARANTINE_TEXT_BYTES),
+    "The longest text kept of one quarantined statement, and the longest RDF/XML or \
+     JSON-LD context: of a longer text the start is kept, a longer context is left out, \
+     and the record is marked so.",
+);
+
 pub(super) const ONTOLOGY_PATH: Setting = setting(
     "store.ontology_path",
     "NRESE_ONTOLOGY_PATH",
@@ -1243,6 +1263,14 @@ pub(super) const MAX_QUERY_BYTES: Setting = setting(
 )
 .with_older(&["policy.limits.max_query_bytes"]);
 
+pub(super) const PATTERN_TEXT: Setting = setting(
+    "budgets.pattern_text",
+    "NRESE_PATTERN_TEXT",
+    Limit(Some(Bytes)),
+    Unset::Bytes(nrese_sparql::value::Patterns::TEXT as u64),
+    "The text of a regular expression in a query, an update or a shape (0 or unlimited: none).",
+);
+
 pub(super) const MAX_UPDATE_BYTES: Setting = setting(
     "budgets.update_size",
     "NRESE_MAX_UPDATE_BYTES",
@@ -1655,6 +1683,8 @@ pub const SETTINGS: &[Setting] = &[
     INDEX_ENCODING,
     VOCABULARY,
     INVALID_STATEMENTS,
+    QUARANTINE_CONTEXT_BYTES,
+    QUARANTINE_TEXT_BYTES,
     ONTOLOGY_PATH,
     // [gates]
     GATES_UNDECIDED,
@@ -1716,6 +1746,7 @@ pub const SETTINGS: &[Setting] = &[
     GRAPH_READ_TIMEOUT_MS,
     GRAPH_WRITE_TIMEOUT_MS,
     MAX_QUERY_BYTES,
+    PATTERN_TEXT,
     MAX_UPDATE_BYTES,
     MAX_RDF_UPLOAD_BYTES,
     QUERY_CACHE_BYTES,

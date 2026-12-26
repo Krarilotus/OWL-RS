@@ -75,7 +75,7 @@ fn numeric_by_value(term: Term) -> Term {
         _ => None,
     };
     match normalized {
-        Some(lexical) => Literal::new_typed_literal(lexical, literal.datatype()).into(),
+        Some(lexical) => literal.with_value(lexical).into(),
         None => term,
     }
 }

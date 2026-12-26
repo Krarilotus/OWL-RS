@@ -52,13 +52,17 @@ fn change(system: SystemStore) {
 
 /// Everything under `dir`, by its path there: a file with its bytes, a directory with
 /// `None`.
-fn entries(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+pub fn entries(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut found = BTreeMap::new();
     let mut open = vec![dir.to_path_buf()];
     while let Some(next) = open.pop() {
         for entry in std::fs::read_dir(&next).unwrap() {
             let path = entry.unwrap().path();
-            let held = path.is_file().then(|| std::fs::read(&path).unwrap());
+            // A lock file isn't read: it is empty, and Windows lets nobody read a held one.
+            let held = path.is_file().then(|| match path.ends_with("LOCK") {
+                true => Vec::new(),
+                false => std::fs::read(&path).unwrap(),
+            });
             found.insert(path.strip_prefix(dir).unwrap().to_path_buf(), held);
             if path.is_dir() {
                 open.push(path);
@@ -70,7 +74,7 @@ fn entries(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 
 /// The data directory `fixture` an earlier version's server left (`nrese-server`'s
 /// fixtures), copied to `to`.
-fn earlier(fixture: &str, to: &Path) {
+pub fn earlier(fixture: &str, to: &Path) {
     let from = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../nrese-server/tests/fixtures")
         .join(fixture)
@@ -123,18 +127,16 @@ fn a_store_opens_only_in_its_first_role_whichever_it_is() {
     assert_eq!(changes(system(data.path()).unwrap()), 1);
 }
 
-/// Spec: a store from before roles were recorded has its role before any open records it:
-/// another role's open is refused with nothing written.
+/// Spec: a store from before roles were recorded that holds only the server's own graphs isn't
+/// opened as a repository, whatever its place: it may be the server's own. Nothing is written.
 #[test]
-fn an_earlier_store_opens_only_in_its_role() {
+fn an_earlier_system_store_is_not_opened_as_a_repository() {
     let data = tempfile::tempdir().unwrap();
     earlier("main-store", data.path());
     let dir = data.path().join("system");
     let before = entries(&dir);
-    assert!(
-        holds(StoreRole::System, repository(&dir)),
-        "a store opened in another role"
-    );
+    let error = repository(&dir).map(drop).unwrap_err().to_string();
+    assert!(error.contains("was not opened as a repository"), "{error}");
     assert!(entries(&dir) == before, "the refused open wrote there");
     assert_eq!(changes(system(data.path()).unwrap()), 7);
 }

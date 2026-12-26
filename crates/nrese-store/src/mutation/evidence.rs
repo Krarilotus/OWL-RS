@@ -75,7 +75,7 @@ impl<'v, 'e> EvidenceView<'v, 'e> {
     /// Whether the committer may read `graph`.
     pub fn graph(&self, graph: TermId) -> bool {
         self.access
-            .is_none_or(|access| access.allows_id(self.tx, graph))
+            .is_none_or(|access| access.patterns.allows_id(self.tx, graph))
     }
 
     /// The graph filter for a committer who may read only some graphs.
@@ -84,7 +84,8 @@ impl<'v, 'e> EvidenceView<'v, 'e> {
     }
 
     pub(crate) fn reads_graph(&self, graph: &str) -> bool {
-        self.access.is_none_or(|access| access.allows(graph))
+        self.access
+            .is_none_or(|access| access.patterns.allows(graph))
     }
 
     pub(crate) fn hidden_shacl(&self) -> super::MutationError {
@@ -101,7 +102,7 @@ impl<'v, 'e> EvidenceView<'v, 'e> {
             StoreError::ShaclShapes(_)
                 if self
                     .access
-                    .is_some_and(|access| !access.allows(shapes_graph)) =>
+                    .is_some_and(|access| !access.patterns.allows(shapes_graph)) =>
             {
                 StoreError::ShaclShapes(vec![SHAPES_UNREADABLE.to_owned()])
             }

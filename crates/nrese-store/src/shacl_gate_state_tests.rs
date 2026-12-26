@@ -547,7 +547,7 @@ fn shacl_receipt_rebuild_keeps_its_effect_after_marker_failure() {
     crate::metadata::tests::FAIL_DIR_SYNC.set(false);
     let error = result.unwrap_err();
     assert!(
-        matches!(error, crate::StoreError::InferencesNotRecorded(_)),
+        matches!(error, crate::StoreError::Installed { .. }),
         "{error}"
     );
     assert_eq!(store.current_revision(), load.revision + 1);
@@ -679,6 +679,53 @@ fn the_shapes_revision_names_the_write_that_changed_the_shapes() {
         assert_eq!(state.view_revision, first + 1, "{path}");
         assert_eq!(state.shapes, Some(1), "{path}");
     }
+}
+
+/// Spec (docs/ops/http-api.md): a commit that changes the shapes graph beside the default
+/// graph counts the shapes it leaves at its own revision, whether it adds or deletes shapes
+/// or clears their graph; one whose shapes don't compile is refused whole.
+#[test]
+fn a_commit_to_the_default_graph_and_the_shapes_is_a_change_of_the_shapes() {
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+    let pipeline = MutationPipeline::new(Arc::clone(&store), Arc::new(disabled()));
+    let beside = |data: &str, shapes: &str| {
+        format!("DATA {{ {data} GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ {shapes} }} }}")
+    };
+    let second = "<urn:second> a <http://www.w3.org/ns/shacl#NodeShape> .";
+    for (update, left) in [
+        (
+            format!("INSERT {}", beside(DATA, &format!("{SHAPE} {second}"))),
+            2,
+        ),
+        (format!("DELETE {}", beside(DATA, second)), 1),
+        (
+            format!("INSERT DATA {{ {DATA} }} ; CLEAR GRAPH <{DEFAULT_SHAPES_GRAPH}>"),
+            0,
+        ),
+    ] {
+        let before = store.current_revision();
+        write(&pipeline, SparqlUpdateRequest::new(update.clone())).unwrap();
+        let state = store.shacl_gate_state();
+        assert_eq!(state.shapes, Some(left), "{update}: {state:?}");
+        assert_eq!(state.revision, before + 1, "{update}");
+    }
+
+    let before = store.current_revision();
+    let broken = "<urn:bad> a <http://www.w3.org/ns/shacl#PropertyShape> ; \
+                  <http://www.w3.org/ns/shacl#path> \"bad\" .";
+    let update = format!("INSERT {}", beside("<urn:t> <urn:p> <urn:o> .", broken));
+    let refused = write(&pipeline, SparqlUpdateRequest::new(update));
+    assert!(
+        matches!(
+            &refused,
+            Err(crate::MutationError::Store {
+                source: crate::StoreError::ShaclShapes(_),
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(store.current_revision(), before);
 }
 
 /// Spec (docs/ops/http-api.md): a malformed stored shape's diagnostic has a byte

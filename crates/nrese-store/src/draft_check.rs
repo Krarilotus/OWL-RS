@@ -113,6 +113,9 @@ pub struct DraftLimits {
     pub max_seconds: f64,
     pub max_results: u64,
     pub max_triples: u64,
+    /// The server's [`StoreConfig::pattern_text_bytes`], no part of a request; `None`: the default.
+    #[serde(skip)]
+    pub pattern_text: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +260,7 @@ fn store_with(graphs: &[Option<&str>], limits: &DraftLimits) -> Result<SystemSto
     // A classification nobody cancels still ends: the scratch store's DL limit is the smaller
     // of its own and the request's, counted from the classification's own start.
     let mut config = StoreConfig::in_memory();
+    config.pattern_text_bytes = limits.pattern_text.unwrap_or(config.pattern_text_bytes);
     if let Some(request) = request_time(limits) {
         config.dl.timeout = Some(config.dl.timeout.map_or(request, |own| own.min(request)));
     }

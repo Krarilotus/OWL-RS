@@ -1,0 +1,1 @@
+large-file-lines	+40	the time of a store's last commit is read where the log's records and checkpoints are read, in checkpoint.rs and durability/mod.rs; elsewhere the format would be known twice

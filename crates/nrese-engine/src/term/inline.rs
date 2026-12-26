@@ -19,7 +19,7 @@
 use std::fmt;
 
 use nrese_rdf::vocab::xsd;
-use nrese_rdf::{Literal, LiteralRef};
+use nrese_rdf::{DatatypeRef, Literal, LiteralRef};
 
 use super::{PAYLOAD_BITS, TermId, TermKind};
 
@@ -121,7 +121,7 @@ fn write_lexical(id: TermId, out: &mut impl fmt::Write) -> Option<()> {
 
 /// The datatype of the inline literal `id`; `None` for non-inline kinds and an unknown
 /// derived datatype's code.
-fn inline_datatype(id: TermId) -> Option<nrese_rdf::NamedNodeRef<'static>> {
+fn inline_datatype(id: TermId) -> Option<DatatypeRef<'static>> {
     Some(match id.kind() {
         TermKind::Integer => xsd::INTEGER,
         TermKind::Boolean => xsd::BOOLEAN,
@@ -173,7 +173,7 @@ pub(crate) fn decode_integer(payload: u64) -> i64 {
 // --- datatypes derived from xsd:integer -----------------------------------------------------
 
 /// The integer-derived datatypes, by code, with their value spaces (XSD 1.1 §3.4.14-3.4.26).
-const DERIVED: [(nrese_rdf::NamedNodeRef<'static>, i64, i64); 12] = [
+const DERIVED: [(DatatypeRef<'static>, i64, i64); 12] = [
     (xsd::NON_POSITIVE_INTEGER, i64::MIN, 0),
     (xsd::NEGATIVE_INTEGER, i64::MIN, -1),
     (xsd::LONG, i64::MIN, i64::MAX),
@@ -544,28 +544,26 @@ fn write_date_time(payload: u64, out: &mut impl fmt::Write) -> fmt::Result {
 
 #[cfg(test)]
 mod tests {
-    use nrese_rdf::NamedNodeRef;
-
     use super::*;
 
-    fn inline(lexical: &str, datatype: NamedNodeRef<'_>) -> Option<TermId> {
+    fn inline(lexical: &str, datatype: DatatypeRef<'_>) -> Option<TermId> {
         try_inline_literal(LiteralRef::new_typed_literal(lexical, datatype), true)
     }
 
-    fn assert_roundtrips(datatype: NamedNodeRef<'_>, lexicals: &[&str]) {
+    fn assert_roundtrips(datatype: DatatypeRef<'_>, lexicals: &[&str]) {
         for &lexical in lexicals {
             let id = inline(lexical, datatype)
                 .unwrap_or_else(|| panic!("{lexical} ^^ {datatype} should inline"));
             let literal = inline_to_literal(id).unwrap();
             assert_eq!(
                 (literal.value(), literal.datatype()),
-                (lexical, datatype),
+                (lexical, nrese_rdf::NamedNodeRef::from(datatype)),
                 "roundtrip"
             );
         }
     }
 
-    fn assert_not_inlined(datatype: NamedNodeRef<'_>, lexicals: &[&str]) {
+    fn assert_not_inlined(datatype: DatatypeRef<'_>, lexicals: &[&str]) {
         for &lexical in lexicals {
             assert!(
                 inline(lexical, datatype).is_none(),
@@ -896,7 +894,10 @@ mod tests {
             assert_eq!(id.kind(), TermKind::DerivedInteger);
             assert_eq!(id.as_inline_integer(), Some(lexical.parse().unwrap()));
             let literal = inline_to_literal(id).unwrap();
-            assert_eq!((literal.value(), literal.datatype()), (lexical, datatype));
+            assert_eq!(
+                (literal.value(), literal.datatype()),
+                (lexical, nrese_rdf::NamedNodeRef::from(datatype))
+            );
         }
         // Not canonical, outside the datatype or the inline range: in the dictionary.
         for (lexical, datatype) in [

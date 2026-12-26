@@ -5,7 +5,7 @@
 use crate::support::Writes;
 use std::sync::Arc;
 
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{CancellationToken, ReadScope, SparqlQueryRequest, StoreConfig, StoreService};
 
 const EX: &str = "http://example.com/";
@@ -105,7 +105,10 @@ fn every_user_gets_the_answer_of_their_own_access() {
         .unwrap();
     let reader = |graph: &str| {
         ReadScope::Graphs(Arc::new(GraphAccess {
-            graphs: vec![format!("{EX}{graph}")],
+            patterns: GraphPatterns {
+                graphs: vec![format!("{EX}{graph}")],
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         }))
     };

@@ -18,6 +18,7 @@ impl From<CatalogError> for ApiError {
                 ApiError::conflict(message)
             }
             CatalogError::Store(message) => ApiError::internal(message),
+            CatalogError::Unsettled(detail) => crate::access::unsettled(&detail),
             CatalogError::Unavailable(message) => ApiError::unavailable(message),
             // A stop for the process's memory: answered as on every route.
             stopped @ CatalogError::MemoryStopped { .. } => stopped

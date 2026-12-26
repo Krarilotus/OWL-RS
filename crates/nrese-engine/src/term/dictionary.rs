@@ -56,8 +56,11 @@ use crate::error::{EngineError, EngineResult};
 use crate::mapped::Mapped;
 use crate::quad::EncodedQuad;
 
-/// Dictionary entries handed to the full-text index per batch while it is built.
-const TEXT_BATCH: u64 = 1 << 20;
+/// Dictionary entries handed to the full-text index per batch while it is built. The words of
+/// a batch are held until the shards have them, so this bounds most of the build's peak: with
+/// four times as many they were 264 MiB of the 461 MiB live at the peak over 1,000,000 short
+/// texts.
+const TEXT_BATCH: u64 = 1 << 18;
 
 const TAG_IRI: u8 = b'I';
 const TAG_BNODE: u8 = b'B';
@@ -360,6 +363,8 @@ pub struct Dictionary {
     /// Integer-derived literals (`xsd:int`, ...) are dictionary entries, not inline
     /// ([`TermKind::DerivedInteger`]): stores created before that kind keep them so.
     integers_in_dictionary: std::sync::atomic::AtomicBool,
+    /// Checkpoints say that the store is raised ([`crate::StoreFormat`]).
+    raised: std::sync::atomic::AtomicBool,
     /// Where the derived indexes are kept, and what of them was loaded and saved
     /// ([`super::derived`]).
     derived: Derived,
@@ -430,7 +435,7 @@ impl Dictionary {
     }
 
     /// Whether `term` may be interned, or the refusal, before anything of it is: as
-    /// [`check_held`] decides, against [`Self::triple_depth_limit`] and this dictionary's
+    /// `check_held` decides, against [`Self::triple_depth_limit`] and this dictionary's
     /// entries.
     pub fn check_term(&self, term: TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
         check_held(term, self.triple_depth_limit(), || {
@@ -701,6 +706,16 @@ impl Dictionary {
             .store(yes, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Whether the store is raised ([`crate::StoreFormat`]), which its checkpoints say.
+    pub(crate) fn raised(&self) -> bool {
+        self.raised.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets it: when a store is opened, before anything is written.
+    pub(crate) fn set_raised(&self, yes: bool) {
+        self.raised.store(yes, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The inline id of `term`, if it has one in this dictionary's encoding.
     pub(super) fn inline_id(&self, term: TermRef<'_>) -> Option<TermId> {
         match term {
@@ -841,7 +856,7 @@ impl Dictionary {
     /// Returns the id of `term`, adding it to the dictionary if needed. O(len(term)) amortised.
     ///
     /// Invariant: `term` nests within [`Self::triple_depth_limit`]; past it is the caller's
-    /// error, a panic before anything is held or interned ([`Self::assert_within_bound`]).
+    /// error, a panic before anything is held or interned (`Self::assert_within_bound`).
     pub fn intern(&self, term: TermRef<'_>) -> TermId {
         if let Some(id) = self.inline_id(term) {
             return id; // no lock needed
@@ -2553,7 +2568,9 @@ pub(super) fn decode_key(key: &[u8]) -> Term {
         TAG_TRIPLE => super::text_triple::decode(std::str::from_utf8(rest).unwrap_or_default()),
         _ => {
             let (datatype, lexical) = split_sep(rest);
-            Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)).into()
+            #[allow(clippy::disallowed_methods)] // a stored literal comes back as it was stored
+            let datatype = nrese_rdf::Datatype::stored(NamedNode::new_unchecked(datatype));
+            Literal::new_typed_literal(lexical, datatype).into()
         }
     }
 }
@@ -2783,6 +2800,7 @@ fn validate_key(key: &[u8]) -> EngineResult<()> {
 }
 
 mod reader_search;
+mod untagged;
 
 #[cfg(test)]
 #[path = "dictionary_lock_tests.rs"]
@@ -3468,6 +3486,7 @@ mod tests {
         let intern = |dictionary: &Dictionary, range: std::ops::Range<usize>| {
             for lexical in &lexicals[range] {
                 let datatype = NamedNodeRef::new_unchecked(nrese_vector::DATATYPE);
+                let datatype = nrese_rdf::DatatypeRef::new(datatype).unwrap();
                 dictionary.intern(LiteralRef::new_typed_literal(lexical, datatype).into());
             }
         };
@@ -3632,7 +3651,10 @@ mod tests {
                 Triple::new(
                     iri("s"),
                     iri("p"),
-                    Literal::new_typed_literal("x".repeat(65_536), long(1024)),
+                    Literal::new_typed_literal(
+                        "x".repeat(65_536),
+                        nrese_rdf::Datatype::new(long(1024)).unwrap(),
+                    ),
                 )
                 .into(),
             ),

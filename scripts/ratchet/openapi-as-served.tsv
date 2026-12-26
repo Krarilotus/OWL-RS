@@ -1,0 +1,2 @@
+large-file-lines	+414	each operation now lists every answer it gives, and that text stands with the operation: beside its handler, or in http/openapi.rs where one handler serves several methods or URLs; what operations share stands there once, and would move to http/openapi/shared.rs if it grows
+lint-exceptions	+2	two types that exist only to be described, an RDF payload and the two forms of an explanation: no code builds one, as with the file's other schema types

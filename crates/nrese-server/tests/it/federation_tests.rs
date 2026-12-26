@@ -6,13 +6,12 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use nrese_reasoner::ReasonerConfig;
-use nrese_server::build_app;
 use nrese_server::federation::HttpServiceClient;
 use nrese_server::policy::PolicyConfig;
 use nrese_store::{FederationConfig, StoreConfig, StoreService};
 use tower::util::ServiceExt;
 
-use crate::support::{body_text, test_app_with_store, test_state_with_store_config};
+use crate::support::{body_text, build_app, test_app_with_store, test_state_with_store_config};
 
 const EX: &str = "http://example.com/";
 
@@ -102,7 +101,7 @@ async fn a_server_asks_another() -> Result<(), Box<dyn std::error::Error>> {
 /// An endpoint that answers every request with `response`, on every connection and for
 /// every request a kept-alive connection brings, and keeps each connection open until its
 /// client closes it, whatever the response's own length says.
-fn canned(response: Vec<u8>) -> std::io::Result<String> {
+pub(super) fn canned(response: Vec<u8>) -> std::io::Result<String> {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}/sparql", listener.local_addr()?);

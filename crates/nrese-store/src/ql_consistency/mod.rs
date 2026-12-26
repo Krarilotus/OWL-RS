@@ -234,10 +234,10 @@ pub(crate) enum Refutation {
 impl QlAssessment {
     /// The QL base and whether a separate user rule program contributes to the reading.
     pub(crate) fn ruleset(ruleset: &str) -> Option<bool> {
-        let (base, custom) = ruleset
-            .split_once("+custom:")
-            .map_or((ruleset, false), |(base, _)| (base, true));
-        (base == "owl2-ql").then_some(custom)
+        match ruleset.strip_prefix("owl2-ql")? {
+            "" => Some(false),
+            rest => rest.starts_with("+custom:").then_some(true),
+        }
     }
 
     /// A completed assessment can follow the same asserted reading into a new

@@ -47,6 +47,7 @@ mod speculative;
 mod symmetric_chains;
 mod u1_limits;
 mod undecided;
+mod unequal_patterns;
 mod versions;
 
 use std::sync::Arc;

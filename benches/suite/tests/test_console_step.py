@@ -26,7 +26,7 @@ BASH = shutil.which("bash")
 LEAKS = ("NRESE_", "FLEET_", "CARGO_BUILD_", "CARGO_TARGET_DIR")
 # Stand-ins, each call one line in $FAKE/calls. cargo succeeds (metadata: one package, foo); the
 # build admission (scripts/cargo-guarded.sh), the W3C data fetch and the suite contracts succeed;
-# npm fails `ci` while $FAKE/no-install exists; npx succeeds.
+# npm fails `ci` while $FAKE/no-install exists; npx succeeds; node reports v9.9.9.
 CARGO = """#!/bin/sh
 echo "cargo $*" >> "$FAKE/calls"
 [ "$1" != metadata ] || echo '{"packages":[{"name":"foo"}]}'
@@ -60,7 +60,7 @@ class ConsoleStep(unittest.TestCase):
         self.root = Path(temp.name)
         self.fake = self.root / "fake"
         (self.fake / "bin").mkdir(parents=True)
-        for name, text in (("cargo", CARGO), ("npm", NPM), ("npx", NPX)):
+        for name, text in (("cargo", CARGO), ("npm", NPM), ("npx", NPX), ("node", "#!/bin/sh\necho v9.9.9\n")):
             (self.fake / "bin" / name).write_text(text, newline="\n")
             (self.fake / "bin" / name).chmod(0o755)
         gitconfig = self.root / "gitconfig"
@@ -111,6 +111,8 @@ class ConsoleStep(unittest.TestCase):
         out = done.stdout + done.stderr
         self.assertEqual(self.calls("npm")[:1], ["npm --prefix apps/nrese-console ci --no-audit --no-fund"],
                          f"SPEC console-step-installs: dependencies from the lockfile first:\n{out}")
+        self.assertRegex(done.stdout, r"(?m)^console: node v9\.9\.9, npm at .*/fake/bin/npm\n=== console dependencies$",
+                         f"SPEC console-step-says: which Node runs it and where npm is, before anything:\n{out}")
         self.assertIn("npm --prefix apps/nrese-console run typecheck", self.calls("npm"),
                       f"SPEC console-step-checks: the typecheck runs:\n{out}")
         self.assertEqual(self.calls("npx"), ["npx --prefix apps/nrese-console vitest run --root apps/nrese-console"],

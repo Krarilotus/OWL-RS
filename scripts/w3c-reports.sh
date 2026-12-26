@@ -39,8 +39,8 @@ pin=$(sed -n 's|^fetch w3c/rdf-tests \([0-9a-f]\{40\}\).*|\1|p' scripts/fetch-w3
 unset NRESE_W3C_TESTS NRESE_W3C_JSONLD_TESTS
 bash scripts/fetch-w3c-tests.sh
 export NRESE_W3C_REQUIRED=1 NRESE_W3C_REPORTS="$out"
-cargo test --locked -p nrese-sparql --test w3c_sparql11 -- --nocapture
-cargo test --locked -p nrese-rdf-io --test w3c_rdf -- --nocapture
+bash scripts/tests-ran.sh cargo test --locked -p nrese-sparql --test w3c_sparql11 -- --nocapture
+bash scripts/tests-ran.sh cargo test --locked -p nrese-rdf-io --test w3c_rdf -- --nocapture
 cp "${CARGO_TARGET_DIR:-target}"/tmp/w3c-sparql11-report.txt \
   "${CARGO_TARGET_DIR:-target}"/tmp/w3c-sparql12-report.txt "$out/"
 

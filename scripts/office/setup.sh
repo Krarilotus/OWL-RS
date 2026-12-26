@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Office PC: the benchmark suite's tools, NRESE, and NRESE on the Oxigraph libraries
+# The benchmark host: the benchmark suite's tools, NRESE, and NRESE on the Oxigraph libraries
 # (the baseline branch), built at low priority. Each step logs; a failed step doesn't stop
 # the next one.
 #
-# Usage: scripts/office/setup.sh   (on the office PC, ~/nrese-bench; expects baseline.bundle there for the baseline worktree)
+# Usage: scripts/office/setup.sh   (on the benchmark host, ~/nrese-bench; expects baseline.bundle there for the baseline worktree)
 set -u
 export PATH=$HOME/.cargo/bin:$PATH
 BENCH=$HOME/nrese-bench

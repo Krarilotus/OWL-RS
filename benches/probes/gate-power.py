@@ -239,7 +239,7 @@ def aa_splits(rounds: list[list[Path]], splits: int,
         readings: dict = {"resolution": {}, "blocking": set()}
         for case in planned:
             cand, base = rg.evidence(sides["cand"], case), rg.evidence(sides["base"], case)
-            row = rg.compare_case(cand, base, "base", checks.get(case, set()))
+            row = rg.compare_case(cand, base, "base", checks.get(case, set()), names=frozenset({"base"}))
             mine = [rg.hypothesis("base", case, dim) for dim in row.get("dimensions", {})]
             for dim, r in row.get("dimensions", {}).items():
                 h = rg.hypothesis("base", case, dim)

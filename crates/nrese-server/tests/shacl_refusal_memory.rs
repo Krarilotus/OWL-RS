@@ -9,7 +9,7 @@ use http_body_util::BodyExt;
 use nrese_exec::{Budget, Reservation};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 use nrese_server::error::ApiError;
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     DEFAULT_SHAPES_GRAPH, GateSeverity, MutationCommand, MutationError, MutationPipeline,
     MutationReject, MutationTicket, ReadScope, Requester, ShaclGate, SparqlUpdateRequest,
@@ -168,7 +168,10 @@ fn rejection(first: &str, second: &str, listed: usize, restricted: bool) -> Box<
     };
     let (committer, update) = if restricted {
         let access = Arc::new(GraphAccess {
-            graphs: vec![OPEN.to_owned(), DEFAULT_SHAPES_GRAPH.to_owned()],
+            patterns: GraphPatterns {
+                graphs: vec![OPEN.to_owned(), DEFAULT_SHAPES_GRAPH.to_owned()],
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         });
         let committer = Requester::new(

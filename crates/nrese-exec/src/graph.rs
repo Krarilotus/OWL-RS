@@ -40,8 +40,16 @@ pub struct Adjacency {
 
 impl Adjacency {
     /// Builds the index from `(source, target)` pairs; duplicates are removed.
-    pub fn new(mut edges: Vec<(u64, u64)>) -> Self {
+    pub fn new(edges: Vec<(u64, u64)>) -> Self {
+        Self::until(edges, &|| false).expect("never stopped")
+    }
+
+    /// [`Self::new`], asking `stop` once, between the sort and the index: `None` if it fired.
+    pub fn until(mut edges: Vec<(u64, u64)>, stop: StopFn<'_>) -> Option<Self> {
         edges.sort_unstable();
+        if stop() {
+            return None;
+        }
         edges.dedup();
         let mut adjacency = Self::default();
         for (source, target) in edges {
@@ -52,7 +60,7 @@ impl Adjacency {
             adjacency.targets.push(target);
         }
         adjacency.offsets.push(adjacency.targets.len());
-        adjacency
+        Some(adjacency)
     }
 
     /// The same edges reversed.
@@ -924,6 +932,13 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Spec (stop.rs: an opaque call is checked after it): the sort of an index's edges, seconds
+    /// long over 100 million, isn't polled, so a stop that fired during it ends the build there.
+    #[test]
+    fn an_index_isnt_built_of_its_sorted_edges_once_stopped() {
+        assert!(Adjacency::until(vec![(2, 1), (1, 2)], &|| true).is_none());
     }
 
     #[test]

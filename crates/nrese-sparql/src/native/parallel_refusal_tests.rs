@@ -203,6 +203,23 @@ fn grouped_parts_on_many_workers_are_refused_only_where_one_worker_is() {
     many_never_above_one(&answers, (200_000, 6_000_000));
 }
 
+/// Spec: see the module. Four groups of 5,120 values made by a regular expression, 10 MB a group
+/// while it is counted: the room that the threads searched in is there for the parts that run again.
+#[test]
+fn grouped_parts_that_search_are_refused_only_where_one_worker_is() {
+    let snapshot = snapshot();
+    let values: Vec<(u32, u32)> = (0..4 * 5_120).map(|i| (i / 5_120, i)).collect();
+    let made = format!(r#"REPLACE("a{}", "^a", STR(?v))"#, "x".repeat(2_000));
+    let text = grouped(&values, &format!("(COUNT(DISTINCT {made}) AS ?t)"));
+    let query = SparqlParser::new().parse_query(&text).unwrap();
+    let answers = |limit: usize, pool: &rayon::ThreadPool| {
+        rows_under(&snapshot, &query, &options(Some(limit)), pool)
+            .inspect(|rows| assert_eq!(rows.len(), 4, "a row a group"))
+            .is_some()
+    };
+    many_never_above_one(&answers, (8_000_000, 200_000_000));
+}
+
 /// `keys` subjects `s0`, `s1`, … each with `<urn:k> <urn:yes>`, and their numbers in the order
 /// an index join reads them (by id).
 fn marked(keys: usize) -> (Engine, Vec<usize>) {
@@ -550,18 +567,17 @@ fn an_index_join_keeps_the_first_shared_refusal_in_a_key() {
 #[test]
 fn spatial_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
     const GEO: &str = "http://www.opengis.net/ont/geosparql#";
-    let wkt = NamedNode::new_unchecked(format!("{GEO}wktLiteral"));
+    let wkt = nrese_rdf::vocab::geosparql::WKT_LITERAL;
     let as_wkt = NamedNode::new_unchecked(format!("{GEO}asWKT"));
     let points = 2 * PARALLEL_EXPRESSION_ROWS;
     let far: Vec<String> = (0..512)
         .map(|k| format!("({} {})", -5_000 - k, -5_000 - k))
         .collect();
-    let multipoint =
-        Literal::new_typed_literal(format!("MULTIPOINT({})", far.join(", ")), wkt.clone());
+    let multipoint = Literal::new_typed_literal(format!("MULTIPOINT({})", far.join(", ")), wkt);
     let engine = store(
         (1..=points)
             .map(|i| {
-                let point = Literal::new_typed_literal(format!("POINT({i} {i})"), wkt.clone());
+                let point = Literal::new_typed_literal(format!("POINT({i} {i})"), wkt);
                 (node(&format!("g{i}")), as_wkt.clone(), point.into())
             })
             .chain(std::iter::once((

@@ -84,6 +84,10 @@ class Settings(unittest.TestCase):
         self.assertEqual(flags("off", DOCKER_MEMORY="28g"), ["8G", "16G", None])
         self.assertEqual(flags("on", DOCKER_MEMORY="32g", QLEVER_MEMORY="26G", QLEVER_CACHE_MAX_SIZE="6G"),
                          ["8G", "26G", "6G"])
+        # The cache is a part of -m, so it never gets more: uncapped, in a large container, or where a case sets -m alone.
+        self.assertEqual(flags("on", DOCKER_MEMORY="0"), ["8G", "16G", "16G"])
+        self.assertEqual(flags("on", DOCKER_MEMORY="96g"), ["8G", "16G", "16G"])
+        self.assertEqual(flags("on", DOCKER_MEMORY="32g", QLEVER_MEMORY="4G"), ["8G", "4G", "4G"])
 
     def virtuoso(self, clients=0, **settings):
         box = Box()
@@ -102,6 +106,20 @@ class Settings(unittest.TestCase):
         self.assertEqual(self.virtuoso(DOCKER_MEMORY="8g", VIRTUOSO_NUMBER_OF_BUFFERS="7")["VIRT_PARAMETERS_NUMBEROFBUFFERS"],
                          "7")
 
+    def test_every_query_asks_virtuoso_for_all_its_rows(self):
+        """Its endpoint cuts an answer at 1,048,576 rows and says nothing (sparql_io.sql, 7.2.17) unless a request names more,
+        up to the server's own ceiling. A benchmark's own driver gets the address without a parameter."""
+        box = Box()
+        endpoint = adapters.Virtuoso().serve(self.context(box, DOCKER_MEMORY="8g"), "store", "none")
+        ceiling = box.specs[0].env["VIRT_SPARQL_RESULTSETMAXROWS"]
+        self.assertEqual((endpoint.query, endpoint.update), (f"http://box/sparql?maxrows={ceiling}", "http://box/sparql"))
+        self.assertGreater(int(ceiling), 1 << 21)
+        from suitekit import driver
+        suite = SimpleNamespace(host_command=lambda command, log: commands.append(command) or 0, args=SimpleNamespace(dry_run=True))
+        commands = []
+        driver.Suite.external(suite, self.context(box), SimpleNamespace(external=["drive", "{endpoint}"], queries=None), "virtuoso", endpoint, {"cache": "-"}, 1)
+        self.assertEqual(commands, [["drive", "http://box/sparql"]])
+
     def test_virtuoso_has_a_thread_and_a_kept_connection_for_every_client(self):
         # Its ini reference (https://docs.openlinksw.com/virtuoso/ch-server/): [HTTPServer] ServerThreads requests are
         # served at once, MaxKeepAlives connections kept, [Parameters] ServerThreads near the number of connections,
@@ -119,6 +137,11 @@ class Settings(unittest.TestCase):
         # The track of the defaults stays Virtuoso's own.
         env = self.virtuoso(clients=64, DOCKER_MEMORY="8g", **sweep["tracks"]["defaults"])
         self.assertEqual((env["VIRT_PARAMETERS_SERVERTHREADS"], env.get("VIRT_HTTPSERVER_SERVERTHREADS")), ("10", None))
+
+    def test_jena_has_the_stack_a_long_path_needs(self):
+        box = Box()
+        adapters.Jena().serve(self.context(box, DOCKER_MEMORY="8g", JAVA_HEAP="4g"), "store", "none")
+        self.assertEqual(box.specs[0].env["JVM_ARGS"].split(), ["-Xmx4g", "-Xss1g"])
 
     def load(self, adapter, inputs=("/data/x.nt",), answer=lambda command: 0, **settings):
         box = Box(answer)

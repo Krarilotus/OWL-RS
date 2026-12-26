@@ -47,10 +47,13 @@ pub enum Site {
     PointReads,
     /// Acquisitions of the dictionary's read lock in [`crate::Dictionary::components`].
     DictionaryComponents,
+    /// Rows a column read decodes, and rows its merge of two stacks writes
+    /// (`Snapshot::scan_columns_in`).
+    ColumnRows,
 }
 
 thread_local! {
-    static COUNTS: [Cell<u64>; 10] = const { [const { Cell::new(0) }; 10] };
+    static COUNTS: [Cell<u64>; 11] = const { [const { Cell::new(0) }; 11] };
 }
 
 /// Counts `n` units at `site` on this thread.

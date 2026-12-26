@@ -43,7 +43,7 @@ mod write_program {
                 ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
             )?;
             entered.recv_timeout(Duration::from_secs(10))?;
-            let app = nrese_server::app::build_app(state);
+            let app = crate::support::build_app(state);
             let ready =
                 tokio::time::timeout(Duration::from_secs(2), app.oneshot(get("/readyz"))).await??;
             assert_eq!(ready.status(), StatusCode::OK);
@@ -68,7 +68,7 @@ mod write_program {
         entered.recv_timeout(Duration::from_secs(10))?;
         let revision = state.store().current_revision();
         let pipeline = state.pipeline();
-        let app = nrese_server::app::build_app(state);
+        let app = crate::support::build_app(state);
         let response = app.oneshot(update(
             "INSERT DATA { <http://example.org/x> <http://example.org/p> <http://example.org/y> }",
         )).await?;
@@ -233,7 +233,7 @@ async fn errors_logged(
 
 /// Spec (docs/ops/http-api.md: `/readyz` answers 503 while the server isn't ready): that is
 /// the probe's answer, not a failure of the server, so a load balancer's probes put no error
-/// in the log. Any other 503 is logged as one still, here the extended health's.
+/// in the log.
 #[tokio::test]
 async fn a_probe_of_a_server_not_ready_logs_no_error() -> Result<(), Box<dyn std::error::Error>> {
     let store = StoreService::new(StoreConfig::in_memory())?;
@@ -252,7 +252,7 @@ async fn a_probe_of_a_server_not_ready_logs_no_error() -> Result<(), Box<dyn std
 
     let health = errors_logged(app.clone(), vec![get("/api/v1/health")]).await?;
     assert_eq!(health.1, [unavailable]);
-    assert!(health.0.contains("503"), "the health's: {:?}", health.0);
+    assert_eq!(health.0, "", "the health's");
 
     let probes = errors_logged(app, vec![get("/readyz"), get("/readyz?from=lb")]).await?;
     assert_eq!(probes.1, [unavailable, unavailable]);

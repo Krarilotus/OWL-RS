@@ -51,6 +51,11 @@ const REPORTS: Offers<ReportFormat> = &[
     ),
 ];
 
+/// The media types a report is sent as, for the API's description.
+pub(super) fn report_media() -> impl Iterator<Item = &'static str> {
+    REPORTS.iter().map(|(media, _)| *media)
+}
+
 /// `graph=<IRI>` or `default` (else every graph but the shapes), `shapes-graph=<IRI>`
 /// (stored shapes other than the configured graph), `infer=false` (asserted statements
 /// only).
@@ -106,7 +111,7 @@ pub async fn validate(
             })?;
         request.shapes = ShapesSource::Payload {
             format: shapes_format,
-            base_iri: parse_rdf_base_iri(&headers),
+            base_iri: parse_rdf_base_iri(&headers)?,
             payload: payload.to_vec(),
         };
     }
@@ -143,7 +148,7 @@ pub async fn validate(
             format.media_type(),
             validation
                 .serialize(format)
-                .map_err(|error| ApiError::internal(error.to_string()))?,
+                .map_err(super::rdf4j::store_error)?,
         ),
     };
     let mut response = (StatusCode::OK, body).into_response();

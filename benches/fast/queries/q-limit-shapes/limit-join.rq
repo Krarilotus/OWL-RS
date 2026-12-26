@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?p ?u ?s ?c WHERE { ?p e:author ?u . ?p e:score ?s . ?u e:city ?c } LIMIT 10

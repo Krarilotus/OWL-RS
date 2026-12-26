@@ -1,0 +1,21 @@
+INSERT DATA { <http://example.org/fast/s0> <http://example.org/fast/nick> "new 0" }
+INSERT DATA { <http://example.org/fast/s1> <http://example.org/fast/nick> "new 1" }
+INSERT DATA { <http://example.org/fast/s2> <http://example.org/fast/nick> "new 2" }
+INSERT DATA { <http://example.org/fast/s3> <http://example.org/fast/nick> "new 3" }
+INSERT DATA { <http://example.org/fast/s4> <http://example.org/fast/nick> "new 4" }
+INSERT DATA { <http://example.org/fast/s5> <http://example.org/fast/nick> "new 5" }
+INSERT DATA { <http://example.org/fast/s6> <http://example.org/fast/nick> "new 6" }
+INSERT DATA { <http://example.org/fast/s7> <http://example.org/fast/nick> "new 7" }
+INSERT DATA { <http://example.org/fast/s8> <http://example.org/fast/nick> "new 8" }
+INSERT DATA { <http://example.org/fast/s9> <http://example.org/fast/nick> "new 9" }
+INSERT DATA { <http://example.org/fast/s10> <http://example.org/fast/nick> "new 10" }
+INSERT DATA { <http://example.org/fast/s11> <http://example.org/fast/nick> "new 11" }
+INSERT DATA { <http://example.org/fast/s12> <http://example.org/fast/nick> "new 12" }
+INSERT DATA { <http://example.org/fast/s13> <http://example.org/fast/nick> "new 13" }
+INSERT DATA { <http://example.org/fast/s14> <http://example.org/fast/nick> "new 14" }
+INSERT DATA { <http://example.org/fast/s15> <http://example.org/fast/nick> "new 15" }
+INSERT DATA { <http://example.org/fast/s16> <http://example.org/fast/nick> "new 16" }
+INSERT DATA { <http://example.org/fast/s17> <http://example.org/fast/nick> "new 17" }
+INSERT DATA { <http://example.org/fast/s18> <http://example.org/fast/nick> "new 18" }
+INSERT DATA { <http://example.org/fast/s19> <http://example.org/fast/nick> "new 19" }
+INSERT DATA { <http://example.org/fast/s7> <http://example.org/fast/advisor> <http://example.org/fast/advisorOfNobodyElse> }

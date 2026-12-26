@@ -96,7 +96,7 @@ fn construct_checks_rows_and_wide_templates_even_when_no_triple_is_emitted() {
             query_dataset(&query),
             query_base(&query),
         );
-        let (pattern, form, _, _) = native_pattern(&query, &options, &ctx).unwrap();
+        let (pattern, form, _, _) = native_pattern(&query, &options, &ctx, false).unwrap();
         let solutions = ctx
             .eval_root(&pattern, None)
             .map_err(QueryEvaluationError::from)

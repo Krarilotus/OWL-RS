@@ -38,6 +38,18 @@ pub fn blank_variable(b: &BlankNode) -> Variable {
     variable("blank", b.as_str())
 }
 
+/// The variable a sequence path's inner node is (SPARQL 1.1 §18.2.2.4 joins its steps through
+/// a fresh node): a named variable, apart from the query's. `spelling` is the name the parser
+/// generated for it, clear of the text's names; text output writes it.
+pub fn path_variable(spelling: &str) -> Variable {
+    variable("path", spelling)
+}
+
+/// The name text writes for `v`, if it is a path's inner node ([`path_variable`]).
+pub fn path_spelling(v: &Variable) -> Option<&str> {
+    v.as_str().strip_prefix("path ")
+}
+
 /// Whether `v` is a made variable.
 pub fn is_variable(v: &Variable) -> bool {
     v.as_str().contains(' ')
@@ -75,10 +87,11 @@ const SENT_CONSTANT: &str = "urn:nrese:substituted-blank-node:";
 /// nothing (`unmatchable`). Unchanged, and nothing renamed, when the pattern holds no
 /// made name.
 pub fn printable(pattern: GraphPattern) -> (GraphPattern, Sent) {
-    printable_avoiding(pattern, [])
+    printable_names(pattern, HashSet::new(), true)
 }
 
-/// Also reserves variables outside the pattern, such as CONSTRUCT template variables.
+/// Also reserves variables outside the pattern, such as CONSTRUCT template variables; a
+/// path's inner node stays the variable it is, which text writes by its generated name.
 pub fn printable_avoiding(
     pattern: GraphPattern,
     reserved: impl IntoIterator<Item = Variable>,
@@ -89,6 +102,7 @@ pub fn printable_avoiding(
             .into_iter()
             .map(|v| v.as_str().to_owned())
             .collect(),
+        false,
     )
 }
 
@@ -139,13 +153,19 @@ pub fn printable_with_values(
             }
         }
     }
-    printable_names(pattern, HashSet::new())
+    printable_names(pattern, HashSet::new(), true)
 }
 
-fn printable_names(mut pattern: GraphPattern, mut taken: HashSet<String>) -> (GraphPattern, Sent) {
+/// `blank_paths`: a path's inner node is written as the blank node it was (a pattern sent).
+fn printable_names(
+    mut pattern: GraphPattern,
+    mut taken: HashSet<String>,
+    blank_paths: bool,
+) -> (GraphPattern, Sent) {
     // First what the pattern names, then the renames: a new name is clear of every one.
     let mut made: HashSet<Variable> = HashSet::new();
     let mut constants = false;
+    let mut paths = false;
     walk_mut(NodeMut::Pattern(&mut pattern), &mut |slot| match slot {
         SlotMut::Variable(v) if is_variable(v) => {
             made.insert(v.clone());
@@ -154,13 +174,13 @@ fn printable_names(mut pattern: GraphPattern, mut taken: HashSet<String>) -> (Gr
             taken.insert(v.as_str().to_owned());
         }
         SlotMut::Iri(n) => constants |= is_constant(n.as_str()),
-        SlotMut::Blank(_) => {}
+        SlotMut::Blank(t) => paths |= blank_paths && matches!(t, TermPattern::Variable(_)),
     });
     if constants {
         unmatchable(&mut pattern);
     }
     let mut names: HashMap<Variable, Variable> = HashMap::new();
-    if !made.is_empty() || constants {
+    if !made.is_empty() || constants || paths {
         let mut next = 0usize;
         let mut rename = |v: &Variable| -> Variable {
             names
@@ -181,14 +201,20 @@ fn printable_names(mut pattern: GraphPattern, mut taken: HashSet<String>) -> (Gr
                 let sent = rename(v);
                 *v = sent;
             }
-            SlotMut::Blank(t) => {
-                if let TermPattern::BlankNode(b) = t {
+            SlotMut::Blank(t) => match t {
+                TermPattern::BlankNode(b) => {
                     let v = blank_variable(b);
                     if made.contains(&v) {
                         *t = TermPattern::Variable(rename(&v));
                     }
                 }
-            }
+                // A path's inner node, confined to the pattern sent: the blank node it was.
+                TermPattern::Variable(v) if blank_paths => {
+                    let label = path_spelling(v).expect("a path's inner node");
+                    *t = TermPattern::BlankNode(BlankNode::new_unchecked(label));
+                }
+                _ => {}
+            },
             SlotMut::Iri(n) if is_constant(n.as_str()) => {
                 let key = n.as_str().trim_start().replace(' ', "-");
                 *n = NamedNode::new_unchecked(format!("{SENT_CONSTANT}{key}"));
@@ -289,8 +315,8 @@ impl Sent {
     }
 }
 
-/// A place in the algebra that holds a variable, an IRI, or a pattern's blank node (the
-/// whole term, to write a variable there).
+/// A place in the algebra that holds a variable, an IRI, or a pattern's blank node or path's
+/// inner node (the whole term, to write another there).
 enum SlotMut<'a> {
     Variable(&'a mut Variable),
     Iri(&'a mut NamedNode),
@@ -380,7 +406,8 @@ fn triple_mut(t: &mut TriplePattern, f: &mut impl FnMut(SlotMut<'_>)) {
 }
 
 fn term_mut(t: &mut TermPattern, f: &mut impl FnMut(SlotMut<'_>)) {
-    if matches!(t, TermPattern::BlankNode(_)) {
+    let path = matches!(t, TermPattern::Variable(v) if path_spelling(v).is_some());
+    if path || matches!(t, TermPattern::BlankNode(_)) {
         return f(SlotMut::Blank(t));
     }
     match t {

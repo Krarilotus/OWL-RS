@@ -183,8 +183,8 @@ fn parse(
                     )));
                 }
                 let solution = solution.map_err(unparsed)?;
-                answer.charge(row_bytes(variables.iter().map(|v| solution.get(v))))?;
-                rows.push(variables.iter().map(|v| solution.get(v).cloned()).collect());
+                answer.charge(row_bytes(solution.values()))?;
+                rows.push(solution.into_values());
             }
             Ok(ServiceResults { variables, rows })
         }
@@ -193,31 +193,32 @@ fn parse(
 
 /// At most what a row of `values` holds once kept: its place in the rows (twice, as they
 /// double when they grow), a slot per value and the values' text.
-fn row_bytes<'t>(values: impl Iterator<Item = Option<&'t Term>>) -> usize {
+fn row_bytes(values: &[Option<Term>]) -> usize {
     2 * size_of::<Vec<Option<Term>>>()
-        + values
-            .map(|value| size_of::<Option<Term>>() + value.map_or(0, text_bytes))
-            .sum::<usize>()
+        + size_of_val(values)
+        + values.iter().flatten().map(text_bytes).sum::<usize>()
 }
 
 /// At most the heap a term holds: its IRI, label or literal parts, its triple's parts.
-fn text_bytes(term: &Term) -> usize {
-    match term {
-        Term::NamedNode(n) => n.as_str().len(),
-        Term::BlankNode(b) => b.as_str().len(),
-        Term::Literal(l) => {
-            l.value().len() + l.language().map_or(0, str::len) + l.datatype().as_str().len()
-        }
-        Term::Triple(t) => {
-            let subject = match &t.subject {
-                NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
-                NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
-            };
-            size_of::<nrese_rdf::Triple>()
-                + subject
-                + t.predicate.as_str().len()
-                + text_bytes(&t.object)
-        }
+fn text_bytes(mut term: &Term) -> usize {
+    let mut bytes = 0;
+    loop {
+        bytes += match term {
+            Term::NamedNode(n) => return bytes + n.as_str().len(),
+            Term::BlankNode(b) => return bytes + b.as_str().len(),
+            Term::Literal(l) => {
+                let language = l.language().map_or(0, str::len);
+                return bytes + l.value().len() + language + l.datatype().as_str().len();
+            }
+            Term::Triple(t) => {
+                term = &t.object;
+                let subject = match &t.subject {
+                    NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+                    NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
+                };
+                size_of::<nrese_rdf::Triple>() + subject + t.predicate.as_str().len()
+            }
+        };
     }
 }
 

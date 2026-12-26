@@ -9,6 +9,7 @@ mod oracle;
 mod rdfxml_tests;
 mod reader_contract_tests;
 mod recovery_inputs;
+mod repair_tests;
 mod split_contract_tests;
 mod support;
 mod table;

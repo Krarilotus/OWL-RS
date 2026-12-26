@@ -41,6 +41,11 @@ fn each_part_that_breaks_the_rules_premise_breaks_it_alone() {
             [false, true, false],
         ),
         (
+            "a description's node that is an individual",
+            Box::new(|o| o.described_individuals.push(1)),
+            [false, true, false],
+        ),
+        (
             "a cardinality spelled otherwise",
             Box::new(|o| o.noncanonical_cardinality = Some(1)),
             [false, false, true],

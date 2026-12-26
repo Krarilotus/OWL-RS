@@ -902,8 +902,7 @@ impl<R: RunReference> IndexVersion<R> {
             let perm = run.permutation(adapted.permutation);
             let (start, end) = perm.range(&adapted.low, &adapted.high);
             let mut kept = Ok(());
-            perm.keys.groups(start, end, position, |value, i, j| {
-                let count = (j - i) as i64 - 2 * perm.tombstones_in(i, j) as i64;
+            perm.signed_groups(start, end, position, |value, count| {
                 if count > above && kept.is_ok() {
                     kept = out.push((value, count));
                 }
@@ -982,8 +981,7 @@ impl<R: RunReference> IndexVersion<R> {
                         out: &mut ChargedVec<(u64, i64), &'b Budget>|
              -> Result<(), BudgetExceeded> {
                 let mut refused = None;
-                perm.keys.groups(start, end, position, |value, i, j| {
-                    let count = (j - i) as i64 - 2 * perm.tombstones_in(i, j) as i64;
+                perm.signed_groups(start, end, position, |value, count| {
                     if let Err(group) = out.push_within((value, count)) {
                         grow_then_push(out, group, &mut refused);
                     }
@@ -1026,16 +1024,14 @@ impl<R: RunReference> IndexVersion<R> {
                 let mut block = slots[at].lock().unwrap_or_else(|p| p.into_inner());
                 let block: &mut [(u64, i64)] = &mut block;
                 let (mut len, mut own, mut refusal) = (0, ChargedVec::new(part.budget()), None);
-                perm.keys
-                    .groups(cuts[at], cuts[at + 1], position, |value, i, j| {
-                        let count = (j - i) as i64 - 2 * perm.tombstones_in(i, j) as i64;
-                        if let Some(slot) = block.get_mut(len) {
-                            *slot = (value, count);
-                            len += 1;
-                        } else if let Err(group) = own.push_within((value, count)) {
-                            overflow_then_push(&mut own, block, group, &mut refusal);
-                        }
-                    });
+                perm.signed_groups(cuts[at], cuts[at + 1], position, |value, count| {
+                    if let Some(slot) = block.get_mut(len) {
+                        *slot = (value, count);
+                        len += 1;
+                    } else if let Err(group) = own.push_within((value, count)) {
+                        overflow_then_push(&mut own, block, group, &mut refusal);
+                    }
+                });
                 if let Some(error) = refusal {
                     return Err(PartStop::Refused(error));
                 }
@@ -1182,9 +1178,11 @@ impl<R: RunReference> IndexVersion<R> {
     /// The scan, a block and a column at a time, of `components` (quad components:
     /// subject 0, predicate 1, object 2, graph 3) among the quads matching `plan`, in the
     /// plan's order: its rows are known before anything is decoded, so a caller charges
-    /// them first ([`ColumnScan::rows`], then [`ColumnScan::decode`]). Answers only for a
-    /// version of at most one run without tombstones (`None` otherwise: then quads must be
-    /// merged and cancelled one by one).
+    /// them first ([`ColumnScan::rows`], then [`ColumnScan::decode`]). Answers only where at
+    /// most one run has entries in the plan's range and none of them is a tombstone (`None`
+    /// otherwise: then quads must be merged and cancelled one by one). By the exact-delta
+    /// invariant that run's entries are then the visible quads: a deletion lies in the range
+    /// beside the insert it cancels, in another run.
     pub(crate) fn column_scan(
         &self,
         plan: &AccessPlan,
@@ -1202,15 +1200,21 @@ impl<R: RunReference> IndexVersion<R> {
         if adapted.exclude_default_graph {
             return None;
         }
-        let run = match &*self.runs {
-            [] => return Some(nothing),
-            [run] => run,
-            _ => return None,
-        };
-        let perm = run.permutation(adapted.permutation);
-        if !perm.tombstones.is_empty() {
-            return None;
+        let mut held = None;
+        for run in self.runs.iter() {
+            let perm = run.permutation(adapted.permutation);
+            let (start, end) = perm.range(&adapted.low, &adapted.high);
+            if start == end {
+                continue;
+            }
+            if held.is_some() || perm.tombstones_in(start, end) > 0 {
+                return None;
+            }
+            held = Some((&perm.keys, start, end));
         }
+        let Some((keys, start, end)) = held else {
+            return Some(nothing);
+        };
         let order = adapted.permutation.order();
         let positions: Vec<usize> = components
             .iter()
@@ -1221,9 +1225,8 @@ impl<R: RunReference> IndexVersion<R> {
                     .expect("every component has a key position")
             })
             .collect();
-        let (start, end) = perm.range(&adapted.low, &adapted.high);
         Some(ColumnScan {
-            keys: Some(&perm.keys),
+            keys: Some(keys),
             start,
             end,
             positions,
@@ -1412,12 +1415,48 @@ impl ColumnScan<'_> {
         self.end - self.start
     }
 
-    /// Appends each component's values to the matching vector of `out`, which grows by
-    /// exactly [`Self::rows`]: the capacity a caller charged for them.
-    pub(crate) fn decode(&self, out: &mut [Vec<u64>]) {
-        if let Some(keys) = self.keys {
-            keys.decode_columns(self.start, self.end, &self.positions, out);
+    /// Only the rows `rows` of these.
+    pub(crate) fn narrow(&mut self, rows: std::ops::Range<usize>) {
+        let row = |row: usize| self.start.saturating_add(row).min(self.end);
+        (self.start, self.end) = (row(rows.start.min(rows.end)), row(rows.end));
+    }
+
+    /// Appends each component's values from row `from` on to the matching column of `out`.
+    /// `stop` is asked before each piece of `POLL_UNITS` rows; stopped, `out` is cut short and
+    /// no answer.
+    pub(crate) fn decode(
+        &self,
+        from: usize,
+        out: &mut [impl keys::Column],
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), PartStop> {
+        let Some(keys) = self.keys else {
+            return Ok(());
+        };
+        let piece = nrese_exec::POLL_UNITS as usize;
+        for start in (self.start + from..self.end).step_by(piece) {
+            if stop() {
+                return Err(PartStop::Cancelled);
+            }
+            let end = self.end.min(start + piece);
+            keys.decode_columns(start, end, &self.positions, out);
+            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+            crate::witness::add(crate::witness::Site::ColumnRows, (end - start) as u64);
         }
+        Ok(())
+    }
+
+    /// [`Self::decode`] of the rows from `from` to the end of their block of the index alone:
+    /// how many there are.
+    pub(crate) fn decode_block(&self, from: usize, out: &mut [Vec<u64>]) -> usize {
+        let start = self.start + from;
+        let end = self.end.min((start / keys::BLOCK + 1) * keys::BLOCK);
+        if let Some(keys) = self.keys {
+            keys.decode_columns(start, end, &self.positions, out);
+        }
+        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+        crate::witness::add(crate::witness::Site::ColumnRows, (end - start) as u64);
+        end - start
     }
 }
 

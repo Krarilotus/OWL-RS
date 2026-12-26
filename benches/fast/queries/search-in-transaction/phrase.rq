@@ -1,0 +1,3 @@
+PREFIX bds: <http://www.bigdata.com/rdf/search#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?d { ?text bds:search "\"w3 w5\"" . ?d rdfs:label ?text }

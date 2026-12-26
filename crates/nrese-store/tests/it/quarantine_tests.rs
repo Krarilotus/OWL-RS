@@ -539,7 +539,7 @@ fn quarantined(
         .list(&QuarantineFilter::default())
         .unwrap();
     assert_eq!(
-        (report.inserted, report.quarantined),
+        (report.inserted, report.quarantined_records),
         (inserted, listed.len() as u64)
     );
     listed.into_iter().map(|item| item.statement).collect()
@@ -842,4 +842,184 @@ fn rdf_xml_broken_inside_a_bad_element_stops_the_load() {
     );
     assert_eq!(store.stats().unwrap().quad_count, 0);
     assert_eq!(store.quarantine().open_count(), 0);
+}
+
+/// The count a load reports is the count it lost: what the corrected file gives more, duplicates
+/// included. An element or statement skipped for one bad term takes its other statements with it.
+/// Where that isn't certain the report says that there may be more, and it is never too high. A
+/// table, a case a line: the file's name, the document around a statement, the statement with `@@`
+/// for what is wrong, the wrong text, the right one, and the count where it isn't certain. Each is
+/// loaded beside a file with one bad statement, since a load's report never says that none was lost.
+#[rustfmt::skip]
+#[test]
+fn a_load_reports_as_many_statements_as_it_lost() {
+    let alone = |s: &str| s.to_owned();
+    let xml = |s: &str| format!(r#"<r:RDF xml:base="urn:x:" xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:"><r:Description r:about="urn:a" e:p="1"/>{s}<e:C r:about="urn:z"/></r:RDF>"#);
+    let turtle = |s: &str| format!("@prefix e: <urn:e:> .\ne:a e:p 1 .\n{s}\ne:z a e:C .\n");
+    let trig = |s: &str| format!("@prefix e: <urn:e:> .\ne:g {{ e:a e:p 1 .\n{s}\ne:z a e:C . }}\n");
+    let json = |s: &str| format!(r#"[{{"@id": "urn:a", "urn:p": 1}}, {s}, {{"@id": "urn:z", "@type": "urn:C"}}]"#);
+    let lines = |s: &str| format!("<urn:a> <urn:p> \"1\" .\n{s}\n<urn:z> <urn:p> \"1\" .\n");
+    let element = |text: &str| format!(r#"<r:Description r:about="urn:s"><e:p r:resource="@@"/><e:q>{text}</e:q><e:r>3</e:r></r:Description>"#);
+    let (whole, long) = (element(&"long ".repeat(12_000)), element(&"long ".repeat(14_000)));
+    // Cut at 64 KiB, right after `1.`, it would read as a whole statement.
+    let cut = format!("<urn:s> <urn:p> {}1.5 ; <urn:q> <@@> .", " ".repeat((64 << 10) - 18));
+    let mut wrong = Vec::new();
+    for (name, document, statement, bad, good, at_least) in [
+        ("a.rdf", &xml as &dyn Fn(&str) -> String, r#"<r:Description r:about="urn:s"><e:p>1</e:p><e:q r:resource="@@"/><e:r>3</e:r><e:t>4</e:t></r:Description>"#, "bad iri", "urn:o", None),
+        ("a.rdf", &xml, r#"<e:C r:about="@@"><e:p>1</e:p><e:q>2</e:q><e:r><e:D r:about="urn:d"/></e:r></e:C>"#, "bad iri", "urn:s", None),
+        ("a.rdf", &xml, r#"<r:Description r:about="@@"/>"#, "bad iri", "urn:s", None),
+        ("a.rdf", &xml, &whole, "bad iri", "urn:o", None),
+        // Counted by its first 64 KiB, which end inside its second statement.
+        ("a.rdf", &xml, &long, "bad iri", "urn:o", Some(1)),
+        // Its base is relative to the file's.
+        ("a.rdf", &alone, r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:" xml:base="sub/"><e:C r:about="@@" e:p="1"/></r:RDF>"#, "bad iri", "s", None),
+        ("a.rdf", &xml, r#"<r:Description r:about="urn:s"><@@:p>1</@@:p><e:q>2</e:q></r:Description>"#, "x", "e", Some(1)),
+        ("a.ttl", &turtle, "e:s e:p 1, 1 ; e:q ( <@@> 3 ) ; e:r [ e:p 3 ] .", "a%&b", "urn:o", None),
+        ("a.ttl", &turtle, r#"e:s e:p 1 ; e:q "x"@@ ."#, "@abcdefghijk", "@en", None),
+        ("a.ttl", &turtle, "e:s e:p 1, 1 ; e:q 2 ; e:r <@@> .", "bad iri", "urn:o", Some(4)),
+        ("a.ttl", &turtle, "e:s e:p 1 ; e:q 2 @@ 3 .", "", ",", Some(1)),
+        ("a.ttl", &turtle, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", Some(1)),
+        ("a.ttl", &turtle, "<urn:s> <urn:p> <urn:a@@ , 2 . # > .", "", ">", Some(1)),
+        ("a.ttl", &turtle, &cut, "bad iri", "urn:o", Some(1)),
+        // A directive holds nothing; without its dot it may have taken a statement with it.
+        ("a.ttl", &turtle, "@prefix f@@ <urn:f:> .", "", ":", Some(0)),
+        ("a.ttl", &alone, "@prefix e: <urn:e:>@@\ne:s e:p 1, 2 .\n", "", " .", Some(0)),
+        ("a.trig", &alone, "@prefix e: <urn:e:>@@\ne:s e:p 1, 2 .\n", "", " .", Some(0)),
+        ("a.trig", &trig, "e:s e:p 1 ; e:r <@@> .", "a%&b", "urn:o", None),
+        ("a.trig", &trig, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", Some(1)),
+        ("a.trig", &trig, "<urn:s> <urn:p> <urn:a@@ , 2 . # > .", "", ">", Some(1)),
+        ("a.trig", &trig, &cut, "bad iri", "urn:o", Some(1)),
+        ("a.trig", &alone, "<urn:g> { <urn:s> <urn:p> 1 ; <urn:q> <@@> }", "bad iri", "urn:o", Some(1)),
+        ("a.jsonld", &json, r#"{"@id": @@, "urn:p": [1, 1], "urn:q": 2}"#, "42", r#""urn:s""#, Some(1)),
+        ("a.jsonld", &json, r#"{"@id": "urn:s", "urn:p": {"@value": "2", "@language": @@}, "urn:q": 1}"#, "42", r#""en""#, Some(1)),
+        ("a.jsonld", &alone, r#"{"@context": {"id": "@id"}, "@graph": [{"@context": {"id": "urn:id"}, "id": null, "@type": @@}]}"#, "42", r#""urn:C""#, Some(1)),
+        ("a.nt", &lines, "<urn:s> <urn:p> <@@> .", "bad iri", "urn:o", None),
+        ("a.nt", &lines, r#"VERSION "1.2"@@"#, " .", "", Some(0)),
+        ("a.nq", &lines, r#"VERSION@@ "1.2""#, ":", "", Some(0)),
+        // Two on one line, as when files are joined without the first one's last line end.
+        ("a.nt", &lines, "<urn:s> <urn:p> <urn:a> .@@<urn:s> <urn:p> <urn:b> .", " ", "\n", Some(1)),
+        ("a.nq", &lines, "<urn:s> <urn:p> <urn:a> .@@<urn:s> <urn:p> <urn:b> .", "", "\n", Some(1)),
+        ("a.nt", &lines, "<urn:s> <urn:p> <urn:a> .@@<urn:s> <urn:p> <urn:b> .", "\u{FEFF}", "\n", Some(1)),
+        ("a.nq", &lines, "<urn:s> <urn:p> <urn:a> .@@<urn:s> <urn:p> <urn:b> .", "\u{A0}", "\n", Some(1)),
+        ("a.nt", &lines, "<urn:s> <urn:p> <@@<urn:s> <urn:p> <urn:b> .", "a b> . ", "urn:a> .\n", Some(1)),
+        // And as when the first one was cut off: in a string, in an IRI, between two terms.
+        ("a.nt", &lines, r#"<urn:s> <urn:p> "ab@@<urn:s> <urn:p> "x" ."#, "", "\" .\n", Some(1)),
+        ("a.nq", &lines, r#"<urn:s> <urn:p> "ab@@<urn:s> <urn:p> "x" ."#, "", "\" .\n", Some(1)),
+        ("a.nt", &lines, "<urn:s> <urn:p> <urn:a@@<urn:s> <urn:p> <urn:b> .", "", "> .\n", Some(1)),
+        ("a.nq", &lines, "<urn:s> <urn:p> <urn:a@@<urn:s> <urn:p> <urn:b> .", "", "> .\n", Some(1)),
+        ("a.nt", &lines, "<urn:s@@<urn:s> <urn:p> <urn:b> .", "", "> <urn:p> <urn:a> .\n", Some(1)),
+        ("a.nt", &lines, "<urn:s> <urn:p> @@<urn:s> <urn:p> <urn:b> .", "", "<urn:a> .\n", Some(1)),
+        ("a.nq", &lines, "<urn:s> <urn:p> @@<urn:s> <urn:p> <urn:b> .", "", "<urn:a> .\n", Some(1)),
+        // A dot in a string and a comment behind the statement start no second one.
+        ("a.nq", &lines, r#"<urn:s> <@@> "a. b" <urn:g> ."#, "bad iri", "urn:p", None),
+        ("a.nt", &lines, "<urn:s> <urn:p> <@@> . # as <urn:a> .", "bad iri", "urn:o", None),
+        // Refused by the unchecked reading, too.
+        ("a.nt", &lines, r#"<urn:s> <urn:p> "@@" ."#, r"\q", "q", Some(1)),
+        ("a.nt", &lines, "<urn:s> <urn:p> @@ .", "42", r#""42""#, Some(1)),
+        // A byte order mark before a statement, and before what holds none. No statement starts so.
+        ("a.nt", &alone, "@@<urn:a> <urn:p> <urn:o> .\n", "\u{FEFF}", "", Some(1)),
+        ("a.nt", &alone, "@@# made by hand\n<urn:a> <urn:p> <urn:o> .\n", "\u{FEFF}", "", Some(0)),
+        ("a.nq", &lines, r#"@@VERSION "1.2""#, "\u{A0}", "", Some(0)),
+        ("a.nq", &lines, r#"VERSION "1.2"@@<urn:s> <urn:p> <urn:a> ."#, " ", "\n", Some(0)),
+    ] {
+        let loaded = |text: &str| {
+            let dir = tempdir().unwrap();
+            let file = dir.path().join(name);
+            fs::write(&file, document(&statement.replace("@@", text))).unwrap();
+            let beside = dir.path().join("beside.nt");
+            fs::write(&beside, "<urn:s> <urn:p> <bad iri> .\n").unwrap();
+            let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+            load(&store, &[&file, &beside], GraphTarget::DefaultGraph)
+        };
+        let (report, corrected) = (loaded(bad), loaded(good));
+        assert_eq!((report.quarantined_records, corrected.quarantined_records), (2, 1), "{name} {statement:.120}");
+        let (lost, count) = (corrected.parsed - report.parsed, report.quarantined - 1);
+        let right = count == at_least.unwrap_or(lost) && count <= lost;
+        if !right || report.quarantined_at_least != at_least.is_some() {
+            wrong.push(format!("{name} {statement:.120}: {count} for {lost}, at least: {}", report.quarantined_at_least));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What a load reports as lost doesn't depend on how much of a statement's text it keeps
+/// (`store.quarantine_text_bytes`): the first is about the load, the second about the record. A load
+/// with a record reports one at least, also where the record counts as none.
+#[test]
+fn the_count_of_what_was_lost_is_the_same_however_much_text_is_kept() {
+    let dir = tempdir().unwrap();
+    // Refused past the first MiB of the line, so there may be more than the one.
+    let long = format!("<urn:s> <urn:p> \"{}\" <bad iri> .", "x".repeat(1 << 20));
+    let mut wrong = Vec::new();
+    let ttl = "<urn:s> <urn:p> 1, 1 ; <urn:q> <a%&b> .";
+    // The file's name, its text, the records, and the count with whether there may be more.
+    type Case<'t> = (&'t str, &'t [u8], u64, (u64, bool));
+    let rdf = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><r:Description r:about="bad iri"/></r:RDF>"#;
+    let cases: [Case<'_>; 12] = [
+        ("a.nt", b"<urn:s> <urn:p> <bad iri> .", 1, (1, false)),
+        ("a.nt", b"<urn:s> <urn:p> \"\xFF\" .", 1, (1, false)),
+        (
+            "a.nt",
+            b"<urn:s> <urn:p> _:a . <urn:s> <urn:p> _:b .",
+            1,
+            (1, true),
+        ),
+        (
+            "a.nq",
+            b"<urn:s> <urn:p> _:a . _:a <urn:p> \"\xFF\" .",
+            1,
+            (1, true),
+        ),
+        // One statement, broken into two lines.
+        ("a.nt", b"<urn:s> <urn:p> \"a\nb\" .", 2, (1, true)),
+        ("a.nq", b"VERSION \"1.2\" .", 1, (1, true)),
+        ("a.nt", b"not rdf", 1, (1, true)),
+        (
+            "a.nt",
+            b"not rdf\n<urn:s> <urn:p> <bad iri> .",
+            2,
+            (1, true),
+        ),
+        ("a.rdf", rdf.as_bytes(), 1, (1, true)),
+        ("a.nq", long.as_bytes(), 1, (1, true)),
+        ("a.ttl", ttl.as_bytes(), 1, (3, false)),
+        ("a.jsonld", b"[{\"@id\": 42, \"urn:p\": 1}]", 1, (1, true)),
+    ];
+    for (name, text, records, lost) in cases {
+        let file = dir.path().join(name);
+        fs::write(&file, [text, b"\n"].concat()).unwrap();
+        let text = String::from_utf8_lossy(text);
+        for kept in [0, 8, 1 << 20, 4 << 20] {
+            let store = StoreService::new(StoreConfig {
+                quarantine_text_bytes: kept,
+                ..StoreConfig::in_memory()
+            })
+            .unwrap();
+            let report = load(&store, &[&file], GraphTarget::DefaultGraph);
+            let got = (report.quarantined, report.quarantined_at_least);
+            if got != lost || report.quarantined_records != records {
+                wrong.push(format!("{text:.60}, {kept} bytes kept: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Counting what was lost changes nothing of what is loaded: a node without an `@id` after a
+/// skipped element keeps its own name, and isn't taken for the next file's.
+#[test]
+fn a_skipped_element_leaves_the_names_of_later_nodes() {
+    let dir = tempdir().unwrap();
+    let files = [
+        ("a.jsonld", r#"[{"@id": 42, "urn:q": 0}, {"urn:p": 1}]"#),
+        ("b.jsonld", r#"[{"urn:other": 2}, {"urn:p": 1}]"#),
+    ]
+    .map(|(name, document)| {
+        let file = dir.path().join(name);
+        fs::write(&file, document).unwrap();
+        file
+    });
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let report = load(&store, &[&files[0], &files[1]], GraphTarget::DefaultGraph);
+    assert_eq!((report.parsed, report.inserted), (3, 3));
 }

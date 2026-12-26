@@ -1,0 +1,1 @@
+opt-outs	+1	Adjacency::new builds its index without a stop for the module's own tests, and for `reversed`, which only a test calls: a few hundred edges at most; the two builds a query makes, over all of a step's edges, call `until` with the query's stop

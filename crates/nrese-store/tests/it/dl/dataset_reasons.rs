@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     CancellationToken, MutationPipeline, ReadScope, SparqlQueryRequest, StatementOp,
     StatementsRequest, StoreService,
@@ -74,8 +74,11 @@ fn a_read_leaving_out_the_default_graph_is_told_so_with_the_bounds_and_without()
     let dl = store();
     let store = dl.store();
     let reader = ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}g1"), format!("{EX}g2")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}g1"), format!("{EX}g2")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -204,7 +207,7 @@ fn a_mixed_read_by_a_variable_graph_keeps_the_omission_reason() {
 const PUN: &str = ":Dog a owl:Class , :Species ; owl:sameAs :Canis . :rex a :Dog , :Animal .";
 
 /// The mark's reason for [`PUN`]'s name.
-const PUNNED: &str = "is a class or property name and an individual equal to another";
+const PUNNED: &str = "is a class, datatype or property name and an individual equal to another";
 
 /// [`store`] with [`PUN`].
 fn marked() -> MutationPipeline {

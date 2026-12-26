@@ -1154,7 +1154,10 @@ fn keeps_known_evidence_when_another_value_read_is_unavailable() {
         ),
     ] {
         let snapshot = dataset([[DATA_PROPERTIES, extra[0], extra[1], facts].join("\n")]);
-        let literal = Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype.iri()));
+        let literal = Literal::new_typed_literal(
+            lexical,
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked(datatype.iri())).unwrap(),
+        );
         let term = snapshot.lookup(literal.as_ref().into()).unwrap().raw();
         let evidence = ValueWithMissingRead {
             term,
@@ -1455,8 +1458,10 @@ fn opaque_value_helper_keys_are_stable_across_dictionary_orders() {
             contradiction,
         ]),
     ];
-    let value =
-        Literal::new_typed_literal("v", NamedNode::new_unchecked("http://example.com/opaque"));
+    let value = Literal::new_typed_literal(
+        "v",
+        nrese_rdf::Datatype::new(NamedNode::new_unchecked("http://example.com/opaque")).unwrap(),
+    );
     assert_ne!(
         snapshots[0].lookup(value.as_ref().into()),
         snapshots[1].lookup(value.as_ref().into())
@@ -1520,8 +1525,7 @@ fn a_certificate_names_its_assertion_range_and_exact_value_reads() {
             .unwrap()
             .raw()
     };
-    let value =
-        Literal::new_typed_literal(decimal, NamedNode::new_unchecked(Datatype::Decimal.iri()));
+    let value = Literal::new_typed_literal(decimal, nrese_rdf::vocab::xsd::DECIMAL);
     let value = snapshot.lookup(value.as_ref().into()).unwrap().raw();
     let assessment = assess_snapshot(&snapshot);
     let cert = assessment.clash().unwrap();
@@ -1544,7 +1548,10 @@ fn a_certificate_names_its_assertion_range_and_exact_value_reads() {
     let assessment = assess_snapshot(&snapshot);
     let cert = assessment.clash().unwrap();
     let values = [("1.0", Datatype::Decimal), ("01", Datatype::Integer)].map(|(text, datatype)| {
-        let literal = Literal::new_typed_literal(text, NamedNode::new_unchecked(datatype.iri()));
+        let literal = Literal::new_typed_literal(
+            text,
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked(datatype.iri())).unwrap(),
+        );
         snapshot.lookup(literal.as_ref().into()).unwrap().raw()
     });
     assert!(cert.value_reads().contains(&ValueRead::Identity(
@@ -1576,10 +1583,7 @@ fn value_gaps_name_both_literals_whose_identity_was_unavailable() {
     )
     .unwrap();
     let expected = times.map(|text| {
-        let literal = Literal::new_typed_literal(
-            text,
-            NamedNode::new_unchecked(Datatype::DateTimeStamp.iri()),
-        );
+        let literal = Literal::new_typed_literal(text, nrese_rdf::vocab::xsd::DATE_TIME_STAMP);
         (
             snapshot.lookup(literal.as_ref().into()).unwrap().raw(),
             [Cause::Unsupported].into(),
@@ -1611,8 +1615,7 @@ fn a_certificate_keeps_exact_value_reads_beside_a_gap() {
         )
         .unwrap();
         assert_eq!(result.verdict(), Verdict::Inconsistent, "{extra}");
-        let exact =
-            Literal::new_typed_literal("1", NamedNode::new_unchecked(Datatype::Integer.iri()));
+        let exact = Literal::new_typed_literal("1", nrese_rdf::vocab::xsd::INTEGER);
         let term = snapshot.lookup(exact.as_ref().into()).unwrap().raw();
         assert!(
             result
@@ -1679,4 +1682,25 @@ fn a_language_tagged_value_keeps_its_builtin_datatype() {
         result.omissions
     );
     assert!(result.omissions.causes.contains(&Cause::GlobalRestriction));
+}
+
+/// Spec: a ruleset is OWL 2 QL by its base, all that stands before the first `+custom:`, and has
+/// rules of the user's own where one follows.
+#[test]
+fn a_ruleset_is_ql_by_its_base() {
+    for (ruleset, ql) in [
+        ("owl2-ql", Some(false)),
+        ("owl2-ql+custom:x", Some(true)),
+        ("owl2-ql+custom:", Some(true)),
+        ("owl2-ql+custom:a+custom:b", Some(true)),
+        ("owl2-qlx", None),
+        ("owl2-qlx+custom:x", None),
+        ("owl2-ql+customx", None),
+        ("owl2-rl+custom:owl2-ql", None),
+        ("custom:owl2-ql", None),
+        ("+custom:owl2-ql", None),
+        ("", None),
+    ] {
+        assert_eq!(QlAssessment::ruleset(ruleset), ql, "{ruleset:?}");
+    }
 }

@@ -17,8 +17,9 @@ use nrese_rdf::{
 use nrese_rdf_io::{QuadParser, RdfFormat, RdfParser, RdfSerializer};
 use url::Url;
 
-use crate::error::{StoreError, StoreResult};
+use crate::error::{Output, StoreError, StoreResult};
 use crate::query::GraphResultFormat;
+use crate::repairs::Repairs;
 
 impl GraphResultFormat {
     pub(crate) fn rdf_format(self) -> RdfFormat {
@@ -104,10 +105,11 @@ pub(crate) fn each_graph_quad_once(
     payload: impl Read,
     graph: GraphName,
     blank_nodes: BlankNodes,
+    (repairs, file): (&Repairs, &str),
     each: impl FnMut(QuadRef<'_>) -> StoreResult<()>,
 ) -> StoreResult<()> {
-    let quads = parser(format.rdf_format(), base_iri, blank_nodes)?
-        .without_named_graphs()
+    let parser = parser(format.rdf_format(), base_iri, blank_nodes)?;
+    let quads = (repairs.of(parser, false, file).without_named_graphs())
         .with_default_graph(graph)
         .for_reader(payload);
     each_of(quads, each)
@@ -158,6 +160,20 @@ pub(crate) fn each_payload_quad(
 ) -> StoreResult<()> {
     let quads = parser(format, base_iri, blank_nodes)?.for_slice(payload);
     each_of(quads, each)
+}
+
+/// [`each_payload_quad`] of a backup, with fresh blank nodes, repaired.
+pub(crate) fn each_backup_quad(
+    format: RdfFormat,
+    payload: &[u8],
+    repairs: &Repairs,
+    each: impl FnMut(QuadRef<'_>) -> StoreResult<()>,
+) -> StoreResult<()> {
+    let parser = parser(format, None, BlankNodes::Fresh)?;
+    each_of(
+        repairs.of(parser, true, "the backup").for_slice(payload),
+        each,
+    )
 }
 
 /// The quads of a request payload that must be kept (a repository's configuration, read in
@@ -260,9 +276,10 @@ pub(crate) fn serialize_triples(
 ) -> StoreResult<Vec<u8>> {
     let mut writer = RdfSerializer::from_format(format.rdf_format()).for_writer(Vec::new());
     for triple in triples {
-        writer.serialize_triple(&triple)?;
+        let written = writer.serialize_triple(&triple);
+        written.map_err(StoreError::of_writer)?;
     }
-    Ok(writer.finish()?)
+    writer.finish().map_err(StoreError::of_writer)
 }
 
 /// The quads of `patterns` in `view` under `model`, written to `out` in `format` as they
@@ -278,24 +295,24 @@ pub(crate) fn write_quads<W: std::io::Write>(
     cancel: &nrese_sparql::CancellationToken,
     out: W,
 ) -> StoreResult<(u64, W)> {
-    let mut writer = RdfSerializer::from_format(format).for_writer(out);
+    let mut writer = RdfSerializer::from_format(format).for_writer(Output(out));
     let mut written = 0;
     for pattern in patterns {
         for quad in crate::view::decoded_quads(view, model, pattern) {
             cancel.check()?;
             let quad = quad?;
-            match graphs {
-                true => writer.serialize_quad(&quad)?,
-                false => writer.serialize_triple(&Triple::new(
-                    quad.subject,
-                    quad.predicate,
-                    quad.object,
-                ))?,
-            }
+            let result = match graphs {
+                true => writer.serialize_quad(&quad),
+                false => {
+                    writer.serialize_triple(&Triple::new(quad.subject, quad.predicate, quad.object))
+                }
+            };
+            result.map_err(StoreError::of_writer)?;
             written += 1;
         }
     }
-    Ok((written, writer.finish()?))
+    let Output(out) = writer.finish().map_err(StoreError::of_writer)?;
+    Ok((written, out))
 }
 
 pub(crate) fn file_base_iri(path: &Path) -> StoreResult<String> {

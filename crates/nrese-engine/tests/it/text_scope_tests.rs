@@ -24,7 +24,8 @@ pub(crate) fn label(subject: &str, text: &str, graph: Option<&str>) -> Quad {
     let literal = match text.starts_with('[') {
         true => Literal::new_typed_literal(
             text,
-            NamedNode::new_unchecked(nrese_engine::vector::DATATYPE),
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked(nrese_engine::vector::DATATYPE))
+                .unwrap(),
         ),
         false => Literal::new_simple_literal(text),
     };

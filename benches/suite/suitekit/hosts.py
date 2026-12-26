@@ -274,9 +274,14 @@ def jobs_dir() -> Path:
     return folder / "jobs" if folder else Path.home() / "owlrs" / "private" / "bench-jobs"
 
 
+def git_inputs(job: dict) -> int:
+    """A job's git inputs: the fleet stages one, its checkout."""
+    return sum("git" in item.get("source", {}) for item in job.get("inputs", []))
+
+
 def write_job(path: Path, text: str, checkout: str | Path, jobs: Iterable[dict]) -> Path:
     for job in jobs:
-        if sum("git" in item.get("source", {}) for item in job.get("inputs", [])) > 1:
+        if git_inputs(job) > 1:
             raise ValueError(f"{job['id']}: fleet stages only the checkout Git input")
     path = private_output(path, checkout)
     path.parent.mkdir(parents=True, exist_ok=True)

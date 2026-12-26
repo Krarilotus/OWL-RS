@@ -1,0 +1,1 @@
+large-file-lines	+39	The merge of two stacks' columns stands beside the read that asks for it and decodes what it merges, its only caller (engine/snapshot.rs). Taking a block of rows at a time is longer than taking a value, and saves a fifth of the instructions of a query that reads both stacks whole.

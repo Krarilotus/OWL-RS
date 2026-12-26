@@ -192,11 +192,13 @@ fn test(graph: &Graph, subject: &str) -> Option<Test> {
 }
 
 /// A `Debug` rendering with generated names (`__agg0`, `___b3`, …) replaced by their
-/// order of first appearance.
+/// order of first appearance; a variable that is a path's inner node (`path __b3`) is its
+/// generated name, as text writes it.
 fn normalised(debug: &str) -> String {
     let mut names: HashMap<String, usize> = HashMap::new();
     let mut out = String::with_capacity(debug.len());
-    let mut rest = debug;
+    let debug = debug.replace("Variable { name: \"path __", "Variable { name: \"__");
+    let mut rest = debug.as_str();
     while let Some(i) = rest.find("\"__") {
         out.push_str(&rest[..=i]);
         let after = &rest[i + 1..];
@@ -231,6 +233,16 @@ fn expected_failures() -> HashSet<String> {
         .filter(|l| !l.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// Spec: the round trip reads a path's inner node by its generated name only in a variable's
+/// slot; a literal spelled like one stays that literal, apart from one spelled like the name.
+#[test]
+fn a_literal_spelled_like_a_path_node_stays_itself() {
+    let debug = |text: &str| format!("{:?}", SparqlParser::new().parse_query(text).unwrap());
+    let spelled = debug("SELECT * WHERE { ?s <urn:p> \"path __b0\" }");
+    let named = debug("SELECT * WHERE { ?s <urn:p> \"__b0\" }");
+    assert_ne!(normalised(&spelled), normalised(&named));
 }
 
 #[test]

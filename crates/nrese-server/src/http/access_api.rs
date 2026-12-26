@@ -180,7 +180,7 @@ struct Overview {
 }
 
 #[utoipa::path(get, path = "/api/v1/access", tag = "access",
-    responses((status = 200, description = "The whole state", body = Overview), (status = 403, description = "The requester may not make this change", body = crate::http::openapi::Problem)))]
+    responses((status = 200, description = "The whole state", body = Overview), (status = 403, description = "Administrators only", body = crate::http::openapi::Problem)))]
 /// The whole state (administrators): settings, roles, users, workspaces.
 pub async fn overview(
     authenticated: crate::auth::Authenticated,
@@ -271,6 +271,7 @@ struct SettingsBody {
     inferred: Option<Inferred>,
     users_create_workspaces: Option<bool>,
     #[serde(default)]
+    #[schema(required = true, min_length = 1)]
     reason: String,
 }
 
@@ -317,6 +318,7 @@ struct RoleBody {
     #[serde(default)]
     service: bool,
     #[serde(default)]
+    #[schema(required = true, min_length = 1)]
     reason: String,
 }
 
@@ -368,6 +370,7 @@ struct UserBody {
     /// A local login's password; empty removes it. Users set their own.
     password: Option<String>,
     #[serde(default)]
+    #[schema(required = true, min_length = 1)]
     reason: String,
 }
 
@@ -422,6 +425,7 @@ struct WorkspaceBody {
     /// Graphs it takes in besides its prefix (administrators only).
     graphs: Option<Vec<String>>,
     #[serde(default)]
+    #[schema(required = true, min_length = 1)]
     reason: String,
 }
 
@@ -473,12 +477,13 @@ pub async fn workspace_delete(
 struct MemberBody {
     level: Level,
     #[serde(default)]
+    #[schema(required = true, min_length = 1)]
     reason: String,
 }
 
 #[utoipa::path(put, path = "/api/v1/access/workspaces/{name}/members/{user}", tag = "access",
     params(("name" = String, Path), ("user" = String, Path)), request_body = MemberBody,
-    responses((status = 200, description = "Applied; its history record", body = nrese_store::access::ChangeRecord), (status = 400, description = "Invalid, or no reason", body = crate::http::openapi::Problem), (status = 403, description = "The requester may not make this change", body = crate::http::openapi::Problem), (status = 409, description = "The workspace would have no owner", body = crate::http::openapi::Problem)))]
+    responses((status = 200, description = "Applied; its history record", body = nrese_store::access::ChangeRecord), (status = 400, description = "Invalid, or no reason", body = crate::http::openapi::Problem), (status = 403, description = "The requester may not make this change", body = crate::http::openapi::Problem), (status = 404, description = "No such workspace", body = crate::http::openapi::Problem), (status = 409, description = "The workspace would have no owner", body = crate::http::openapi::Problem)))]
 /// Makes `user` a member of workspace `name` at a level (its owners).
 pub async fn member_put(
     authenticated: crate::auth::Authenticated,
@@ -497,7 +502,7 @@ pub async fn member_put(
 
 #[utoipa::path(delete, path = "/api/v1/access/workspaces/{name}/members/{user}", tag = "access",
     params(("name" = String, Path), ("user" = String, Path), ("reason" = String, Query, description = "Why (required)")),
-    responses((status = 200, description = "Applied; its history record", body = nrese_store::access::ChangeRecord), (status = 400, description = "Invalid, or no reason", body = crate::http::openapi::Problem), (status = 403, description = "The requester may not make this change", body = crate::http::openapi::Problem), (status = 409, description = "The workspace would have no owner", body = crate::http::openapi::Problem)))]
+    responses((status = 200, description = "Applied; its history record", body = nrese_store::access::ChangeRecord), (status = 400, description = "Invalid, or no reason", body = crate::http::openapi::Problem), (status = 403, description = "The requester may not make this change", body = crate::http::openapi::Problem), (status = 404, description = "No such workspace", body = crate::http::openapi::Problem), (status = 409, description = "The workspace would have no owner", body = crate::http::openapi::Problem)))]
 /// Removes `user` from workspace `name` (its owners).
 pub async fn member_delete(
     authenticated: crate::auth::Authenticated,
@@ -516,7 +521,7 @@ pub async fn member_delete(
 
 #[utoipa::path(get, path = "/api/v1/access/history", tag = "access",
     params(("limit" = Option<usize>, Query, description = "How many (100)")),
-    responses((status = 200, description = "The changes, the latest first", body = Vec<nrese_store::access::ChangeRecord>), (status = 403, description = "The requester may not make this change", body = crate::http::openapi::Problem)))]
+    responses((status = 200, description = "The changes, the latest first", body = Vec<nrese_store::access::ChangeRecord>), (status = 400, description = "`limit` isn't a number", body = crate::http::openapi::Problem), (status = 403, description = "Administrators only", body = crate::http::openapi::Problem)))]
 /// The latest changes (`limit`, 100 by default), the latest first (administrators).
 pub async fn history(
     authenticated: crate::auth::Authenticated,
@@ -543,7 +548,7 @@ pub async fn history(
     Ok(Json(records).into_response())
 }
 
-#[utoipa::path(post, path = "/api/v1/access/import", tag = "access", params(("reason" = String, Query, description = "Why (required)")),
+#[utoipa::path(post, path = "/api/v1/access/import", operation_id = "access_import", tag = "access", params(("reason" = String, Query, description = "Why (required)")),
     request_body(content = String, content_type = "application/toml", description = "A policy file"),
     responses((status = 200, description = "Applied; its history record", body = nrese_store::access::ChangeRecord), (status = 400, description = "Invalid, or no reason", body = crate::http::openapi::Problem), (status = 403, description = "The requester may not make this change", body = crate::http::openapi::Problem)))]
 /// Replaces the role rules and fallbacks with the policy file in the body (TOML) and
@@ -563,7 +568,7 @@ pub async fn import(
 }
 
 #[utoipa::path(get, path = "/api/v1/access/export", tag = "access",
-    responses((status = 200, description = "The policy file", content_type = "application/toml", body = String), (status = 403, description = "The requester may not make this change", body = crate::http::openapi::Problem)))]
+    responses((status = 200, description = "The policy file", content_type = "application/toml", body = String), (status = 403, description = "Administrators only", body = crate::http::openapi::Problem)))]
 /// The role rules and fallbacks as a policy file (TOML; administrators).
 pub async fn export(
     authenticated: crate::auth::Authenticated,
@@ -596,9 +601,10 @@ struct Session {
     expires_in_seconds: u64,
 }
 
-#[utoipa::path(post, path = "/api/v1/access/login", tag = "access", request_body = LoginBody,
-    responses((status = 200, description = "A session", body = Session), (status = 401, description = "Wrong user name or password", body = crate::http::openapi::Problem),
-        (status = 429, description = "Too many failed logins", body = crate::http::openapi::Problem)))]
+#[utoipa::path(post, path = "/api/v1/access/login", tag = "access", security(()), request_body = LoginBody,
+    responses((status = 200, description = "A session", body = Session), (status = 400, description = "Not such JSON", body = crate::http::openapi::Problem), (status = 401, description = "Wrong user name or password", body = crate::http::openapi::Problem, headers(("WWW-Authenticate"))),
+        (status = 404, description = "Local logins are off", body = crate::http::openapi::Problem), (status = 429, description = "Too many failed logins", body = crate::http::openapi::Problem),
+        (status = 503, description = "Too many logins at once", body = crate::http::openapi::Problem, headers(("Retry-After")))))]
 /// Logs a local user in: a session token for the following requests. 401 for a wrong
 /// user name or password, 429 after too many; 404 with local logins off.
 pub async fn login(
@@ -636,8 +642,9 @@ pub async fn login(
     }
 }
 
-#[utoipa::path(post, path = "/api/v1/access/logout", tag = "access",
-    responses((status = 204, description = "Ended"), (status = 404, description = "No such session", body = crate::http::openapi::Problem)))]
+#[utoipa::path(post, path = "/api/v1/access/logout", tag = "access", security(()),
+    responses((status = 204, description = "Ended"), (status = 401, description = "No session token sent", body = crate::http::openapi::Problem, headers(("WWW-Authenticate"))),
+        (status = 404, description = "A token the server doesn't know", body = crate::http::openapi::Problem)))]
 /// Ends the session whose token the request carries.
 pub async fn logout(
     State(state): State<AppState>,
@@ -673,7 +680,7 @@ pub async fn saved_queries(
 #[utoipa::path(get, path = "/api/v1/saved-queries/{space}/{name}", tag = "queries",
     params(("space" = String, Path, description = "A personal space (`~alice`) or a workspace"), ("name" = String, Path)),
     responses((status = 200, description = "The saved query", body = nrese_store::access::SavedQuery),
-        (status = 404, description = "None the requester may read", body = crate::http::openapi::Problem)))]
+        (status = 404, description = crate::http::openapi::NO_SAVED_QUERY, body = crate::http::openapi::Problem)))]
 /// One saved query.
 pub async fn saved_query(
     authenticated: crate::auth::Authenticated,
@@ -690,7 +697,7 @@ pub async fn saved_query(
     responses((status = 200, description = "Saved", body = nrese_store::access::SavedQuery),
         (status = 400, description = "Not a SPARQL query or update, or a bad name", body = crate::http::openapi::Problem),
         (status = 403, description = "Not an editor or owner of the space", body = crate::http::openapi::Problem),
-        (status = 404, description = "No such space", body = crate::http::openapi::Problem)))]
+        (status = 404, description = "No such space or repository", body = crate::http::openapi::Problem)))]
 /// Saves a query (or update) under `name` in `space` (its editors and owners), replacing
 /// one of that name. It is checked to parse first; a prefix it doesn't declare means what
 /// its repository's namespaces (the default repository's without one) bind it to.
@@ -725,7 +732,7 @@ pub async fn saved_query_put(
     params(("space" = String, Path), ("name" = String, Path)),
     responses((status = 204, description = "Removed"),
         (status = 403, description = "Not an editor or owner of the space", body = crate::http::openapi::Problem),
-        (status = 404, description = "None the requester may read", body = crate::http::openapi::Problem)))]
+        (status = 404, description = crate::http::openapi::NO_SAVED_QUERY, body = crate::http::openapi::Problem)))]
 /// Removes a saved query (the space's editors and owners).
 pub async fn saved_query_delete(
     authenticated: crate::auth::Authenticated,

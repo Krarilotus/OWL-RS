@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?of { e:new19999 e:memberOf ?of }

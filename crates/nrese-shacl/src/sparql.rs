@@ -321,18 +321,7 @@ impl Template {
     pub(crate) fn fill<'t>(&self, value: &impl Fn(&str) -> Option<&'t Term>) -> Literal {
         let mut text = String::with_capacity(self.filled_len(value));
         let _ = self.write(value, &mut text);
-        let literal = &self.literal;
-        match (literal.language(), literal.direction()) {
-            (Some(language), Some(direction)) => {
-                Literal::new_directional_language_tagged_literal_unchecked(
-                    text, language, direction,
-                )
-            }
-            (Some(language), None) => {
-                Literal::new_language_tagged_literal_unchecked(text, language)
-            }
-            (None, _) => Literal::new_typed_literal(text, literal.datatype().into_owned()),
-        }
+        self.literal.with_value(text)
     }
 }
 
@@ -368,7 +357,7 @@ impl From<QueryEvaluationError> for Problem {
             QueryEvaluationError::Cancelled
             | QueryEvaluationError::MemoryLimit(_)
             | QueryEvaluationError::TermTooDeep(_)
-            | QueryEvaluationError::RegexTooLarge => Self::Stopped(error),
+            | QueryEvaluationError::Pattern(_) => Self::Stopped(error),
             other => Self::Failed(other.to_string()),
         }
     }

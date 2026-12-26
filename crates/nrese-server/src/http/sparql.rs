@@ -319,6 +319,8 @@ pub(crate) fn map_query_error(policy: &PolicyConfig, error: StoreError) -> ApiEr
         error if error.is_term_too_deep() => {
             ApiError::bad_request(format!("{error} (rdf.max_triple_term_depth)"))
         }
+        // No syntax error, so a problem document under every profile.
+        error @ StoreError::Unwritable(_) => ApiError::bad_request(error.to_string()),
         error if error.is_request_error() => {
             policy.bad_request_for_sparql_parse_error(error.to_string())
         }

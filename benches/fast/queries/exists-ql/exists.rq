@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT * WHERE { ?s e:in e:all OPTIONAL { ?s e:v ?g } FILTER EXISTS { ?m e:p ?g } }

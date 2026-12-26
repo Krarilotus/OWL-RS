@@ -3,6 +3,7 @@
 
 mod access_tests;
 mod big_integer_tests;
+mod bnode_label_tests;
 mod calendar_tests;
 mod date_time_range_tests;
 mod depth_tests;
@@ -36,6 +37,7 @@ mod result_cache_tests;
 mod set_join_key_explain_tests;
 mod set_join_key_tests;
 mod set_join_key_witness_tests;
+mod stored_language_datatype_tests;
 mod support;
 mod text_search_scope_tests;
 mod text_search_tests;

@@ -19,7 +19,10 @@ const EX: &str = "http://example.com/";
 /// A writer who reads and writes only `ex:g`.
 fn restricted() -> Requester {
     let access = Arc::new(nrese_sparql::GraphAccess {
-        graphs: vec![format!("{EX}g")],
+        patterns: nrese_sparql::GraphPatterns {
+            graphs: vec![format!("{EX}g")],
+            ..nrese_sparql::GraphPatterns::default()
+        },
         ..nrese_sparql::GraphAccess::default()
     });
     Requester {

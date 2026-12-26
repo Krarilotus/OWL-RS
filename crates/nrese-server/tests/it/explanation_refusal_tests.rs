@@ -2,13 +2,12 @@ use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
 use nrese_reasoner::{ReasonerConfig, ReasoningMode};
-use nrese_server::build_app;
 use nrese_store::{StoreConfig, StoreService};
 use serde_json::Value;
 use tower::util::ServiceExt;
 
 use crate::access_control_tests::{policy_of, token};
-use crate::support::test_state_with_store_config;
+use crate::support::{build_app, test_state_with_store_config};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type Response = (StatusCode, HeaderMap, Bytes);

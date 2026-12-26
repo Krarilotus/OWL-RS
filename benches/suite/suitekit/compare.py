@@ -49,9 +49,9 @@ import statistics
 from pathlib import Path
 
 from . import hosts
-from .answers import TimingVerdicts, timed as answer_timed
+from .answers import INTEGER_TYPE, TimingVerdicts, timed as answer_timed
 from .cases import WHOLE_RUN, as_declared
-from .schema import read
+from .schema import one_view, read
 from .summary import Item, Pair, estimate, summarise
 
 SECTIONS = ("Missing", "Answers and completeness", "Time", "Memory, by kind", "Disk")
@@ -991,6 +991,9 @@ def compare_pairs(base: dict[tuple, Pair], new: dict[tuple, Pair], threshold: fl
                             + " and ".join(untimed))
                     totals["not comparable"] += 1
                     continue
+                if typed := [run for run, a in answer.items() if a == INTEGER_TYPE]:
+                    out.add("Answers and completeness", f"- {title}: {name}{label}: timed, with integers of another integer "
+                            f"type in the {' and '.join(typed)} run (answers.json)")
                 sb, sn = ib.estimate(), inn.estimate()
                 if not (sb and sn):
                     totals["not comparable"] += 1
@@ -1017,7 +1020,7 @@ def compare_pairs(base: dict[tuple, Pair], new: dict[tuple, Pair], threshold: fl
     for k in sorted(set(recorded[0]) & set(recorded[1])):
         before, after = recorded[0][k], recorded[1][k]
         if before != after:
-            worse = before == "ok" and after != "ok"
+            worse = before in ("ok", INTEGER_TYPE) and after not in ("ok", INTEGER_TYPE)
             out.add("Answers and completeness", f"- {k[4]} {k[0]} {k[1]} {k[3]}: answer verdict {before} -> {after}"
                     + ("  WORSE" if worse else ""), worse)
     return totals
@@ -1041,6 +1044,8 @@ def main(argv: list[str]) -> int:
                                args.allow_host_change)
     systems = set(args.systems.split(",")) if args.systems else None
     base_files, new_files = files(args.base), files(args.new)
+    if one_view(base_files + new_files) != "plain client":
+        raise SystemExit("prompt.csv: that view is judged within its own run (versus.py), never between two")
     refused = host_check(manifest_identities(base_files), manifest_identities(new_files), args.allow_host_change)
     # The input rule of compare_reports() (input_difference()), over the /data files the runs read:
     # another release of a dataset is no evidence of a code change.
@@ -1050,6 +1055,8 @@ def main(argv: list[str]) -> int:
             print(f"## Inputs\n\n- {why}\n\nREFUSED: the runs didn't read the same input: no time or memory "
                   "verdict would be evidence of a code change")
             return 2
+    if any(not (path.parent / "answers.json").exists() for path in base_files + new_files):
+        print("answers: checked by counts only where a run has no answers.json")
     base = collect(base_files, systems, args.include_restricted)
     new = collect(new_files, systems, args.include_restricted)
     print(f"# {args.new} against {args.base}\n")

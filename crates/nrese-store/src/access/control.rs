@@ -15,12 +15,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 
-use nrese_rdf::{Literal, NamedNode, Quad, Term};
+use nrese_rdf::vocab::xsd;
+use nrese_rdf::{DatatypeRef, Literal, NamedNode, Quad, Term};
 
 use super::login::{LoginLimits, Logins, hash_password};
 use super::rdf::{self, iri, term};
 use super::{AccessError, AccessState, AccessView, Change, Principal};
-use crate::{SparqlUpdateRequest, StatementPattern, SystemStore};
+use crate::{SparqlUpdateRequest, StatementPattern, StoreError, SystemStore};
 
 /// The graph of the access state in the system store.
 pub const STATE_GRAPH: &str = "urn:nrese:system:access";
@@ -28,8 +29,6 @@ pub const STATE_GRAPH: &str = "urn:nrese:system:access";
 /// SYN-64): never prune or compact it without keeping that fact for every name.
 pub const HISTORY_GRAPH: &str = "urn:nrese:system:history";
 const CHANGE: &str = "urn:nrese:change:";
-const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
-const XSD_DATE_TIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 
 /// One change of the state, as its history keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -296,9 +295,7 @@ impl AccessControl {
             update.push_str(&format!("DELETE DATA {{\n{}\n}} ;\n", data(&removed)));
         }
         update.push_str(&format!("INSERT DATA {{\n{}\n}}", data(&inserts)));
-        self.store
-            .update_ungated(&SparqlUpdateRequest::new(update))
-            .map_err(|error| AccessError::Store(error.to_string()))?;
+        let later = self.write(update)?;
         // Committed: the names it leaves with a local login join those that had one.
         for (name, user) in &after.users {
             if user.password_hash.is_some() {
@@ -310,7 +307,18 @@ impl AccessControl {
         if let Some(user) = ends_sessions {
             self.logins.close_all(&user);
         }
-        Ok(record)
+        later.map(|()| record)
+    }
+
+    /// Commits `update`. After an error it isn't in what the store serves, so nothing changes
+    /// here either. `Ok`: it is, the caller serves it too, and answers with what a later step
+    /// of the write met.
+    pub(super) fn write(&self, update: String) -> Result<Result<(), AccessError>, AccessError> {
+        match self.store.update_ungated(&SparqlUpdateRequest::new(update)) {
+            Ok(_) => Ok(Ok(())),
+            Err(error @ StoreError::Installed { .. }) => Ok(Err(error.into())),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The change by `by` that creates or changes user `name`, setting `password` if given
@@ -570,8 +578,8 @@ pub(super) fn record_quads(record: &ChangeRecord) -> Vec<Quad> {
     let graph = nrese_rdf::GraphName::NamedNode(iri(HISTORY_GRAPH));
     let subject: NamedNode = iri(&format!("{CHANGE}{}", record.number));
     let literal = |value: &str| -> Term { Literal::new_simple_literal(value).into() };
-    let typed = |value: &str, datatype: &str| -> Term {
-        Literal::new_typed_literal(value, iri(datatype)).into()
+    let typed = |value: &str, datatype: DatatypeRef<'_>| -> Term {
+        Literal::new_typed_literal(value, datatype).into()
     };
     let mut quads = vec![Quad::new(
         subject.clone(),
@@ -580,9 +588,9 @@ pub(super) fn record_quads(record: &ChangeRecord) -> Vec<Quad> {
         graph.clone(),
     )];
     for (local, object) in [
-        ("number", typed(&record.number.to_string(), XSD_INTEGER)),
+        ("number", typed(&record.number.to_string(), xsd::INTEGER)),
         ("author", literal(&record.author)),
-        ("time", typed(&record.time, XSD_DATE_TIME)),
+        ("time", typed(&record.time, xsd::DATE_TIME)),
         ("reason", literal(&record.reason)),
         ("summary", literal(&record.summary)),
         ("added", literal(&record.added.join("\n"))),

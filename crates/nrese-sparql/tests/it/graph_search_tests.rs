@@ -13,7 +13,7 @@ use std::sync::Arc;
 use nrese_engine::vector::{DATATYPE, lexical};
 use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
-use nrese_sparql::{GraphAccess, QueryOptions, QueryResults, evaluate_query};
+use nrese_sparql::{GraphAccess, GraphPatterns, QueryOptions, QueryResults, evaluate_query};
 use nrese_sparql_syntax::SparqlParser;
 
 const EX: &str = "http://example.com/";
@@ -47,8 +47,10 @@ fn engine() -> Engine {
     }
     // One vector per named graph, for the vector search's row.
     for (item, values, graph) in [("v1", [1.0, 0.0], "g1"), ("v2", [0.0, 1.0], "g2")] {
-        let vector =
-            Literal::new_typed_literal(lexical(&values), NamedNode::new_unchecked(DATATYPE));
+        let vector = Literal::new_typed_literal(
+            lexical(&values),
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap(),
+        );
         tx.insert(Quad::new(ex(item), ex("embedding"), vector, ex(graph)).as_ref());
     }
     tx.commit().unwrap();
@@ -157,8 +159,11 @@ fn a_search_under_graph_variable_is_evaluated_per_named_graph() {
     );
     let reader_of_g1 = QueryOptions {
         access: Some(Arc::new(GraphAccess {
-            default_graph: true,
-            graphs: vec![format!("{EX}g1")],
+            patterns: GraphPatterns {
+                default_graph: true,
+                graphs: vec![format!("{EX}g1")],
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
         ..QueryOptions::default()

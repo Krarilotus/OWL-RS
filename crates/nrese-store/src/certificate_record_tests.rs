@@ -47,14 +47,19 @@ fn load_with_mode(store: &StoreService, data: &str, replace: bool) -> crate::Sto
         .map(|_| ())
 }
 
+fn try_update(
+    pipeline: &MutationPipeline,
+    update: &str,
+) -> Result<crate::MutationCommitReport, crate::MutationError> {
+    pipeline.apply(
+        MutationCommand::Update(SparqlUpdateRequest::new(format!("{EX} {update}"))),
+        &Requester::all(),
+        &MutationTicket::new(),
+    )
+}
+
 fn update(pipeline: &MutationPipeline, update: &str) {
-    pipeline
-        .apply(
-            MutationCommand::Update(SparqlUpdateRequest::new(format!("{EX} {update}"))),
-            &Requester::all(),
-            &MutationTicket::new(),
-        )
-        .expect("setup: update committed");
+    try_update(pipeline, update).expect("setup: update committed");
 }
 
 pub(in crate::service) fn quarantined(
@@ -265,8 +270,18 @@ fn entailment_reports_an_inconsistent_premise_on_a_bare_held_open() {
 
 fn fail_revalidation(pipeline: &MutationPipeline) {
     hooks::BEFORE_REVALIDATION.set(Some(Box::new(|| UNREAD.set((true, false)))));
-    update(pipeline, INSERT);
+    let committed = try_update(pipeline, INSERT);
     let (_, tried) = UNREAD.replace((false, false));
+    assert!(
+        matches!(
+            committed,
+            Err(crate::MutationError::Store {
+                source: StoreError::Installed { .. },
+                ..
+            })
+        ),
+        "setup: committed, and told of the failed revalidation: {committed:?}"
+    );
     assert!(
         tried,
         "setup: revalidation attempted to read unavailable memory"

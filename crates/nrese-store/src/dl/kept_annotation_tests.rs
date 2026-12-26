@@ -54,7 +54,10 @@ fn pipeline(store: &Arc<StoreService>, mode: ReasoningMode) -> crate::MutationPi
 /// A reader of the default graph, told the inferred statements its graphs derive.
 fn reader_by_support() -> Arc<nrese_sparql::GraphAccess> {
     Arc::new(nrese_sparql::GraphAccess {
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..nrese_sparql::GraphAccess::default()
@@ -146,7 +149,8 @@ fn after_a_publications_first_read_its_reads_probe_no_asserted_statement() {
 /// either order of the two reads tells each what deciding anew tells.
 #[test]
 fn a_reader_by_support_and_a_reader_of_every_graph_are_each_told_their_own_mark() {
-    let pun = "<urn:test:Dog> is a class or property name and an individual equal to another";
+    let pun =
+        "<urn:test:Dog> is a class, datatype or property name and an individual equal to another";
     let mut wrong = Vec::new();
     for first in ["by support", "every graph"] {
         let (store, full, support) = w1("");
@@ -474,4 +478,40 @@ fn a_kept_decision_is_told_as_deciding_anew_tells_after_each_event() {
         wrong.is_empty() && unmet.is_empty() && !refused.contains(&"a commit adds the axiom"),
         "wrong: {wrong:#?}\nunmet: {unmet:#?}\nthe reader by support refused after: {refused:?}"
     );
+}
+
+/// Spec: an answer kept with a version is one read to its end. What a snapshot with a read
+/// budget works out, which the budget may have cut off, is told to that snapshot alone,
+/// whichever asks first; it takes no kept answer either.
+#[test]
+fn a_snapshot_with_a_read_budget_neither_leaves_nor_takes_a_kept_answer() {
+    for budgeted_first in [true, false] {
+        let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+        commit(
+            &pipeline(&store, ReasoningMode::Owl2Rl),
+            "INSERT DATA { :rex a :Dog }",
+        );
+        let version = store.engine().snapshot();
+        let budget = Arc::new(nrese_exec::Budget::unlimited());
+        let budgeted = version.reading_within(budget).expect("room for its state");
+        let ask = |snapshot: &Snapshot, answer: &'static str| {
+            of_the_version(
+                snapshot,
+                None,
+                |b| &b.key_without_property,
+                |_| Some(answer.to_owned()),
+            )
+        };
+        if budgeted_first {
+            assert_eq!(ask(&budgeted, "cut off").as_deref(), Some("cut off"));
+        }
+        assert_eq!(ask(&version, "whole").as_deref(), Some("whole"));
+        assert_eq!(ask(&budgeted, "its own").as_deref(), Some("its own"));
+        let kept = ask(&version, "asked again");
+        assert_eq!(
+            kept.as_deref(),
+            Some("whole"),
+            "the version's answer is kept"
+        );
+    }
 }

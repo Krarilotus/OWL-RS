@@ -2,11 +2,11 @@ use super::{REPO, STATEMENTS, app, begin, commit, query, send, update, upload};
 use axum::Router;
 use axum::http::{Method, StatusCode};
 use nrese_reasoner::ReasonerConfig;
-use nrese_server::{build_app, policy::PolicyConfig};
+use nrese_server::policy::PolicyConfig;
 use nrese_store::{SearchScope, StoreConfig};
 use serde_json::{Value, json};
 
-use crate::support::test_state_with_store_config;
+use crate::support::{build_app, test_state_with_store_config};
 
 const NATIVE_REPO: &str = "/api/v1/repositories/nrese";
 const ORIGINAL_NAMESPACE: &str = "http://example.com/a/";

@@ -3,10 +3,10 @@
 
 use std::io::BufRead;
 
-use nrese_rdf::vocab::{rdf, xsd};
+use nrese_rdf::vocab::xsd;
 use nrese_rdf::{
-    BaseDirection, BlankNode, Literal, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef, Term,
-    TermRef, Triple, Variable,
+    BaseDirection, BlankNode, Datatype, Literal, MAX_TRIPLE_TERM_DEPTH, NamedNode,
+    NamedOrBlankNode, NamedOrBlankNodeRef, Term, TermRef, Triple, Variable,
 };
 
 use crate::error::{QueryResultsParseError, QueryResultsSyntaxError, TextPosition};
@@ -210,7 +210,7 @@ pub(crate) fn parse_row(
         } else {
             let mut cursor = Cursor { text: field, at: 0 };
             let term = cursor
-                .term(0)
+                .term()
                 .map_err(|message| error(line_number, format!("{message} in {field:?}")))?;
             cursor.skip_space();
             if cursor.at != field.len() {
@@ -240,9 +240,6 @@ fn error(line: u64, message: impl Into<String>) -> QueryResultsSyntaxError {
     QueryResultsSyntaxError::located(message, at..at)
 }
 
-/// How deep triple terms may nest: deeper input is an error, not a stack overflow.
-const MAX_NESTING: usize = 64;
-
 struct Cursor<'a> {
     text: &'a str,
     at: usize,
@@ -260,27 +257,71 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn term(&mut self, depth: usize) -> Result<Term, String> {
+    fn term(&mut self) -> Result<Term, String> {
         self.skip_space();
         let rest = self.rest();
-        if rest.starts_with("<<(") {
-            if depth >= MAX_NESTING {
-                return Err("triple terms nested too deeply".to_owned());
-            }
+        match rest.starts_with("<<(") {
+            true => self.triple(),
+            false => self.leaf(rest),
+        }
+    }
+
+    /// The triple term that starts here. Its object may be one again, as deep as a store may
+    /// hold: the parts around it are kept in a vector, so the stack is the same at any depth.
+    fn triple(&mut self) -> Result<Term, String> {
+        let mut around: Vec<(NamedOrBlankNode, NamedNode)> = Vec::new();
+        loop {
             self.at += 3;
-            let subject = NamedOrBlankNode::try_from(self.term(depth + 1)?)
+            let subject = NamedOrBlankNode::try_from(self.part()?)
                 .map_err(|e| format!("a triple term's subject: {e}"))?;
-            let Term::NamedNode(predicate) = self.term(depth + 1)? else {
+            let Term::NamedNode(predicate) = self.part()? else {
                 return Err("a triple term's predicate must be an IRI".to_owned());
             };
-            let object = self.term(depth + 1)?;
             self.skip_space();
-            if !self.rest().starts_with(")>>") {
-                return Err("expected ')>>'".to_owned());
+            let rest = self.rest();
+            if rest.starts_with("<<(") {
+                around.push((subject, predicate));
+                if around.len() >= MAX_TRIPLE_TERM_DEPTH {
+                    return Err("triple terms nested too deeply".to_owned());
+                }
+                continue;
             }
-            self.at += 3;
-            return Ok(Triple::new(subject, predicate, object).into());
+            let object = self.leaf(rest)?;
+            let mut term = self.close(subject, predicate, object)?;
+            while let Some((subject, predicate)) = around.pop() {
+                term = self.close(subject, predicate, term)?;
+            }
+            return Ok(term);
         }
+    }
+
+    /// The triple term of these parts, at its end.
+    fn close(
+        &mut self,
+        subject: NamedOrBlankNode,
+        predicate: NamedNode,
+        object: Term,
+    ) -> Result<Term, String> {
+        self.skip_space();
+        if !self.rest().starts_with(")>>") {
+            return Err("expected ')>>'".to_owned());
+        }
+        self.at += 3;
+        Ok(Triple::new(subject, predicate, object).into())
+    }
+
+    /// The next term, a subject or a predicate.
+    fn part(&mut self) -> Result<Term, String> {
+        self.skip_space();
+        let rest = self.rest();
+        match rest.starts_with("<<(") {
+            true => Err("a triple term can only be a triple's object".to_owned()),
+            false => self.leaf(rest),
+        }
+    }
+
+    /// The term `rest` starts with, which holds no other.
+    fn leaf(&mut self, rest: &'a str) -> Result<Term, String> {
         match rest.as_bytes().first() {
             Some(b'<') => Ok(self.iri()?.into()),
             Some(b'_') => {
@@ -373,10 +414,8 @@ impl<'a> Cursor<'a> {
         }
         if rest.starts_with("^^<") {
             self.at += 2;
-            let datatype = self.iri()?;
-            if datatype == rdf::LANG_STRING || datatype == rdf::DIR_LANG_STRING {
-                return Err("a language-string datatype without a language tag".to_owned());
-            }
+            let datatype = Datatype::new(self.iri()?)
+                .map_err(|_| "a language-string datatype without a language tag")?;
             return Ok(Literal::new_typed_literal(value, datatype).into());
         }
         Ok(Literal::new_simple_literal(value).into())
@@ -386,34 +425,37 @@ impl<'a> Cursor<'a> {
 /// `\uXXXX`, `\UXXXXXXXX`, and in strings also `\t \b \n \r \f \" \' \\`.
 fn unescape(text: &str, string: bool) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        let escaped = chars.next().ok_or("an escape at the end")?;
-        match escaped {
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let escaped = rest[1..].chars().next().ok_or("an escape at the end")?;
+        let character = match escaped {
             'u' | 'U' => {
-                let digits: String = chars
-                    .by_ref()
-                    .take(if escaped == 'u' { 4 } else { 8 })
-                    .collect();
-                let escape = format!("\\{escaped}{digits}");
-                let code = nrese_rdf::escape::unicode_escape(escape.as_bytes(), 0)
-                    .ok_or_else(|| format!("an invalid escape {escape}"))?;
+                let length = if escaped == 'u' { 6 } else { 10 };
+                let code = nrese_rdf::escape::unicode_escape(rest.as_bytes(), 0);
+                let code = code.ok_or_else(|| {
+                    let escape: String = rest.chars().take(length).collect();
+                    format!("an invalid escape {escape}")
+                })?;
                 out.push(code);
+                rest = &rest[length..];
+                continue;
             }
-            't' if string => out.push('\t'),
-            'b' if string => out.push('\u{8}'),
-            'n' if string => out.push('\n'),
-            'r' if string => out.push('\r'),
-            'f' if string => out.push('\u{c}'),
-            '"' | '\'' | '\\' if string => out.push(escaped),
+            't' if string => '\t',
+            'b' if string => '\u{8}',
+            'n' if string => '\n',
+            'r' if string => '\r',
+            'f' if string => '\u{c}',
+            '"' | '\'' | '\\' if string => escaped,
             other => return Err(format!("an invalid escape \\{other}")),
-        }
+        };
+        out.push(character);
+        rest = &rest[2..];
     }
-    Ok(out)
+    out.push_str(rest);
+    // A copy: an escape is longer than what it stands for, so there is more room than text.
+    Ok(out.as_str().to_owned())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -481,7 +523,11 @@ mod tests {
             Literal::new_typed_literal("1.0E3", xsd::DOUBLE).into(),
             Literal::new_typed_literal("true", xsd::BOOLEAN).into(),
             Literal::new_typed_literal("01", xsd::BOOLEAN).into(),
-            Literal::new_typed_literal("x", NamedNode::new_unchecked("http://e/dt")).into(),
+            Literal::new_typed_literal(
+                "x",
+                nrese_rdf::Datatype::new(NamedNode::new_unchecked("http://e/dt")).unwrap(),
+            )
+            .into(),
             Triple::new(
                 BlankNode::new_unchecked("b"),
                 s.clone(),
@@ -491,6 +537,24 @@ mod tests {
         ] {
             round_trip(term);
         }
+    }
+
+    /// What stands before, between and after escapes is text as it is, a character of several
+    /// bytes too.
+    #[test]
+    fn the_text_around_escapes_stays() {
+        for (written, text) in [
+            (r"a\u0062c\U00000064e", "abcde"),
+            (r"\u0061b\tc", "ab\tc"),
+            (r"é\u00e9é\\é\U0001F600é", "ééé\\é😀é"),
+        ] {
+            let literal: Term = Literal::new_simple_literal(text).into();
+            let read = parse_row(&format!("\"{written}\""), 1, 1).unwrap();
+            assert_eq!(read, [Some(literal)], "{written}");
+        }
+        let iri: Term = NamedNode::new_unchecked("http://e/abcde").into();
+        let read = parse_row(r"<http://e/a\u0062c\U00000064e>", 1, 1).unwrap();
+        assert_eq!(read, [Some(iri)]);
     }
 
     #[test]

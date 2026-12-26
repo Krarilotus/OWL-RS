@@ -729,7 +729,7 @@ impl QlRewriting {
     ) -> Arc<Tbox> {
         let snapshot = state.snapshot();
         let keep = |graph: u64| {
-            access.is_none_or(|access| access.allows_id(snapshot, TermId::from_raw(graph)))
+            access.is_none_or(|access| access.patterns.allows_id(snapshot, TermId::from_raw(graph)))
         };
         // Each expression of the core the changes touch, with whether a fresh read finds it
         // present after them, `None` where only a scan says; a change to any other node is
@@ -954,7 +954,7 @@ fn fresh_members(
     #[cfg(test)]
     building();
     let keep = |graph: u64| {
-        access.is_none_or(|access| access.allows_id(snapshot, TermId::from_raw(graph)))
+        access.is_none_or(|access| access.patterns.allows_id(snapshot, TermId::from_raw(graph)))
     };
     let expressions = expressions_of(snapshot, core);
     #[cfg(any(test, all(feature = "witness", debug_assertions)))]
@@ -1008,7 +1008,7 @@ fn has_equality(snapshot: &Snapshot, access: Option<&GraphAccess>) -> bool {
                     graph: GraphSelector::Any,
                 },
             )
-            .any(|quad| access.is_none_or(|a| a.allows_id(snapshot, quad.graph)))
+            .any(|quad| access.is_none_or(|a| a.patterns.allows_id(snapshot, quad.graph)))
     })
 }
 
@@ -1130,7 +1130,7 @@ fn read_core(snapshot: &Snapshot, access: Option<&GraphAccess>) -> Vec<nrese_owl
         out.extend(
             snapshot
                 .quads_for_pattern_in(ReadModel::Asserted, &pattern)
-                .filter(|q| access.is_none_or(|a| a.allows_id(snapshot, q.graph)))
+                .filter(|q| access.is_none_or(|a| a.patterns.allows_id(snapshot, q.graph)))
                 .map(|q| nrese_owl::Statement {
                     triple: [q.subject.raw(), q.predicate.raw(), q.object.raw()],
                     graph: q.graph.raw(),

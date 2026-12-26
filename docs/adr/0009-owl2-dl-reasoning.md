@@ -100,7 +100,7 @@ own and each measured against the systems above:
      2. the ORE 2015 corpus at the level the literature reports for established reasoners (1,751 classifications, 1,881 consistency checks; Lam et al. 2023);
      3. the best published result on that corpus (1,862 of 1,920 classifications) as the final bar.
    - **Query answering:** instance queries on LUBM and UOBM against PAGOdA; OWL2Bench DL.
-   - **The full corpus** runs on the Draco cluster.
+   - **The full corpus** runs on the SLURM cluster.
    - **Testing the engine:** grammar-based SROIQ(D) fuzzing, with metamorphic tests.
    - Other systems' numbers are published only where their licences allow.
 

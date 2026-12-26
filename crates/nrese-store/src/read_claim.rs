@@ -174,7 +174,8 @@ impl Claim {
 pub(crate) enum Evidence<'a> {
     Query {
         prepared: &'a PreparedQuery,
-        route: Option<Completeness>,
+        /// Its route's status, worked out only where the read's own rests on it.
+        route: &'a dyn Fn() -> Option<Completeness>,
         rewritten: bool,
         cache: Option<&'a mut Vec<u8>>,
     },
@@ -260,7 +261,7 @@ impl StoreService {
                 rewritten,
                 cache,
             } => {
-                let mut status = self.compose_query_status(prepared, at, route);
+                let mut status = self.compose_query_status(prepared, at, route, rewritten);
                 if !restricted && let (Some(ql), Some(status)) = (ql, status.as_mut()) {
                     ql.mark(basis, status, prepared.reads());
                 }
@@ -288,7 +289,7 @@ impl StoreService {
                 cache,
             } => {
                 let status = self
-                    .compose_query_status(prepared, at, Some(route))
+                    .compose_query_status(prepared, at, || Some(route), false)
                     .unwrap_or_else(Completeness::not_certified);
                 if let Some((mode, cache)) = cache {
                     *cache = dl_context(mode, &status);

@@ -15,7 +15,7 @@ use nrese_rdf::{GraphName, NamedNode, Quad, Term};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_reasoner::rulesets::Ruleset;
 use nrese_shacl::{Selection, ValidationReport, validate, validate_changes};
-use nrese_sparql::{GraphAccess, Resources};
+use nrese_sparql::{GraphAccess, GraphPatterns, Resources};
 
 use crate::ontology_generator::{SchemaIn, random_dataset, rng};
 use crate::{ReadContext, ReadScope, StatementPattern, StoreConfig, StoreService};
@@ -141,8 +141,11 @@ fn a_restricted_reader_reads_the_closure_of_its_own_graphs_in_either_order() {
     let mut next = rng(0x0dde_7ead_2026_1222);
     let hidden = GraphName::NamedNode(iri("g2"));
     let reader = ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: vec![iri("g1").into_string()],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![iri("g1").into_string()],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()

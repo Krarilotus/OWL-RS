@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?u ?p ?title WHERE { ?u e:city e:c5 OPTIONAL { ?p e:author ?u OPTIONAL { ?p e:title ?title } } }

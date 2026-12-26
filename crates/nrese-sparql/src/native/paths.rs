@@ -1318,7 +1318,7 @@ impl PathEvaluator<'_> {
                 // The edges' charge stays while the adjacency made of them lives (declared
                 // before it: dropped after it).
                 let (edges, _held) = self.edges(step).into_parts();
-                let adjacency = Adjacency::new(edges);
+                let adjacency = Adjacency::until(edges, &self.cancelled()).unwrap_or_default();
                 let starts = starts
                     .iter()
                     .copied()
@@ -1353,7 +1353,7 @@ impl PathEvaluator<'_> {
                 }
                 // The edges' charge stays while the adjacency made of them lives.
                 let (backwards, _held) = backwards.into_parts();
-                let adjacency = Adjacency::new(backwards);
+                let adjacency = Adjacency::until(backwards, &self.cancelled()).unwrap_or_default();
                 let ends = ends
                     .iter()
                     .copied()

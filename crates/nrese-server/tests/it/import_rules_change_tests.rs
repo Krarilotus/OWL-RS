@@ -163,7 +163,7 @@ async fn rules_change_during_import_load_serves_new_rules_after_both_end() {
         ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
     )
     .expect("server state");
-    let app = nrese_server::build_app(state);
+    let app = crate::support::build_app(state);
 
     // Load the tiny schema file first so LoadProgress::parsed() reports > 0 as
     // soon as the import enters the bulk file while still holding the writer slot.

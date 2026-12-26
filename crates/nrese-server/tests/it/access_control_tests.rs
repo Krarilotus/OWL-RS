@@ -1074,7 +1074,7 @@ default_graph = "read"
 "#;
     let rdfs = ReasonerConfig::for_mode(ReasoningMode::Rdfs);
     let state = test_state_with_store_config(Default::default(), policy_of(READER)?, rdfs)?;
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
     let owl2_rl = nrese_reasoner::rulesets::Ruleset::Owl2Rl;
     state.store().use_reasoning_rules(Some(owl2_rl.into()));
     let query = Some("application/sparql-query");
@@ -1141,7 +1141,7 @@ default_graph = "read"
     let editor = &["editor"];
     let rdfs = ReasonerConfig::for_mode(ReasoningMode::Rdfs);
     let state = test_state_with_store_config(Default::default(), policy_of(EDITOR)?, rdfs)?;
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
     let owl2_rl = nrese_reasoner::rulesets::Ruleset::Owl2Rl;
     state.store().use_reasoning_rules(Some(owl2_rl.into()));
     let begin = Request::builder()

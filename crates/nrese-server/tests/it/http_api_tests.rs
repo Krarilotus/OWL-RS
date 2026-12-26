@@ -129,7 +129,7 @@ async fn ql_version_endpoint_matches_the_reasoning_marker() -> Result<(), Box<dy
         ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
     )?;
     let marker = state.store().reasoning_state().expect("reasoning marker");
-    let response = nrese_server::build_app(state)
+    let response = crate::support::build_app(state)
         .oneshot(Request::builder().uri("/version").body(Body::empty())?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);

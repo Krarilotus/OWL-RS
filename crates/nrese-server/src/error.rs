@@ -168,6 +168,18 @@ impl ApiError {
     pub fn internal(message: impl Into<String>) -> Self {
         Self::Internal(message.into())
     }
+
+    /// This error of the repository, its status as it is, with `note` (a sentence after a
+    /// space, or nothing) after its text.
+    pub(crate) fn noted(mut self, note: &str) -> Self {
+        use ApiError::{Busy, Internal, NotFound, ServiceUnavailable};
+        if let Internal(told) | NotFound(told) | ServiceUnavailable(told) | Busy(told) = &mut self
+            && !note.is_empty()
+        {
+            *told = format!("{told}.{note}");
+        }
+        self
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -178,11 +190,6 @@ impl IntoResponse for ApiError {
 
 impl ApiError {
     pub(crate) fn render(self, publications: Option<PublicationEffect>) -> Response {
-        // Server faults are logged once, here; the request span carries the request id,
-        // which the response returns in `x-request-id` and the problem in `request_id`.
-        if let Self::Internal(detail) = &self {
-            tracing::error!(%detail, "request failed on the server side");
-        }
         if let Self::Rejected {
             kind,
             detail,
@@ -300,6 +307,8 @@ impl ApiError {
         } else {
             kind(status)
         };
+        let fault = (status == StatusCode::INTERNAL_SERVER_ERROR)
+            .then(|| Fault(logged(&detail).to_owned()));
         let mut response = problem(
             status,
             &ProblemJson {
@@ -320,6 +329,9 @@ impl ApiError {
                 header::WWW_AUTHENTICATE,
                 HeaderValue::from_static(challenge),
             );
+        }
+        if let Some(fault) = fault {
+            response.extensions_mut().insert(fault);
         }
         if rights_changed {
             let retry = HeaderValue::from_static("1");
@@ -374,6 +386,15 @@ fn incomplete_answer(answer: &nrese_store::IncompleteAnswer) -> Response {
         crate::http::claim_header(completeness),
     );
     response
+}
+
+/// The cause of the 500 that carries it, for the log (`http::problems`).
+#[derive(Debug, Clone)]
+pub(crate) struct Fault(pub(crate) String);
+
+/// As much of a fault's `cause` as is logged: it can quote a request or the data.
+pub(crate) fn logged(cause: &str) -> &str {
+    &cause[..cause.floor_char_boundary(1024)]
 }
 
 /// Marks an error status whose body must stay as written: the plain-text profile for

@@ -45,7 +45,7 @@ fn large_spaces_are_searched_through_a_graph() {
         let radius = 1.0 + ring as f32 * 0.01;
         let literal = Literal::new_typed_literal(
             lexical(&[radius * angle.cos(), radius * angle.sin(), (i % 7) as f32]),
-            NamedNode::new_unchecked(DATATYPE),
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap(),
         );
         tx.insert(QuadRef::new(
             NamedNode::new_unchecked(format!("http://example.com/item/{i}")).as_ref(),

@@ -1,0 +1,1 @@
+large-file-lines	+3	native/aggregate.rs holds the one pass over a grouping, and the list of the columns it reads is made there

@@ -633,12 +633,13 @@ class Qlever(Adapter):
         simultaneous = ctx.setting("QLEVER_SIMULTANEOUS_QUERIES", "8")
         # The memory of queries and cache together (`-m`, MEMORY_FOR_QUERIES of a Qleverfile) and, with the cache on,
         # the cache's part of it (`-c`, CACHE_MAX_SIZE; both as `qlever-server --help` has them): QLEVER_MEMORY and
-        # QLEVER_CACHE_MAX_SIZE, else three quarters (at most 16 GB) and one quarter (at most 30 GB) of the container's.
+        # QLEVER_CACHE_MAX_SIZE, else three quarters (at most 16 GB) and one quarter (at most all of `-m`) of the container's.
+        memory = ctx.setting("QLEVER_MEMORY", ctx.within(3 / 4, 16))
         if ctx.cache != "off":
-            cache = ["-c", ctx.setting("QLEVER_CACHE_MAX_SIZE", ctx.within(2 / 8, 30))]
+            cache = ["-c", ctx.setting("QLEVER_CACHE_MAX_SIZE") or min(ctx.within(2 / 8, 30), memory, key=ns._bytes)]
         spec = Spec(ctx.name("serve"), self.images(ctx)[0],
                     ["/qlever/qlever-server", "-i", "/index/idx", "-p", str(port), "-n", "-j", simultaneous,
-                     "-m", ctx.setting("QLEVER_MEMORY", ctx.within(3 / 4, 16)), *cache, "-s", f"{query_limit(ctx)}s"],
+                     "-m", memory, *cache, "-s", f"{query_limit(ctx)}s"],
                     mounts=ctx.mounts(Mount(store, "/index", readonly=False)), port=port,
                     workdir="/index", user="root", memory=ctx.memory)
         base = ctx.runtime.url(spec) + "/"
@@ -706,8 +707,13 @@ class Jena(Adapter):
     def lazy(self, regime):
         return regime != "none"
 
+    def jvm(self, ctx):
+        # Jena follows a path (`+`, `*`) by recursion (PathEngineSPARQL.ALP_1): with the JVM's default stack one through
+        # 300 k nodes ended in a StackOverflowError, with this one it is answered. A stack takes the memory it uses.
+        return {"JVM_ARGS": f"-Xmx{ctx.heap} -Xss1g"}
+
     def load(self, ctx, store, inputs, regime):
-        env = {"JVM_ARGS": f"-Xmx{ctx.heap}"}
+        env = self.jvm(ctx)
         if regime == "none":
             # JENA_LOADER=xloader: tdb2.xloader, Jena's loader for large data (as Sparqloscope
             # loads DBLP); else tdb2.tdbloader's parallel loader.
@@ -786,7 +792,7 @@ class Jena(Adapter):
 """, encoding="utf-8")
             command = ["fuseki-server", "--config=/work/fuseki.ttl", f"--port={port}", timeout]
         spec = Spec(ctx.name("serve"), self.image(ctx), command,
-                    {"JVM_ARGS": f"-Xmx{ctx.heap}"}, ctx.mounts(Mount(store, "/store", readonly=False)),
+                    self.jvm(ctx), ctx.mounts(Mount(store, "/store", readonly=False)),
                     port=port, memory=ctx.memory)
         base = ctx.runtime.url(spec)
         return self.start(ctx, spec, Endpoint(f"{base}/ds/query", f"{base}/ds/update"))
@@ -905,7 +911,10 @@ class Virtuoso(Adapter):
         port = ctx.listen(8890, fixed=True)
         spec = self.spec(ctx, ctx.name("serve"), store, port)
         base = ctx.runtime.url(spec)
-        endpoint = self.start(ctx, spec, Endpoint(f"{base}/sparql", f"{base}/sparql", write_graph="http://bench"))
+        # Every query asks for all its rows: unasked, the endpoint cuts an answer at 1,048,576 and says so only in a header.
+        # Above 2,097,151, the most it can collect, it then answers with an error.
+        rows = VIRTUOSO_ENV["VIRT_SPARQL_RESULTSETMAXROWS"]
+        endpoint = self.start(ctx, spec, Endpoint(f"{base}/sparql?maxrows={rows}", f"{base}/sparql", write_graph="http://bench"))
         self.isql(ctx, "GRANT SPARQL_UPDATE TO \"SPARQL\"; DB.DBA.RDF_DEFAULT_USER_PERMS_SET('nobody', 7);")
         return endpoint
 

@@ -28,7 +28,24 @@ use nrese_store::{
     SparqlUpdateRequest, StatementOp, StatementsRequest,
 };
 
+use crate::TIME_DIGITS;
 use crate::modes::percentiles;
+
+/// What `StoreService::settle` returns: an error where the maintenance failed, nothing in v1.5.0,
+/// over which the lab is built too.
+trait Settled {
+    fn ended(self) -> nrese_store::StoreResult<()>;
+}
+impl Settled for nrese_store::StoreResult<()> {
+    fn ended(self) -> nrese_store::StoreResult<()> {
+        self
+    }
+}
+impl Settled for () {
+    fn ended(self) -> nrese_store::StoreResult<()> {
+        Ok(())
+    }
+}
 
 /// Commits per level, while its views are held.
 const COMMITS: usize = 50;
@@ -126,7 +143,7 @@ impl Delta {
 }
 
 /// A TSV answer's rows, sorted, without its header.
-fn rows(tsv: &[u8]) -> Vec<String> {
+pub fn rows(tsv: &[u8]) -> Vec<String> {
     let mut rows: Vec<String> = String::from_utf8_lossy(tsv)
         .lines()
         .skip(1)
@@ -138,7 +155,7 @@ fn rows(tsv: &[u8]) -> Vec<String> {
 
 fn ms(times: &mut [Duration]) -> String {
     let (p50, p99, max) = percentiles(times);
-    format!("{p50:.4}, {p99:.4}, {max:.4}")
+    format!("{p50:.TIME_DIGITS$}, {p99:.TIME_DIGITS$}, {max:.TIME_DIGITS$}")
 }
 
 fn bytes(freed: Option<i64>) -> String {
@@ -177,7 +194,7 @@ pub fn measure(
     let mut tag = 0;
     // A fresh process may reopen a store an earlier one changed: its delta goes first.
     commit(SMALL.reset("r0"))?;
-    store.settle()?;
+    store.settle().ended()?;
     let (mut levels_json, mut all_ok) = (Vec::new(), true);
     for &held in levels {
         let base = format!("r{tag}");
@@ -264,7 +281,7 @@ pub fn measure(
         let revision = snapshot.revision();
         drop(snapshot);
         // What the views retain: the live bytes dropping them frees on this thread.
-        store.settle()?;
+        store.settle().ended()?;
         let retained = crate::bytes_freed_by(|| drop(views));
         let (a50, a99, amax) = percentiles(&mut acquire);
         let acquire_ns = format!("{:.1}, {:.1}, {:.1}", a50 * 1e6, a99 * 1e6, amax * 1e6);
@@ -278,10 +295,10 @@ pub fn measure(
         );
         levels_json.push(format!(
             "{{\"held\": {held}, \"base_revision\": {r0}, \"revision\": {revision}, \"delta\": {}, \
-             \"acquire_ns_p50_p99_max\": [{acquire_ns}], \"commits\": {COMMITS}, \"commit_p50_ms\": {commit_p50:.4}, \
-             \"commit_p99_ms\": {commit_p99:.4}, \"commit_max_ms\": {commit_max:.4}, \
-             \"read_first_ms\": {read_first:.4}, \"read_warm_ms_p50_p99_max\": [{}], \
-             \"private_first_ms_p50_p99_max\": [{}], \"private_read_p50_ms\": {private_p50:.4}, \
+             \"acquire_ns_p50_p99_max\": [{acquire_ns}], \"commits\": {COMMITS}, \"commit_p50_ms\": {commit_p50:.TIME_DIGITS$}, \
+             \"commit_p99_ms\": {commit_p99:.TIME_DIGITS$}, \"commit_max_ms\": {commit_max:.TIME_DIGITS$}, \
+             \"read_first_ms\": {read_first:.TIME_DIGITS$}, \"read_warm_ms_p50_p99_max\": [{}], \
+             \"private_first_ms_p50_p99_max\": [{}], \"private_read_p50_ms\": {private_p50:.TIME_DIGITS$}, \
              \"private_read_ms_p50_p99_max\": [{}], \"rollback_ms_p50_p99_max\": [{}], \"sessions\": {SESSIONS}, \
              \"retained_live_bytes\": {}, \"views_ok\": {views_ok}, \"current_ok\": {current_ok}, \
              \"private_ok\": {private_ok}, \"answers_ok\": {ok}}}",
@@ -331,7 +348,7 @@ fn staggered_views(
         rows,
     };
     commit(big.reset("b0"))?;
-    store.settle()?;
+    store.settle().ended()?;
     let (mut views, mut commits) = (Vec::with_capacity(count), Vec::with_capacity(count));
     for k in 0..count {
         views.push(store.read_snapshot(None)?);
@@ -349,7 +366,7 @@ fn staggered_views(
         && big.held_by(&current) == big.quads(&format!("b{count}"));
     let revisions: Vec<String> = views.iter().map(|v| v.revision().to_string()).collect();
     drop(current);
-    store.settle()?;
+    store.settle().ended()?;
     let freed: Vec<Option<i64>> = views
         .into_iter()
         .map(|view| crate::bytes_freed_by(|| drop(view)))
@@ -357,7 +374,7 @@ fn staggered_views(
     let total = freed.iter().copied().sum::<Option<i64>>();
     let commit_ms: Vec<String> = commits
         .iter()
-        .map(|t| format!("{:.3}", t.as_secs_f64() * 1e3))
+        .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
         .collect();
     let (p50, _, max) = percentiles(&mut commits);
     eprintln!(
@@ -367,7 +384,7 @@ fn staggered_views(
     Ok((
         format!(
             "{{\"views\": {count}, \"replaced_rows\": {rows}, \"revisions\": [{}], \"commit_ms\": [{}], \
-             \"commit_p50_ms\": {p50:.3}, \"commit_max_ms\": {max:.3}, \"freed_live_bytes\": [{}], \
+             \"commit_p50_ms\": {p50:.TIME_DIGITS$}, \"commit_max_ms\": {max:.TIME_DIGITS$}, \"freed_live_bytes\": [{}], \
              \"retained_live_bytes\": {}, \"answers_ok\": {ok}}}",
             revisions.join(", "),
             commit_ms.join(", "),

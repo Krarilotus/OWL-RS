@@ -18,6 +18,7 @@ appends one entry to `invocations`:
 | datasets | /data path -> size in bytes, for every input the run read |
 | sources | the downloads behind the datasets: URL and the server's Last-Modified (a "latest" dump changes) |
 | cells | `workload/tier/system` -> its receipt once it ran it all (receipts.py); its attempt, before its work, is in attempts.jsonl beside it (append_attempts) |
+| plans | the same cells -> what each was to do: queries, timed executions of each, client views, how answers are checked; versus.py judges by it |
 | data_hash_s | the seconds the receipts' data hashes took |
 | exit | the run's exit code |
 

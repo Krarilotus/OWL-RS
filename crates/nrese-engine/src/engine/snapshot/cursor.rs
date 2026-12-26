@@ -314,7 +314,7 @@ impl<'a> ProbeCursor<'a> {
     /// alone is bound, subject-predicate-object-graph where every position is; any other
     /// pattern is answered as found or missing. The range runs from the pattern's key
     /// through the last graph, widened in the plan's order before a layout reads it, so it
-    /// keeps whole-graph ends ([`AccessPlan`]). Joins step on subject, predicate and
+    /// keeps whole-graph ends (`AccessPlan`). Joins step on subject, predicate and
     /// object ([`Self::seek`]); this step is off their path.
     pub fn seek_graph(&mut self, pattern: &QuadPattern) -> Seek {
         let normalised;

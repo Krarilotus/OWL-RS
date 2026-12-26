@@ -156,7 +156,7 @@ static RELEASES: AtomicUsize = AtomicUsize::new(0);
 /// The rounds give back what the last one freed only where `budgets.reasoning_release` asks
 /// for it, then before every round and after the last. Off by default: the memory given
 /// back is soon taken and faulted in again, 5.6 % more reasoning time on LUBM 100 for a
-/// 14 % lower peak (office-pc, 13 Oct 2026); on, the peak no longer depends on whether
+/// 14 % lower peak (one Linux host, 13 Oct 2026); on, the peak no longer depends on whether
 /// mimalloc's 100 ms delay kept the last round's buffers.
 #[test]
 fn rounds_release_between_them_only_when_asked() {

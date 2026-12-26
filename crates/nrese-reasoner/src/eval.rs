@@ -589,7 +589,7 @@ impl Schema {
         self.rdf_type
     }
 
-    /// The id of `owl:sameAs`: what the equality rules are over ([`super::equality_rules`]).
+    /// The id of `owl:sameAs`: what the equality rules are over (`equality_rules`).
     pub fn same_as(&self) -> u64 {
         self.same_as
     }
@@ -2418,7 +2418,7 @@ pub struct GroundProgram {
     /// Per rule: the closed family it is an instance of, if any ([`closed_family`]).
     families: Vec<Option<u64>>,
     /// Per rule: the built-in equality rule it is over `owl:sameAs`, if any, asked once as
-    /// it is filed ([`super::equality_rules`]); one filed by [`Self::add`] is none.
+    /// it is filed (`equality_rules`); one filed by [`Self::add`] is none.
     pub equality: Vec<Option<&'static str>>,
     /// The relations closed families read and produce by name (`cax-sco`'s `rdf:type`),
     /// each with its family: the family claims the relation's closed part.
@@ -2458,6 +2458,9 @@ pub struct GroundProgram {
     pub(crate) list_operands: Option<std::sync::Arc<ListOperands>>,
     pub(crate) table_rules: Vec<usize>,
     pub(crate) table: Option<std::sync::Arc<super::batch::Store>>,
+    /// Set once the program's state was found to hold every premise-free statement of the
+    /// ruleset. A copy that follows a commit keeps it, one grounded anew starts without.
+    holds_axioms: std::sync::OnceLock<()>,
 }
 
 impl std::fmt::Debug for GroundProgram {
@@ -2472,6 +2475,17 @@ impl std::fmt::Debug for GroundProgram {
 }
 
 impl GroundProgram {
+    /// Whether the state this program describes is known to hold the ruleset's premise-free
+    /// statements ([`Self::found_axioms`]).
+    pub(crate) fn holds_axioms(&self) -> bool {
+        self.holds_axioms.get().is_some()
+    }
+
+    /// Records that the state this program describes holds them all.
+    pub(crate) fn found_axioms(&self) {
+        self.holds_axioms.get_or_init(|| ());
+    }
+
     #[cfg(test)]
     pub(crate) fn operand_templates(&self) -> Option<&[(Rule, Vec<Triple>)]> {
         self.list_operands

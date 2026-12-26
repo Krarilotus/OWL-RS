@@ -18,7 +18,7 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
-from .schema import read
+from .schema import one_view, read
 from .summary import Pair, summarise
 
 
@@ -62,6 +62,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--include-restricted", action="store_true",
                    help="include systems whose results need the vendor's permission")
     args = p.parse_args(argv)
+    print(f"times: {one_view(args.files)}")
     rows = [r for f in args.files for r in read(f)]
     pairs = summarise(rows)
     restricted = {pair.system for pair in pairs.values() if pair.publish == "permission"}

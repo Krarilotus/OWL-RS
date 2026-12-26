@@ -52,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let member = |v: &mut LocalVocabulary, j: u64| v.iri(&format!("http://example.com/g{j}"));
     for j in 0..size {
         let x = member(&mut vocabulary, j);
-        let value = vocabulary.literal(&format!("g{j}"), "http://www.w3.org/2001/XMLSchema#string");
+        let value = vocabulary.literal(&format!("g{j}"), nrese_rdf::vocab::xsd::STRING);
         asserted.push([x, val, value]);
         if j + 1 < size && j + 1 != half {
             let next = member(&mut vocabulary, j + 1);
@@ -68,10 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for g in 0..groups {
         for j in 0..10 {
             let x = vocabulary.iri(&format!("http://example.com/s{g}_{j}"));
-            let value = vocabulary.literal(
-                &format!("s{g}_{j}"),
-                "http://www.w3.org/2001/XMLSchema#string",
-            );
+            let value = vocabulary.literal(&format!("s{g}_{j}"), nrese_rdf::vocab::xsd::STRING);
             asserted.push([x, val, value]);
             if j < 9 {
                 let next = vocabulary.iri(&format!("http://example.com/s{g}_{}", j + 1));
