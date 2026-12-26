@@ -152,7 +152,7 @@ pub fn read_manifest(dir: &Path) -> StoreResult<ImageManifest> {
 
 /// Restores the backup in `backup` and the WAL segments in `logs` after it (an archive,
 /// `wal-archive/` of a store with `wal_archive`, and the store's live `wal/` where it is
-/// still there) into `data_dir`, which must be empty apart from `LOCK` and an empty `wal/`,
+/// still there) into `data_dir`, which must be empty apart from `LOCK`, `store.role` and an empty `wal/`,
 /// up to revision `until` and the commits made up to `until_micros` (microseconds since
 /// 1970; else as far as the log goes). The image alone, without `logs` or a point to stop at,
 /// needs only a `data_dir` that holds no store, as [`restore_image`] does: what else is there
@@ -397,7 +397,7 @@ pub fn place_image(
     Ok(manifest)
 }
 
-/// Refuses a directory that holds a store: a checkpoint or a log.
+/// Refuses a directory that holds a store: a checkpoint, or a `wal` that isn't an empty directory.
 fn check_holds_no_store(data_dir: &Path) -> StoreResult<()> {
     let holds_store = |dir: &Path| -> bool {
         fs::read_dir(dir).is_ok_and(|entries| {
@@ -406,7 +406,7 @@ fn check_holds_no_store(data_dir: &Path) -> StoreResult<()> {
                 let name = name.to_string_lossy();
                 name.ends_with(".nck")
                     || (name == "wal"
-                        && fs::read_dir(entry.path()).is_ok_and(|mut wal| wal.next().is_some()))
+                        && !fs::read_dir(entry.path()).is_ok_and(|mut wal| wal.next().is_none()))
             })
         })
     };
