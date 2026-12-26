@@ -156,10 +156,10 @@ class BothViews(unittest.TestCase):
     """Every query is asked by a plain client and by the same client acknowledging at once, each view from the same
     start: a server of its own, its caches empty. The second would else time what the first left in them."""
 
-    def cycle(self, received="9", clients=(), wrong="", **system):
+    def cycle(self, received="9", clients=(), wrong="", fails=False, lost=False, **system):
         """The servers' life, results.csv, prompt.csv and the prompt view's answer verdicts of NRESE and QLever, each in
         both cache modes; `received`: how often the library says it acknowledged a receipt; `wrong`: whose server
-        answers otherwise at its own address."""
+        answers otherwise at its own address; `fails`: every query does; `lost`: a restarted server has no such address."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             (root / "queries").mkdir()
@@ -176,12 +176,12 @@ class BothViews(unittest.TestCase):
                 ms = 1.0 if environ else 44.0
                 level = {"errors": 0, "completed": 40, "queries_per_s": 1.0, "per_query": [{"id": "q1", "p99_ms": ms}]}
                 Path(command[command.index("--report-json") + 1]).write_text(json.dumps(
-                    {"queries": [{"id": "q1", "rows": 1, "first_ms": ms, "latencies_ms": [ms]}],
+                    {"queries": [{"id": "q1", "error": "HTTP 500"} if fails else {"id": "q1", "rows": 1, "first_ms": ms, "latencies_ms": [ms]}],
                      "throughput": level if "--clients" in command else None}), encoding="utf-8")
                 return 0
 
             suite.say, suite.host_command, suite.prompt_library = Mock(), client, root / "library.so"
-            suite.runtime.direct = lambda server, url: f"{url}?direct"
+            suite.runtime.direct = Mock(side_effect=["direct", None, None] * 2) if lost else lambda server, url: f"{url}?direct"
             answer = lambda url, *_, **__: (200, json.dumps({"head": {"vars": ["x"]}, "results": {"bindings": [
                 {"x": {"type": "literal", "value": "wrong" if wrong and "direct" in url and key == wrong else "right"}}]}}))
             store = SimpleNamespace(**{**dict(
@@ -244,6 +244,14 @@ class BothViews(unittest.TestCase):
                 self.assertEqual({r["status"] for r in rows}, {"ok"})
         level = lambda received: {r["status"] for r in self.cycle(received=received, clients=(32,))[2] if r["item"] == "clients-32"}
         self.assertEqual((level("40"), level("41")), ({"failed"}, {"ok"}))
+
+    def test_only_a_view_that_took_place_can_hold_a_store_s_failure(self):
+        # Every query failed. The library leaves its count at the client's end, 0 too: without one it never loaded, and a server
+        # without an address was never asked.
+        for what, received, lost, items in (("no count", None, False, {"*"}), ("a count of 0", "0", False, {"q1"}), ("no address", "0", True, {"*"})):
+            with self.subTest(what):
+                prompt = self.cycle(received, fails=True, lost=lost)[2]
+                self.assertEqual({(r["item"], r["status"]) for r in prompt if r["task"] == "query"}, {(item, "failed") for item in items})
 
     def test_a_query_that_timed_out_at_first_is_owed_no_receipt(self):
         # One query answered three times, one never: three receipts are all there can be.
