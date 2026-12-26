@@ -45,20 +45,20 @@ def measured(case: dict, ends: float) -> dict:
 
 
 class ToolLimit(unittest.TestCase):
-    """Spec: dl-transitive-400 (benches/cases/core.toml) declares `outcome = "gave-up"`: the
+    """Spec: dl-transitive-400-search (benches/cases/core.toml) declares `outcome = "gave-up"`: the
     engine stops itself at the case's limit and says so (fast.py: the tool's answer `gave-up`).
     The harness hands the tool that limit; its own kill is a backstop after it, so a tool that
     honours its limit records `gave-up`, and one that doesn't still ends as `timeout`."""
 
     def test_the_engine_s_own_stop_is_recorded(self):
-        case = next(c for c in cases.load() if c["name"] == "dl-transitive-400")
+        case = next(c for c in cases.load() if c["name"] == "dl-transitive-400-search")
         self.assertEqual((case["outcome"], case["timeout_s"]), ("gave-up", 30))
         record = measured(case, OWN_STOP_S)
         self.assertEqual(record["status"], "gave-up")
         self.assertEqual(fast.not_as_expected([{**record, "expected_outcome": "gave-up"}]), [])
 
     def test_a_tool_that_ignores_its_limit_is_a_timeout(self):
-        case = next(c for c in cases.load() if c["name"] == "dl-transitive-400")
+        case = next(c for c in cases.load() if c["name"] == "dl-transitive-400-search")
         record = measured(case, float("inf"))
         self.assertEqual(record["status"], "timeout")
         self.assertNotEqual(fast.not_as_expected([{**record, "expected_outcome": "gave-up"}]), [])

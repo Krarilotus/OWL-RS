@@ -12,7 +12,7 @@ R=$2
 rev=$3
 n=$4
 export NRESE_BENCH_REPORTS="$R/reports"
-C=dl-transitive,dl-transitive-400,dl-number,dl-nominals,dl-datatypes,dl-roles,el-classify,el-classify-irregular,horn-classify,canon-twins,dl-pipeline,ctx-ore-9724,ctx-ore-2738,ctx-ore-9835,ctx-ore-7914,dl-abox-lubm1,dlmode-lubm1,dlmode-commits,dlmode-reject,dlmode-reject-dl,classify-store-horn,classify-store-tableau,ql-lubm10,ql-owl2bench
+C=dl-transitive,dl-transitive-400-search,dl-number,dl-nominals,dl-datatypes,dl-roles,el-classify,el-classify-irregular,horn-classify,canon-twins,dl-pipeline,ctx-ore-9724,ctx-ore-2738,ctx-ore-9835,ctx-ore-7914,dl-abox-lubm1,dlmode-lubm1,dlmode-commits,dlmode-reject,dlmode-reject-dl,classify-store-horn,classify-store-tableau,ql-lubm10,ql-owl2bench
 L=beyondabba-$rev-$n
 (cd "$D" && python3 benches/fast/fast.py run --cases $C --reps 1 --label "$L" --out "$R/$L.json"
  code=$?
