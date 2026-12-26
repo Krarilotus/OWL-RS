@@ -199,7 +199,7 @@ def load_family(path: str | Path, repo: Path, catalog: list[dict] | None = None,
             problems.append(f"{where}: no content check (`check`): its times would count whatever it answered")
         if case.get("outcome", "ok") != "ok":
             problems.append(f"{where}: a case with a declared outcome ({case['outcome']}) isn't timed")
-        offered = [h.split("|", 2)[2] for h in rg.family_of(catalog, [case["name"]], {"a": ""})]
+        offered = [h.split("|", 2)[2] for h in rg.family_of(catalog, [case["name"]], {"a": sides.get("a", "")})]
         wanted = entry.get("dimensions") or offered
         unknown = sorted(set(wanted) - set(offered))
         if unknown:

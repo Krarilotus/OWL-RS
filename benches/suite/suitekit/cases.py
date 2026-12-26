@@ -231,8 +231,8 @@ def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
     return out
 
 
-# The releases a gate's baselines can be, oldest first, each by its tree (two commits can hold one release's tree).
-# A new release adds its line. The newest decides a gate; an earlier one timed beside it only tells (only_tell()).
+# The releases a gate's baselines can be, each by its tree (two commits can hold one release's tree). A new release
+# adds its line.
 RELEASES = {"v1.5.0": "c8fee816ad0f78f66e6242a5a367034819983b08",
             "v1.5.1": "c4c12933f9110258179ee8290f67546498357bbe"}
 # What an entry naming `base` or `main` speaks of (a case's `absent`, the policy file's `side` and `against`): the build
@@ -254,9 +254,9 @@ def held_to(case: dict, release: str | None) -> dict:
 
 
 def only_tell(releases: dict[str, str]) -> list[str]:
-    """The baselines (name: release) that only tell: those of an earlier release, where the newest is timed beside
-    them. Without the newest every baseline decides, so a forgotten line in RELEASES makes a gate stricter."""
-    newest = list(RELEASES)[-1]
+    """The baselines (name: release) that only tell: those of an earlier release, where the newest, by its version
+    number, is timed beside them. Without the newest every baseline decides."""
+    newest = max(RELEASES, key=lambda release: [int(n) for n in release[1:].split(".")])
     return sorted(s for s, r in releases.items() if r != newest) if newest in releases.values() else []
 
 

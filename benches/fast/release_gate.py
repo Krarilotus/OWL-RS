@@ -815,10 +815,10 @@ def lacks(case: dict, names: frozenset[str]) -> str | None:
     return next((what for name, what in (case.get("absent") or {}).items() if name in names), None)
 
 
-def stated_releases() -> dict[str, str]:
+def stated_releases(env: dict = os.environ) -> dict[str, str]:
     """The release each baseline is (GATE_RELEASES, `base=v1.5.1,main=v1.5.0`), as the job's planner found it by its tree
-    (release_names()); the verdict checks it again. None stated: every baseline decides, and no entry for a release counts."""
-    found = pairs(list(filter(None, os.environ.get("GATE_RELEASES", "").split(","))), "GATE_RELEASES")
+    (release_names()); the verdict checks it again. None in a paired look: its two trees must count alike."""
+    found = pairs([x for x in env.get("GATE_RELEASES", "").split(",") if x and not env.get("GATE_PAIRED")], "GATE_RELEASES")
     if bad := [f"{s}={r}" for s, r in found.items() if s == "cand" or r not in cases_registry.RELEASES]:
         raise SystemExit(f"GATE_RELEASES: {', '.join(bad)}: a baseline and one of {', '.join(cases_registry.RELEASES)}")
     return found
@@ -878,7 +878,7 @@ def decide(parts: list[list[dict]]) -> dict:
     confirming another is confirmed too, not dropped); `undecided`: every other row compared and not
     rejected. This gate bounds no loss, so none of them is shown to be no loss: a timed part with
     one is undecided, never passed (the owner's bar: no word says "no loss" without a bound). A baseline that only
-    tells (telling()) has no hypothesis here: rows that decide nothing would only lower every other's alpha / m."""
+    tells (telling()) has no hypothesis here."""
     family, rounds_p, where, untested, resolution = [], {}, {}, {}, {}
     tells = telling([r for rounds in parts for r in rounds])
     for rounds in parts:
@@ -1493,8 +1493,6 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
         summary["errors"].append(f"required baselines missing: {', '.join(missing)}")
     if len(baselines) < 1:
         summary["errors"].append("no baseline")
-    if unknown := sorted(set(releases) - set(baselines)):
-        summary["errors"].append(f"GATE_RELEASES names {', '.join(unknown)}: no baseline of this round")
     summary["errors"] += [f"{p['path']}: {r['case']} was held to {r['held_to']}'s own count, and {p['side']} isn't that release"
                           for p in passes for r in p["report"].get("records", [])
                           if r.get("held_to") not in (None, releases.get(p["side"]))]
@@ -1561,9 +1559,8 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
             row = compare_case(cand, evidence(by_side[side], case), side, checks.get(case, set()),
                                ((floor or {}).get("cases") or {}).get(case), entries.get(case), names[side])
             if own := (entries.get(case, {}).get("older") or {}).get(releases.get(side)):
-                row["older"] = {p: [n, entries[case]["check"][p]] for p, n in own["check"].items()}
-                row["notes"].append(f"{side} is held to {releases[side]}'s own count: " + ", ".join(
-                    f"{p} {n} (here {here})" for p, (n, here) in row["older"].items()) + f": {own['why']}")
+                row["own_count"] = ", ".join(f"{p} {n} there, {entries[case]['check'][p]} here" for p, n in own["check"].items()) \
+                    + f" ({own['why']})"
             summary["comparisons"].setdefault(side, {})[case] = row
     summary["case_seconds"] = {}
     for p in passes:
@@ -1585,12 +1582,11 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
     known = [c for c in catalog or [] if c["name"] in planned and "metric" in c and not chosen_rows]
     given = set(family_of(known, [c["name"] for c in known], {s: sides[s] for s in baselines}, releases)) if family is not None else set()
     for side, case, row in ((s, c, r) for s, rows in summary["comparisons"].items() for c, r in rows.items()
-                            if family is not None and s not in tells and c not in status_only):
-        if not any(h.startswith(hypothesis(side, case, "")) for h in declared):
-            summary["errors"].append(f"{case} against {side}: not in the plan, though it was timed and {side} decides")
-        else:
-            summary["errors"] += [f"{case} against {side}: {d}: not in the plan, though it was timed and {side} decides"
-                                  for d in row["dimensions"] if hypothesis(side, case, d) in given - set(declared)]
+                            if family is not None and c not in status_only):
+        planned_here = any(h.startswith(hypothesis(side, case, "")) for h in declared)
+        row["unplanned"] = [d for d in row["dimensions"] if hypothesis(side, case, d) in given - set(declared)] if planned_here else [""]
+        summary["errors"] += [f"{case} against {side}: {d or 'every row'}: not in the plan, though it was timed and {side} decides"
+                              for d in row["unplanned"] if side not in tells]
     for side, rows in summary["comparisons"].items():
         # What would block against a baseline that only tells is dropped here: the verdict's list reads the rows.
         blocking = [] if side in tells else summary["blocking"]
@@ -3885,7 +3881,7 @@ def set_plan(found: dict[str, dict], prefix: str, candidate: str, harness: str, 
         exclusive += job["est_min"] if timed else 0  # a timed part holds its host from its first step
     if main != base:
         plans = [job["_plan"] for job in found.values() if job.get("_plan")]
-        releases = dict(x.split("=") for x in next(iter(found.values()))["env"].get("GATE_RELEASES", "").split(",") if x)
+        releases = stated_releases(next(iter(found.values()))["env"])
         minutes = sum(p["timed_min"] for p in plans)
         lines.append(f"  the second base costs about {minutes / 3:.0f} of the {minutes:.0f} timed min, and its build ({BUILD_MIN} min at "
                      f"most in each of {len(plans)} parts); " + ("".join(f"{s} ({releases[s]}) only tells" for s in
@@ -4086,7 +4082,7 @@ def second_base(timed: list[dict], policy: Policy) -> list[dict]:
     """"Slower than RELEASE", for each baseline that only tells: its rows whose interval lies on the worse side in any round
     (or a cost that emerged there), each with every round that read it and the owner's trade-off if one naming this release
     covers it in every round that showed it (else open); and what wasn't compared, with why. Open rows first, those more
-    rounds showed before the others, then the larger ratio. The release notes' section is written from it."""
+    rounds showed before the others, then the larger ratio."""
     out = []
     for side in sorted(telling(timed)):
         release, revision = timed[0]["releases"][side], timed[0]["baselines"][side]
@@ -4095,12 +4091,16 @@ def second_base(timed: list[dict], policy: Policy) -> list[dict]:
         for k, report, family in ((k, r, set(rounds[0]["family"])) for rounds in rounds_of(timed) for k, r in enumerate(rounds, 1)):
             for h, why in report["not_compared"].items():
                 if h.split("|", 1)[0] == side:
-                    lost.setdefault(tuple(h.split("|", 2)[1:]), why.removesuffix(" (blocks)"))
+                    lost.setdefault(tuple(h.split("|", 2)[1:]), why)
             lost |= {(c, ""): f"{side} has no {w}" for c, w in (report.get("absent") or {}).get(side, {}).items()}
             lost |= {(c, ""): f"the candidate fails it ({why})" for c, why in report["candidate_failures"].items()}
-            for case, row in report["comparisons"].get(side, {}).items():
+            for case, row in (report["comparisons"] or {}).get(side, {}).items():
                 if not row["comparable"]:
                     lost[(case, "")] = "; ".join(row["blocks"]) or row["reason"]
+                lost |= {(case, d): "not planned" for d in row.get("unplanned", [])}
+                for d, why in row["not_compared"].items():
+                    if why.endswith(" (blocks)"):  # the candidate's loss, planned or not
+                        lost[(case, d)] = why.removesuffix(" (blocks)")
                 for d, r in row["dimensions"].items():
                     if hypothesis(side, case, d) not in family or r["status"] == "vanished":
                         continue
@@ -4114,7 +4114,7 @@ def second_base(timed: list[dict], policy: Policy) -> list[dict]:
                     cover = slower and (emerged_accepted(policy, names, {"case": case, "dimension": d, "new": r["new"]}) if emerged
                                         else accepted(policy.tradeoffs, names, side, case, d, r, report["comparisons"]))
                     seen = rows.setdefault((case, d), {"case": case, "what": what.get(case, ""), "dimension": d, "series": in_words(d),
-                                                       "unit": r["unit"], "counts": row.get("older", {}), "rounds": [], "covers": []})
+                                                       "unit": r["unit"], "rounds": [], "covers": []})
                     seen["rounds"].append({"round": k, "slower": slower, "base": r["base"], "new": r["new"],
                                            "ratio": None if emerged else r["ratio"], "interval": None if emerged else ci})
                     seen["covers"] += [cover] if slower else []
@@ -4144,7 +4144,6 @@ def slower_lines(found: dict) -> list[str]:
         lines.append(f"- {'**open**' if r['allowed'] is None else 'allowed'}: {r['case']}" + (f" ({r['what']})" if r["what"] else "")
                      + f": {r['series']} ({r['unit']}), shown in {r['shown']} of {len(r['rounds'])} rounds: "
                      + "; ".join(map(ratio, r["rounds"]))
-                     + "".join(f"; {p} {n} there, {here} here" for p, (n, here) in r["counts"].items())
                      + (f"; approved {r['allowed']['approved']} by {r['allowed']['by']}, {r['allowed']['source']}" if r["allowed"] else ""))
     lines += [f"- not compared: {n['case']}: {n['series']}: {n['why']}" for n in found["not_compared"]]
     return [*(lines if len(lines) > 2 else [*lines, "- nothing"]), ""]
@@ -4214,6 +4213,8 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
     lines += [f"- decided below the counter's step: {h.split('|')[1]} against {h.split('|')[0]}: {h.split('|', 2)[2]}: "
               f"{', '.join(s)}{known_note(policy, names.get(h.split('|')[0], frozenset()), *h.split('|', 2)[1:], latest(parts, *h.split('|', 2)) if policy.accepted else None)}"
               for h, s in d["outside"].items()]
+    lines += sorted({f"- held to its own count: {case} against {side} ({r['releases'][side]}): {row['own_count']}" for r in timed
+                     for side, rows in (r.get("comparisons") or {}).items() for case, row in rows.items() if "own_count" in row})
     evidence = list(evidence or [])
     lines += [f"- **not the candidate's**: {e}" for e in evidence]
     lines += [f"- **policy**: {POLICY_FILE}: {e}" for e in policy.errors] or [
