@@ -64,5 +64,32 @@ class ToolLimit(unittest.TestCase):
         self.assertNotEqual(fast.not_as_expected([{**record, "expected_outcome": "gave-up"}]), [])
 
 
+class RepeatedFiles(unittest.TestCase):
+    """Spec: a tableau case's `repeat` hands one process its file that many times, and `--timeout`
+    is each file's time (tableau_consistency.rs). dl-keys-2400: 12 files of 120 s each."""
+
+    def case(self) -> dict:
+        case = next(c for c in cases.load() if c["name"] == "dl-keys-2400")
+        self.assertEqual((case["repeat"], case["timeout_s"]), (12, 120))
+        return case
+
+    def test_files_each_inside_the_limit_are_all_answered(self):
+        # 12 files of 119 s: each inside its 120 s, together 1,428 s.
+        def run(name, cap_gb, command, env=None, timeout=None):
+            files = command.count(DATA)
+            if timeout is not None and timeout < 119 * files:
+                return 124, "", f"timed out after {timeout} s", timeout
+            return 0, f"{DATA}\tinconsistent\twhole_ms=119000\n" * files, "", 119 * files
+
+        with patch.object(fast, "native", side_effect=lambda text: text), \
+                patch.object(fast, "container", side_effect=run):
+            record = fast.measure(self.case(), "contract", 1, {"answer": "inconsistent"}, {}, DATA)
+        self.assertEqual(record["status"], "ok")
+        self.assertEqual(len(record["samples"][cases.WHOLE_RUN]), 12)
+
+    def test_a_tool_that_ignores_every_limit_is_still_killed(self):
+        self.assertEqual(measured(self.case(), float("inf"))["status"], "timeout")
+
+
 if __name__ == "__main__":
     unittest.main()
