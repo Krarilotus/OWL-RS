@@ -3019,7 +3019,7 @@ impl<'a> Context<'a> {
                 self.extend_all(solutions, bindings)
             }
             GraphPattern::Minus { left, right } => {
-                let left = self.eval(left)?;
+                let mut left = self.eval(left)?;
                 let right = match self.looked_up(&left, right)? {
                     Some(found) => found,
                     None => self.eval(right)?,
@@ -3029,22 +3029,20 @@ impl<'a> Context<'a> {
                     self.consumed(right);
                     return Ok(left);
                 }
-                let mut table = left.table;
-                if has_undef(&table, &lk) || has_undef(&right.table, &rk) {
+                // Its rows go in place and its columns keep their room: so does its charge.
+                let table = &mut left.table;
+                if has_undef(table, &lk) || has_undef(&right.table, &rk) {
                     // A row goes if a compatible row shares a variable both bind.
-                    let removed = compatible_mask(&table, &right.table, &lk, &rk, true)
+                    let removed = compatible_mask(table, &right.table, &lk, &rk, true)
                         .map_err(QueryEvaluationError::from)?;
                     table.retain_mask(&removed.iter().map(|r| !r).collect::<Vec<_>>());
                 } else {
-                    anti_join_in_place(&mut table, &right.table, &lk, &rk)
+                    anti_join_in_place(table, &right.table, &lk, &rk)
                         .map_err(QueryEvaluationError::from)?;
                 }
                 self.consumed(right);
-                self.produced(Solutions {
-                    vars: left.vars,
-                    table,
-                    ordered: left.ordered,
-                })
+                self.check()?;
+                Ok(left)
             }
             GraphPattern::Values {
                 variables,
