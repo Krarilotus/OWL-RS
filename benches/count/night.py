@@ -214,13 +214,14 @@ def job(crates: str, work: Path, out: Path) -> None:
         found = {name: {side: asked[name, side].result() for side in SIDES} for name, side in asked if side == "before"}
         (out / "asked.json").write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
         # Both sides in turns; every command is ready before the first run, as some write its files.
-        # The simulated runs stand beside the plain ones, never for them: they count more, point-each by 0.5 % a call (26 Dec 2026;
-        # why isn't known), and mixed with plain ones they took its spread from 0.4 to 3.3 %.
+        # The simulated runs stand beside the plain ones, never for them: they count more, point-each by 0.5 % a call (why isn't
+        # known), and mixed with plain ones they took its spread from 0.4 to 3.3 %.
         planned = [((side, name, calls, run), command(name, row, side, calls, files, work), simulated()["flags"] if run > RUNS else [])
                    for run in range(1, RUNS + simulated()["runs"] + 1) for name, row in rows.items() if "fits" not in row and (run <= RUNS or "code" in row)
                    for calls in row["sizes"] for side in SIDES]
         lines = list(pool.map(lambda one: count(*one, hashes, work, out), planned))
-    (out / "counts.tsv").write_text("\n".join(line for line, (key, *_) in zip(lines, planned) if key[3] <= RUNS) + "\n", encoding="utf-8")
+    for file, plain in (("counts.tsv", True), ("simulated.tsv", False)):
+        (out / file).write_text("".join(f"{line}\n" for line, (key, *_) in zip(lines, planned) if (key[3] <= RUNS) == plain), encoding="utf-8")
 
 
 # The report.
@@ -300,15 +301,23 @@ def plant(rows: dict, found: dict) -> str | None:
 
 
 def missed(out: Path, name: str, row: dict, plan: dict) -> dict:
-    """The code lines a call of the row misses in the last level and the branches it mispredicts, on both sides, by its simulated runs."""
+    """The code lines a call of the row misses in the last level and the branches it mispredicts, on both sides, by its simulated
+    runs; None where one of them is missing, or didn't end and answer as the row's first plain one did."""
     each, code, plain = [], plan["code"], plan["runs"]
-    for side in SIDES:
-        medians = []
-        for calls in row["sizes"]:
-            texts = [(out / f"logs/{side}-{name}-{calls}-{run}.log").read_text(encoding="utf-8", errors="replace") for run in range(plain + 1, plain + code["runs"] + 1)]
-            seen = [dict(zip(*(re.search(rf"{line}\s*: (.+)", text)[1].split() for line in ("Events", "Collected")))) for text in texts]
-            medians.append([statistics.median(sum(int(x[event]) for event in events) for x in seen) for events in (("ILmr",), ("Bcm", "Bim"))])
-        each.append([(large - small) / (row["sizes"][1] - row["sizes"][0]) for small, large in zip(*medians)])
+    try:
+        ended = {tuple(line.split("\t")[:4]): line.split("\t")[5:] for file in ("counts.tsv", "simulated.tsv") for line in (out / file).read_text(encoding="utf-8").splitlines()}
+        for side in SIDES:
+            medians = []
+            for calls in row["sizes"]:
+                runs = [f"{run}" for run in range(plain + 1, plain + code["runs"] + 1)]
+                if any(ended[side, name, f"{calls}", run] != ended[side, name, f"{calls}", "1"] for run in runs):
+                    raise ValueError(name)
+                texts = [(out / f"logs/{side}-{name}-{calls}-{run}.log").read_text(encoding="utf-8", errors="replace") for run in runs]
+                seen = [dict(zip(*(re.search(rf"{line}\s*: (.+)", text)[1].split() for line in ("Events", "Collected")))) for text in texts]
+                medians.append([statistics.median(sum(int(x[event]) for event in events) for x in seen) for events in (("ILmr",), ("Bcm", "Bim"))])
+            each.append([(large - small) / (row["sizes"][1] - row["sizes"][0]) for small, large in zip(*medians)])
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"lines": None, "branches": None}
     lines, branches = map(list, zip(*each))
     timed = lines[1] - lines[0] >= max(code["least"], code["more"] * lines[0])
     return {"lines": lines, "branches": branches} | ({"time": "to be timed: it misses more code lines"} if timed else {})
@@ -457,7 +466,7 @@ def table(said: dict) -> str:
         above = f"**{above}**" if row.get("rose") else above
         figures = [f"{100 * row['change']:+.2f} %", above, f"{100 * row['spread']:.2f} %", f"{row['before']:,.0f}", f"{row['after']:,.0f}"] if "change" in row else ["-", above, "-", "-", "-"]
         says = f"**{row['says']}**" if row["says"] in MORE + UNKNOWN else row["says"]
-        figures += [f"{round(row[x][0]):,} to {round(row[x][1]):,}" if x in row else "-" for x in ("lines", "branches")]
+        figures += [f"{round(row[x][0]):,} to {round(row[x][1]):,}" if row.get(x) else "not known" if x in row else "-" for x in ("lines", "branches")]
         text.append(f"| {row['row']} | {says} | {' | '.join(figures)} | {row['time']} | {'; '.join(row.get('why', []))} |")
     return "\n".join([*text, "", f"{said['best']}. {said['labs']}", "", said["where"]]).rstrip() + "\n"
 
