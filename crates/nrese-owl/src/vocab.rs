@@ -46,7 +46,7 @@ pub(crate) const DL_DATATYPES: &[&str] = datatype_map![
 ];
 
 /// Datatypes outside the map with at least one value under every reading: XML Schema 1.1 or RDF
-/// fixes their values, and an impossible literal of theirs is noticed ([`literals_judged`]).
+/// fixes their values, and an impossible literal of theirs is noticed (`literals_judged`).
 pub const VALUED_DATATYPES: &[&str] = datatype_map![
     XSD => "date", "time", "gYearMonth", "gYear", "gMonthDay", "gDay", "gMonth", "QName";
     XSD => "duration", "yearMonthDuration", "dayTimeDuration", "ID", "IDREF", "IDREFS", "NMTOKENS";

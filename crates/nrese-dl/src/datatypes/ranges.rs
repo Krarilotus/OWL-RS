@@ -266,7 +266,7 @@ impl Ranges {
     }
 
     /// Whether no clash of data values is there only for want of a value outside the map, which
-    /// the theory doesn't count ([`super::DatatypeTheory`]). It could be one where every
+    /// the theory doesn't count (`DatatypeTheory`). It could be one where every
     /// constraint on a value allows a value outside. So all of those together have to leave more
     /// values of the map than a run has nodes. Each range is asked, and its complement, which a
     /// branch may state; those that take few values away, as an enumeration's or a literal's

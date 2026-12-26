@@ -73,7 +73,7 @@ pub enum ApiError {
     #[error("rights changed: {0}")]
     RightsChanged(String),
     /// Refused for memory: 503, with `Retry-After` where `retry`. The one 503 whose `detail` is
-    /// logged ([`Failures`]), so it is the server's own words, never what a client or another
+    /// logged (`Failures`), so it is the server's own words, never what a client or another
     /// service sent: that goes into another variant, which isn't logged.
     #[error("out of memory: {detail}")]
     Memory { detail: String, retry: bool },
