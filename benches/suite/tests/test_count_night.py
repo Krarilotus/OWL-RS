@@ -131,9 +131,9 @@ class Report(unittest.TestCase):
             (self.out / name).write_text(text + "\n", encoding="utf-8")
         (self.out / "logs").mkdir(exist_ok=True)
         for name in (name for name, row in self.rows.items() if "code" in row):
-            for (side, each), calls, run in itertools.product(zip(night.SIDES, self.missed), (100, 200), (1, 2, 3)):
+            for (side, each), calls, run in itertools.product(zip(night.SIDES, self.missed), (100, 200), (6, 7, 8)):
                 (self.out / f"logs/{side}-{name}-{calls}-{run}.log").write_text(
-                    f"==7== Events    : Ir I1mr ILmr Bcm Bim\n==7== Collected : 9 9 {5000 + calls * each} {calls * 80} {calls * 20}\n", encoding="utf-8")
+                    f"==7== Events    : Ir I1mr ILmr Bcm Bim\n==7== Collected : 9 9 {5000 + round(calls * each)} {calls * 80} {calls * 20}\n", encoding="utf-8")
 
     def report(self, result=DONE, write=True, best=()) -> dict[str, dict]:
         if write:
@@ -339,14 +339,14 @@ class Report(unittest.TestCase):
 
     def test_missing_code_lines_put_a_row_among_those_to_be_timed_and_judge_nothing(self):
         self.rows["other"] = {**self.rows["other"], "code": True}
-        # By half and by 100 a call at least: 3.5 times; 88 more; 40 % more.
-        for self.missed, timed in (((112, 396), True), ((112, 200), False), ((1000, 1400), False)):
+        # By half and by 100 a call at least: 3.5 times; 88 more; 40 % more; none, but for the start's.
+        for self.missed, timed in (((112, 396), True), ((112, 200), False), ((1000, 1400), False), ((-0.25, 0), False)):
             with self.subTest(self.missed):
                 row = self.report()["other"]
                 self.assertEqual((row["says"], row["lines"], row["branches"], row["time"].startswith("to be timed")), ("no more", list(self.missed), [100, 100], timed))
-                self.assertIn(f"| {self.missed[0]:,} to {self.missed[1]:,} | 100 to 100 |", night.table(self.said))
-        # The three runs are the job's own: without one, no row counts.
-        (self.out / "logs/after-other-200-3.log").unlink()
+                self.assertIn(f"| {round(self.missed[0]):,} to {self.missed[1]:,} | 100 to 100 |", night.table(self.said))
+        # Three runs beside the five that are counted, as simulated ones count more. They are the job's own: without one, no row counts.
+        (self.out / "logs/after-other-200-8.log").unlink()
         self.assert_none("isn't complete", write=False)
 
     def test_another_route_stands_beside_the_figure(self):
