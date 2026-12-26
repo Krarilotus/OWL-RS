@@ -1214,6 +1214,7 @@ fn spelling_reason(
     let canonical = canonical && classes.as_ref().is_some_and(|classes| !classes.is_empty());
     let stored = classes.as_ref().map(|_| snapshot.stored());
     let stored = stored.as_ref().unwrap_or(snapshot);
+    let mut spelled = None;
     for comparison @ (what, by) in compared {
         for p in by {
             // Canonical reads can rename assertions in named graphs. Their evidence
@@ -1230,7 +1231,14 @@ fn spelling_reason(
             };
             let representative =
                 predicate.map(|p| classes.as_ref().map_or(p, |c| c.representative(p)));
-            match stored_spelling_evidence(stored, reads.model, predicate, representative) {
+            let spelled = spelled.get_or_insert_with(|| {
+                let access = reads.access.as_deref();
+                of_the_version(snapshot, access, |kept| &kept.spelled, |_| Arc::default())
+            });
+            let question = (reads.model, predicate, representative);
+            match spelled.or_ask(question, || {
+                stored_spelling_evidence(stored, reads.model, predicate, representative)
+            }) {
                 Some(false) => {}
                 Some(true) => return Some(format!("the query compares {what}: {COMPARED}")),
                 None => return Some(unchecked(comparison)),
@@ -1238,6 +1246,39 @@ fn spelling_reason(
         }
     }
     None
+}
+
+/// What [`stored_spelling_evidence`] reads of a version: the model, the predicate, and the
+/// representative its class is read by.
+type SpellingQuestion = (ReadModel, Option<TermId>, Option<TermId>);
+
+/// The answers of [`stored_spelling_evidence`] over one version, for the first questions that had
+/// one: each has a place, written once, so reading takes no lock. Any further one is asked anew.
+#[derive(Debug, Default)]
+pub(crate) struct Spelled([std::sync::OnceLock<(SpellingQuestion, bool)>; 32]);
+
+impl Spelled {
+    /// The answer kept for `question`, or what `ask` says, kept if there is a place. `None`, a
+    /// question that could not be checked, is never kept.
+    fn or_ask(
+        &self,
+        question: SpellingQuestion,
+        ask: impl FnOnce() -> Option<bool>,
+    ) -> Option<bool> {
+        let known = |place: &&std::sync::OnceLock<(SpellingQuestion, bool)>| {
+            place.get().is_none_or(|(of, _)| *of == question)
+        };
+        let place = self.0.iter().find(known);
+        if let Some((_, answer)) = place.and_then(|place| place.get()) {
+            return Some(*answer);
+        }
+        let answer = ask()?;
+        if let Some(place) = place {
+            // Another read may have taken the place meanwhile: then this answer isn't kept.
+            let _ = place.set((question, answer));
+        }
+        Some(answer)
+    }
 }
 
 fn stored_spelling_evidence(

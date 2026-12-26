@@ -244,6 +244,8 @@ pub(crate) struct PublicationBasis {
     pub(crate) equal_terms: Kept<bool>,
     pub(crate) triple_terms: Kept<bool>,
     pub(crate) key_without_property: Kept<Option<String>>,
+    /// And under which predicates it holds a literal that may have a second spelling, as reads ask.
+    pub(crate) spelled: Kept<std::sync::Arc<crate::dl::query::Spelled>>,
     shacl_receipt: receipt::PublicationReceipt,
 }
 
@@ -1409,6 +1411,7 @@ impl StoreService {
             equal_terms: Default::default(),
             triple_terms: Default::default(),
             key_without_property: Default::default(),
+            spelled: Default::default(),
             shacl_receipt: receipt::PublicationReceipt::new(receipt),
         })
     }
