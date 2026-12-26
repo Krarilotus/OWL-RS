@@ -398,8 +398,8 @@ def container(kind: str, cap_gb: float, command: list[str], env: dict | None = N
     if runtime() == "native":
         return process(name, cap_gb, command, env, timeout, measured)
     memory, declared = f"{cap_gb}g", ns.declared_memory()
-    if not measured and declared and ns._bytes(memory) <= ns._bytes(declared):
-        memory = declared  # an unmeasured container's cap (a generator's) is a ceiling: a job's larger one is kept
+    if not measured and declared:
+        memory = declared  # an unmeasured container (a generator's) measures nothing: it takes what the job declares
     argv = [*run_args(name, memory, cpus()), "--rm", *queue_label(),
             "-v", f"{target_mount()}:/target:ro", "-v", f"{data_volume()}:/fast",
             "-v", f"{bench_volume()}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
