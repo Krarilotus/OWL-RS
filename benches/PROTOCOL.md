@@ -317,7 +317,7 @@ the timed host and the big host); a declared hypothesis a round doesn't test cou
   its `passed` says only that its report stands, and the report step ends 0). No interim look:
   no block early, so the error needs no spending.
 - *The counter's resolution is no verdict either way.* A difference within the counter's step
-  (1 µs, 1 µs / K batched, a coarser reported step, a byte) that the test doesn't reject is
+  (1 µs, 1 µs / K batched, a coarser step the tool prints in, a byte) that the test doesn't reject is
   *unresolved*, reported; a consistent one is tested like any other. No relative tolerance.
   A reading below one step (a block's median under it, a phase printing 0.0) is a reading, never
   dropped: it stands for half a step. Below it on both sides in every block, a hypothesis is
@@ -369,7 +369,7 @@ arises, the same for every side:
   batch, so against them a loss within a microsecond stays unresolved; the gate whose baselines
   batch (v2's successors against v2) resolves them. Likewise a series reported in coarser steps
   (an older perf lab's open time in whole milliseconds, the EL classifier's phases to a tenth)
-  has its step as resolution (`release_gate.py quantum`).
+  has its step as resolution (`release_gate.py quantum`), the coarser side's where they differ.
 - *Code layout measured, not argued* (Mytkowicz et al., ASPLOS 2009; Curtsinger and Berger,
   STABILIZER, ASPLOS 2013). With `GATE_LAYOUTS=K` (`release_gate.py jobs --layouts K`) each
   side is built K times: layout 1 the plain build, layout L its timed tools linked with their
@@ -404,7 +404,8 @@ arises, the same for every side:
   thread for the whole process, started and running before any timing, armed before the timer
   and disarmed after, replaces it: in the head's perf lab, and in v1.5's and main's through
   their *measurement commits*. A measurement commit is a reviewed commit on a side's revision
-  that changes nothing but its perf lab (`crates/nrese-store/examples/`); the gate builds and
+  that changes nothing but its perf lab (`crates/nrese-store/examples/`) and its two DL tools
+  (`tableau_consistency.rs`, `context_classify.rs` in `crates/nrese-dl/examples/`); the gate builds and
   times it for that side ([fast/measurement-sides.toml](fast/measurement-sides.toml), pushed as
   `refs/measure/*`, and only once its side is on a remote ref: the push refuses an unpublished
   side). `release-gate.sh build` refuses one whose parent isn't the side's revision
@@ -461,6 +462,51 @@ arises, the same for every side:
   counted by status (failed, absent, not run); a row is missing only for a case the gate did not
   name, and a case whose runs carry no series has one row. A case of one sweep
   entry has nothing to reverse, and naming one is refused.
+
+**The paired comparison.** What a correctness fix costs an input that was right before it, bounded
+([suitekit/paired.py](suite/suitekit/paired.py); `release_gate.py paired`, `paired-again`, `bounded`). *Its verdicts are
+provisional until the paired mode's validation runs have passed; a page that quotes one says so.* Run B passed on 26
+December 2026: a known loss of 42 % was signalled in every link order (+39.8 to +41.7 %), a case known to be 3 % faster
+was bounded (-4.3 to -2.4 %). Two are open: A, rows within a few steps of the clock, and C, a tree against itself.
+The release gate asks whether any workload lost; this asks how much one fix can have cost, on the cases it reaches:
+
+- *A control decides, the failing input doesn't.* The input the fix is for is answered wrongly by the reference, so its
+  time has no baseline: its wall time and peak memory are shown on both trees, and clear nothing. A nearby input that
+  both trees answer right, and that reaches the changed decision, is the control. Two trees that count different rows, or
+  classify differently, in any process, are no verdict; a control whose answer no `check` judged in every pass is a
+  diagnostic, which clears nothing: both trees may be wrong alike. Its required rows (all it has, or those
+  named) and what work it skips are declared before the run; a required row without evidence is no verdict.
+- *The bound.* Both trees are built in K link orders drawn at random (seeds of the linker's shuffle, 2 to 2^31 - 1,
+  recorded before anything is timed), each timed in two blocks that each tree opens once. An order's reading is the mean
+  of its blocks' log ratios. The r-th largest reading bounds the median reading, whatever the readings' distribution: it
+  lies below it with probability sum(i < r) C(K, i) / 2^K (K = 5, r = 1: 3.1 %; 8, 2: 3.5 %; 11, 3: 3.3 %). The claim is
+  about this protocol's readings on that host, noise included, not a placement's cost apart from it. The plain build is
+  timed and shown beside the bound; the gate judges the shipped build.
+- *Cleared, or not.* A row is bounded when that reading, at its worst clock end, is at most log(1 + the declared
+  precision), 3 % by default. A loss is signalled when the r-th smallest, at its best end, is above zero: a signalled row
+  never clears, however small its loss. A fix clears when every required row is bounded and none signals.
+- *Two looks at most, one attempt each.* What the first look doesn't clear, a second on ten fresh orders (r = 2, 1.1 %)
+  may, alone. Together a row slower than the precision passes at most 4.6 % of the time. A loss is confirmed when both
+  looks signal it on the same row. A look is spent by its first timed reading, whatever comes after: a metric missing, a
+  killed or disturbed block, a failed run. It is resumed by nothing; the host keeps its mark, and the same question meets it
+  however it is asked: names in another order, another count of link orders, a commit that changes no product file. Only an
+  interruption before that reading starts again. The reader checks the declaration against this rule again and against
+  the digest its attempt recorded before anything was timed; and that the report and the settings read before the first
+  block, kept as they were when it began, are of the job's latest attempt, the report of these very passes. It reads the
+  cases as the harness holds them.
+- *The clock.* Each raw reading is checked by its printed unit, which the tool declares (`time_digits`; a tool that says
+  nothing prints as v1.5.0 does); the clock's own grid is measured in every block. What the two may add to a bound is at
+  most a tenth of the precision, else the row stays undecided.
+- *The settings.* Both trees print the settings they run with; a pair that differs is refused before its first block,
+  each setting and both values named, unless `--changes` names it as the change under test. An older tree prints its own
+  through its measurement commit: its product tree plus what the perf lab and the two DL tools print. Git's list of that
+  difference is kept beside the result, and a path outside those tools' sources is no verdict. Where a tree prints
+  none, before the first block or in any one process, the pair is a diagnostic, "settings not checked", and clears
+  nothing. The printed settings stay with the
+  job's results: a page or a commit message never quotes them.
+
+`probes/paired-rule.py` runs the whole rule, through the code that decides, on simulated comparisons: how often a real
+loss passes, how often none is called one, and how often a row without a loss clears.
 
 **Trade-offs and exceptions.** [release-tradeoffs.toml](release-tradeoffs.toml) is the only thing
 that accepts what the bar forbids, and only its `approver` adds to it. Each entry carries the approval:
