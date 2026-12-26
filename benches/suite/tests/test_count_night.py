@@ -147,6 +147,8 @@ class Report(unittest.TestCase):
         self.lab = "d" * 40
         self.lab_sums, self.features, self.crates = "3" * 64 + "  lab-before\n" + "4" * 64 + "  lab-after", ("one\ntwo", "two\nthree"), "all"
         self.start = "same"
+        # The release that stays beside the last one, where there are two.
+        self.first = None
         # Of a row that asks for it: the branches a call mispredicts on each side, and the code lines it misses.
         self.wrong, self.missed = (5000, 5000), (112, 112)
         # The instructions a call of it on the release, as its simulated runs count them.
@@ -169,10 +171,10 @@ class Report(unittest.TestCase):
         return str(file)
 
     def write(self):
-        counts = ["\t".join(map(str, (side, name, calls, run, 1_000_000 + calls * each + (self.noise.get((side, name), 0) if calls == 200 and run < 3 else 0), 0, self.said_by.get((side, name, calls), "rows 7"))))
+        counts = ["\t".join(map(str, (side, name, calls, run, 1_000_000 + round(calls * each) + (self.noise.get((side, name), 0) if calls == 200 and run < 3 else 0), 0, self.said_by.get((side, name, calls), "rows 7"))))
                   for (side, name), each in self.calls.items() for calls in (100, 200) for run in range(1, self.runs + 1)]
         for name, text in {"pair.txt": self.pair, "sha256.txt": self.sums, "host.txt": "host h", "tools-after.txt": "release: 1", "tool.txt": "c" * 40 + "\n" + self.lab,
-                           "plan.json": json.dumps({"start": self.start, "code": self.code, "runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "crates": self.crates, "of": 9, "rows": self.rows}),
+                           "plan.json": json.dumps({"start": self.start, "code": self.code, "runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "first": self.first, "crates": self.crates, "of": 9, "rows": self.rows}),
                            "lab-sha256.txt": self.lab_sums, "lab-features-before.txt": self.features[0], "lab-features-after.txt": self.features[1], "asked.json": json.dumps(self.asked), "counts.tsv": "\n".join(counts), "complete": ""}.items():
             (self.out / name).write_text(text + "\n", encoding="utf-8")
         (self.out / "logs").mkdir(exist_ok=True)
@@ -323,6 +325,96 @@ class Report(unittest.TestCase):
         # A job without a count has no start of its own to hold against theirs.
         self.report(result={"state": "failed"}, best=[now])
         self.assertNotIn(changed, night.table(self.said))
+
+    def two(self, before: float, after: float, name: str = "tag") -> str:
+        """From now on v0 is the last release and v-1 the first; the table counted at v0's tag, with "other" at BEFORE and AFTER a call."""
+        self.first = {"name": "v-1", "commit": "9" * 40}
+        with mock.patch.multiple(self, pair="9" * 40 + " " + "a" * 40, calls={**self.calls, ("before", "other"): before, ("after", "other"): after}):
+            self.report()
+            return self.kept(name)
+
+    def tonight(self, before: float, after: float, *best: str) -> dict:
+        self.calls |= {("before", "other"): before, ("after", "other"): after}
+        return self.report(best=best)["other"]
+
+    def test_a_row_is_judged_by_the_last_release_and_stays_open_against_the_first(self):
+        tag = self.two(1000, 1060)
+        # Level with v0, and 6 % above v-1 as v0 is: no cry, but a place above the quiet rows and in the first line.
+        row = self.tonight(1060, 1060, tag)
+        self.assertEqual((row["says"], row["first"]["says"], row["first"]["new"]), ("no more", "slower", False))
+        self.assertAlmostEqual(row["first"]["change"], 0.06)
+        self.assertEqual(self.said["rows"][0]["row"], "other")
+        lines = night.table(self.said).splitlines()
+        self.assertIn("; 1 slower than v-1 and open: other; ", lines[0])
+        self.assertIn("| against v-1 |", next(line for line in lines if line.startswith("| row |")))
+        self.assertIn("| +6.00 %, open |", next(line for line in lines if line.startswith("| other |")))
+        # Two spreads: within half a bound of the limit (0.5 %) it is about level. Repaired, it is open no more.
+        for after, says in ((1007.6, "slower"), (1007.4, "about level"), (1002.6, "about level"), (1002.4, "no slower"), (900, "no slower")):
+            with self.subTest(after):
+                self.assertEqual(self.tonight(1060, after, tag)["first"]["says"], says)
+        self.assertIn("; 0 slower than v-1 and open; ", night.table(self.said).splitlines()[0])
+
+    def test_a_row_that_became_slower_than_the_first_release_stands_first_once(self):
+        tag = self.two(1000, 1000)
+        # 0.4 % a night, each within its bound of v0's night before, or at once.
+        row = self.tonight(1000, 1008, tag)
+        self.assertEqual((row["says"], row["first"]["says"], row["first"]["new"], self.said["rows"][0]["row"]), ("more", "slower", True, "other"))
+        self.assertIn("| **+0.80 %, open, new** |", night.table(self.said))
+        self.assertFalse(self.tonight(1000, 1008, tag, self.kept("last"))["first"]["new"])
+
+    def test_the_last_release_s_own_count_tells_where_the_tag_s_table_no_longer_holds(self):
+        # The same program counts 1 % more than at the tag: what the row does has changed, and v-1 wasn't asked.
+        tag = self.two(1000, 1060)
+        row = self.tonight(1070.6, 1070.6, tag)
+        self.assertEqual((row["says"], row["first"]["says"], "above" in row), ("no more", "to be counted again", False))
+        self.assertIn("; 1 to be counted again against v-1: other; ", night.table(self.said).splitlines()[0])
+        # A classification may differ by its whole bound from job to job.
+        for landing, says in (("rebuild", "to be counted again"), ("classify-horn", "slower")):
+            with self.subTest(landing):
+                self.rows["other"] = {"case": "c", "crates": ["nrese-store"], "landing": landing, "bound": 0.01, "sizes": [100, 200]}
+                self.asked.pop("other", None)
+                self.assertEqual(self.tonight(1068.5, 1068.5, self.two(1000, 1060))["first"]["says"], says)
+        # A row that the tag's table doesn't have, or not so.
+        self.rows["other"] = {**self.rows["star"], "query": "s/other"}
+        self.asked["other"] = self.asked["star"]
+        self.assertEqual(self.tonight(1060, 1060, tag)["first"]["says"], "not counted")
+
+    def test_a_direct_count_of_the_first_release_is_taken_and_tells_a_wrong_product(self):
+        tag = self.two(1000, 1060)
+        for direct, says, change in ((1062, "slower", 0.062), (1070, "to be counted again", None)):
+            with self.subTest(direct):
+                with mock.patch.multiple(self, pair="9" * 40 + " " + "b" * 40, calls={**self.calls, ("before", "other"): 1000, ("after", "other"): direct}):
+                    self.report()
+                    counted = self.kept("direct")
+                row = self.tonight(1060, 1060, tag, counted)
+                self.assertEqual(row["first"]["says"], says)
+                if change:
+                    self.assertAlmostEqual(row["first"]["change"], change)
+
+    def test_a_new_release_throws_no_best_away(self):
+        self.first = {"name": "v-1", "commit": "9" * 40}
+        # Counted against v-1 before v0 was there: 20 % cheaper. Tonight 10 % cheaper than v-1, and 5 % than v0.
+        with mock.patch.multiple(self, pair="9" * 40 + " " + "c" * 40, calls={**self.calls, ("after", "other"): 800}):
+            self.report()
+            old = self.kept("old")
+        tag = self.two(1000, 947)
+        row = self.tonight(947, 900, tag, old)
+        self.assertEqual((row["says"], row["rose"], row["best"]), ("fewer", True, "ccccccccc"))
+        self.assertAlmostEqual(row["above"], 0.125)
+        # Without the tag's table nothing is known against v-1.
+        row = self.tonight(947, 900, old)
+        self.assertEqual((row["first"]["says"], "above" in row), ("not counted", False))
+        self.assertIn("no table of 999999999 to aaaaaaaaa was given", self.said["best"])
+
+    def test_a_row_that_the_first_release_answers_otherwise_is_no_loss_and_keeps_its_best(self):
+        self.rows["other"] = {"case": "c", "crates": ["nrese-store"], "landing": "rebuild", "bound": 0.005, "sizes": [100, 200]}
+        self.asked.pop("other")
+        self.said_by = {("before", "other", calls): "rows 6" for calls in (100, 200)}
+        tag, self.said_by = self.two(1000, 1000), {}
+        row = self.tonight(1000, 1100, tag)
+        self.assertEqual((row["says"], row["first"]["says"], row["rose"]), ("more", "answers otherwise", True))
+        self.assertAlmostEqual(row["above"], 0.1)
+        self.assertIn("; 0 slower than v-1 and open; ", night.table(self.said).splitlines()[0])
 
     def test_a_table_that_is_no_basis_is_left_out_and_named(self):
         self.report()
