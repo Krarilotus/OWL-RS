@@ -138,6 +138,11 @@ class Settings(unittest.TestCase):
         env = self.virtuoso(clients=64, DOCKER_MEMORY="8g", **sweep["tracks"]["defaults"])
         self.assertEqual((env["VIRT_PARAMETERS_SERVERTHREADS"], env.get("VIRT_HTTPSERVER_SERVERTHREADS")), ("10", None))
 
+    def test_jena_has_the_stack_a_long_path_needs(self):
+        box = Box()
+        adapters.Jena().serve(self.context(box, DOCKER_MEMORY="8g", JAVA_HEAP="4g"), "store", "none")
+        self.assertEqual(box.specs[0].env["JVM_ARGS"].split(), ["-Xmx4g", "-Xss1g"])
+
     def load(self, adapter, inputs=("/data/x.nt",), answer=lambda command: 0, **settings):
         box = Box(answer)
         step = adapter.load(self.context(box, DOCKER_MEMORY="8g", DOCKER_CPUS="8", **settings), "store", list(inputs), "none")

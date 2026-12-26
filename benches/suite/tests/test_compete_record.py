@@ -245,6 +245,23 @@ class BothViews(unittest.TestCase):
         level = lambda received: {r["status"] for r in self.cycle(received=received, clients=(32,))[2] if r["item"] == "clients-32"}
         self.assertEqual((level("40"), level("41")), ({"failed"}, {"ok"}))
 
+    def test_a_query_that_timed_out_at_first_is_owed_no_receipt(self):
+        # One query answered three times, one never: three receipts are all there can be.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = {"queries": [{"id": "a", "first_ms": 1.0, "latencies_ms": [1.0, 1.0]},
+                                  {"id": "b", "first_ms": None, "latencies_ms": [], "error": "operation timed out"}], "throughput": None}
+            (root / "r.json").write_text(json.dumps(report), encoding="utf-8")
+            suite = driver.Suite.__new__(driver.Suite)
+            suite.prompt_library = root / "library.so"
+            command = ["harness", "--warmup", "1", "--report-json", str(root / "r.json")]
+            for received in (3, 2):
+                suite.host_command = lambda *_, environ: Path(environ["PROMPT_ACK_COUNT"]).write_text(str(received), encoding="utf-8")
+                if received == 3:
+                    suite.client(command, root / "r.txt", True)
+                else:
+                    self.assertRaises(ValueError, suite.client, command, root / "r.txt", True)
+
 
 class ReplayedLog(unittest.TestCase):
     def test_its_queries_are_in_the_record(self):
