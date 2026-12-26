@@ -320,7 +320,9 @@ class Suite:
             # A warm-up that timed out had nothing to receive.
             sent = (sum(len(q.get("latencies_ms") or []) for q in mix["queries"]) + int(command[command.index("--warmup") + 1])
                     * sum(q.get("first_ms") is not None for q in mix["queries"]) + ((mix.get("throughput") or {}).get("completed") or 0))
-            received = int(told.read_text(encoding="utf-8") or 0) if told.exists() else 0
+            if not told.exists():  # the library writes it at the client's end, for no receive too
+                raise ValueError("the client left no count of its receives: it didn't run with the library that acknowledges at once")
+            received = int(told.read_text(encoding="utf-8"))
             if received < sent:
                 raise ValueError(f"the client acknowledged {received} receives at once for {sent} queries")
 
@@ -831,6 +833,8 @@ class Suite:
             # than allowing a failed launcher to reuse it as this run's success.
             if not self.args.dry_run and report.exists():
                 raise ValueError(f"report already exists: {report}")
+            if address is None:
+                raise ValueError("the server can't be reached at its own address")
             self.client(command, ctx.logs / f"queries{suffix}.txt", prompt)
             if self.args.dry_run:
                 return
