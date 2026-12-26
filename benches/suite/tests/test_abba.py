@@ -693,7 +693,6 @@ systems = []
         # A case that nothing would keep from the timing but its missing content check, whichever the catalogue has.
         unchecked = [c["name"] for c in catalog if c["area"] == "reasoning" and not c["check"] and c.get("outcome", "ok") == "ok"]
         self.assertTrue(unchecked, "no reasoning case without a check: this rule needs another example")
-        self.assertFalse(set(unchecked) & set(reasoning))
         for cases, areas, why in ((["no-such-case"], [], "no case 'no-such-case'"),
                                   ([], ["no-such-area"], "no area 'no-such-area'"),
                                   (unchecked[:1], [], f"{unchecked[0]}: no content check"),

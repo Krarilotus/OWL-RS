@@ -177,15 +177,8 @@ cap_gb = 6
 systems = ["nemo:owl2-rl", "jena:owl-horst", "graphdb:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 hangs = { "jena:owl-horst" = "6 Oct 2026: Jena's OWL rules gave no answer to the count within 900 s nor to q01 after 27 min in all (lazy reasoning over a 1.3 M-pair clique); stopped, recorded, not run again" }
 pinned = "NRESE 5 Oct 2026, the closure Nemo and owlrl agree with (run record office-b); 21 Nov 2026 +12 (1,399,563 to 1,399,575): the rule table's premise-free statements this data doesn't already hold (prp-ap, cls-nothing1) and owl:Nothing's scm-cls statements, by a diff of both closures"
-# LUBM 10 under OWL 2 RL infers 830,018 statements: rl-single-thread, mem-reason-2g, alloc-lubm10 and
-# rule-work-lubm10 check it, and the three equality cases build on it. Nemo, another engine, derives
-# 829,971 of them with the W3C tables as rules (../reasoning/nemo/README.md). Its rule file leaves out
-# the other 47 and says so:
-# - 32 of dt-type1, `dt rdf:type rdfs:Datatype` for each datatype of OWL 2 RL: the file has no Table 8;
-# - 15 that need no premise, axioms to it: prp-ap's nine annotation properties, cls-thing and
-#   cls-nothing1 (owl:Thing and owl:Nothing are classes), and scm-cls for these two, each its own
-#   subclass and equivalent class.
-# Both sides leave out eq-ref, `x sameAs x` for every term.
+# LUBM 10 under OWL 2 RL infers 830,018 statements, Nemo's 829,971 and 47 that its rule file leaves out:
+# ../reasoning/nemo/README.md. The three equality cases build on this count too.
 [[case]]
 name = "rl-single-thread"
 area = "reasoning"
@@ -197,19 +190,15 @@ args = ["--reason", "owl2-rl", "--reason-runs", "6", "--threads", "1"]
 queries = ""
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 830018 }
-older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1, and scm-cls for owl:Thing and owl:Nothing)" } }
-pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out, explained above rl-single-thread"
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: the statements without a premise (benches/reasoning/nemo/README.md)" } }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out (benches/reasoning/nemo/README.md)"
 route = {}
 cap_gb = 4
 systems = ["nemo:owl2-rl"]
 home_turf = "glog-vlog"
 
-# LUBM 10 under full RDFS infers 526,325 statements. Nemo derives 526,313 of them with W3C's patterns and
-# axioms as rules (../reasoning/nemo/rdfs-full.rls), and nothing else. The other 12 are six each about
-# rdf:HTML and rdf:XMLLiteral: NRESE recognises both as datatypes, that file only the two that RDF 1.1
-# Semantics requires (section 8 leaves the choice open). Whoever wrote that file had read NRESE's own rules
-# before, so owlrl, the reference implementation by other authors, is its check on LUBM 1. Both sides leave
-# out rdfD1, a new blank node for each typed literal, and the infinitely many axioms of rdf:_1, rdf:_2, ....
+# LUBM 10 under full RDFS infers 526,325 statements, Nemo's 526,313 and 12 about two more datatypes:
+# ../reasoning/nemo/README.md.
 [[case]]
 name = "rdfs-full-lubm10"
 area = "reasoning"
@@ -221,7 +210,7 @@ args = ["--reason", "rdfs-full", "--reason-runs", "25", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 526325 }
-pinned = "Nemo's 526,313 by W3C's patterns and axioms, and six statements for each of two more datatypes, explained above"
+pinned = "Nemo's 526,313 by W3C's patterns and axioms, and six statements for each of two more datatypes (benches/reasoning/nemo/README.md)"
 route = {}
 cap_gb = 4
 systems = ["qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -1654,8 +1643,8 @@ args = ["--reason", "owl2-rl", "--reason-runs", "30", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 830018 }
-older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1, and scm-cls for owl:Thing and owl:Nothing)" } }
-pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out, explained above rl-single-thread"
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: the statements without a premise (benches/reasoning/nemo/README.md)" } }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out (benches/reasoning/nemo/README.md)"
 route = { "peak_mib" = "<= 2048" }
 cap_gb = 2
 systems = []
@@ -2693,8 +2682,8 @@ args = ["--reason", "owl2-rl", "--reason-runs", "30", "--runs", "30", "--count-a
 queries = "lubm"
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 830018 }
-older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1, and scm-cls for owl:Thing and owl:Nothing)" } }
-pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out, explained above rl-single-thread"
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: the statements without a premise (benches/reasoning/nemo/README.md)" } }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out (benches/reasoning/nemo/README.md)"
 route = {}
 cap_gb = 4
 systems = []
@@ -3184,8 +3173,8 @@ args = ["--reason", "owl2-rl", "--reason-runs", "30"]
 queries = ""
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 830018 }
-older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1, and scm-cls for owl:Thing and owl:Nothing)" } }
-pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out, explained above rl-single-thread"
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: the statements without a premise (benches/reasoning/nemo/README.md)" } }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out (benches/reasoning/nemo/README.md)"
 route = {}
 cap_gb = 4
 systems = []
@@ -3209,7 +3198,7 @@ systems = []
 guards = ["investigation #1, #2, B2"]
 
 # What the three equality cases infer, derived from the OWL 2 RL rules (Profiles, section 4.3), not read
-# from a run: LUBM 10's 830,018 statements (explained above rl-single-thread) and what the equality
+# from a run: LUBM 10's 830,018 statements (../reasoning/nemo/README.md) and what the equality
 # adds. An equality adds, by eq-sym and eq-trans, four sameAs
 # statements for a class of two (both directions, and each member to itself), and by eq-rep-s and
 # eq-rep-o every statement of one member to the other.
