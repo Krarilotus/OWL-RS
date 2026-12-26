@@ -620,8 +620,8 @@ fn a_restore_takes_only_a_directory_that_holds_nothing() {
             (FILE, "role other\n", FILE),
             ("reasoning.state", "x", "reasoning.state"),
             ("store.hold", "x", "store.hold"),
-            // No directory: a log can't be ruled out, nor be made there.
-            ("wal", "x", "holds a store"),
+            // No directory: told by the error of reading it, after its path.
+            ("wal", "x", "wal: "),
             (
                 "quarantine/converted-00000000000000000002-1.jsonl",
                 "{}\n",

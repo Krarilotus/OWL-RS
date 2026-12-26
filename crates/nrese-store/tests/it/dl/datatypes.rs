@@ -304,10 +304,12 @@ fn a_date_under_a_datatype_defined_as_every_value_is_told_consistent() {
 /// In one commit, in a later one, and opened again.
 #[test]
 fn a_datatype_whose_literals_arent_judged_leaves_no_proof_where_an_axiom_names_it() {
-    const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
     let mut wrong = Vec::new();
     for (datatype, form) in [
-        (format!("<{RDF}JSON>"), "{"),
+        (
+            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON>".to_owned(),
+            "{",
+        ),
         ("xsd:ENTITY".to_owned(), "1"),
         ("xsd:ENTITIES".to_owned(), "1"),
         ("xsd:NOTATION".to_owned(), "1"),

@@ -152,9 +152,9 @@ pub fn read_manifest(dir: &Path) -> StoreResult<ImageManifest> {
 
 /// Restores the backup in `backup` and the WAL segments in `logs` after it (an archive,
 /// `wal-archive/` of a store with `wal_archive`, and the store's live `wal/` where it is
-/// still there) into `data_dir`, which must be empty apart from `LOCK`, `store.role` and an empty `wal/`,
-/// up to revision `until` and the commits made up to `until_micros` (microseconds since
-/// 1970; else as far as the log goes). The image alone, without `logs` or a point to stop at,
+/// still there) into `data_dir`, which must be empty apart from `LOCK`, `store.role` and an
+/// empty `wal/`, up to revision `until` and the commits made up to `until_micros` (microseconds
+/// since 1970; else as far as the log goes). The image alone, without `logs` or a point to stop at,
 /// needs only a `data_dir` that holds no store, as [`restore_image`] does: what else is there
 /// stays. Returns the manifest, the revision restored, and
 /// why recovery stopped with the time of the last commit kept. The replay's merges are not
@@ -397,24 +397,24 @@ pub fn place_image(
     Ok(manifest)
 }
 
-/// Refuses a directory that holds a store: a checkpoint, or a `wal` that isn't an empty directory.
+/// Refuses a directory that holds a store: a checkpoint, or a `wal` with something in it. What
+/// can't be read is refused with its error, as is a `wal` that is no directory.
 fn check_holds_no_store(data_dir: &Path) -> StoreResult<()> {
-    let holds_store = |dir: &Path| -> bool {
-        fs::read_dir(dir).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.ends_with(".nck")
-                    || (name == "wal"
-                        && !fs::read_dir(entry.path()).is_ok_and(|mut wal| wal.next().is_none()))
-            })
-        })
-    };
-    if holds_store(data_dir) {
-        return Err(StoreError::Configuration(format!(
-            "{} holds a store: restore into an empty data directory",
-            data_dir.display()
-        )));
+    for entry in fs::read_dir(data_dir).map_err(|e| io(e, data_dir))? {
+        let entry = entry.map_err(|e| io(e, data_dir))?;
+        let (name, path) = (entry.file_name(), entry.path());
+        if name.to_string_lossy().ends_with(".nck")
+            || name == "wal"
+                && fs::read_dir(&path)
+                    .map_err(|e| io(e, &path))?
+                    .next()
+                    .is_some()
+        {
+            return Err(StoreError::Configuration(format!(
+                "{} holds a store: restore into an empty data directory",
+                data_dir.display()
+            )));
+        }
     }
     Ok(())
 }
