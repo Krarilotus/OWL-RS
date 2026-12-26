@@ -1128,6 +1128,12 @@ def run_case(case: dict, label: str, rep: int, sweep_order: str | None = None) -
     case = measured(case)
     expect = ensure_data(case["data"])
     alt_expect = ensure_data(case["data_alt"]) if case.get("data_alt") else {}
+    for path, want in case.get("check", {}).items():
+        # The file is found by its name; without the answer asked for, a right one would read as wrong.
+        spec, known = (case["data_alt"], alt_expect) if path.startswith("alt.") else (case["data"], expect)
+        if isinstance(want, str) and want.startswith("expect.") and want.removeprefix("expect.") not in known:
+            raise RuntimeError(f"missing input: {data_file(spec)}.expect.json, an older generator's, doesn't hold "
+                               f"{want.removeprefix('expect.')}; without that file the data is made again")
     for extra in case.get("extra", []):
         ensure_data(extra)
     data = data_file(case["data"])
@@ -1546,12 +1552,13 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         # request (curl's time_total; the server's start and, for a classification, the load outside
         # it), its answer as the case checks it, its scope's peak (the load included). One wrong
         # answer makes the case wrong; a process without an answer ends it, its checks unchecked.
-        times, wall, judged, asked = [], 0.0, [], ENDPOINT_TOOLS[tool]
+        times, loads, wall, judged, asked = [], [], 0.0, [], ENDPOINT_TOOLS[tool]
         for i in range(int(case.get("processes", 1))):
             command = ["bash", "-c", endpoint_script(data, free_port(), f"/out/{name}", tool)]
             code, out, err, w = container(name, case["cap_gb"], command, timeout=timeout_s)
             wall += w
             found = ENDPOINT_REQUEST.findall(err)
+            loads += [float(seconds) * 1000 for seconds in ENDPOINT_LOAD.findall(err)]
             one: dict = {}
             if code == 0 and not found:
                 code, err = 1, f"{err}\nno {asked} request (fast-endpoint-request)"
@@ -1585,6 +1592,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 break
         result = {"samples_ms": times, "phase_samples": {"request": times},
                   "whole_ms": statistics.median(times) if times else None,
+                  "load_ms": statistics.median(loads) if loads else None,
                   **next((one for one in judged if any(check(p, want, one, expect, alt_expect)["ok"] is False
                                                        for p, want in case.get("check", {}).items())), judged[-1] if judged else {})}
         record["wall_s"] = round(wall, 2)
@@ -1793,6 +1801,7 @@ ENDPOINT_ENV = {"NRESE_STORE_MODE": "in-memory", "NRESE_REASONING_MODE": "disabl
 # ontology's consistency in the load, one write, which is the request timed; then it is asked for its word.
 ENDPOINT_TOOLS = {"endpoint-classify": "classification", "endpoint-consistency": "consistency"}
 ENDPOINT_REQUEST = re.compile(r"^fast-endpoint-request (\d{3}) (\S+)$", re.M)
+ENDPOINT_LOAD = re.compile(r"^fast-endpoint-load \d{3} (\S+)$", re.M)
 # An answer the server didn't give: not 200, or marked refused, undecided or incomplete. No answer
 # to judge, so never a wrong one and never a pass (as QUERY_MEMORY_LIMIT); no case declares it.
 NOT_ANSWERED = "not-answered"
@@ -1805,8 +1814,8 @@ def free_port() -> int:
 
 
 def endpoint_script(data: str, port: int, out: str, tool: str = "endpoint-classify") -> str:
-    """The shell that serves `data` on `port` and asks the tool's question once: the timed request's
-    status and seconds on stderr (ENDPOINT_REQUEST), its answer in `out`.json."""
+    """The shell that serves `data` on `port` and asks the tool's question once: the load's and the timed
+    request's status and seconds on stderr (ENDPOINT_LOAD, ENDPOINT_REQUEST), its answer in `out`.json."""
     base, word = f"http://127.0.0.1:{port}", tool == "endpoint-consistency"
     said = "-w 'fast-endpoint-request %{http_code} %{time_total}\\n'"
     env = " ".join(f"{k}={v}" for k, v in {**ENDPOINT_ENV, **({"NRESE_REASONING_MODE": "owl2-dl"} if word else {}), "NRESE_BIND_ADDR": f"127.0.0.1:{port}"}.items())
@@ -1817,7 +1826,7 @@ def endpoint_script(data: str, port: int, out: str, tool: str = "endpoint-classi
             "2>/dev/null || { echo 'endpoint: the server ended before it was ready' >&2; exit 3; }; sleep 0.1; done; "
             f"c=$(curl -sS -o {out}-load.txt --max-time 300 -X PUT -H 'Content-Type: application/n-triples' "
             f"--data-binary @{data} '{base}/dataset/data?default' -w '%{{http_code}} %{{time_total}}'); "
-            "case ${c%% *} in 2??) ;; *) echo \"endpoint: the load answered $c\" >&2; exit 4;; esac; "
+            "case ${c%% *} in 2??) ;; *) echo \"endpoint: the load answered $c\" >&2; exit 4;; esac; echo \"fast-endpoint-load $c\" >&2; "
             + (f"echo \"fast-endpoint-request $c\" >&2; curl -sSf -o {out}.json --max-time 30 {base}/dataset/info" if word else
                f"curl -sS -o {out}.json --max-time 310 {said} '{base}/dataset/classification' >&2"))
 

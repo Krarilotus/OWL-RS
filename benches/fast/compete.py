@@ -422,8 +422,8 @@ def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dic
 
 
 # What a time of each route covers, on both sides (the record states it).
-DL_SPAN = ("reading the file to the answer, process and JVM start left out; NRESE's at its endpoint is the one request timed: "
-           "a consistency's holds the load, a classification's doesn't; a classification's also holds writing its "
+DL_SPAN = ("reading the file to the answer, process and JVM start left out; NRESE's at its endpoint is the load, which decides "
+           "a consistency, and for a classification the request after it; a classification's also holds writing its "
            "result, Konclude's also the conversion of the file to its syntax and its own process start")
 RULES_SPAN = "the rules alone, as each engine reports them: loading and process start left out"
 
@@ -505,8 +505,11 @@ def nrese_reading(case: dict, run: int) -> dict:
     check = next((c for c in record.get("checks", []) if c["path"] in ANSWERS), {})
     answer = next((a for a in (check.get("got"), result.get("answer"), result.get("hash"), result.get("subsumptions")) if a is not None), None)
     right = record["status"] in ("ok", "off-route")  # off its route, an answer is still right and its time its own
+    ms = record.get("metric")
+    if case.get("tool") == "endpoint-classify" and ms is not None:
+        ms += result["load_ms"]  # the case's own time is the request alone; a reference's starts at the file
     return {"status": record["status"], "answer": str(answer) if answer is not None and (right or record["status"] == "wrong") else None,
-            "ms": record.get("metric") if right else None, "detail": "; ".join(record.get("notes", []))}
+            "ms": ms if right else None, "detail": "; ".join(record.get("notes", []))}
 
 
 def comparator(what: str, argv: list[str], timeout: float, memory_gb: int, name: str) -> subprocess.CompletedProcess | None:
