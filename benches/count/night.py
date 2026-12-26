@@ -441,8 +441,8 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
             else:
                 found |= {name: judge({}, name, plan, asked) for name, row in rows.items() if "fits" in row}
                 said["planted"] = plant(rows, found) or "found"
-                for name in (name for name, row in rows.items() if "code" in row and "ratio" in found[name][1]):
-                    found[name][1].update(missed(out, name, rows[name], plan))
+                for name in (name for name, row in rows.items() if "code" in row):
+                    found[name][1].update(missed(out, name, rows[name], plan) if "ratio" in found[name][1] else {"lines": None, "branches": None})
                 if said["planted"] != "found":
                     found = report.alike(f"no count: {said['planted']}", rows)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -472,8 +472,9 @@ def table(said: dict) -> str:
     of = f" of {said['of']}" if part else ""
     held = [row["rose"] for row in rows if "rose" in row]
     best = f"{sum(held)} of the {len(held)} rows with a best rose above it" if held else "no row has a best to compare with"
-    simulated_rows, timed = sum("lines" in row for row in rows), [row["row"] for row in rows if row["time"] == TIMED]
-    waits = f"{len(timed)} of {simulated_rows} simulated rows to be timed{': ' * bool(timed)}{', '.join(timed)}; " if simulated_rows else ""
+    timed = [row["row"] for row in rows if row["time"] == TIMED]
+    known, lost = ([row["row"] for row in rows if "branches" in row and bool(row["branches"]) == there] for there in (True, False))
+    waits = f"{len(timed)} of {len(known)} simulated rows to be timed{': ' * bool(timed)}{', '.join(timed)}{', not known: ' * bool(lost)}{', '.join(lost)}; " if known or lost else ""
     text = [f"**{'A check of the tool, one commit against itself, no comparison: ' if said['itself'] else ''}{pair or 'No pair'}. "
             f"{part}{len(rows)}{of} rows for {said['cases']}. {more} counted more than their bound against {pair.partition(' to ')[0] or 'the release'}, "
             f"{best}; {waits}{within} more, within their bound; {unknown} not known{f'; {astray} off their route' if astray else ''}.** "
