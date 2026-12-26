@@ -1108,8 +1108,10 @@ impl Snapshot {
     /// ([`crate::index::GROUP_PART`] entries each: a cut, a vector and at least four counts).
     /// The slices running at once cover disjoint ranges, so their parts are at most the
     /// runs' entries over a part, and two more a run and slice. As many at once as `room`
-    /// holds, at least one, no more than the pool's threads nor than there are slices. So a
-    /// walk is refused only where a slice of one word has no room, on any number of threads.
+    /// holds, at least one, no more than the pool's threads nor than there are slices. No
+    /// room narrows a slice below a 256th of the words, as 64 threads cut them: each graph of a
+    /// merge walks every slice, and nothing stops it between them. So a walk is refused only
+    /// where such a slice has no room, on any number of threads.
     fn walk_scratch(&self, words: usize, per: usize, room: usize) -> (usize, usize, usize) {
         let runs = self.version.runs().count().max(1);
         let entries: u64 = self.version.runs().map(|run| run.entries()).sum();
@@ -1119,7 +1121,8 @@ impl Snapshot {
         let shared = entries as usize / crate::index::GROUP_PART * part;
         let (word, own) = (64 * 16 * runs * 2, 2 * runs * part);
         let room = room.saturating_sub(shared);
-        let per = per.min(room.saturating_sub(own) / word).max(1);
+        let least = words.div_ceil(256).clamp(1, per);
+        let per = (room.saturating_sub(own) / word).clamp(least, per);
         let slice = per * word + own;
         let most = words.div_ceil(per).min(rayon::current_num_threads()).max(1);
         let running = (room / slice).clamp(1, most);
@@ -1458,12 +1461,12 @@ mod corpus_walk_tests {
     }
 
     /// Spec (`docs/limits.md`, "Memory and stopping"): a query is refused only where what it needs
-    /// doesn't fit. A walk over 10,000 literals needs its bits, 8 bytes a word, and one slice of
-    /// one word: its counts and as many again (2,048 bytes), its two parts (192), and the parts
-    /// the run is grouped in. With that room and with any more it is answered, on one thread as on
-    /// sixteen; a byte less, and it is refused.
+    /// doesn't fit. A walk over 20,000 literals needs its bits, 8 bytes a word, and one slice of a
+    /// 256th of its words, 2: their counts and as many again (2,048 bytes a word), its two parts
+    /// (192), and the parts the run is grouped in. With that room and with any more it is
+    /// answered, on one thread as on sixteen; a byte less, and it is refused.
     #[test]
-    fn a_corpus_walk_is_answered_wherever_one_word_fits_on_any_number_of_threads() {
+    fn a_corpus_walk_is_answered_wherever_a_256th_fits_on_any_number_of_threads() {
         let ex = |local: &str| NamedNode::new_unchecked(format!("http://example.com/{local}"));
         let engine = crate::Engine::new(crate::EngineConfig {
             background_maintenance: false,
@@ -1471,7 +1474,7 @@ mod corpus_walk_tests {
         })
         .unwrap();
         let mut tx = engine.transaction();
-        for i in 0..10_000 {
+        for i in 0..20_000 {
             let text = Literal::new_simple_literal(format!("text {i}"));
             tx.insert(Quad::new(ex("s"), ex("p"), text, GraphName::DefaultGraph).as_ref());
         }
@@ -1481,7 +1484,8 @@ mod corpus_walk_tests {
         let runs: Vec<_> = snapshot.version.runs().collect();
         assert_eq!(runs.len(), 1);
         let parts = runs[0].entries() as usize / crate::index::GROUP_PART * 96;
-        let least = words * 8 + 2_048 + 192 + parts;
+        assert_eq!(words.div_ceil(256), 2);
+        let least = words * 8 + 2 * 2_048 + 192 + parts;
         for threads in [1, 16] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -1497,7 +1501,7 @@ mod corpus_walk_tests {
             };
             assert_eq!(documents(least - 1), None, "{threads} threads");
             for limit in (least..least + (128 << 10)).step_by(1_000) {
-                assert_eq!(documents(limit), Some(10_000), "{limit}, {threads} threads");
+                assert_eq!(documents(limit), Some(20_000), "{limit}, {threads} threads");
             }
         }
     }
