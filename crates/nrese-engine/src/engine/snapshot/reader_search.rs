@@ -1456,6 +1456,7 @@ mod corpus_walk_tests {
         assert_eq!(budget.used(), earlier);
         budget.release(earlier);
     }
+
     /// Spec (`docs/limits.md`, "Memory and stopping"): a query is refused only where what it needs
     /// doesn't fit. A walk over 10,000 literals needs its bits, 8 bytes a word, and one slice of
     /// one word: its counts and as many again (2,048 bytes), its two parts (192), and the parts
