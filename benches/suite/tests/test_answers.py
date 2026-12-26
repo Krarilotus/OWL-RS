@@ -387,7 +387,7 @@ class Recording(unittest.TestCase):
             directory = Path(tmp)
             queries = directory / "queries"
             queries.mkdir()
-            for name in ("failed", "good"):
+            for name in ("failed", "good", "good-too"):  # by file name `good-too.rq` comes first, by id `good`
                 (queries / f"{name}.rq").write_text("SELECT ?x { ?x ?p ?o }", encoding="utf-8")
             suite = driver.Suite.__new__(driver.Suite)
             suite.args = SimpleNamespace(dry_run=False, query_runs=1, query_timeout_s=600, order="fixed")
@@ -395,7 +395,7 @@ class Recording(unittest.TestCase):
             suite.harness = lambda: "fixture-harness"
             suite.emit = Mock()
             mix = {"queries": [{"id": "failed", "error": "timeout after 600 s"},
-                               {"id": "good", "rows": 1, "first_ms": 1, "latencies_ms": [1]}]}
+                               *({"id": name, "rows": 1, "first_ms": 1, "latencies_ms": [1]} for name in ("good-too", "good"))]}
             suite.host_command = Mock(side_effect=lambda command, log:
                                       (directory / "queries-cache-off.json").write_text(json.dumps(mix)))
             post = Mock(return_value=(200, select(["x"], [iri("a")])))
@@ -403,11 +403,11 @@ class Recording(unittest.TestCase):
                 suite.queries(SimpleNamespace(logs=directory), Plan("w", "t", queries=queries), "jena",
                               SimpleNamespace(answers_only=False), SimpleNamespace(query="http://fixture"),
                               {"regime": "none", "cache": "off"}, 1)
-            self.assertEqual(post.call_count, 1)
-            self.assertEqual(len(suite.answers.captures), 2)
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(len(suite.answers.captures), 3)
             verdicts = {v["query"]: v for v in suite.answers.verdicts()}
             self.assertEqual(verdicts["failed.rq"]["verdict"], "incomplete")
-            self.assertEqual(verdicts["good.rq"]["verdict"], "reference")
+            self.assertEqual((verdicts["good.rq"]["verdict"], verdicts["good-too.rq"]["verdict"]), ("reference", "reference"))
             self.assertTrue(any(call.kwargs.get("status") == "timeout" for call in suite.emit.call_args_list))
 
     def test_invalid_reports_are_preserved_and_never_launch_answer_recapture(self):
