@@ -248,14 +248,19 @@ reading, still fails.
 
 **Two releases.** A gate can time two baselines, or one build under both names, once.
 
-- *Who decides.* The newest release timed decides, exactly as this section says, whatever a job calls
-  it; an earlier release beside it only tells. `RELEASES` in [suitekit/cases.py](suite/suitekit/cases.py)
-  is the one place that says so: each release by its tree, oldest first, a line more at each release.
+- *Who decides.* The newest release, by its version number, decides, exactly as this section says,
+  whatever a job calls it; an earlier release beside it only tells. `RELEASES` in
+  [suitekit/cases.py](suite/suitekit/cases.py) is the one place that says so: each release by its tree,
+  a line more at each release.
   Where the newest of them isn't among the baselines (a line forgotten, a commit that is no release),
   every baseline decides, the stricter side. The planner names a baseline's release by its commit's
   tree (`GATE_RELEASES`), and the verdict checks it. The verdict's first line says who decided. A
   report that records no releases, one from before this rule: every baseline decides; reports that
   disagree pass nothing.
+- *The plan holds what decides.* A row of a side that decides which was timed and isn't in the plan's
+  family is an error of the round, a case with none of its rows too, so the verdict is NOT PASSED: a
+  plan made for other baselines, or for another build under a name, would leave nothing to decide.
+  Parts timed against different baselines pass nothing together either.
 - *What telling means.* The earlier release is timed, tested and shown in every table as the other.
   Nothing against it blocks, and no confirmation runs for it; one that runs for the last release times
   it too. Its rows are no part of the Holm family: rows that decide nothing would only lower
@@ -264,13 +269,15 @@ reading, still fails.
   release notes' section is written from. It holds each row whose interval lies on the worse side
   against it in any round, or whose cost emerged there: both times, the ratio and its interval, round
   by round, and how many rounds showed it. A row is open until a trade-off naming that release (`against = "v1.5.0"`)
-  covers it in every round that showed it. A row that can't be compared stands there with why. One reading
-  in forty (2.5 %) shows by chance; the verdict's head gives the number to expect, and the rows more
-  rounds showed stand first.
+  covers it in every round that showed it. A row that can't be compared, or that the plan left out,
+  stands there with why. The list shows a row at 2.5 % one-sided (its 95 % interval), whatever the
+  gate's own flag is (4.5 %). So one reading in forty shows by chance; the verdict's head gives the
+  number to expect, and the rows more rounds showed stand first.
 - *Its own count.* Where an earlier release rightly gives another count than the case's `check`, the
   case says so with the reason (`older`). Then that side is checked against it, no other; a third count
-  is wrong on either side, and the head is only ever held to `check`. Never for a query's rows: their times
-  would be of different work.
+  is wrong on either side, and the head is only ever held to `check`. The verdict names each case held
+  to an own count, with both. Never for a query's rows, whose times would be of different work, and
+  never in a paired look, whose two trees must count alike.
 - *Its cost.* A third side adds its share of the timed minutes; `release_gate.py jobs` prints it.
 
 The verdict also counts, over all parts, the catalogue's cases none of them planned ("Not planned"),
@@ -547,7 +554,9 @@ accepts a loss: it names a case, a dimension, optionally the baseline, the large
 loss's interval may reach, and the win that pays for it, which must show as *better* in the same
 report. In every entry, and in a case's `absent`, `base` and `main` mean the two builds they were
 written for (`ENTRY_BUILDS` in suitekit/cases.py), whatever a gate calls so now; a new entry names a
-release. A covered loss is reported as an *accepted trade-off*; anything beyond its bound, without
+release. The `ready` rows of load cases go by the same rule, left out only against the old `base`, so
+A-B-B-A runs and landing timings compare them too: 14 of 1,007 rows over the whole catalogue, 6 of a
+landing's 54. A covered loss is reported as an *accepted trade-off*; anything beyond its bound, without
 its win, or on another dimension blocks. An *absence* accepts that a baseline isn't compared on
 some cases (`cases`, or a `pattern` of their names) because its measurement build can't run
 them yet: it names the baseline (`side`), the reason and the `port` planned to compare them. An *exception* accepts one case's wrong answer: a
