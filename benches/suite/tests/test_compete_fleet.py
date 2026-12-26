@@ -5,6 +5,7 @@ Spec: benches/PROTOCOL.md (every system of a comparison on the same CPUs and the
 container's) and fleet Spec 9 as tests/test_launch_owner.py reads it (every container of a declared job matches
 one declared container, by memory and CPUs). So a job's one declaration is the memory and CPUs every container of
 it runs under, NRESE's and its comparators' alike."""
+import contextlib
 import os
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "fast"))
 import isolation  # noqa: E402,F401
 import compete_fleet  # noqa: E402
 import fast  # noqa: E402
+from suitekit import adapters  # noqa: E402
 from test_job_namespace import BASH  # noqa: E402  (Git's bash on Windows, not WSL's launcher)
 
 CASE = {"name": "mixed", "cap_gb": 4, "semantics": "none", "data": "gen:x", "tool": "tableau",
@@ -102,6 +104,14 @@ class CompeteJobs(unittest.TestCase):
                 compete_fleet.compete.print_queries(case)
                 self.assertEqual(job["containers"], [{"name": "compete", "memory_gb": memory, "cpus": 8}])
                 self.assertEqual(asked[0][asked[0].index("--memory") + 1], f"{memory * 2**30}b")
+                # Its stores run under the same, and the suite is told so: what it is told is what its record names.
+                with patch.object(fast, "quiet_slot", lambda _: contextlib.nullcontext()), \
+                        patch.object(compete_fleet.compete, "results_home", lambda: Path(tmp).resolve()), \
+                        patch.object(fast.hosts, "launch", return_value=subprocess.CompletedProcess([], 0)) as launched:
+                    compete_fleet.compete.suite_run(case, "plain", ["qlever"], 1, "stamp")
+                told = launched.call_args.kwargs["environ"]
+                store = adapters.Context(None, fast.ROOT, fast.ROOT, fast.ROOT, adapters.Mount("-", "/data"), [], 60, told, "t")
+                self.assertEqual((told["DOCKER_MEMORY"], store.memory), (f"{memory}g", f"{memory * 2**30}b"))
 
     def test_a_dl_job_runs_the_kit_s_image_of_its_own_checkout(self):
         # Under its one tag a host may still have an older image, whose runner starts Konclude without its CPUs. The
