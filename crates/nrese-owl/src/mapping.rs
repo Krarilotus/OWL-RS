@@ -147,6 +147,7 @@ impl AssertionEvidence for Box<FoldedAssertions> {
     }
 }
 
+/// This file's hash tables, keyed by term ids (one by a fixed text too): hashed with foldhash.
 type FastSet<T> = HashSet<T, foldhash::fast::RandomState>;
 type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 
@@ -442,7 +443,7 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
         keep: &dyn Fn(Term) -> bool,
         poll: &mut Poll<'_>,
     ) -> Result<Vec<Term>, Stop> {
-        let mut reserved: HashSet<Term> = HashSet::new();
+        let mut reserved: FastSet<Term> = FastSet::default();
         for d in &self.diagnostics {
             poll.tick(1)?;
             if let Diagnostic::Reserved { term } = *d {
@@ -994,7 +995,7 @@ fn data_terms(o: &ReadView, terms: &dyn Terms, poll: &mut Poll<'_>) -> Result<Da
     }
     // IRIs: as the source writes them, else those of the datatype map it has ids for.
     let data_iris = crate::vocab::DATA_IRIS.iter();
-    let known: HashMap<Term, &str> = data_iris
+    let known: FastMap<Term, &str> = data_iris
         .filter_map(|&iri| Some((terms.iri(iri)?, iri)))
         .collect();
     let mut out = DataTerms::default();
@@ -1096,7 +1097,7 @@ type Outgoing = (Term, Term, Term);
 
 #[derive(Default)]
 struct Subjects<'a> {
-    groups: HashMap<Term, Vec<Outgoing>>,
+    groups: FastMap<Term, Vec<Outgoing>>,
     counter: Counter<'a>,
 }
 
@@ -1115,26 +1116,26 @@ impl Subjects<'_> {
 pub struct ReadingContext {
     annotation_properties: AnnotationProperties,
     /// Subjects with an explicit rdf:type owl:Ontology in any graph.
-    ontology_headers: HashSet<Term>,
+    ontology_headers: FastSet<Term>,
     /// Subjects with an explicit rdf:type rdfs:Datatype in any graph.
-    rdfs_datatypes: HashSet<Term>,
+    rdfs_datatypes: FastSet<Term>,
     declared: BTreeMap<Term, Vec<EntityKind>>,
     /// Properties used with literal objects.
-    used_with_literals: HashSet<Term>,
-    used_with_nodes: HashSet<Term>,
-    class_memo: HashMap<Term, Option<ExprId>>,
-    range_memo: HashMap<Term, Option<RangeId>>,
+    used_with_literals: FastSet<Term>,
+    used_with_nodes: FastSet<Term>,
+    class_memo: FastMap<Term, Option<ExprId>>,
+    range_memo: FastMap<Term, Option<RangeId>>,
     /// The blank nodes read as inverse properties.
-    inverses: HashSet<Term>,
+    inverses: FastSet<Term>,
     /// Blank nodes read as operands, and how often.
-    uses: HashMap<Term, u32>,
+    uses: FastMap<Term, u32>,
     /// Triples that belong to a structure (an expression, a list, an n-ary axiom).
-    structural: HashSet<[Term; 3]>,
+    structural: FastSet<[Term; 3]>,
     reserved: FastMap<Term, [bool; 2]>,
     /// The properties declared object or data properties (`owl:ObjectProperty`,
     /// `owl:DatatypeProperty`) or by OWL 2 itself (the four built-in ones), not typed so by a
     /// characteristic: what makes a statement about the ontology no annotation (Table 10).
-    logical: HashSet<Term>,
+    logical: FastSet<Term>,
     shacl: BTreeSet<Term>,
     reified_mains: FastMap<[Term; 3], bool>,
 }
@@ -1170,7 +1171,7 @@ impl TermReading<'_> {
         let declared_data = self.declared_as(EntityKind::DataProperty);
         let declared_object = self.declared_as(EntityKind::ObjectProperty);
         let uses = reads_uses(predicate, declared_data, declared_object);
-        let used = |set: &HashSet<Term>| uses && set.contains(&self.term);
+        let used = |set: &FastSet<Term>| uses && set.contains(&self.term);
         let data = use_kind(UseKindFacts {
             predicate,
             declared_data,
@@ -1206,18 +1207,18 @@ impl ReadingContext {
     fn new(terms: &dyn Terms) -> Self {
         Self {
             annotation_properties: AnnotationProperties::new(&mut |iri| terms.iri(iri)),
-            ontology_headers: HashSet::new(),
-            rdfs_datatypes: HashSet::new(),
+            ontology_headers: FastSet::default(),
+            rdfs_datatypes: FastSet::default(),
             declared: BTreeMap::new(),
-            used_with_literals: HashSet::new(),
-            used_with_nodes: HashSet::new(),
-            class_memo: HashMap::new(),
-            range_memo: HashMap::new(),
-            inverses: HashSet::new(),
-            uses: HashMap::new(),
-            structural: HashSet::new(),
+            used_with_literals: FastSet::default(),
+            used_with_nodes: FastSet::default(),
+            class_memo: FastMap::default(),
+            range_memo: FastMap::default(),
+            inverses: FastSet::default(),
+            uses: FastMap::default(),
+            structural: FastSet::default(),
             reserved: FastMap::default(),
-            logical: HashSet::new(),
+            logical: FastSet::default(),
             shacl: BTreeSet::new(),
             reified_mains: FastMap::default(),
         }
@@ -1284,7 +1285,7 @@ struct Reader<'a> {
     axioms: BTreeMap<Axiom, Vec<Source>>,
     assertions: Option<Box<FoldedAssertions>>,
     diagnostics: Vec<Diagnostic>,
-    reported: HashSet<([Term; 3], &'static str)>,
+    reported: FastSet<([Term; 3], &'static str)>,
     /// The reserved-name walk over a repeated disjointness's axioms, kept across them.
     walk: crate::diagnostics::Walk,
     annotations: usize,
@@ -1295,7 +1296,7 @@ struct Reader<'a> {
     annotation_uses: BTreeSet<Term>,
     annotation_axioms: BTreeSet<Term>,
     /// The cells of the lists read to `rdf:nil` ([`Self::cells_outside_their_lists`]).
-    cells: HashSet<Term>,
+    cells: FastSet<Term>,
     list_cell_outside: Option<Term>,
 }
 
@@ -1431,7 +1432,7 @@ pub fn may_name_annotation(iri: &str) -> bool {
 /// built-in ones, and each IRI declared one by [`DECLARATION_KINDS`] (no blank node). Holds
 /// the declarations' `rdf:type` and class, and the properties.
 #[derive(Debug, Clone)]
-pub struct AnnotationProperties(Vec<[Option<Term>; 2]>, HashSet<Term>);
+pub struct AnnotationProperties(Vec<[Option<Term>; 2]>, FastSet<Term>);
 
 impl AnnotationProperties {
     /// The built-in ones, by the source's ids (`iri`).
@@ -1495,7 +1496,7 @@ impl<'a> Reader<'a> {
             axioms: BTreeMap::new(),
             assertions: None,
             diagnostics: Vec::new(),
-            reported: HashSet::new(),
+            reported: FastSet::default(),
             walk: crate::diagnostics::Walk::new(0),
             annotations: 0,
             noncanonical_cardinality: None,
@@ -1504,7 +1505,7 @@ impl<'a> Reader<'a> {
             annotation_schema: Vec::new(),
             annotation_uses: BTreeSet::new(),
             annotation_axioms: BTreeSet::new(),
-            cells: HashSet::new(),
+            cells: FastSet::default(),
             list_cell_outside: None,
         }
     }
@@ -1820,7 +1821,7 @@ impl<'a> Reader<'a> {
         poll: &mut Poll<'_>,
     ) -> Result<(), Stop> {
         let terms = self.terms;
-        let vocabulary: HashSet<Term> = shacl_properties().filter_map(|i| terms.iri(&i)).collect();
+        let vocabulary: FastSet<Term> = shacl_properties().filter_map(|i| terms.iri(&i)).collect();
         if vocabulary.is_empty() {
             return Ok(());
         }
@@ -1877,7 +1878,7 @@ impl<'a> Reader<'a> {
     /// is read ([`Self::cells_outside_their_lists`]).
     fn list(&mut self, head: Term) -> Option<Vec<Term>> {
         let mut members = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = FastSet::default();
         let mut cell = head;
         loop {
             if is(cell, self.v.nil) {
@@ -2184,7 +2185,7 @@ impl<'a> Reader<'a> {
     /// The operands are decided from the left with a stack of its own (the nesting depth is
     /// no call depth), the first that isn't a data range deciding.
     fn is_data_range(&mut self, term: Term) -> bool {
-        let mut seen = HashMap::new();
+        let mut seen = FastMap::default();
         // The open intersections and unions, each with its operands still to decide.
         let mut open: Vec<(Term, std::vec::IntoIter<Term>)> = Vec::new();
         let mut next = term;
@@ -2215,7 +2216,7 @@ impl<'a> Reader<'a> {
     fn data_range_operands(
         &mut self,
         term: Term,
-        seen: &mut HashMap<Term, bool>,
+        seen: &mut FastMap<Term, bool>,
     ) -> Result<bool, Vec<Term>> {
         let v = self.v;
         match self.kind(term) {
@@ -2778,7 +2779,7 @@ impl<'a> Reader<'a> {
         }
         // Structure statements on blank nodes that no axiom took: each node once, in the order
         // its first such statement comes.
-        let (mut unused, mut seen) = (Vec::new(), HashSet::new());
+        let (mut unused, mut seen) = (Vec::new(), FastSet::default());
         for statement in statements {
             poll.tick(1)?;
             let [s, p, _] = statement.triple;
@@ -3390,7 +3391,7 @@ impl<'a> Reader<'a> {
         }
         let v = self.v;
         let mut outside = BTreeSet::new();
-        let mut owners: HashMap<Term, [Term; 3]> = HashMap::new();
+        let mut owners: FastMap<Term, [Term; 3]> = FastMap::default();
         let mut targets = Vec::new();
         for statement in statements {
             poll.tick(1)?;
@@ -3409,7 +3410,7 @@ impl<'a> Reader<'a> {
             }
         }
         // Each reification read once, however many targets it gives.
-        let mut mains: HashMap<Term, Option<[Term; 2]>> = HashMap::new();
+        let mut mains: FastMap<Term, Option<[Term; 2]>> = FastMap::default();
         for (reification, cell) in targets {
             poll.tick(1)?;
             let main =
