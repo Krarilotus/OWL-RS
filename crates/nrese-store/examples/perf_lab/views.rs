@@ -28,6 +28,7 @@ use nrese_store::{
     SparqlUpdateRequest, StatementOp, StatementsRequest,
 };
 
+use crate::TIME_DIGITS;
 use crate::modes::percentiles;
 
 /// What `StoreService::settle` returns: an error where the maintenance failed, nothing in v1.5.0,
@@ -154,7 +155,7 @@ pub fn rows(tsv: &[u8]) -> Vec<String> {
 
 fn ms(times: &mut [Duration]) -> String {
     let (p50, p99, max) = percentiles(times);
-    format!("{p50:.4}, {p99:.4}, {max:.4}")
+    format!("{p50:.TIME_DIGITS$}, {p99:.TIME_DIGITS$}, {max:.TIME_DIGITS$}")
 }
 
 fn bytes(freed: Option<i64>) -> String {
@@ -294,10 +295,10 @@ pub fn measure(
         );
         levels_json.push(format!(
             "{{\"held\": {held}, \"base_revision\": {r0}, \"revision\": {revision}, \"delta\": {}, \
-             \"acquire_ns_p50_p99_max\": [{acquire_ns}], \"commits\": {COMMITS}, \"commit_p50_ms\": {commit_p50:.4}, \
-             \"commit_p99_ms\": {commit_p99:.4}, \"commit_max_ms\": {commit_max:.4}, \
-             \"read_first_ms\": {read_first:.4}, \"read_warm_ms_p50_p99_max\": [{}], \
-             \"private_first_ms_p50_p99_max\": [{}], \"private_read_p50_ms\": {private_p50:.4}, \
+             \"acquire_ns_p50_p99_max\": [{acquire_ns}], \"commits\": {COMMITS}, \"commit_p50_ms\": {commit_p50:.TIME_DIGITS$}, \
+             \"commit_p99_ms\": {commit_p99:.TIME_DIGITS$}, \"commit_max_ms\": {commit_max:.TIME_DIGITS$}, \
+             \"read_first_ms\": {read_first:.TIME_DIGITS$}, \"read_warm_ms_p50_p99_max\": [{}], \
+             \"private_first_ms_p50_p99_max\": [{}], \"private_read_p50_ms\": {private_p50:.TIME_DIGITS$}, \
              \"private_read_ms_p50_p99_max\": [{}], \"rollback_ms_p50_p99_max\": [{}], \"sessions\": {SESSIONS}, \
              \"retained_live_bytes\": {}, \"views_ok\": {views_ok}, \"current_ok\": {current_ok}, \
              \"private_ok\": {private_ok}, \"answers_ok\": {ok}}}",
@@ -373,7 +374,7 @@ fn staggered_views(
     let total = freed.iter().copied().sum::<Option<i64>>();
     let commit_ms: Vec<String> = commits
         .iter()
-        .map(|t| format!("{:.3}", t.as_secs_f64() * 1e3))
+        .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
         .collect();
     let (p50, _, max) = percentiles(&mut commits);
     eprintln!(
@@ -383,7 +384,7 @@ fn staggered_views(
     Ok((
         format!(
             "{{\"views\": {count}, \"replaced_rows\": {rows}, \"revisions\": [{}], \"commit_ms\": [{}], \
-             \"commit_p50_ms\": {p50:.3}, \"commit_max_ms\": {max:.3}, \"freed_live_bytes\": [{}], \
+             \"commit_p50_ms\": {p50:.TIME_DIGITS$}, \"commit_max_ms\": {max:.TIME_DIGITS$}, \"freed_live_bytes\": [{}], \
              \"retained_live_bytes\": {}, \"answers_ok\": {ok}}}",
             revisions.join(", "),
             commit_ms.join(", "),

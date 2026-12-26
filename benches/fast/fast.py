@@ -1083,15 +1083,37 @@ def substitute(values: list[str], data: str, scratch: str) -> list[str]:
     return [v.replace("{data}", data).replace("{scratch}", scratch) for v in values]
 
 
-def parse_tableau(stdout: str) -> list[dict]:
-    """tableau_consistency's lines: file, answer, `key=value` metrics, reason."""
+SETTINGS_LINE = re.compile(r'^settings (".*")\r?\n?', re.M)
+
+
+def settings_line(stderr: str) -> tuple[str, str | None]:
+    """`stderr` without a DL tool's `settings` line, and the settings it says it runs with (None: it says none, as
+    those of v1.5.0). Taken out so that no word of it is read as the run's own."""
+    found = SETTINGS_LINE.search(stderr)
+    return SETTINGS_LINE.sub("", stderr), json.loads(found[1]) if found else None
+
+
+def process_says(settings: str | None, digits: list) -> list[dict]:
+    """What one of a case's pooled processes says of itself (suitekit/paired.py said()): the settings it ran with, and the
+    decimals its times are printed with, an entry each where they differ. None of either: an older tool."""
+    return [{"settings": settings, "time_digits": int(d) if d else None} for d in dict.fromkeys(digits) or [None]]
+
+
+def parse_tableau(stdout: str, stderr: str = "") -> list[dict]:
+    """tableau_consistency's lines: file, answer, `key=value` metrics, reason. Its stderr says each run's times once
+    more, to the nanosecond (`times`, file, metrics); a tool that doesn't has its stdout's three decimals."""
+    finer: dict[str, list[str]] = {}
+    for line in stderr.splitlines():
+        if line.startswith("times\t") and line.count("\t") == 2:
+            finer.setdefault(line.split("\t")[1], []).append(line.split("\t")[2])
     rows = []
     for line in stdout.splitlines():
         parts = line.split("\t")
         if len(parts) < 3:
             continue
         row = {"file": parts[0], "answer": parts[1]}
-        for pair in parts[2].split():
+        times = finer.get(parts[0])
+        for pair in [*parts[2].split(), *(times.pop(0).split() if times and parts[1] != "parse-error" else [])]:
             key, _, value = pair.partition("=")
             try:
                 row[key] = float(value)
@@ -1267,6 +1289,19 @@ def shacl_report_reading(path: Path) -> tuple[dict[str, int] | None, str]:
     return counts, "" if counts is not None else "its SHACL report isn't N-Triples as written"
 
 
+def perf_lab_settings(name: str, case: dict, command: list[str], timeout_s: int | None) -> str | None:
+    """The settings a perf-lab process prints for a case's arguments (its report's `settings`), before it reads any
+    data; None from one that prints none (an older perf lab refuses the argument)."""
+    path = SCRATCH / f"{case['name']}.json"
+    path.unlink(missing_ok=True)
+    container(name, case["cap_gb"], command, case.get("env"), timeout=timeout_s)
+    if not path.is_file():
+        return None
+    result = json.loads(path.read_text(encoding="utf-8"))
+    path.unlink()
+    return result.get("settings")
+
+
 def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, data: str,
             sweep_order: str | None = None) -> dict:
     """run_case's measurement, its data ready: the record."""
@@ -1280,6 +1315,15 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
     timeout_s = case.get("timeout_s", CASE_TIMEOUT_S) or None
     result: dict = {}
     observations = []
+    if OPTIONS.get("settings") and tool != "perf_lab":
+        # Without its files: a tool that doesn't know --settings takes it for one, and would time the others.
+        asked = {"tableau": ["tableau_consistency", "--timeout", str(case.get("timeout_s", 300)), "--memory-mib",
+                             str(int(case["cap_gb"] * 1024))], "classify-horn": ["context_classify"]}.get(tool)
+        if asked is None:
+            return {**record, "settings": [None]}
+        _, _, err, _ = container(name, case["cap_gb"], [f"/target/release/examples/{asked[0]}", *asked[1:], "--settings"],
+                                 timeout=timeout_s)
+        return {**record, "settings": [settings_line(err)[1]]}
     if tool == "perf_lab":
         base = ["/target/release/examples/perf_lab", "--label", label,
                 *(["--routes"] if OPTIONS["routes"] else []), "--json", out_json]
@@ -1326,6 +1370,9 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
             # its user's, not the host's to remove. Where it can't, the perf lab doesn't run and the case fails.
             # Quoted, as every path of the command: natively it is the checkout's, which can hold a space.
             clear = f"rm -rf '/out/results/{case['name']}' && "
+        if OPTIONS.get("settings"):  # `settings`: each sweep entry's process prints its own and stops
+            return {**record, "settings": [perf_lab_settings(name, case, [*command, *entry, "--settings"], timeout_s)
+                                           for entry in case.get("sweep", [[]])]}
         samples_runs = []
         code = 0
         err = ""
@@ -1439,10 +1486,13 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         # TOOL_GRACE_S after that limit: a tool that ignores it still ends as `timeout`.
         backstop = timeout_s and max(timeout_s, int(timeout) + TOOL_GRACE_S)
         # Fresh processes (`processes`), their rows pooled; a failing one ends the case.
-        rows, wall = [], 0.0
+        rows, says, wall = [], [], 0.0
         for _ in range(int(case.get("processes", 1))):
             code, out, err, w = container(name, case["cap_gb"], command, timeout=backstop)
-            rows += parse_tableau(out)
+            err, said = settings_line(err)
+            ran = parse_tableau(out, err)
+            rows += ran
+            says += process_says(said, [r.get("time_digits") for r in ran if r["answer"] != "parse-error"])
             wall += w
             if code != 0:
                 break
@@ -1468,6 +1518,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         stopped = [r for rs, _ in files for r in rs if r["answer"] in stops]
         timed = [r for rs, p in files for r in rs if r["answer"] not in stops and right(r, p)]
         result = dict(next((r for r in main if r in timed), main[0])) if main else {}
+        result["processes"] = says
         result["samples_ms"] = [r.get("whole_ms", 0.0) for r in timed]
         # The pipeline's phases, one series each (reading, normalising, then the tableau's), and
         # each file's whole run, `wall`: the tool's clock from reading the file to its answer, every
@@ -1495,21 +1546,26 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         command = ["bash", "-c", f"s=$EPOCHREALTIME; /target/release/examples/{binary} --out {out_tsv} --repeat {repeat}"
                                  f" {data}; c=$?; echo \"fast-process-wall $s $EPOCHREALTIME\" >&2; [ $c = 0 ] || exit $c;"
                                  f" sha256sum {out_tsv} | cut -c1-16 && wc -l < {out_tsv}"]
-        # Fresh processes (`processes`): each one's profile, pooled below; the last one's answer.
-        profiles, wall = [], 0.0
+        # Fresh processes (`processes`): each one's profile, pooled below, and its answer; the last one's is the result's.
+        profiles, says, answers, wall = [], [], [], 0.0
         for _ in range(int(case.get("processes", 1))):
             code, out, err, w = container(name, case["cap_gb"], command, timeout=timeout_s)
             err, process_wall = process_wall_ms(err)
+            err, said = settings_line(err)
             profiles.append({**profile_line(err, out), **({"wall": process_wall} if process_wall else {})})
+            says += process_says(said, [profiles[-1].get("time_digits")])
+            lines = out.split()
+            if code == 0 and len(lines) >= 2:
+                answers.append((lines[-2], int(lines[-1])))
             wall += w
             if code == 0 and not process_wall:
                 code, err = 1, f"{err}\nno wall time of the classifier process (fast-process-wall)"
             if code != 0:
                 break
-        result = profiles[-1]
-        lines = out.split()
-        if code == 0 and len(lines) >= 2:
-            result["hash"], result["subsumptions"] = lines[-2], int(lines[-1])
+        result = {**profiles[-1], "processes": says}
+        if code == 0 and answers:
+            result["hash"], result["subsumptions"] = answers[-1]
+            result["taxonomies"] = sorted({f"{n} subsumptions, hash {h}" for h, n in answers})
         # The context core's profile has `total`; the EL classifier's, its phases.
         phases = ("read", "normalise", "prepare", "saturate", "assemble", "write")
         total = result.get("total")
@@ -1659,6 +1715,11 @@ def invocation_observation(case: dict, result: dict, stderr: str, identity: dict
             **({"peak_live_requested_bytes": result["peak_live_requested_bytes"]}
                if isinstance(result.get("peak_live_requested_bytes"), int) else {}),
             **({"peak_kind": result["peak_kind"]} if result.get("peak_kind") else {}),
+            # What the tool says of itself (suitekit/paired.py): the settings it ran with, and how many decimals of a
+            # millisecond its times are printed with. A tool that says neither is an older one.
+            **({"settings": result["settings"]} if result.get("settings") else {}),
+            **({"time_digits": int(result["time_digits"])} if result.get("time_digits") else {}),
+            **{k: result[k] for k in ("processes", "taxonomies") if result.get(k)},
             **({"stall_ms": stalls} if (stalls := scope_stalls_ms(stderr)) else {})}
 
 
@@ -1891,10 +1952,10 @@ def classify_failure(code: int, err: str, result: dict) -> str:
 
 
 def slim(result: dict) -> dict:
-    """The result without per-sample arrays (they are kept in `samples`)."""
+    """The result without per-sample arrays (they are kept in `samples`) and the settings (kept with each process)."""
     out = {}
     for key, value in result.items():
-        if key in ("_repeats", "phase_samples"):
+        if key in ("_repeats", "phase_samples", "processes", "settings", "taxonomies"):
             continue
         if key == "queries":
             out["queries"] = {q["name"]: {k: v for k, v in q.items() if k not in ("samples_ms", "name")}
@@ -2111,7 +2172,7 @@ def ms_scale(metric: str) -> float:
     """The factor from a metric's declared unit to the milliseconds every timed series and metric value
     is in: a field in seconds (its last name ends in `_s`: load_s, open_s, commits.whole_s) times 1000,
     anything else as it is (`commits.whole_s` reached the
-    series in seconds, under the comparison's 2 ms floor)."""
+    series in seconds, under the comparison's 2 ms floor). What such a field moves in: cases.seconds_step_ms()."""
     return 1000.0 if metric.rsplit(".", 1)[-1].endswith("_s") else 1.0
 
 
@@ -2770,6 +2831,37 @@ def use_side(side: dict) -> None:
     OPTIONS.update(routes=side["routes"], empty_queries=side["empty_queries"], timing=side["timing"])
 
 
+def clock_grid_ns(readings: int = 10_000) -> int:
+    """What this host's clock moves in: the greatest common divisor of the differences between readings of the clock
+    the tools time with (CLOCK_MONOTONIC, Rust's Instant on Linux). Its unit alone, nanoseconds, doesn't say."""
+    seen = [time.monotonic_ns() for _ in range(readings)]
+    return math.gcd(*(b - a for a, b in zip(seen, seen[1:])))
+
+
+def settings(args) -> int:
+    """`settings`: what each side's tools say they run with, per case and sweep entry, into --out: a paired look's
+    check before its first block (release-gate.sh paired-ready). Nothing is timed and no data read."""
+    if runtime() != "native":
+        sys.exit("settings is the native runtime's (a release gate's host)")
+    import release_gate
+    if release_gate.paired.block_state(args.out.parent, 1):
+        sys.exit(f"settings: the timing in {args.out.parent} has begun: the settings read before it stay")
+    if "attempt" in (side["name"] for side in map(parse_side, args.side)):
+        sys.exit("--side attempt: --out names the attempt so; another name")
+    cases = select(load_cases(), args)
+    OPTIONS.update(prepared=True, settings=True, cpus=pinned_cpus())
+    attempt, _ = release_gate.newest_attempt(args.out.parent, "timed")
+    out: dict = {"attempt": attempt and attempt["attempt"]}  # whose they are: another attempt's say nothing of this one
+    for side in map(parse_side, args.side):
+        use_side(side)
+        for case in cases:
+            expect = ensure_data(case["data"])
+            found = measure(case, "settings", 1, expect, {}, data_file(case["data"]))
+            out.setdefault(side["name"], {})[case["name"]] = found["settings"]
+    hosts.evidence_path(args.out, True, ROOT).write_text(json.dumps(out, indent=1), encoding="utf-8")
+    return 0
+
+
 @hosts.run_snapshot
 def block(args) -> int:
     """`block`: one block of a release gate: every case run on every side as a palindrome
@@ -2806,11 +2898,12 @@ def block(args) -> int:
 
 def absent_sides(catalog: list[dict]) -> dict[tuple[str, str], str]:
     """Each (case, baseline) the block doesn't run, and why (release_gate.declared_absent): the
-    catalogue's product gaps and the owner's absences in this tree's policy file."""
+    catalogue's product gaps and the owner's absences in this tree's policy file; of a paired job's `base`, its own."""
     import release_gate
     path = ROOT / release_gate.POLICY_FILE
     policy = release_gate.load_policy(path.read_text(encoding="utf-8")) if path.is_file() else release_gate.NO_POLICY
-    return release_gate.declared_absent(catalog, policy)
+    declared = os.environ.get("GATE_PAIRED")
+    return release_gate.declared_absent(catalog, policy, json.loads(declared)["reference"] if declared else None)
 
 
 @hosts.run_snapshot
@@ -2838,7 +2931,7 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
               "machine": machine, "timing_inputs": timing_inputs, "runtime": runtime(), "reps": 1, "block": args.block,
               "layout": args.layout, "planned_cases": [c["name"] for c in cases], "seed": seed,
               "orientation": [name for name, run in order if run == 1],
-              "case_manifest": case_manifest(catalog), "host_state": state,
+              "case_manifest": case_manifest(catalog), "host_state": state, "clock_grid_ns": clock_grid_ns(),
               "prepared": {"manifest_sha256": prepared["sha256"], "files": len(prepared["files"])}}
     reports = {}
     for name, run in order:
@@ -3102,6 +3195,11 @@ def main() -> int:
     s.add_argument("--fresh-copies", type=Path, metavar="DIR",
                    help="time every side from a copy of its binaries made for this block under DIR")
     s.add_argument("--out", type=Path, required=True, help="the directory the side-runs' reports go to")
+    s = sub.add_parser("settings", help="the settings each side's tools run a case with, printed before any data is read")
+    s.add_argument("--cases")
+    s.add_argument("--areas")
+    s.add_argument("--side", action="append", required=True, metavar="NAME:BINDIR:REVISION[:FLAGS]")
+    s.add_argument("--out", type=Path, required=True)
     h = sub.add_parser("host-check", help="the host's state against its declaration, for a timed job's record; "
                                             "exit 75 when the host isn't in its declared state")
     h.add_argument("--out", type=Path, help="the file the state goes to (else printed)")
@@ -3126,7 +3224,7 @@ def main() -> int:
         from compete import compete
         return compete(args)
     return {"list": list_cases, "build": build, "run": run, "compare": compare, "clean": clean,
-            "table": table, "prepare": prepare, "block": block, "host-check": host_check}[args.command](args)
+            "table": table, "prepare": prepare, "block": block, "settings": settings, "host-check": host_check}[args.command](args)
 
 
 if __name__ == "__main__":
