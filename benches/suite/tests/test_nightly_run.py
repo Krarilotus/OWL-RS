@@ -227,7 +227,8 @@ class NightlyOnTheFleet(fixture.Repo):
 # A call holding FAIL fails; one holding FAILED_TESTS exits as nextest does when tests failed (100); one
 # holding EMPTY selects no test (4 with --no-tests=fail).
 # cargo-deny's calls are recorded too; its version is the pinned one; its advisories check ends in its
-# summary line as cargo-deny's does. Its run prints DIAG as a diagnostic header ("severity[code]", or a
+# summary line as cargo-deny's does. A `test` call, the outside check's build, takes BUILD_TAKES seconds and exits
+# BUILD_EXIT. cargo-deny's run prints DIAG as a diagnostic header ("severity[code]", or a
 # severity alone) naming RUSTSEC-0000-0001 in crate-a, then "advisories ok" or, with DENY_EXIT not 0,
 # "advisories FAILED", and exits DENY_EXIT (0 by default). VERDICTS=1 leaves the harness workspace's verdict
 # line out, VERDICTS=0 both, as a scan that stopped before its verdict (no advisory database) does. LOG is a
@@ -238,6 +239,7 @@ case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}],'\
 '"target_directory":"'"$TARGET"'","workspace_root":"'"$PWD"'"}' ;;
   nextest) exit 0 ;;
+  test) echo "cargo $*" >> "$CALLS"; sleep "${BUILD_TAKES:-0}"; exit "${BUILD_EXIT:-0}" ;;
   deny) echo "cargo $*" >> "$CALLS"; [ "$2" != --version ] || echo "cargo-deny 0.20.2 (stand-in)"
     case "$*" in *advisories*)
       [ -z "${LOG:-}" ] || echo "2026-12-08 00:00:00 [$LOG] failed to read directory entry: crates/a" >&2
@@ -710,7 +712,7 @@ class NightlyTier(unittest.TestCase):
         # every fixed case compared, a green run. Off a build host it never runs.
         code, steps, runs, out = self.outside()
         self.assertEqual((code, steps), (0, dict.fromkeys(
-            ["outside (fixed seeds)", "outside (fresh seeds)", "outside counts"], 0)), f"SPEC outside-steps\n{out}")
+            ["outside build", "outside (fixed seeds)", "outside (fresh seeds)", "outside counts"], 0)), f"SPEC outside-steps\n{out}")
         first = int(runs[1].split()[0])
         self.assertEqual((runs[0], runs[1].split()[1:]), ("0 2000 fleet.job=gate-1", ["1000", "fleet.job=gate-1"]),
                          "SPEC outside-blocks")
@@ -740,7 +742,7 @@ class NightlyTier(unittest.TestCase):
 
     def test_the_fresh_block_runs_past_the_fixed_blocks_end_within_the_checks_own(self):
         # Spec (scripts/check.sh nightly-outside, its budget): each block ends by its own end, the fixed one's
-        # before the fresh one's, which is the whole check's from its start. A fresh block that runs past the
+        # before the fresh one's, which is the whole check's from its build's end. A fresh block that runs past the
         # fixed block's end but within the check's own is run to its end and counted; one past the check's
         # end is cut, a timeout's end, which fails the counts.
         stub = self.calls.parent / "bin/timeout"
@@ -752,6 +754,23 @@ class NightlyTier(unittest.TestCase):
         code, steps, _, out = self.outside(OUTSIDE_TAKES_fresh=str(46 * 60))
         self.assertEqual((code, steps["outside counts"]), (1, 1), f"SPEC outside-budget: past the check's end\n{out}")
         self.assertIn("ERROR: outside.sh exit 124", out, "SPEC outside-budget: a timeout's end")
+
+    def test_the_outside_checks_build_takes_nothing_from_its_blocks(self):
+        # Spec (26 Dec 2026: of fourteen runs on a full host three were red with no difference, a build of 14 to 16
+        # minutes having used up the fixed block's 30): the test binary is built in a step of its own, and the blocks'
+        # ends count from that build's end. A fixed block that needs all but seven of its seconds passes after a build
+        # of ten. A build that fails fails the check. The step builds what outside.sh does, read from the script itself:
+        # with another command there, its cold build would be back inside the block.
+        stub = self.calls.parent / "bin/timeout"
+        stub.write_text(TIMEOUT_STUB, newline="\n")
+        stub.chmod(0o755)
+        code, steps, _, out = self.outside(BUILD_TAKES="10", OUTSIDE_TAKES_fixed=str(30 * 60 - 90 - 7))
+        self.assertEqual((code, steps.get("outside build"), steps["outside counts"]), (0, 0, 0), f"SPEC outside-clock\n{out}")
+        own = re.findall(r"\$\((cargo test .*?) --message-format=json", (ROOT / "benches/reasoning/dl/outside.sh").read_text())
+        self.assertEqual(([c for c in self.calls.read_text().splitlines() if c.startswith("cargo test")], len(own)), (own, 1),
+                         "SPEC outside-build: outside.sh's own")
+        code, steps, _, out = self.outside(BUILD_EXIT="101")
+        self.assertEqual((code, steps["outside build"] != 0), (1, True), f"SPEC outside-build\n{out}")
 
     def test_a_known_run_that_ends_otherwise_fails_its_step(self):
         # Spec: the known step passes only when its tests ran (0, or 100: some failed); any other end,

@@ -198,7 +198,6 @@ fn a_bind_a_template_or_a_describe_reads_gives_the_value_of_its_place() {
 /// Spec (SPARQL 1.1 §18.5.1.2): `COUNT(DISTINCT *)` reads every variable of a solution, and names
 /// none. The two solutions here differ in nothing but a node without a name: one value was drawn.
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn a_bind_that_a_count_of_distinct_solutions_reads_draws_once() {
     let text = format!(
         "SELECT (COUNT(DISTINCT *) AS ?n) WHERE {{
