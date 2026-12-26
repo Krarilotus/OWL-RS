@@ -11,6 +11,7 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -181,7 +182,7 @@ class Watch(unittest.TestCase):
                     patch.object(watch.signal, "signal"), patch.object(watch.subprocess, "run", docker), \
                     patch.object(watch, "processes", side_effect=[measurement, measurement, {}]), \
                     patch.object(watch, "Owner", return_value=watch.Owner({"FLEET_JOB": "job-a"}, namespace="job-a")), \
-                    patch.object(watch, "containers", return_value=[("abc", "job-a"), ("def", "job-a")]), \
+                    patch.object(watch, "containers", return_value=[("abc", "job-a", False, "one"), ("def", "job-a", False, "two")]), \
                     patch.object(watch, "resume", return_value=[]):
                 watch.watch(Path(tmp), 20, "token")
             self.assertEqual([c for c in calls if c[:2] == ["docker", "pause"]], [])
@@ -327,17 +328,18 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.verdict(10, {2, 5, 8})["verdict"], "disturbed")
         self.assertEqual(self.verdict(10, {5})["verdict"], "quiet")
 
-    def beside(self, running: list[str], busy: dict[int, float]) -> dict:
+    def beside(self, running: list[str], busy: dict[int, float], ends: int = 99) -> dict:
         """The verdict over ten samples with an engine (70) in a container, an unlabelled container's process (80) and a
-        process that only names the engine's container (90), each using `busy` cores; `running`: docker ps's lines."""
+        process that only names the engine's container (90), each using `busy` cores; `running`: docker ps's lines; from
+        sample `ends` on, a process is gone before its cgroup is read."""
         engine, other = "a" * 64, "b" * 64
         cgroups = {70: f"0::/system.slice/docker-{engine}.scope\n", 80: f"0::/docker/{other}\n", 90: f"0::/user.slice/{engine[:12]}\n"}
         names = {70: "engine", 80: "postgres", 90: "stress"}
         tables = [{**TABLE, **{pid: (1, ROOT, int(k * 2 * busy.get(pid, 0) * watch.TICKS), name) for pid, name in names.items()}}
                   for k in range(11)]
-        clock = iter(range(0, 1000, 2))
-        with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(watch, "processes", side_effect=[*tables, {}]), patch.object(watch, "cgroup_of", lambda pid: cgroups.get(pid, "")), \
+        clock, table = iter(range(0, 1000, 2)), unittest.mock.Mock(side_effect=[*tables, {}])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(watch, "processes", table), \
+                patch.object(watch, "cgroup_of", lambda pid: cgroups.get(pid, "") if table.call_count <= ends else ""), \
                 patch.object(watch.time, "sleep"), patch.object(watch.time, "monotonic", lambda: float(next(clock))), \
                 patch.object(watch.signal, "signal"), patch.object(watch, "Owner", return_value=watch.Owner({})), \
                 patch.object(watch.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="\n".join(running))):
@@ -350,6 +352,8 @@ class Verdict(unittest.TestCase):
         ours, theirs = "a" * 64 + "\ttok\t\tour-engine", "b" * 64 + "\t\t\tdatabase"
         found = self.beside([ours, theirs], {70: 8})
         self.assertEqual((found["verdict"], found["unowned_share"], found["disturbers"]), ("quiet", 0.0, {}))
+        # An engine that ends while the sample is taken is still the one seen before.
+        self.assertEqual(self.beside([ours, theirs], {70: 8}, ends=8)["disturbers"], {})
         # The same with another container's process or a plain one beside it: disturbed, and by whom, the most first.
         found = self.beside([ours, theirs], {70: 8, 80: 3, 90: 2})
         self.assertEqual((found["verdict"], found["disturbers"]), ("disturbed", {"postgres in database": 60, "stress": 40}))
