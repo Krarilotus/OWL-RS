@@ -77,6 +77,7 @@ read-ttl = { case = "parse-turtle-flat", crates = "read", read = "--parse-turtle
 read-brf = { case = "read-brf", crates = "read", read = "--read", data = "documents literals=20000 nodes=5000", beside = ".brf", calls = 5, rows = 20000 }
 read-rdfxml = { case = "read-rdfxml", crates = "read", read = "--read", data = "documents literals=20000 nodes=5000", beside = ".rdf", calls = 5, rows = 50000 }
 load-brf = { case = "load-brf", crates = "load", load = true, data = "documents literals=75000 nodes=0", twice = "documents literals=150000 nodes=0", beside = ".brf", calls = 1, rows = 75000 }
+derive = { case = "custom-two-classes", crates = "reason", load = true, data = "takers people=2000 courses=400", twice = "takers people=4000 courses=800", args = ["--reason", "custom", "--rules", "benches/fast/rules/students.n3"], calls = 1, rows = 8500 }
 limit-join-deep = { case = "limit-join-deep", crates = "query", query = "limit-join-deep/page", data = "pages rows=100000 partners=3 inferred=2000", calls = 80, compare = "rows", rows = 10, route = ["index join"] }
 inferred-whole = { case = "inferred-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", args = ["--reason", "rdfs"], calls = 30, compare = "bag", rows = 1, value = "102000", route = ["scan"] }
 stated-whole = { case = "stated-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", calls = 30, compare = "bag", rows = 1, value = "100000", route = ["scan"] }

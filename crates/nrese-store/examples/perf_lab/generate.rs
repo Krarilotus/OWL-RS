@@ -162,6 +162,7 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "rdf12" => rdf12(&params, &mut rng, &mut nt)?,
         "turtle" => turtle(&params, &mut nt)?,
         "graph" => graph(&params, &mut rng, &mut nt)?,
+        "takers" => takers(&params, &mut rng, &mut nt)?,
         "twins" => twins(&params, &mut rng, &mut nt, out)?,
         "dl-transitive" => dl_transitive(&params, &mut nt)?,
         "dl-number" => dl_number(&params, &mut nt)?,
@@ -1499,6 +1500,32 @@ fn graph(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
     let mut e = Expect::new();
     e.insert("edges".into(), json!(edges.len()));
     e.insert("path_pairs".into(), json!(pairs));
+    Ok(e)
+}
+
+/// People who each take three things in a row of a ring of courses and, after them, a quarter as
+/// many clubs; every twentieth of them is no `Person`. `students`: the people who take a course.
+fn takers(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
+    let (people, courses) = (p.get("people", 20_000), p.get("courses", 4000));
+    let ring = courses + courses / 4;
+    let mut students = 0u64;
+    for c in 0..ring {
+        let class = if c < courses { "Course" } else { "Club" };
+        nt.t(&ex(format!("c{c}")), &rdf("type"), &ex(class))?;
+    }
+    for i in 0..people {
+        let (u, person, start) = (ex(format!("u{i}")), i % 20 != 0, rng.below(ring));
+        let class = if person { "Person" } else { "Guest" };
+        nt.t(&u, &rdf("type"), &ex(class))?;
+        let mut takes = false;
+        for c in (0..3).map(|k| (start + k) % ring) {
+            nt.t(&u, &ex("takesCourse"), &ex(format!("c{c}")))?;
+            takes |= c < courses;
+        }
+        students += u64::from(person && takes);
+    }
+    let mut e = Expect::new();
+    e.insert("students".into(), json!(students));
     Ok(e)
 }
 

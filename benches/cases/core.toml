@@ -329,6 +329,21 @@ cap_gb = 6
 systems = ["nemo:custom", "jena:custom", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 home_turf = "nemo"
 rewrite = "expressible"
+
+[[case]]
+name = "custom-two-classes"
+area = "reasoning"
+what = "one Notation3 user rule over 20,000 people and 4,000 courses: a person who takes a course is a student. Its two class conditions meet only through the statement between them, so the order in which the rule's conditions are joined is what the case measures: read one after the other, the classes pair every person with every course"
+semantics = "custom"
+data = "takers people=20000 courses=4000"
+args = ["--reason", "custom", "--rules", "/src/benches/fast/rules/students.n3", "--reason-runs", "3"]
+queries = "students"
+metric = "reason.p50_ms"
+check = { "q.students.value" = "expect.students", "reason.inferred" = "expect.students" }
+route = {}
+cap_gb = 4
+systems = []
+
 # --- maintenance: commits, deletions, readers -------------------------------------------------
 
 [[case]]
