@@ -503,7 +503,10 @@ def stated(case: dict, nrese: dict, others: dict[str, dict]) -> str:
 
 def nrese_reading(case: dict, run: int) -> dict:
     """NRESE's own reading of the case, one fresh process of the fast suite's (perf lab or DL tool)."""
-    record = fast.run_case(once(case), "compete", run)
+    try:
+        record = fast.run_case(once(case), "compete", run)
+    except fast.OldAnswers as error:  # this case's alone: the comparison goes on
+        return {"status": "failed", "answer": None, "ms": None, "detail": str(error)}
     result = record.get("result", {})
     check = next((c for c in record.get("checks", []) if c["path"] in ANSWERS), {})
     answer = next((a for a in (check.get("got"), result.get("answer"), result.get("hash"), result.get("subsumptions")) if a is not None), None)
@@ -775,7 +778,11 @@ def compete(args) -> int:
               if "run" in c and stopped(c["run"])]
     if broken:
         print(f"suite runs not whole: {', '.join(broken)}")
-    return 1 if broken else 0
+    refused = {case: r["detail"] for case, found in report["cases"].items() for c in found["comparisons"].values()
+               for r in c.get("nrese_runs", []) if r["detail"].startswith("missing input")}
+    for case, why in refused.items():
+        print(f"not measured: {case}: {why}")
+    return 1 if broken or refused else 0
 
 
 def print_case(name: str, result: dict):

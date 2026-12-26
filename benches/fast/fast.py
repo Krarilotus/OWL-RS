@@ -1122,6 +1122,10 @@ def profile_line(stderr: str, stdout: str, prefix: str = "profile ") -> dict:
     return {}
 
 
+class OldAnswers(RuntimeError):
+    """Generated data whose known answers, an older generator's, lack the one a case asks for."""
+
+
 def run_case(case: dict, label: str, rep: int, sweep_order: str | None = None) -> dict:
     """Runs a case once; the record: status, metric, samples, memory, checks, routes. `sweep_order` "reversed":
     its sweep entries in reverse (reversed_plan())."""
@@ -1132,8 +1136,8 @@ def run_case(case: dict, label: str, rep: int, sweep_order: str | None = None) -
         # The file is found by its name; without the answer asked for, a right one would read as wrong.
         spec, known = (case["data_alt"], alt_expect) if path.startswith("alt.") else (case["data"], expect)
         if isinstance(want, str) and want.startswith("expect.") and want.removeprefix("expect.") not in known:
-            raise RuntimeError(f"missing input: {data_file(spec)}.expect.json, an older generator's, doesn't hold "
-                               f"{want.removeprefix('expect.')}; without that file the data is made again")
+            raise OldAnswers(f"missing input: {data_file(spec)}.expect.json, an older generator's, doesn't hold "
+                             f"{want.removeprefix('expect.')}; without that file the data is made again")
     for extra in case.get("extra", []):
         ensure_data(extra)
     data = data_file(case["data"])
