@@ -84,6 +84,8 @@ pub(crate) mod search;
 mod set_budget_tests;
 mod sets;
 mod sideways;
+#[cfg(test)]
+mod spare_room_tests;
 mod spatial;
 mod stream;
 mod strings;
