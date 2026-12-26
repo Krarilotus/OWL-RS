@@ -226,7 +226,10 @@ def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: 
     once."""
     tier = f"{case['name']}~{semantics}"
     out = results_home() / stamp / (tier.replace("~", "-") + (f"-{track}" if track else ""))
-    cap = int(fast.capped(max(int(case["cap_gb"]), 8)))
+    # In a job that declares its containers every store gets the declared size, whatever is asked for here
+    # (adapters.Context.memory): the record and a JVM's heap go by that one.
+    declared = fast.ns.declared_memory()
+    cap = int(declared.removesuffix("b")) >> 30 if declared else int(fast.capped(max(int(case["cap_gb"]), 8)))
     env = {**fast.ENV, "DOCKER_MEMORY": f"{cap}g",
            "JAVA_HEAP": f"{max(cap - 2, 2)}g", "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "4"),
            "NRESE_MEMORY_CAP_GB": os.environ.get("NRESE_MEMORY_CAP_GB", "8"),
