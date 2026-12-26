@@ -301,8 +301,10 @@ class Report(unittest.TestCase):
         before, self.start = [self.kept("before")], "same"
         rows = self.report(best=before)
         self.assertEqual([name for name in ("star", "other", "after") if "above" in rows[name]], ["other"])
+        self.assertIn("; before started its processes otherwise, so it is no best for the short rows", self.said["best"])
         rows = self.report(best=[self.kept("now")])
         self.assertTrue(all("above" in rows[name] for name in ("star", "other", "after")))
+        self.assertNotIn("otherwise", self.said["best"])
 
     def test_a_table_that_is_no_basis_is_left_out_and_named(self):
         self.report()
