@@ -966,7 +966,9 @@ class Suite:
         """A kit's own driver (Plan.driver) for `keys` on one tier: its steps in order, then
         every results.csv they wrote below {results} into the run's results.csv. {results} is
         this run's own (its stamp): kits append, and an earlier run into the same results
-        directory would be imported again."""
+        directory would be imported again. Of a qualifying run ({results}/qualify) only its counts
+        and its failures count: it ran untimed, and the kit may have failed it for two engines'
+        counts, which no single row says."""
         out = self.results / "driver" / slug(f"{self.stamp}-{plan.workload}-{plan.tier}")
         logs = self.results / "logs" / slug(f"{self.stamp}-driver-{plan.workload}-{plan.tier}")
         values = {"results": str(out), "systems": ",".join(keys), "tier": plan.tier, "runs": str(self.args.runs)}
@@ -981,7 +983,10 @@ class Suite:
             return
         imported = 0
         for path in sorted(out.rglob("results.csv")) if out.exists() else []:
+            qualifying = "qualify" in path.relative_to(out).parts
             for row in read(path):
+                if qualifying and (row["task"] == "reason" or row["task"] == "load" and row["status"] == "ok"):
+                    continue
                 result = Result(**{k: row.get(k, "") for k in FIELDS})
                 if problems(result):
                     self.say(f"    {path}: a row the schema refuses ({'; '.join(problems(result))}): left out")

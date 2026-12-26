@@ -50,7 +50,7 @@ def measured(answer, http: int = 200, seconds: str = "0.250", runs: list | None 
         def run(name, _cap, _command, **_):
             body, status, code, peak = next(calls)
             (scratch / f"{name}.json").write_text(json.dumps(body), encoding="utf-8")
-            line = "" if status is None else f"fast-endpoint-request {status} {seconds}\n"
+            line = "" if status is None else f"fast-endpoint-load 204 1.500\nfast-endpoint-request {status} {seconds}\n"
             return code, "", f"{line}fast-anon-kernel-peak {peak}\n", 9.0
 
         with patch.object(fast, "SCRATCH", scratch), patch.object(fast, "container", side_effect=run), \
@@ -158,6 +158,24 @@ class Questions(unittest.TestCase):
         self.assertEqual(measured(chain, **counted)["status"], "ok")
         self.assertEqual(measured(None, runs=[(short, 200, 0, 1), (chain, 200, 0, 1)], **counted)["status"], "wrong")
 
+    def test_beside_a_reference_reasoner_the_time_runs_from_the_file_on_and_the_case_s_own_is_its_request(self):
+        """A reference reads the file within its time, so NRESE's holds its load too: 1.5 s, and the request's 0.25 s."""
+        chain = {"subsumptions": [["a", "b"], ["b", "c"]]}
+        classified = measured(chain, reference=None, check={"subsumptions": "expect.subsumptions"}, expect={"subsumptions": 3})
+        decided = measured({"consistency": "consistent"}, 204, expect={"answer": "consistent"}, **self.WORD)
+        self.assertEqual((classified["metric"], decided["metric"]), (250.0, 250.0))
+        for tool, record, ms in (("endpoint-classify", classified, 1750.0), ("endpoint-consistency", decided, 250.0)):
+            with self.subTest(tool), patch.object(fast, "run_case", return_value=record):
+                self.assertEqual(compete.nrese_reading({"name": "ep", "tool": tool}, 1)["ms"], ms)
+
+    def test_known_answers_of_an_older_generator_are_refused_by_name(self):
+        """The data's file is found by its name: without the answer asked for, no right answer may read as a wrong one."""
+        case = {**CASE, "data": "ring n=4", "check": {"subsumptions": "expect.subsumptions"}, "reference": None}
+        with patch.object(fast, "ensure_data", return_value={"answer": "consistent"}), patch.object(fast, "measure") as measure, \
+                self.assertRaisesRegex(RuntimeError, "missing input: .*ring.*expect.json.* subsumptions"):
+            fast.run_case(case, "contract", 1)
+        measure.assert_not_called()
+
     def test_a_reference_reasoner_is_asked_the_same_question(self):
         for tool, task in (("endpoint-consistency", "consistency"), ("tableau", "consistency"), ("endpoint-classify", "classify")):
             with self.subTest(tool), patch.object(compete, "nrese_reading", return_value={"status": "ok", "answer": None, "ms": 1.0, "detail": ""}), \
@@ -207,6 +225,7 @@ class Shell(unittest.TestCase):
                                   env={"PATH": "/usr/bin:/bin", "NRESE_HUGE_PAGES": "off", "NRESE_LAYOUT_PAD": "x"})
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(len(fast.ENDPOINT_REQUEST.findall(done.stderr)), 1, done.stderr)
+            self.assertRegex(done.stderr, r"(?m)^fast-endpoint-load 204 \d+\.\d+$")
             self.assertEqual(fast.ENDPOINT_REQUEST.findall(done.stderr)[0][0], status)
             seen = json.loads((where / "ep.json").read_text(encoding="utf-8"))["env"]
             self.assertEqual(seen, {**fast.ENDPOINT_ENV, "NRESE_REASONING_MODE": mode, "NRESE_BIND_ADDR": f"127.0.0.1:{port}", "NRESE_LAYOUT_PAD": "x"})

@@ -19,5 +19,5 @@ PREFIX owl: <http://www.w3.org/2002/07/owl#>
 PREFIX census: <http://geographica.di.uoa.gr/cencus/ontology#> 
 
  
- select (geof:buffer(?o1,4, <http://www.opengis.net/def/uom/OGC/1.0/metre>) as ?ret) where { 
+ select (geof:buffer(?o1,4000, <http://www.opengis.net/def/uom/OGC/1.0/metre>) as ?ret) where { 
 	GRAPH <http://geographica.di.uoa.gr/dataset/geonames> {?s1 <http://www.geonames.org/ontology#asWKT> ?o1}} 

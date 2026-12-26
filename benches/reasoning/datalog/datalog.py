@@ -505,10 +505,9 @@ class Run:
         measured = self.runtime.run(self.spec(image, ["/work/program", *options], entrypoint=False), log, self.args.timeout_s)
         text = log.read_text(encoding="utf-8", errors="replace")
         counts = {rel: int(n) for rel, n in re.findall(sizes, text, re.M)}
-        executed = re.findall(r"^([0-9.]+)(s|ms|µs):\s+Dataflow executed\s*$", text, re.M)  # FlowLog's own time
-        reason_ms = float(executed[-1][0]) * {"s": 1000, "ms": 1, "µs": 1e-3}[executed[-1][1]] if executed else None
         derived = sum(counts.get(rel, 0) for rel in self.program.derived) if counts else None
-        self.finish(measured, reason_ms, derived,
+        # No time of the reasoning alone: Soufflé prints none, and FlowLog's timer starts before it reads its data.
+        self.finish(measured, None, derived,
                     f"compiled ({how}); compilation {compiled.ms / 1000:.1f} s apart, not in the time")
         if self.args.qualify and measured.ok:
             self.counts(counts, ".printsize")

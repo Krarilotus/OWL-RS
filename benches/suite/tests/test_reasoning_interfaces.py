@@ -84,6 +84,29 @@ class DriverKind(unittest.TestCase):
                 Suite.driver(suite, plan, ["souffle"])
             self.assertEqual(len(read(results / "results.csv")), 2)
 
+    def test_a_qualifying_run_gives_its_counts_and_no_time(self):
+        """Two engines may both be `ok` and count differently, which only the kit sees and fails: a time of that run would
+        be set beside the other's. A run that passed was untimed too, outside the machine's quiet slot."""
+        writes = ("import pathlib, sys; sys.path.insert(0, 'benches/suite'); from suitekit.schema import Result, Writer; "
+                  "[Writer(pathlib.Path(sys.argv[1]) / 'results.csv').write(Result(date='d', host='h', runtime='docker', system=s, version='-', "
+                  "publish='free', workload='datalog-graphs', tier='g', regime='custom', run=1, task=task, item=item, ms=ms, rows=rows)) "
+                  "for s, n in (('nrese', 5), ('vlog', 4)) for task, item, ms, rows in "
+                  "(('load', '', 9.0, ''), ('reason', '', 7.0, n), ('count', 'count:Tc', '', n))]; sys.exit(int(sys.argv[2]))")
+        for ends, timed in ((1, []), (0, [("load", "nrese"), ("load", "vlog"), ("reason", "nrese"), ("reason", "vlog")])):
+            with self.subTest(qualifying_run_ends=ends), tempfile.TemporaryDirectory() as tmp:
+                results = Path(tmp)
+                plan = workloads.Plan("datalog-graphs", "g", kind="driver", driver=[
+                    [sys.executable, "-c", writes, "{results}/qualify", str(ends)], [sys.executable, "-c", writes, "{results}/timed", "0"]])
+                suite = SimpleNamespace(results=results, stamp="run-1", date="d", host="h", say=lambda *a: None, written=[],
+                                        args=SimpleNamespace(dry_run=False, runs=1), root=ROOT, publish=lambda k: "free")
+                suite.writer = Writer(results / "results.csv")
+                suite.host_command = lambda command, log=None, suite=suite, **kw: Suite.host_command(suite, command, log, **kw)
+                suite.emit = lambda base, suite=suite, **fields: Suite.emit(suite, base, **fields)
+                Suite.driver(suite, plan, ["nrese", "vlog"])
+                rows = read(results / "results.csv")
+                self.assertEqual(sorted((r["task"], r["system"]) for r in rows if r["task"] in ("load", "reason")), timed)
+                self.assertIn(("count:Tc", "4"), {(r["item"], r["rows"]) for r in rows})
+
     def test_the_reasoning_workloads_have_driver_plans(self):
         plans = {name: workloads.plans(ROOT, name, None, {}) for name in ("claros", "datalog-graphs", "commit-latency")}
         for name, found in plans.items():
@@ -141,7 +164,8 @@ class RuleKit(unittest.TestCase):
                 self.assertEqual(json.loads(totals.read_text(encoding="utf-8")), {f"tc/{system}": 3})
                 code, rows, _ = self.kit(system, "--systems", system, "--qualified", str(totals))
                 self.assertEqual((code, [(r["task"], r["status"]) for r in rows]), (0, [("load", "ok"), ("reason", "ok")]))
-        self.assertEqual(float(rows[-1]["ms"]), 1500)  # FlowLog's own: its dataflow's
+        # FlowLog's timer starts before it reads its data: no time of its reasoning alone, as Soufflé has none.
+        self.assertEqual([r["ms"] for r in rows], ["2000.00", ""])
 
     def test_two_engines_that_count_a_relation_differently_fail_the_run_and_none_is_called_right(self):
         """Two of three can share a mistake: every engine's count is named, and none of the three keeps a total to be timed by."""

@@ -18,6 +18,6 @@ PREFIX ns: <http://geographica.di.uoa.gr/dataset/>
 PREFIX owl: <http://www.w3.org/2002/07/owl#> 
 PREFIX census: <http://geographica.di.uoa.gr/cencus/ontology#> 
 
-select (geof:area(?o1) as ?ret) where { 
+select (geof:area(?o1, <http://www.opengis.net/def/uom/OGC/1.0/metre>) as ?ret) where { 
 	GRAPH <http://geographica.di.uoa.gr/dataset/clc> {?s1 <http://geo.linkedopendata.gr/corine/ontology#asWKT> ?o1} 
 } 

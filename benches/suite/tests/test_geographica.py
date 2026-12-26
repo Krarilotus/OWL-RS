@@ -1,5 +1,6 @@
 """Geographica 2's real-world part (benches/breadth/geographica2): every store gets data and queries in GeoSPARQL's own form."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -43,5 +44,13 @@ class RealWorld(unittest.TestCase):
                 with self.subTest(query.name):
                     text = query.read_text(encoding="utf-8")
                     self.assertNotRegex(text, r"\bext:\w+\(")
-                    if "geof:buffer(" in text or "geof:distance(" in text:
-                        self.assertIn("uom/OGC/1.0/metre", text)
+                    for call in re.findall(r'geof:(?:buffer|distance|area)\((?:"[^"]*"|[^()"])*\)', text):
+                        self.assertIn("uom/OGC/1.0/metre", call)
+
+    def test_no_query_asks_for_an_error_or_for_another_radius(self):
+        """The runtime's own lists compare with "null" in two queries, and draw 4 metres where the published ones draw 0.04 degrees."""
+        queries = {query.name: query.read_text(encoding="utf-8") for query in plan("real").queries.glob("*.rq")}
+        self.assertFalse([name for name, text in queries.items() if '"null"' in text])
+        radius = {name: float(found[1]) for name, text in queries.items() if (found := re.search(r"geof:buffer\([^,]+,\s*([\d.]+)", text))}
+        self.assertEqual(radius, {"micro_nontopological--04-Buffer_GeoNames.rq": 4000, "micro_nontopological--05-Buffer_LGD.rq": 4000,
+                                  "micro_selections--14-Within_GeoNames_Point_Buffer.rq": 3000})
