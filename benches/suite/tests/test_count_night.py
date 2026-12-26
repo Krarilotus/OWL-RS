@@ -110,7 +110,9 @@ class Job(unittest.TestCase):
                 self.assertTrue(line.startswith(f"{side}\trow\t2\t1\t5\t0"), line)
             self.assertEqual([place for *_, place in started], [work / side for side in night.SIDES for _ in range(2)])
             for argv, env, _ in started:
-                self.assertEqual(set(env), {"RAYON_NUM_THREADS", "VALGRIND_LIB"})
+                self.assertEqual(set(env), {"RAYON_NUM_THREADS", "VALGRIND_LIB", "GLIBC_TUNABLES"})
+                # As in a landing's count (job.sh): a block that the library copies by the byte counts ten times as much.
+                self.assertEqual(env["GLIBC_TUNABLES"], report.COPIES)
                 self.assertEqual([], [x for x in (*argv, *env.values()) if Path(x).is_absolute() or scratch in str(x)])
             self.assertEqual(started[0][:2], started[2][:2])
             self.assertEqual(started[1][:2], started[3][:2])
