@@ -50,8 +50,9 @@ come with. What is in is on
   `a/rdfs:subClassOf*` makes the query fail where the row being tested has a blank node for the
   variable the path starts from, with or without a `FILTER`. This too needs federation switched
   on. With `SERVICE SILENT` there is no error, and the test can come out wrong. Neither the order
-  of the patterns nor a subquery of its own for the path helped in our runs. Versions 1.5.0 and
-  1.5.1 have this too. Not fixed yet.
+  of the patterns nor a subquery of its own for the path helped in our runs. The path written with
+  brackets, `?x a [ rdfs:subClassOf* ?c ]`, failed there in the same way. Versions 1.5.0 and 1.5.1
+  have this too. Not fixed yet.
 - In a plain `SERVICE` block, such a path after an `OPTIONAL`, `MINUS`, `UNION`, `BIND` or
   subquery makes the query fail, with or without a `FILTER`. So do brackets with a repeated step
   and another triple, such as `[ ex:partOf* ?m ; ex:nick ?n ]`, after an `OPTIONAL`. This too
