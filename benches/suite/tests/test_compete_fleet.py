@@ -247,6 +247,24 @@ class UnmeasuredUnderADeclaration(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fast.container("case", 8, ["true"])
 
+    def test_a_data_generator_keeps_to_a_smaller_declaration(self):
+        # custom-tc's job declares the case's 6 GB for its containers; its data is made within them.
+        case = next(c for c in fast.load_cases() if c["name"] == "custom-tc")
+        self.assertEqual(case["cap_gb"], 6)
+        declared = {"FLEET_JOB": "j", "NRESE_SUITE_MEMORY_GB": "6", "NRESE_SUITE_CPUS": "4"}
+        found = [SimpleNamespace(returncode=1, stdout="", stderr="")] * 2
+        made = SimpleNamespace(returncode=0, stdout='{"expect": {"pairs": 1}}', stderr="")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, declared), \
+                patch.object(fast, "RUNTIME", "docker"), patch.object(fast, "SCRATCH", Path(tmp)), \
+                patch.object(fast, "FAST_LOCK", Path(tmp) / "fast.lock"), \
+                patch.object(fast, "seed_from_inputs", return_value=False), \
+                patch.object(fast, "files", side_effect=found), \
+                patch.object(fast, "pinned", side_effect=lambda tag: tag), \
+                patch.object(fast, "docker", return_value=made) as docker:
+            self.assertEqual(fast.ensure_data(case["data"]), {"pairs": 1})
+        argv = docker.call_args.args[0]
+        self.assertEqual(argv[argv.index("--memory") + 1], f"{6 * 2**30}b")
+
 
 if __name__ == "__main__":
     unittest.main()

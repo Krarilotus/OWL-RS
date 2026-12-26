@@ -7122,10 +7122,10 @@ impl<'a> Context<'a> {
         }
         // COUNT(*) of an open closure (`?a p* ?b`, `?a p+ ?b`): from the closure's size
         // per node, without building its pairs. Its pairs are distinct, so DISTINCT counts
-        // the same.
+        // the same where the query names both ends.
         let begun = Instant::now();
         if variables.is_empty()
-            && let [(target, AggregateExpression::CountSolutions { .. })] = aggregates
+            && let [(target, AggregateExpression::CountSolutions { distinct })] = aggregates
             && let GraphPattern::Path {
                 subject,
                 path,
@@ -7133,6 +7133,7 @@ impl<'a> Context<'a> {
             } = inner
             && let (Ok(start), Ok(end)) = (self.path_end(subject)?, self.path_end(object)?)
             && start != end
+            && !(*distinct && [&start, &end].into_iter().any(internal::is_variable))
             && let Some(count) = self
                 .path_evaluator()?
                 .count_open(&paths::Path::resolve(path, &self.snapshot))

@@ -323,6 +323,127 @@ fn what_the_printer_cant_write_exactly_it_reports() {
     assert!(!q.contains("DISTINCT"), "{q}");
 }
 
+/// Two ways from `:a` to `:z`, one from `:a` to `:y` and from `:d` to `:z`.
+const WAYS: &str = ":a :p :b , :c . :b :q :z . :c :q :z , :y . :d :p :b .";
+
+/// Spec (SPARQL 1.1 §18.5): `COUNT(DISTINCT *)` compares the query's variables. The text names a
+/// path's inner node, so its count stands over a subquery without it, which leaves every row to
+/// what stands beside the count: another aggregate, a key, a `HAVING`, an `EXISTS`, a `LIMIT`.
+#[test]
+fn a_printed_count_of_distinct_solutions_leaves_the_rest_of_its_group_as_it_was() {
+    for (select, body, after, expected) in [
+        ("(COUNT(DISTINCT *) AS ?d)", "", "", &["3"][..]),
+        (
+            "(COUNT(DISTINCT *) AS ?d) (COUNT(?z) AS ?n) (MIN(?z) AS ?m)",
+            "",
+            "",
+            &["3 4 <y>"],
+        ),
+        (
+            "?x (COUNT(DISTINCT *) AS ?d)",
+            "",
+            "GROUP BY ?x HAVING (COUNT(?z) > 1)",
+            &["<a> 2"],
+        ),
+        (
+            "?x (COUNT(DISTINCT *) AS ?d)",
+            "",
+            "GROUP BY ?x ?x",
+            &["<a> 2", "<d> 1"],
+        ),
+        (
+            "?k (COUNT(DISTINCT *) AS ?d)",
+            "",
+            "GROUP BY (STRLEN(STR(?x)) + IF(?z = :y, 1, 0) AS ?k)",
+            &["10 2", "11 1"],
+        ),
+        (
+            "(COUNT(DISTINCT *) AS ?d) (COUNT(?z) AS ?n)",
+            "FILTER EXISTS { ?x :p :c }",
+            "",
+            &["2 3"],
+        ),
+        (
+            "(COUNT(DISTINCT *) AS ?d) (COUNT(?z) AS ?n)",
+            "{ SELECT ?x WHERE { ?x :p ?w } ORDER BY ?x ?w LIMIT 1 }",
+            "",
+            &["2 3"],
+        ),
+    ] {
+        let query = format!("SELECT {select} WHERE {{ ?x :p/:q ?z {body} }} {after}");
+        let integer = "^^<http://www.w3.org/2001/XMLSchema#integer>";
+        let e = engine(WAYS);
+        for form in [PrintForm::Paths, PrintForm::Values] {
+            let Printed::Query { text, .. } = printed(&e, &query, form) else {
+                panic!("{query}: {:?}", printed(&e, &query, form));
+            };
+            for text in [format!("PREFIX : <http://e/> {query}"), text] {
+                let got: Vec<String> = (answers(&e, &text).iter())
+                    .map(|row| row.replace(integer, "").replace('"', ""))
+                    .collect();
+                assert_eq!(got, expected, "{}: {text}", form.name());
+            }
+        }
+    }
+}
+
+/// Spec (SPARQL 1.1 §18.6): an `EXISTS` puts the values of a solution into its pattern, by a key
+/// that the group's pattern only reads too: here `?y`, which is `:w`, so `?z != ?y` holds.
+#[test]
+fn a_printed_count_of_distinct_solutions_still_gets_the_key_an_exists_puts_in() {
+    let e = engine(":s :v :w . :a :p :b . :b :q :z .");
+    let query = "SELECT ?s WHERE { ?s :v ?y FILTER EXISTS {
+        SELECT ?y (COUNT(DISTINCT *) AS ?n) WHERE { ?x :p/:q ?z FILTER(?z != ?y) } GROUP BY ?y } }";
+    assert_eq!(
+        answers(&e, &format!("PREFIX : <http://e/> {query}")),
+        ["<s>"]
+    );
+    for form in [PrintForm::Paths, PrintForm::Values] {
+        let Printed::Query { text, .. } = printed(&e, query, form) else {
+            panic!("{:?}", printed(&e, query, form));
+        };
+        assert_eq!(answers(&e, &text), ["<s>"], "{}: {text}", form.name());
+    }
+}
+
+/// Spec: the same in the block of a `SERVICE`, which is printed as the query writes it otherwise:
+/// what the endpoint reads there counts one solution, not one for each inner node.
+#[test]
+fn a_printed_service_counts_what_its_block_names() {
+    use nrese_sparql_syntax::Query;
+    use nrese_sparql_syntax::algebra::GraphPattern;
+    use nrese_sparql_syntax::visit::Node;
+    let e = engine(":a :p :b , :c . :b :q :z . :c :q :z .");
+    let query = "SELECT ?n WHERE { SERVICE <urn:e> {
+        SELECT (COUNT(DISTINCT *) AS ?n) WHERE { ?x :p/:q ?z } } }";
+    let Printed::Query { text, .. } = printed(&e, query, PrintForm::Paths) else {
+        panic!("{:?}", printed(&e, query, PrintForm::Paths));
+    };
+    let Query::Select { pattern, .. } = parsed(&text) else {
+        panic!("a SELECT: {text}")
+    };
+    let block = pattern.find_local(|node| match node {
+        Node::Pattern(GraphPattern::Service { inner, .. }) => Some((**inner).clone()),
+        _ => None,
+    });
+    let block = Query::Select {
+        dataset: None,
+        pattern: block.expect("the call"),
+        base_iri: None,
+    };
+    let snapshot = e.snapshot();
+    let found = evaluate_query(&snapshot, &block, &QueryOptions::default()).unwrap();
+    let QueryResults::Solutions(mut found) = found else {
+        panic!("solutions")
+    };
+    let row = found.next().expect("a row").unwrap();
+    assert_eq!(
+        row.get("n"),
+        Some(&nrese_rdf::Literal::from(1).into()),
+        "{text}"
+    );
+}
+
 #[test]
 fn negations_and_the_default_graph_alias_print_with_the_rewriting() {
     let turtle = VISITORS;
