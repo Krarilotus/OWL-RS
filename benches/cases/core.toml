@@ -3078,7 +3078,8 @@ data = "volume:owl2bench-rl-1.nt"
 args = ["--reason", "owl2-rl", "--reason-runs", "15"]
 queries = ""
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 1399575 }
+pinned = "rl-owl2bench's: the same data, rules and count"
 route = {}
 cap_gb = 4
 systems = []
