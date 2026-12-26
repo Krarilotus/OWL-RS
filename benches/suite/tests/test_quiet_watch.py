@@ -362,6 +362,22 @@ class Verdict(unittest.TestCase):
             with self.subTest(running=running):
                 self.assertEqual(self.beside(running, {70: 8})["verdict"], "disturbed")
 
+    def test_of_the_job_s_containers_only_those_that_aren_t_measured_are_paused(self):
+        """The measured engine is the job's own, as a container it left running is: the slot's token alone tells them apart."""
+        running, calls = "a" * 64 + "\ttok\tjob-a\tengine\n" + "b" * 64 + "\t\tjob-a\tleft-over\n", []
+
+        def docker(args, **_):
+            calls.append(args)
+            return SimpleNamespace(returncode=0, stdout=running if args[1] == "ps" else "", stderr="")
+        clock = iter(range(0, 1000, 2))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(watch, "processes", side_effect=[TABLE, TABLE, {}]), \
+                patch.object(watch, "cgroup_of", return_value=""), patch.object(watch.subprocess, "run", docker), \
+                patch.object(watch.time, "sleep"), patch.object(watch.time, "monotonic", lambda: float(next(clock))), \
+                patch.object(watch.signal, "signal"), \
+                patch.object(watch, "Owner", return_value=watch.Owner({"FLEET_JOB": "job-a"}, namespace="job-a")):
+            self.assertEqual(watch.watch(Path(tmp), 20, "tok"), 0)
+        self.assertEqual([args[-1] for args in calls if args[1] == "pause"], ["b" * 64])
+
     def test_a_watch_that_took_no_sample_is_unwatched_never_quiet(self):
         """Spec (timing-guard proposal §2, the watcher's holes): a measurement that ended before the
         first sample was seen by nobody; it read quiet unseen. Its record says watcher version 2."""
