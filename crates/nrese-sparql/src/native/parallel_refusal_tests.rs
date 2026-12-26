@@ -269,8 +269,8 @@ fn sixteen_chunks() -> Engine {
 /// Spec: see the module. An index join of [`sixteen_chunks`], two columns wide
 /// ([`Context::probe_join`]). A chunk's table starts with a row a key (64 KiB) and doubles
 /// where the budget has room. In order, the last chunk grows beside every other chunk's table
-/// and grows by what it needs; where it grows before others have started, it doubles, and
-/// joining the chunks then costs 64 KiB more.
+/// and grows by what it needs; where it grows before others have started, it doubles: 64 KiB
+/// more for joining the chunks, had the chunk not given them back.
 #[test]
 fn index_join_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
     let engine = sixteen_chunks();
@@ -291,8 +291,8 @@ fn index_join_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
 
 /// Spec: see the module; the join of the chunks' tables is the operator's, judged with them.
 /// An index join of [`sixteen_chunks`] from a two-column input (`?s ?k`), one new column
-/// (`?o`): with the last chunk run first, its table doubles (it finds room) and it keeps
-/// that capacity; every chunk answers, but joining their tables then costs more than in index
+/// (`?o`): with the last chunk run first, its table doubles (it finds room). Had it kept that
+/// capacity, every chunk would answer, but joining their tables cost more than in index
 /// order, where the last chunk finds the others' tables held and grows by what it needs. The
 /// same chunks in both orders, one after another.
 #[test]

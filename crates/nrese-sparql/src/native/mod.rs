@@ -6309,6 +6309,7 @@ impl<'a> Context<'a> {
             let detail = format!("{triple} until {limit} rows");
             self.note("limit pushdown", detail, estimate, out.len(), start);
         }
+        fitted(&mut out, &mut out_held);
         let solutions = Solutions {
             vars: vars_unique,
             table: out,
@@ -8492,17 +8493,30 @@ fn reserve_rows<B: std::ops::Deref<Target = Budget>>(
     grow(doubled).or_else(|_| grow(needed))
 }
 
-/// `table` in no more room than it needs where it fills less than half of it and the budget
-/// has room for both while the columns move; `held` holds exactly its capacity.
+/// The most spare room, in bytes, a finished table keeps ([`fitted`]): below it, moving the
+/// columns costs a small query more than the room is worth.
+const SPARE_KEPT: usize = 1 << 10;
+
+/// The finished `table` without its spare room, so that the step after it finds as much room as
+/// where the table couldn't double ([`reserve_rows`]). Column by column, each one's old room
+/// released before the next moves, as far as the budget has room for one column twice; `held`
+/// holds exactly the table's capacity throughout.
 fn fitted<B: std::ops::Deref<Target = Budget>>(table: &mut IdTable, held: &mut Reservation<B>) {
-    let needed = table.bytes_for_rows(table.len());
-    if table.width() == 0 || needed >= held.bytes() / 2 || held.charge_unrecorded(needed).is_err() {
+    let spare = held.bytes() - table.bytes_for_rows(table.len());
+    if table.width() == 0 || spare <= SPARE_KEPT {
         return;
     }
     let mut columns = std::mem::take(table).into_columns();
-    columns.iter_mut().for_each(Vec::shrink_to_fit);
+    for column in &mut columns {
+        if held.charge_unrecorded(size_of_val(&column[..])).is_err() {
+            break;
+        }
+        let old = column.capacity() * size_of::<u64>();
+        // A copy: an allocator may shrink a block in place and keep all of it.
+        *column = column.to_vec();
+        held.release(old);
+    }
     *table = IdTable::from_columns(columns);
-    held.release(held.bytes() - table.memory_bytes());
 }
 
 /// [`reserve_rows`] for `rows` more rows, then the rows `table` has room for: the index

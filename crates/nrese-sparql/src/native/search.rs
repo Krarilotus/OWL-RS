@@ -1052,12 +1052,14 @@ impl Context<'_> {
             table,
             ordered: false,
         };
-        let solutions = super::bind_graph(solutions, &graph, super::RowGraphs::Each(graph_of_row));
+        let graphs = super::RowGraphs::Each(graph_of_row);
+        let mut solutions = super::bind_graph(solutions, &graph, graphs);
         // Where the search bound the graph variable itself, its column was replaced: what
         // the result no longer holds is released.
-        self.budget
-            .release(charged.saturating_sub(solutions.table.memory_bytes()));
-        self.returned_table_charge(solutions.table.memory_bytes());
+        let mut held = nrese_exec::Reservation::adopt(&*self.budget, charged);
+        held.release(charged.saturating_sub(solutions.table.memory_bytes()));
+        super::fitted(&mut solutions.table, &mut held);
+        self.transfer_table_charge(held);
         Ok(solutions)
     }
 
