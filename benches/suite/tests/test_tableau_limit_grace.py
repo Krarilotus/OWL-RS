@@ -64,5 +64,50 @@ class ToolLimit(unittest.TestCase):
         self.assertNotEqual(fast.not_as_expected([{**record, "expected_outcome": "gave-up"}]), [])
 
 
+class RepeatedFiles(unittest.TestCase):
+    """Spec: a tableau case's `repeat` hands one process its file that many times, and `--timeout`
+    is each file's time (tableau_consistency.rs). dl-keys-2400: 12 files of 120 s each."""
+
+    def case(self) -> dict:
+        case = next(c for c in cases.load() if c["name"] == "dl-keys-2400")
+        self.assertEqual((case["repeat"], case["timeout_s"]), (12, 120))
+        return case
+
+    def test_files_each_inside_the_limit_are_all_answered(self):
+        # 12 files of 119 s: each inside its 120 s, together 1,428 s.
+        def run(name, cap_gb, command, env=None, timeout=None):
+            files = command.count(DATA)
+            if timeout is not None and timeout < 119 * files:
+                return 124, "", f"timed out after {timeout} s", timeout
+            return 0, f"{DATA}\tinconsistent\twhole_ms=119000\n" * files, "", 119 * files
+
+        with patch.object(fast, "native", side_effect=lambda text: text), \
+                patch.object(fast, "container", side_effect=run):
+            record = fast.measure(self.case(), "contract", 1, {"answer": "inconsistent"}, {}, DATA)
+        self.assertEqual(record["status"], "ok")
+        self.assertEqual(len(record["samples"][cases.WHOLE_RUN]), 12)
+
+    def test_a_tool_that_ignores_every_limit_is_still_killed(self):
+        self.assertEqual(measured(self.case(), float("inf"))["status"], "timeout")
+
+    def killed_after(self, case: dict) -> float:
+        with patch.object(fast, "native", side_effect=lambda text: text), \
+                patch.object(fast, "container", return_value=(124, "", "timed out", 1)) as run:
+            fast.measure(case, "contract", 1, {}, {}, DATA)
+        return run.call_args.kwargs["timeout"]
+
+    def test_many_files_are_killed_after_an_hour_at_most(self):
+        # dl-datatypes hands over 600 files of 300 s each: 50 hours, if every one used its limit.
+        case = next(c for c in cases.load() if c["name"] == "dl-datatypes")
+        self.assertEqual((case["repeat"], "data_alt" in case, "timeout_s" in case), (300, True, False))
+        self.assertEqual(self.killed_after(case), 3600)
+
+    def test_a_file_s_own_limit_is_never_cut_by_the_hour(self):
+        for repeat in (1, 12):
+            with self.subTest(files=repeat):
+                case = {**self.case(), "timeout_s": 7200, "repeat": repeat}
+                self.assertEqual(self.killed_after(case), 7200 + fast.TOOL_GRACE_S)
+
+
 if __name__ == "__main__":
     unittest.main()

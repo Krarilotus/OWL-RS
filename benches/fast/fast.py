@@ -98,6 +98,9 @@ REPORTS = Path(os.environ.get("NRESE_BENCH_REPORTS") or Path.home() / "nrese-ben
 CASE_TIMEOUT_S = 900
 # A tool handed the case's limit stopped itself up to 1.7 s past it (the tableau, October 2026).
 TOOL_GRACE_S = 10
+# A DL tool's process is killed after this at most, however many files it is handed: each within its
+# limit, they could take days. One file's limit is never cut. The catalogue's longest needs minutes.
+TOOL_KILL_S = 3600
 ENV = {**os.environ, "MSYS_NO_PATHCONV": "1"}
 
 
@@ -398,8 +401,8 @@ def container(kind: str, cap_gb: float, command: list[str], env: dict | None = N
     if runtime() == "native":
         return process(name, cap_gb, command, env, timeout, measured)
     memory, declared = f"{cap_gb}g", ns.declared_memory()
-    if not measured and declared and ns._bytes(memory) <= ns._bytes(declared):
-        memory = declared  # an unmeasured container's cap (a generator's) is a ceiling: a job's larger one is kept
+    if not measured and declared:
+        memory = declared  # an unmeasured container (a generator's) measures nothing: it takes what the job declares
     argv = [*run_args(name, memory, cpus()), "--rm", *queue_label(),
             "-v", f"{target_mount()}:/target:ro", "-v", f"{data_volume()}:/fast",
             "-v", f"{bench_volume()}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
@@ -1482,9 +1485,11 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         command = ["/target/release/examples/tableau_consistency", "--timeout", timeout,
                    "--memory-mib", envelope, *files]
         # The tool stops itself at its limit and says so (`gave-up`); its clock starts after
-        # reading and normalising, each file's anew. The harness's kill is the backstop,
-        # TOOL_GRACE_S after that limit: a tool that ignores it still ends as `timeout`.
-        backstop = timeout_s and max(timeout_s, int(timeout) + TOOL_GRACE_S)
+        # reading and normalising, each file's anew. The harness's kill is the backstop, that limit
+        # and TOOL_GRACE_S for every file, TOOL_KILL_S at most: a tool that ignores it still ends
+        # as `timeout`.
+        one = int(timeout) + TOOL_GRACE_S
+        backstop = timeout_s and max(timeout_s, one, min(one * len(files), TOOL_KILL_S))
         # Fresh processes (`processes`), their rows pooled; a failing one ends the case.
         rows, says, wall = [], [], 0.0
         for _ in range(int(case.get("processes", 1))):
