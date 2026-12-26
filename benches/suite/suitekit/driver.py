@@ -857,7 +857,7 @@ class Suite:
         for clients in plan.clients:
             # Concurrent clients, one level at a time: the slowest query's p99 as the time,
             # completed queries as rows, queries per second in the note.
-            level = ctx.logs / f"clients-{clients}{suffix}.json"
+            level, why = ctx.logs / f"clients-{clients}{suffix}.json", ""
             try:
                 self.client([self.harness(), "query-mix", "--endpoint", str(address), "--queries",
                              str(plan.queries), "--label", key, "--warmup", "0", "--runs", "1",
@@ -865,10 +865,10 @@ class Suite:
                              "--duration-s", str(plan.duration_s), "--report-json", str(level)],
                             ctx.logs / f"clients-{clients}{suffix}.txt", prompt)
                 throughput = json.loads(level.read_text(encoding="utf-8")).get("throughput")
-            except (OSError, ValueError):
-                throughput = None
+            except (OSError, ValueError) as error:
+                throughput, why = None, f": {error}"
             if not throughput:
-                self.emit(base, task="query", item=f"clients-{clients}", status="failed", note="no throughput report")
+                self.emit(base, task="query", item=f"clients-{clients}", status="failed", note=f"no throughput report{why}")
                 continue
             p99 = max((q["p99_ms"] for q in throughput["per_query"] if q.get("p99_ms") is not None), default=None)
             self.emit(base, task="query", item=f"clients-{clients}", repeat=1,

@@ -244,6 +244,8 @@ class BothViews(unittest.TestCase):
                 self.assertEqual({r["status"] for r in rows}, {"ok"})
         level = lambda received: {r["status"] for r in self.cycle(received=received, clients=(32,))[2] if r["item"] == "clients-32"}
         self.assertEqual((level("40"), level("41")), ({"failed"}, {"ok"}))
+        refused = {r["note"] for r in self.cycle(received="40", clients=(32,))[2] if r["item"] == "clients-32"}
+        self.assertEqual(refused, {"no throughput report: the client acknowledged 40 receives at once for 41 queries"})
 
     def test_only_a_view_that_took_place_can_hold_a_store_s_failure(self):
         # Every query failed. The library leaves its count at the client's end, 0 too: without one it never loaded, and a server
