@@ -62,6 +62,34 @@ fn state(store: &StoreService, dir: &Path) -> io::Result<State> {
     })
 }
 
+/// Two functions of the C library's 2.39 that the standard library's `Command` names, defined here:
+/// left to the linker, they tie a lab built on such a host to that version, and it doesn't start in
+/// an image with an older one. `Command` calls them only where a program asks for its child's pidfd,
+/// which the lab never does; they say that there is none.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod not_from_the_c_library {
+    use std::ffi::{c_char, c_int, c_void};
+
+    const ENOSYS: c_int = 38;
+
+    #[unsafe(no_mangle)]
+    extern "C" fn pidfd_spawnp(
+        _pidfd: *mut c_int,
+        _path: *const c_char,
+        _actions: *const c_void,
+        _attributes: *const c_void,
+        _arguments: *const *mut c_char,
+        _environment: *const *mut c_char,
+    ) -> c_int {
+        ENOSYS
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn pidfd_getpid(_pidfd: c_int) -> c_int {
+        -1
+    }
+}
+
 #[cfg(unix)]
 fn was_killed(ended: ExitStatus) -> bool {
     std::os::unix::process::ExitStatusExt::signal(&ended) == Some(9)
