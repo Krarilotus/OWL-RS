@@ -15,14 +15,14 @@ unstable = 25 # questions the last release answers differently when asked twice
 "owl2-rl/dump" = { questions = 9660, checksum = "3ebfb3415733be5a", with_rows = 4820 }
 "owl2-ql/dump" = { questions = 9660, checksum = "713e322aeeb89f8d", with_rows = 4821 }
 "owl2-dl/grid" = { questions = 2871, checksum = "3d66cb5b105674d0", with_rows = 979 }
-"owl2-rl/grid" = { questions = 2065, checksum = "228bf1d842db0eb3", with_rows = 1 }
-"owl2-ql/grid" = { questions = 2065, checksum = "71132b697fd7cf35", with_rows = 1 }
-"owl2-dl/w3c" = { questions = 4289, checksum = "6d268b08c2e83b36", with_rows = 1 }
-"owl2-rl/w3c" = { questions = 3375, checksum = "2d03e0004d048d6e", with_rows = 1 }
-"owl2-ql/w3c" = { questions = 3375, checksum = "61be7f8e545b957b", with_rows = 1 }
+"owl2-rl/grid" = { questions = 2065, checksum = "228bf1d842db0eb3", with_rows = 794 }
+"owl2-ql/grid" = { questions = 2065, checksum = "71132b697fd7cf35", with_rows = 963 }
+"owl2-dl/w3c" = { questions = 4289, checksum = "6d268b08c2e83b36", with_rows = 750 }
+"owl2-rl/w3c" = { questions = 3375, checksum = "2d03e0004d048d6e", with_rows = 780 }
+"owl2-ql/w3c" = { questions = 3375, checksum = "61be7f8e545b957b", with_rows = 782 }
 "owl2-dl/random" = { questions = 2092, checksum = "9fb39e54c1809de5", with_rows = 784 }
-"owl2-rl/random" = { questions = 1492, checksum = "7a34b2c948c0fe2c", with_rows = 1 }
-"owl2-ql/random" = { questions = 1492, checksum = "7753e3cea84d6369", with_rows = 1 }
+"owl2-rl/random" = { questions = 1492, checksum = "7a34b2c948c0fe2c", with_rows = 438 }
+"owl2-ql/random" = { questions = 1492, checksum = "7753e3cea84d6369", with_rows = 463 }
 
 # Known differences, each of which the run has to find. `against`: the releases that show it. `planted`: what the
 # candidate is asked in place of `query`, so it shows against every release.
