@@ -593,7 +593,13 @@ impl Context<'_> {
         let mut tables = Vec::with_capacity(searches.len() + 1);
         for search in &searches {
             let start = std::time::Instant::now();
-            let found = self.search(search)?;
+            let mut found = self.search(search)?;
+            // Its rows grew by doubling: the steps after it have the room they don't need.
+            let bytes = found.table.memory_bytes();
+            self.take_table_charge(bytes);
+            let mut held = Reservation::adopt(&*self.budget, bytes);
+            super::fitted(&mut found.table, &mut held);
+            self.transfer_table_charge(held);
             if self.trace.is_some() {
                 let rows = found.table.len();
                 self.note("text search", format!("{search:?}"), None, rows, start);
@@ -1052,15 +1058,12 @@ impl Context<'_> {
             table,
             ordered: false,
         };
-        let graphs = super::RowGraphs::Each(graph_of_row);
-        let mut solutions = super::bind_graph(solutions, &graph, graphs);
+        let solutions = super::bind_graph(solutions, &graph, super::RowGraphs::Each(graph_of_row));
         // Where the search bound the graph variable itself, its column was replaced: what
         // the result no longer holds is released.
-        let mut held = nrese_exec::Reservation::adopt(&*self.budget, charged);
-        held.release(charged.saturating_sub(solutions.table.memory_bytes()));
-        debug_assert_eq!(held.bytes(), solutions.table.memory_bytes(), "its charge");
-        super::fitted(&mut solutions.table, &mut held);
-        self.transfer_table_charge(held);
+        self.budget
+            .release(charged.saturating_sub(solutions.table.memory_bytes()));
+        self.returned_table_charge(solutions.table.memory_bytes());
         Ok(solutions)
     }
 
