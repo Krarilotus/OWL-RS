@@ -1187,7 +1187,7 @@ guards = ["DL: ∃R.D ⊑ C over a non-simple R read as D ⊑ ∀R⁻.C (Horn), 
 
 
 [[case]]
-name = "dl-transitive-400-search"
+name = "dl-transitive-400"
 absent = { main = "OWL 2 DL tableau (tableau_consistency)" }
 area = "dl"
 what = "the same shape with 400 definitions, asked of the tableau's search alone, without the parts of the server that decide before it: the search's frontier. What a user gets is dl-transitive-400-consistency"

@@ -165,7 +165,7 @@ passes = 6
 seconds = 11.4
 power = 0.3
 
-[case.dl-transitive-400-search]
+[case.dl-transitive-400]
 noise = 0.0
 passes = 2
 seconds = 30.1
