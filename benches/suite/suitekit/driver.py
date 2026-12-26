@@ -317,8 +317,9 @@ class Suite:
             **os.environ, "LD_PRELOAD": str(self.prompt_library), "PROMPT_ACK_COUNT": str(told)}} if prompt else {}))
         if prompt:
             mix = json.loads(Path(command[command.index("--report-json") + 1]).read_text(encoding="utf-8"))
+            # A warm-up that timed out had nothing to receive.
             sent = (sum(len(q.get("latencies_ms") or []) for q in mix["queries"]) + int(command[command.index("--warmup") + 1])
-                    * len(mix["queries"]) + ((mix.get("throughput") or {}).get("completed") or 0))
+                    * sum(q.get("first_ms") is not None for q in mix["queries"]) + ((mix.get("throughput") or {}).get("completed") or 0))
             received = int(told.read_text(encoding="utf-8") or 0) if told.exists() else 0
             if received < sent:
                 raise ValueError(f"the client acknowledged {received} receives at once for {sent} queries")
@@ -835,7 +836,7 @@ class Suite:
                 return
             mix = json.loads(report.read_text(encoding="utf-8"))
             queries = mix["queries"]
-            if sorted(q["id"] for q in queries) != [q.stem for q in selected]:
+            if sorted(q["id"] for q in queries) != sorted(q.stem for q in selected):
                 raise ValueError("query report must contain each selected case exactly once")
             if any(not q.get("error") and (q.get("first_ms") is None or q.get("rows") is None
                    or len(q.get("latencies_ms") or []) != int(runs)) for q in queries):
