@@ -48,8 +48,9 @@ TIMED = "to be timed: it mispredicts more branches"
 BESIDE = ("bound", "case", "code", "compare", "crates", "route")
 HEAD = """\
 **One thread, in memory, small data, after warm-up, no HTTP.** And instructions alone: what threads share, trips to memory
-and waiting can cost far more time, so "no more" and "fewer" are not level or faster, and only a time clears a row. Both
-sides run the perf lab, the runner and the build settings (`.cargo/config.toml`) of {tool}."""
+and waiting can cost far more time, so "no more" and "fewer" are not level or faster, and only a time clears a row. A copy of
+memory counts about a tenth of an instruction a byte, so a change that mostly copies more can read "no more". Both sides run the
+perf lab, the runner and the build settings (`.cargo/config.toml`) of {tool}."""
 
 
 def release() -> dict[str, str]:

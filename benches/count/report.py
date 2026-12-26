@@ -31,7 +31,8 @@ SEARCH_THRESHOLD = 0.01
 SEARCH = {"classify-horn": "15 equal runs differed by up to 0.8 %", "classify-tableau": "15 equal runs differed by up to 1.3 %"}
 HEAD = """\
 **Instruction counts. This report decides nothing.** It can't see time, memory, input and output, or waiting; a quiet report is
-no "no loss". It counts instructions of seven store cases, each with a thread pool of one, and nothing outside them."""
+no "no loss". A copy of memory counts about a tenth of an instruction a byte, so a change that mostly copies more shows small.
+It counts instructions of seven store cases, each with a thread pool of one, and nothing outside them."""
 
 
 def plan() -> list[str]:

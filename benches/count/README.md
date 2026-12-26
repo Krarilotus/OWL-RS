@@ -134,6 +134,7 @@ accepts everything they hold, the other rows' rises too. A row with a wider boun
   smaller there. An ASK and a LIMIT with changing subjects aren't counted: equal runs lay too far apart.
 
 **What reads as no more here and may be slower,** besides time, memory, disk, waiting and HTTP: what a process
-does once (its start, the first execution, the first half of a load); parsing, in the rows of a repeated query;
+does once (its start, the first execution, the first half of a load); copying more memory, which counts about a tenth of an
+instruction a byte; parsing, in the rows of a repeated query;
 work on more threads than one: equal runs lie too far apart there; a change of `.cargo/config.toml` or of a setting only
 the server has; a wrong answer with the right number of rows where a row compares only that.
