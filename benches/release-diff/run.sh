@@ -38,7 +38,7 @@ step_deadline_min = 240
 notify = false
 pin_reason = "the shared Linux hosts these answers may use"
 steps = [["bash", "benches/release-diff/job.sh", "$release", "$candidate", $(q "${3:-all}")]]
-requires = { os = "linux", hosts = [${listed%, }], cores = 4, ram_gb = 8, disk_gb = 40 }
+requires = { os = "linux", hosts = [${listed%, }], cores = 4, ram_gb = 12, disk_gb = 40 }
 inputs = [{ name = "checkout", source = { git = $(q "$(fleet_repo)"), rev = "$tool" } }]
 END
 fleet_submit "$job" || exit 1

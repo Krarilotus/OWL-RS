@@ -4,8 +4,9 @@
 #   cases = { "owl2-dl/grid/xsd:date/none#persons" = "sound-only, 1 rows 1a2b3c4d" }     each question's new answer
 #   input, word, number, checksum     a group that lost no row (README.md). All as the report prints them.
 
-[limit]
-unstable = 2 # questions the last release answers differently when asked twice
+[limit] # above it a run has no verdict
+unstable = 2 # questions the last release answers in two ways, and the candidate in one of them
+unanswered = 6 # questions neither release answers
 
 # What is asked, so that a changed or lost question shows; `with_rows` is the least the last release answers with rows.
 [input]
@@ -14,9 +15,9 @@ unstable = 2 # questions the last release answers differently when asked twice
 "union/dump" = { questions = 9660, checksum = "cd70d53ff7e1e2ed", with_rows = 4489 }
 "owl2-rl/dump" = { questions = 9660, checksum = "3ebfb3415733be5a", with_rows = 4820 }
 "owl2-ql/dump" = { questions = 9660, checksum = "713e322aeeb89f8d", with_rows = 4821 }
-"owl2-dl/grid" = { questions = 2871, checksum = "3d66cb5b105674d0", with_rows = 979 }
-"owl2-rl/grid" = { questions = 2065, checksum = "228bf1d842db0eb3", with_rows = 794 }
-"owl2-ql/grid" = { questions = 2065, checksum = "71132b697fd7cf35", with_rows = 963 }
+"owl2-dl/grid" = { questions = 2871, checksum = "3d66cb5b105674d0", with_rows = 994 }
+"owl2-rl/grid" = { questions = 2065, checksum = "228bf1d842db0eb3", with_rows = 804 }
+"owl2-ql/grid" = { questions = 2065, checksum = "71132b697fd7cf35", with_rows = 973 }
 "owl2-dl/w3c" = { questions = 4289, checksum = "6d268b08c2e83b36", with_rows = 750 }
 "owl2-rl/w3c" = { questions = 3375, checksum = "2d03e0004d048d6e", with_rows = 780 }
 "owl2-ql/w3c" = { questions = 3375, checksum = "61be7f8e545b957b", with_rows = 782 }

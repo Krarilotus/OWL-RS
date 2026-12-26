@@ -10,13 +10,13 @@ new refusal stops the candidate unless [known.toml](known.toml) has it with its 
 
 By default the candidate is this checkout's HEAD, and the release is the one [night.toml](../count/night.toml) names.
 Another release, such as one whose commits aren't on this line, is the second argument. The job is shareable: 4 cores,
-8 GB, any Linux host the private overlay lists.
+12 GB, any Linux host the private overlay lists.
 
 | End | Means |
 |---|---|
 | 0 | alike, or every difference is listed |
 | 1 | a difference without an entry, or an entry or a control whose difference is gone; this comes before 75 |
-| 75 | no verdict: a build or the last release's server failed, other questions were asked than `known.toml` says, too few had rows, the last release disagreed with itself too often, or the planted loss wasn't found |
+| 75 | no verdict: a build or the last release's server failed, other questions were asked than `known.toml` says, too few had rows, the last release disagreed with itself or neither release answered too often, or the planted loss wasn't found |
 
 ## What is asked
 
@@ -34,15 +34,17 @@ The checkout that starts the job makes the cases, once for both sides. Whether a
 
 - **Each release runs twice, side by side.** Where the *last release* answers in two ways and the candidate says one of the two,
   the question is left out and counted; above the limit in `known.toml` there is no verdict. A candidate that says anything
-  else, or answers in two ways itself, differs.
+  else, answers in two ways itself, or never answers what the last release answered once, differs.
 - **LESS:** fewer rows, a weaker word (`complete`, `sound-only`, `unsound`), a refusal, an unreadable answer or an ended server
   where there was an answer, fewer explanations or one that names more statements. **MORE** is the reverse, **OTHER** neither, such
   as as many but other rows. All three need an entry.
-- **A server that ends right after an answer has ended on it,** or on the next question if it takes a moment. A candidate that
-  can't start, or ended 20 times, isn't started
-  again: every later question of these settings says "the server ended".
+- **A server that ends right after an answer has ended on it,** or on the next question if it takes a moment. Where that is
+  the next store, the store is loaded and asked all the same. A candidate that can't start, or ended or hung 20 times, isn't
+  started again: every later store says "the server ended".
+- **What was late on some of the four servers is asked there once more,** since they share a host. Late again is late.
 - **Not compared:** the texts of errors and reasons, the order of rows where the query doesn't fix it, which statements an
-  explanation of the same size names, and a blank node beyond its own row. Questions neither release answered in time are counted.
+  explanation of the same size names, whether it is verified and minimal, and a blank node beyond its own row. Questions neither
+  release answered are named and counted, up to a limit in `known.toml`.
 
 ## The list
 

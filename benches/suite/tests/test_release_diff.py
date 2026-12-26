@@ -48,6 +48,7 @@ class Asking(unittest.TestCase):
             for case in map(json.loads, Path(out, "cases.jsonl").read_text(encoding="utf-8").splitlines()):
                 mode = case["id"].split("/")[0]
                 self.assertTrue(case["asks"], case["id"])
+                self.assertEqual([d[0] for d in case["data"]], ["graph=urn:g:1", "graph=urn:g:2"] if mode == "union" else ["default"])
                 self.assertEqual(case["settings"], {"reasoning": mode if mode in cases.STORES else "disabled", "graph": "union" if mode == "union" else "default"})
                 seen.add(verdict.source(case["id"]))
         known = verdict.tomllib.loads((ROOT / "benches/release-diff/known.toml").read_text(encoding="utf-8"))
@@ -65,17 +66,21 @@ class Stand(ask.Server):
     """A server without a process: `says` has the answer to a question, by a part of its text; after one of `ends` it has ended."""
 
     def __init__(self, arm, says, ends=()):
-        self.says, self.ends = says, ends
+        self.says, self.ends, self.asked = says, ends, []
         super().__init__(arm, "nrese-server", Path("."), {"reasoning": "owl2-dl", "graph": "union"})
 
     def start(self):
         self.attempts.append({})
         self.code = None
 
+    def stop(self):
+        self.code = 0
+
     def exited(self):
         return self.code
 
     def send(self, method, path, body="", headers={}):
+        self.asked.append(path + body)
         if self.code is not None:
             return ask.ENDED, {}, b""
         part = next((p for p in self.says if p in path + body), None)
@@ -86,6 +91,7 @@ class Stand(ask.Server):
 
 class Answers(unittest.TestCase):
     def told(self, says, *asks, arm="candidate", ends=()):
+        ask.ENDS.clear()
         server = Stand(arm, says, ends)
         with mock.patch("builtins.print") as self.said:
             told = server.tell({"id": "a/b/c", "settings": {"reasoning": "owl2-dl"}, "data": [["default", "text/turtle", "data"]], "asks": [{"id": str(i), **a} for i, a in enumerate(asks)]})
@@ -118,12 +124,68 @@ class Answers(unittest.TestCase):
         server, told = self.told(says, one, bad, one, bad, ends=("BAD",))
         self.assertEqual((told, len(server.attempts)), ([("sound-only", [["yes"]]), end, ("sound-only", [["yes"]]), end], 3))
         self.assertIn("candidate ended with 134 at a/b/c#1;", self.said.call_args_list[0].args[0])
-        self.assertEqual(self.told(says, *[bad] * 25, one, ends=("BAD",))[1], [end] * 26, "it isn't started for ever")
+        self.assertEqual(self.told(says, *[bad] * 25, one, ends=("BAD",))[1], [end] * 21, "it isn't started for ever, and a store it can't take is asked nothing")
         self.assertEqual(self.told({**says, "/r2/data": (400, {})}, bad, one, ends=("BAD",))[1], [end, ("refused 400", [])], "the data are taken again, or it says so")
         with self.assertRaises(ask.server.LaunchError):
             self.told(says, *[bad] * 25, arm="last", ends=("BAD",))
-        with mock.patch.object(Stand, "start", side_effect=ask.server.LaunchError("no")), mock.patch("builtins.print"):
-            self.assertEqual(len(Stand("candidate", {}).attempts), ask.MOST_STARTS, "no second try")
+        ask.ENDS.clear()
+        with mock.patch.object(Stand, "start", side_effect=ask.server.LaunchError("no")) as start, mock.patch("builtins.print"):
+            self.assertEqual([Stand("candidate", {}) and start.call_count for _ in range(2)], [1, 1], "no second try, under no other settings either")
+
+    def test_a_server_that_ends_during_a_load_is_asked_all_the_same(self):
+        yes = (200, {"boolean": True})
+        server, told = self.told({"/r1/data": (201, {}), "GOOD": yes}, {"query": "GOOD"}, ends=("/r1/data",))
+        self.assertEqual((told, len(server.attempts)), ([("sound-only", [["yes"]])], 2))
+        self.assertIn("ended with 134 at a/b/c#load;", self.said.call_args_list[0].args[0], "the end stays written down")
+        _, told = self.told({"BAD": yes, "/r2/data": (400, {}), "explain": (404, {})}, {"query": "BAD"}, {"query": "GOOD"}, {"get": "explain"}, ends=("BAD",))
+        self.assertEqual(told, [("the server ended", []), ("refused 400", [])], "an empty store is asked nothing")
+
+    def test_what_is_late_on_some_servers_is_asked_there_once_more(self):
+        yes, no, late = (200, {"boolean": True}), (200, {"boolean": False}), (408, {})
+        case = {"id": "a/b/c", "settings": {"reasoning": "owl2-dl", "graph": "union"}, "data": [["default", "text/turtle", "data"]],
+                "asks": [{"id": "g", "query": "GOOD"}, {"id": "o", "query": "OTHER"}]}
+        for slow, times, says, word, load, asked in [
+                ("GOOD", 1, yes, "sound-only", "accepted", 1), ("GOOD", 1, no, "sound-only", "accepted", 1), ("GOOD", 9, yes, ask.LATE, "accepted", 1),
+                ("/data", 1, yes, "sound-only", "accepted", 1), ("/data", 9, yes, None, ask.LATE, 0)]:
+            left, made = {"candidate": times}, []
+
+            class Slow(Stand):
+                def __init__(self, arm, binary, work, settings):
+                    super().__init__(arm, {"GOOD": says if arm.startswith("candidate") else yes, "OTHER": yes, "/version": (200, {"version": "1"})})
+                    made.append(self)
+
+                def send(self, method, path, body="", headers={}):
+                    if slow in path + body and left.get(self.arm):
+                        left[self.arm] -= 1
+                        return *late[:1], {}, b""
+                    return super().send(method, path, body, headers)
+
+            with self.subTest(slow=slow, times=times), tempfile.TemporaryDirectory() as out, mock.patch.object(ask, "Server", Slow), mock.patch("builtins.print"):
+                ask.ENDS.clear()
+                Path(out, "cases").write_text(json.dumps(case) + "\n")
+                ask.main(Path(out, "cases"), "", "", out, Path(out, "a.gz"))
+                told = {r["id"].split("#")[1]: r.get("answers") or [{"word": r["same"], "rows": [["yes"]] * r["n"]}] * 4
+                        for r in map(json.loads, gzip.decompress(Path(out, "a.gz").read_bytes()).splitlines()[1:])}
+                self.assertEqual((told["load"][2]["word"], told["g"][2] and told["g"][2]["word"]), (load, word))
+                self.assertEqual(sum("OTHER" in a for a in made[2].asked), asked, "only what was late")
+                if word == "sound-only":
+                    self.assertEqual(len(told["g"][2]["rows"]), says[1]["boolean"], "a lost row still shows")
+        for load, ends in ((ask.failed(ask.ENDED), ()), (said("accepted"), ("/r1/data",))):
+            with mock.patch("builtins.print"):
+                told = Stand("candidate", {"/r1/data": (201, {}), "GOOD": yes}, ends).tell_late(case, {"load": load, "g": ask.failed(408), "o": NO}, [{"g": TWO, "o": TWO}])
+            self.assertEqual([told[i]["word"] for i in ("load", "g", "o")], [ask.ENDED, "sound-only", NO["word"]], "an end of either try stays")
+
+    def test_a_server_that_hangs_counts_as_one_that_ends_and_an_ending_one_is_waited_for(self):
+        with mock.patch.object(ask.Server, "start"), mock.patch.object(ask.Server, "stop") as stop, mock.patch.object(ask.http.client, "HTTPConnection") as http:
+            ask.ENDS.clear()
+            server = ask.Server("candidate", "", Path("."), {"reasoning": "owl2-dl", "graph": "union"})
+            server.process = mock.Mock(**{"poll.side_effect": lambda: None})
+            http.return_value.request.side_effect = TimeoutError
+            self.assertEqual([(server.send("GET", "/")[0], stop.called) for _ in range(ask.MOST_ENDS)], [(ask.LATE, False)] * (ask.MOST_ENDS - 1) + [(ask.LATE, True)])
+            http.return_value.request.side_effect = ConnectionResetError
+            server.process = mock.Mock(**{"poll.side_effect": [None, None, None, None, 134, 134]})
+            with mock.patch.object(ask.time, "sleep"):
+                self.assertEqual(server.send("GET", "/")[0], ask.ENDED)
 
 
 class Judge(unittest.TestCase):
@@ -148,6 +210,9 @@ class Judge(unittest.TestCase):
         self.assertEqual(judged(TWO, ONE, TWO, again=ONE), "unstable")
         for new in ([NO], [END], [TWO, NO], [None]):
             self.assertEqual(judged(TWO, *new, again=ONE)["direction"], "LESS", new)
+        for never in (NO, END, said("no answer in time")):
+            self.assertEqual(judged(TWO, never, again=never)["direction"], "LESS", "the last release answered once, the candidate never")
+        self.assertFalse(judged(TWO, said("sound-only", "<a>", "<b>"), said("unsound", "<a>", "<b>"))["group"])
         self.assertEqual(verdict.judge({"id": "a/b/c#q", "ordered": False, "answers": [TWO, None, NO, NO]})["direction"], "LESS", "a store one server took")
         self.assertEqual(judged(TWO, TWO, ONE)["direction"], "LESS", "the candidate disagrees with itself")
 
@@ -179,23 +244,33 @@ class Entries(unittest.TestCase):
             with self.subTest(old=old, new=new):
                 self.assertEqual(self.left([found], **group), (0, 0) if may else (1, 1))
                 self.assertEqual(self.left([found, {**found, "id": "owl2-dl/grid/y#q"}], **group), (2, 1), "one more")
+                self.assertEqual(self.left([found], **group | {"checksum": "another"}), (1, 1), "another answer")
         self.assertNotEqual(judged(TWO, three)["what"], judged(said("sound-only", "<a>"), said("sound-only", "<a>", "<b>"))["what"], "the same words")
 
 
 class Ends(unittest.TestCase):
     def test_a_run_ends_with_1_before_75_before_0(self):
         lost, asked = verdict.show([ONE], False), {"questions": 2, "checksum": "c"}
-        known = {"limit": {"unstable": 1}, "input": {HERE: {**asked, "with_rows": 1}, "owl2-rl/grid": {**asked, "with_rows": 0}}, "control": {
+        known = {"limit": {"unstable": 1, "unanswered": 1}, "input": {HERE: {**asked, "with_rows": 1}, "owl2-rl/grid": {**asked, "with_rows": 0}}, "control": {
             "planted": {"planted": "q", "new": lost}, "here": {"against": ["1"], "new": lost}, "other": {"against": ["2"], "new": lost}}}
         good, unstable = {"plain/control/planted": ONE, "plain/control/here": ONE, "plain/control/other": TWO, HERE + "/x": TWO}, {HERE + "/x": [TWO, ONE, TWO, TWO]}
         for end, change, of_asked in [
                 (0, {}, {}), (0, unstable, {}), (75, {**unstable, HERE + "/y": [TWO, ONE, TWO, TWO]}, {}), (75, {"plain/control/planted": TWO}, {}),
+                (0, {HERE + "/y": [END] * 4}, {}), (75, {HERE + "/y": [END] * 4, HERE + "/z": [said("no answer in time")] * 4}, {}), (0, {HERE + "/x": [said("complete"), TWO, TWO, TWO]}, {}),
                 (75, {HERE + "/x": [said("complete")] * 4}, {}), (75, {}, {HERE: {**asked, "questions": 1}}), (75, {}, {HERE: {**asked, "checksum": "d"}}), (75, {}, {"owl2-rl/grid": None}),
                 (1, {HERE + "/x": ONE}, {}), (1, {HERE + "/x": NO}, {"owl2-rl/grid": None}), (1, {"plain/control/here": TWO}, {}), (1, {"plain/control/here": END}, {}), (1, {"plain/control/planted": END}, {}),
                 (1, {"plain/control/other": ONE}, {}), (1, {HERE + "/x": [TWO, ONE, NO, NO]}, {}), (1, {HERE + "/x": [TWO, None, NO, NO]}, {}), (0, {HERE + "/y": [TWO, TWO, None, None]}, {})]:
             records = [{"id": f"{n}#q", "ordered": False, "answers": a if isinstance(a, list) else [TWO, TWO, a, a]} for n, a in {**good, **change}.items()]
-            with self.subTest(change=change, asked=of_asked), tempfile.TemporaryDirectory() as out, mock.patch("builtins.print"), \
+            with self.subTest(change=change, asked=of_asked), tempfile.TemporaryDirectory() as out, mock.patch("builtins.print") as said_, \
                     mock.patch.object(verdict.tomllib, "loads", return_value=known):
                 Path(out, "a.gz").write_bytes(gzip.compress("\n".join(map(json.dumps, [{"versions": ["1", "3"]}, *records])).encode()))
                 Path(out, "asked").write_text(json.dumps({n: a for n, a in {verdict.CONTROLS: asked, HERE: asked, "owl2-rl/grid": asked, **of_asked}.items() if a}))
                 self.assertEqual(verdict.main(Path(out, "a.gz"), Path(out, "asked"), "HEAD"), end)
+                report = "\n".join(str(c.args[0]) for c in said_.call_args_list if c.args)
+                listed = [line.split("\t")[1] for line in Path(out, "differences.tsv").read_text().splitlines()]
+                self.assertEqual("'not compared': 1" in report, any(a == [TWO, TWO, None, None] for a in change.values()))
+                for n, a in change.items():
+                    if a == [END] * 4:
+                        self.assertIn(f"answered by neither release: {n}#q: the server ended", report)
+                    if a in (ONE, NO, END):
+                        self.assertIn(f"{n}#q", listed)

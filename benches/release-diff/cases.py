@@ -156,7 +156,7 @@ def ontologies(path):
 def every(dumped, all_rdf, written):
     for name, c in tomllib.loads(Path(__file__).with_name("known.toml").read_text(encoding="utf-8"))["control"].items():
         planted = {"planted": SPARQL + c["planted"]} if "planted" in c else {}
-        yield "plain/control", name, [["default", TTL, TURTLE + c["data"]]], [query("q", SPARQL + c["query"], **planted)]
+        yield "plain/control", name, [["default", TTL, TURTLE + c["data"]]], [query("q", SPARQL + c["query"], ordered="ORDER BY" in c["query"], **planted)]
     yield from dump(dumped)
     for source, stores in (("grid", grid()), ("w3c", w3c(all_rdf)), ("random", ontologies(written))):
         for name, kind, text, asks in stores:

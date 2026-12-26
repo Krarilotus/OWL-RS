@@ -12,6 +12,7 @@ import json
 import re
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,7 +20,8 @@ sys.path += [str(ROOT / "scripts/verify"), str(ROOT / "benches/suite")]
 from verifykit import server  # noqa: E402
 
 ARMS = ("last", "last again", "candidate", "candidate again")
-WAIT_S, MOST_STARTS, ENDED = 90, 20, "the server ended"
+WAIT_S, MOST_ENDS, ENDED, LATE = 90, 20, "the server ended", "no answer in time"
+ENDS = Counter()  # by arm, over the whole run: ends, and waits in vain
 
 
 class Server(server.Server):
@@ -36,22 +38,26 @@ class Server(server.Server):
     def launch(self):
         """Starts it. A candidate that can't start or ended too often stays away, and its answers say so."""
         try:
-            if len(self.attempts) < MOST_STARTS:
+            if ENDS[self.arm] < MOST_ENDS:
                 self.start()
             elif self.arm.startswith("last"):
-                raise server.LaunchError(f"{self.arm} ended {MOST_STARTS} times")
+                raise server.LaunchError(f"{self.arm} ended or hung {MOST_ENDS} times")
         except server.LaunchError as error:
             if self.arm.startswith("last"):
                 raise
             print(f"{self.arm}: {error}", flush=True)
-            self.attempts += [{}] * MOST_STARTS
+            ENDS[self.arm] = MOST_ENDS
+
+    def exited(self):
+        return super().exited() if self.process else "never started"
 
     def revived(self, case, told):
         """Whether the server had ended, and so on its last answer, whatever that said; it runs again then."""
         if self.exited() is None:
             return False
-        if len(self.attempts) <= MOST_STARTS:  # a code below 0 is the signal that ended it
+        if ENDS[self.arm] < MOST_ENDS:  # a code below 0 is the signal that ended it
             print(f"{self.arm} ended with {self.exited()} at {case['id']}#{[*told][-1]}; its log ends:\n{self.tail()}", flush=True)
+        ENDS[self.arm] += 1
         told[[*told][-1]] = failed(ENDED)
         self.launch()
         return True
@@ -66,9 +72,14 @@ class Server(server.Server):
             response = connection.getresponse()
             return response.status, response.headers, response.read()
         except TimeoutError:
-            return "no answer in time", {}, b""
+            ENDS[self.arm] += 1
+            if ENDS[self.arm] >= MOST_ENDS:
+                self.stop()
+            return LATE, {}, b""
         except (OSError, http.client.HTTPException):
-            time.sleep(0.5)  # an ending process closes its connections first
+            until = time.monotonic() + 10  # an ending process closes its connections first
+            while self.exited() is None and time.monotonic() < until:
+                time.sleep(0.1)
             return "the connection was lost" if self.exited() is None else ENDED, {}, b""
         finally:
             connection.close()
@@ -102,10 +113,11 @@ class Server(server.Server):
     def tell(self, case):
         """This server's answers to a case, by question."""
         told = {"load": self.load(case)}
-        for ask in case["asks"] if told["load"]["word"] == "accepted" else []:
+        taken = self.load(case) if self.revived(case, told) else told["load"]  # it may have ended on the case before
+        for ask in case["asks"] if taken["word"] == "accepted" else []:
             if self.revived(case, told) and (again := self.load(case))["word"] != "accepted":
                 told[ask["id"]] = again
-                continue
+                break
             planted = ask.get("planted") if self.arm.startswith("candidate") else None
             told[ask["id"]] = answer = self.ask(ask, planted or ask.get("query"))
             if "direct" in ask and not answer["word"].startswith(("refused", "the ", "no answer", "unreadable")):
@@ -115,8 +127,17 @@ class Server(server.Server):
         self.revived(case, told)
         return told
 
+    def tell_late(self, case, told, others):
+        """`told` with what was late here, and not on every server, asked once more: a busy host isn't a loss."""
+        late = [i for i, a in told.items() if a["word"] == LATE and any(o.get(i) != a for o in others)]
+        if "load" in late:
+            return self.tell(case)
+        again = self.tell({**case, "asks": [a for a in case["asks"] if a["id"] in late]}) if late else {}
+        return told | {i: a for i, a in again.items() if i in late or a["word"] == ENDED}
+
 
 def failed(status, body=b""):
+    status = LATE if status == 408 else status
     kind = re.search(rb'"type":\s*"[^"]*/([^"/]+)"', body)
     return {"word": status if isinstance(status, str) else f"refused {status} {kind[1].decode() if kind else ''}".strip(), "rows": []}
 
@@ -171,6 +192,7 @@ def main(cases, last, candidate, work, out):
                     write({"versions": [json.loads(s.send("GET", "/version")[2] or "{}").get("version", "not told") for s in servers[::2]]})
                 for case in some:
                     told = list(pool.map(lambda s: s.tell(case), servers))
+                    told = list(pool.map(lambda s, t: s.tell_late(case, t, told), servers, told))
                     for ask in [{"id": "load"}, *case["asks"]]:
                         first, *others = answers = [t.get(ask["id"]) for t in told]
                         alike = first is not None and all(a == first for a in others)

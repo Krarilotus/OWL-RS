@@ -74,10 +74,11 @@ def judge(record):
     """None, or the difference; `unstable` where the last release disagrees with itself and the candidate says one of the two."""
     answers, ordered = [a or {"word": "not asked", "rows": []} for a in record["answers"]], record["ordered"]
     last, candidate = answers[:2], answers[2:]
-    odd = [new for new in candidate if all(change(old, new, ordered) for old in last)]
+    lost = max(promise(a["word"]) for a in candidate) <= 0 < max(promise(a["word"]) for a in last)
+    odd = [new for new in candidate if lost or all(change(old, new, ordered) for old in last)]
     if not odd:
         return "unstable" if change(*last, ordered) else None
-    direction, what, group = min((change(old, new, ordered) for old in last for new in odd), key=lambda c: DIRECTIONS.index(c[0]))
+    direction, what, group = min((c for old in last for new in odd if (c := change(old, new, ordered))), key=lambda c: DIRECTIONS.index(c[0]))
     if change(*candidate, ordered) or change(*last, ordered):
         what, group = f"a release disagrees with itself: {what}", False
     return {"id": record["id"], "input": source(record["id"]), "direction": direction, "what": what,
@@ -117,8 +118,8 @@ def premises(known, counts, asked, missed):
         want = known["input"].get(name, {})
         if asked[name] != {k: want.get(k) for k in asked[name]} or counts[name]["with rows"] < want["with_rows"]:
             why.append(f"{name}: known.toml has {want}, asked {asked[name]}, with rows {counts[name]['with rows']}")
-    unstable = sum(c["unstable"] for c in counts.values())
-    return why + [f"the last release disagrees with itself on {unstable} questions"] * (unstable > known["limit"]["unstable"])
+    many = {what: sum(c[what] for c in counts.values()) for what in known["limit"]}
+    return why + [f"{n} questions {what}" for what, n in many.items() if n > known["limit"][what]]
 
 
 def main(answers, asked, commit):
@@ -133,7 +134,7 @@ def main(answers, asked, commit):
                 continue
             count["compared"] += 1
             old = told[0] or told[1]
-            count["with rows"] += bool(old["rows"])
+            count["with rows"] += any(a and a["rows"] for a in told[:2])
             found = None if "same" in record else judge(record)
             if found == "unstable":
                 count["unstable"] += 1
@@ -141,8 +142,9 @@ def main(answers, asked, commit):
             elif found:
                 count[found["direction"]] += 1
                 differences[found["id"]] = found
-            elif promise(old["word"]) < 0 or old["word"].startswith("refused 408"):
-                count["in time from neither"] += 1
+            elif promise(old["word"]) < 0:
+                count["unanswered"] += 1
+                print(f"answered by neither release: {record['id']}: {old['word']}")
     print(f"the last release {versions[0]}, {commit[:9]}; the candidate {versions[1]}")
     for name, count in sorted(counts.items()):
         print(f"{name}: {asked[name]['questions']} questions: {dict(count)}")
