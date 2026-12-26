@@ -176,7 +176,7 @@ pub(crate) fn store_error(error: nrese_store::StoreError) -> ApiError {
         return ApiError::bad_request(error.to_string());
     }
     if error.is_unsettled() {
-        return crate::access::unsettled(&error.to_string());
+        return crate::access::unsettled(None, &error.to_string());
     }
     crate::http::sparql::memory_stopped(&error)
         .unwrap_or_else(|| ApiError::internal(error.to_string()))
