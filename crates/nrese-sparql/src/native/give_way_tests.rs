@@ -225,7 +225,7 @@ fn a_join_lets_a_large_cache_go_only_where_its_rows_may_not_fit_beside_it() {
     ] {
         let mut others = Reservation::new(&*ctx.budget);
         others.charge(ctx.budget.remaining() - free).unwrap();
-        assert_eq!(ctx.max_rows(2, most), (free + kept) / 32);
+        assert_eq!(ctx.max_rows(2, || most), (free + kept) / 32);
         assert_eq!(ctx.budget.used() - before - others.bytes(), left);
     }
 }
@@ -240,28 +240,48 @@ fn filled<'c>(ctx: &'c Context<'_>) -> Reservation<&'c Budget> {
     others
 }
 
-/// Spec: a join leaves a large cache alone where the rows it can make fit beside it. Where equal
-/// names are expanded, an index join makes a row for each name, more than the statements its
-/// pattern is counted by: their number is no bound, and the cache goes.
+/// Whether the cache of `ctx` still holds its terms once `query` is answered beside it, with
+/// `rows` rows.
+fn cache_stays(snapshot: &Snapshot, text: &str, rows: usize) -> bool {
+    let options = within(1 << 20);
+    let ctx = Context::new(snapshot, &options, None, None);
+    let Query::Select { pattern, .. } = query(text) else {
+        panic!("a SELECT")
+    };
+    let _others = filled(&ctx);
+    assert_eq!(ctx.eval(&pattern).ok().expect("room").table.len(), rows);
+    ctx.decoded.borrow().held() > 0
+}
+
+/// Spec: a join leaves a large cache alone where the rows it can make fit beside it, and only
+/// there. An index join makes a row for each equal name of what a statement holds, so names count.
+///
+/// - Input: a key with one statement, of 2,000 of its pattern; an object of another has no other
+///   name, one, or 40,000.
 #[test]
-fn an_index_join_over_expanded_names_takes_no_count_for_a_bound() {
-    let engine = engine();
-    let mut tx = engine.transaction();
-    let [same_as, subject, object, other] = ["same", "s0000", "o0000", "other"]
-        .map(|name| format!("http://e/{name}"))
-        .map(|name| tx.intern(NamedNode::new_unchecked(name).as_ref().into()));
-    tx.insert_inferred(nrese_engine::EncodedTriple {
-        subject: other,
-        predicate: same_as,
-        object,
-    });
-    tx.commit().unwrap();
-    for (equality, stays) in [(None, true), (Some(same_as), false)] {
-        engine.transaction().install(equality, None);
+fn an_index_join_counts_every_equal_name() {
+    for (names, stays) in [(0, true), (1, true), (40_000, false)] {
+        let engine = engine();
+        let mut tx = engine.transaction();
+        let id = |name: &str| {
+            let name = NamedNode::new_unchecked(format!("http://e/{name}"));
+            tx.intern(name.as_ref().into())
+        };
+        let (same_as, object, subject) = (id("same"), id("o0000"), id("s0001"));
+        let others: Vec<_> = (0..names).map(|i| id(&format!("other{i}"))).collect();
+        for other in others {
+            tx.insert_inferred(nrese_engine::EncodedTriple {
+                subject: other,
+                predicate: same_as,
+                object,
+            });
+        }
+        tx.commit().unwrap();
+        engine.transaction().install(Some(same_as), None);
         let snapshot = engine.snapshot();
         let options = within(1 << 20);
         let ctx = Context::new(&snapshot, &options, None, None);
-        let Query::Select { pattern, .. } = query("SELECT ?s ?o WHERE { ?s <p> ?o }") else {
+        let Query::Select { pattern, .. } = query("SELECT * WHERE { ?s <p> ?o }") else {
             panic!("a SELECT")
         };
         let nrese_sparql_syntax::algebra::GraphPattern::Project { inner, .. } = pattern else {
@@ -271,7 +291,6 @@ fn an_index_join_over_expanded_names_takes_no_count_for_a_bound() {
             panic!("one pattern")
         };
         let scan = ctx.scan_pattern(&patterns[0]).unwrap();
-        let count = snapshot.estimate_in(ctx.model, &scan.quad_pattern());
         let _others = filled(&ctx);
         let shared = [Variable::new_unchecked("s")];
         let left = Solutions {
@@ -280,47 +299,68 @@ fn an_index_join_over_expanded_names_takes_no_count_for_a_bound() {
             ordered: false,
         };
         let left = ctx.produced(left).ok().expect("room");
-        let joined = ctx.probe_join(left, &scan, count, &shared).ok();
-        let rows = joined.expect("room").table.len();
-        assert_eq!(rows, if stays { 1 } else { 2 }, "a row a name");
-        assert_eq!(ctx.decoded.borrow().held() > 0, stays);
+        let joined = ctx.probe_join(left, &scan, &shared).ok();
+        assert_eq!(joined.expect("room").table.len(), 1);
+        assert_eq!(ctx.decoded.borrow().held() > 0, stays, "{names} names");
     }
 }
 
-/// Spec: see [`an_index_join_over_expanded_names_takes_no_count_for_a_bound`]. A pattern under a
-/// filter is counted within the filter's range, but an index join reads it whole, and the filter
-/// runs on its rows.
+/// Spec: see [`an_index_join_counts_every_equal_name`]. A pattern under a filter is read whole by
+/// an index join, and the filter runs on its rows: the statements past the filter's range count.
 ///
-/// - Input: one subject with 2,000 numbers, 100 of them within the range.
+/// - Input: a subject with 50 numbers within the range; another with 100 numbers in all, or
+///   40,000, 100 of them within it.
 #[test]
-fn an_index_join_takes_no_count_within_a_range_for_a_bound() {
-    let engine = engine();
-    let node = |name: &str| NamedNode::new_unchecked(format!("http://e/{name}"));
-    let mut tx = engine.transaction();
-    for n in 0..2_000i64 {
-        let number = nrese_rdf::Literal::from(n);
-        let quad = Quad::new(node("hub"), node("v"), number, GraphName::DefaultGraph);
+fn an_index_join_counts_past_a_filters_range() {
+    for (numbers, stays) in [(100, true), (40_000, false)] {
+        let engine = engine();
+        let node = |name: &str| NamedNode::new_unchecked(format!("http://e/{name}"));
+        let mut tx = engine.transaction();
+        let mut add = |s: &str, n: i64| {
+            let number = nrese_rdf::Literal::from(n);
+            let quad = Quad::new(node(s), node("v"), number, GraphName::DefaultGraph);
+            tx.insert(quad.as_ref());
+        };
+        (0..50).for_each(|n| add("hub", 100_000 + n));
+        (0..numbers).for_each(|n| add("other", 100_100 - n));
+        let quad = Quad::new(
+            node("start"),
+            node("to"),
+            node("hub"),
+            GraphName::DefaultGraph,
+        );
         tx.insert(quad.as_ref());
+        tx.commit().unwrap();
+        let text = "SELECT ?n WHERE { <start> <to> ?h . ?h <v> ?n FILTER(?n >= 100000) }";
+        assert_eq!(
+            cache_stays(&engine.snapshot(), text, 50),
+            stays,
+            "{numbers}"
+        );
     }
-    let quad = Quad::new(
-        node("start"),
-        node("to"),
-        node("hub"),
-        GraphName::DefaultGraph,
-    );
-    tx.insert(quad.as_ref());
-    tx.commit().unwrap();
-    let snapshot = engine.snapshot();
-    let options = within(1 << 20);
-    let ctx = Context::new(&snapshot, &options, None, None);
-    let Query::Select { pattern, .. } =
-        query("SELECT ?n WHERE { <start> <to> ?h . ?h <v> ?n FILTER(?n >= 1900) }")
-    else {
-        panic!("a SELECT")
-    };
-    let _others = filled(&ctx);
-    assert_eq!(ctx.eval(&pattern).ok().expect("room").table.len(), 100);
-    assert_eq!(ctx.decoded.borrow().held(), 0);
+}
+
+/// Spec: see [`an_index_join_counts_every_equal_name`]. A cyclic pattern makes no more rows than
+/// the product of two of a triangle's three edges, which name every corner.
+///
+/// - Input: triangles without a corner in common, one or 100.
+#[test]
+fn a_cyclic_join_counts_just_enough_patterns_to_name_its_variables() {
+    for (triangles, stays) in [(1, true), (100, false)] {
+        let engine = engine();
+        let node = |i: usize| NamedNode::new_unchecked(format!("http://e/n{i}"));
+        let mut tx = engine.transaction();
+        for i in 0..3 * triangles {
+            let next = i / 3 * 3 + (i + 1) % 3;
+            let edge = NamedNode::new_unchecked("http://e/edge");
+            let quad = Quad::new(node(i), edge, node(next), GraphName::DefaultGraph);
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+        let text = "SELECT * WHERE { ?a <edge> ?b . ?b <edge> ?c . ?c <edge> ?a }";
+        let stayed = cache_stays(&engine.snapshot(), text, 3 * triangles);
+        assert_eq!(stayed, stays, "{triangles}");
+    }
 }
 
 /// Spec: a join counts the cache of decoded terms as free, since its table has it let go. A cache
@@ -341,7 +381,7 @@ fn a_cache_in_use_is_neither_counted_nor_let_go() {
         ordered: false,
     };
     let in_use = ctx.decoded.borrow();
-    let rows = ctx.max_rows(3, usize::MAX);
+    let rows = ctx.max_rows(3, || usize::MAX);
     let Err(error) = ctx.produced(table()) else {
         panic!("no room beside the cache")
     };
@@ -352,7 +392,7 @@ fn a_cache_in_use_is_neither_counted_nor_let_go() {
     assert!(options.resources.memory.refused());
     drop(in_use);
     assert!(
-        ctx.max_rows(3, usize::MAX) > rows,
+        ctx.max_rows(3, || usize::MAX) > rows,
         "counted once it is free"
     );
     assert!(ctx.produced(table()).is_ok(), "room without it");

@@ -2214,7 +2214,8 @@ impl<'a> Context<'a> {
     }
 
     /// The most rows a table `width` columns wide may grow to within the remaining budget, for an
-    /// operator that makes at most `most` (`usize::MAX` where it doesn't know).
+    /// operator that makes no more than `most`: a bound that is never too low, asked only where the
+    /// cache of decoded terms holds much of the room.
     /// Half of what the bytes would hold: a table that grows reallocates, and a join's
     /// parallel parts are copied into one table, so for a moment the rows exist twice.
     ///
@@ -2222,11 +2223,11 @@ impl<'a> Context<'a> {
     /// once the rows are made, so till then they may pass the limit by what the cache holds: more
     /// than a sixteenth of the free room, and it lets go here already, unless `most` rows fit
     /// beside it.
-    fn max_rows(&self, width: usize, most: usize) -> usize {
+    fn max_rows(&self, width: usize, most: impl FnOnce() -> usize) -> usize {
         let row = width.max(1) * 8 * 2;
         let kept = self.kept_for_speed();
         let room = self.budget.room().and_then(|room| {
-            if kept <= room / 16 || most <= room / row {
+            if kept <= room / 16 || most() <= room / row {
                 return Ok(room.saturating_add(kept));
             }
             self.let_cache_go();
@@ -2268,8 +2269,44 @@ impl<'a> Context<'a> {
     fn row_limit(&self, width: usize, left: usize, right: usize) -> nrese_exec::RowLimit {
         nrese_exec::RowLimit {
             // A left row without a partner is one row of an outer join's.
-            max_rows: self.max_rows(width, left.saturating_mul(right.max(1))),
+            max_rows: self.max_rows(width, || left.saturating_mul(right.max(1))),
             stop: self.cancellation.as_ref().map(CancellationToken::flag),
+        }
+    }
+
+    /// No fewer than the statements a read of `scan` gives, each equal name's among them. A
+    /// canonical read gives each stored statement once: there the count is exact, and the
+    /// engine's bound is the whole store.
+    fn statements(&self, scan: &ScanPattern) -> usize {
+        let pattern = scan.quad_pattern();
+        let bound = match self.snapshot.reads_canonically() {
+            true => self.snapshot.estimate_in(self.model, &pattern),
+            false => (self.snapshot).upper_bound_in(self.model, &pattern),
+        };
+        usize::try_from(bound).unwrap_or(usize::MAX)
+    }
+
+    /// No fewer than the rows of a basic graph pattern's `scans`: a row is fixed by a statement of
+    /// each of just enough of them to name every variable, so their product, taken from the
+    /// patterns that name new ones with the fewest statements a variable.
+    fn most_rows(&self, scans: &[ScanPattern]) -> usize {
+        let mut left: Vec<(usize, Vec<Variable>)> = (scans.iter())
+            .map(|scan| (self.statements(scan), scan.vars()))
+            .collect();
+        let mut rows = 1usize;
+        loop {
+            left.retain(|(_, vars)| !vars.is_empty());
+            let a_variable = |(count, vars): &(usize, Vec<Variable>)| {
+                (*count as f64).powf(1.0 / vars.len() as f64)
+            };
+            let next = (left.iter()).min_by(|a, b| a_variable(a).total_cmp(&a_variable(b)));
+            let Some((count, named)) = next.cloned() else {
+                return rows;
+            };
+            rows = rows.saturating_mul(count);
+            for (_, vars) in &mut left {
+                vars.retain(|v| !named.contains(v));
+            }
         }
     }
 
@@ -3940,13 +3977,12 @@ impl<'a> Context<'a> {
             .filter(|_| !self.as_written && in_order[1..].iter().all(|&kept| kept))
             .map(|rows| rows.max(MIN_HEAD));
         // Whole too where equal names are expanded: an open read holds their merge.
+        let classes = || self.snapshot.equality_classes().filter(|c| !c.is_empty());
+        let expands = || !self.snapshot.reads_canonically() && classes().is_some();
         // And where a filter stands on it, which then runs on several threads.
         let filtered = (given.iter()).any(|(_, vars)| vars.iter().all(|v| first_vars.contains(v)));
-        let whole = limit.is_none()
-            || order.len() == 1
-            || first_vars.is_empty()
-            || filtered
-            || self.expands();
+        let whole =
+            limit.is_none() || order.len() == 1 || first_vars.is_empty() || filtered || expands();
         let stage = match head {
             Some(head) if !whole => head,
             None if !whole && counts[first] >= MIN_STAGED => MIN_MORSEL,
@@ -4078,11 +4114,7 @@ impl<'a> Context<'a> {
                 } else if probe {
                     match list {
                         Some(list) => self.member_join(result, &scans[next], &shared[0], list)?,
-                        // A probe reads past the range its pattern was counted in.
-                        None => {
-                            let most = ranged[next].map_or(counts[next], |_| u64::MAX);
-                            self.probe_join(result, &scans[next], most, &shared)?
-                        }
+                        None => self.probe_join(result, &scans[next], &shared)?,
                     }
                 } else {
                     let scanned = match (ranged[next], list) {
@@ -4447,7 +4479,7 @@ impl<'a> Context<'a> {
             result = if let Some((link, rows)) = through {
                 self.triple_join(result, &scans[next], counts[next], &link, rows)?
             } else if probe {
-                self.probe_join(result, &scans[next], counts[next], &shared)?
+                self.probe_join(result, &scans[next], &shared)?
             } else {
                 let scanned = self.scan(&scans[next], shared.first())?;
                 self.join(result, scanned)?
@@ -5220,7 +5252,7 @@ impl<'a> Context<'a> {
             self.model,
             patterns,
             width,
-            self.max_rows(width, usize::MAX),
+            self.max_rows(width, || self.most_rows(scans)),
         );
         let token = self.cancellation.clone();
         let cancelled = move || token.as_ref().is_some_and(CancellationToken::is_cancelled);
@@ -5898,20 +5930,11 @@ impl<'a> Context<'a> {
             .unwrap_or_else(|| (rows as u64).saturating_mul(PROBE_FACTOR) < count)
     }
 
-    /// Whether reads give a statement once for each equal name of its terms: more of them than a
-    /// pattern's count ([`Snapshot::estimate_in`]).
-    fn expands(&self) -> bool {
-        !self.snapshot.reads_canonically()
-            && (self.snapshot.equality_classes()).is_some_and(|classes| !classes.is_empty())
-    }
-
-    /// Joins `result` with `scan`, a pattern of at most `count` statements as stored
-    /// (`u64::MAX` where not known), by probing the index once per distinct key of `result`.
+    /// Joins `result` with `scan` by probing the index once per distinct key of `result`.
     fn probe_join(
         &self,
         mut result: Solutions,
         scan: &ScanPattern,
-        count: u64,
         shared: &[Variable],
     ) -> NativeResult<Solutions> {
         let mut shared = shared.to_vec();
@@ -5962,8 +5985,8 @@ impl<'a> Context<'a> {
             .iter()
             .map(|v| (0..4).filter(|&i| scan.slots[i].is_var(v)).collect())
             .collect();
-        let count = if self.expands() { u64::MAX } else { count };
-        let most = (result.table.len() as u64).saturating_mul(count);
+        // A probe reads the pattern whole, past any range it was counted in.
+        let most = || (result.table.len()).saturating_mul(self.statements(scan));
         let probe = Probe {
             snapshot: &self.snapshot,
             model: self.model,
@@ -5974,7 +5997,7 @@ impl<'a> Context<'a> {
             positions: &positions,
             graphs: self.merge_set.as_ref().filter(|_| scan.merged()),
             width: vars.len(),
-            max_rows: self.max_rows(vars.len(), usize::try_from(most).unwrap_or(usize::MAX)),
+            max_rows: self.max_rows(vars.len(), most),
             seeks: std::sync::Mutex::default(),
         };
         let token = self.cancellation.clone();

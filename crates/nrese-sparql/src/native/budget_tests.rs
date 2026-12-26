@@ -245,9 +245,7 @@ fn merged_graph_reads_hold_no_more_than_they_charge() {
                         table,
                         ordered,
                     };
-                    ctx.probe_join(left, &scan, u64::MAX, &shared)
-                        .ok()
-                        .expect("the join")
+                    ctx.probe_join(left, &scan, &shared).ok().expect("the join")
                 });
                 assert_eq!(joined.table.len(), rows);
                 ctx.consumed(joined);
@@ -294,9 +292,7 @@ fn merged_graph_reads_hold_no_more_than_they_charge() {
                 })
                 .ok()
                 .expect("charged");
-            ctx.probe_join(left, &scan, u64::MAX, &shared)
-                .ok()
-                .expect("the join")
+            ctx.probe_join(left, &scan, &shared).ok().expect("the join")
         });
         assert_eq!(joined.table.len(), fanout);
         excess.saturating_sub(engine_probes)
