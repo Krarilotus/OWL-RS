@@ -3708,7 +3708,14 @@ def paired_job(declared: dict, checkout: str, measure: dict, catalog: list[dict]
                       GATE_PAIRED=json.dumps(declared, sort_keys=True))
     job["requires"]["hosts"] = [declared["host"]]
     del job["priority_class"]
+    # Unlike the gate's own part (jobs()), it names its host, so it can build there beside other work: the builds and the
+    # reading of the settings leave the host open, and the first block takes it alone. They ask 8 GB, what the first step's
+    # makers of data may use (its builds: at most 4.2 GB in three looks of 26 December 2026), and a maker's container beside it.
+    boxes = job.get("containers", [])
+    needs = [{"cores": max([4, *(b["cpus"] for b in boxes)]), "ram_gb": 8 + sum(b["memory_gb"] for b in boxes)}] * 2
+    job["env"]["CARGO_BUILD_JOBS"] = "4"
     return {**job, "id": name, "group": "paired", "purpose": "timing", "steps": steps, "est_min": est_min,
+            "untimed_steps": [0, 1], "step_needs": needs,
             "step_deadline_min": job["step_deadline_min"] + built,
             "pin_reason": "both looks of a paired comparison run on the host it declares, which keeps the mark of a spent look"}
 
