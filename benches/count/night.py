@@ -458,7 +458,8 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
                "definition": {x: y for x, y in rows[name].items() if x not in BESIDE} | {"texts": made_of(rows[name], files)}, "time": "no time here", "compared": compared, **row}
         said["rows"].append(row | above_best(row, tables, said["lab"], said["start"]))
     said["best"] = "; ".join([f"{sum('best' in row for row in said['rows'])} of {len(rows)} rows have a best to compare with, from {len(tables)} earlier tables",
-                              *(f"{table['job']} has only the rows for {table['crates']}" for table in tables if table["crates"] != "all"), *left])
+                              *(f"{table['job']} has only the rows for {table['crates']}" for table in tables if table["crates"] != "all"),
+                              *(f"{table['job']} started its processes otherwise, so it is no best for the short rows" for table in tables if table.get("start", "") != said["start"]), *left])
     said["rows"].sort(key=lambda row: (0 if row["says"] in MORE or row.get("rose") else 1 if row["time"] == TIMED else 2 if row["says"] in UNKNOWN else 4 if row["says"] == "planted" else 3,
                                        -max(row.get("change", 0), row.get("above", 0))))
     return said
