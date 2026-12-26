@@ -582,8 +582,9 @@ mod tests {
     use super::*;
     use nrese_owl::ExprId;
 
-    /// Spec ([`Saturated::untouched`]): past the budget it calls no class untouched, and what
-    /// the saturation derived stands. `1 ⊑ 2`, `2 ⊑ 3`, with nothing left out.
+    /// Spec ([`Saturated::untouched`]): it asks the budget itself, so cancelled after the
+    /// saturation it calls no class untouched, and what the saturation derived stands. `1 ⊑ 2`,
+    /// `2 ⊑ 3`, with nothing left out.
     #[test]
     fn past_its_budget_no_class_is_called_untouched() {
         let mut o = Ontology::default();
@@ -593,13 +594,16 @@ mod tests {
             o.axioms.push(axiom);
             o.sources.push(Vec::new());
         }
+        let cancel = crate::Cancel::default();
+        let workers = nrese_exec::workers::Workers::serial();
         let saturated =
-            saturate(&o, &Options::default()).unwrap_or_else(|_| panic!("a Horn ontology"));
+            saturate_with_workers(&o, &Options::default(), Some(cancel.clone()), &workers)
+                .unwrap_or_else(|_| panic!("a Horn ontology"));
         let derived = saturated.classification();
         assert!(derived.subsumptions.contains(&(1, 3)), "{derived:?}");
         // Three classes and `owl:Thing`.
         assert_eq!(saturated.untouched(&[], &[], &[]), [true; 4]);
-        saturated.engine.exhaust();
+        cancel.cancel();
         assert_eq!(saturated.untouched(&[], &[], &[]), [false; 4]);
         assert_eq!(saturated.classification(), derived);
     }
