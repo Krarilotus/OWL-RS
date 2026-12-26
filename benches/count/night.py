@@ -381,7 +381,10 @@ def above_best(row: dict, tables: list[dict], lab: str, start: str) -> dict:
         return {}
     lowest, _, table = min(same, key=lambda one: one[0])
     bound = row["bound"] if row["bound"] > 0 else BOUND
-    return {"above": row["ratio"] / lowest - 1, "rose": any(row["ratio"] / ratio - 1 - row["spread"] - spread > bound for ratio, spread, _ in same),
+    above, rose = row["ratio"] / lowest - 1, any(row["ratio"] / ratio - 1 - row["spread"] - spread > bound for ratio, spread, _ in same)
+    # What a wider bound lets through, a reader has to see.
+    within = [f"{100 * above:+.2f} % above its best, within its own bound of {100 * bound:g} %"] if above > BOUND and bound > BOUND and not rose else []
+    return {"above": above, "rose": rose, "why": row["why"] + within,
             "best": table["pair"].partition(" to ")[2] + ("" if table["lab"] == lab else ", another perf lab")}
 
 
