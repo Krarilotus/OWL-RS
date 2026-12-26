@@ -182,7 +182,7 @@ def ask(name: str, row: dict, side: str, argv: list[str], work: Path, out: Path)
 
 
 def count(key: tuple, argv: list[str], flags: list[str], hashes: dict, work: Path, out: Path) -> str:
-    """One counted process, of the program whose hash is on record: its line of counts.tsv. FLAGS leave its count as it is."""
+    """One counted process, of the program whose hash is on record: its line of counts.tsv."""
     (side, *what), lab, code = key, argv[0] == "./lab", 99
     log, said, place = out / "logs" / f"{'-'.join(map(str, key))}.log", f"{'-'.join(map(str, what))}.json", work / side
     env = {"RAYON_NUM_THREADS": "1", "VALGRIND_LIB": "../valgrind/usr/libexec/valgrind"}
@@ -214,10 +214,13 @@ def job(crates: str, work: Path, out: Path) -> None:
         found = {name: {side: asked[name, side].result() for side in SIDES} for name, side in asked if side == "before"}
         (out / "asked.json").write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
         # Both sides in turns; every command is ready before the first run, as some write its files.
-        planned = [((side, name, calls, run), command(name, row, side, calls, files, work), simulated()["flags"] if "code" in row and run <= simulated()["runs"] else [])
-                   for run in range(1, RUNS + 1) for name, row in rows.items() if "fits" not in row for calls in row["sizes"] for side in SIDES]
+        # The simulated runs stand beside the plain ones, never for them: they count more, point-each by 0.5 % a call (26 Dec 2026;
+        # why isn't known), and mixed with plain ones they took its spread from 0.4 to 3.3 %.
+        planned = [((side, name, calls, run), command(name, row, side, calls, files, work), simulated()["flags"] if run > RUNS else [])
+                   for run in range(1, RUNS + simulated()["runs"] + 1) for name, row in rows.items() if "fits" not in row and (run <= RUNS or "code" in row)
+                   for calls in row["sizes"] for side in SIDES]
         lines = list(pool.map(lambda one: count(*one, hashes, work, out), planned))
-    (out / "counts.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (out / "counts.tsv").write_text("\n".join(line for line, (key, *_) in zip(lines, planned) if key[3] <= RUNS) + "\n", encoding="utf-8")
 
 
 # The report.
@@ -296,13 +299,13 @@ def plant(rows: dict, found: dict) -> str | None:
     return None if says == "more" and FOUND[0] <= beyond <= FOUND[1] else f"the planted loss came out as {100 * beyond:+.2f} %, {says}"
 
 
-def missed(out: Path, name: str, row: dict, code: dict) -> dict:
+def missed(out: Path, name: str, row: dict, plan: dict) -> dict:
     """The code lines a call of the row misses in the last level and the branches it mispredicts, on both sides, by its simulated runs."""
-    each = []
+    each, code, plain = [], plan["code"], plan["runs"]
     for side in SIDES:
         medians = []
         for calls in row["sizes"]:
-            texts = [(out / f"logs/{side}-{name}-{calls}-{run}.log").read_text(encoding="utf-8", errors="replace") for run in range(1, code["runs"] + 1)]
+            texts = [(out / f"logs/{side}-{name}-{calls}-{run}.log").read_text(encoding="utf-8", errors="replace") for run in range(plain + 1, plain + code["runs"] + 1)]
             seen = [dict(zip(*(re.search(rf"{line}\s*: (.+)", text)[1].split() for line in ("Events", "Collected")))) for text in texts]
             medians.append([statistics.median(sum(int(x[event]) for event in events) for x in seen) for events in (("ILmr",), ("Bcm", "Bim"))])
         each.append([(large - small) / (row["sizes"][1] - row["sizes"][0]) for small, large in zip(*medians)])
@@ -414,7 +417,7 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
                 found |= {name: judge({}, name, plan, asked) for name, row in rows.items() if "fits" in row}
                 said["planted"] = plant(rows, found) or "found"
                 for name in (name for name, row in rows.items() if "code" in row and "ratio" in found[name][1]):
-                    found[name][1].update(missed(out, name, rows[name], plan["code"]))
+                    found[name][1].update(missed(out, name, rows[name], plan))
                 if said["planted"] != "found":
                     found = report.alike(f"no count: {said['planted']}", rows)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -454,7 +457,7 @@ def table(said: dict) -> str:
         above = f"**{above}**" if row.get("rose") else above
         figures = [f"{100 * row['change']:+.2f} %", above, f"{100 * row['spread']:.2f} %", f"{row['before']:,.0f}", f"{row['after']:,.0f}"] if "change" in row else ["-", above, "-", "-", "-"]
         says = f"**{row['says']}**" if row["says"] in MORE + UNKNOWN else row["says"]
-        figures += [f"{row[x][0]:,.0f} to {row[x][1]:,.0f}" if x in row else "-" for x in ("lines", "branches")]
+        figures += [f"{round(row[x][0]):,} to {round(row[x][1]):,}" if x in row else "-" for x in ("lines", "branches")]
         text.append(f"| {row['row']} | {says} | {' | '.join(figures)} | {row['time']} | {'; '.join(row.get('why', []))} |")
     return "\n".join([*text, "", f"{said['best']}. {said['labs']}", "", said["where"]]).rstrip() + "\n"
 

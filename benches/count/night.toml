@@ -40,7 +40,7 @@ load = ["nrese-rdf-io", "nrese-rdf", "nrese-xsd", "nrese-store", "nrese-engine",
 read = ["nrese-rdf-io", "nrese-rdf", "nrese-xsd"]
 classify = ["nrese-dl", "nrese-owl", "nrese-store", "nrese-exec", "nrese-xsd"]
 
-# A row with `code` has the first `runs` of its five runs simulated: what a count can't see is code that the processor waits
+# A row with `code` has `runs` simulated ones beside its five: what a count can't see is code that the processor waits
 # for. The last level is the second level of the processor the timed runs have, an AMD Ryzen 7 7800X3D: 1 MiB, 8 ways.
 # It is to be timed where the head misses `more` as much again and `least` more lines a call. Both provisional: seen on four rows.
 [code]
