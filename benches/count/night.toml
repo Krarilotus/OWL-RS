@@ -51,6 +51,10 @@ flags = ["--cache-sim=yes", "--branch-sim=yes", "--I1=32768,8,64", "--D1=32768,8
 more = 0.05
 least = 200
 
+# limit-again and lookup-limit-again have a bound of 1.5 %: equal runs of them lie on two levels, about 60 instructions a call
+# apart, and which one a process takes is chance. It is the allocator: a block that has to start at an aligned address does so
+# as it comes from the free list, or each call takes the longer way to one. Seen by function in lookup-limit-again; for
+# limit-again it is inferred from the same two levels.
 [row]
 point-again = { code = true, case = "clients-lookups", crates = "query", query = "lookups/person", calls = 60000, compare = "bag", cache = "all hits", rows = 13 }
 point-each = { code = true, case = "clients-lookups", crates = "query", query = "lookups/person", calls = 2500, compare = "bag", cache = "no hits", subject = "u4711", rows = 32500 }
@@ -67,7 +71,7 @@ group-join = { case = "op-aggregates", crates = "query", query = "op-aggregates/
 sum = { case = "op-aggregates", crates = "query", query = "op-aggregates/score-by-tag", calls = 50, compare = "bag", rows = 12, route = ["join"] }
 top = { case = "q-topk", crates = "query", query = "q-topk/top-scores", calls = 200, compare = "answers", rows = 100, route = ["slice", "scan"] }
 top-offset = { case = "q-topk-shapes", crates = "query", query = "q-topk-shapes/c-offset", calls = 100, compare = "answers", rows = 100, route = ["slice", "scan"] }
-limit-again = { code = true, case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-pattern", calls = 60000, compare = "rows", cache = "all hits", rows = 10 }
+limit-again = { bound = 0.015, code = true, case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-pattern", calls = 60000, compare = "rows", cache = "all hits", rows = 10 }
 limit-join = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-join", calls = 200, compare = "rows", rows = 10, route = ["limit pushdown", "join"] }
 limit-optional = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-optional", calls = 1000, compare = "rows", rows = 10, route = ["limit pushdown", "index join"] }
 ask-again = { code = true, case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/ask-pattern", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
@@ -91,7 +95,7 @@ load-brf = { case = "load-brf", crates = "load", load = true, data = "documents 
 limit-join-deep = { case = "limit-join-deep", crates = "query", query = "limit-join-deep/page", data = "pages rows=100000 partners=3 inferred=2000", calls = 80, compare = "rows", rows = 10, route = ["index join"] }
 inferred-whole = { case = "inferred-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", args = ["--reason", "rdfs"], calls = 30, compare = "bag", rows = 1, value = "102000", route = ["scan"] }
 stated-whole = { case = "stated-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", calls = 30, compare = "bag", rows = 1, value = "100000", route = ["scan"] }
-lookup-limit-again = { code = true, case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
+lookup-limit-again = { bound = 0.015, code = true, case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
 lookup-ask-again = { code = true, case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
 filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000 bare=50", calls = 12, compare = "bag", rows = 1, value = "4950", route = ["key count"] }
 ten-patterns = { case = "ten-patterns", crates = "query", query = "ten-patterns/ten", data = "pages rows=100000 partners=1", calls = 30000, compare = "bag", cache = "all hits", rows = 1 }

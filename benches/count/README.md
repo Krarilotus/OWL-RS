@@ -95,7 +95,7 @@ accepts everything they hold, the other rows' rises too.
 
 | It says | When |
 |---|---|
-| **more** | by more than the bound (0.5 %; 1 % for the classifications), the spread taken off |
+| **more** | by more than the bound (0.5 %; 1 % for the classifications, 1.5 % for two repeated LIMIT queries), the spread taken off |
 | fewer | by more than the spread and more than the bound |
 | more, within its bound | by more than the spread |
 | no more | the rest that was compared |
