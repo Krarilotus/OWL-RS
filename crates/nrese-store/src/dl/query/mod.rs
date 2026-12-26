@@ -569,7 +569,7 @@ pub(crate) enum Revision<'a> {
         /// Whether one of the operations may delete.
         deletes: bool,
         /// Whether they keep their base's record of what the reader left out
-        /// (`dl::bounds::Bounds::keeps_record`).
+        /// (`dl::bounds::keeps_record`).
         keeps_record: bool,
     },
 }
@@ -626,18 +626,24 @@ pub(crate) fn mark(
         };
         any(&by_subject).or_else(|| any(&by_object)).is_some()
     };
-    let read = match at {
-        Revision::Pending { .. } => read_ontology,
-        _ => ontology_at,
-    };
+    // The ontology that tells whether there are keys: a pending state's own, but where its
+    // changes leave the base's axioms as they are.
     let task = store.dl_stop(None);
     let stop = || task.reached();
+    let ontology = || match at {
+        Revision::Pending {
+            keeps_record: false,
+            ..
+        } => read_ontology(store, snapshot, &stop),
+        Revision::Pending { base, .. } => ontology_at(store, base, &stop),
+        _ => ontology_at(store, snapshot, &stop),
+    };
     let keys = || {
         let kept = PendingReading::of(at);
         if let Some(&keys) = kept.as_ref().and_then(|kept| kept.keys.get()) {
             return Some(keys);
         }
-        let keys = has_keys(read(store, snapshot, &stop).ok()?.value());
+        let keys = has_keys(ontology().ok()?.value());
         if let Some(kept) = kept {
             let _ = kept.keys.set(keys);
         }
@@ -719,7 +725,7 @@ const ONLY: &str = "OWL 2 DL may not entail what the OWL 2 RL rules found here, 
 /// decide ([`by_index`]), else one read of the ontology `at` ([`ontology_at`], a pending
 /// one's of its own, once: [`PendingReading`]), whose refusal leaves it unknown. First
 /// [`left_out`], as recorded (pending: the base's, taken where it tells something, and where
-/// it tells nothing only where the pending changes keep it, as their commit would).
+/// it tells nothing only where the pending changes keep it).
 fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     let (snapshot, pending, keeps_record) = match at {
         Revision::Decided((_, view)) if view.rules => return None,
@@ -738,7 +744,7 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     // A pending read's record is its base's: one that tells nothing says nothing of pending
     // changes that may change what the reader reads (a node typed the ontology reads its
     // statements otherwise, a literal gives an object property a second kind), so it reads
-    // its own, but where they keep the record (`Bounds::keeps_record`). The indexes are the
+    // its own, but where they keep the record (`bounds::keeps_record`). The indexes are the
     // pending state's own.
     let indexed = by_index(snapshot);
     let equal = indexed.is_none();
@@ -2185,6 +2191,10 @@ mod kept_annotation_tests;
 #[cfg(test)]
 #[path = "../pending_reading_tests.rs"]
 mod pending_reading_tests;
+
+#[cfg(test)]
+#[path = "../plain_tests.rs"]
+mod plain_tests;
 
 #[cfg(test)]
 #[path = "../envelope_tests.rs"]

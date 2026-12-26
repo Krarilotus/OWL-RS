@@ -3387,7 +3387,7 @@ impl StoreService {
     }
 
     /// [`Self::with_pending`], handing `read` too whether the operations keep their base's
-    /// record of what the reader left out (`dl::bounds::Bounds::keeps_record`), kept with a
+    /// record of what the reader left out (`dl::bounds::keeps_record`), kept with a
     /// session's view as the view is.
     fn with_pending_record<T>(
         &self,
@@ -3428,7 +3428,9 @@ impl StoreService {
         )
         .map_err(crate::StoreError::refusal_within)?;
         let cancelled = || cancellation.is_cancelled();
-        let keeps_record = self.dl().bounds.keeps_record(&tx, &cancelled);
+        #[cfg(test)]
+        crate::dl::bounds::seam::at(&self.dl().bounds, crate::dl::bounds::seam::Point::Record);
+        let keeps_record = crate::dl::bounds::keeps_record(&tx, &budget, &cancelled);
         // A stop inside the check answers "don't keep" for this request alone: it ends
         // cancelled, as its other stops end it, and its session keeps nothing of it.
         cancellation.check()?;

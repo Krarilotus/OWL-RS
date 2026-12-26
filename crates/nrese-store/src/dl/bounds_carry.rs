@@ -127,6 +127,23 @@ impl<'a> Probe<'a> {
         })
     }
 
+    /// Whether an asserted statement of `snapshot`, in any graph, has `term` as its subject,
+    /// predicate or object; `None` where unknown.
+    pub(super) fn names(&self, snapshot: &Snapshot, term: TermId) -> Option<bool> {
+        let mut places = [QuadPattern::all(), QuadPattern::all(), QuadPattern::all()];
+        places[0].subject = Some(term);
+        places[1].predicate = Some(term);
+        places[2].object = Some(term);
+        places.iter().try_fold(false, |found, place| {
+            let named = || {
+                self.bounded(snapshot, |counted, visit| {
+                    counted.exists(ReadModel::Asserted, place, visit)
+                })
+            };
+            Some(found || named()?)
+        })
+    }
+
     /// The subjects of the first `limit` asserted statements `? predicate object`, in any
     /// graph; `None` where unknown.
     pub(super) fn subjects(
@@ -180,6 +197,32 @@ impl<'a> Probe<'a> {
         low: TermKind,
         high: TermKind,
     ) -> Option<Option<EncodedQuad>> {
+        self.in_range(snapshot, predicate, low, high, |row| row.next().transpose())
+    }
+
+    /// The first `limit` statements of [`Self::first_value`]'s row.
+    pub(super) fn values(
+        &self,
+        snapshot: &Snapshot,
+        predicate: TermId,
+        low: TermKind,
+        high: TermKind,
+        limit: usize,
+    ) -> Option<Vec<EncodedQuad>> {
+        self.in_range(snapshot, predicate, low, high, |row| {
+            row.take(limit).collect()
+        })
+    }
+
+    /// `read` of [`Self::first_value`]'s row.
+    fn in_range<T>(
+        &self,
+        snapshot: &Snapshot,
+        predicate: TermId,
+        low: TermKind,
+        high: TermKind,
+        read: impl FnOnce(&mut dyn Iterator<Item = Result<EncodedQuad, Stopped>>) -> Result<T, Stopped>,
+    ) -> Option<T> {
         let pattern = QuadPattern {
             predicate: Some(predicate),
             ..QuadPattern::all()
@@ -188,7 +231,7 @@ impl<'a> Probe<'a> {
         self.bounded(snapshot, |counted, visit| {
             let model = ReadModel::Asserted;
             match counted.scan_range(model, &pattern, Permutation::Posg, range, visit) {
-                Some(mut row) => row.next().transpose(),
+                Some(mut row) => read(&mut row),
                 None => Err(Stopped),
             }
         })

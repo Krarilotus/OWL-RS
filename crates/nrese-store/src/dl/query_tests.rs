@@ -761,7 +761,7 @@ fn marks_and_passes(
 /// equality is told no mark, committed and inside a transaction. Neither read's mark goes to
 /// the whole ontology: the store's indexes and the commit's record show there is neither, and
 /// the pending change, a member of a class the base declares, keeps the record
-/// (`Bounds::keeps_record`).
+/// (`bounds::keeps_record`).
 #[test]
 fn a_store_without_annotation_axioms_or_equality_is_marked_without_the_ontology() {
     let (reads, _) = marks_and_passes(
@@ -777,7 +777,7 @@ fn a_store_without_annotation_axioms_or_equality_is_marked_without_the_ontology(
 }
 
 /// Spec (a pending read takes its base's record of what the reader left out only where its
-/// changes keep it, by the tests their commit applies, `Bounds::keeps_record`): a change that
+/// changes keep it, `bounds::keeps_record`): a change that
 /// names a reserved name, changes the schema, says something about the ontology's node, or
 /// gives a property an axiom names a second kind (a literal on an object property) may change
 /// what the reader reads. Its pending read passes once over its own ontology and is told what
@@ -1406,7 +1406,11 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
         for &change in deleted {
             tx.remove(quad(change).as_ref()).unwrap();
         }
-        let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
+        let keeps_record = crate::dl::bounds::keeps_record(
+            &tx,
+            &Arc::new(nrese_exec::Budget::unlimited()),
+            &|| false,
+        );
         if keeps_record != takes {
             wrong.push(format!(
                 "{case} (from {route}): takes the record: {keeps_record}"
@@ -1683,10 +1687,10 @@ fn a_punned_name_equal_to_another_is_marked_by_one_pass_over_the_ontology() {
 }
 
 /// A small deterministic generator (the tests need no randomness crate).
-struct Draw(u64);
+pub(super) struct Draw(pub(super) u64);
 
 impl Draw {
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -1694,7 +1698,7 @@ impl Draw {
         ((self.0 >> 33) % n as u64) as usize
     }
 
-    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+    pub(super) fn pick<T: Clone>(&mut self, from: &[T]) -> T {
         from[self.below(from.len())].clone()
     }
 }
@@ -1887,7 +1891,11 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
             })
             .collect();
         let pending = tx.pending_snapshot().unwrap();
-        let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
+        let keeps_record = crate::dl::bounds::keeps_record(
+            &tx,
+            &Arc::new(nrese_exec::Budget::unlimited()),
+            &|| false,
+        );
         keeping += usize::from(keeps_record);
         let at = Revision::Pending {
             base: &snapshot,
@@ -1992,7 +2000,7 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
 }
 
 /// Spec (a pending read takes its base's record of what the reader left out only where its
-/// changes keep it, as their commit would: `Bounds::keeps_record`): on random stores off the
+/// changes keep it, `bounds::keeps_record`): on random stores off the
 /// rules route over a small vocabulary (declared classes, an object property with a domain, a
 /// data property, an undeclared property with a range), and random transactions of
 /// statements about its individuals that may add or delete (a class membership, a name of the
@@ -2001,8 +2009,7 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
 /// ontology. Each store also has `:a :p :b`, sometimes with a reification of it, and besides a
 /// random transaction three fixed ones: one adding `:c a :A`, one deleting `:a :p :b`, one
 /// adding `:b owl:sameAs :c`; the first store has nothing random, so each seed has a record
-/// taken over by an insert and by a delete (an equality is off the list `bounds::listed`
-/// takes). `NRESE_FUZZ_SEED` (default 0) varies them; each run prints, per kind of
+/// taken over by an insert and by a delete (an equality is no plain change). `NRESE_FUZZ_SEED` (default 0) varies them; each run prints, per kind of
 /// transaction, how many kept the record and how many of those the base's clean record
 /// answered, and how many deletions a reification kept from it.
 #[test]
@@ -2119,7 +2126,11 @@ fn a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
                 }
             }
             let pending = tx.pending_snapshot().unwrap();
-            let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
+            let keeps_record = crate::dl::bounds::keeps_record(
+                &tx,
+                &Arc::new(nrese_exec::Budget::unlimited()),
+                &|| false,
+            );
             let at = |keeps_record| Revision::Pending {
                 base: &snapshot,
                 snapshot: &pending,

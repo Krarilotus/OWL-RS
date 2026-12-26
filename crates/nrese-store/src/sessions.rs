@@ -57,7 +57,7 @@ struct View {
     epoch: u64,
     snapshot: Snapshot,
     /// Whether the operations keep their base's record of what the reader left out
-    /// (`dl::bounds::Bounds::keeps_record`).
+    /// (`dl::bounds::keeps_record`).
     keeps_record: bool,
 }
 
