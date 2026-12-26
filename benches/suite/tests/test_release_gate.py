@@ -137,7 +137,8 @@ def harness_commit(repo: Path, lubm_size: tuple | None = (4, 8), lubm_made_by: s
 
 
 HARNESS = "h" * 40
-REVS = {"cand": "c" * 40, "base": "b" * 40, "main": "m" * 40}
+# base and main are the builds the entries for `base` and `main` were written for.
+REVS = {"cand": "c" * 40, "base": gate_module.BASE, "main": gate_module.MAIN}
 SIDES = ("base", "main", "cand")
 MACHINE = {"host": "timed-host", "cpu": "Ryzen", "governor": "performance", "fleet_host": "timed-host"}
 # A host state as hygiene.py reads it on a host in its declared state (undeclared(): nothing differs).

@@ -1507,9 +1507,9 @@ class Tradeoffs(Scratch):
         r = {"status": "below resolution", "base": 0.0006, "new": 0.0007, "unit": "ms", "step": 0.001, "ratio": 1.0,
              "ci": [1.0, 1.0]}
         policy = gate_module.load_policy(APPROVER + self.known())
-        note = gate_module.known_note(policy, "main", "lab-olympics", "time/q06", r)
+        note = gate_module.known_note(policy, frozenset({"main"}), "lab-olympics", "time/q06", r)
         self.assertIn("; now below resolution: 0.0006 -> 0.0007 ms, step 0.001; known, accepted for 1.5, row 17", note)
-        self.assertIn("now no reading in the report;", gate_module.known_note(policy, "main", "lab-olympics",
+        self.assertIn("now no reading in the report;", gate_module.known_note(policy, frozenset({"main"}), "lab-olympics",
                                                                               "time/q06", {"ratio": "x", "ci": [1]}))
 
     def test_an_accepted_entry_lists_its_rows_and_one_of_another_shape_is_refused(self):
@@ -1542,7 +1542,7 @@ class Tradeoffs(Scratch):
         self.assertEqual((policy.exceptions, policy.errors), ([], []))
         catalog = gate_module.cases_registry.load()
         for t in policy.tradeoffs:
-            sides = [t["against"]] if "against" in t else ["base", "main"]
+            sides = [t["against"]] if t.get("against") in ("base", "main") else ["base", "main"]  # a release: either name
             for case, dimension_ in ((t["case"], t["dimension"]), (t["pays_with"]["case"], t["pays_with"]["dimension"])):
                 family = gate_module.family_of(catalog, [case])
                 self.assertTrue(any(gate_module.hypothesis(s, case, dimension_) in family for s in sides),
