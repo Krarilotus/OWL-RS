@@ -36,7 +36,7 @@ from functools import cached_property
 from pathlib import Path
 
 from .adapters import ADAPTERS, Context, Endpoint, Nrese, adapter, count_all, post, timed_out
-from . import hosts, ns
+from . import clib, hosts, ns
 from .answers import Recorder, capped_post
 from .runtime import (KINDS, ApptainerRuntime, DockerRuntime, DryRuntime, Mount, ProcessRuntime, RootfsRuntime,
                       run_quiet, shell)
@@ -1079,11 +1079,14 @@ class Suite:
         if not self.ensure_images(images):
             return 1
         # Every image the run's containers use, resolved to its ID now, before anything is timed
-        # (ns.pin_images): one that can't be stops the run; none is pulled or re-resolved later.
+        # (ns.pin_images): one that can't be stops the run; none is pulled or re-resolved later. So does
+        # a build named by the job whose programs wouldn't start in NRESE's image (clib.py).
         if self.args.runtime == "docker" and not self.args.dry_run:
             try:
                 ns.pin_images(list(images), self.root)
-            except ns.ImageError as error:
+                if nrese := next((system for _, _, system, _ in chosen if isinstance(system, Nrese)), None):
+                    clib.check_named_build(nrese.rust_image(ctx), self.root, "suite")
+            except (ns.ImageError, clib.TooNew) as error:
                 self.say(f"images: {error}")
                 return 1
         if self.manifest and self.args.runtime == "docker":

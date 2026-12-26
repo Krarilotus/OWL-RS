@@ -51,7 +51,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "benches" / "suite"))
-from suitekit import cases as cases_registry, hosts, manifest, processes  # noqa: E402
+from suitekit import cases as cases_registry, clib, hosts, manifest, processes  # noqa: E402
 from suitekit.runtime import anon_kernel_bytes, end_scope, scope_argv, stat_fields  # noqa: E402
 from suitekit.compare import (KEPT_POINTS, UNSTABLE_PEAK, bootstrap_ratio, client_throughput,  # noqa: E402,F401
                               compare_reports, counter_changes, load_report, peak_spread, pooled,
@@ -117,10 +117,12 @@ def pinned(tag: str) -> str:
 
 def pin_images(tags) -> None:
     """At the start, before anything is timed: every image the run's containers use, pulled if
-    missing and resolved to its ID for the whole job (ns.pin_images); one that can't be stops it."""
+    missing and resolved to its ID for the whole job (ns.pin_images); one that can't be stops it.
+    So does a build named by the job whose programs wouldn't start in the Rust image (clib.py)."""
     try:
         ns.pin_images(tags, ROOT, run=docker)
-    except ns.ImageError as error:
+        clib.check_named_build(rust_image(), ROOT, OWNER, run=docker)
+    except (ns.ImageError, clib.TooNew) as error:
         sys.exit(str(error))
 
 
