@@ -137,6 +137,39 @@ fn read_ontology(
     )?))
 }
 
+/// What the whole ontology of a transaction's pending state tells its reads, each answer worked
+/// out at its first need and kept with that version ([`nrese_engine::OwnState`]), whose reads a
+/// session's are. An answer that isn't known, its reading stopped or refused, is never kept.
+#[derive(Default)]
+struct PendingReading {
+    /// [`reads_differently`]'s, where the ontology decides it, of the view it was decided on: it
+    /// reads inferred equalities too.
+    differs: std::sync::OnceLock<(nrese_engine::SnapshotIdentity, Option<String>)>,
+    /// [`has_keys`]'s: of the asserted statements alone, which the version's views share.
+    keys: std::sync::OnceLock<bool>,
+}
+
+impl PendingReading {
+    /// The one of the pending state `at` reads; `None` for a published one, whose publication
+    /// and cache keep these, and for a snapshot whose reads may be cut off.
+    fn of(at: Revision<'_>) -> Option<Arc<Self>> {
+        let Revision::Pending { snapshot, .. } = at else {
+            return None;
+        };
+        match snapshot.admission() {
+            nrese_engine::Admission::Own(own) if !snapshot.has_read_budget() => {
+                Some(own.get_or_insert_with(Self::default))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether `ontology` has a key ([`mark`]).
+fn has_keys(ontology: &Ontology) -> bool {
+    (ontology.axioms.iter()).any(|a| matches!(a, Axiom::HasKey(..)))
+}
+
 /// The data's consistency at `snapshot`'s revision: recorded by its commit, proved by U1,
 /// or checked now (once per revision) within the request's envelope `memory`. A recorded
 /// or proved verdict survives the request's expiry, not its cancellation; one the check
@@ -599,13 +632,19 @@ pub(crate) fn mark(
     };
     let task = store.dl_stop(None);
     let stop = || task.reached();
+    let keys = || {
+        let kept = PendingReading::of(at);
+        if let Some(&keys) = kept.as_ref().and_then(|kept| kept.keys.get()) {
+            return Some(keys);
+        }
+        let keys = has_keys(read(store, snapshot, &stop).ok()?.value());
+        if let Some(kept) = kept {
+            let _ = kept.keys.set(keys);
+        }
+        Some(keys)
+    };
     if let Some(iri) = named_outside(prepared.query(), held)
-        && read(store, snapshot, &stop).ok().is_none_or(|o| {
-            o.value()
-                .axioms
-                .iter()
-                .any(|a| matches!(a, Axiom::HasKey(..)))
-        })
+        && keys().unwrap_or(true)
     {
         completeness.incomplete(
             "dl",
@@ -678,9 +717,9 @@ const ONLY: &str = "OWL 2 DL may not entail what the OWL 2 RL rules found here, 
 /// individuals only). Off the RL route
 /// only, which both leave (`routed_to_rules` needs neither): what the store's indexes
 /// decide ([`by_index`]), else one read of the ontology `at` ([`ontology_at`], a pending
-/// one's of its own), whose refusal leaves it unknown. First [`left_out`], as recorded
-/// (pending: the base's, taken where it tells something, and where it tells nothing only
-/// where the pending changes keep it, as their commit would).
+/// one's of its own, once: [`PendingReading`]), whose refusal leaves it unknown. First
+/// [`left_out`], as recorded (pending: the base's, taken where it tells something, and where
+/// it tells nothing only where the pending changes keep it, as their commit would).
 fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     let (snapshot, pending, keeps_record) = match at {
         Revision::Decided((_, view)) if view.rules => return None,
@@ -713,6 +752,12 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     if let Some(why) = marked().and_then(|mark| mark.clone()) {
         return why;
     }
+    let kept = PendingReading::of(at);
+    if let Some((of, why)) = kept.as_ref().and_then(|kept| kept.differs.get())
+        && *of == snapshot.identity()
+    {
+        return why.clone();
+    }
     #[cfg(test)]
     cancellation_tests::ONTOLOGY_PASSES.set(cancellation_tests::ONTOLOGY_PASSES.get() + 1);
     let read = if pending { read_ontology } else { ontology_at };
@@ -736,6 +781,10 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     };
     if let Some(mut mark) = marked() {
         *mark = Some(why.clone());
+    }
+    if let Some(kept) = kept {
+        let _ = kept.keys.set(has_keys(ontology.value()));
+        let _ = kept.differs.set((snapshot.identity(), why.clone()));
     }
     why
 }
