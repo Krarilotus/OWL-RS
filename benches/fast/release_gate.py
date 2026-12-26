@@ -1590,7 +1590,7 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
     for side, case, row in ((s, c, r) for s, rows in summary["comparisons"].items() for c, r in rows.items()
                             if family is not None and c not in status_only):
         planned_here = any(h.startswith(hypothesis(side, case, "")) for h in declared)
-        # A series one pass lacks is "not compared", planned or not; one the side reports nowhere is no reading.
+        # A series one pass lacks is "not compared", planned or not; a memory metric the side reports nowhere is no reading.
         read = [*row["dimensions"], *(d for d, why in row["not_compared"].items() if why != f"{side} {NO_READING}")]
         row["unplanned"] = [d for d in read if hypothesis(side, case, d) in given - set(declared)] if planned_here else [""]
         summary["errors"] += [f"{case} against {side}: {d or 'every row'}: not in the plan, though it was timed and {side} decides"

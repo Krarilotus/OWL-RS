@@ -253,7 +253,8 @@ reading, still fails.
   [suitekit/cases.py](suite/suitekit/cases.py) is the one place that says so: each release by its tree,
   a line more at each release.
   Where the newest of them isn't among the baselines (a line forgotten, a commit that is no release),
-  every baseline decides, the stricter side. The planner names a baseline's release by its commit's
+  every baseline decides, the stricter side. Only a baseline the job times can decide: a release named
+  for a side it doesn't time is an error of the round. The planner names a baseline's release by its commit's
   tree (`GATE_RELEASES`), and the verdict checks it. The verdict's first line says who decided. A
   report that records no releases, one from before this rule: every baseline decides; reports that
   disagree pass nothing.

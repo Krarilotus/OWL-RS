@@ -59,9 +59,10 @@ class Bases(unittest.TestCase):
         patched.start()
         self.addCleanup(patched.stop)
 
-    def rounds(self, records_of, releases=BOTH, n=2, catalog=(CASE,), plan=None, sides=("base", "main")):
-        """N rounds of the SIDES; PLAN: the baselines (name: commit) and releases the family was made for, where not these."""
-        family = rg.family_of(list(catalog), ["lab-olympics"], *(plan or ({"base": LAST, "main": EARLIER}, releases)))
+    def rounds(self, records_of, releases=BOTH, n=2, catalog=(CASE,), plan=None, sides=("base", "main"), planned=None):
+        """N rounds of the SIDES; PLAN: the baselines (name: commit) and releases the family was made for, PLANNED: the
+        catalogue it was made from, where not these."""
+        family = rg.family_of(list(planned or catalog), ["lab-olympics"], *(plan or ({"base": LAST, "main": EARLIER}, releases)))
         return [fixtures.run_gate(fixtures.passes(records_of, blocks=3, layouts=fixtures.round_layouts(k, 3), sides=(*sides, "cand")),
                                   sides=("cand", *sides), require=sides, releases=releases, catalog=list(catalog), family=family,
                                   context={**fixtures.CONTEXT, "round": k}) for k in range(n)]
@@ -88,7 +89,7 @@ class Roles(Bases):
                 self.assertEqual(any(h.startswith(slower) for h in rg.decide([timed[:1]])["pending"]), blocks)
 
     def test_a_release_that_wasn_t_timed_takes_the_decision_from_nobody(self):
-        # Spec: "The newest release timed decides"; a job that names one it doesn't time is told so.
+        # Spec: "Only a baseline the job times can decide: a release named for a side it doesn't time is an error of the round."
         plan = ({"base": LAST}, {"base": "v1.5.0"})
         for releases in ({"base": "v1.5.0", "main": "v1.5.1"}, {"base": "v1.5.0", "x": "v1.5.1"}):
             timed = self.rounds(against({"base": 1.2}), releases, plan=plan, sides=("base",))
@@ -99,7 +100,7 @@ class Roles(Bases):
             self.assertIn(f"GATE_RELEASES names {[*releases][1]}: no baseline of this round", text)
 
     def test_a_plan_without_the_rows_of_a_side_that_decides_passes_nothing(self):
-        # Spec: "A plan that lacks a row of a side that decides is an error of the round"; and names what it lacks.
+        # Spec: "A row of a side that decides which was timed and isn't in the plan's family is an error of the round".
         absent = {**CASE, "absent": {"base": "a capability"}}  # said of the old build, which a hand-written plan named
         load = {k: v for k, v in {**CASE, "metric": "load_s"}.items() if k != "sweep"}
 
@@ -145,6 +146,23 @@ class Roles(Bases):
         self.assertIsNone(word)
         self.assertIn("- not compared: lab-olympics: every series: not planned", text)
         self.assertNotIn("- nothing", text)
+
+    def test_a_plan_without_a_query_that_can_t_be_compared_passes_nothing_either(self):
+        # Spec: the same sentence. The query was timed; that its ratio can't be formed doesn't excuse the plan. Planned, it
+        # is "not compared" and blocks.
+        def lost(side, r):
+            if side == "cand":
+                r["samples"].pop("q06")  # its observation's too: one table
+
+        def other_rows(side, r):
+            r["observations"][0]["rows"] = {"q01": 5, "q06": 1033 if side == "cand" else 1000}
+        case = {**CASE, "check": {**CASE["check"], "q.q06.rows": 1033}}
+        for name, change in (("lost on the candidate", lost), ("other rows than the pinned ones", other_rows)):
+            for planned in (case, {**case, "sweep": [["q01"]]}):
+                with self.subTest(name, planned=planned["sweep"]):
+                    word, text = self.verdict(self.rounds(against({}, change), catalog=(case,), planned=(planned,)))
+                    self.assertIs(word, False, text)
+                    self.assertEqual("lab-olympics against base: time/q06: not in the plan" in text, planned is not case, text)
 
     def test_the_newest_release_is_the_highest_version_wherever_its_line_stands(self):
         # Spec: "the newest by its version number".
