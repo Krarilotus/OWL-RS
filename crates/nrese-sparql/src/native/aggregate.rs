@@ -12,6 +12,7 @@ use nrese_exec::{Budget, BudgetExceeded, Grant, IdTable, Reservation, UNDEF};
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{Literal, Term, Variable};
 use nrese_sparql_syntax::algebra::{AggregateExpression, AggregateFunction, Expression};
+use nrese_sparql_syntax::internal;
 use nrese_xsd::{Decimal, Double, Float, Integer};
 
 use super::expr::Evaluator;
@@ -416,11 +417,21 @@ impl Aggregator<'_> {
     ) -> Agg {
         match aggregate {
             AggregateExpression::CountSolutions { distinct } => {
-                let count = if *distinct {
-                    let mut seen: Vec<Vec<u64>> =
-                        rows.iter().map(|&r| solutions.table.row(r)).collect();
-                    seen.sort_unstable();
-                    seen.dedup();
+                let count = if *distinct && rows.len() > 1 {
+                    // A solution is the query's variables (SPARQL 1.1 §18.5): not a blank
+                    // node's column, nor another the engine made.
+                    let columns: Vec<&[u64]> = (solutions.vars.iter())
+                        .zip(solutions.table.columns())
+                        .filter(|(v, _)| !internal::is_variable(v))
+                        .map(|(_, column)| &column[..])
+                        .collect();
+                    let order = |a: usize, b: usize| {
+                        let mut each = columns.iter().map(|column| column[a].cmp(&column[b]));
+                        each.find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+                    };
+                    let mut seen = rows.to_vec();
+                    seen.sort_unstable_by(|&a, &b| order(a, b));
+                    seen.dedup_by(|a, b| order(*a, *b).is_eq());
                     seen.len()
                 } else {
                     rows.len()

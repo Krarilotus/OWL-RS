@@ -11,7 +11,8 @@
 //! The encoding is injective: every node writes a tag, every string its length first, so
 //! two different parts never share bytes. Renaming variables consistently doesn't change
 //! what a part computes, given the context in which it is evaluated, which the key
-//! includes too ([`super::Context::cache_key`]).
+//! includes too ([`super::Context::cache_key`]). One exception: `COUNT(DISTINCT *)` compares
+//! the query's variables, not those the engine makes, so its key says which are made.
 
 use std::collections::HashMap;
 
@@ -31,6 +32,8 @@ pub(crate) struct Encoder {
     pub(super) vars: Vec<Variable>,
     /// Each variable's number: a lookup, so that a key is linear in its part.
     numbers: HashMap<Variable, usize>,
+    /// How many of `vars` the key has told made or named ([`Self::made`]).
+    told: usize,
 }
 
 /// Why a part has no key.
@@ -64,6 +67,22 @@ impl Encoder {
         };
         self.tag(b'?');
         self.number(number as u64);
+    }
+
+    /// Which variables the engine made: how many of those met since the last call, then their
+    /// numbers. Each is told once, so that a key stays linear in its part. Some may stand
+    /// outside the group that asks: that can cost a hit, never give a wrong one.
+    fn made(&mut self) {
+        let new = self.vars.iter().enumerate().skip(self.told);
+        let made: Vec<usize> = new
+            .filter(|(_, v)| nrese_sparql_syntax::internal::is_variable(v))
+            .map(|(number, _)| number)
+            .collect();
+        self.told = self.vars.len();
+        self.number(made.len() as u64);
+        for number in made {
+            self.number(number as u64);
+        }
     }
 
     fn iri(&mut self, iri: &str) -> Encoded {
@@ -256,6 +275,9 @@ impl Encoder {
                         AggregateExpression::CountSolutions { distinct } => {
                             self.tag(b'#');
                             self.tag(u8::from(*distinct));
+                            if *distinct {
+                                self.made();
+                            }
                         }
                         AggregateExpression::FunctionCall {
                             name,
@@ -404,6 +426,40 @@ mod tests {
             key("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }"),
             key("SELECT (COUNT(DISTINCT ?s) AS ?n) { ?s ?p ?o }")
         );
+    }
+
+    /// `COUNT(DISTINCT *)` compares the query's variables: a path's inner node, which has no
+    /// name, and the same node named are two parts, whatever the other names are.
+    #[test]
+    fn a_count_of_distinct_solutions_tells_a_made_variable_from_a_named_one() {
+        let count = |body: &str| {
+            key(&format!("SELECT (COUNT(DISTINCT *) AS ?n) {{ {body} }}")).expect("a key")
+        };
+        let path = count("?x <http://e/p>/<http://e/q> ?z");
+        assert_eq!(path, count("?a <http://e/p>/<http://e/q> ?b"));
+        assert_ne!(path, count("?x <http://e/p> ?m . ?m <http://e/q> ?z"));
+    }
+
+    /// Each made variable is told once: a key is linear in its part, however many counts stand
+    /// behind however many paths.
+    #[test]
+    fn a_key_with_many_counts_behind_many_paths_is_linear_in_its_part() {
+        let length = |n: usize| {
+            let paths: String = (0..n)
+                .map(|i| format!("?a{i} <http://e/p>/<http://e/q> ?b{i} . "))
+                .collect();
+            let counts: String = (0..n)
+                .map(|i| {
+                    let path = format!("?c{i} <http://e/p>/<http://e/q> ?d{i}");
+                    format!("{{ SELECT (COUNT(DISTINCT *) AS ?n{i}) {{ {path} }} }} ")
+                })
+                .collect();
+            key(&format!("SELECT * {{ {paths} {counts} }}"))
+                .expect("a key")
+                .len()
+        };
+        let (once, twice) = (length(100), length(200));
+        assert!(twice < 2 * once + once / 10, "{once} bytes, then {twice}");
     }
 
     #[test]

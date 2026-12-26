@@ -84,15 +84,7 @@ triple-term/label-across-optional written/on # refused: carried: a label across 
 prepared SELECT ?x WHERE { ?x :worksFor [] } # refused: carried: the prepared query's own text doesn't read back
 witness-08 print/on # refused: the printer states it can't express it: a negated property set in a path would read inferred properties
 witness-09 print/on # refused: the printer states it can't express it: a negated property set in a path would read inferred properties
-witness-15 display/off # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
-witness-15 display/on # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
-witness-15 native/off # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
-witness-15 native/on # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
 witness-15 print/on # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
-witness-15 store/off # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
-witness-15 store/on # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
-witness-15 written/off # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
-witness-15 written/on # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
 witness-32 display/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
 witness-32 native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
 witness-32 print/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form

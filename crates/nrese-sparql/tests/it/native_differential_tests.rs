@@ -2135,9 +2135,10 @@ fn year_bounds_equal_the_reference() {
 
 /// Open closures (`?a p+ ?b`, `?a p* ?b`) and their counts, which the native evaluator
 /// computes from the closure's size per node without building pairs, on random graphs with
-/// cycles and self-loops, in the default graph, a named graph and the merge of graphs. And
-/// between two known ends: as many solutions as the open path's bag holds the pair, and for
-/// `p*` the reference's own answer from a term to itself, which the graph may not have.
+/// cycles and self-loops, in the default graph, a named graph and the merge of graphs; the
+/// counts also with one end unnamed, which is no part of a solution. And between two known
+/// ends: as many solutions as the open path's bag holds the pair, and for `p*` the reference's
+/// own answer from a term to itself, which the graph may not have.
 #[test]
 fn open_closures_and_their_counts_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_001);
@@ -2197,7 +2198,14 @@ fn open_closures_and_their_counts_equal_the_reference() {
                     union_default_graph: union,
                     ..QueryOptions::default()
                 };
-                for select in ["?a ?b", "(COUNT(*) AS ?n)", "(COUNT(DISTINCT *) AS ?n)"] {
+                let unnamed = group.replace("?b", "[]");
+                for (select, group) in [
+                    ("?a ?b", &group),
+                    ("(COUNT(*) AS ?n)", &group),
+                    ("(COUNT(DISTINCT *) AS ?n)", &group),
+                    ("(COUNT(*) AS ?n)", &unnamed),
+                    ("(COUNT(DISTINCT *) AS ?n)", &unnamed),
+                ] {
                     let text = format!("SELECT {select} {dataset} WHERE {{ {group} }}");
                     let query = SparqlParser::new()
                         .parse_query(&text)
