@@ -1,11 +1,11 @@
 %! RDFS entailment (W3C RDF 1.1 Semantics) for Nemo: every pattern of section 9.2.1 and rdfD2 of
-%! section 8.1.1 as rules, on the axiomatic triples of sections 8 and 9, as Appendix A applies them.
+%! section 8.1.1 as rules, on the axiomatic triples of sections 8 and 9.
 %!
 %! Input:  input.nt in the import directory (asserted triples, schema and data together).
 %! Output: inferred.nt (derived triples that aren't in the input).
 %!
 %! Left out: rdfD1, which makes a new blank node for every typed literal; and the axioms of rdf:_1,
-%! rdf:_2, ..., infinitely many, which Appendix A adds only for those a graph names.
+%! rdf:_2, ..., which are infinitely many. NRESE leaves out both too.
 %! A literal can become a subject here (rdfs3, rdfs4b), which is no RDF triple: a reader drops those.
 
 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .

@@ -183,6 +183,7 @@ pinned = "NRESE 5 Oct 2026, the closure Nemo and owlrl agree with (run record of
 # - 15 that need no premise, axioms to it: prp-ap's nine annotation properties, cls-thing and
 #   cls-nothing1 (owl:Thing and owl:Nothing are classes), and scm-cls for these two, each its own
 #   subclass and equivalent class.
+# Both sides leave out eq-ref, `x sameAs x` for every term.
 [[case]]
 name = "rl-single-thread"
 area = "reasoning"
@@ -204,7 +205,8 @@ home_turf = "glog-vlog"
 # axioms as rules (../reasoning/nemo/rdfs-full.rls), and nothing else. The other 12 are six each about
 # rdf:HTML and rdf:XMLLiteral: NRESE recognises both as datatypes, that file only the two that RDF 1.1
 # Semantics requires (section 8 leaves the choice open). Whoever wrote that file had read NRESE's own rules
-# before, so owlrl, the reference implementation by other authors, is its check on LUBM 1.
+# before, so owlrl, the reference implementation by other authors, is its check on LUBM 1. Both sides leave
+# out rdfD1, a new blank node for each typed literal, and the infinitely many axioms of rdf:_1, rdf:_2, ....
 [[case]]
 name = "rdfs-full-lubm10"
 area = "reasoning"
@@ -238,9 +240,11 @@ route = {}
 cap_gb = 4
 systems = ["graphdb:rdfs-plus", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 
-# No answer check: ter Horst's paper isn't at hand, and the table of his rules that others print leaves out his
-# axioms for the OWL words. On LUBM 1 that table derives every statement NRESE infers; whether NRESE lacks one
-# that the axioms would add isn't known.
+# No answer check: NRESE leaves out kinds of statement that ter Horst's rules derive, as others print them:
+# every term `sameAs` itself and a `Resource`; classes, properties and lists declared as such; each class and
+# property a subclass, subproperty or equivalent of itself, and each class a subclass of `Resource`; and RDFS's
+# own axioms with what they say of its datatypes. What NRESE infers on LUBM 1 those rules derive too. The
+# paper with his axioms for the OWL words isn't at hand, so whether they would add more isn't known.
 [[case]]
 name = "horst-lubm10"
 area = "reasoning"
