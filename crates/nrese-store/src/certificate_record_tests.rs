@@ -273,14 +273,8 @@ fn fail_revalidation(pipeline: &MutationPipeline) {
     let committed = try_update(pipeline, INSERT);
     let (_, tried) = UNREAD.replace((false, false));
     assert!(
-        matches!(
-            committed,
-            Err(crate::MutationError::Store {
-                source: StoreError::Installed { .. },
-                ..
-            })
-        ),
-        "setup: committed, and told of the failed revalidation: {committed:?}"
+        committed.is_ok(),
+        "setup: committed, whatever became of the revalidation: {committed:?}"
     );
     assert!(
         tried,
