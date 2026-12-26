@@ -572,3 +572,31 @@ impl Local {
             .any(|&d| c.unconditional(at_x(d)).is_some())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nrese_owl::ExprId;
+
+    /// Spec ([`Saturated::untouched`]): past the budget it calls no class untouched, and what
+    /// the saturation derived stands. `1 ⊑ 2`, `2 ⊑ 3`, with nothing left out.
+    #[test]
+    fn past_its_budget_no_class_is_called_untouched() {
+        let mut o = Ontology::default();
+        for (sub, sup) in [(1, 2), (2, 3)] {
+            let class = |o: &mut Ontology, t| ExprId(o.classes.intern(ClassExpr::Class(t)));
+            let axiom = Axiom::SubClassOf(class(&mut o, sub), class(&mut o, sup));
+            o.axioms.push(axiom);
+            o.sources.push(Vec::new());
+        }
+        let saturated =
+            saturate(&o, &Options::default()).unwrap_or_else(|_| panic!("a Horn ontology"));
+        let derived = saturated.classification();
+        assert!(derived.subsumptions.contains(&(1, 3)), "{derived:?}");
+        // Three classes and `owl:Thing`.
+        assert_eq!(saturated.untouched(&[], &[], &[]), [true; 4]);
+        saturated.engine.exhaust();
+        assert_eq!(saturated.untouched(&[], &[], &[]), [false; 4]);
+        assert_eq!(saturated.classification(), derived);
+    }
+}
