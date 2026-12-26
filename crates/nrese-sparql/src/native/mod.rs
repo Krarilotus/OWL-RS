@@ -2796,12 +2796,7 @@ impl<'a> Context<'a> {
                 Some(column) => solutions.table.column(column).to_vec(),
                 None => vec![UNDEF; solutions.table.len()],
             };
-            let mut solutions = solutions;
-            let mut columns = std::mem::take(&mut solutions.table).into_columns();
-            columns.push(values);
-            solutions.vars.push(variable.clone());
-            solutions.table = IdTable::from_columns(columns);
-            return self.produced(solutions);
+            return self.with_column(solutions, variable, values);
         }
         let (solutions, plain, added) = if contains_any_exists(expression) {
             self.with_exists(solutions, expression)?
@@ -2835,12 +2830,24 @@ impl<'a> Context<'a> {
         for row in 0..solutions.table.len() {
             values.push(value(row)?);
         }
-        let mut solutions = self.drop_added(solutions, added)?;
-        let mut columns = std::mem::take(&mut solutions.table).into_columns();
-        columns.push(values);
-        solutions.vars.push(variable.clone());
-        solutions.table = IdTable::from_columns(columns);
-        self.produced(solutions)
+        let solutions = self.drop_added(solutions, added)?;
+        self.with_column(solutions, variable, values)
+    }
+
+    /// `solutions` (charged) with `values` as `variable`'s column: that alone is charged, the
+    /// others keep their charge ([`Self::reshaped`]).
+    fn with_column(
+        &self,
+        solutions: Solutions,
+        variable: &Variable,
+        values: Vec<u64>,
+    ) -> NativeResult<Solutions> {
+        let growth = values.capacity().saturating_mul(size_of::<u64>());
+        self.reshaped(solutions, growth, |mut solutions| {
+            solutions.table.push_column(values);
+            solutions.vars.push(variable.clone());
+            solutions
+        })
     }
 
     fn eval_operator(&self, pattern: &GraphPattern) -> NativeResult<Solutions> {
