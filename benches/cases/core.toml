@@ -3085,6 +3085,22 @@ cap_gb = 4
 systems = []
 guards = ["investigation #1, #2, B2"]
 
+# What the three equality cases infer, derived from the OWL 2 RL rules (Profiles, section 4.3), not read
+# from a run. LUBM 10 alone gives 830,018 statements: 829,971 that Nemo derives with the W3C tables
+# (benches/reasoning/nemo/README.md), 32 of dt-type1 (one a datatype), and 15 that need no premise:
+# prp-ap's nine annotation properties, cls-thing and cls-nothing1, and scm-cls for Thing and Nothing
+# (each its own subclass and equivalent). An equality adds, by eq-sym and eq-trans, four sameAs
+# statements for a class of two (both directions, and each member to itself), and by eq-rep-s and
+# eq-rep-o every statement of one member to the other.
+# - eq-lubm10-one, GraduateStudent1 and 2 of Department0: 31. sameAs: 3, the fourth is asserted.
+#   Statements about them: 17, GraduateStudent1's 9 the other lacks (advisor, e-mail address, name,
+#   three courses taken, one assisted, undergraduateDegreeFrom and, by prp-spo1, degreeFrom) and
+#   GraduateStudent2's 8 (two courses taken); type, memberOf and telephone are the same for both.
+#   Statements to them: 11, the 4 and 5 publications they wrote and the hasAlumnus of either's
+#   university (prp-inv1); the department has both as members already.
+# - eq-cascade-D: 6 D - 2 for each of 1,000 chains. prp-fp equates b_i and c_i at each depth: 4 D
+#   sameAs statements. Between two depths b_i and c_i each have one value and get the other's:
+#   2 (D - 1). The chain's head has both values asserted. No other rule reads these terms.
 [[case]]
 name = "eq-lubm10-one"
 area = "reasoning"
@@ -3095,7 +3111,8 @@ extra = ["volume:univ-bench.nt", "eq-addon one=1"]
 args = ["--reason", "owl2-rl", "--reason-runs", "20"]
 queries = ""
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830049 }
+pinned = "LUBM 10's closure, 830,018 (Nemo's 829,971 by the W3C rules and 47 premise-free statements), and 31 statements, derived above"
 route = {}
 cap_gb = 4
 systems = []
@@ -3111,7 +3128,8 @@ extra = ["volume:univ-bench.nt", "eq-addon depth=4 chains=1000"]
 args = ["--reason", "owl2-rl", "--reason-runs", "8"]
 queries = "eq-cascade"
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 852018 }
+pinned = "LUBM 10's closure, 830,018 (Nemo's 829,971 by the W3C rules and 47 premise-free statements), and 1,000 x 22, derived above"
 route = {}
 cap_gb = 4
 systems = ["nemo:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -3127,7 +3145,8 @@ extra = ["volume:univ-bench.nt", "eq-addon depth=16 chains=1000"]
 args = ["--reason", "owl2-rl", "--reason-runs", "3"]
 queries = "eq-cascade"
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 924018 }
+pinned = "LUBM 10's closure, 830,018 (Nemo's 829,971 by the W3C rules and 47 premise-free statements), and 1,000 x 94, derived above"
 route = {}
 cap_gb = 4
 systems = ["nemo:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
