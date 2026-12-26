@@ -108,6 +108,9 @@ class Report(unittest.TestCase):
         self.start = "same"
         # Of a row that asks for it: the branches a call mispredicts on each side, and the code lines it misses.
         self.wrong, self.missed = (5000, 5000), (112, 112)
+        # The instructions a call of it on the release, as its simulated runs count them.
+        self.work = 1_000_000
+        self.code = {"runs": 3, "more": 0.05, "least": 200, "per_thousand": 3}
         # How the last of its simulated runs ended, and its answer.
         self.last = "0\trows 7"
         # What git knows: each text at the tool's commit, and whether an earlier head is in this one's history.
@@ -128,7 +131,7 @@ class Report(unittest.TestCase):
         counts = ["\t".join(map(str, (side, name, calls, run, 1_000_000 + calls * each + (self.noise.get((side, name), 0) if calls == 200 and run < 3 else 0), 0, self.said_by.get((side, name, calls), "rows 7"))))
                   for (side, name), each in self.calls.items() for calls in (100, 200) for run in range(1, self.runs + 1)]
         for name, text in {"pair.txt": self.pair, "sha256.txt": self.sums, "host.txt": "host h", "tools-after.txt": "release: 1", "tool.txt": "c" * 40 + "\n" + self.lab,
-                           "plan.json": json.dumps({"start": self.start, "code": {"runs": 3, "more": 0.05, "least": 200}, "runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "crates": self.crates, "of": 9, "rows": self.rows}),
+                           "plan.json": json.dumps({"start": self.start, "code": self.code, "runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "crates": self.crates, "of": 9, "rows": self.rows}),
                            "lab-sha256.txt": self.lab_sums, "lab-features-before.txt": self.features[0], "lab-features-after.txt": self.features[1], "asked.json": json.dumps(self.asked), "counts.tsv": "\n".join(counts), "complete": ""}.items():
             (self.out / name).write_text(text + "\n", encoding="utf-8")
         (self.out / "logs").mkdir(exist_ok=True)
@@ -136,7 +139,7 @@ class Report(unittest.TestCase):
         for name in (name for name, row in self.rows.items() if "code" in row):
             for (side, each, wrong), calls, run in itertools.product(zip(night.SIDES, self.missed, self.wrong), (100, 200), (6, 7, 8)):
                 (self.out / f"logs/{side}-{name}-{calls}-{run}.log").write_text(
-                    f"==7== Events    : Ir I1mr ILmr Bcm Bim\n==7== Collected : 9 9 {5000 + round(calls * each)} {calls * (wrong - 20)} {calls * 20}\n", encoding="utf-8")
+                    f"==7== Events    : Ir I1mr ILmr Bcm Bim\n==7== Collected : {calls * self.work} 9 {5000 + round(calls * each)} {calls * (wrong - 20)} {calls * 20}\n", encoding="utf-8")
                 ended = self.last if run == 8 else "0\trows 7"
                 simulated.append(f"{side}\t{name}\t{calls}\t{run}\t9\t{ended}\n")
         (self.out / "simulated.tsv").write_text("".join(simulated), encoding="utf-8")
@@ -345,12 +348,19 @@ class Report(unittest.TestCase):
 
     def test_mispredicted_branches_put_a_row_among_those_to_be_timed_and_judge_nothing(self):
         self.rows["other"] = {**self.rows["other"], "code": True}
-        # By 5 % and by 200 a call at least: 16 %; 80 % but 80; 400 but 4 %; none, though it misses ten times the code lines.
-        for self.wrong, self.missed, timed in (((5000, 5800), (112, 112), True), ((100, 180), (112, 112), False), ((10000, 10400), (112, 112), False), ((5000, 5000), (-0.25, 1120), False)):
+        # By 5 % at least, and by 200 a call or 3 per 1,000 instructions, whichever is less: each limit, and just below it. And none,
+        # though it misses ten times the code lines.
+        for self.work, self.wrong, self.missed, timed in (
+                (1_000_000, (3000, 3200), (112, 112), True), (1_000_000, (3000, 3199), (112, 112), False), (1_000_000, (10000, 10500), (112, 112), True),
+                (1_000_000, (10000, 10499), (112, 112), False), (15_000, (100, 145), (112, 112), True), (15_000, (100, 144), (112, 112), False),
+                (1_000_000, (5000, 5000), (-0.25, 1120), False)):
             with self.subTest(self.wrong):
                 row = self.report()["other"]
                 self.assertEqual((row["says"], row["lines"], row["branches"], row["time"].startswith("to be timed")), ("no more", list(self.missed), list(self.wrong), timed))
                 self.assertIn(f"| {round(self.missed[0]):,} to {self.missed[1]:,} | {self.wrong[0]:,} to {self.wrong[1]:,} |", night.table(self.said))
+        # A job counted before the second limit was there is judged by the first alone.
+        self.work, self.wrong, self.code = 15_000, (100, 145), {x: y for x, y in self.code.items() if x != "per_thousand"}
+        self.assertEqual(self.report()["other"]["time"], "no time here")
         # One of its simulated runs failed, answered otherwise or left no log: that is not known, and all else stands.
         for self.last, log in (("1\trows 7", True), ("0\trows 8", True), ("0\trows 7", False)):
             with self.subTest(self.last, log=log):
