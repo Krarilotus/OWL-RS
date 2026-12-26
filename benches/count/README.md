@@ -105,9 +105,11 @@ accepts everything they hold, the other rows' rises too.
 | not comparable, not compared | the sides answer differently, or one of them doesn't build; both are one program |
 | no count | a run failed or answered wrongly; every row, if the job didn't end well or a file is missing |
 
-- **Code lines missed, branches mispredicted,** v1.5.0 to the head, a call: for the smallest rows, simulated in three
+- **Code lines missed, branches mispredicted,** the release to the head, a call: for the smallest rows, simulated in three
   runs beside the five, with a second-level cache (`[code]` in `night.toml`). A query can be slower at the same count because the
-  processor waits for code. The figures judge nothing; where a row mispredicts clearly more branches, it is to be timed.
+  processor waits for code. They don't change what the row says. It is **to be timed** where it mispredicts 5 % more branches, and
+  more by 200 or by 3 for each 1,000 instructions of the release, whichever is less: the first line names it. All three
+  numbers are provisional.
 - **The planted loss:** one row's query runs 2 % more often on the head than the row says. If the report
   doesn't find that, beyond what the same query's own row shows, no row counts.
 - **The route:** where a side's plan lacks an operator the row names, the row says so beside its figure, which

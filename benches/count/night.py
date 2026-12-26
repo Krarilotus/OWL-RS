@@ -316,12 +316,13 @@ def missed(out: Path, name: str, row: dict, plan: dict) -> dict:
                     raise ValueError(name)
                 texts = [(out / f"logs/{side}-{name}-{calls}-{run}.log").read_text(encoding="utf-8", errors="replace") for run in runs]
                 seen = [dict(zip(*(re.search(rf"{line}\s*: (.+)", text)[1].split() for line in ("Events", "Collected")))) for text in texts]
-                medians.append([statistics.median(sum(int(x[event]) for event in events) for x in seen) for events in (("ILmr",), ("Bcm", "Bim"))])
+                medians.append([statistics.median(sum(int(x[event]) for event in events) for x in seen) for events in (("ILmr",), ("Bcm", "Bim"), ("Ir",))])
             each.append([(large - small) / (row["sizes"][1] - row["sizes"][0]) for small, large in zip(*medians)])
     except (OSError, ValueError, KeyError, TypeError):
         return {"lines": None, "branches": None}
-    lines, branches = map(list, zip(*each))
-    timed = branches[1] - branches[0] >= max(code["least"], code["more"] * branches[0])
+    lines, branches, work = map(list, zip(*each))
+    least = min(code["least"], code.get("per_thousand", float("inf")) * work[0] / 1000)
+    timed = branches[1] - branches[0] >= max(least, code["more"] * branches[0])
     return {"lines": lines, "branches": branches} | ({"time": TIMED} if timed else {})
 
 

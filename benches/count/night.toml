@@ -42,14 +42,17 @@ classify = ["nrese-dl", "nrese-owl", "nrese-store", "nrese-exec", "nrese-xsd"]
 
 # A row with `code` has `runs` simulated ones beside its five: what a count can't see is code that the processor waits
 # for. The last level is the second level of the processor the timed runs have, an AMD Ryzen 7 7800X3D: 1 MiB, 8 ways.
-# It is to be timed where the head mispredicts `more` as much again and `least` more branches a call. Both are provisional: chosen
-# on twelve tiny queries of known times, and the next ones timed are their first test. The missed code lines judge nothing:
-# they move with the place of the code, by half and more between two builds of one product.
+# It is to be timed where the head mispredicts `more` as much again, and more by `least` branches a call or by `per_thousand` of
+# the release's instructions, whichever is less. All are provisional: the first two chosen on twelve tiny queries of known times,
+# the third, which decides below some 67,000 instructions, by how far equal runs lie apart. The next ones timed are their first
+# test. The missed code lines judge nothing: they move with the place of the code, by half and more between two builds of one
+# product.
 [code]
 runs = 3
 flags = ["--cache-sim=yes", "--branch-sim=yes", "--I1=32768,8,64", "--D1=32768,8,64", "--LL=1048576,8,64"]
 more = 0.05
 least = 200
+per_thousand = 3
 
 # limit-again and lookup-limit-again have a bound of 1.5 %: equal runs of them lie on two levels, about 60 instructions a call
 # apart, and which one a process takes is chance. It is the allocator: a block that has to start at an aligned address does so
