@@ -195,6 +195,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "6", "--threads", "1"]
 queries = ""
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 830018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1, and scm-cls for owl:Thing and owl:Nothing)" } }
 pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out, explained above rl-single-thread"
 route = {}
 cap_gb = 4
@@ -1577,6 +1578,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "30", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 830018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1, and scm-cls for owl:Thing and owl:Nothing)" } }
 pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out, explained above rl-single-thread"
 route = { "peak_mib" = "<= 2048" }
 cap_gb = 2
@@ -2615,6 +2617,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "30", "--runs", "30", "--count-a
 queries = "lubm"
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 830018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1, and scm-cls for owl:Thing and owl:Nothing)" } }
 pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out, explained above rl-single-thread"
 route = {}
 cap_gb = 4
@@ -3105,6 +3108,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "30"]
 queries = ""
 metric = "reason.p50_ms"
 check = { "reason.inferred" = 830018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: it doesn't derive the statements that need no premise (prp-ap, cls-thing, cls-nothing1, and scm-cls for owl:Thing and owl:Nothing)" } }
 pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out, explained above rl-single-thread"
 route = {}
 cap_gb = 4
