@@ -4,8 +4,14 @@ earlier one only tells, and what it tells is listed whole.
 Every expectation is that section's text; the readings are made up."""
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
+import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import isolation
@@ -15,7 +21,7 @@ from suitekit import cases
 READS = ("benches/cases/core.toml", "benches/cases/sparql.toml", "benches/fast/fast.py", "benches/fast/release_gate.py",
          "benches/release-tradeoffs.toml", "benches/suite/suitekit/", "benches/suite/tests/test_release_gate.py",
          "benches/suite/tests/test_release_acceptance.py", "benches/fast/w3c-expected.toml", "docs/design/performance.md")
-rg = fixtures.gate_module
+rg, fast = fixtures.gate_module, fixtures.fast
 LAST, EARLIER = "9" * 40, "8" * 40  # the two releases' commits here
 BOTH = {"base": "v1.5.1", "main": "v1.5.0"}
 CASE = {"name": "lab-olympics", "area": "query", "what": "the olympics lab", "semantics": "none", "data": "none", "metric": "p50_ms",
@@ -175,6 +181,61 @@ class Entries(Bases):
         for named, covers in (('against = "base"', True), ("", True), ('against = "main"', False), ('against = "v1.5.1"', False)):
             with self.subTest(old=named):
                 self.assertIs(self.verdict(old, tradeoff(named))[0], None if covers else False)
+
+
+class OwnCount(Bases):
+    OLDER = {**CASE, "older": {"v1.5.0": {"check": {"reason.inferred": 100}, "why": "it derives 15 fewer"}}}
+
+    def test_a_block_holds_each_side_to_its_release_s_count_and_the_candidate_only_to_the_case_s(self):
+        # Spec: "`older` ... that side is checked against it, no other; a third count is wrong on either side."
+        def block(counts, releases="base=v1.5.1,main=v1.5.0"):
+            def run_case(case, label, rep):
+                side = label.rsplit("-", 1)[-1]
+                r = fixtures.record()
+                r["checks"] = [fast.check(p, want, {"reason": {"inferred": counts[side]}}, {}, {}) for p, want in case["check"].items()]
+                r["status"] = "wrong" if fast.failing(r["checks"], {}) else "ok"
+                return r
+            sides = [fast.parse_side(f"{s}:bin-{s}:{fixtures.REVS[s]}") for s in fixtures.SIDES]
+            with tempfile.TemporaryDirectory(dir=isolation.SCRATCH) as tmp, contextlib.ExitStack() as stack:
+                for name, value in (("RUNTIME", "native"), ("run_case", run_case), ("host_state", lambda: fixtures.DECLARED_HOST),
+                                    ("binaries", lambda: {"verified": True}), ("case_inputs", lambda case: {}),
+                                    ("changed_inputs", lambda files: []),
+                                    ("watched", lambda what: contextlib.nullcontext(dict(fixtures.QUIET)))):
+                    stack.enter_context(patch.object(fast, name, value))
+                stack.enter_context(patch.object(fast.manifest, "git", return_value={"commit": fixtures.HARNESS, "dirty": 0}))
+                stack.enter_context(patch.object(fast.manifest, "machine", return_value=fixtures.MACHINE))
+                stack.enter_context(patch.dict(os.environ, {"GATE_RELEASES": releases}))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                order = fast.palindrome(list(fixtures.SIDES), 1)
+                fast.timed_block(argparse.Namespace(block=1, layout=1, out=Path(tmp)), sides, [self.OLDER], [self.OLDER],
+                                 {"sha256": "p", "files": {}}, order, {run: i for i, run in enumerate(order, 1)}, None)
+                found = [json.loads(p.read_text(encoding="utf-8")) for p in Path(tmp).glob("pass-*.json")]
+            return {r["side"]: (r["records"][0]["status"], r["records"][0].get("held_to")) for r in found}
+        right = {"cand": 115, "base": 115, "main": 100}
+        self.assertEqual(block(right), {"cand": ("ok", None), "base": ("ok", None), "main": ("ok", "v1.5.0")})
+        for side, count in (("cand", 100), ("base", 100), ("main", 115), ("main", 101)):
+            with self.subTest(side=side, count=count):
+                self.assertEqual(block({**right, side: count})[side][0], "wrong")
+        self.assertEqual(block(right, "")["main"], ("wrong", None))  # no release named: the case's own count
+
+    def test_a_run_held_to_a_release_its_side_isn_t_is_an_error(self):
+        for side in ("cand", "base"):
+            def held(at, r):
+                if at == side:
+                    r["held_to"] = "v1.5.0"
+            word, text = self.verdict(self.rounds(against({}, held), catalog=(self.OLDER,)))
+            self.assertIs(word, False)
+            self.assertIn(f"held to v1.5.0's own count, and {side} isn't that release", text)
+
+    def test_the_catalogue_takes_only_another_count_of_a_pinned_number_with_its_reason(self):
+        good = {"check": {"reason.inferred": 100}, "why": "w"}
+        case = {**CASE, "check": {"reason.inferred": 115, "q.q06.rows": 5}}
+        for older, fine in (({"v1.5.0": good}, True), ({"v9": good}, False), ({"v1.5.0": {"check": {"reason.inferred": 100}}}, False),
+                            ({"v1.5.0": {**good, "check": {"reason.inferred": 115}}}, False),
+                            ({"v1.5.0": {**good, "check": {"reason.rounds": 4}}}, False),
+                            ({"v1.5.0": {**good, "check": {"q.q06.rows": 4}}}, False), ("v1.5.0", False)):
+            with self.subTest(older=older):
+                self.assertEqual(not [p for p in cases.problems([{**case, "older": older}], {}) if "older:" in p], fine)
 
 
 if __name__ == "__main__":

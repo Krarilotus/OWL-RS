@@ -84,7 +84,7 @@ KEYS = {
     "semantics", "data", "data_alt", "extra", "setup", "queries", "tool", "args", "env", "repeat", "sweep",
     "tool_loads", "fresh_scratch", "page_cache", "timeout_s", "cap_gb", "metric", "counters",
     # what a right answer and the right route are
-    "check", "pinned", "route", "expect", "reference", "outcome", "known", "frontier",
+    "check", "older", "pinned", "route", "expect", "reference", "outcome", "known", "frontier",
     # the comparators
     "systems", "home_turf", "rewrite", "hangs", "not_run", "settings", "tracks", "guards",
     # a release-gate baseline whose product lacks what the case needs (release_gate.py family_of)
@@ -209,6 +209,15 @@ def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
                 and all(isinstance(v, str) and v.strip() for v in absent.values())):
             out.append(f"{where}: absent: a baseline (base, main) and the capability its product lacks, or a release "
                        f"({', '.join(RELEASES)}) in the baseline's place")
+        older = c.get("older", {})
+        for release, own in older.items() if isinstance(older, dict) else [("", None)]:
+            pinned = c.get("check") or {}
+            if not (release in RELEASES and isinstance(own, dict) and set(own) == {"check", "why"}
+                    and isinstance(own["why"], str) and own["why"].strip() and isinstance(own["check"], dict) and own["check"]
+                    and all(type(pinned.get(p)) is type(n) is int and n != pinned[p] and not p.endswith(".rows")
+                            for p, n in own["check"].items())):
+                out.append(f"{where}: older: a release ({', '.join(RELEASES)}), `why`, and its other count (`check`) of a "
+                           "number the case's own `check` pins; never a query's rows, whose times would be of other work")
         if "phases" in c:
             printed = TOOL_PHASES.get(c.get("tool", "perf_lab"))
             if printed is None:
@@ -235,6 +244,13 @@ BASELINES = {*ENTRY_BUILDS, *RELEASES}
 def entry_names(revision: str | None, release: str | None = None) -> frozenset[str]:
     """The names by which an entry speaks of this baseline: the one rule for all of them."""
     return frozenset({name for name, build in ENTRY_BUILDS.items() if build == revision} | ({release} & set(RELEASES)))
+
+
+def held_to(case: dict, release: str | None) -> dict:
+    """The case as a side of RELEASE is checked: against that release's own counts (`older`) where the case gives them,
+    else as it is. A third count is wrong either way; the candidate has no release here, so only `check` holds for it."""
+    own = (case.get("older") or {}).get(release)
+    return {**case, "check": {**case["check"], **own["check"]}} if own else case
 
 
 def only_tell(releases: dict[str, str]) -> list[str]:

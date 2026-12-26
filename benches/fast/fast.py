@@ -2912,8 +2912,9 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                 absent: dict[tuple[str, str], str] | None = None) -> int:
     """The block's runs; a side ABSENT for a case isn't run: its record says so, in its place. A host
     not in its declared state (undeclared_host()) runs none: exit 75, no pass written."""
-    from release_gate import round_inputs
+    from release_gate import round_inputs, stated_releases
 
+    releases = stated_releases()  # never the candidate's: it is held to the case's own `check` alone
     state = host_state()
     if why := undeclared_host(state):
         print(f"block {args.block}: refused, the host is not in its declared state: {why}", file=sys.stderr)
@@ -2955,7 +2956,10 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                               "verdict": {"verdict": "absent", "whose": "-"}}
                 else:
                     try:
-                        record = run_case(case, f"gate-{args.block}-{name}", 1)
+                        held = cases_registry.held_to(case, releases.get(name))
+                        record = run_case(held, f"gate-{args.block}-{name}", 1)
+                        if held is not case:
+                            record["held_to"] = releases[name]
                     except Exception as error:  # a case that breaks mustn't stop the block
                         record = {"case": case["name"], "rep": 1, "status": "failed", "notes": [str(error)[:300]],
                                   "checks": [], "routes": [], "samples": {}, "metric": None,
@@ -2982,7 +2986,8 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                 else:
                     use_side(by_name[name])
                     try:
-                        record = run_case(case, f"gate-{args.block}-{name}-reversed", 1, sweep_order="reversed")
+                        record = run_case(cases_registry.held_to(case, releases.get(name)),
+                                          f"gate-{args.block}-{name}-reversed", 1, sweep_order="reversed")
                     except Exception as error:  # beside the rows: it mustn't stop the block
                         record = {"case": case["name"], "status": "failed", "notes": [str(error)[:300]]}
                 record.update(order="reversed", started_ns=start_ns, finished_ns=time.time_ns(), side=name)

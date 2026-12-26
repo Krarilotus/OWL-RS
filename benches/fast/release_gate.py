@@ -1493,6 +1493,9 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
         summary["errors"].append("no baseline")
     if unknown := sorted(set(releases) - set(baselines)):
         summary["errors"].append(f"GATE_RELEASES names {', '.join(unknown)}: no baseline of this round")
+    summary["errors"] += [f"{p['path']}: {r['case']} was held to {r['held_to']}'s own count, and {p['side']} isn't that release"
+                          for p in passes for r in p["report"].get("records", [])
+                          if r.get("held_to") not in (None, releases.get(p["side"]))]
     status_only = {c["name"] for c in (catalog or []) if c.get("outcome", "ok") != "ok"}
     summary["aliases"] = aliases
     summary["sweep_orders"] = sweep_orders(ordered_passes, candidate, [b for b in baselines if b not in aliases])
@@ -1555,6 +1558,10 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
                 continue
             row = compare_case(cand, evidence(by_side[side], case), side, checks.get(case, set()),
                                ((floor or {}).get("cases") or {}).get(case), entries.get(case), names[side])
+            if own := (entries.get(case, {}).get("older") or {}).get(releases.get(side)):
+                row["older"] = {p: [n, entries[case]["check"][p]] for p, n in own["check"].items()}
+                row["notes"].append(f"{side} is held to {releases[side]}'s own count: " + ", ".join(
+                    f"{p} {n} (here {here})" for p, (n, here) in row["older"].items()) + f": {own['why']}")
             summary["comparisons"].setdefault(side, {})[case] = row
     summary["case_seconds"] = {}
     for p in passes:
