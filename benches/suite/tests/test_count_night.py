@@ -70,7 +70,7 @@ class List(unittest.TestCase):
 
 class Job(unittest.TestCase):
     def test_both_sides_get_the_same_arguments_and_none_names_a_place_of_the_host(self):
-        # The length of a path among the arguments moves the count of a short query (26 Dec 2026: by 0.6 %).
+        # The length of a path among the arguments moves the count of a short query (by 0.6 %).
         row = {"query": "lookups/person", "subject": "u4711", "commits": ".ru", "after": "hundred", "data": "d", "sizes": (2, 4)}
         with tempfile.TemporaryDirectory() as scratch:
             work = Path(scratch)
@@ -108,6 +108,8 @@ class Report(unittest.TestCase):
         self.start = "same"
         # Of a row that asks for it: the code lines a call misses on each side.
         self.missed = (112, 112)
+        # How the last of its simulated runs ended, and its answer.
+        self.last = "0\trows 7"
         # What git knows: each text at the tool's commit, and whether an earlier head is in this one's history.
         self.texts, self.history = {"fast/queries/s/q.rq": "1", "fast/queries/s/other.rq": "2", "fast/updates/after-load/hundred.ru": "3", "count/src/main.rs": "4"}, True
         patch = mock.patch.object(night, "git", lambda asked, *_: {
@@ -130,10 +132,14 @@ class Report(unittest.TestCase):
                            "lab-sha256.txt": self.lab_sums, "lab-features-before.txt": self.features[0], "lab-features-after.txt": self.features[1], "asked.json": json.dumps(self.asked), "counts.tsv": "\n".join(counts), "complete": ""}.items():
             (self.out / name).write_text(text + "\n", encoding="utf-8")
         (self.out / "logs").mkdir(exist_ok=True)
+        simulated = []
         for name in (name for name, row in self.rows.items() if "code" in row):
             for (side, each), calls, run in itertools.product(zip(night.SIDES, self.missed), (100, 200), (6, 7, 8)):
                 (self.out / f"logs/{side}-{name}-{calls}-{run}.log").write_text(
                     f"==7== Events    : Ir I1mr ILmr Bcm Bim\n==7== Collected : 9 9 {5000 + round(calls * each)} {calls * 80} {calls * 20}\n", encoding="utf-8")
+                ended = self.last if run == 8 else "0\trows 7"
+                simulated.append(f"{side}\t{name}\t{calls}\t{run}\t9\t{ended}\n")
+        (self.out / "simulated.tsv").write_text("".join(simulated), encoding="utf-8")
 
     def report(self, result=DONE, write=True, best=()) -> dict[str, dict]:
         if write:
@@ -345,9 +351,16 @@ class Report(unittest.TestCase):
                 row = self.report()["other"]
                 self.assertEqual((row["says"], row["lines"], row["branches"], row["time"].startswith("to be timed")), ("no more", list(self.missed), [100, 100], timed))
                 self.assertIn(f"| {round(self.missed[0]):,} to {self.missed[1]:,} | 100 to 100 |", night.table(self.said))
-        # Three runs beside the five that are counted, as simulated ones count more. They are the job's own: without one, no row counts.
-        (self.out / "logs/after-other-200-8.log").unlink()
-        self.assert_none("isn't complete", write=False)
+        # One of its simulated runs failed, answered otherwise or left no log: that is not known, and all else stands.
+        for self.last, log in (("1\trows 7", True), ("0\trows 8", True), ("0\trows 7", False)):
+            with self.subTest(self.last, log=log):
+                self.write()
+                if not log:
+                    (self.out / "logs/after-other-200-8.log").unlink()
+                rows = self.report(write=False)
+                self.assertTrue(all(row["compared"] for row in rows.values()))
+                self.assertEqual((rows["other"]["says"], rows["other"]["lines"], rows["other"]["time"]), ("no more", None, "no time here"))
+                self.assertIn("| not known | not known | no time here |", night.table(self.said))
 
     def test_another_route_stands_beside_the_figure(self):
         self.asked["other"]["after"]["operators"] = ["merge join"]
