@@ -1462,9 +1462,10 @@ mod corpus_walk_tests {
 
     /// Spec (`docs/limits.md`, "Memory and stopping"): a query is refused only where what it needs
     /// doesn't fit. A walk over 20,000 literals needs its bits, 8 bytes a word, and one slice of a
-    /// 256th of its words, 2: their counts and as many again (2,048 bytes a word), its two parts
-    /// (192), and the parts the run is grouped in. With that room and with any more it is
-    /// answered, on one thread as on sixteen; a byte less, and it is refused.
+    /// 256th of its words, 2, or of the set width where that is less, 1: their counts and as many
+    /// again (2,048 bytes a word), its two parts (192), and the parts the run is grouped in. With
+    /// that room and with any more it is answered, on one thread as on sixteen; a byte less, and it
+    /// is refused.
     #[test]
     fn a_corpus_walk_is_answered_wherever_a_256th_fits_on_any_number_of_threads() {
         let ex = |local: &str| NamedNode::new_unchecked(format!("http://example.com/{local}"));
@@ -1481,12 +1482,15 @@ mod corpus_walk_tests {
         tx.commit().unwrap();
         let snapshot = engine.snapshot();
         let words = snapshot.version.dictionary_len.div_ceil(64) as usize;
+        assert_eq!(words.div_ceil(256), 2);
         let runs: Vec<_> = snapshot.version.runs().collect();
         assert_eq!(runs.len(), 1);
         let parts = runs[0].entries() as usize / crate::index::GROUP_PART * 96;
-        assert_eq!(words.div_ceil(256), 2);
-        let least = words * 8 + 2 * 2_048 + 192 + parts;
-        for threads in [1, 16] {
+        for (walk_slice_words, narrowest, threads) in [(1024, 2, 1), (1024, 2, 16), (1, 1, 1)] {
+            engine.set_corpus_tuning(crate::CorpusTuning {
+                walk_slice_words,
+                ..crate::CorpusTuning::DEFAULT
+            });
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
@@ -1499,9 +1503,11 @@ mod corpus_walk_tests {
                 };
                 pool.install(walk).ok().map(|corpus| corpus.documents)
             };
-            assert_eq!(documents(least - 1), None, "{threads} threads");
+            let least = words * 8 + narrowest * 2_048 + 192 + parts;
+            let case = format!("width {walk_slice_words}, {threads} threads");
+            assert_eq!(documents(least - 1), None, "{case}");
             for limit in (least..least + (128 << 10)).step_by(1_000) {
-                assert_eq!(documents(limit), Some(20_000), "{limit}, {threads} threads");
+                assert_eq!(documents(limit), Some(20_000), "{limit}, {case}");
             }
         }
     }
