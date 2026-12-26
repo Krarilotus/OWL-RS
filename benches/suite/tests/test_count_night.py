@@ -6,6 +6,7 @@ Spec: benches/count/README.md, "The night plan".
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import itertools
 import json
@@ -83,6 +84,30 @@ class Job(unittest.TestCase):
             # The sides run at the same time, so each has its own files, in the directory it is started in.
             for option in ("--commits", "--queries"):
                 self.assertTrue(all((work / side / before[before.index(option) + 1]).exists() for side in night.SIDES), option)
+
+    def test_a_counted_process_sees_nothing_of_where_its_job_stands(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            work, out, started = Path(scratch) / "work", Path(scratch) / "out", []
+            (out / "logs").mkdir(parents=True)
+
+            def run(argv, log, env, place):
+                started.append((argv, env, place))
+                log.write_text("Collected : 5\n", encoding="utf-8")
+                return 0
+
+            for side, program in itertools.product(night.SIDES, ("lab", "runner")):
+                (work / side).mkdir(parents=True, exist_ok=True)
+                (work / side / program).write_bytes(b"program")
+                hashes = dict.fromkeys((side, f"lab-{side}"), hashlib.sha256(b"program").hexdigest())
+                with mock.patch.object(night, "run", run):
+                    line = night.count((side, "row", 2, 1), [f"./{program}", "2"], [], hashes, work, out)
+                self.assertTrue(line.startswith(f"{side}\trow\t2\t1\t5\t0"), line)
+            self.assertEqual([place for *_, place in started], [work / side for side in night.SIDES for _ in range(2)])
+            for argv, env, _ in started:
+                self.assertEqual(set(env), {"RAYON_NUM_THREADS", "VALGRIND_LIB"})
+                self.assertEqual([], [x for x in (*argv, *env.values()) if Path(x).is_absolute() or scratch in str(x)])
+            self.assertEqual(started[0][:2], started[2][:2])
+            self.assertEqual(started[1][:2], started[3][:2])
 
 
 class Report(unittest.TestCase):
