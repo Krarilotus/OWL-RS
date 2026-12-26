@@ -364,13 +364,6 @@ impl Saturated {
         self.engine.program.role_ids.get(&property).copied()
     }
 
-    /// Saturation coupling (docs/design/owl2-dl.md §7): per named concept of the program
-    /// ([`Program::names`](super::program::Program::names)), and for `owl:Thing` last, whether no context its query
-    /// context reaches (through successor links) has a clause with a head `B(x)` for a
-    /// `B` in `triggers` (about any term: `B(f(x))` is about a successor), or a head over
-    /// a role in `roles`. The model the calculus builds for the concept then has no
-    /// element in a trigger, so clauses left out of the program whose bodies need one
-    /// hold in it: what was derived for the concept is all that holds.
     /// Whether the saturation is a complete answer: every merge the Eq rule had to make
     /// was made and no join was left (else what it derived still holds, but may not be
     /// all).
@@ -388,6 +381,14 @@ impl Saturated {
             .map_or(0, |&a| a as usize)
     }
 
+    /// Saturation coupling (docs/design/owl2-dl.md §7): per named concept of the program
+    /// ([`Program::names`](super::program::Program::names)), and for `owl:Thing` last, whether no context its query
+    /// context reaches (through successor links) has a clause with a head `B(x)` for a
+    /// `B` in `triggers` (about any term: `B(f(x))` is about a successor), or a head over
+    /// a role in `roles`. The model the calculus builds for the concept then has no
+    /// element in a trigger, so clauses left out of the program whose bodies need one
+    /// hold in it: what was derived for the concept is all that holds.
+    /// Asked again at each context: past the saturation's budget, no concept.
     pub fn untouched(
         &self,
         triggers: &[ConceptId],
@@ -399,6 +400,9 @@ impl Saturated {
         let mut tainted = vec![false; n];
         let mut stack = Vec::new();
         for (id, state) in self.engine.states() {
+            if self.engine.out_of_budget() {
+                return vec![false; self.query.len() + 1];
+            }
             let c = &state.clauses;
             let role = roles
                 .iter()
