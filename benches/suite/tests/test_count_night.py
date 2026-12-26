@@ -242,6 +242,22 @@ class Report(unittest.TestCase):
         rows = self.report(best=[best])
         self.assertEqual([name for name in ("star", "other", "after") if "above" in rows[name]], ["star", "after"])
 
+    def test_a_row_that_is_never_comparable_is_held_against_such_a_night(self):
+        # The head rightly infers more than the release, every night: its best is all that shows a rise. A landing row's best may have
+        # started otherwise, another short row's not.
+        self.rows["other"] = {"case": "c", "crates": ["nrese-store"], "landing": "rebuild", "bound": 0.005, "sizes": [100, 200]}
+        self.asked.pop("other")
+        self.said_by, self.start = {("before", name, calls): "rows 6" for name, calls in (("other", 100), ("other", 200), ("after", 200))}, ""
+        self.assertEqual([self.report()[name]["says"] for name in ("other", "after")], ["not comparable"] * 2)
+        best, self.start, self.calls["after", "other"] = self.kept("best"), "same", 1100
+        rows = self.report(best=[best])
+        self.assertEqual((rows["other"]["says"], rows["other"].get("rose"), "above" in rows["after"]), ("not comparable", True, False))
+        self.assertAlmostEqual(rows["other"]["above"], 0.1)
+        self.assertEqual(self.said["rows"][0]["row"], "other")
+        # The head answers otherwise than that night.
+        self.said_by |= {("after", "other", calls): "rows 8" for calls in (100, 200)}
+        self.assertNotIn("above", self.report(best=[best])["other"])
+
     def test_a_noisy_best_hides_no_rise_against_another_night(self):
         nights = []
         for after, noise in ((800, 3200), (805, 80)):
