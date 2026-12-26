@@ -124,6 +124,8 @@ fn read_ontology(
     snapshot: &Snapshot,
     stop: &dyn Fn() -> bool,
 ) -> Result<KeptOntology, nrese_exec::Stop> {
+    #[cfg(test)]
+    pending_reading_tests::ONTOLOGY_READS.set(pending_reading_tests::ONTOLOGY_READS.get() + 1);
     let kept = store.dl().bounds.kept();
     let treatments = &store.config().dl.treatments;
     let ontology = Arc::new(source::read_snapshot(snapshot, treatments, stop)?);
@@ -2130,6 +2132,10 @@ pub(in crate::dl) mod cancellation_tests;
 #[cfg(test)]
 #[path = "../kept_annotation_tests.rs"]
 mod kept_annotation_tests;
+
+#[cfg(test)]
+#[path = "../pending_reading_tests.rs"]
+mod pending_reading_tests;
 
 #[cfg(test)]
 #[path = "../envelope_tests.rs"]
