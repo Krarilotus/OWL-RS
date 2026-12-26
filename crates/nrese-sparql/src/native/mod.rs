@@ -50,6 +50,8 @@ use reads::{Buffer, List, Reads};
 mod pushdown;
 pub(crate) use pushdown::{certain, per_solution};
 #[cfg(test)]
+mod bind_charge_tests;
+#[cfg(test)]
 mod budget_tests;
 #[cfg(test)]
 mod column_read_tests;
