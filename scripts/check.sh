@@ -15,7 +15,8 @@
 #                                  commit changes in the pushed range (every crate when the
 #                                  root manifest, lock file or toolchain changed:
 #                                  changed_crates, below), on the fleet only
-#                                  (scripts/lib/fleet-gate.sh). fmt; clippy on them; all their
+#                                  (scripts/lib/fleet-gate.sh). fmt; clippy on them; the
+#                                  whole workspace's docs, as quick's; all the crates'
 #                                  tests, the dependents' fast tests; random tests on fixed
 #                                  seeds; the lock check; each of them and their dependents
 #                                  compiled alone (crates_alone); nrese-exec's unsafe code under Miri
@@ -1118,6 +1119,9 @@ case "$mode" in
       # dependent is compiling against the new API, and the dependents' tests are built and run,
       # which checks every target of theirs.
       step clippy lint "${changed[@]}"
+      # Quick's step on the landed tree: a package's own quick may be older than the step, and two packages can
+      # break a link together.
+      step docs "$guarded" doc --locked --workspace --no-deps
       w3c_data
       step test run_tests --empty none-there "${changed[@]}" "${dependents[@]}" -- "${dependents[@]}"
       step seeds run_seeds 3 "${changed[@]}"
@@ -1236,8 +1240,7 @@ case "$mode" in
     # - receipt: one outcome per test of the inventory, each step's selection whole: no test it
     #   selected without an outcome, none with two, none outside the inventory; a known open fault
     #   that fails counted and named apart, one that passes red.
-    # - docs: the workspace's, without a warning, as in quick: two packages that each pass there can break a
-    #   link together, which would stop the next one.
+    # - docs: the workspace's, without a warning, as in quick and push, which build none where no crate changed.
     # - crate scan and suite contracts: every contract of the suite, unselected (suite_contracts with no
     #   names). Push, quick and the Windows gate run only those a change reaches, so this is where every
     #   tree the nightly runs gets them whole (a tree it passed before is carried, as for its other
