@@ -3940,12 +3940,13 @@ impl<'a> Context<'a> {
             .filter(|_| !self.as_written && in_order[1..].iter().all(|&kept| kept))
             .map(|rows| rows.max(MIN_HEAD));
         // Whole too where equal names are expanded: an open read holds their merge.
-        let classes = || self.snapshot.equality_classes().filter(|c| !c.is_empty());
-        let expands = || !self.snapshot.reads_canonically() && classes().is_some();
         // And where a filter stands on it, which then runs on several threads.
         let filtered = (given.iter()).any(|(_, vars)| vars.iter().all(|v| first_vars.contains(v)));
-        let whole =
-            limit.is_none() || order.len() == 1 || first_vars.is_empty() || filtered || expands();
+        let whole = limit.is_none()
+            || order.len() == 1
+            || first_vars.is_empty()
+            || filtered
+            || self.expands();
         let stage = match head {
             Some(head) if !whole => head,
             None if !whole && counts[first] >= MIN_STAGED => MIN_MORSEL,
@@ -4077,7 +4078,11 @@ impl<'a> Context<'a> {
                 } else if probe {
                     match list {
                         Some(list) => self.member_join(result, &scans[next], &shared[0], list)?,
-                        None => self.probe_join(result, &scans[next], counts[next], &shared)?,
+                        // A probe reads past the range its pattern was counted in.
+                        None => {
+                            let most = ranged[next].map_or(counts[next], |_| u64::MAX);
+                            self.probe_join(result, &scans[next], most, &shared)?
+                        }
                     }
                 } else {
                     let scanned = match (ranged[next], list) {
@@ -5893,8 +5898,15 @@ impl<'a> Context<'a> {
             .unwrap_or_else(|| (rows as u64).saturating_mul(PROBE_FACTOR) < count)
     }
 
-    /// Joins `result` with `scan`, a pattern of about `count` statements, by probing the index
-    /// once per distinct key of `result`.
+    /// Whether reads give a statement once for each equal name of its terms: more of them than a
+    /// pattern's count ([`Snapshot::estimate_in`]).
+    fn expands(&self) -> bool {
+        !self.snapshot.reads_canonically()
+            && (self.snapshot.equality_classes()).is_some_and(|classes| !classes.is_empty())
+    }
+
+    /// Joins `result` with `scan`, a pattern of at most `count` statements as stored
+    /// (`u64::MAX` where not known), by probing the index once per distinct key of `result`.
     fn probe_join(
         &self,
         mut result: Solutions,
@@ -5950,6 +5962,7 @@ impl<'a> Context<'a> {
             .iter()
             .map(|v| (0..4).filter(|&i| scan.slots[i].is_var(v)).collect())
             .collect();
+        let count = if self.expands() { u64::MAX } else { count };
         let most = (result.table.len() as u64).saturating_mul(count);
         let probe = Probe {
             snapshot: &self.snapshot,

@@ -10,6 +10,10 @@ const SUBJECTS: usize = 2_000;
 
 /// `sI p oI` for [`SUBJECTS`] subjects, `I` in four digits, and `sI g cJ` for one of four.
 fn snapshot() -> Snapshot {
+    engine().snapshot()
+}
+
+fn engine() -> Engine {
     let engine = Engine::new(EngineConfig {
         background_maintenance: false,
         ..EngineConfig::default()
@@ -31,7 +35,7 @@ fn snapshot() -> Snapshot {
         add(format!("s{i:04}"), "g", format!("c{}", i % 4));
     }
     tx.commit().unwrap();
-    engine.snapshot()
+    engine
 }
 
 fn query(text: &str) -> Query {
@@ -224,6 +228,99 @@ fn a_join_lets_a_large_cache_go_only_where_its_rows_may_not_fit_beside_it() {
         assert_eq!(ctx.max_rows(2, most), (free + kept) / 32);
         assert_eq!(ctx.budget.used() - before - others.bytes(), left);
     }
+}
+
+/// A context's cache of decoded terms filled, and all but fifteen times what it holds of the
+/// limit charged to another holder: a join lets it go, unless its rows fit beside it.
+fn filled<'c>(ctx: &'c Context<'_>) -> Reservation<&'c Budget> {
+    decode(ctx, 50);
+    let mut others = Reservation::new(&*ctx.budget);
+    let free = 15 * ctx.decoded.borrow().held();
+    others.charge(ctx.budget.remaining() - free).unwrap();
+    others
+}
+
+/// Spec: a join leaves a large cache alone where the rows it can make fit beside it. Where equal
+/// names are expanded, an index join makes a row for each name, more than the statements its
+/// pattern is counted by: their number is no bound, and the cache goes.
+#[test]
+fn an_index_join_over_expanded_names_takes_no_count_for_a_bound() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    let [same_as, subject, object, other] = ["same", "s0000", "o0000", "other"]
+        .map(|name| format!("http://e/{name}"))
+        .map(|name| tx.intern(NamedNode::new_unchecked(name).as_ref().into()));
+    tx.insert_inferred(nrese_engine::EncodedTriple {
+        subject: other,
+        predicate: same_as,
+        object,
+    });
+    tx.commit().unwrap();
+    for (equality, stays) in [(None, true), (Some(same_as), false)] {
+        engine.transaction().install(equality, None);
+        let snapshot = engine.snapshot();
+        let options = within(1 << 20);
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let Query::Select { pattern, .. } = query("SELECT ?s ?o WHERE { ?s <p> ?o }") else {
+            panic!("a SELECT")
+        };
+        let nrese_sparql_syntax::algebra::GraphPattern::Project { inner, .. } = pattern else {
+            panic!("a projection")
+        };
+        let nrese_sparql_syntax::algebra::GraphPattern::Bgp { patterns } = *inner else {
+            panic!("one pattern")
+        };
+        let scan = ctx.scan_pattern(&patterns[0]).unwrap();
+        let count = snapshot.estimate_in(ctx.model, &scan.quad_pattern());
+        let _others = filled(&ctx);
+        let shared = [Variable::new_unchecked("s")];
+        let left = Solutions {
+            vars: shared.to_vec(),
+            table: IdTable::from_columns(vec![vec![subject.raw()]]),
+            ordered: false,
+        };
+        let left = ctx.produced(left).ok().expect("room");
+        let joined = ctx.probe_join(left, &scan, count, &shared).ok();
+        let rows = joined.expect("room").table.len();
+        assert_eq!(rows, if stays { 1 } else { 2 }, "a row a name");
+        assert_eq!(ctx.decoded.borrow().held() > 0, stays);
+    }
+}
+
+/// Spec: see [`an_index_join_over_expanded_names_takes_no_count_for_a_bound`]. A pattern under a
+/// filter is counted within the filter's range, but an index join reads it whole, and the filter
+/// runs on its rows.
+///
+/// - Input: one subject with 2,000 numbers, 100 of them within the range.
+#[test]
+fn an_index_join_takes_no_count_within_a_range_for_a_bound() {
+    let engine = engine();
+    let node = |name: &str| NamedNode::new_unchecked(format!("http://e/{name}"));
+    let mut tx = engine.transaction();
+    for n in 0..2_000i64 {
+        let number = nrese_rdf::Literal::from(n);
+        let quad = Quad::new(node("hub"), node("v"), number, GraphName::DefaultGraph);
+        tx.insert(quad.as_ref());
+    }
+    let quad = Quad::new(
+        node("start"),
+        node("to"),
+        node("hub"),
+        GraphName::DefaultGraph,
+    );
+    tx.insert(quad.as_ref());
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let options = within(1 << 20);
+    let ctx = Context::new(&snapshot, &options, None, None);
+    let Query::Select { pattern, .. } =
+        query("SELECT ?n WHERE { <start> <to> ?h . ?h <v> ?n FILTER(?n >= 1900) }")
+    else {
+        panic!("a SELECT")
+    };
+    let _others = filled(&ctx);
+    assert_eq!(ctx.eval(&pattern).ok().expect("room").table.len(), 100);
+    assert_eq!(ctx.decoded.borrow().held(), 0);
 }
 
 /// Spec: a join counts the cache of decoded terms as free, since its table has it let go. A cache
