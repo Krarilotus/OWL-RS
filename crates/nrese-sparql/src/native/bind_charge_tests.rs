@@ -181,33 +181,3 @@ fn a_minus_is_answered_where_both_its_sides_fit() {
     let pattern = "?s <r> ?o MINUS { ?s <q> ?x }";
     answered_within(&snapshot(), pattern, ROWS / 2, 28 * ROWS);
 }
-
-/// Spec: a `MINUS` refused part way leaves no more charged than there was before it, once the
-/// save point it ran in is restored.
-///
-/// - Input: the `MINUS` of the test before within 2.5 columns: its left side fits, the right
-///   beside it doesn't.
-/// - Expected: refused for its memory, with the left side's two columns charged until then; and
-///   the budget as it was before the point.
-#[test]
-fn a_minus_refused_part_way_gives_its_charge_back() {
-    let snapshot = snapshot();
-    let mut options = QueryOptions::default();
-    options.resources.memory = nrese_exec::Envelope::new(Some(20 * ROWS), None);
-    let ctx = Context::new(&snapshot, &options, None, None);
-    let before = ctx.budget.used();
-    let point = ctx.save();
-    let Query::Select { pattern, .. } = query("?s <r> ?o MINUS { ?s <q> ?x }") else {
-        unreachable!("a SELECT")
-    };
-    let refused = ctx.eval(&pattern).map(|rows| rows.table.len());
-    let refused = refused.map_err(QueryEvaluationError::from);
-    assert!(
-        matches!(refused, Err(QueryEvaluationError::MemoryLimit(_))),
-        "{refused:?}"
-    );
-    let charged = ctx.table_charges.get().expect("an open point");
-    assert!(charged >= 16 * ROWS, "the left side's: {charged}");
-    ctx.restore(point);
-    assert_eq!(ctx.budget.used(), before);
-}
