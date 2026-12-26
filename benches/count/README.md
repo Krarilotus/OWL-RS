@@ -111,7 +111,8 @@ accepts everything they hold, the other rows' rises too. A row with a wider boun
   runs beside the five, with a second-level cache (`[code]` in `night.toml`). A query can be slower at the same count because the
   processor waits for code. They don't change what the row says. It is **to be timed** where it mispredicts 5 % more branches, and
   more by 200 or by 3 for each 1,000 instructions of the release, whichever is less: the first line names it. All three
-  numbers are provisional.
+  numbers are provisional. **A row without the mark isn't cleared:** a query can be slower with no more instructions and no more
+  mispredicted branches, so only a time clears it.
 - **The planted loss:** one row's query runs 2 % more often on the head than the row says. If the report
   doesn't find that, beyond what the same query's own row shows, no row counts.
 - **The route:** where a side's plan lacks an operator the row names, the row says so beside its figure, which
