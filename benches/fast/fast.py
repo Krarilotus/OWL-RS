@@ -2939,12 +2939,17 @@ def write_compact(full: Path, target: Path) -> Path:
     private = hosts.private_run(report.get("machine") or {})
     home = Path.home()
     where = f"~/{full.relative_to(home).as_posix()}" if full.is_relative_to(home) else full.as_posix()
-    keep = {k: v for k, v in report.items() if k != "records"}
+    keep = unnamed({k: v for k, v in report.items() if k != "records"})
     keep["full_report"] = {"path": where, "host": (report.get("machine") or {}).get("host"), "bytes": len(data),
                            "sha256": hashlib.sha256(data).hexdigest()}
     keep["records"] = [compact_record(r) for r in report["records"]]
     hosts.evidence_path(target, private, ROOT).write_text(json.dumps(keep, indent=1), encoding="utf-8")
     return hosts.evidence_path(target, private, ROOT)
+
+
+def unnamed(kept: dict) -> dict:
+    """`kept` without the names its watch gives of what else ran: other people's work, never the repository's."""
+    return {**kept, "watch": {k: v for k, v in kept["watch"].items() if k != "disturbers"}} if kept.get("watch") else kept
 
 
 def compact_record(r: dict) -> dict:
@@ -2954,7 +2959,7 @@ def compact_record(r: dict) -> dict:
         if len(json.dumps(got)) > 160:
             got = f"<{type(got).__name__} of {len(got) if hasattr(got, '__len__') else '?'}>"
         return {**c, "got": got}
-    out = {k: v for k, v in r.items() if k not in ("result", "samples", "checks", "routes")}
+    out = unnamed({k: v for k, v in r.items() if k not in ("result", "samples", "checks", "routes")})
     out["checks"] = [short(c) for c in r.get("checks", [])]
     out["routes"] = [short(c) for c in r.get("routes", [])]
     out["samples"] = {k: thin(sorted(v for v in vs if v is not None), KEPT_POINTS)

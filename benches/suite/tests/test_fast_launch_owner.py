@@ -102,6 +102,16 @@ class FastLaunchOwner(unittest.TestCase):
         self.assertEqual([(line["what"], line["verdict"], line["disturbers"]) for line in lines],
                          [(what, "disturbed", {"postgres in database": 60}) for what in ("one", "two")])
 
+    def test_who_disturbed_a_run_stays_out_of_the_record_for_the_repository(self):
+        # The names are other people's processes and containers.
+        seen = {"verdict": "disturbed", "watcher": 2, "samples": 9, "unowned_share": 0.5}
+        watch = {**seen, "disturbers": {"postgres in database": 60}}
+        with tempfile.TemporaryDirectory() as tmp:
+            full = Path(tmp) / "full.json"
+            full.write_text(json.dumps({"machine": {}, "watch": watch, "records": [{"case": "c", "watch": watch}]}), encoding="utf-8")
+            kept = json.loads(fast.write_compact(full, Path(tmp) / "compact.json").read_text(encoding="utf-8"))
+        self.assertEqual([kept["watch"], kept["records"][0]["watch"]], [seen, seen])
+
     def test_a_container_asking_another_memory_is_refused_before_it_starts(self):
         # The watcher would stop the whole step at it; refused here, nothing runs.
         with self.assertRaises(ValueError):
