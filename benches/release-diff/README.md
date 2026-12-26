@@ -64,9 +64,9 @@ another question, so a row lost behind `SERVICE` is there to find whatever the r
 ## What it can't see
 
 The library's own entailment questions, a `/classification` stopped early, `/explain` beyond the hierarchy stores, speed, logs, SHACL,
-access rules, updates, stores on disk and upgrades. The W3C SPARQL cases aren't asked: they have their own suite. Nine W3C
-ontologies are left out by name in [cases.py](cases.py), because the last release's server ended or stayed silent on them. A fault
-both releases have doesn't show. Some stores ask little: 131 of the 457 W3C ontologies have no name to ask about, only every
+access rules, updates, stores on disk and upgrades. The W3C SPARQL cases aren't asked: they have their own suite. Ten W3C
+ontologies are left out by name in [cases.py](cases.py): the last release's server ended or stayed silent on nine of them, and one
+passes the run's memory cap of 3 GiB a server. A fault both releases have doesn't show. Some stores ask little: 131 of the 456 W3C ontologies have no name to ask about, only every
 statement and their state, and under `owl2-dl` both releases refuse 110 of them and 43 of the random ones.
 
 ## What the design rests on

@@ -100,8 +100,9 @@ def grid():
 
 # ---- The W3C OWL 2 test cases' ontologies, as published.
 MOST_NAMES = 12
-# Minutes each, and v1.5.0's server ends or stays silent: no answer to compare with.
-NO_ANSWER = {f"WebOnt-description-logic-{n}" for n in (203, 204, 206, 208, 209, 661, 662, 663, 664)}
+# Minutes each, and v1.5.0's server ends or stays silent: no answer to compare with. 906 passes the memory cap that ask.py
+# sets, on both releases, and its server then ends on this store or a later one.
+NO_ANSWER = {f"WebOnt-description-logic-{n}" for n in (203, 204, 206, 208, 209, 661, 662, 663, 664, 906)}
 
 
 def names(text):
