@@ -787,7 +787,8 @@ class Planner(unittest.TestCase):
             with self.subTest(absent=absent, failing=bool(kw.get("failing"))):
                 declared = self.plan(reference=reference, **kw)
                 with patch.dict(fast.os.environ, {"GATE_PAIRED": json.dumps(declared)}):
-                    self.assertEqual(("dl-datatypes", "base") in fast.absent_sides(rg.cases_registry.load()), absent)
+                    sides = [{"name": "base", "revision": reference}, {"name": "cand", "revision": "c" * 40}]
+                    self.assertEqual(("dl-datatypes", "base") in fast.absent_sides(rg.cases_registry.load(), sides), absent)
                 try:
                     planned = bool(self.job(declared))
                 except paired.Refused:

@@ -15,6 +15,10 @@
 # `approved` date, a `reason`, his words (`quote`, verbatim) and where he said them (`source`). An entry
 # without them makes the file an error, and the verdict NOT PASSED.
 #
+# `base` and `main` (in `against` and `side`) mean the two builds the entries below were written for (ENTRY_BUILDS,
+# benches/suite/suitekit/cases.py), whatever a later gate calls so. A new entry names a release: against = "v1.5.0".
+# Without `against` an entry speaks of both old builds and of no release.
+#
 # A trade-off covers a loss when its case and dimension match (and its baseline, if `against` names
 # one), and in every round that showed the loss the worse end of its interval is at most `max_ratio`
 # and the paying win shows as `better` against the same baseline in the same report. A round that
@@ -24,7 +28,7 @@
 # [[tradeoff]]
 # case = "lab-olympics"
 # dimension = "memory/lifetime"
-# against = "main"                      # optional: base or main; omitted, either
+# against = "v1.5.1"                    # the release (or base, main: above)
 # max_ratio = 1.10                      # the loss's interval may reach at most this ratio
 # approved = "2026-10-20"
 # by = "the maintainer"
@@ -52,8 +56,8 @@
 #
 # [[absence]]
 # cases = ["commits-plain", "commits-readers"]   # or: pattern = "support-*" (one of the two)
-# side = "main"
-# reason = "main's measurement build has no commits mode"
+# side = "v1.5.0"
+# reason = "v1.5.0's measurement build has no such mode"
 # port = "<the package planned to compare them>"
 # approved = "2026-11-11"
 # by = "the maintainer"
@@ -68,7 +72,7 @@
 # [[emerged]]
 # case = "el-classify"
 # dimension = "time/prepare"
-# against = "base"                      # optional: base or main; omitted, either
+# against = "v1.5.1"                    # the release (or base, main: above)
 # max = 2.0                             # ms
 # approved = "2026-11-14"
 # by = "the maintainer"
