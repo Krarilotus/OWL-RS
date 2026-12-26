@@ -201,9 +201,10 @@ fn undone_attempts_leave_no_charge_and_one_fresh_start() {
 
 /// Spec: a join may make the rows that have room without the cache of decoded terms, whatever it
 /// holds. They are charged once they are made, so what the cache keeps meanwhile is past the limit:
-/// no more than a sixteenth of the free room, else it lets go before.
+/// no more than a sixteenth of the free room, else it lets go before. A join whose rows all fit
+/// beside the cache, and so can't pass the limit, leaves a larger one alone too.
 #[test]
-fn a_join_counts_a_small_cache_as_free_and_lets_a_large_one_go() {
+fn a_join_lets_a_large_cache_go_only_where_its_rows_may_not_fit_beside_it() {
     let snapshot = snapshot();
     let options = within(1 << 20);
     let ctx = Context::new(&snapshot, &options, None, None);
@@ -211,11 +212,16 @@ fn a_join_counts_a_small_cache_as_free_and_lets_a_large_one_go() {
     decode(&ctx, 50);
     let kept = ctx.budget.used() - before;
     assert!(kept > 0);
-    for (free, left) in [(17 * kept, kept), (15 * kept, 0)] {
+    // Two columns of eight bytes, twice.
+    let fits = 15 * kept / 32;
+    for (free, most, left) in [
+        (17 * kept, usize::MAX, kept),
+        (15 * kept, fits, kept),
+        (15 * kept, fits + 1, 0),
+    ] {
         let mut others = Reservation::new(&*ctx.budget);
         others.charge(ctx.budget.remaining() - free).unwrap();
-        // Two columns of eight bytes, twice.
-        assert_eq!(ctx.max_rows(2), (free + kept) / 32);
+        assert_eq!(ctx.max_rows(2, most), (free + kept) / 32);
         assert_eq!(ctx.budget.used() - before - others.bytes(), left);
     }
 }
@@ -238,7 +244,7 @@ fn a_cache_in_use_is_neither_counted_nor_let_go() {
         ordered: false,
     };
     let in_use = ctx.decoded.borrow();
-    let rows = ctx.max_rows(3);
+    let rows = ctx.max_rows(3, usize::MAX);
     let Err(error) = ctx.produced(table()) else {
         panic!("no room beside the cache")
     };
@@ -248,7 +254,10 @@ fn a_cache_in_use_is_neither_counted_nor_let_go() {
     assert_eq!(refused.requested, 50_000);
     assert!(options.resources.memory.refused());
     drop(in_use);
-    assert!(ctx.max_rows(3) > rows, "counted once it is free");
+    assert!(
+        ctx.max_rows(3, usize::MAX) > rows,
+        "counted once it is free"
+    );
     assert!(ctx.produced(table()).is_ok(), "room without it");
 }
 

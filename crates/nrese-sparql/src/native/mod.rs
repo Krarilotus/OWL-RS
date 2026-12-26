@@ -2213,17 +2213,20 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    /// The most rows a table `width` columns wide may grow to within the remaining budget.
+    /// The most rows a table `width` columns wide may grow to within the remaining budget, for an
+    /// operator that makes at most `most` (`usize::MAX` where it doesn't know).
     /// Half of what the bytes would hold: a table that grows reallocates, and a join's
     /// parallel parts are copied into one table, so for a moment the rows exist twice.
     ///
     /// The cache of decoded terms counts as free: it lets go for the table's charge. That comes
     /// once the rows are made, so till then they may pass the limit by what the cache holds: more
-    /// than a sixteenth of the free room, and it lets go here already.
-    fn max_rows(&self, width: usize) -> usize {
+    /// than a sixteenth of the free room, and it lets go here already, unless `most` rows fit
+    /// beside it.
+    fn max_rows(&self, width: usize, most: usize) -> usize {
+        let row = width.max(1) * 8 * 2;
         let kept = self.kept_for_speed();
         let room = self.budget.room().and_then(|room| {
-            if kept <= room / 16 {
+            if kept <= room / 16 || most <= room / row {
                 return Ok(room.saturating_add(kept));
             }
             self.let_cache_go();
@@ -2233,7 +2236,7 @@ impl<'a> Context<'a> {
             self.room_unread.set(true);
             return 0;
         };
-        room / (width.max(1) * 8 * 2)
+        room / row
     }
 
     /// Has the cache of decoded terms let go of everything, unless it is in use just now.
@@ -2259,11 +2262,13 @@ impl<'a> Context<'a> {
     }
 
     /// The error for an operator that would outgrow the budget.
-    /// The row limit of a join: what the budget leaves for a table `width` columns wide,
-    /// and the query's cancellation flag, which stops the join at its next row check.
-    fn row_limit(&self, width: usize) -> nrese_exec::RowLimit {
+    /// The row limit of a join of `left` and `right` rows: what the budget leaves for a table
+    /// `width` columns wide, and the query's cancellation flag, which stops the join at its next
+    /// row check.
+    fn row_limit(&self, width: usize, left: usize, right: usize) -> nrese_exec::RowLimit {
         nrese_exec::RowLimit {
-            max_rows: self.max_rows(width),
+            // A left row without a partner is one row of an outer join's.
+            max_rows: self.max_rows(width, left.saturating_mul(right.max(1))),
             stop: self.cancellation.as_ref().map(CancellationToken::flag),
         }
     }
@@ -4072,7 +4077,7 @@ impl<'a> Context<'a> {
                 } else if probe {
                     match list {
                         Some(list) => self.member_join(result, &scans[next], &shared[0], list)?,
-                        None => self.probe_join(result, &scans[next], &shared)?,
+                        None => self.probe_join(result, &scans[next], counts[next], &shared)?,
                     }
                 } else {
                     let scanned = match (ranged[next], list) {
@@ -4437,7 +4442,7 @@ impl<'a> Context<'a> {
             result = if let Some((link, rows)) = through {
                 self.triple_join(result, &scans[next], counts[next], &link, rows)?
             } else if probe {
-                self.probe_join(result, &scans[next], &shared)?
+                self.probe_join(result, &scans[next], counts[next], &shared)?
             } else {
                 let scanned = self.scan(&scans[next], shared.first())?;
                 self.join(result, scanned)?
@@ -5210,7 +5215,7 @@ impl<'a> Context<'a> {
             self.model,
             patterns,
             width,
-            self.max_rows(width),
+            self.max_rows(width, usize::MAX),
         );
         let token = self.cancellation.clone();
         let cancelled = move || token.as_ref().is_some_and(CancellationToken::is_cancelled);
@@ -5888,11 +5893,13 @@ impl<'a> Context<'a> {
             .unwrap_or_else(|| (rows as u64).saturating_mul(PROBE_FACTOR) < count)
     }
 
-    /// Joins `result` with `scan` by probing the index once per distinct key of `result`.
+    /// Joins `result` with `scan`, a pattern of about `count` statements, by probing the index
+    /// once per distinct key of `result`.
     fn probe_join(
         &self,
         mut result: Solutions,
         scan: &ScanPattern,
+        count: u64,
         shared: &[Variable],
     ) -> NativeResult<Solutions> {
         let mut shared = shared.to_vec();
@@ -5943,6 +5950,7 @@ impl<'a> Context<'a> {
             .iter()
             .map(|v| (0..4).filter(|&i| scan.slots[i].is_var(v)).collect())
             .collect();
+        let most = (result.table.len() as u64).saturating_mul(count);
         let probe = Probe {
             snapshot: &self.snapshot,
             model: self.model,
@@ -5953,7 +5961,7 @@ impl<'a> Context<'a> {
             positions: &positions,
             graphs: self.merge_set.as_ref().filter(|_| scan.merged()),
             width: vars.len(),
-            max_rows: self.max_rows(vars.len()),
+            max_rows: self.max_rows(vars.len(), usize::try_from(most).unwrap_or(usize::MAX)),
             seeks: std::sync::Mutex::default(),
         };
         let token = self.cancellation.clone();
@@ -6072,7 +6080,7 @@ impl<'a> Context<'a> {
         let (lk, rk) = shared_columns(left, right);
         let vars = joined_vars(left, right, &rk);
         let _hash_table = self.charge_hash_table(left.table.len().min(right.table.len()))?;
-        let mut limit = self.row_limit(vars.len());
+        let mut limit = self.row_limit(vars.len(), left.table.len(), right.table.len());
         limit.max_rows = limit.max_rows.min(most);
         let table = if has_undef(&left.table, &lk) || has_undef(&right.table, &rk) {
             if left.ordered {
@@ -6114,7 +6122,7 @@ impl<'a> Context<'a> {
         let unbound_keys = has_undef(&left.table, &lk) || has_undef(&right.table, &rk);
         let vars = joined_vars(&left, &right, &rk);
         let hash_table = self.charge_hash_table(right.table.len())?;
-        let max_rows = self.row_limit(vars.len());
+        let max_rows = self.row_limit(vars.len(), left.table.len(), right.table.len());
         let accept = |row: &[u64]| {
             let binding = |v: &Variable| {
                 let column = vars.iter().position(|x| x == v)?;

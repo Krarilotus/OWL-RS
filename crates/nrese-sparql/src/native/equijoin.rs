@@ -106,7 +106,7 @@ impl Context<'_> {
         let shared = [b.clone()];
         let probe = self.index_join(left.table.len(), count);
         let joined = if probe {
-            self.probe_join(left, scan, &shared)?
+            self.probe_join(left, scan, count, &shared)?
         } else {
             let scanned = self.scan(scan, Some(b))?;
             self.join(left, scanned)?

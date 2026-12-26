@@ -262,7 +262,7 @@ impl Context<'_> {
             .collect();
         let probe = self.index_join(left.table.len(), count);
         if probe {
-            self.probe_join(left, scan, &shared)
+            self.probe_join(left, scan, count, &shared)
         } else {
             let scanned = self.scan(scan, shared.first())?;
             self.join(left, scanned)

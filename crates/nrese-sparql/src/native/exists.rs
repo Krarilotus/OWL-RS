@@ -885,7 +885,7 @@ impl Context<'_> {
         })?;
         let (lk, rk) = shared_columns(&numbered, &right);
         let vars = super::joined_vars(&numbered, &right, &rk);
-        let max_rows = self.row_limit(vars.len());
+        let max_rows = self.row_limit(vars.len(), rows, right.table.len());
         let pairs = outer_join_with_undef(
             &numbered.table,
             &right.table,
