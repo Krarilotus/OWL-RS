@@ -487,3 +487,10 @@ data: :a :p :b . :a :p :c .
 query: SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d) WHERE { [] :p [] }
 oracle: SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?k) AS ?d) WHERE { ?x :p [] BIND(1 AS ?k) }
 hand: 1 2
+
+name: COUNT(DISTINCT *) over a path whose inner node an axiom alone gives
+data: :a a :C .
+query: SELECT (COUNT(DISTINCT *) AS ?d) WHERE { ?x :p/^:p ?y }
+oracle: SELECT (COUNT(DISTINCT ?x) AS ?d) WHERE { ?x :p/^:p ?y }
+kept: ?x ?y
+hand: 1

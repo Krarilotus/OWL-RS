@@ -411,9 +411,14 @@ impl Rewriter<'_> {
                 for (_, aggregate) in aggregates {
                     match aggregate {
                         AggregateExpression::FunctionCall { expr, .. } => read.extend(used(expr)),
-                        // `COUNT(*)` counts solutions: it reads every variable of them.
-                        AggregateExpression::CountSolutions { .. } => {
-                            inner.on_in_scope_variable(|v| read.push(v.clone()));
+                        // `COUNT(*)` counts solutions: it reads every variable of them. With
+                        // DISTINCT it compares the query's own, not a path's inner node.
+                        AggregateExpression::CountSolutions { distinct } => {
+                            inner.on_in_scope_variable(|v| {
+                                if !(*distinct && internal::is_variable(v)) {
+                                    read.push(v.clone());
+                                }
+                            });
                         }
                     }
                 }

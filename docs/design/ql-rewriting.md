@@ -196,8 +196,10 @@ their multiplicities, plus **one row per answer that only the rewriting finds**:
 `P ∪ (DISTINCT π_V(rewriting) FILTER NOT EXISTS P)`, `V` its non-existential variables.
 So queries without witnesses keep their bags exactly, and no answer is counted twice.
 `COUNT(*)` reads every variable of the solutions it counts, so none of them is existential
-for it; `COUNT(?x)` reads only `?x`. The union of the bag form leaves out the branch that is
-`P` as written: its rows are `P`'s, all filtered out again. A group none of whose
+for it; `COUNT(DISTINCT *)` reads the query's own, not a path's inner node; `COUNT(?x)` reads only
+`?x`. A `COUNT(*)` in the same group keeps its reading for the others too. The union of the bag
+form leaves out the branch that is `P` as written: its rows are `P`'s, all filtered out again. A
+group none of whose
 aggregates depends on how often a row comes (`MIN`, `MAX`, `SAMPLE`, the `DISTINCT` ones,
 none) reads a set: the plain union.
 
