@@ -3558,7 +3558,7 @@ def paired_plan(declared: dict, catalog: list[dict]) -> dict:
         case = by_name.get(name)
         if case is None:
             raise paired.Refused(f"no case {name} in the harness's benches/cases/: it goes there first, reviewed")
-        if case.get("tool") == "endpoint-classify":
+        if case.get("tool", "").startswith("endpoint-"):
             raise paired.Refused(f"{name} times the server, which prints no settings and no precision")
         if str(case.get("queries", "")).startswith("@watdiv"):
             raise paired.Refused(f"{name} reads WatDiv's query sets, a second git input, and the fleet takes one: another control")
