@@ -389,12 +389,13 @@ def above_best(row: dict, tables: list[dict], lab: str, start: str) -> dict:
             and all(row[x] == then.get(x) for x in ("row", "definition", "answered")) and holds(then, row, table.get("start", "") == start)]
     if not same or row["says"] == "planted":
         return {}
-    lowest, _, table = min(same, key=lambda one: one[0])
+    lowest, apart, table = min(same, key=lambda one: one[0])
     bound = row["bound"] if row["bound"] > 0 else BOUND
     above, rose = row["ratio"] / lowest - 1, any(row["ratio"] / ratio - 1 - row["spread"] - spread > bound for ratio, spread, _ in same)
     # What a wider bound lets through, a reader has to see.
-    within = [f"{100 * above:+.2f} % above its best, within its own bound of {100 * bound:g} %"] if above > BOUND and bound > BOUND and not rose else []
-    return {"above": above, "rose": rose, "why": row["why"] + within,
+    why = f"within its own bound of {100 * bound:g} %" if above <= bound else f"beyond its own bound of {100 * bound:g} %, but equal runs lie {100 * (row['spread'] + apart):.2f} % apart"
+    let = [f"{100 * above:+.2f} % above its best, {why}"] if above > BOUND and bound > BOUND and not rose else []
+    return {"above": above, "rose": rose, "why": row["why"] + let,
             "best": table["pair"].partition(" to ")[2] + ("" if table["lab"] == lab else ", another perf lab")}
 
 
