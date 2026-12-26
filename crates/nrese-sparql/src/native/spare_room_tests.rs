@@ -1,6 +1,7 @@
 //! A table grows into more room than it needs where the query's memory limit allows it. Spec:
-//! once finished it gives that room back ([`fitted`]), so a query that one limit answers isn't
-//! refused under a higher one, on any number of threads.
+//! once finished it gives that room back, but for at most [`SPARE_KEPT`] and as far as the
+//! budget has room for one column twice ([`fitted`]). So the step after it isn't refused under a
+//! higher limit for that room, on any number of threads.
 
 use super::*;
 use nrese_engine::{Engine, EngineConfig};
