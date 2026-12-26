@@ -692,6 +692,27 @@ fn closures_run_by_components() {
     assert!(steps.iter().any(|s| s.operator == "closure"), "{steps:#?}");
 }
 
+/// `COUNT(*)` of a closure is its number of pairs, an end without a name included.
+/// `COUNT(DISTINCT *)` is that number only where the query names both ends: an unnamed one is
+/// no part of a solution (SPARQL 1.1 §18.5).
+#[test]
+fn a_closure_is_counted_from_its_size_where_its_pairs_are_the_solutions() {
+    let engine = engine();
+    for (count, pattern, from_size) in [
+        ("*", "?a e:knows+ ?b", true),
+        ("*", "?a e:knows+ []", true),
+        ("*", "[] e:knows* ?b", true),
+        ("DISTINCT *", "?a e:knows+ ?b", true),
+        ("DISTINCT *", "?a e:knows+ []", false),
+        ("DISTINCT *", "[] e:knows* ?b", false),
+    ] {
+        let text = format!("SELECT (COUNT({count}) AS ?n) WHERE {{ {pattern} }}");
+        let steps = steps(&engine, &text);
+        let sized = |s: &PlanStep| s.operator == "closure" && s.detail.starts_with("COUNT of");
+        assert_eq!(steps.iter().any(sized), from_size, "{text}: {steps:#?}");
+    }
+}
+
 /// EXISTS as sets: the pattern evaluated once and semi- or anti-joined in place
 /// (DBpedia q13: 25 -> 3.1 ms).
 #[test]
