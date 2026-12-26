@@ -27,11 +27,11 @@ from suitekit.workloads import Plan  # noqa: E402
 READS = ("benches/",)
 
 
-def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, failing=None) -> tuple[dict, list[list[str]]]:
+def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, failing=None, then=()) -> tuple[dict, list[list[str]]]:
     """`fast.py compete` on CASE alone: its entry in compete.json, and the argv of every suite run it starts. Nothing
     runs: NRESE's own runs are `run_case`'s records, its containers `docker`'s answers, a suite run is `suite`'s (its
-    options) and leaves no rows; `failing`: a suite run ends with this code, having said this much. The entry's `exit`
-    is compete's own exit code."""
+    options) and leaves no rows; `failing`: a suite run ends with this code, having said this much; `then`: the cases
+    asked for after it. The entry's `exit` is compete's own exit code."""
     done = subprocess.CompletedProcess([], 0, "", "")
     suites = []
 
@@ -48,12 +48,12 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, fail
                 suite(options)
         return subprocess.CompletedProcess(command, failing[0], "", "") if failing else done
 
-    args = SimpleNamespace(cases=case["name"], areas=None, systems=None, runs=runs, licensed=False,
+    args = SimpleNamespace(cases=",".join(c["name"] for c in (case, *then)), areas=None, systems=None, runs=runs, licensed=False,
                            counts_only=False)
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as patched:
         root = Path(tmp).resolve()
         for target, name, value in (
-                (fast, "load_cases", lambda: [case]), (fast, "ensure_data", lambda spec: {}),
+                (fast, "load_cases", lambda: [case, *then]), (fast, "ensure_data", lambda spec: {}),
                 (fast.manifest, "git", lambda root: {}),
                 (fast, "pin_images", lambda tags: None), (fast, "pinned", lambda tag: tag),
                 (fast, "quiet_slot", lambda what: contextlib.nullcontext({})), (fast, "SCRATCH", root / "scratch"),
@@ -459,6 +459,17 @@ class Repeats(unittest.TestCase):
                 case = {**DL, "systems": ["hermit:dl"], **({"timeout_s": own} if own else {})}
                 found = competed(case, 1, sides.run_case, sides.docker)[0]["comparisons"]["dl"]
                 self.assertEqual((found.get("limit_s"), sides.cases[0].get("timeout_s"), sides.limits), (limit, limit, [limit]))
+
+    def test_a_case_whose_known_answers_are_too_old_is_booked_as_failed_and_the_next_one_runs(self):
+        sides = Sides([("ok", 2.0, "consistent")], hermit=[("consistent", 30), ("consistent", 30)])
+        old, following = ({**DL, "name": name, "systems": ["hermit:dl"], "check": {"answer": "expect.answer"}} for name in ("old", "following"))
+        refuse = fast.run_case  # its data's known answers, which competed() leaves empty, lack the one asked for
+        found = competed(old, 1, lambda case, *given: (refuse if case["name"] == "old" else sides.run_case)(case, *given),
+                         sides.docker, then=[following])[0]
+        dl = found["comparisons"]["dl"]
+        self.assertEqual((dl["nrese_status"], dl["nrese_ms"], "ratio" in dl["results"]["hermit"], found["exit"]), ("failed", None, False, 1))
+        self.assertRegex(dl["nrese_runs"][0]["detail"], "missing input: .*expect.json.* answer")
+        self.assertEqual(sides.order, ["hermit", "nrese", "hermit"])
 
     def test_nemo_and_nrese_reason_once_in_every_repetition(self):
         sides = Sides([("ok", ms, "42") for ms in (3.0, 1.0, 2.0)], nemo=[(30, 42), (10, 42), (20, 42)])
