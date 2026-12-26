@@ -15,8 +15,8 @@ Another release, such as one whose commits aren't on this line, is the second ar
 | End | Means |
 |---|---|
 | 0 | alike, or every difference is listed |
-| 1 | a difference without an entry, or an entry whose difference is gone |
-| 75 | no verdict: a build or a server failed, other questions were asked than `known.toml` says, too few had rows, the last release disagreed with itself too often, or a control wasn't found |
+| 1 | a difference without an entry, or an entry or a control whose difference is gone; this comes before 75 |
+| 75 | no verdict: a build or the last release's server failed, other questions were asked than `known.toml` says, too few had rows, the last release disagreed with itself too often, or the planted loss wasn't found |
 
 ## What is asked
 
@@ -28,36 +28,44 @@ Another release, such as one whose commits aren't on this line, is the second ar
 | `MODE/w3c` | the W3C OWL 2 test cases' ontologies, as published, without their imports | the same | every statement, and up to 12 names of each as a class and as a property |
 | `MODE/random` | 300 random ontologies, by the generator and sizes of the DL oracle check | the same | two to four random patterns each |
 
-The candidate's checkout makes the cases, once for both sides. Whether a server takes the data is a question like the others.
+The checkout that starts the job makes the cases, once for both sides. Whether a server takes the data is a question like the others.
 
 ## What counts as a difference
 
-- **Each release runs twice, side by side.** A question the *last release* answers in two ways is left out and counted; above
-  the limit in `known.toml` there is no verdict. A candidate that answers in two ways differs.
-- **LESS:** fewer rows, a weaker word (`complete`, `sound-only`, `unsound`), a refusal or an ended server where there was an
-  answer, an explanation that names more statements. **MORE** is the reverse, **OTHER** neither, such as as many but other
-  rows. All three need an entry.
+- **Each release runs twice, side by side.** Where the *last release* answers in two ways and the candidate says one of the two,
+  the question is left out and counted; above the limit in `known.toml` there is no verdict. A candidate that says anything
+  else, or answers in two ways itself, differs.
+- **LESS:** fewer rows, a weaker word (`complete`, `sound-only`, `unsound`), a refusal, an unreadable answer or an ended server
+  where there was an answer, fewer explanations or one that names more statements. **MORE** is the reverse, **OTHER** neither, such
+  as as many but other rows. All three need an entry.
+- **A server that ends right after an answer has ended on it,** or on the next question if it takes a moment. A candidate that
+  can't start, or ended 20 times, isn't started
+  again: every later question of these settings says "the server ended".
 - **Not compared:** the texts of errors and reasons, the order of rows where the query doesn't fix it, which statements an
-  explanation of the same size names, and which blank node stands in a cell.
+  explanation of the same size names, and a blank node beyond its own row. Questions neither release answered in time are counted.
 
 ## The list
 
-An entry in [known.toml](known.toml) has the sentence a user reads, a ground and its cases. The ground is a W3C address or words
-that stand in the *last release's* docs, looked up there: a change can't bring its own ground along. A case is a question with
-this tree's exact new answer, so a second change to it shows again. Many alike may stand as one group, with their number and a
-checksum over every question and new answer, but only where the rows are the same and one word took another's place. An entry no
-question shows any more fails. After a release the entries go, and `[input]` and the controls are brought up to date.
+An entry in [known.toml](known.toml) has the sentence a user reads, a ground and its cases. The ground is a page of the W3C's or a
+passage of the *last release's* docs, looked up there: a change can't bring its own ground along. A case is a question with this
+tree's exact new answer, so a second change to it shows again. An entry no question shows any more fails. After a release the
+entries go, and `[input]` and the controls are brought up to date.
 
-The controls are known differences the run has to find, each against the releases that show it; against any other release
-the same question counts like the rest. One is planted: the candidate
-is asked another question, so a row lost behind `SERVICE` is there to find whatever the release.
+Many alike may stand as one group, with their number and a checksum over every question and new answer: one word of completeness
+or consistency for another over the same rows (never `consistent` for `inconsistent`), or the same number of new rows under the
+same words, with none gone. A lost row, a refusal, an ended server and a lost or larger explanation are listed one by one.
+
+The controls are known differences with the candidate's exact answer, each against the releases that show it; one that is gone
+fails like an entry. Against any other release the same question counts like the rest. One is planted: the candidate is asked
+another question, so a row lost behind `SERVICE` is there to find whatever the release. Without it there is no verdict.
 
 ## What it can't see
 
 The library's own entailment questions, a `/classification` stopped early, `/explain` beyond the hierarchy stores, speed, logs, SHACL,
 access rules, updates, stores on disk and upgrades. The W3C SPARQL cases aren't asked: they have their own suite. Nine W3C
 ontologies are left out by name in [cases.py](cases.py), because the last release's server ended or stayed silent on them. A fault
-both releases have doesn't show.
+both releases have doesn't show. Some stores ask little: 131 of the 457 W3C ontologies have no name to ask about, only every
+statement and their state, and under `owl2-dl` both releases refuse 110 of them and 43 of the random ones.
 
 ## What the design rests on
 

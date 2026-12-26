@@ -1,5 +1,5 @@
-"""The comparison with the last release (benches/release-diff): what counts as a difference, which way it goes, and what
-the list of known ones may cover. Spec: benches/release-diff/README.md.
+"""The comparison with the last release (benches/release-diff): what is asked, what of an answer is written down, what counts
+as a difference and which way it goes, and what the list of known ones may cover. Spec: benches/release-diff/README.md.
 
     python benches/suite/tests/isolation.py test_release_diff
 """
@@ -12,33 +12,129 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-READS = ("benches/release-diff/", "crates/nrese-owl/src/vocab.rs", "crates/rdf/nrese-rdf/src/vocab.rs")
+READS = ("benches/release-diff/", "crates/nrese-owl/src/vocab.rs", "crates/rdf/nrese-rdf/src/vocab.rs", "scripts/verify/verifykit/",
+         "benches/suite/suitekit/")
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "benches/release-diff"))
+import ask  # noqa: E402
 import cases  # noqa: E402
 import verdict  # noqa: E402
 
-TWO = {"word": "complete", "rows": [["<a>"], ["<b>"]]}
-DOCS = {"docs/limits.md": "Such a read\nis sound-only."}
+DOCS = {"docs/limits.md": "Such a read\nis sound-only, never complete."}
 HERE = "owl2-dl/grid"
+
 
 def said(word, *rows, **size):
     return {"word": word, "rows": [[r] for r in rows], **size}
+
+
+TWO, ONE, NO, END = said("complete", "<a>", "<b>"), said("complete", "<a>"), said("refused 400 bad-request"), said("the server ended")
 
 
 def judged(old, *new, again=None, ordered=False):
     return verdict.judge({"id": "owl2-dl/grid/x#q", "ordered": ordered, "answers": [old, again or old, new[0], new[-1]]})
 
 
+class Asking(unittest.TestCase):
+    def test_every_source_asks_with_its_settings(self):
+        seen = set()
+        with tempfile.TemporaryDirectory() as out:
+            Path(out, "dump/t/d0").mkdir(parents=True)
+            for name, text in {
+                    "dump/t/d0/data.nq": "<a:a> <a:p> <a:b> .\n", "dump/t/d0/q0.rq": "ASK {}", "ontologies": "# 1\n<e:#C0> <e:#p0> <e:#a0> .\n" * 300,
+                    "all": f'<r xmlns:t="{cases.TEST[1:-1]}"><t:x><t:identifier>w</t:identifier><t:rdfXmlPremiseOntology>x</t:rdfXmlPremiseOntology></t:x></r>'}.items():
+                Path(out, name).write_text(text)
+            cases.main(*(Path(out, name) for name in ("dump", "all", "ontologies", "")))
+            for case in map(json.loads, Path(out, "cases.jsonl").read_text(encoding="utf-8").splitlines()):
+                mode = case["id"].split("/")[0]
+                self.assertTrue(case["asks"], case["id"])
+                self.assertEqual(case["settings"], {"reasoning": mode if mode in cases.STORES else "disabled", "graph": "union" if mode == "union" else "default"})
+                seen.add(verdict.source(case["id"]))
+        known = verdict.tomllib.loads((ROOT / "benches/release-diff/known.toml").read_text(encoding="utf-8"))
+        self.assertEqual(seen, {*known["input"], verdict.CONTROLS})
+
+    def test_the_grid_holds_every_datatype_the_product_names(self):
+        owl, rdf = (Path(ROOT, read).read_text(encoding="utf-8") for read in READS[1:3])
+        named = {f"{ns.lower()}:{n}" for ns, some in re.findall(r"^    (OWL|XSD|RDFS?) => ([^;]+);", owl, re.M) for n in re.findall(r'"(\w+)"', some)}
+        named |= {f"xsd:{n}" for n in re.findall(r'"(\w+)"', re.search(r"\{\} datatypes \{(.*?)\}", rdf, re.S)[1])}
+        self.assertGreater(len(named), 40)
+        self.assertLessEqual(named, set(cases.TYPES))
+
+
+class Stand(ask.Server):
+    """A server without a process: `says` has the answer to a question, by a part of its text; after one of `ends` it has ended."""
+
+    def __init__(self, arm, says, ends=()):
+        self.says, self.ends = says, ends
+        super().__init__(arm, "nrese-server", Path("."), {"reasoning": "owl2-dl", "graph": "union"})
+
+    def start(self):
+        self.attempts.append({})
+        self.code = None
+
+    def exited(self):
+        return self.code
+
+    def send(self, method, path, body="", headers={}):
+        if self.code is not None:
+            return ask.ENDED, {}, b""
+        part = next((p for p in self.says if p in path + body), None)
+        self.code = 134 if part in self.ends else None
+        status, answer = self.says.get(part, (201, {}))
+        return status, {"NRESE-Completeness": "sound-only; regime=x"}, answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+
+
+class Answers(unittest.TestCase):
+    def told(self, says, *asks, arm="candidate", ends=()):
+        server = Stand(arm, says, ends)
+        told = server.tell({"settings": {"reasoning": "owl2-dl"}, "data": [["default", "text/turtle", "data"]], "asks": [{"id": str(i), **a} for i, a in enumerate(asks)]})
+        return server, [(a["word"], a["rows"], *([a["size"]] if "size" in a else [])) for a in told.values()][1:]
+
+    def test_what_of_an_answer_is_written_down(self):
+        x, y = {"type": "bnode", "value": "x"}, {"type": "bnode", "value": "y"}
+        table = {"head": {"vars": ["b", "a"]}, "results": {"bindings": [{"a": x, "b": y}, {"a": y, "b": y}, {"a": {"type": "uri", "value": "e:a"}}]}}
+        tree = {"subsumptions": [["A", "B"]], "unsatisfiable": ["C"], "equivalent_to_thing": ["D"], "types": {"a": ["A"]}}
+        step = {"origin": "asserted"}
+        for get, says, want in [
+                (None, (200, table), ("sound-only", [["_:0", "_:1"], ["_:0", "_:0"], ["<e:a>", None]])), (None, (200, {"boolean": True}), ("sound-only", [["yes"]])),
+                (None, (400, {"type": "https://e/problems/bad-request"}), ("refused 400 bad-request", [])), (None, (200, b"{"), ("unreadable", [])),
+                ("tree", (200, tree), ("sound-only", [["A", "subClassOf", "B"], ["C", "unsatisfiable"], ["D", "equivalent_to_thing"], ["a", "a", "A"]])),
+                ("explain", (200, {"justifications": [[step, {"s": 1}], [step]]}), ("sound-only", [["an explanation"]] * 2, 1)),
+                ("explain", (200, {"steps": [step, {"origin": "a rule"}]}), ("sound-only", [["an explanation"]], 1)),
+                ("explain", (200, {"owl2_dl": {"axioms": [1, 2]}}), ("sound-only", [["an explanation"]], 2)),
+                ("explain", (200, {"because": [step]}), ("unreadable", [])), ("explain", (404, {}), ("does not hold", []))]:
+            with self.subTest(get=get, says=says):
+                self.assertEqual(self.told({"ASK": says, "/r1/tree": says, "/r1/explain": says}, {"get": get} if get else {"query": "ASK"})[1], [want])
+
+    def test_the_candidate_is_asked_the_planted_question_and_service_is_held_against_the_direct_answer(self):
+        says = {"SERVICE": (200, {"boolean": True}), "DIRECT": (200, {"boolean": False}), "ALIKE": (200, {"boolean": True})}
+        asks = {"query": "SERVICE", "direct": "ALIKE"}, {"query": "SERVICE", "direct": "DIRECT"}, {"query": "SERVICE", "planted": "DIRECT"}
+        for arm, last in (("candidate again", []), ("last again", [["yes"]])):
+            self.assertEqual(self.told(says, *asks, arm=arm)[1], [("as asked directly", [["yes"]]), ("not as asked directly", [["yes"]]), ("sound-only", last)])
+
+    def test_a_server_that_ends_after_an_answer_has_ended_on_it(self):
+        says, one, bad, end = {"GOOD": (200, {"boolean": True}), "BAD": (200, {"boolean": True}), "DELETE": (204, {})}, {"query": "GOOD"}, {"query": "BAD"}, ("the server ended", [])
+        server, told = self.told(says, one, bad, one, bad, ends=("BAD",))
+        self.assertEqual((told, len(server.attempts)), ([("sound-only", [["yes"]]), end, ("sound-only", [["yes"]]), end], 3))
+        self.assertEqual(self.told(says, *[bad] * 25, one, ends=("BAD",))[1], [end] * 26, "it isn't started for ever")
+        self.assertEqual(self.told({**says, "/r2/data": (400, {})}, bad, one, ends=("BAD",))[1], [end, ("refused 400", [])], "the data are taken again, or it says so")
+        with self.assertRaises(ask.server.LaunchError):
+            self.told(says, *[bad] * 25, arm="last", ends=("BAD",))
+        with mock.patch.object(Stand, "start", side_effect=ask.server.LaunchError("no")), mock.patch("builtins.print"):
+            self.assertEqual(len(Stand("candidate", {}).attempts), ask.MOST_STARTS, "no second try")
+
+
 class Judge(unittest.TestCase):
     def test_the_direction_is_what_a_user_loses_or_gains(self):
         for direction, old, new in [
-                ("LESS", TWO, said("complete", "<a>")), ("LESS", TWO, said("sound-only", "<a>", "<b>")), ("LESS", TWO, said("refused 400 bad-request")),
-                ("LESS", TWO, said("the server ended")), ("LESS", said("refused 400 bad-request"), said("the server ended")),
-                ("LESS", said("explained", size=4), said("explained", size=8)), ("LESS", said("does not hold"), said("refused 422 incomplete-answer")),
+                ("LESS", TWO, ONE), ("LESS", TWO, said("sound-only", "<a>", "<b>")), ("LESS", TWO, NO), ("LESS", TWO, END), ("LESS", NO, END), ("LESS", NO, said("no answer in time")),
+                ("LESS", said("sound-only"), said("unsound")), ("LESS", said("consistent"), said("unknown")), ("LESS", said("as asked directly"), said("not as asked directly")),
+                ("LESS", said("explained", size=4), said("explained", size=8)), ("LESS", said("unsound", "e", size=4), said("does not hold")),
+                ("LESS", said("does not hold"), said("refused 422 incomplete-answer")), ("LESS", NO, said("unreadable")),
                 ("LESS", TWO, said("sound-only", "<a>", "<b>", "<c>")), ("LESS", TWO, said("a word nobody knows", "<a>", "<b>")),
                 ("OTHER", TWO, said("complete", "<a>", "<c>")), ("OTHER", said("consistent"), said("inconsistent")),
-                ("MORE", TWO, said("complete", "<a>", "<b>", "<b>")), ("MORE", said("refused 400 bad-request"), TWO)]:
+                ("MORE", TWO, said("complete", "<a>", "<b>", "<b>")), ("MORE", NO, TWO),
+                ("MORE", said("does not hold"), said("unsound", "e", size=4))]:
             with self.subTest(old=old, new=new):
                 self.assertEqual(judged(old, new)["direction"], direction)
 
@@ -46,58 +142,58 @@ class Judge(unittest.TestCase):
         self.assertIsNone(judged(TWO, said("complete", "<b>", "<a>")))
         self.assertEqual(judged(TWO, said("complete", "<b>", "<a>"), ordered=True)["direction"], "OTHER")
 
-    def test_only_the_last_release_may_disagree_with_itself(self):
-        self.assertEqual(judged(TWO, TWO, again=said("complete", "<a>")), "unstable")
-        self.assertEqual(judged(TWO, TWO, said("complete", "<a>"))["direction"], "LESS")
+    def test_a_question_is_left_out_only_where_the_candidate_says_what_the_last_release_said(self):
+        self.assertEqual(judged(TWO, ONE, TWO, again=ONE), "unstable")
+        for new in ([NO], [END], [TWO, NO], [None]):
+            self.assertEqual(judged(TWO, *new, again=ONE)["direction"], "LESS", new)
+        self.assertEqual(verdict.judge({"id": "a/b/c#q", "ordered": False, "answers": [TWO, None, NO, NO]})["direction"], "LESS", "a store one server took")
+        self.assertEqual(judged(TWO, TWO, ONE)["direction"], "LESS", "the candidate disagrees with itself")
 
 
 class Entries(unittest.TestCase):
     def left(self, differences, **entry):
-        entry = {"says": "Reads are sound-only.", "ground": "docs/limits.md: read is sound-only.", **entry}
-        return tuple(map(len, verdict.unlisted(differences, [entry], {HERE}, lambda path: DOCS.get(path, ""))))
+        entry = {"says": "Reads are sound-only.", "ground": "docs/limits.md: read is sound-only, never complete.", **entry}
+        return tuple(map(len, verdict.unlisted(differences, [entry], {}, {HERE}, lambda path: DOCS.get(path, ""))))
 
     def test_an_entry_covers_its_case_with_this_answer_and_no_other(self):
-        found = judged(TWO, said("complete", "<a>"))
+        found = judged(TWO, ONE)
         listed = {found["id"]: found["new"]}
         self.assertEqual(self.left([found], cases=listed), (0, 0))
+        self.assertEqual(self.left([found], cases=listed, ground="https://www.w3.org/TR/sparql11-query/"), (0, 0))
         self.assertEqual(self.left([judged(TWO, said("complete", "<b>"))], cases=listed), (1, 1))
         self.assertEqual(self.left([], cases=listed), (0, 1), "a difference that is gone")
-        for lacks in ({"says": ""}, {"ground": "docs/limits.md: read is complete."}, {"ground": "docs/limits.md"}):
+        for lacks in ({"says": ""}, *({"ground": g} for g in ("docs/limits.md: read is sound-only, never unsound.", "docs/limits.md: read", "docs/limits.md", "https://www.w3.org/"))):
             self.assertEqual(self.left([found], cases=listed, **lacks), (1, 1), lacks)
 
-    def test_a_group_holds_the_same_rows_under_one_word_for_another(self):
-        weaker = judged(TWO, said("sound-only", "<a>", "<b>"))
-        group = {"input": HERE, "word": weaker["what"], "number": 1, "checksum": verdict.checksum([weaker])}
-        self.assertEqual(self.left([weaker], **group), (0, 0))
-        self.assertEqual(self.left([weaker, {**weaker, "id": "owl2-dl/grid/y#q"}], **group), (2, 1), "one more")
-        for lost in (said("sound-only", "<a>"), said("refused 400 bad-request"), said("the server ended")):
-            found = judged(TWO, lost)
-            self.assertEqual(self.left([found], **group | {"word": found["what"], "checksum": verdict.checksum([found])}), (1, 1), lost)
+    def test_a_group_holds_what_lost_no_row_and_changed_alike(self):
+        three = said("complete", "<a>", "<b>", "<c>")
+        for old, new, may in [
+                (TWO, said("sound-only", "<a>", "<b>"), True), (said("consistent"), said("unknown"), True), (TWO, three, True), (said("sound-only"), said("complete", "<a>"), True),
+                (TWO, said("sound-only", "<a>"), False), (TWO, NO, False), (TWO, END, False), (NO, TWO, False), (TWO, said("sound-only", "<a>", "<b>", "<c>"), False),
+                (said("consistent"), said("inconsistent"), False), (said("explained", size=4), said("does not hold"), False), (said("explained", size=4), said("explained", size=8), False),
+                (said("as asked directly"), said("not as asked directly"), False)]:
+            found = judged(old, new)
+            group = {"input": HERE, "word": found["what"], "number": 1, "checksum": verdict.checksum([found])}
+            with self.subTest(old=old, new=new):
+                self.assertEqual(self.left([found], **group), (0, 0) if may else (1, 1))
+                self.assertEqual(self.left([found, {**found, "id": "owl2-dl/grid/y#q"}], **group), (2, 1), "one more")
+        self.assertNotEqual(judged(TWO, three)["what"], judged(said("sound-only", "<a>"), said("sound-only", "<a>", "<b>"))["what"], "the same words")
 
 
-class Premises(unittest.TestCase):
-    def test_no_verdict_without_the_questions_the_rows_and_every_control(self):
-        asked = {"questions": 2, "checksum": "c"}
-        known = {"limit": {"unstable": 1}, "input": {HERE: {**asked, "with_rows": 1}},
-                 "control": {"c": {"wants": "LESS"}, "p": {"planted": "q", "wants": "LESS"}}}
-        good = {"known": known, "counts": {HERE: {"with rows": 1, "unstable": 1}}, "asked": {HERE: asked}, "controls": {"c": "LESS", "p": "LESS"}, "release": "1"}
-        self.assertEqual(verdict.premises(**good), [])
-        for broken in ({"counts": {HERE: {"with rows": 0, "unstable": 0}}}, {"counts": {HERE: {"with rows": 1, "unstable": 2}}},
-                       {"asked": {HERE: {"questions": 1, "checksum": "c"}}}, {"controls": {"c": "MORE", "p": "LESS"}}, {"known": known | {"control": {"p": known["control"]["p"]}}}):
-            self.assertEqual(len(verdict.premises(**good | broken)), 1, broken)
-
-    def test_a_run_ends_with_0_1_or_75(self):
-        known = {"limit": {"unstable": 0}, "input": {}, "control": {n: {"against": [v], "wants": "LESS"} for n, v in (("here", "1"), ("other", "2"))}}
-        for here, other, end in ((said("complete"), TWO, 0), (said("complete"), said("complete"), 1), (TWO, TWO, 75)):
-            with tempfile.TemporaryDirectory() as out, mock.patch("builtins.print"), mock.patch.object(verdict.tomllib, "loads", return_value=known):
-                records = [{"versions": ["1", "3"]}] + [{"id": f"plain/control/{n}#q", "ordered": False, "answers": [TWO, TWO, a, a]} for n, a in (("here", here), ("other", other))]
-                Path(out, "a.gz").write_bytes(gzip.compress("\n".join(map(json.dumps, records)).encode()))
-                Path(out, "asked").write_text('{"plain/control": {"questions": 2}}')
+class Ends(unittest.TestCase):
+    def test_a_run_ends_with_1_before_75_before_0(self):
+        lost, asked = verdict.show([ONE], False), {"questions": 2, "checksum": "c"}
+        known = {"limit": {"unstable": 1}, "input": {HERE: {**asked, "with_rows": 1}, "owl2-rl/grid": {**asked, "with_rows": 0}}, "control": {
+            "planted": {"planted": "q", "new": lost}, "here": {"against": ["1"], "new": lost}, "other": {"against": ["2"], "new": lost}}}
+        good, unstable = {"plain/control/planted": ONE, "plain/control/here": ONE, "plain/control/other": TWO, HERE + "/x": TWO}, {HERE + "/x": [TWO, ONE, TWO, TWO]}
+        for end, change, of_asked in [
+                (0, {}, {}), (0, unstable, {}), (75, {**unstable, HERE + "/y": [TWO, ONE, TWO, TWO]}, {}), (75, {"plain/control/planted": TWO}, {}),
+                (75, {HERE + "/x": [said("complete")] * 4}, {}), (75, {}, {HERE: {**asked, "questions": 1}}), (75, {}, {HERE: {**asked, "checksum": "d"}}), (75, {}, {"owl2-rl/grid": None}),
+                (1, {HERE + "/x": ONE}, {}), (1, {HERE + "/x": NO}, {"owl2-rl/grid": None}), (1, {"plain/control/here": TWO}, {}), (1, {"plain/control/here": END}, {}), (1, {"plain/control/planted": END}, {}),
+                (1, {"plain/control/other": ONE}, {}), (1, {HERE + "/x": [TWO, ONE, NO, NO]}, {}), (1, {HERE + "/x": [TWO, None, NO, NO]}, {}), (0, {HERE + "/y": [TWO, TWO, None, None]}, {})]:
+            records = [{"id": f"{n}#q", "ordered": False, "answers": a if isinstance(a, list) else [TWO, TWO, a, a]} for n, a in {**good, **change}.items()]
+            with self.subTest(change=change, asked=of_asked), tempfile.TemporaryDirectory() as out, mock.patch("builtins.print"), \
+                    mock.patch.object(verdict.tomllib, "loads", return_value=known):
+                Path(out, "a.gz").write_bytes(gzip.compress("\n".join(map(json.dumps, [{"versions": ["1", "3"]}, *records])).encode()))
+                Path(out, "asked").write_text(json.dumps({n: a for n, a in {verdict.CONTROLS: asked, HERE: asked, "owl2-rl/grid": asked, **of_asked}.items() if a}))
                 self.assertEqual(verdict.main(Path(out, "a.gz"), Path(out, "asked"), "HEAD"), end)
-
-    def test_the_grid_holds_every_datatype_the_product_names(self):
-        owl, rdf = (Path(ROOT, read).read_text(encoding="utf-8") for read in READS[1:])
-        named = {f"{ns.lower()}:{n}" for ns, some in re.findall(r"^    (OWL|XSD|RDFS?) => ([^;]+);", owl, re.M) for n in re.findall(r'"(\w+)"', some)}
-        named |= {f"xsd:{n}" for n in re.findall(r'"(\w+)"', re.search(r"\{\} datatypes \{(.*?)\}", rdf, re.S)[1])}
-        self.assertGreater(len(named), 40)
-        self.assertLessEqual(named, set(cases.TYPES))
