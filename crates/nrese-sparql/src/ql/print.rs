@@ -1112,7 +1112,7 @@ impl Printer<'_> {
                 inner,
             } if crate::compat::names_default_graph(name.as_str()) => self.pattern(inner),
             // Named graphs and remote endpoints have no inferences.
-            GraphPattern::Graph { .. } | GraphPattern::Service { .. } => pattern.clone(),
+            GraphPattern::Graph { .. } | GraphPattern::Service { .. } => self.unexpanded(pattern),
             GraphPattern::Join { inputs } => GraphPattern::Join {
                 inputs: inputs.iter().map(|input| *b(self, input)).collect(),
             },
@@ -1188,11 +1188,7 @@ impl Printer<'_> {
             } => GraphPattern::Group {
                 inner: Box::new({
                     let inner = self.pattern(inner);
-                    let all = AggregateExpression::CountSolutions { distinct: true };
-                    match aggregates.iter().any(|(_, a)| *a == all) {
-                        true => self.own_variables(inner),
-                        false => inner,
-                    }
+                    self.counted(inner, variables, aggregates)
                 }),
                 variables: variables.clone(),
                 aggregates: aggregates
@@ -1217,16 +1213,54 @@ impl Printer<'_> {
         }
     }
 
-    /// `pattern` for a `COUNT(DISTINCT *)`, which compares the query's variables: where text would
-    /// name one the engine made, a subquery that hands out the others, row for row; where there is
-    /// no other, a constant, for text can't hand out nothing.
-    fn own_variables(&mut self, mut pattern: GraphPattern) -> GraphPattern {
-        let (mut own, mut made) = (Vec::new(), false);
-        pattern.on_in_scope_variable(|v| match internal::is_variable(v) {
+    /// `pattern` as the query writes it, but for what its groups count ([`Self::counted`]).
+    fn unexpanded(&mut self, pattern: &GraphPattern) -> GraphPattern {
+        let mut copy = pattern.clone();
+        let mut stack = vec![NodeMut::Pattern(&mut copy)];
+        while let Some(node) = stack.pop() {
+            match node {
+                NodeMut::Pattern(p) => {
+                    if let GraphPattern::Group {
+                        inner,
+                        variables,
+                        aggregates,
+                    } = p
+                    {
+                        let pattern = std::mem::take(&mut **inner);
+                        **inner = self.counted(pattern, variables, aggregates);
+                    }
+                    stack.extend(p.children_mut());
+                }
+                NodeMut::Expression(e) => stack.extend(e.children_mut()),
+            }
+        }
+        copy
+    }
+
+    /// What a group by `keys` with `aggregates` stands over: `pattern`, unless one is
+    /// `COUNT(DISTINCT *)`, which compares the query's variables. Where text would name one the
+    /// engine made, it is a subquery that hands out the others, row for row; where there is no
+    /// other, a constant, for text can't hand out nothing. The keys are handed out bound or not:
+    /// an `EXISTS` around puts its values in by them, and by no other name of the pattern, which
+    /// the group hides. In a group a key has one value, so it changes no count.
+    fn counted(
+        &mut self,
+        mut pattern: GraphPattern,
+        keys: &[Variable],
+        aggregates: &[(Variable, AggregateExpression)],
+    ) -> GraphPattern {
+        let all = AggregateExpression::CountSolutions { distinct: true };
+        if !aggregates.iter().any(|(_, a)| *a == all) {
+            return pattern;
+        }
+        let (mut own, mut made) = (Vec::<Variable>::new(), false);
+        let mut hand_out = |v: &Variable| match internal::is_variable(v) {
             true => made = true,
             false if own.contains(v) => {}
             false => own.push(v.clone()),
-        });
+        };
+        keys.iter().for_each(&mut hand_out);
+        pattern.on_in_scope_variable(hand_out);
         if !made {
             return pattern;
         }

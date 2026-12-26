@@ -494,3 +494,15 @@ query: SELECT (COUNT(DISTINCT *) AS ?d) WHERE { ?x :p/^:p ?y }
 oracle: SELECT (COUNT(DISTINCT ?x) AS ?d) WHERE { ?x :p/^:p ?y }
 kept: ?x ?y
 hand: 1
+
+name: COUNT(DISTINCT *) over a path's inner node, inside a named graph
+data: :g { :a :p :b . :a :p :c . :b :q :z . :c :q :z . }
+query: SELECT ?n WHERE { GRAPH :g { SELECT (COUNT(DISTINCT *) AS ?n) WHERE { ?x :p/:q ?z } } }
+oracle: SELECT ?n WHERE { GRAPH :g { SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { ?x :p/:q ?z } } }
+hand: 1
+
+name: COUNT(DISTINCT *) over a path's inner node, inside each named graph
+data: :g { :a :p :b . :a :p :c . :b :q :z . :c :q :z . }
+query: SELECT ?g ?n WHERE { GRAPH ?g { SELECT (COUNT(DISTINCT *) AS ?n) WHERE { ?x :p/:q ?z } } }
+oracle: SELECT ?g ?n WHERE { GRAPH ?g { SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { ?x :p/:q ?z } } }
+hand: :g 1

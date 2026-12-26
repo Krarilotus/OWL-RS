@@ -110,6 +110,10 @@ witness-67 print/on # refused: the printer states it can't express it: a variabl
 witness-77 display/off # other: path-node-named: a query's text names a path's inner node, and COUNT(DISTINCT *) over the text read back counts it
 witness-77 display/on # other: path-node-named: a query's text names a path's inner node, and COUNT(DISTINCT *) over the text read back counts it
 witness-79 display/on # other: path-node-named: a query's text names a path's inner node, and COUNT(DISTINCT *) over the text read back counts it
+witness-80 display/off # other: path-node-named: a query's text names a path's inner node, and COUNT(DISTINCT *) over the text read back counts it
+witness-80 display/on # other: path-node-named: a query's text names a path's inner node, and COUNT(DISTINCT *) over the text read back counts it
+witness-81 display/off # other: path-node-named: a query's text names a path's inner node, and COUNT(DISTINCT *) over the text read back counts it
+witness-81 display/on # other: path-node-named: a query's text names a path's inner node, and COUNT(DISTINCT *) over the text read back counts it
 record-091 native/on # count: two anonymous chains project to one added empty mapping, the chase keeps both
 record-091 store/on # count: two anonymous chains project to one added empty mapping, the chase keeps both
 record-091 written/on # count: two anonymous chains project to one added empty mapping, the chase keeps both
