@@ -183,6 +183,16 @@ class Report(unittest.TestCase):
         self.calls["after", "other"] = 900
         self.assertFalse(self.report(best=nights[1:3])["other"]["rose"])
 
+    def test_a_row_with_a_wider_bound_says_in_words_that_it_rose_within_it(self):
+        self.calls["after", "other"] = 800
+        for bound, after, words in ((0.015, 810, ["+1.25 % above its best, within its own bound of 1.5 %"]), (0.015, 803, []), (0.015, 820, []), (0.005, 803, [])):
+            with self.subTest(bound=bound, after=after):
+                self.rows["other"], self.calls["after", "other"] = {**self.rows["other"], "bound": bound}, 800
+                self.report()
+                best, self.calls["after", "other"] = self.kept("best"), after
+                row = self.report(best=[best])["other"]
+                self.assertEqual((row["says"], row["why"], row["rose"]), ("fewer", words, after == 820))
+
     def test_an_unsteady_row_is_held_against_its_best_and_is_none(self):
         self.calls["after", "other"] = 800
         self.report()
