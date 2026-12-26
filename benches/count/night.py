@@ -40,6 +40,8 @@ PLANTED, FOUND = 1.02, (0.015, 0.025)
 START, SHORT = "same", 25_000
 # The rows that stand first, and those of which nothing is known.
 MORE, UNKNOWN = ("more", "gain shrank", "no longer fits"), ("no count", "not comparable", "not compared", "unsteady")
+# What stands in place of "no time here".
+TIMED = "to be timed: it mispredicts more branches"
 # What of a row's definition changes nothing of its count.
 BESIDE = ("bound", "case", "code", "compare", "crates", "route")
 HEAD = """\
@@ -320,7 +322,7 @@ def missed(out: Path, name: str, row: dict, plan: dict) -> dict:
         return {"lines": None, "branches": None}
     lines, branches = map(list, zip(*each))
     timed = branches[1] - branches[0] >= max(code["least"], code["more"] * branches[0])
-    return {"lines": lines, "branches": branches} | ({"time": "to be timed: it mispredicts more branches"} if timed else {})
+    return {"lines": lines, "branches": branches} | ({"time": TIMED} if timed else {})
 
 
 def git(*args: str) -> str | None:
@@ -442,7 +444,7 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
         said["rows"].append(row | above_best(row, tables, said["lab"], said["start"]))
     said["best"] = "; ".join([f"{sum('best' in row for row in said['rows'])} of {len(rows)} rows have a best to compare with, from {len(tables)} earlier tables",
                               *(f"{table['job']} has only the rows for {table['crates']}" for table in tables if table["crates"] != "all"), *left])
-    said["rows"].sort(key=lambda row: (0 if row["says"] in MORE or row.get("rose") else 1 if row["says"] in UNKNOWN else 3 if row["says"] == "planted" else 2,
+    said["rows"].sort(key=lambda row: (0 if row["says"] in MORE or row.get("rose") else 1 if row["time"] == TIMED else 2 if row["says"] in UNKNOWN else 4 if row["says"] == "planted" else 3,
                                        -max(row.get("change", 0), row.get("above", 0))))
     return said
 
@@ -456,9 +458,11 @@ def table(said: dict) -> str:
     of = f" of {said['of']}" if part else ""
     held = [row["rose"] for row in rows if "rose" in row]
     best = f"{sum(held)} of the {len(held)} rows with a best rose above it" if held else "no row has a best to compare with"
+    simulated_rows, timed = sum("lines" in row for row in rows), [row["row"] for row in rows if row["time"] == TIMED]
+    waits = f"{len(timed)} of {simulated_rows} simulated rows to be timed{': ' * bool(timed)}{', '.join(timed)}; " if simulated_rows else ""
     text = [f"**{'A check of the tool, one commit against itself, no comparison: ' if said['itself'] else ''}{pair or 'No pair'}. "
             f"{part}{len(rows)}{of} rows for {said['cases']}. {more} counted more than their bound against {pair.partition(' to ')[0] or 'the release'}, "
-            f"{best}; {within} more, within their bound; {unknown} not known{f'; {astray} off their route' if astray else ''}.** "
+            f"{best}; {waits}{within} more, within their bound; {unknown} not known{f'; {astray} off their route' if astray else ''}.** "
             f"Planted loss: {said['planted'] or 'not looked for'}. Job {said['job']}.", "", HEAD.format(tool=said["tool"] or "one commit"), "",
             "| row | instructions | change | above its best | spread | before, a call | after | code lines missed | branches mispredicted | time | |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for row in rows:
@@ -467,7 +471,8 @@ def table(said: dict) -> str:
         figures = [f"{100 * row['change']:+.2f} %", above, f"{100 * row['spread']:.2f} %", f"{row['before']:,.0f}", f"{row['after']:,.0f}"] if "change" in row else ["-", above, "-", "-", "-"]
         says = f"**{row['says']}**" if row["says"] in MORE + UNKNOWN else row["says"]
         figures += [f"{round(row[x][0]):,} to {round(row[x][1]):,}" if row.get(x) else "not known" if x in row else "-" for x in ("lines", "branches")]
-        text.append(f"| {row['row']} | {says} | {' | '.join(figures)} | {row['time']} | {'; '.join(row.get('why', []))} |")
+        time = f"**{TIMED}**" if row["time"] == TIMED else row["time"]
+        text.append(f"| {row['row']} | {says} | {' | '.join(figures)} | {time} | {'; '.join(row.get('why', []))} |")
     return "\n".join([*text, "", f"{said['best']}. {said['labs']}", "", said["where"]]).rstrip() + "\n"
 
 
