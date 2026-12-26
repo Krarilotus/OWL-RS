@@ -1187,10 +1187,10 @@ guards = ["DL: ∃R.D ⊑ C over a non-simple R read as D ⊑ ∀R⁻.C (Horn), 
 
 
 [[case]]
-name = "dl-transitive-400"
+name = "dl-transitive-400-search"
 absent = { main = "OWL 2 DL tableau (tableau_consistency)" }
 area = "dl"
-what = "the same shape with 400 definitions: Konclude decides it in 0.6 s; NRESE gives up (the frontier)"
+what = "the same shape with 400 definitions, asked of the tableau's search alone, without the parts of the server that decide before it: the search's frontier. What a user gets is dl-transitive-400-consistency"
 semantics = "dl"
 data = "dl-transitive definitions=400"
 tool = "tableau"
@@ -1202,9 +1202,64 @@ route = {}
 cap_gb = 4
 outcome = "gave-up"
 frontier = { timeout_s = 300 }
-known = "gives up from 50 definitions on 6 Oct 2026 (25: 27 s); Konclude 0.6 s, Openllet and HermiT time out at 120 s"
-systems = ["konclude:dl", "openllet:dl", "hermit:dl"]
+known = "the search alone gives up on this shape"
+systems = []
+
+[[case]]
+name = "dl-transitive-200-consistency"
+area = "dl"
+what = "dl-transitive's shape with 200 definitions, asked as a user asks: loaded into a fresh server under OWL 2 DL as one write, in which it decides the ontology's consistency; then its word. The time is that write"
+semantics = "dl"
+data = "dl-transitive definitions=200"
+tool = "endpoint-consistency"
+metric = "whole_ms"
+check = { "answer" = "expect.answer" }
+cap_gb = 6
+systems = ["konclude:dl"]
 home_turf = "konclude"
+
+[[case]]
+name = "dl-transitive-400-consistency"
+area = "dl"
+what = "dl-transitive's shape with 400 definitions, asked as a user asks: loaded into a fresh server under OWL 2 DL as one write, in which it decides the ontology's consistency; then its word. The time is that write"
+semantics = "dl"
+data = "dl-transitive definitions=400"
+tool = "endpoint-consistency"
+metric = "whole_ms"
+check = { "answer" = "expect.answer" }
+cap_gb = 6
+systems = ["konclude:dl"]
+home_turf = "konclude"
+
+[[case]]
+name = "dl-transitive-200-classify"
+area = "dl"
+what = "dl-transitive's shape with 200 definitions, classified as a user asks for it: loaded into a fresh server, then GET /dataset/classification. The time is that request alone; the memory holds the load"
+semantics = "dl"
+data = "dl-transitive definitions=200"
+tool = "endpoint-classify"
+metric = "whole_ms"
+check = { "subsumptions" = "expect.subsumptions" }
+cap_gb = 6
+systems = ["konclude:dl"]
+home_turf = "konclude"
+
+[[case]]
+name = "dl-transitive-400-classify"
+area = "dl"
+what = "dl-transitive's shape with 400 definitions, classified as a user asks for it: loaded into a fresh server, then GET /dataset/classification. The time is that request alone; the memory holds the load"
+semantics = "dl"
+data = "dl-transitive definitions=400"
+tool = "endpoint-classify"
+metric = "whole_ms"
+check = { "subsumptions" = "expect.subsumptions" }
+timeout_s = 60
+outcome = "timeout"
+known = "the classification of 400 such definitions doesn't end within the case's limit"
+cap_gb = 6
+systems = ["konclude:dl"]
+home_turf = "konclude"
+
 [[case]]
 name = "dl-number"
 absent = { main = "OWL 2 DL tableau (tableau_consistency)" }

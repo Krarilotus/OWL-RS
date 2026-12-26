@@ -1608,6 +1608,8 @@ fn dl_transitive(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     }
     let mut e = Expect::new();
     e.insert("answer".into(), json!("consistent"));
+    // Every D has a part in every other, so all C are one class and every D is below each of them.
+    e.insert("subsumptions".into(), json!(2 * n * n - n));
     Ok(e)
 }
 

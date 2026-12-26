@@ -694,7 +694,7 @@ systems = []
         for cases, areas, why in ((["no-such-case"], [], "no case 'no-such-case'"),
                                   ([], ["no-such-area"], "no area 'no-such-area'"),
                                   (["rl-single-thread"], [], "rl-single-thread: no content check"),
-                                  (["dl-transitive-400"], [], "a declared outcome (gave-up)"),
+                                  (["dl-transitive-400-search"], [], "a declared outcome (gave-up)"),
                                   ([], [], "no case: name --cases or --areas")):
             with self.subTest(why), self.assertRaises(abba.Invalid) as refused:
                 abba.select(catalog, cases, areas)

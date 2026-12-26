@@ -1,6 +1,6 @@
 # Benchmark status
 
-Generated 2026-12-23 by `python benches/suite/suite.py status --write` from [suite/systems.toml](suite/systems.toml), [suite/workloads.toml](suite/workloads.toml) and the run records in [runs/](runs/README.md). Don't edit it by hand: change those and regenerate. How to read and extend it: [README.md](README.md).
+Generated 2026-12-26 by `python benches/suite/suite.py status --write` from [suite/systems.toml](suite/systems.toml), [suite/workloads.toml](suite/workloads.toml) and the run records in [runs/](runs/README.md). Don't edit it by hand: change those and regenerate. How to read and extend it: [README.md](README.md).
 
 ## At a glance
 
@@ -673,7 +673,7 @@ Each contender's home-turf cases, whether they can run here and its newest verdi
 | owlrl | **gap: none defined** | yes (docker, apptainer) | - |
 | hermit | **gap: none defined** | yes (kit) | - |
 | openllet | dl-transitive | yes | dl-transitive: not measured |
-| konclude | dl-transitive-400, horn-classify | yes; dl-transitive-400: declared gave-up; horn-classify: no content check (not timed) | dl-transitive-400: not measured; horn-classify: not measured |
+| konclude | dl-transitive-200-consistency, dl-transitive-400-consistency, dl-transitive-200-classify, dl-transitive-400-classify, horn-classify | yes; dl-transitive-400-classify: declared timeout; horn-classify: no content check (not timed) | dl-transitive-200-consistency: not measured; dl-transitive-400-consistency: not measured; dl-transitive-200-classify: not measured; dl-transitive-400-classify: not measured; horn-classify: not measured |
 | elk | el-classify, el-classify-irregular | yes | el-classify: not measured; el-classify-irregular: not measured |
 | graphdb | **gap: none defined** | licensed: runs, its results stay local | - |
 | rdfox | **gap: none defined** | no: refused (no evaluation licence (12 Oct 2026): its published numbers only, as reported) | - |
