@@ -18,8 +18,8 @@ unanswered = 3 # questions neither release answers
 "owl2-dl/grid" = { questions = 2871, checksum = "3d66cb5b105674d0", with_rows = 994 }
 "owl2-rl/grid" = { questions = 2065, checksum = "228bf1d842db0eb3", with_rows = 804 }
 "owl2-ql/grid" = { questions = 2065, checksum = "71132b697fd7cf35", with_rows = 973 }
-"owl2-dl/w3c" = { questions = 4278, checksum = "448621ca5999087e", with_rows = 750 }
-"owl2-rl/w3c" = { questions = 3366, checksum = "24feb801c2c6df0f", with_rows = 779 }
+"owl2-dl/w3c" = { questions = 4278, checksum = "448621ca5999087e", with_rows = 787 }
+"owl2-rl/w3c" = { questions = 3366, checksum = "24feb801c2c6df0f", with_rows = 778 }
 "owl2-ql/w3c" = { questions = 3366, checksum = "0ab6ed552c5bf404", with_rows = 781 }
 "owl2-dl/random" = { questions = 2092, checksum = "9fb39e54c1809de5", with_rows = 784 }
 "owl2-rl/random" = { questions = 1492, checksum = "7a34b2c948c0fe2c", with_rows = 438 }
