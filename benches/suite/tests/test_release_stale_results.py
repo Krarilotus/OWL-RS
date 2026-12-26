@@ -55,10 +55,11 @@ class StaleVerdict(unittest.TestCase):
                            ("a candidate that is no commit", ("refs/heads/no-such-candidate-d16-490",
                                                               timed.as_posix(), checks.as_posix()))):
             with self.subTest(name):
-                out = self.tmp / "verdict.md"
-                out.write_text(PASSED, encoding="utf-8")
+                written = [self.tmp / "verdict.md", self.tmp / "verdict.json"]
+                for out in written:
+                    out.write_text(PASSED, encoding="utf-8")
                 done = self.step(*args)
-                self.assertFalse(out.exists(), f"SPEC: the earlier PASSED verdict is gone\n{done.stderr[-500:]}")
+                self.assertFalse(any(out.exists() for out in written), f"SPEC: the earlier PASSED verdict is gone\n{done.stderr[-500:]}")
                 self.assertEqual(done.returncode, 2, done.stderr[-500:])
 
 

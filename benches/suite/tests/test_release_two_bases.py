@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import isolation
+import test_release_acceptance as acceptance
 import test_release_gate as fixtures
 from suitekit import cases
 
@@ -142,6 +143,8 @@ class Roles(Bases):
             job = rg.jobs("c" * 40, "c" * 40, "C:/repo", "rg-test", 2, None, LAST, EARLIER)
         env = job["rg-test-timed"]["env"]
         self.assertEqual((env["GATE_RELEASES"], env["GATE_BASELINES"]), ("base=v1.5.1,main=v1.5.0", f"base={LAST},main={EARLIER}"))
+        plan = rg.set_plan(job, "rg-test", "c" * 40, "c" * 40, LAST, EARLIER, None)
+        self.assertRegex(plan, r"the second base costs about \d+ of the \d+ timed min, .* main \(v1\.5\.0\) only tells")
         with patch.dict(os.environ, {"GATE_RELEASES": env["GATE_RELEASES"]}):
             self.assertEqual(rg.stated_releases(), BOTH)
         for wrong in ("cand=v1.5.1", "base=v9"):
@@ -236,6 +239,98 @@ class OwnCount(Bases):
                             ({"v1.5.0": {**good, "check": {"q.q06.rows": 4}}}, False), ("v1.5.0", False)):
             with self.subTest(older=older):
                 self.assertEqual(not [p for p in cases.problems([{**case, "older": older}], {}) if "older:" in p], fine)
+
+
+class Listed(Bases):
+    def listed(self, timed, policy=""):
+        return rg.verdict_record(timed, rg.load_policy(policy))["slower"][0]
+
+    def test_a_row_above_1_is_listed_with_both_times_its_rounds_and_open_until_allowed_by_name(self):
+        # Spec: "each row whose interval lies on the worse side against it ... open until a trade-off naming that release".
+        timed = self.rounds(against({"main": 1.2}), catalog=(OwnCount.OLDER,))
+        found = self.listed(timed)
+        self.assertEqual((found["release"], found["open"], found["allowed"]), ("v1.5.0", 1, 0))
+        row, = found["rows"]
+        self.assertEqual((row["case"], row["what"], row["series"], row["shown"], len(row["rounds"])),
+                         ("lab-olympics", "the olympics lab", "time of q06", 2, 2))
+        self.assertAlmostEqual(row["rounds"][0]["ratio"], 1.2, delta=0.03)
+        self.assertGreater(row["rounds"][0]["interval"][0], 1)
+        self.assertEqual(row["rounds"][0]["new"], 4.8)
+        self.assertEqual(row["counts"], {"reason.inferred": [100, 115]})
+        text = self.verdict(timed)[1]
+        self.assertIn("Slower than v1.5.0: 1 open, 0 allowed by name, 0 not compared", text)
+        self.assertRegex(text, r"- \*\*open\*\*: lab-olympics \(the olympics lab\): time of q06 \(ms\), shown in 2 of 2 rounds: ")
+        self.assertIn("reason.inferred 100 there, 115 here", text)
+        for named, allowed in (('against = "v1.5.0"', 1), ('against = "v1.5.1"', 0), ('against = "main"', 0), ("", 0)):
+            with self.subTest(named):
+                self.assertEqual(self.listed(timed, tradeoff(named))["allowed"], allowed)
+        self.assertEqual(self.listed(timed, tradeoff('against = "v1.5.0"', 1.01))["allowed"], 0)  # past its bound
+        steeper = self.rounds(against({"main": 1.5}), catalog=(OwnCount.OLDER,))[1]
+        self.assertEqual(self.listed([timed[0], steeper], tradeoff('against = "v1.5.0"', 1.35))["allowed"], 0)  # one round of two
+        self.assertEqual(self.listed(self.rounds(against({"base": 1.2})))["rows"], [])
+
+    def test_the_command_writes_the_list_and_refuses_a_release_whose_tree_isn_t_the_baseline_s(self):
+        with tempfile.TemporaryDirectory(dir=isolation.SCRATCH, ignore_cleanup_errors=True) as tmp:
+            repo = acceptance.Repository(Path(tmp, "repo"))
+            candidate, timed = repo.commit(), self.rounds(against({"main": 1.2}))
+            for r in timed:
+                r["candidate"]["revision"] = candidate
+            done = acceptance.verdict(repo.path, candidate, timed, *acceptance.checks(candidate, repo.tree(candidate)),
+                                      flags=("--json", str(Path(tmp, "verdict.json"))))
+            found = json.loads(Path(tmp, "verdict.json").read_text(encoding="utf-8"))
+        self.assertEqual((done.returncode, found["word"], found["candidate"]), (1, "NOT PASSED", candidate), done.stderr)
+        self.assertIn(f"baseline base {LAST[:12]} is called v1.5.1", done.stdout)  # LAST is no commit there
+        self.assertEqual((found["decided"], found["told"]), ({"base": {"revision": LAST, "release": "v1.5.1"}},
+                                                             {"main": {"revision": EARLIER, "release": "v1.5.0"}}))
+        self.assertEqual([(r["case"], r["dimension"], r["allowed"]) for r in found["slower"][0]["rows"]], [("lab-olympics", "time/q06", None)])
+
+    def test_a_row_that_can_t_be_compared_stands_in_the_list_with_why(self):
+        def wrong(side, r):
+            if side == "main":
+                r.update(status="wrong", checks=[{"path": "reason.inferred", "expected": 100, "got": 101, "ok": False}])
+
+        def lost(side, r):
+            if side == "main":
+                r["samples"].pop("q06")  # its observation's too: one table
+        for change, catalog, series, why in (
+                (wrong, CASE, "every series", "reason.inferred: expected 100, got 101"),
+                (lost, CASE, "time of q06", "not on every pass of main"),
+                (None, {**CASE, "absent": {"v1.5.0": "recovery mode"}}, "every series", "main has no recovery mode")):
+            with self.subTest(why):
+                timed = self.rounds(against({}, change), catalog=(catalog,))
+                row, = self.listed(timed)["not_compared"]
+                self.assertEqual((row["case"], row["series"]), ("lab-olympics", series))
+                self.assertIn(why, row["why"])
+                word, text = self.verdict(timed)
+                self.assertIsNone(word, text)
+                self.assertIn(f"- not compared: lab-olympics: {series}: ", text)
+
+    def test_open_rows_shown_in_more_rounds_stand_first_then_the_larger_ratio(self):
+        def reading(ratio, shown):
+            return {"status": "loss shown", "unit": "ms", "higher_is_better": False, "base": 1.0, "new": ratio, "ratio": ratio, "p": 0.5,
+                    "ci": [ratio - 0.01 if shown else 0.9, ratio + 0.01]}
+        timed = self.rounds(against({}))
+        for k, report in enumerate(timed):
+            report["comparisons"]["main"]["lab-olympics"]["dimensions"] = {
+                "time/once": reading(1.9, k == 0), "time/small": reading(1.1, True), "time/large": reading(1.3, True)}
+        for r in timed:
+            r["family"] += [f"main|lab-olympics|time/{d}" for d in ("once", "small", "large")]
+        found = self.listed(timed)
+        self.assertEqual([(r["dimension"], r["shown"]) for r in found["rows"]], [("time/large", 2), ("time/small", 2), ("time/once", 1)])
+        self.assertEqual(found["readings"], 6)
+        self.assertAlmostEqual(found["by_chance"], 6 * 0.025, delta=0.051)  # to a tenth
+
+    def test_the_verdict_names_what_no_part_planned(self):
+        # Spec: "over all parts, the catalogue's cases none of them planned"; it blocks nothing.
+        other = {**CASE, "name": "lab-yago"}
+        timed = self.rounds(against({}), catalog=(CASE, other))
+        word, text = self.verdict(timed)
+        self.assertIsNone(word)
+        self.assertIn("Not planned: 1 of 2 cases (named at the end).", text)
+        self.assertIn("## Not planned\n\nlab-yago\n", text)
+        big = {**timed[0], "planned": ["lab-yago"], "context": {**fixtures.CONTEXT, "prefix": "big"}}
+        self.assertEqual(rg.verdict_record([*timed, big], rg.NO_POLICY)["not_planned"], [])
+        self.assertIsNone(rg.verdict_record([{**timed[0], "catalogue": {}}], rg.NO_POLICY)["not_planned"])
 
 
 if __name__ == "__main__":

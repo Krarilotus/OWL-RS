@@ -1484,6 +1484,7 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
                            "run": p["report"].get("run"), "layout": p["report"].get("layout")}
                           for p in ordered_passes],
                "diagnostic": diagnostic or min_blocks < CAMPAIGN_BLOCKS, "required": required,
+               "catalogue": {c["name"]: c.get("what", "") for c in catalog or []},
                "context": context, "flagged": [], "other_blocking": [], "pvalues": {}, "resolution": {}, "emerged": [],
                "not_run": not_run, "elsewhere": elsewhere, "errors": list(timing_errors or ()),
                "candidate_failures": {}, "known_issues": {}, "fixed": {}, "comparisons": {}, "blocking": []}
@@ -3869,6 +3870,13 @@ def set_plan(found: dict[str, dict], prefix: str, candidate: str, harness: str, 
             lines.append(f"    a second round adds up to {est['timed_min']:g} timed min, only if a dimension screens")
         total += job["est_min"]
         exclusive += job["est_min"] if timed else 0  # a timed part holds its host from its first step
+    if main != base:
+        plans = [job["_plan"] for job in found.values() if job.get("_plan")]
+        releases = dict(x.split("=") for x in next(iter(found.values()))["env"].get("GATE_RELEASES", "").split(",") if x)
+        minutes = sum(p["timed_min"] for p in plans)
+        lines.append(f"  the second base costs about {minutes / 3:.0f} of the {minutes:.0f} timed min, and its build ({BUILD_MIN} min at "
+                     f"most in each of {len(plans)} parts); " + ("".join(f"{s} ({releases[s]}) only tells" for s in
+                                                                         cases_registry.only_tell(releases)) or "both bases decide"))
     guessed = sorted({c for job in found.values() for c in (job.get("_plan") or {}).get("guessed", [])})
     if guessed:
         lines.append(f"  not calibrated (benches/fast/measure.toml at the harness), a minute a pass assumed: {len(guessed)} "
@@ -4054,14 +4062,103 @@ def known_lines(timed: list[dict], policy: Policy) -> tuple[list[str], list[str]
     return lines, blocking
 
 
-def role_lines(timed: list[dict], tells: set[str]) -> list[str]:
-    """Which baselines decided the verdict, and which only told, each by its revision and release."""
-    said = {}
-    for r in timed:
-        for s, rev in (r.get("baselines") or {}).items():
-            said[s] = f"{s} {rev[:12]} ({(r.get('releases') or {}).get(s, 'no release named')})"
-    return ["Decided against: " + ("; ".join(said[s] for s in sorted(said) if s not in tells) or "no baseline") + ". Only told: "
-            + ("; ".join(said[s] for s in sorted(tells)) or "none") + "."]
+def in_words(d: str) -> str:
+    """A dimension in plain words."""
+    kind, _, name = d.partition("/")
+    return {"memory/anon_kernel": "peak memory", "memory/live": "peak live bytes", "time/_": "time"}.get(
+        d, f"time of {name}" if kind == "time" else f"throughput with {name} clients" if kind == "qps" else d)
+
+
+def second_base(timed: list[dict], policy: Policy) -> list[dict]:
+    """"Slower than RELEASE", for each baseline that only tells: its rows whose interval lies on the worse side in any round
+    (or a cost that emerged there), each with every round that read it and the owner's trade-off if one naming this release
+    covers it in every round that showed it (else open); and what wasn't compared, with why. Open rows first, those more
+    rounds showed before the others, then the larger ratio. The release notes' section is written from it."""
+    out = []
+    for side in sorted(telling(timed)):
+        release, revision = timed[0]["releases"][side], timed[0]["baselines"][side]
+        names, rows, lost, readings = cases_registry.entry_names(revision, release), {}, {}, 0
+        what = {c: w for r in timed for c, w in (r.get("catalogue") or {}).items()}
+        for k, report, family in ((k, r, set(rounds[0]["family"])) for rounds in rounds_of(timed) for k, r in enumerate(rounds, 1)):
+            for h, why in report["not_compared"].items():
+                if h.split("|", 1)[0] == side:
+                    lost.setdefault(tuple(h.split("|", 2)[1:]), why.removesuffix(" (blocks)"))
+            lost |= {(c, ""): f"{side} has no {w}" for c, w in (report.get("absent") or {}).get(side, {}).items()}
+            lost |= {(c, ""): f"the candidate fails it ({why})" for c, why in report["candidate_failures"].items()}
+            for case, row in report["comparisons"].get(side, {}).items():
+                if not row["comparable"]:
+                    lost[(case, "")] = "; ".join(row["blocks"]) or row["reason"]
+                for d, r in row["dimensions"].items():
+                    if hypothesis(side, case, d) not in family or r["status"] == "vanished":
+                        continue
+                    if r["status"] in ("incomplete", "below resolution"):
+                        if r["status"] == "incomplete" or uncovered(side, case, d, row, family):
+                            lost[(case, d)] = f"{r['status']}: {describe(r)}"
+                        continue
+                    readings += 1
+                    emerged, ci = r["status"] == "emerged", r.get("ci")
+                    slower = emerged or bool(ci) and (ci[1] < 1 if r["higher_is_better"] else ci[0] > 1)
+                    cover = slower and (emerged_accepted(policy, names, {"case": case, "dimension": d, "new": r["new"]}) if emerged
+                                        else accepted(policy.tradeoffs, names, side, case, d, r, report["comparisons"]))
+                    seen = rows.setdefault((case, d), {"case": case, "what": what.get(case, ""), "dimension": d, "series": in_words(d),
+                                                       "unit": r["unit"], "counts": row.get("older", {}), "rounds": [], "covers": []})
+                    seen["rounds"].append({"round": k, "slower": slower, "base": r["base"], "new": r["new"],
+                                           "ratio": None if emerged else r["ratio"], "interval": None if emerged else ci})
+                    seen["covers"] += [cover] if slower else []
+        listed = [r for r in rows.values() if r["covers"]]
+        for r in listed:
+            covers = r.pop("covers")
+            r["shown"] = len(covers)
+            r["allowed"] = {key: str(covers[0][key]) for key in ("approved", "by", "source")} if all(covers) else None
+            r["worst"] = max(math.inf if x["ratio"] is None else max(x["ratio"], 1 / x["ratio"]) for x in r["rounds"] if x["slower"])
+        listed.sort(key=lambda r: (r["allowed"] is not None, -r["shown"], -r.pop("worst")))
+        whole = {case for case, d in lost if not d}
+        out.append({"side": side, "release": release, "revision": revision, "open": sum(r["allowed"] is None for r in listed),
+                    "allowed": sum(r["allowed"] is not None for r in listed), "readings": readings,
+                    "by_chance": round(readings * 0.025, 1), "rows": listed,
+                    "not_compared": [{"case": c, "what": what.get(c, ""), "series": in_words(d) if d else "every series", "why": why}
+                                     for (c, d), why in sorted(lost.items()) if not d or c not in whole]})
+    return out
+
+
+def slower_lines(found: dict) -> list[str]:
+    """A second base's list (second_base()) as the verdict prints it."""
+    def ratio(x: dict) -> str:
+        return (f"{fmt(x['base'])} -> {fmt(x['new'])}" + (f", x{x['ratio']:.3f} [{x['interval'][0]:.3f}, {x['interval'][1]:.3f}]"
+                if x["ratio"] is not None else ", from below the counter's step") + ("" if x["slower"] else " (not shown)"))
+    lines = [f"## Slower than {found['release']}", ""]
+    for r in found["rows"]:
+        lines.append(f"- {'**open**' if r['allowed'] is None else 'allowed'}: {r['case']}" + (f" ({r['what']})" if r["what"] else "")
+                     + f": {r['series']} ({r['unit']}), shown in {r['shown']} of {len(r['rounds'])} rounds: "
+                     + "; ".join(map(ratio, r["rounds"]))
+                     + "".join(f"; {p} {n} there, {here} here" for p, (n, here) in r["counts"].items())
+                     + (f"; approved {r['allowed']['approved']} by {r['allowed']['by']}, {r['allowed']['source']}" if r["allowed"] else ""))
+    lines += [f"- not compared: {n['case']}: {n['series']}: {n['why']}" for n in found["not_compared"]]
+    return [*(lines if len(lines) > 2 else [*lines, "- nothing"]), ""]
+
+
+def verdict_record(timed: list[dict], policy: Policy) -> dict:
+    """What a verdict says beside its word: who decided and who only told, each second base's list, and the catalogue's
+    cases no part planned (None: a report from before it named the catalogue)."""
+    tells = telling(timed)
+    sides = {s: {"revision": rev, "release": (r.get("releases") or {}).get(s)} for r in timed for s, rev in (r.get("baselines") or {}).items()}
+    whole = {c for r in timed for c in r.get("catalogue") or {}}
+    return {"decided": {s: v for s, v in sides.items() if s not in tells}, "told": {s: v for s, v in sides.items() if s in tells},
+            "slower": second_base(timed, policy), "catalogue": len(whole),
+            "not_planned": sorted(whole - {c for r in timed for c in r.get("planned", [])}) if all(r.get("catalogue") for r in timed) else None}
+
+
+def role_lines(record: dict) -> list[str]:
+    """The verdict's first lines, from its record: which baselines decided and which only told, each second base's
+    count, and how much of the catalogue no part planned."""
+    said = {k: "; ".join(f"{s} {v['revision'][:12]} ({v['release'] or 'no release named'})" for s, v in sorted(record[k].items()))
+            for k in ("decided", "told")}
+    left = record["not_planned"]
+    return [f"- Decided against: {said['decided'] or 'no baseline'}. Only told: {said['told'] or 'none'}."] + [
+        f"- Slower than {f['release']}: {f['open']} open, {f['allowed']} allowed by name, {len(f['not_compared'])} not compared (listed "
+        f"below; {f['readings']} readings, so about {f['by_chance']:g} would show by chance alone)." for f in record["slower"]] + [
+        "- Not planned: " + ("not known (a report names no catalogue)." if left is None else
+                           f"{len(left)} of {record['catalogue']} cases" + (" (named at the end)." if left else "."))]
 
 
 KNOWN_FAULTS = "scripts/lib/known-faults.tsv"
@@ -4095,7 +4192,8 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
     tells = telling(timed)
     names = {s: frozenset.intersection(*(names_of(r.get("baselines") or {}, r.get("releases") or {}).get(s, frozenset())
                                          for r in timed)) for s in {s for r in timed for s in r.get("baselines") or {}}}
-    lines = ["# Release verdict", "", *role_lines(timed, tells), "",
+    record = verdict_record(timed, policy)
+    lines = ["# Release verdict", "", *role_lines(record), "",
              f"Family: {d['m']} hypotheses declared (case x series or metric x baseline, every timed part); "
              f"Holm at {gatestats.ALPHA} over p = min(max(p1, p2) / 0.9, max(p2, p3) / 0.1)"
              + (f"; {len(d['outside'])} more decided below the counter's resolution, outside it" if d["outside"] else "")
@@ -4208,6 +4306,9 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
               and not diagnostic and not missing and not empty and w3c_ok and guards_ok
               and not evidence and not policy.errors and not wrong)
     word = (None if passed and d["undecided"] else passed)
+    lines += ["", *(line for f in record["slower"] for line in slower_lines(f))]
+    if record["not_planned"]:
+        lines += ["## Not planned", "", ", ".join(record["not_planned"]), ""]
     lines += ["", f"**{ {True: 'PASSED', None: 'UNDECIDED', False: 'NOT PASSED'}[word] }**"]
     return word, "\n".join(lines) + "\n"
 
@@ -4589,6 +4690,7 @@ def main() -> int:
     s.add_argument("--full-correctness", action="store_true",
                    help=f"a cut that claims full correctness: it needs {KNOWN_FAULTS} at the candidate, empty")
     s.add_argument("--out", type=Path)
+    s.add_argument("--json", type=Path, help="the word, who decided, each second base's list and what no part planned")
     for command, what in (("paired", "one fix against its reference, its cost on correct controls bounded: the first look's job"),
                           ("paired-again", "a comparison's second and last look, from the first's results")):
         s = sub.add_parser(command, help=what)
@@ -5056,9 +5158,13 @@ def main() -> int:
                                    [newest_attempt(path.parent, "timed") for path in args.timed], stack,
                                    open_faults, args.full_correctness)
     print(text)
-    if args.out:
-        hosts_registry.evidence_path(args.out, any(private_report(report) for report in timed),
-                                     args.checkout).write_text(text, encoding="utf-8")
+    refused = round_input_errors(rounds_of(timed)) or confirmation_round_errors(rounds_of(timed))
+    record = {"candidate": commit, "tree": candidate.tree, "word": {True: "PASSED", None: "UNDECIDED", False: "NOT PASSED"}[passed],
+              **({} if refused else verdict_record(timed, policy))}
+    for path, content in ((args.out, text), (args.json, json.dumps(record, indent=1) + "\n")):
+        if path:
+            hosts_registry.evidence_path(path, any(private_report(report) for report in timed),
+                                         args.checkout).write_text(content, encoding="utf-8")
     # Undecided is its own exit, never a pass's: nothing else blocks, a timed row is neither confirmed nor bounded.
     return 0 if passed else UNDECIDED_EXIT if passed is None else 1
 
