@@ -1447,7 +1447,7 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
          context: dict | None = None, family: list[str] | None = None, floor: dict | None = None,
          baseline_candidate: bool = False, timing_errors: list[str] | None = None,
          *, require_valid_passes: bool = False, confirm_layout: bool = False,
-         releases: dict[str, str] | None = None) -> dict:
+         releases: dict[str, str] | None = None, chosen_rows: bool = False) -> dict:
     """One round of one timed part: the schedule and provenance checked, every comparison's
     blocks tested; each declared hypothesis's p-value (untested: 1). The decision over the family
     and the rounds is verdict()'s, which alone applies the owner's policy (load_policy()), read
@@ -1456,7 +1456,8 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
     `confirm_layout`: a release gate's round (release-gate.sh report), whose confirmation rounds must
     have run the layout-2 builds (confirmation_layout_errors()); a landing timing's (mode C) and an
     A-B-B-A's rounds run the plain build in every round, and don't ask it. `releases`: the release each baseline is
-    (stated_releases()); one that only tells (cases.only_tell()) is timed, tested and shown as the others, and blocks nothing."""
+    (stated_releases()); one that only tells (cases.only_tell()) is timed, tested and shown as the others, and blocks nothing.
+    `chosen_rows`: the family leaves out rows of its cases by choice (an A-B-B-A's `dimensions`)."""
     not_run, elsewhere = dict(not_run or {}), dict(elsewhere or {})
     if candidate not in sides:
         raise ValueError(f"the candidate {candidate} is no declared side")
@@ -1578,6 +1579,18 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
         hypothesis(side, case, d) for side, rows in summary["comparisons"].items()
         for case, row in rows.items() for d in row["dimensions"]]
     summary["family"] = declared
+    # A plan made for other baselines, or another build under a name, lacks rows of a side that decides, and no round would
+    # test them: the rows the catalogue gives a case (family_of()) that this round read. Not every row read: a classifier
+    # prints phases its case leaves to the whole run. Nor every row given: a query set may be out of the report's reach.
+    known = [c for c in catalog or [] if c["name"] in planned and "metric" in c and not chosen_rows]
+    given = set(family_of(known, [c["name"] for c in known], {s: sides[s] for s in baselines}, releases)) if family is not None else set()
+    for side, case, row in ((s, c, r) for s, rows in summary["comparisons"].items() for c, r in rows.items()
+                            if family is not None and s not in tells and c not in status_only):
+        if not any(h.startswith(hypothesis(side, case, "")) for h in declared):
+            summary["errors"].append(f"{case} against {side}: not in the plan, though it was timed and {side} decides")
+        else:
+            summary["errors"] += [f"{case} against {side}: {d}: not in the plan, though it was timed and {side} decides"
+                                  for d in row["dimensions"] if hypothesis(side, case, d) in given - set(declared)]
     for side, rows in summary["comparisons"].items():
         # What would block against a baseline that only tells is dropped here: the verdict's list reads the rows.
         blocking = [] if side in tells else summary["blocking"]

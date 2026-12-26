@@ -55,14 +55,16 @@ def against(times: dict[str, float], change=None):
 
 class Bases(unittest.TestCase):
     def setUp(self):
-        patched = patch.dict(fixtures.REVS, {"base": LAST, "main": EARLIER})
+        patched = patch.dict(fixtures.REVS, {"base": LAST, "release": LAST, "main": EARLIER})
         patched.start()
         self.addCleanup(patched.stop)
 
-    def rounds(self, records_of, releases=BOTH, n=2, catalog=(CASE,)):
-        family = rg.family_of(list(catalog), ["lab-olympics"], {"base": LAST, "main": EARLIER}, releases)
-        return [fixtures.run_gate(fixtures.passes(records_of, blocks=3, layouts=fixtures.round_layouts(k, 3)), releases=releases,
-                                  catalog=list(catalog), family=family, context={**fixtures.CONTEXT, "round": k}) for k in range(n)]
+    def rounds(self, records_of, releases=BOTH, n=2, catalog=(CASE,), plan=None, sides=("base", "main")):
+        """N rounds of the SIDES; PLAN: the baselines (name: commit) and releases the family was made for, where not these."""
+        family = rg.family_of(list(catalog), ["lab-olympics"], *(plan or ({"base": LAST, "main": EARLIER}, releases)))
+        return [fixtures.run_gate(fixtures.passes(records_of, blocks=3, layouts=fixtures.round_layouts(k, 3), sides=(*sides, "cand")),
+                                  sides=("cand", *sides), require=sides, releases=releases, catalog=list(catalog), family=family,
+                                  context={**fixtures.CONTEXT, "round": k}) for k in range(n)]
 
     def verdict(self, timed, policy=""):
         ok = {"passed": True, "errors": [], "guards": 81}
@@ -84,6 +86,31 @@ class Roles(Bases):
                 self.assertEqual(f"**confirmed loss**: lab-olympics against {slower}: time/q06" in text, blocks)
                 # A confirmation is due after round 1 only for a side that decides.
                 self.assertEqual(any(h.startswith(slower) for h in rg.decide([timed[:1]])["pending"]), blocks)
+
+    def test_a_plan_without_the_rows_of_a_side_that_decides_passes_nothing(self):
+        # Spec: "A plan that lacks a row of a side that decides is an error of the round"; and names what it lacks.
+        absent = {**CASE, "absent": {"base": "a capability"}}  # said of the old build, which a hand-written plan named
+        load = {k: v for k, v in {**CASE, "metric": "load_s"}.items() if k != "sweep"}
+
+        def loaded(side, r):
+            r["samples"].clear()  # its observation's too: one table
+            r["samples"].update(_=[5.0, 5.1], ready=[6.0, 6.1])
+        main, slow = {"main": EARLIER}, {"base": 1.2, "main": 1.2}
+        for name, times, kw, lacking in (
+                ("only the told side planned, slower than both", slow, {"plan": (main, BOTH)}, "lab-olympics against base"),
+                ("only the told side planned, slower than the last", {"base": 1.2}, {"plan": (main, BOTH)}, "lab-olympics against base"),
+                ("absent on the old base, the last release timed", {"base": 1.2},
+                 {"plan": ({"base": rg.BASE, **main}, {"main": "v1.5.0"}), "catalog": (absent,)}, "lab-olympics against base"),
+                ("planned under other names", slow, {"plan": ({"base": "", "main": ""}, {}), "sides": ("release", "main"),
+                                                     "releases": {"release": "v1.5.1", "main": "v1.5.0"}}, "lab-olympics against release"),
+                ("one row dropped for the old base", {}, {"plan": ({"base": rg.BASE, **main}, {"main": "v1.5.0"}), "catalog": (load,)},
+                 "lab-olympics against base: time/ready")):
+            with self.subTest(name):
+                word, text = self.verdict(self.rounds(against(times, loaded if load in kw.get("catalog", ()) else None), **kw))
+                self.assertIs(word, False, text)
+                self.assertIn(f"{lacking}: not in the plan", text)
+        # The other way round it only tells: the word stands.
+        self.assertIsNone(self.verdict(self.rounds(against({"main": 1.2}), plan=({"base": LAST}, BOTH)))[0])
 
     def test_the_verdict_names_who_decided_by_release_and_commit(self):
         text = self.verdict(self.rounds(against({})))[1]
