@@ -37,7 +37,7 @@ BOUND = 0.005
 PLANTED, FOUND = 1.02, (0.015, 0.025)
 # How a counted process is started: in its side's directory, with relative arguments and a fixed environment, as the length of a
 # path moved the shortest rows by about 1 % from job to job. A table of another START, or of none, is no best for any row.
-START = "same, copies by vectors"
+START = f"same, {report.COPIES}"
 # The rows that stand first, and those of which nothing is known.
 MORE, UNKNOWN = ("more", "gain shrank", "no longer fits"), ("no count", "not comparable", "not compared", "unsteady")
 # Why an earlier table is left out after the tool has changed.
