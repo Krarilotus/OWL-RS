@@ -40,9 +40,18 @@ load = ["nrese-rdf-io", "nrese-rdf", "nrese-xsd", "nrese-store", "nrese-engine",
 read = ["nrese-rdf-io", "nrese-rdf", "nrese-xsd"]
 classify = ["nrese-dl", "nrese-owl", "nrese-store", "nrese-exec", "nrese-xsd"]
 
+# A row with `code` has the first `runs` of its five runs simulated: what a count can't see is code that the processor waits
+# for. The last level is the second level of the processor the timed runs have, an AMD Ryzen 7 7800X3D: 1 MiB, 8 ways.
+# It is to be timed where the head misses `more` as much again and `least` more lines a call. Both provisional: seen on four rows.
+[code]
+runs = 3
+flags = ["--cache-sim=yes", "--branch-sim=yes", "--I1=32768,8,64", "--D1=32768,8,64", "--LL=1048576,8,64"]
+more = 0.5
+least = 100
+
 [row]
-point-again = { case = "clients-lookups", crates = "query", query = "lookups/person", calls = 60000, compare = "bag", cache = "all hits", rows = 13 }
-point-each = { case = "clients-lookups", crates = "query", query = "lookups/person", calls = 2500, compare = "bag", cache = "no hits", subject = "u4711", rows = 32500 }
+point-again = { code = true, case = "clients-lookups", crates = "query", query = "lookups/person", calls = 60000, compare = "bag", cache = "all hits", rows = 13 }
+point-each = { code = true, case = "clients-lookups", crates = "query", query = "lookups/person", calls = 2500, compare = "bag", cache = "no hits", subject = "u4711", rows = 32500 }
 star = { case = "q-star", crates = "query", query = "q-star/star-city", calls = 2000, compare = "bag", rows = 5, route = ["index join"] }
 planted = { case = "q-star", crates = "query", query = "q-star/star-city", calls = 2000, planted = "star", compare = "bag", rows = 5, route = ["index join"] }
 snowflake = { case = "q-snowflake", crates = "query", query = "q-snowflake/snowflake", calls = 1500, compare = "bag", rows = 1, value = "2", route = ["index join", "join"] }
@@ -56,10 +65,10 @@ group-join = { case = "op-aggregates", crates = "query", query = "op-aggregates/
 sum = { case = "op-aggregates", crates = "query", query = "op-aggregates/score-by-tag", calls = 50, compare = "bag", rows = 12, route = ["join"] }
 top = { case = "q-topk", crates = "query", query = "q-topk/top-scores", calls = 200, compare = "answers", rows = 100, route = ["slice", "scan"] }
 top-offset = { case = "q-topk-shapes", crates = "query", query = "q-topk-shapes/c-offset", calls = 100, compare = "answers", rows = 100, route = ["slice", "scan"] }
-limit-again = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-pattern", calls = 60000, compare = "rows", cache = "all hits", rows = 10 }
+limit-again = { code = true, case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-pattern", calls = 60000, compare = "rows", cache = "all hits", rows = 10 }
 limit-join = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-join", calls = 200, compare = "rows", rows = 10, route = ["limit pushdown", "join"] }
 limit-optional = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-optional", calls = 1000, compare = "rows", rows = 10, route = ["limit pushdown", "index join"] }
-ask-again = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/ask-pattern", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
+ask-again = { code = true, case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/ask-pattern", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
 strings = { case = "op-strings", crates = "query", query = "op-strings/contains", calls = 500, compare = "bag", rows = 1, value = "71", route = ["dictionary string test"] }
 dates = { case = "op-dates", crates = "query", query = "op-dates/born-1990s", calls = 60, compare = "bag", rows = 1, value = "944", route = ["key count"] }
 construct = { case = "q-construct", crates = "query", query = "construct/pairs", calls = 12, compare = "bag", rows = 40000, route = ["scan"] }
@@ -80,12 +89,12 @@ load-brf = { case = "load-brf", crates = "load", load = true, data = "documents 
 limit-join-deep = { case = "limit-join-deep", crates = "query", query = "limit-join-deep/page", data = "pages rows=100000 partners=3 inferred=2000", calls = 80, compare = "rows", rows = 10, route = ["index join"] }
 inferred-whole = { case = "inferred-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", args = ["--reason", "rdfs"], calls = 30, compare = "bag", rows = 1, value = "102000", route = ["scan"] }
 stated-whole = { case = "stated-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", calls = 30, compare = "bag", rows = 1, value = "100000", route = ["scan"] }
-lookup-limit-again = { case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
-lookup-ask-again = { case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
+lookup-limit-again = { code = true, case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
+lookup-ask-again = { code = true, case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
 filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000 bare=50", calls = 12, compare = "bag", rows = 1, value = "4950", route = ["key count"] }
 ten-patterns = { case = "ten-patterns", crates = "query", query = "ten-patterns/ten", data = "pages rows=100000 partners=1", calls = 30000, compare = "bag", cache = "all hits", rows = 1 }
 filter-ids = { case = "filter-ids", crates = "query", query = "filter-ids/or", data = "kinds rows=100000 keep=100", calls = 20, compare = "bag", rows = 1, value = "1000", route = ["filter"] }
-exists-ql = { case = "exists-ql", crates = "query", query = "exists-ql/exists", data = "outer rows=20 values=20 matches=20", args = ["--reason", "owl2-ql"], calls = 3000, compare = "bag", rows = 15, route = ["semi join"] }
+exists-ql = { code = true, case = "exists-ql", crates = "query", query = "exists-ql/exists", data = "outer rows=20 values=20 matches=20", args = ["--reason", "owl2-ql"], calls = 3000, compare = "bag", rows = 15, route = ["semi join"] }
 exists-ql-large = { case = "exists-ql-large", crates = "query", query = "exists-ql-large/not-exists", data = "outer rows=300 values=100 matches=100000 apart=1", args = ["--reason", "owl2-ql"], calls = 100, compare = "bag", rows = 147, route = ["group walk"] }
 replace-short = { case = "replace-short", crates = "query", query = "replace-short/replace", data = "labels rows=5000", calls = 1, compare = "bag", rows = 1, value = "272626", route = ["group"], bound = -0.95 }
 fits = { case = "fits", crates = "query", query = "fits/both", data = "pages rows=0 both=131072", args = ["--reason", "rdfs"], after = "one", fits = 2760000, compare = "bag", rows = 131072, route = ["scan"] }

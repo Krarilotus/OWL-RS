@@ -14,6 +14,7 @@ import hashlib
 import json
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tomllib
@@ -40,7 +41,7 @@ START, SHORT = "same", 25_000
 # The rows that stand first, and those of which nothing is known.
 MORE, UNKNOWN = ("more", "gain shrank", "no longer fits"), ("no count", "not comparable", "not compared", "unsteady")
 # What of a row's definition changes nothing of its count.
-BESIDE = ("bound", "case", "compare", "crates", "route")
+BESIDE = ("bound", "case", "code", "compare", "crates", "route")
 HEAD = """\
 **One thread, in memory, small data, after warm-up, no HTTP.** And instructions alone: what threads share, trips to memory
 and waiting can cost far more time, so "no more" and "fewer" are not level or faster, and only a time clears a row. A large
@@ -50,6 +51,10 @@ copy counts byte by byte, though it takes next to no time. Both sides run the pe
 
 def release() -> dict[str, str]:
     return tomllib.loads((HERE / "night.toml").read_text(encoding="utf-8"))["release"]
+
+
+def simulated() -> dict:
+    return tomllib.loads((HERE / "night.toml").read_text(encoding="utf-8"))["code"]
 
 
 def listed(crates: str = "all") -> dict[str, dict]:
@@ -176,13 +181,13 @@ def ask(name: str, row: dict, side: str, argv: list[str], work: Path, out: Path)
     return found
 
 
-def count(key: tuple, argv: list[str], hashes: dict, work: Path, out: Path) -> str:
-    """One counted process, of the program whose hash is on record: its line of counts.tsv."""
+def count(key: tuple, argv: list[str], flags: list[str], hashes: dict, work: Path, out: Path) -> str:
+    """One counted process, of the program whose hash is on record: its line of counts.tsv. FLAGS leave its count as it is."""
     (side, *what), lab, code = key, argv[0] == "./lab", 99
     log, said, place = out / "logs" / f"{'-'.join(map(str, key))}.log", f"{'-'.join(map(str, what))}.json", work / side
     env = {"RAYON_NUM_THREADS": "1", "VALGRIND_LIB": "../valgrind/usr/libexec/valgrind"}
     if hashlib.sha256((place / argv[0]).read_bytes()).hexdigest() == hashes[f"lab-{side}" if lab else side]:
-        code = run(["../valgrind/usr/bin/valgrind", "--tool=callgrind", "--callgrind-out-file=/dev/null", *argv, *(["--json", said] if lab else [])], log, env, place)
+        code = run(["../valgrind/usr/bin/valgrind", "--tool=callgrind", "--callgrind-out-file=/dev/null", *flags, *argv, *(["--json", said] if lab else [])], log, env, place)
     if (place / said).exists():
         shutil.move(place / said, f"{log}.json")
     text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
@@ -194,7 +199,7 @@ def count(key: tuple, argv: list[str], hashes: dict, work: Path, out: Path) -> s
 def job(crates: str, work: Path, out: Path) -> None:
     rows = listed(crates)
     # What this job counts, for its report: the list may have changed by then.
-    (out / "plan.json").write_text(json.dumps({"start": START, "runs": RUNS, "release": release(), "crates": crates, "of": len(listed()), "rows": rows}, indent=1) + "\n", encoding="utf-8")
+    (out / "plan.json").write_text(json.dumps({"start": START, "code": simulated(), "runs": RUNS, "release": release(), "crates": crates, "of": len(listed()), "rows": rows}, indent=1) + "\n", encoding="utf-8")
     hashes = dict(reversed(line.split()) for file in ("sha256.txt", "lab-sha256.txt")
                   for line in (out / file).read_text(encoding="utf-8").splitlines())
     files = generate(rows, work)
@@ -209,7 +214,7 @@ def job(crates: str, work: Path, out: Path) -> None:
         found = {name: {side: asked[name, side].result() for side in SIDES} for name, side in asked if side == "before"}
         (out / "asked.json").write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
         # Both sides in turns; every command is ready before the first run, as some write its files.
-        planned = [((side, name, calls, run), command(name, row, side, calls, files, work))
+        planned = [((side, name, calls, run), command(name, row, side, calls, files, work), simulated()["flags"] if "code" in row and run <= simulated()["runs"] else [])
                    for run in range(1, RUNS + 1) for name, row in rows.items() if "fits" not in row for calls in row["sizes"] for side in SIDES]
         lines = list(pool.map(lambda one: count(*one, hashes, work, out), planned))
     (out / "counts.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -289,6 +294,21 @@ def plant(rows: dict, found: dict) -> str | None:
     says, _ = verdict(beyond, spread, rows[name]["bound"])
     mine |= {"says": "planted", "why": [f"{100 * beyond:+.2f} % beyond {rows[name]['planted']}, {100 * (PLANTED - 1):.0f} % planted"]}
     return None if says == "more" and FOUND[0] <= beyond <= FOUND[1] else f"the planted loss came out as {100 * beyond:+.2f} %, {says}"
+
+
+def missed(out: Path, name: str, row: dict, code: dict) -> dict:
+    """The code lines a call of the row misses in the last level and the branches it mispredicts, on both sides, by its simulated runs."""
+    each = []
+    for side in SIDES:
+        medians = []
+        for calls in row["sizes"]:
+            texts = [(out / f"logs/{side}-{name}-{calls}-{run}.log").read_text(encoding="utf-8", errors="replace") for run in range(1, code["runs"] + 1)]
+            seen = [dict(zip(*(re.search(rf"{line}\s*: (.+)", text)[1].split() for line in ("Events", "Collected")))) for text in texts]
+            medians.append([statistics.median(sum(int(x[event]) for event in events) for x in seen) for events in (("ILmr",), ("Bcm", "Bim"))])
+        each.append([(large - small) / (row["sizes"][1] - row["sizes"][0]) for small, large in zip(*medians)])
+    lines, branches = map(list, zip(*each))
+    timed = lines[1] - lines[0] >= max(code["least"], code["more"] * lines[0])
+    return {"lines": lines, "branches": branches} | ({"time": "to be timed: it misses more code lines"} if timed else {})
 
 
 def git(*args: str) -> str | None:
@@ -393,6 +413,8 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
             else:
                 found |= {name: judge({}, name, plan, asked) for name, row in rows.items() if "fits" in row}
                 said["planted"] = plant(rows, found) or "found"
+                for name in (name for name, row in rows.items() if "code" in row and "ratio" in found[name][1]):
+                    found[name][1].update(missed(out, name, rows[name], plan["code"]))
                 if said["planted"] != "found":
                     found = report.alike(f"no count: {said['planted']}", rows)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -426,12 +448,13 @@ def table(said: dict) -> str:
             f"{part}{len(rows)}{of} rows for {said['cases']}. {more} counted more than their bound against {pair.partition(' to ')[0] or 'the release'}, "
             f"{best}; {within} more, within their bound; {unknown} not known{f'; {astray} off their route' if astray else ''}.** "
             f"Planted loss: {said['planted'] or 'not looked for'}. Job {said['job']}.", "", HEAD.format(tool=said["tool"] or "one commit"), "",
-            "| row | instructions | change | above its best | spread | before, a call | after | time | |", "|---|---|---|---|---|---|---|---|---|"]
+            "| row | instructions | change | above its best | spread | before, a call | after | code lines missed | branches mispredicted | time | |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for row in rows:
         above = f"{100 * row['above']:+.2f} % ({row['best']})" if "above" in row else "not known"
         above = f"**{above}**" if row.get("rose") else above
         figures = [f"{100 * row['change']:+.2f} %", above, f"{100 * row['spread']:.2f} %", f"{row['before']:,.0f}", f"{row['after']:,.0f}"] if "change" in row else ["-", above, "-", "-", "-"]
         says = f"**{row['says']}**" if row["says"] in MORE + UNKNOWN else row["says"]
+        figures += [f"{row[x][0]:,.0f} to {row[x][1]:,.0f}" if x in row else "-" for x in ("lines", "branches")]
         text.append(f"| {row['row']} | {says} | {' | '.join(figures)} | {row['time']} | {'; '.join(row.get('why', []))} |")
     return "\n".join([*text, "", f"{said['best']}. {said['labs']}", "", said["where"]]).rstrip() + "\n"
 

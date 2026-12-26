@@ -105,6 +105,9 @@ accepts everything they hold, the other rows' rises too.
 | not comparable, not compared | the sides answer differently, or one of them doesn't build; both are one program |
 | no count | a run failed or answered wrongly; every row, if the job didn't end well or a file is missing |
 
+- **Code lines missed, branches mispredicted,** v1.5.0 to the head, a call: for the smallest rows, simulated in three of
+  their runs with a second-level cache (`[code]` in `night.toml`). A query can be slower at the same count because the
+  processor waits for code. The figures judge nothing; where a row misses clearly more lines, it is to be timed.
 - **The planted loss:** one row's query runs 2 % more often on the head than the row says. If the report
   doesn't find that, beyond what the same query's own row shows, no row counts.
 - **The route:** where a side's plan lacks an operator the row names, the row says so beside its figure, which
