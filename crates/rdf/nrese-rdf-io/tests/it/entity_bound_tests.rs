@@ -259,5 +259,31 @@ fn declarations_alone_expand_nothing_and_a_refusal_is_recovered_from() {
         "recovering after a refusal",
         same(got, vec![None, Some(&v)]),
     );
+    // What a skipped element includes takes nothing of the allowance: together the two would pass it.
+    let twice = format!(
+        r#"<!DOCTYPE rdf:RDF [<!ENTITY x "{}">]>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="http://e/">
+<rdf:Description rdf:about="bad iri"><e:p>{}</e:p></rdf:Description>
+<rdf:Description rdf:about="http://e/s"><e:p>{}</e:p></rdf:Description>
+</rdf:RDF>"#,
+        "a".repeat(1 << 16),
+        "&x;".repeat(130),
+        "&x;".repeat(20),
+    );
+    let items: Vec<Result<usize, String>> = RdfParser::from_format(RdfFormat::RdfXml)
+        .recovering()
+        .for_slice(twice.as_bytes())
+        .take(5)
+        .map(|item| match item {
+            Ok(quad) => Ok(quad.object.to_string().len()),
+            Err(error) => Err(error.to_string()),
+        })
+        .collect();
+    let read = matches!(&items[..], [Err(_), Ok(length)] if *length > 20 << 16);
+    table.row(
+        false,
+        "the allowance after a skipped element",
+        read.then_some(()).ok_or_else(|| format!("{items:?}")),
+    );
     table.done();
 }

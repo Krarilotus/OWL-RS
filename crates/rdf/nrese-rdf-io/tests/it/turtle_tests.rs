@@ -494,6 +494,39 @@ fn an_error_inside_a_multi_line_token_has_a_position() {
     assert!(error.to_string().contains("line"), "{error}");
 }
 
+/// Recovering, a read error behind a refused term comes after the term's error, which tells what was
+/// read until there, and ends the document: in Turtle inside the statement, in RDF/XML inside the
+/// element.
+#[test]
+fn a_read_error_behind_a_refused_term_is_the_next_error() {
+    struct Breaks;
+    impl Read for Breaks {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("the disk is gone"))
+        }
+    }
+    let xml = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:"><e:C r:about="bad iri"><e:p>1</e:p>"#;
+    for (format, text) in [
+        (RdfFormat::Turtle, "<urn:s> <urn:p> 1, <bad iri> ;"),
+        (RdfFormat::RdfXml, xml),
+    ] {
+        let mut read = RdfParser::from_format(format)
+            .recovering()
+            .for_reader(text.as_bytes().chain(Breaks));
+        match read.next() {
+            Some(Err(RdfParseError::Syntax(error))) => {
+                assert_eq!(error.statement().unwrap().lost, (2, true), "{format:?}");
+            }
+            other => panic!("{format:?}: {other:?}"),
+        }
+        assert!(
+            matches!(read.next(), Some(Err(RdfParseError::Io(_)))),
+            "{format:?}"
+        );
+        assert!(read.next().is_none(), "{format:?}");
+    }
+}
+
 /// A reader that gives at most `.1` bytes per call.
 struct Chunks<'a>(&'a [u8], usize);
 
