@@ -1061,9 +1061,10 @@ impl Context<'_> {
         let solutions = super::bind_graph(solutions, &graph, super::RowGraphs::Each(graph_of_row));
         // Where the search bound the graph variable itself, its column was replaced: what
         // the result no longer holds is released.
-        self.budget
-            .release(charged.saturating_sub(solutions.table.memory_bytes()));
-        self.returned_table_charge(solutions.table.memory_bytes());
+        let bytes = solutions.table.memory_bytes();
+        debug_assert!(charged >= bytes, "its charge");
+        self.budget.release(charged.saturating_sub(bytes));
+        self.returned_table_charge(bytes);
         Ok(solutions)
     }
 
