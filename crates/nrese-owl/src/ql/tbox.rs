@@ -77,8 +77,6 @@ pub struct Tbox {
     base_down: Vec<Vec<u32>>,
     /// Per role, the roles it is included in (itself too).
     sup: HashMap<Role, HashSet<Role>>,
-    /// The same by the role inclusions the materialisation applies.
-    base_sup: HashMap<Role, HashSet<Role>>,
     reflexive: HashSet<Term>,
     data: HashSet<Term>,
     /// Each universal property, with whether its target domain is data.
@@ -113,8 +111,8 @@ type TypeKey = (Role, Option<u32>, bool);
 struct Builder {
     tbox: Tbox,
     lists: bool,
-    /// Role inclusions: (sub, super, applied by the materialisation).
-    roles: Vec<(Role, Role, bool)>,
+    /// Role inclusions: (sub, super).
+    roles: Vec<(Role, Role)>,
     /// Generating axioms: (left, role, filler, data).
     generating: Vec<(u32, Role, Option<u32>, bool)>,
     fresh: HashMap<ExprId, u32>,
@@ -386,7 +384,7 @@ impl Tbox {
     /// inverses as inverses.
     pub fn sub_roles(&self, role: Role) -> Vec<Role> {
         let mut out: Vec<Role> = self
-            .base_sup
+            .sup
             .iter()
             .filter(|(_, sup)| sup.contains(&role))
             .map(|(&sub, _)| sub)
@@ -641,20 +639,20 @@ impl Builder {
             }
             Axiom::DisjointClasses(classes) => self.disjoint(classes),
             Axiom::SubObjectPropertyOf(chain, sup) if chain.len() == 1 => {
-                self.role(chain[0], *sup, true);
+                self.role(chain[0], *sup);
             }
             Axiom::EquivalentObjectProperties(properties) => {
                 for &a in properties {
                     for &b in properties {
                         if a != b {
-                            self.role(a, b, true);
+                            self.role(a, b);
                         }
                     }
                 }
             }
             Axiom::InverseObjectProperties(a, b) => {
-                self.role(*a, b.inverse(), true);
-                self.role(b.inverse(), *a, true);
+                self.role(*a, b.inverse());
+                self.role(b.inverse(), *a);
             }
             Axiom::ObjectPropertyDomain(property, class) => {
                 let left = self.basic(Basic::Exists(*property));
@@ -665,7 +663,7 @@ impl Builder {
                 self.superclass(o, left, *class, true);
             }
             Axiom::ObjectCharacteristic(Characteristic::Symmetric, property) => {
-                self.role(*property, property.inverse(), true);
+                self.role(*property, property.inverse());
             }
             // Read for anonymous individuals. Named ones' loops are QL's closure's
             // (`prp-refl-*`), not RL's: under RL its profile decides (DL44).
@@ -677,14 +675,14 @@ impl Builder {
             }
             Axiom::SubDataPropertyOf(a, b) => {
                 self.tbox.data.extend([*a, *b]);
-                self.role(ObjProp::Named(*a), ObjProp::Named(*b), true);
+                self.role(ObjProp::Named(*a), ObjProp::Named(*b));
             }
             Axiom::EquivalentDataProperties(properties) => {
                 self.tbox.data.extend(properties.iter().copied());
                 for &a in properties {
                     for &b in properties {
                         if a != b {
-                            self.role(ObjProp::Named(a), ObjProp::Named(b), true);
+                            self.role(ObjProp::Named(a), ObjProp::Named(b));
                         }
                     }
                 }
@@ -711,11 +709,11 @@ impl Builder {
         }
     }
 
-    /// A role inclusion; `base` if the materialisation applies it (`prp-spo1`,
-    /// `prp-inv1/2`, `prp-symp`, `prp-eqp1/2`): every one, through an inverse expression
-    /// too, since its facts are generalised triples (`x [owl:inverseOf p] y`).
-    fn role(&mut self, sub: Role, sup: Role, base: bool) {
-        self.roles.push((sub, sup, base));
+    /// A role inclusion, taken as one the materialisation applies (`prp-spo1`, `prp-inv1/2`,
+    /// `prp-symp`, `prp-eqp1/2`), through an inverse expression too, since its facts are
+    /// generalised triples (`x [owl:inverseOf p] y`).
+    fn role(&mut self, sub: Role, sup: Role) {
+        self.roles.push((sub, sup));
     }
 
     fn subclass(&mut self, o: &Ontology, sub: ExprId, sup: ExprId) {
@@ -867,21 +865,18 @@ impl Builder {
     }
 
     fn finish(mut self, builtin: BuiltinProperties) -> Tbox {
-        let data = self.tbox.data.clone();
+        let data = std::mem::take(&mut self.tbox.data);
         let object = |r: &Role| !data.contains(&r.named());
         // Role inclusions hold between the inverses too.
-        let mut edges: HashMap<Role, Vec<(Role, bool)>> = HashMap::new();
-        for &(sub, sup, base) in &self.roles {
-            edges.entry(sub).or_default().push((sup, base));
+        let mut edges: HashMap<Role, Vec<Role>> = HashMap::new();
+        for &(sub, sup) in &self.roles {
+            edges.entry(sub).or_default().push(sup);
             if object(&sub) && object(&sup) {
-                edges
-                    .entry(sub.inverse())
-                    .or_default()
-                    .push((sup.inverse(), base));
+                edges.entry(sub.inverse()).or_default().push(sup.inverse());
             }
         }
         let mut roles: HashSet<Role> = edges.keys().copied().collect();
-        roles.extend(edges.values().flatten().map(|&(r, _)| r));
+        roles.extend(edges.values().flatten().copied());
         roles.extend(self.generating.iter().map(|&(_, r, _, _)| r));
         roles.extend(self.tbox.basics.iter().filter_map(|b| match b {
             Basic::Exists(r) => Some(*r),
@@ -893,12 +888,12 @@ impl Builder {
                 .iter()
                 .flat_map(|&r| [ObjProp::Named(r), ObjProp::Inverse(r)]),
         );
-        let closure = |start: Role, base_only: bool| -> HashSet<Role> {
+        let closure = |start: Role| -> HashSet<Role> {
             let mut seen = HashSet::from([start]);
             let mut queue = vec![start];
             while let Some(r) = queue.pop() {
-                for &(next, base) in edges.get(&r).into_iter().flatten() {
-                    if (base || !base_only) && seen.insert(next) {
+                for &next in edges.get(&r).into_iter().flatten() {
+                    if seen.insert(next) {
                         queue.push(next);
                     }
                 }
@@ -908,17 +903,15 @@ impl Builder {
         let mut sorted: Vec<Role> = roles.into_iter().filter(object_or_named(&data)).collect();
         sorted.sort();
         for &rho in &sorted {
-            let sup = closure(rho, false);
-            let base_sup = closure(rho, true);
+            let sup = closure(rho);
             let from = self.basic(Basic::Exists(rho));
             let mut targets: Vec<Role> = sup.iter().copied().filter(|&s| s != rho).collect();
             targets.sort();
             for sigma in targets {
                 let to = self.basic(Basic::Exists(sigma));
-                self.include(from, to, base_sup.contains(&sigma));
+                self.include(from, to, true);
             }
             self.tbox.sup.insert(rho, sup);
-            self.tbox.base_sup.insert(rho, base_sup);
         }
         // Every individual has an edge of each top role and each role above it.
         // A stored edge is still required for the base domain and range rules.
@@ -1003,12 +996,8 @@ impl Builder {
             children.dedup();
             tbox.types[ty].children = children;
             let role = tbox.types[ty].role;
-            let mut sup: Vec<Role> = tbox
-                .sup
-                .get(&role)
-                .map_or_else(|| vec![role], |s| s.iter().copied().collect());
-            sup.sort();
-            for sigma in sup {
+            let itself = HashSet::from([role]);
+            for &sigma in tbox.sup.get(&role).unwrap_or(&itself) {
                 tbox.reaching.entry(sigma).or_default().push(ty);
             }
         }
