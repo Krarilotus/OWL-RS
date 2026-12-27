@@ -53,8 +53,9 @@ pub(super) fn changes_at(node: &GraphPattern) -> bool {
     )
 }
 
-/// What a filter's copies take, charged before they are made: `false` if refused. A
-/// conjunct whose copies are refused stays above, and the caller refuses the pattern.
+/// What a filter's copies take, charged before they are made: `false` if refused. A copy is
+/// made only for a second input that takes the same conjunct ([`spread`]). A conjunct whose
+/// copies are refused stays above, and the caller refuses the pattern.
 pub(super) type Charge<'c> = &'c dyn Fn(usize) -> bool;
 
 /// `pattern` with its filters pushed down, in every sub-pattern; their copies charged to
@@ -242,9 +243,10 @@ fn sink(
         |inner: Box<GraphPattern>, conjunct| Box::new(place(conjunct, variables, *inner, charge));
     let entered =
         |inner: Box<GraphPattern>, conjunct| Box::new(enter(conjunct, variables, *inner, charge));
-    // A copy per input it goes into.
-    let copies =
-        |inputs: usize| charge(inputs.saturating_mul(Node::Expression(&conjunct).held_bytes()));
+    // Whether its copies for `inputs` have room: one fewer than it goes into.
+    let copies = |inputs: usize| {
+        inputs <= 1 || charge((inputs - 1).saturating_mul(Node::Expression(&conjunct).held_bytes()))
+    };
     match pattern {
         // Into every input that binds all its variables; above the join if none does.
         GraphPattern::Join { inputs } => {
@@ -253,13 +255,9 @@ fn sink(
             if count == 0 || !copies(count) {
                 return Err(Box::new((conjunct, GraphPattern::Join { inputs })));
             }
+            let put = |conjunct, input| place(conjunct, variables, input, charge);
             Ok(GraphPattern::Join {
-                inputs: (inputs.into_iter().zip(into))
-                    .map(|(input, into)| match into {
-                        true => place(conjunct.clone(), variables, input, charge),
-                        false => input,
-                    })
-                    .collect(),
+                inputs: spread(conjunct, inputs, &into, put),
             })
         }
         GraphPattern::LeftJoin {
@@ -278,12 +276,13 @@ fn sink(
         GraphPattern::Union { inputs } if !copies(inputs.len()) => {
             Err(Box::new((conjunct, GraphPattern::Union { inputs })))
         }
-        GraphPattern::Union { inputs } => Ok(GraphPattern::Union {
-            inputs: inputs
-                .into_iter()
-                .map(|input| enter(conjunct.clone(), variables, input, charge))
-                .collect(),
-        }),
+        GraphPattern::Union { inputs } => {
+            let into = vec![true; inputs.len()];
+            let put = |conjunct, input| enter(conjunct, variables, input, charge);
+            Ok(GraphPattern::Union {
+                inputs: spread(conjunct, inputs, &into, put),
+            })
+        }
         // Conjuncts that end at the same place make one filter: the executor reads the
         // value ranges of a filter directly above a basic graph pattern.
         GraphPattern::Filter { expr, inner } => {
@@ -334,6 +333,28 @@ fn sink(
         }),
         other => Err(Box::new((conjunct, other))),
     }
+}
+
+/// `inputs` with `conjunct` `put` into each that `into` marks: moved into the last of them,
+/// copied for the others.
+fn spread(
+    conjunct: Expression,
+    inputs: Vec<GraphPattern>,
+    into: &[bool],
+    put: impl Fn(Expression, GraphPattern) -> GraphPattern,
+) -> Vec<GraphPattern> {
+    let last = into.iter().rposition(|&into| into);
+    let mut conjunct = Some(conjunct);
+    let mut own = |i: usize| match last == Some(i) {
+        true => conjunct.take(),
+        false => conjunct.clone(),
+    };
+    (inputs.into_iter().zip(into).enumerate())
+        .map(|(i, (input, &into))| match into.then(|| own(i)).flatten() {
+            Some(conjunct) => put(conjunct, input),
+            None => input,
+        })
+        .collect()
 }
 
 /// The conjuncts of `a && b && …`.
@@ -623,6 +644,42 @@ mod tests {
         };
         assert_eq!(super::push_filters(pattern.clone(), &refuse), pattern);
         assert!(asked.get() > 0);
+    }
+
+    /// Spec: a filter is moved to where it belongs, and a copy of it is made, and charged, only
+    /// for a second place: none for one part of a join, however deep, one for two parts, nine for
+    /// ten branches of a UNION; two filters each their own.
+    #[test]
+    fn a_filter_is_copied_only_for_a_second_place() {
+        let charged = |group: &str| {
+            let query = format!("PREFIX : <http://example.com/> SELECT * WHERE {{ {group} }}");
+            let Query::Select { pattern, .. } = SparqlParser::new().parse_query(&query).unwrap()
+            else {
+                panic!("not a SELECT");
+            };
+            let charged = std::cell::Cell::new(0);
+            let charge = |bytes: usize| {
+                charged.set(charged.get() + bytes);
+                true
+            };
+            super::push_filters(pattern, &charge);
+            charged.get()
+        };
+        let one = charged("?a :p ?b . ?b :q+ ?c FILTER(?b != :x)");
+        assert!(one > 0, "a copy for the second part");
+        for (group, copies) in [
+            ("?a :p ?b . ?b :q+ ?c FILTER(?a != :x)", 0),
+            ("?a :p ?b . ?b :q+ ?c FILTER(?a != :x) FILTER(?c != :x)", 0),
+            (
+                "{ ?a :p ?b . ?b :q+ ?c } UNION { ?b :r ?d } FILTER(?b != :x)",
+                2,
+            ),
+            ("?a :p ?b OPTIONAL { ?b :r ?d } FILTER(?a != :x)", 0),
+        ] {
+            assert_eq!(charged(group), copies * one, "{group}");
+        }
+        let branches = ["{ ?a :p ?b }"; 10].join(" UNION ");
+        assert_eq!(charged(&format!("{branches} FILTER(?b != :x)")), 9 * one);
     }
 
     #[test]
