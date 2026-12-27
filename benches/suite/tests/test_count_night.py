@@ -349,24 +349,24 @@ class Report(unittest.TestCase):
         tag = self.two(1000, 1060)
         # Level with v0, and 6 % above v-1 as v0 is: no cry, but a place above the quiet rows and in the first line.
         row = self.tonight(1060, 1060, tag)
-        self.assertEqual((row["says"], row["first"]["says"], row["first"]["new"]), ("no more", "slower", False))
+        self.assertEqual((row["says"], row["first"]["says"], row["first"]["new"]), ("no more", "open", False))
         self.assertAlmostEqual(row["first"]["change"], 0.06)
         self.assertEqual(self.said["rows"][0]["row"], "other")
         lines = night.table(self.said).splitlines()
-        self.assertIn("; 1 slower than v-1 and open: other; ", lines[0])
+        self.assertIn("; 1 open against v-1: other; ", lines[0])
         self.assertIn("| against v-1 |", next(line for line in lines if line.startswith("| row |")))
         self.assertIn("| +6.00 %, open |", next(line for line in lines if line.startswith("| other |")))
         # Two spreads: within half a bound of the limit (0.5 %) it is about level. Repaired, it is open no more.
-        for after, says in ((1007.6, "slower"), (1007.4, "about level"), (1002.6, "about level"), (1002.4, "no slower"), (900, "no slower")):
+        for after, says in ((1007.6, "open"), (1007.4, "about level"), (1002.6, "about level"), (1002.4, "no more"), (900, "no more")):
             with self.subTest(after):
                 self.assertEqual(self.tonight(1060, after, tag)["first"]["says"], says)
-        self.assertIn("; 0 slower than v-1 and open; ", night.table(self.said).splitlines()[0])
+        self.assertIn("; 0 open against v-1; ", night.table(self.said).splitlines()[0])
 
     def test_a_row_that_became_slower_than_the_first_release_stands_first_once(self):
         tag = self.two(1000, 1000)
         # 0.4 % a night, each within its bound of v0's night before, or at once.
         row = self.tonight(1000, 1008, tag)
-        self.assertEqual((row["says"], row["first"]["says"], row["first"]["new"], self.said["rows"][0]["row"]), ("more", "slower", True, "other"))
+        self.assertEqual((row["says"], row["first"]["says"], row["first"]["new"], self.said["rows"][0]["row"]), ("more", "open", True, "other"))
         self.assertIn("| **+0.80 %, open, new** |", night.table(self.said))
         self.assertFalse(self.tonight(1000, 1008, tag, self.kept("last"))["first"]["new"])
 
@@ -377,7 +377,7 @@ class Report(unittest.TestCase):
         self.assertEqual((row["says"], row["first"]["says"], "above" in row), ("no more", "to be counted again", False))
         self.assertIn("; 1 to be counted again against v-1: other; ", night.table(self.said).splitlines()[0])
         # A classification may differ by its whole bound from job to job.
-        for landing, says in (("rebuild", "to be counted again"), ("classify-horn", "slower")):
+        for landing, says in (("rebuild", "to be counted again"), ("classify-horn", "open")):
             with self.subTest(landing):
                 self.rows["other"] = {"case": "c", "crates": ["nrese-store"], "landing": landing, "bound": 0.01, "sizes": [100, 200]}
                 self.asked.pop("other", None)
@@ -389,7 +389,7 @@ class Report(unittest.TestCase):
 
     def test_a_direct_count_of_the_first_release_is_taken_and_tells_a_wrong_product(self):
         tag = self.two(1000, 1060)
-        for direct, says, change in ((1062, "slower", 0.062), (1070, "to be counted again", None)):
+        for direct, says, change in ((1062, "open", 0.062), (1070, "to be counted again", None)):
             with self.subTest(direct):
                 with mock.patch.multiple(self, pair="9" * 40 + " " + "b" * 40, calls={**self.calls, ("before", "other"): 1000, ("after", "other"): direct}):
                     self.report()
@@ -422,7 +422,28 @@ class Report(unittest.TestCase):
         row = self.tonight(1000, 1100, tag)
         self.assertEqual((row["says"], row["first"]["says"], row["rose"]), ("more", "answers otherwise", True))
         self.assertAlmostEqual(row["above"], 0.1)
-        self.assertIn("; 0 slower than v-1 and open; ", night.table(self.said).splitlines()[0])
+        self.assertIn("; 0 open against v-1; ", night.table(self.said).splitlines()[0])
+        # A table from before this tool has no counts of such a row, only its ratio.
+        old = json.loads(Path(tag).read_text(encoding="utf-8"))
+        for one in old["rows"]:
+            if one["row"] == "other":
+                del one["before"], one["after"]
+        Path(tag).write_text(json.dumps(old), encoding="utf-8")
+        row = self.tonight(1000, 1100, tag)
+        self.assertEqual((row["says"], row["first"]["says"], row["rose"]), ("more", "answers otherwise", True))
+
+    def test_a_gain_that_has_to_stay_is_held_against_the_first_release_alone(self):
+        self.rows["other"] = {**self.rows["other"], "bound": -0.5}
+        tag = self.two(1000, 400)
+        self.assertEqual(next(row for row in self.said["rows"] if row["row"] == "other")["says"], "fewer")
+        # v0 has the gain already: level with it is no loss, and more than it is one by the usual bound.
+        for after, says, first in ((400, "no more", "no more"), (404, "more", "no more"), (510, "more", "open")):
+            with self.subTest(after):
+                row = self.tonight(400, after, tag)
+                self.assertEqual((row["says"], row["first"]["says"]), (says, first), row)
+        # Counted against v-1 itself, the row says so.
+        self.two(1000, 510)
+        self.assertEqual(next(row for row in self.said["rows"] if row["row"] == "other")["says"], "gain shrank")
 
     def test_a_table_that_is_no_basis_is_left_out_and_named(self):
         self.report()
