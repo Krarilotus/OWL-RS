@@ -191,11 +191,11 @@ class PushTierMonotone(unittest.TestCase):
                 self.assertEqual(code, 0, out)
 
     def test_one_crates_file_runs_its_checks_and_its_dependents_fast_tests(self):
-        # Worked by hand from the push tier's description (scripts/check.sh's header): alpha changed,
+        # Worked by hand from the push tier's case (scripts/check.sh): alpha changed,
         # beta depends on it; a crate's sources reach the crate scan (its own step); the source scans run
         # on every push (none listed here). The fixture's reading of a run, checked once.
         _, stdout, calls, out = self.runs[frozenset({"crates/alpha/src/lib.rs"})]
-        steps = {"fmt", "clippy", "docs", "W3C data", "test", "seeds", "locks", "features", "crates alone",
+        steps = {"fmt", "clippy", "docs", "W3C data", "test", "seeds", "crates alone",
                  "source scans", "crate scan"}
         expected = {("step", s) for s in steps} | {("clippy", "alpha"), ("test", "alpha", "full"),
                                                    ("test", "alpha", "fast"), ("test", "beta", "fast"),

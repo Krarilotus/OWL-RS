@@ -330,11 +330,11 @@ class QuickTier(unittest.TestCase):
         # longer compiles with this change is found (24 Dec 2026: two packages, each compiling alone, didn't
         # together), and the workspace's docs, whose links into alpha can break too; all of alpha's tests, the
         # W3C data there for them; nrese-server's generated views; one
-        # seed of alpha's random tests; beta's explorer target; the lock files and the test-only features,
-        # though no Cargo file changed, and alpha compiled on its own, as push has them (the checklist's one
-        # command, 22 Nov 2026: push's steps that run no test); the source scans (none listed here); the
+        # seed of alpha's random tests; beta's explorer target; alpha compiled on its own, as push has it (the
+        # checklist's one command, 22 Nov 2026: push's steps that run no test); the source scans (none listed here); the
         # crate scan, which alpha's source reaches (push's selection, contracts.py). Not beta's tests or beta
-        # alone, Miri, the other suite contracts (none reads it).
+        # alone, Miri, the other suite contracts (none reads it), nor the lock files and the test-only features (no
+        # Cargo file changed).
         alone = "guarded check --locked -p alpha --lib --bins --tests"
         fallback = ["guarded clippy --locked --workspace --all-targets",
                     "guarded doc --locked --workspace --no-deps",
@@ -352,7 +352,7 @@ class QuickTier(unittest.TestCase):
                    "guarded nextest list --locked --message-format json -p beta",
                    "guarded nextest run --locked --no-fail-fast -p beta -E (binary_id(beta) & test(explore::))", alone]
         steps = {"fmt", "message strings", "clippy", "docs", "W3C data", "test", "generated views", "seeds", "explorer",
-                 "locks", "features", "crates alone", "source scans", "crate scan"}
+                 "crates alone", "source scans", "crate scan"}
         for has, want in (("", fallback), ("1", nextest)):
             with self.subTest(nextest=bool(has)):
                 code, got, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST=has)
@@ -365,18 +365,20 @@ class QuickTier(unittest.TestCase):
 
     def test_what_a_package_changes_beside_the_crates_is_checked_too(self):
         # Spec (24 Dec 2026: a package has no push tier of its own): the bench harness, the console and nrese-exec's
-        # doc tests run where their files changed, as in push; a workspace-wide file with no crate found is no pass.
-        for file, step in (("benches/nrese-bench-harness/src/main.rs", "clippy (bench harness)"),
+        # doc tests run where their files changed, as in push; the lock files and the test-only features where what
+        # they rest on did, the toolchain and Cargo's settings too; a workspace-wide file with no crate found is no pass.
+        for file, *want in (("benches/nrese-bench-harness/src/main.rs", "clippy (bench harness)"),
                            ("apps/nrese-console/src/a.ts", "console dependencies"),
                            ("crates/nrese-exec/src/region.rs", "doc tests (nrese-exec)"),
                            ("crates/nrese-store/examples/perf_lab/views.rs", OVER_RELEASE),
                            ("benches/count/src/main.rs", OVER_RELEASE), ("benches/count/Cargo.toml", OVER_RELEASE),
-                           ("benches/count/night.toml", OVER_RELEASE), (".cargo/config.toml", OVER_RELEASE),
-                           ("scripts/lib/over-release.sh", OVER_RELEASE)):
+                           ("benches/count/night.toml", OVER_RELEASE), (".cargo/config.toml", OVER_RELEASE, "locks", "features"),
+                           ("scripts/lib/over-release.sh", OVER_RELEASE),
+                           ("Cargo.lock", "locks", "features"), ("rust-toolchain.toml", "locks", "features")):
             for mode in ("quick", "push"):
                 with self.subTest(file=file, mode=mode):
                     _, steps, _, out = self.tier(mode, [file])
-                    self.assertIn(step, steps, f"SPEC quick-beside\n{out}")
+                    self.assertLessEqual(set(want), set(steps), f"SPEC quick-beside\n{out}")
         for mode in ("quick", "push"):
             code, steps, _, out = self.tier(mode, ["Cargo.lock"], METADATA_FAILS="1")
             self.assertEqual((code, steps), (2, {}), f"SPEC crates-told: {mode}\n{out}")
@@ -463,7 +465,7 @@ class QuickTier(unittest.TestCase):
                 self.assertEqual(lines, [want, want], "SPEC quick-same-crates")
 
     def test_miri_runs_when_the_pushed_range_changes_nrese_exec_whatever_the_jobs_origin(self):
-        # Spec (check.sh exec_changed; the push tier's header): Miri's step and nrese-exec's doc tests run
+        # Spec (check.sh exec_changed; the push tier's case): Miri's step and nrese-exec's doc tests run
         # when the pushed range, the gate's list, names a file under crates/nrese-exec (as git lists it, or
         # quoted, as git lists a path with a tab, quote or backslash), and only then; an empty list (the
         # range changed no file) runs neither. Where the job's checkout left its origin's
