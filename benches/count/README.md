@@ -94,7 +94,8 @@ accepts everything they hold, the other rows' rises too. A row with a wider boun
 - Only a table whose processes started like today's counts: relative paths, a fixed environment, the same settings of the C
   library. After a change of these the first table says in its first line that the tool has changed; count the heads that
   hold a best once more.
-- Only a head in this head's history counts, so a package isn't held against a line it doesn't hold.
+- Only a head in this head's history counts, so a package isn't held against a line it doesn't hold; and a release's tag,
+  which every head is held against, though a patch release stands on a branch of its own.
 - "Not known" is not "unchanged". Under the table stands how many rows have a best, and which tables were left out.
 
 **A table clears only what its rows run.** A change in code that no row runs shows as no more.
