@@ -120,6 +120,7 @@ Known bypasses:
 - `crates/nrese-engine/src/term/vectors.rs:136`: Vector-space growth parses literals and pushes persistent vectors without a budget parameter; :287 only reports bytes.
 - `crates/nrese-shacl/src/compile.rs`: `compile_with` builds the shapes and uses a walk stack, both linear in the compiled shapes graph and uncharged; their regular expressions are charged.
 - `crates/nrese-shacl/src/validate.rs:143`: Validator precomputes class/subclass lists into a plain map at :159 without reserving this container there.
+- `crates/nrese-sparql/src/native/mod.rs:999`: a query's whole pattern is copied, uncharged, before its filters are pushed down, and every leaf of it for the other two rewritings (`crates/nrese-sparql/src/plan/mod.rs:112`): as long as the query's text, whatever the data.
 - `crates/nrese-sparql/src/native/mod.rs:1173`: `Solutions` owns a plain IdTable without carrying its charge; manual produced/consumed accounting elsewhere must stay synchronized.
 - `crates/nrese-exec/src/graph.rs:118`: Plain closure produces a growing IdTable with no budget argument.
 - `crates/nrese-exec/src/graph.rs:148`: Transitive closure produces a plain Vec of potentially quadratic pairs without reservation; :155 constructs the output.
