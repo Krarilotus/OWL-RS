@@ -2657,7 +2657,8 @@ impl<'a> Context<'a> {
     /// they are few ([`Context::few_of`]); then a UNION is read arm by arm, and stops at the one
     /// that brings enough. Anything else is evaluated whole. A SERVICE with a written IRI is asked
     /// in an OPTIONAL after no rows too, on its own: its failure fails the query. So it is where the
-    /// rows have more values than one request takes: once, without them.
+    /// rows have more values than one request takes, or the block may not bind them: once, without
+    /// them.
     fn eval_limited(&self, pattern: &GraphPattern, limit: usize) -> NativeResult<Solutions> {
         let is_search = |p: &GraphPattern| matches!(p, GraphPattern::Service { name, .. } if vectors::is_search(name));
         match pattern {
@@ -2688,8 +2689,16 @@ impl<'a> Context<'a> {
                         self.consumed(keys);
                         many
                     };
-                    let values = || self.keys(&left, &sets::in_scope(inner));
-                    if !written || !(left.table.is_empty() || values().is_some_and(many)) {
+                    // A value the block may leave unbound would join each of its rows.
+                    let certain = pushdown::certain(inner);
+                    let open = |v: &Variable| left.column(v).is_some() && !certain.contains(v);
+                    let more = || {
+                        left.table.len() > crate::service::BIND_CHUNK
+                            && self.keys(&left, &certain).is_some_and(many)
+                    };
+                    let alone =
+                        left.table.is_empty() || sets::in_scope(inner).iter().any(open) || more();
+                    if !written || !alone {
                         let attach = federation::Attach::Optional(expression.as_ref());
                         return self.service_attached(name, inner, *silent, left, attach);
                     }
