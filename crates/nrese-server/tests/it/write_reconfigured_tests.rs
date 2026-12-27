@@ -780,3 +780,115 @@ async fn write_without_fired_stop_still_commits_before_reconfiguration_rebuild()
         "switch rebuild under owl2-rl must include the committed write"
     );
 }
+
+/// Spec (docs/ops/http-api.md, `DELETE /api/v1/repositories/{id}`: the repository is removed
+/// for good at once): a write that hasn't committed when the removal is answered is refused
+/// as any write to a retired pipeline is (503 with `Retry-After`) and publishes nothing. Sent
+/// again, it finds no repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_held_at_its_commit_while_its_repository_is_removed_is_refused() {
+    const REPOSITORY: &str = "/api/v1/repositories/removed";
+    let state = test_state_with_store_config(
+        StoreConfig::in_memory(),
+        PolicyConfig::default(),
+        ReasonerConfig::for_mode(ReasoningMode::Rdfs),
+    )
+    .expect("server state");
+    let app = crate::support::build_app(state.clone());
+    let json = Some("application/json");
+    let created = send(&app, Method::PUT, REPOSITORY, json, "{}")
+        .await
+        .expect("creation");
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let repository = state.repositories().get("removed").unwrap();
+    let pipeline = repository.pipeline.read().clone();
+
+    let hold = pipeline.hold_before_commit_claim();
+    let write = |app: Router| async move {
+        let uri = format!("{REPOSITORY}/update");
+        let update = Some("application/sparql-update");
+        send(&app, Method::POST, &uri, update, WRITTEN_UPDATE)
+            .await
+            .expect("write request")
+    };
+    let held = tokio::spawn(write(app.clone()));
+    hold.wait(DEADLINE);
+    let removed = send(&app, Method::DELETE, REPOSITORY, None, "")
+        .await
+        .expect("removal");
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    assert!(hold.release(DEADLINE), "the write went on before release");
+
+    let answer = held.await.expect("write task joined");
+    assert_eq!(
+        answer.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        answer.body
+    );
+    assert_eq!(answer.retry_after.as_deref(), Some("1"));
+    let published = pipeline
+        .store()
+        .execute_query_str(&format!("ASK {{ {WRITTEN_TRIPLE} }}"))
+        .expect("the removed store's state");
+    let published = String::from_utf8(published.payload).expect("UTF-8");
+    assert!(published.contains("false"), "{published}");
+    let again = write(app).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+}
+
+/// Spec (docs/ops/http-api.md, `/healthz`: public liveness): a server with one thread for its
+/// requests answers it while a removal waits, on either route, here for a change of the
+/// repository's reasoning that itself waits for a held commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_server_answers_while_a_removal_waits_for_a_commit() {
+    const REPOSITORY: &str = "/api/v1/repositories/removed";
+    let json = Some("application/json");
+    for route in [REPOSITORY, "/repositories/removed"] {
+        let state = test_state_with_store_config(
+            StoreConfig::in_memory(),
+            PolicyConfig::default(),
+            ReasonerConfig::for_mode(ReasoningMode::Rdfs),
+        )
+        .expect("server state");
+        let app = crate::support::build_app(state.clone());
+        let request = |method, uri, content_type, body| {
+            let app = app.clone();
+            tokio::spawn(async move { send(&app, method, uri, content_type, body).await.unwrap() })
+        };
+        let created = request(Method::PUT, REPOSITORY, json, "{}").await.unwrap();
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        let repository = state.repositories().get("removed").unwrap();
+        let pipeline = repository.pipeline.read().clone();
+        let hold = pipeline.hold_before_commit_claim();
+        let update = Some("application/sparql-update");
+        let uri = "/api/v1/repositories/removed/update";
+        let write = request(Method::POST, uri, update, WRITTEN_UPDATE);
+        hold.wait(DEADLINE);
+        let rl = r#"{"reasoning":"owl2-rl"}"#;
+        let change = request(Method::PATCH, REPOSITORY, json, rl);
+        while !pipeline.is_retired() {
+            assert!(!change.is_finished(), "the change doesn't wait");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // One task, the removal first: if it keeps the thread, the other isn't asked. This
+        // thread waits without the runtime, whose clock would stand still too.
+        let (answered, heard) = std::sync::mpsc::channel();
+        let both = tokio::spawn(async move {
+            let removal = send(&app, Method::DELETE, route, None, "");
+            let alive = async {
+                let answer = send(&app, Method::GET, "/healthz", None, "").await;
+                answered.send(answer.unwrap().status).unwrap();
+            };
+            tokio::join!(removal, alive).0.unwrap()
+        });
+        let alive = heard.recv_timeout(DEADLINE);
+        let waits = !both.is_finished();
+        assert!(hold.release(DEADLINE), "the write went on before release");
+        assert_eq!(alive, Ok(StatusCode::OK), "{route}");
+        assert!(waits, "{route}: the removal didn't wait");
+        assert_eq!(write.await.unwrap().status, StatusCode::NO_CONTENT);
+        assert_eq!(change.await.unwrap().status, StatusCode::OK);
+        assert_eq!(both.await.unwrap().status, StatusCode::NO_CONTENT);
+    }
+}

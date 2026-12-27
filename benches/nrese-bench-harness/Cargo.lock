@@ -1167,6 +1167,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.2",
  "hashbrown 0.16.1",
+ "memchr",
  "nrese-dl",
  "nrese-engine",
  "nrese-exec",

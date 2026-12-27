@@ -223,6 +223,70 @@ fn a_long_group_reference_is_read_in_one_pass() {
     assert_eq!(value(&expression), Some(expected));
 }
 
+/// Spec: XPath and XQuery Functions 3.1 §19.2: a cast from a string first normalizes its white
+/// space as the target type's `whiteSpace` facet says: collapsed for every type but
+/// `xsd:string`, which keeps it. What is left has to be a lexical form of the type: a space
+/// inside, or a no-break space or a form feed before it, is none. A typed literal isn't such a
+/// string: with a space it is outside its type's lexical space (RDF 1.1 Concepts §5.1), so it has
+/// no value.
+#[test]
+fn a_cast_from_a_string_collapses_its_white_space() {
+    let mut wrong = Vec::new();
+    for (target, text, expected) in [
+        ("boolean", "true", "true"),
+        ("boolean", "0", "false"),
+        ("double", "1.5", "1.5"),
+        ("double", "-INF", "-INF"),
+        ("float", "1.5", "1.5"),
+        ("decimal", "+01.50", "1.5"),
+        ("integer", "+0042", "42"),
+        ("date", "2024-02-29", "2024-02-29"),
+        ("dateTime", "2024-02-29T10:00:00Z", "2024-02-29T10:00:00Z"),
+        ("time", "10:00:00", "10:00:00"),
+        ("duration", "P1Y2DT3H", "P1Y2DT3H"),
+        ("yearMonthDuration", "P1Y2M", "P1Y2M"),
+        ("dayTimeDuration", "P2DT3H", "P2DT3H"),
+        ("gYear", "2024", "2024"),
+        ("gYearMonth", "2024-02", "2024-02"),
+        ("gMonth", "--02", "--02"),
+        ("gMonthDay", "--02-29", "--02-29"),
+        ("gDay", "---29", "---29"),
+    ] {
+        let cast = |text: &str| format!("<http://www.w3.org/2001/XMLSchema#{target}>({text})");
+        let inside = format!("{} {}", &text[..1], &text[1..]);
+        for (written, expected) in [
+            (format!("\"{text}\""), Some(expected)),
+            (format!("\" {text} \""), Some(expected)),
+            (format!("\"\\t\\r\\n  {text}\\n\""), Some(expected)),
+            (format!("\"\\n{text}\""), Some(expected)),
+            (format!("\"{text}\\r\""), Some(expected)),
+            (
+                format!("\"{inside}\""),
+                text[1..].is_empty().then_some(expected),
+            ),
+            (format!("\"\u{a0}{text}\""), None),
+            (format!("\"\\f{text}\""), None),
+            (
+                format!("\" {text} \"^^<http://www.w3.org/2001/XMLSchema#{target}>"),
+                None,
+            ),
+            ("\"  \"".to_owned(), None),
+        ] {
+            let found = value(&cast(&written));
+            if found.as_deref() != expected {
+                wrong.push(format!("{}: {found:?}, not {expected:?}", cast(&written)));
+            }
+        }
+    }
+    let string = value("<http://www.w3.org/2001/XMLSchema#string>(\" 1.5 \")");
+    assert_eq!(string.as_deref(), Some(" 1.5 "));
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // A FILTER keeps the row such a text belongs to: " 9 " of the lengths " 4 " and " 9 ".
+    let length = r#"CONCAT(" ", STR(STRLEN(?l)), " ")"#;
+    let above = format!("<http://www.w3.org/2001/XMLSchema#double>({length}) > 4.5");
+    assert_eq!(labels_kept(&above), Ok(1));
+}
+
 /// How many of the two resources labelled "word" and "two words" `condition` keeps, a FILTER
 /// over their label `?l`; or the query's error.
 fn labels_kept(condition: &str) -> Result<usize, String> {

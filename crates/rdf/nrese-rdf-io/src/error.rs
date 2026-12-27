@@ -58,6 +58,9 @@ pub struct SkippedStatement {
     pub context: String,
     /// The graph block it is in (TriG), in N-Triples syntax (`<iri>` or `_:label`).
     pub graph: Option<String>,
+    /// How many statements it would give, its terms corrected, that the document doesn't give
+    /// now, and whether there may be more.
+    pub lost: (u64, bool),
 }
 
 impl RdfSyntaxError {

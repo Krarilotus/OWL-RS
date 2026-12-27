@@ -3830,7 +3830,7 @@ def paired_command(args) -> int:
     print(f"{job['id']}: {trees['candidate'][:12]} against {trees['reference'][:12]}, look {declared['look']}, {rows} required rows, "
           f"precision {declared['within']:.1%}, link orders {', '.join(map(str, declared['orders']))}, "
           f"{sum(s[2:3] == ['block'] for s in job['steps'])} blocks on {declared['host']}, est {job['est_min']} min\n"
-          f"  its word is {paired.VALIDATION}\n  {path}: not submitted")
+          f"  {path}: not submitted")
     controls = {c["case"] for c in declared["controls"]}
     if unjudged := [c["name"] for c in catalog if c["name"] in controls and not paired.judged(c)]:
         print(f"  a diagnostic, which clears nothing: no check judges the answer of {', '.join(unjudged)}")
@@ -4780,7 +4780,7 @@ def main() -> int:
         word, code = paired.decide(declared, found)
         text = paired.render(declared, found)
         print(text)
-        verdict_ = {"word": word, "exit": code, "standing": paired.VALIDATION, "look": declared["look"], "problems": found["problems"],
+        verdict_ = {"word": word, "exit": code, "look": declared["look"], "problems": found["problems"],
                     "diagnostic": found["diagnostic"], "measured": declared["measured"],
                     "signalled": paired.signalled(found), "rows": {f"{case} {row}": r for (case, row), r in found["rows"].items()}}
         for name, content in (("paired.md", text), ("paired-verdict.json", json.dumps(verdict_, indent=1))):
