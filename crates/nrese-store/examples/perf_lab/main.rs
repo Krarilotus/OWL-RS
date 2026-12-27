@@ -89,7 +89,8 @@
 //!   one a store has that sets none). `--cache-hits` reports what it answered in each query's
 //!   measured runs (`cache_hits`). The reading walks the whole cache just before them, outside
 //!   the time but not without effect on it, so only a case that needs it asks. `--empty-cache`
-//!   empties it before each execution, inside the time: every one computes its answer and keeps it.
+//!   empties it before each execution, inside the time: every one computes its answer and keeps it;
+//!   each query's `cache_entries` is what the last one left in it.
 //!   `--shacl-gate off|enforce` sets the store's SHACL commit gate for `--commits` (shapes from
 //!   `--shapes`), and the report's `gate` proves what it did (`modes::gate`): the commits it
 //!   checked; whether it then refused `--gate-probe FILE`, one update that violates a shape, and
@@ -868,6 +869,8 @@ struct Measured {
     faults: Option<u64>,
     /// What the result cache answered in the measured runs (`--cache-hits`).
     cache_hits: Option<u64>,
+    /// What the last execution left in the cache that was emptied before it (`--empty-cache`).
+    cache_entries: Option<usize>,
 }
 
 /// Runs the query `executions` times back to back under one timeout: the rows of an execution
@@ -956,6 +959,7 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
                 first_faults: None,
                 faults: None,
                 cache_hits: None,
+                cache_entries: None,
             };
         }
     };
@@ -967,6 +971,7 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
         first_faults: None,
         faults: None,
         cache_hits: None,
+        cache_entries: None,
     };
     // Page faults are read before the first execution, after it, and after the last sample,
     // never between two later samples: a read there (a /proc file on Linux) left the next
@@ -1010,6 +1015,9 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
     }
     if args.cache_hits {
         measured.cache_hits = Some(store.query_cache_stats().hits.saturating_sub(hits));
+    }
+    if args.empty_cache {
+        measured.cache_entries = Some(store.query_cache_stats().entries);
     }
     measured.times.sort();
     measured
@@ -2180,6 +2188,9 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         let mut extra = String::new();
         if let Some(hits) = m.cache_hits {
             extra.push_str(&format!(",\n      \"cache_hits\": {hits}"));
+        }
+        if let Some(entries) = m.cache_entries {
+            extra.push_str(&format!(",\n      \"cache_entries\": {entries}"));
         }
         if let Some(first) = m.first {
             extra.push_str(&format!(

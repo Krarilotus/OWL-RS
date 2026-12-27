@@ -3636,14 +3636,13 @@ pinned = "NRESE's answers, each the same rows as Oxigraph 0.4.11's on the same f
 [[case]]
 name = "kept-answers"
 area = "cache"
-what = "what keeping its answer costs a query that hasn't been asked: 2,000 rows with a computed text in each, and the same rows without it, with the cache off and at the size a store has by default, emptied before each execution"
+what = "what keeping its answer costs a query that hasn't been asked: 2,000 rows with a computed text in each, and the same rows without it, with the cache at the size a store has by default, emptied before each execution"
 semantics = "none"
 data = "social people=5000"
 queries = "kept-answers"
-args = ["--runs", "50", "--batch", "20", "--cache-hits", "--empty-cache"]
-sweep = [["--cache-bytes", "0"], ["--cache-bytes", "default"]]
+args = ["--runs", "50", "--batch", "20", "--cache-bytes", "default", "--cache-hits", "--empty-cache"]
 metric = "sum_p50_ms"
-check = { "q.computed.rows" = 2000, "q.computed.cache_hits" = 0, "q.plain.rows" = 2000, "q.plain.cache_hits" = 0 }
+check = { "q.computed.rows" = 2000, "q.computed.cache_hits" = 0, "q.computed.cache_entries" = ">= 1", "q.plain.rows" = 2000, "q.plain.cache_hits" = 0, "q.plain.cache_entries" = ">= 1" }
 route = {}
 cap_gb = 4
 systems = []

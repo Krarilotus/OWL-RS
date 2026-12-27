@@ -111,6 +111,8 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
   what it names. `commits` and `merges` tell how many there were.
 - `q.QUERY.cache_hits`: with `--cache-hits`, what the result cache (`--cache-bytes`) answered in the
   query's timed runs, whole results and parts. 0 where a case says that its queries never repeat.
+- `q.QUERY.cache_entries`: with `--empty-cache`, what the query's last run left in the cache that was
+  emptied before it. 0 where nothing of it is kept.
 - `recall`, `recall_worst`: of a vector case, the share of the true nearest its five queries found, and
   the worst query's own. Read from the answers each side's perf lab writes.
 - `gate.proof`: with `--shacl-gate`, `held` where the SHACL commit gate did what the setting says:
