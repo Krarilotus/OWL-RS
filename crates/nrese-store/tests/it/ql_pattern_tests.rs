@@ -43,6 +43,8 @@ use crate::ql_rewriting_tests::{Basic, Chase, Extras, QAtom, Query, Role, T, Tbo
 mod borders;
 #[path = "ql_pattern/draws.rs"]
 mod draws;
+#[path = "ql_pattern/searches.rs"]
+mod searches;
 
 const PREFIXES: &str = "PREFIX : <http://e/> \
     PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
@@ -1523,6 +1525,27 @@ fn a_search_beside_statements_of_its_own_predicates_finds_its_node() {
             "VALUES ?x { UNDEF :a :b } LATERAL",
             format!("?x {word} ; luc:score ?r ; :p _:m . ?y {word} ; :p _:m"),
         ),
+        // The predicate from outside: of a call beside a list, of a list's cell, of a score with a blank node.
+        (
+            "",
+            "VALUES ?op { luc:idx } LATERAL",
+            format!("?x {word} ; :p _:m . (?y) ?op \"alpha\" . ?y :p _:m"),
+        ),
+        (
+            "",
+            "VALUES ?op { text:query } LATERAL",
+            format!("?y {word} ; :p _:m . ?x ?op (:label \"alpha\") ; :p _:m"),
+        ),
+        (
+            "",
+            "VALUES ?op { rdf:first } LATERAL",
+            format!("?y {word} ; :p _:m . _:h ?op ?x ; rdf:rest rdf:nil ; {word} . ?x :p _:m"),
+        ),
+        (
+            scored,
+            "VALUES ?op { luc:score } LATERAL",
+            format!("?y {word} ; :p _:m . ?x {word} ; ?op _:s . _:s :p _:m"),
+        ),
     ] {
         let more = format!(":a :label \"alpha\" . {stored}");
         let text =
@@ -1533,6 +1556,100 @@ fn a_search_beside_statements_of_its_own_predicates_finds_its_node() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec (docs/ops/http-api.md, `bds:rank`; SPARQL 1.1 §17.4.1.8): of two ranks the last is given, so `?y` has a value
+/// only where a statement gives it one. A condition that holds it to `?x` then drops the row, or asks nothing of it.
+#[test]
+fn a_condition_on_an_output_left_empty_gives_it_no_value() {
+    let stored = ":s :q :s, :b .";
+    let found = "?l bds:search \"alpha\" ; bds:rank ?y, ?r . ?x :label ?l .";
+    for (more, condition, right) in [
+        ("", "!BOUND(?y) || sameTerm(?x, ?y)", 1),
+        ("", "!BOUND(?y) || sameTerm(?y, ?x)", 1),
+        ("", "sameTerm(?y, ?x)", 0),
+        ("?x :q ?y .", "!BOUND(?y) || sameTerm(?y, ?x)", 1),
+        ("?x :q ?y .", "sameTerm(?y, ?x)", 1),
+        ("?x :q ?y .", "sameTerm(?y, :b)", 1),
+        (
+            "OPTIONAL { ?x :none ?y }",
+            "!BOUND(?y) || sameTerm(?y, ?x)",
+            1,
+        ),
+    ] {
+        let text = format!("SELECT ?x ?y {{ {found} {more} FILTER({condition}) }}");
+        assert_eq!(told(stored, &text).0, right, "{text}");
+    }
+}
+
+/// Spec (the same: a list stands on blank nodes): `_:h` is a list of the search where the word is a literal, and a
+/// node of the data where it is `:m`; only then has it a value, and is the `:a` that the axiom gives a `:p`.
+#[test]
+fn a_lists_node_is_held_to_another_only_where_a_statement_gives_it() {
+    let stored =
+        ":a <http://www.ontotext.com/owlim/lucene#idx> :m ; rdf:first :q ; rdf:rest rdf:nil .
+        :n <http://www.ontotext.com/owlim/lucene#idx> :m ; rdf:first :r ; rdf:rest rdf:nil .";
+    for (words, right) in [("\"alpha\"", 1), (":m", 1), ("\"alpha\" :m", 2)] {
+        let text = format!(
+            "SELECT ?w ?x {{ VALUES ?w {{ {words} }} LATERAL {{
+            _:h rdf:first ?x ; rdf:rest rdf:nil ; luc:idx ?w ; :p _:m . :a :p _:m }} }}"
+        );
+        assert_eq!(told(stored, &text).0, right, "{text}");
+    }
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): two searches whose nodes the rewriting makes one are joined on it, not hit
+/// by hit: 1,000 hits each are a million pairs, some 40 MB, and the query may hold 8.
+#[test]
+fn two_searches_made_one_are_joined_on_their_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("data.trig");
+    let hits = (0..1_000)
+        .map(|i| format!(":h{i} a :C ; :label \"alpha {i}\", \"beta {i}\" ; :to :h1 .\n"));
+    let trig = format!(
+        "{TRIG_PREFIXES}{}{}",
+        restrictions(AXIOMS),
+        hits.collect::<String>()
+    );
+    std::fs::write(&file, trig).unwrap();
+    let config = StoreConfig {
+        ql_rewriting: nrese_store::QlRewritingMode::On,
+        process_memory_bytes: nrese_store::ProcessMemory::Bytes(0),
+        total_query_memory_bytes: 8 << 20,
+        ..StoreConfig::in_memory()
+    };
+    let store = loaded(&file, config, Ruleset::Owl2Ql);
+    let two = "?x luc:idx \"alpha\" ; luc:score ?r ; :p _:m . ?y luc:idx \"beta\" ; :p _:m .";
+    for text in [
+        format!("SELECT DISTINCT ?x ?y {{ {two} }}"),
+        format!(
+            "SELECT DISTINCT ?x ?y {{ VALUES (?x ?y) {{ (UNDEF UNDEF) }} LATERAL {{ {two} }} }}"
+        ),
+        format!("SELECT * {{ {two} ?x :to ?t . ?z :to ?t . :h1 :p _:m }}"),
+    ] {
+        let result = store.execute_query(&SparqlQueryRequest::all(format!("{PREFIXES}{text}")));
+        let result = result.unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(solutions(&result.payload).1.len(), 1_000, "{text}");
+    }
+}
+
+/// Spec (docs/ops/http-api.md, Full-text search): where the word from outside is no literal, or none comes, a call
+/// and its list are statements. `:n` has them and no `:p`, so its item is no answer, whatever stands before.
+#[test]
+fn a_list_whose_call_gets_no_word_is_read_on_a_node_with_the_property() {
+    let stored =
+        ":n <http://www.ontotext.com/owlim/lucene#idx> :m ; rdf:first :q ; rdf:rest rdf:nil .";
+    for word in [":m", "UNDEF"] {
+        for before in ["", "?y luc:idx \"alpha\" ; luc:score ?r ; :p _:n ."] {
+            let text = format!(
+                "SELECT ?x {{ VALUES ?w {{ {word} }} LATERAL {{ {before}
+                _:h rdf:first ?x ; rdf:rest rdf:nil ; luc:idx ?w ; :p _:m . :a :p _:m }} }}"
+            );
+            assert_eq!(told(&format!(":s a :C . {stored}"), &text).0, 0, "{text}");
+            let stated = format!(":s a :C . {stored} :n :p :o . :a :p :o .");
+            assert_eq!(told(&stated, &text).0, 1, "{text}");
+        }
+    }
 }
 
 /// Spec (the same, and docs/ops/config-reference.md, `reasoner.equality_answers`: canonical answers give equal

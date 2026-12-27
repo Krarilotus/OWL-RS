@@ -43,7 +43,7 @@ enum Kind {
 
 /// The answer where a part of the query may miss rows (design §3): every row that all of a query's
 /// floors and the oracle have must come, and none that none of them has.
-enum Floor {
+pub(super) enum Floor {
     /// That of this oracle form, the label or what an `EXISTS` reads held to the data's terms: a
     /// path to another node uses the label, or a variable predicate, or a `BIND` keeps its two
     /// sides apart ([`Group::apart`]), or a search that isn't known before its values are put in;
@@ -56,16 +56,26 @@ enum Floor {
 }
 
 /// A drawn query, its oracle form and header.
-struct Query {
-    text: String,
-    oracle: String,
-    header: Vec<String>,
+pub(super) struct Query {
+    pub(super) text: String,
+    pub(super) oracle: String,
+    pub(super) header: Vec<String>,
     /// None where it may miss no row.
-    floors: Vec<Floor>,
+    pub(super) floors: Vec<Floor>,
     /// It is one basic graph pattern: the number of each row is known.
-    one: bool,
+    pub(super) one: bool,
     /// Nothing in it takes a row away for another one.
-    grows: bool,
+    pub(super) grows: bool,
+}
+
+impl Query {
+    pub(super) fn floors(&self, world: &World) -> Vec<Answer> {
+        let floor = |floor: &Floor| match floor {
+            Floor::Named(form) => world.expected(form, true, &self.header),
+            Floor::Stated(form) => world.expected(form, false, &self.header),
+        };
+        self.floors.iter().map(floor).collect()
+    }
 }
 
 fn one<'a>(r: &mut Rng, of: &[&'a str]) -> &'a str {
@@ -109,7 +119,8 @@ fn dataset(r: &mut Rng) -> String {
         // A node for a score, which no search gives, and an item without a rest: no list.
         if r.chance(60) {
             out.push_str(&format!(
-                ":s {score} :s . :a {score} :a . :a rdf:first :b . "
+                ":s {score} :s . :a {score} :a . :a rdf:first :b .
+                :b <http://www.ontotext.com/owlim/lucene#idx> :a ; rdf:first :s ; rdf:rest rdf:nil . "
             ));
         }
     }
@@ -254,6 +265,11 @@ impl Group {
     fn aimed(&mut self, r: &mut Rng) {
         let search = [15, 15, 32, 23, 35, 36, 37, 38][r.below(8)];
         self.part(r, search);
+        // A second search, often one with a list.
+        if r.chance(40) {
+            let other = [18, 20, 21, 23, 35, 36, 38][r.below(7)];
+            self.part(r, other);
+        }
         for _ in 0..r.below(3) {
             let label = [0, 17, 34][r.below(3)];
             self.part(r, label);
@@ -717,6 +733,8 @@ fn lateral(r: &mut Rng, group: &Group, inside: &[String]) -> Around {
                 "luc:idx",
                 "luc:score",
                 "text:query",
+                "rdf:first",
+                "rdf:rest",
             ];
             let places: Vec<(usize, &str)> = names
                 .iter()
@@ -1033,7 +1051,7 @@ fn query(r: &mut Rng) -> Option<Query> {
 }
 
 /// What came of a query.
-enum Judged {
+pub(super) enum Judged {
     /// The text is refused: a label used again across a group in braces.
     Refused,
     /// Its answer is too large to hold against another.
@@ -1043,7 +1061,7 @@ enum Judged {
 }
 
 /// The answers of `query` in `world` against the oracle's.
-fn judge(world: &World, query: &Query) -> Judged {
+pub(super) fn judge(world: &World, query: &Query) -> Judged {
     let Ok(parsed) = parse(&query.text) else {
         return Judged::Refused;
     };
@@ -1088,11 +1106,7 @@ fn judge(world: &World, query: &Query) -> Judged {
         )),
         _ => None,
     };
-    let floor = |floor: &Floor| match floor {
-        Floor::Named(form) => world.expected(form, true, &query.header),
-        Floor::Stated(form) => world.expected(form, false, &query.header),
-    };
-    let floors: Vec<Answer> = query.floors.iter().map(floor).collect();
+    let floors = query.floors(world);
     let told = told.split(';').next().unwrap_or_default();
     let compared = printed.is_some();
     for (route, got) in world.routes(&query.text, true).into_iter().chain(printed) {
@@ -1131,7 +1145,12 @@ fn count(answer: &Answer) -> BTreeMap<&[String], usize> {
 
 /// How the rows of `got` are not the `right` ones, up to those only some of `right` and `floors`
 /// have, or break what is `told`.
-fn against(got: &Answer, right: &Answer, floors: &[Answer], told: &str) -> Option<&'static str> {
+pub(super) fn against(
+    got: &Answer,
+    right: &Answer,
+    floors: &[Answer],
+    told: &str,
+) -> Option<&'static str> {
     let (today, all) = (count(got), count(right));
     let mut each: Vec<_> = floors.iter().map(count).collect();
     each.push(all.clone());
