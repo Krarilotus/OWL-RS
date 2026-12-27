@@ -61,7 +61,7 @@ WRITES = {
     ("benches/reasoning/datalog/datalog.py", "prepare_triples", "rename", "trident"),
     # Datalog engine rules and configuration in the per-run work directory.
     ("benches/reasoning/datalog/datalog.py", "Run.run_nrese", "write_text", "self.work / 'program.n3'"),
-    ("benches/reasoning/datalog/datalog.py", "Run.run_souffle", "write_text", "self.work / 'program.dl'"),
+    ("benches/reasoning/datalog/datalog.py", "Run.run_compiled", "write_text", "self.work / 'program.dl'"),
     ("benches/reasoning/datalog/datalog.py", "Run.run_nemo", "write_text", "self.work / 'program.rls'"),
     ("benches/reasoning/datalog/datalog.py", "Run.run_karma", "write_text", "self.work / 'program.dlog'"),
     ("benches/reasoning/datalog/datalog.py", "Run.run_karma", "write_text", "self.work / 'edb.conf'"),

@@ -220,9 +220,9 @@ fn an_update_that_fails_before_its_install_changed_nothing() {
 }
 
 /// A repair of an inconsistent store commits, then the check of the whole store after it
-/// fails: the repair is in the store, and the error says so with the repair's revision.
+/// fails: the repair is in the store, and its caller is told so, with the repair's revision.
 #[test]
-fn an_update_whose_later_step_fails_names_its_revision() {
+fn an_update_stays_a_success_where_the_check_after_it_fails() {
     let dir = TempDir::new().expect("dir");
     let store = open(&dir);
     load(&store, &dir, &clash());
@@ -238,7 +238,14 @@ fn an_update_whose_later_step_fails_names_its_revision() {
     FAIL_DIR_SYNC.set(false);
 
     assert!(!holds(&store, clashing));
-    says_installed(&result.expect_err("the later step fails"), installed.get());
+    let report = result.expect("the update is in");
+    assert!(
+        matches!(
+            report,
+            crate::MutationCommitReport::Applied { revision } if revision == installed.get()
+        ),
+        "{report:?}"
+    );
 }
 
 /// The first update after a load rebuilds the inferences, and that rebuild's outcome is
@@ -297,10 +304,10 @@ fn an_update_refused_after_its_rebuild_claims_no_install() {
 }
 
 /// A quarantined statement is admitted into an inconsistent store, and the check after that
-/// commit fails: the statement is in the store and no longer open, and the error names the
-/// revision.
+/// commit fails: the statement is in the store and no longer open, and its caller is told so,
+/// with the revision.
 #[test]
-fn a_readmission_whose_later_step_fails_is_still_resolved() {
+fn a_readmission_is_resolved_where_the_check_after_it_fails() {
     let dir = TempDir::new().expect("dir");
     let store = open(&dir);
     load(&store, &dir, &format!("{}not a statement\n", clash()));
@@ -331,7 +338,14 @@ fn a_readmission_whose_later_step_fails_is_still_resolved() {
         &readmission,
     );
     assert!(again.is_err(), "it can't be admitted twice: {again:?}");
-    says_installed(&result.expect_err("the later step fails"), installed.get());
+    let resolution = result.expect("the statement is in");
+    assert!(
+        matches!(
+            resolution.outcome,
+            crate::quarantine::Outcome::Readmitted { revision } if revision == installed.get()
+        ),
+        "{resolution:?}"
+    );
     drop((pipeline, store));
     let store = self::open(&dir);
     assert!(

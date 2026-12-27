@@ -2359,7 +2359,7 @@ MAX_RUNS, MAX_REPEAT = 2000, 30
 PROCESS_S = 15.0       # a case's fresh processes a pass, at most this long together ...
 MAX_PROCESSES = 5      # ... and at most this many (a process that started differently, outvoted)
 PROCESS_BLOCKS = 15    # only where this many blocks alone don't reach the target
-PROCESS_TOOLS = ("perf_lab", "tableau", "classify-el", "classify-horn", "endpoint-classify")
+PROCESS_TOOLS = ("perf_lab", "tableau", "classify-el", "classify-horn", "endpoint-classify", "endpoint-consistency")
 KEPT = ("runs", "warmup", "batch", "batch_queries", "repeat", "processes")
 BATCH_SAMPLE_MS = 0.05  # a batched sample lasts at least this (50 µs: the timer's steps far below)
 BATCH_BELOW_MS = 0.25   # queries batched: those whose 2 % loss is below the 5 µs resolution
@@ -3649,7 +3649,7 @@ def paired_plan(declared: dict, catalog: list[dict]) -> dict:
         case = by_name.get(name)
         if case is None:
             raise paired.Refused(f"no case {name} in the harness's benches/cases/: it goes there first, reviewed")
-        if case.get("tool") == "endpoint-classify":
+        if case.get("tool", "").startswith("endpoint-"):
             raise paired.Refused(f"{name} times the server, which prints no settings and no precision")
         if str(case.get("queries", "")).startswith("@watdiv"):
             raise paired.Refused(f"{name} reads WatDiv's query sets, a second git input, and the fleet takes one: another control")
@@ -3708,7 +3708,14 @@ def paired_job(declared: dict, checkout: str, measure: dict, catalog: list[dict]
                       GATE_PAIRED=json.dumps(declared, sort_keys=True))
     job["requires"]["hosts"] = [declared["host"]]
     del job["priority_class"]
+    # Unlike the gate's own part (jobs()), it names its host, so it can build there beside other work: the builds and the
+    # reading of the settings leave the host open, and the first block takes it alone. They ask 8 GB, what the first step's
+    # makers of data may use (its builds: at most 4.2 GB in three looks of 26 December 2026), and a maker's container beside it.
+    boxes = job.get("containers", [])
+    needs = [{"cores": max([4, *(b["cpus"] for b in boxes)]), "ram_gb": 8 + sum(b["memory_gb"] for b in boxes)}] * 2
+    job["env"]["CARGO_BUILD_JOBS"] = "4"
     return {**job, "id": name, "group": "paired", "purpose": "timing", "steps": steps, "est_min": est_min,
+            "untimed_steps": [0, 1], "step_needs": needs,
             "step_deadline_min": job["step_deadline_min"] + built,
             "pin_reason": "both looks of a paired comparison run on the host it declares, which keeps the mark of a spent look"}
 
@@ -3823,7 +3830,7 @@ def paired_command(args) -> int:
     print(f"{job['id']}: {trees['candidate'][:12]} against {trees['reference'][:12]}, look {declared['look']}, {rows} required rows, "
           f"precision {declared['within']:.1%}, link orders {', '.join(map(str, declared['orders']))}, "
           f"{sum(s[2:3] == ['block'] for s in job['steps'])} blocks on {declared['host']}, est {job['est_min']} min\n"
-          f"  its word is {paired.VALIDATION}\n  {path}: not submitted")
+          f"  {path}: not submitted")
     controls = {c["case"] for c in declared["controls"]}
     if unjudged := [c["name"] for c in catalog if c["name"] in controls and not paired.judged(c)]:
         print(f"  a diagnostic, which clears nothing: no check judges the answer of {', '.join(unjudged)}")
@@ -4773,7 +4780,7 @@ def main() -> int:
         word, code = paired.decide(declared, found)
         text = paired.render(declared, found)
         print(text)
-        verdict_ = {"word": word, "exit": code, "standing": paired.VALIDATION, "look": declared["look"], "problems": found["problems"],
+        verdict_ = {"word": word, "exit": code, "look": declared["look"], "problems": found["problems"],
                     "diagnostic": found["diagnostic"], "measured": declared["measured"],
                     "signalled": paired.signalled(found), "rows": {f"{case} {row}": r for (case, row), r in found["rows"].items()}}
         for name, content in (("paired.md", text), ("paired-verdict.json", json.dumps(verdict_, indent=1))):

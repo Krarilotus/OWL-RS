@@ -1751,8 +1751,6 @@ impl<'a> Reader<'a> {
         self.context.reading(term).declared_as(kind)
     }
 
-    // Declarations ---------------------------------------------------------------------
-
     /// The object-only characteristics' ids (`OBJECT_PROPERTY_CHARACTERISTIC_CLASSES`, the
     /// list the store's carry-over probes too).
     fn object_characteristics(&self) -> [Option<Term>; 6] {
@@ -1780,33 +1778,31 @@ impl<'a> Reader<'a> {
                 .read(statement.triple, true);
             for &(class, kind) in &kinds {
                 if is(o, class) {
-                    let entry = self.context.declared.entry(s).or_default();
-                    if !entry.contains(&kind) {
-                        entry.push(kind);
-                    }
+                    self.declare(s, kind);
                     if matches!(kind, EntityKind::ObjectProperty | EntityKind::DataProperty) {
                         self.context.logical.insert(s);
                     }
                 }
             }
             if object_only.iter().any(|&c| is(o, c)) {
-                let entry = self.context.declared.entry(s).or_default();
-                if !entry.contains(&EntityKind::ObjectProperty) {
-                    entry.push(EntityKind::ObjectProperty);
-                }
+                self.declare(s, EntityKind::ObjectProperty);
             }
         }
         // The built-in properties are declared by OWL 2 itself.
         for (iri, kind) in BUILTIN_LOGICAL_PROPERTIES {
             if let Some(property) = self.terms.iri(iri) {
-                let entry = self.context.declared.entry(property).or_default();
-                if !entry.contains(&kind) {
-                    entry.push(kind);
-                }
+                self.declare(property, kind);
                 self.context.logical.insert(property);
             }
         }
         Ok(())
+    }
+
+    fn declare(&mut self, name: Term, kind: EntityKind) {
+        let entry = self.context.declared.entry(name).or_default();
+        if !entry.contains(&kind) {
+            entry.push(kind);
+        }
     }
 
     /// The terms of the SHACL content ([`Ontology::shacl`]): none where a statement that is
@@ -1872,8 +1868,6 @@ impl<'a> Reader<'a> {
         reads_data
     }
 
-    // Lists ----------------------------------------------------------------------------
-
     /// The members of the list starting at `head`. Its cells are checked once every statement
     /// is read ([`Self::cells_outside_their_lists`]).
     fn list(&mut self, head: Term) -> Option<Vec<Term>> {
@@ -1902,8 +1896,6 @@ impl<'a> Reader<'a> {
             cell = rest;
         }
     }
-
-    // Expressions ----------------------------------------------------------------------
 
     fn used(&mut self, blank: Term) {
         let uses = self.context.uses.entry(blank).or_default();
@@ -2580,8 +2572,6 @@ impl<'a> Reader<'a> {
         });
         None
     }
-
-    // Axioms ---------------------------------------------------------------------------
 
     /// A disjointness's axioms (`Disjoint::axioms`): a repeated operand reported, and then,
     /// where they name a reserved name in its place, all of them left out with it

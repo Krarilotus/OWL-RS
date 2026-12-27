@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Datalog programs on the rule engines' home turf: the same program and facts on NRESE
-(Notation3 user rules), Soufflé, Nemo, VLog and GLog, checked before timed.
+(Notation3 user rules), Soufflé, Nemo, VLog, GLog and FlowLog, checked before timed.
 
     datalog.py list                                     the cases, and which engine can express each
     datalog.py prepare [--cases tc-G10K,...]            unpack the pinned downloads; N-Triples for NRESE
@@ -18,12 +18,12 @@ A run measures, per case, repetition and system, from fresh scratch (the repetit
 interleaved across the systems, each round in an order rotated by one):
 - **load**: the wall time from the input files to the complete materialisation, as each
   engine is used: NRESE `nrese-server load` (parse, bulk load into its on-disk store,
-  materialise), Soufflé the compiled program (its compilation is timed apart and named in the
-  note), Nemo and VLog/GLog their command line; peak memory from `docker stats` (sampled);
+  materialise), Soufflé and FlowLog the compiled program (its compilation is timed apart and
+  named in the note), Nemo and VLog/GLog their command line; peak memory from `docker stats` (sampled);
 - **reason**: the reasoning time the engine itself reports, and the number of derived facts;
 - with `--qualify` (once, before timing): one `count` row per derived relation,
-  `count:REL`, its number of facts (NRESE: a SPARQL count over the closure; Soufflé:
-  `.printsize`; Nemo and VLog: the exported relation), checked against the published count.
+  `count:REL`, its number of facts (NRESE: a SPARQL count over the closure; Soufflé
+  and FlowLog: `.printsize`; Nemo and VLog: the exported relation), checked against the published count.
 
 Rows follow the suite's schema (benches/suite/suitekit/schema.py), workload
 the case's `workload` and `tier` in cases.toml (default `datalog-graphs` and the case's name:
@@ -56,14 +56,14 @@ import program as P  # noqa: E402
 from suitekit import hosts, ns, quiet  # noqa: E402
 from suitekit.manifest import Manifest  # noqa: E402
 from suitekit.runtime import DockerRuntime, Mount, Spec, memory_fields  # noqa: E402
-from suitekit.schema import Result, Writer  # noqa: E402
+from suitekit.schema import Result, Writer, read  # noqa: E402
 
 # RDFox isn't among them: we hold no licence for it, so it runs nowhere here. Its
 # home turf runs NRESE against VLog and GLog on RDFox's own programs; RDFox's published
 # numbers are reported rows (benches/reasoning/reported), never measured.
-SYSTEMS = ("nrese", "souffle", "nemo", "vlog", "glog")
+SYSTEMS = ("nrese", "souffle", "nemo", "vlog", "glog", "flowlog")
 IMAGES = {"souffle": "nrese-bench/souffle:2.5", "nemo": "nrese-bench/nemo",
-          "vlog": "nrese-bench/vlog:1.3.7", "glog": "nrese-bench/glog:69d4842"}
+          "vlog": "nrese-bench/vlog:1.3.7", "glog": "nrese-bench/glog:69d4842", "flowlog": "nrese-bench/flowlog:0.7.0"}
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -114,15 +114,19 @@ def load_program(case: dict) -> P.Program:
 
 
 def expressible(case: dict, system: str) -> str | None:
-    """None, or why the system can't run the case's program as written."""
+    """None, or why the system doesn't run the case's program as written."""
+    if system not in case_systems(case):
+        return "the case leaves it out (its `systems` in cases.toml)"
     program = load_program(case)
+    if system == "flowlog" and program.over_triples:
+        return "not expressible: a program over triples; FlowLog runs its own suite's here"
     try:
         if system == "nrese":
             P.to_n3(program)
         elif system in ("vlog", "glog"):
             P.to_vlog(program, "/data")
     except P.NotExpressible as e:
-        return str(e)
+        return f"not expressible: {e}"
     return None
 
 
@@ -379,8 +383,7 @@ class Run:
     def counts(self, counts: dict[str, int | None], note: str):
         """The qualifying counts, one row per derived relation; where every count is there
         and none contradicts a published one, the engine's total becomes the one its timed
-        runs must reproduce (qualified.json). Counts that differ between engines without a
-        published one are the suite's disputes (benches/suite/suitekit/summary.py)."""
+        runs must reproduce (qualified.json), unless another engine counts otherwise (differing())."""
         passed = True
         for rel in self.program.derived:
             n = counts.get(rel)
@@ -479,25 +482,33 @@ class Run:
         self.write(self.row("count", status="ok" if total is not None else "failed", rows=total if total is not None else "",
                             note="every triple of the closure, input included" + ("; " + "; ".join(notes) if notes else "")))
 
-    # --- Soufflé ---
+    # --- Soufflé and FlowLog ---
     def run_souffle(self):
+        n = str(self.args.threads)
+        self.run_compiled(["-o", "/work/program", "-j", n, "/work/program.dl"], ["-F", "/data", "-D", "/work/out", "-j", n],
+                          r"^(\w+)\t(\d+)\s*$", f"souffle -o, -j {n}")
+
+    def run_flowlog(self):
+        n = str(self.args.threads)
+        self.run_compiled(["/work/program.dl", "-F", "/data", "-o", "/work/program", "-T", "/opt/flowlog/target"], ["-w", n],
+                          r"^\[size\]\[(\w+)\].*\bsize=(\d+)\s*$", f"flowlog-compiler, -w {n}")
+
+    def run_compiled(self, compiler: list[str], options: list[str], sizes: str, how: str):
+        """The program compiled, then run; `sizes`: a line of `.printsize`, relation and count."""
         (self.work / "program.dl").write_text(P.to_souffle(self.program), encoding="utf-8")
-        image = IMAGES["souffle"]
-        compile_log = self.logs / "compile.log"
-        compiled = self.runtime.run(self.spec(image, ["-o", "/work/program", "-j", str(self.args.threads),
-                                                      "/work/program.dl"]), compile_log, self.args.timeout_s)
+        image = IMAGES[self.system]
+        compiled = self.runtime.run(self.spec(image, compiler), self.logs / "compile.log", self.args.timeout_s)
         if not compiled.ok:
             self.write(self.row("load", status="failed", note=f"compilation failed (exit {compiled.rc})"))
             return
         log = self.logs / "run.log"
-        measured = self.runtime.run(self.spec(image, ["/work/program", "-F", "/data", "-D", "/work/out",
-                                                      "-j", str(self.args.threads)], entrypoint=False),
-                                    log, self.args.timeout_s)
+        measured = self.runtime.run(self.spec(image, ["/work/program", *options], entrypoint=False), log, self.args.timeout_s)
         text = log.read_text(encoding="utf-8", errors="replace")
-        counts = {m.group(1): int(m.group(2)) for m in re.finditer(r"^(\w+)\t(\d+)\s*$", text, re.M)}
+        counts = {rel: int(n) for rel, n in re.findall(sizes, text, re.M)}
         derived = sum(counts.get(rel, 0) for rel in self.program.derived) if counts else None
+        # No time of the reasoning alone: Soufflé prints none, and FlowLog's timer starts before it reads its data.
         self.finish(measured, None, derived,
-                    f"compiled (souffle -o, -j {self.args.threads}); compilation {compiled.ms / 1000:.1f} s apart, not in the time")
+                    f"compiled ({how}); compilation {compiled.ms / 1000:.1f} s apart, not in the time")
         if self.args.qualify and measured.ok:
             self.counts(counts, ".printsize")
 
@@ -561,14 +572,30 @@ class Run:
                 # RP1's files, not RP10's: the name goes on with a non-digit, or ends.
                 own = [f for f in files if re.fullmatch(rf"{re.escape(rel)}(\D.*)?", f.name)]
                 counts[rel] = sum(line_count(f) for f in own) if own else 0
-            if self.args.qualify:
-                self.counts(counts, "the stored materialisation's lines")
         total = sum(counts.values()) if counts else None
         mode = f"--multithreaded 1 --nthreads {self.args.threads}" if self.args.vlog_threads else "single-threaded (the default)"
         note = f"{' '.join(command[:1] + command[5:-4])}, {mode}"
         if storing:
             note += f"; storing the materialisation ({float(storing[-1]):.1f} s, for the count) taken off the time"
         self.finish(measured, float(runtime[-1]) if runtime else None, total, note)
+        if self.args.qualify and measured.ok:  # after finish: the total it notes is the one counts() keeps
+            self.counts(counts, "the stored materialisation's lines")
+
+
+def differing(results: Path, case: dict) -> list[str]:
+    """The case's relations that two engines count differently, by every qualifying run in `results`: each engine and its count.
+    Who is right isn't said, two may share a mistake; none of them keeps a total its timed runs could be checked by."""
+    found: dict[str, dict[str, str]] = {}
+    for r in read(results / "results.csv"):
+        if r["task"] == "count" and r["item"] and r["rows"] != "" and (r["workload"], r["tier"]) == (workload(case), tier(case)):
+            found.setdefault(r["item"].removeprefix("count:"), {})[r["system"]] = r["rows"]
+    found = {rel: by for rel, by in found.items() if len(set(by.values())) > 1}
+    totals = results / "qualified.json"
+    if found and totals.exists():
+        out = {f"{case['name']}/{system}" for by in found.values() for system in by}
+        kept = {k: v for k, v in json.loads(totals.read_text(encoding="utf-8")).items() if k not in out}
+        hosts.evidence_path(totals).write_text(json.dumps(kept, indent=1) + "\n", encoding="utf-8")
+    return [f"{rel} on {case['name']}: {', '.join(f'{system} {n}' for system, n in by.items())}" for rel, by in found.items()]
 
 
 def line_count(path: Path) -> int | None:
@@ -585,12 +612,12 @@ def cmd_list(args):
         if not program_path(case).exists():
             print(f"{name:<22} {case['program']:<32} (the program is fetched by `prepare`)")
             continue
-        why = {s: expressible(case, s) for s in case_systems(case)}
+        why = {s: expressible(case, s) for s in SYSTEMS}
         runs = ", ".join(s for s, w in why.items() if w is None)
         print(f"{name:<22} {case['program']:<32} runs on: {runs}")
         for s, w in why.items():
             if w:
-                print(f"{'':<22}   {s}: not expressible ({w})")
+                print(f"{'':<22}   {s}: {w}")
 
 
 def cmd_prepare(args):
@@ -647,7 +674,8 @@ def version(system: str) -> str:
 def cmd_run(args):
     import datetime
     import platform
-    if "nrese" in args.systems.split(",") and not setting("NRESE_BIN"):
+    systems = args.systems.split(",") if args.systems else list(SYSTEMS)
+    if "nrese" in systems and not setting("NRESE_BIN"):
         raise SystemExit("set NRESE_BIN to the nrese-server binary")
     if args.qualified and not Path(args.qualified).is_file():
         raise SystemExit(f"no qualified totals at {args.qualified}: the qualifying run hasn't passed; nothing timed")
@@ -655,7 +683,6 @@ def cmd_run(args):
     results.mkdir(parents=True, exist_ok=True)
     args.date = datetime.datetime.now().isoformat(timespec="minutes")
     args.host = platform.node()
-    systems = args.systems.split(",")
     args.versions = {s: version(s) for s in systems}
     os.environ["DOCKER_CPUS"] = str(args.threads)
     # The manifest's protocol fields, in the suite's terms.
@@ -668,26 +695,25 @@ def cmd_run(args):
     writer = CountingWriter(results / "results.csv", echo=print)
     runtime = DockerRuntime(Path(setting("DATALOG_SCRATCH", str(Path.home() / "nrese-reasoning-suite/scratch"))),
                             args.port)
-    runtime.pin([IMAGES.get(s, setting("NRESE_IMAGE", "ubuntu:24.04")) for s in systems])
-    code = 0
+    runtime.pin([IMAGES.get(s, setting("NRESE_IMAGE", "ubuntu:24.04")) for s in systems
+                 if any(expressible(cases()[name], s) is None for name in selected(args.cases))])
+    code, missing = 0, []
     try:
         for name in selected(args.cases):
             case = cases()[name]
             runnable = []
-            for system in [s for s in systems if s in case_systems(case)]:
-                why = expressible(case, system)
-                if why:
-                    writer.write(Result(date=args.date, host=args.host, runtime="docker", system=system,
-                                        version=args.versions[system], publish="free", workload=workload(case), tier=tier(case),
-                                        regime="custom", run=0, task="load", status="skipped",
-                                        note=f"not expressible: {why}"))
-                elif args.qualified and not qualified_for(args, case, system):
-                    writer.write(Result(date=args.date, host=args.host, runtime="docker", system=system,
-                                        version=args.versions[system], publish="free", workload=workload(case),
-                                        tier=tier(case), regime="custom", run=0, task="load", status="skipped",
-                                        note="not qualified: its qualifying run gave no checked total"))
-                else:
+            for system in systems:
+                unable = expressible(case, system)
+                why = unable or (args.qualified and not qualified_for(args, case, system)
+                                 and "not qualified: its qualifying run gave no checked total")
+                if not why:
                     runnable.append(system)
+                    continue
+                writer.write(Result(date=args.date, host=args.host, runtime="docker", system=system,
+                                    version=args.versions[system], publish="free", workload=workload(case), tier=tier(case),
+                                    regime="custom", run=0, task="load", status="skipped", note=why))
+                if not unable or args.systems and not args.able:
+                    missing.append(f"{system} on {name}: {why}")
             for rep in range(1, args.runs + 1):
                 k = (rep - 1) % max(1, len(runnable))
                 for system in runnable[k:] + runnable[:k]:
@@ -710,8 +736,12 @@ def cmd_run(args):
     if writer.bad:
         # A queue job stops here: nothing after a wrong or failed step should be timed.
         print(f"{writer.bad} rows wrong, failed or timed out")
-        return 1
-    return 0
+    if missing:
+        print(f"asked for and not run: {'; '.join(missing)}")
+    differ = [line for name in selected(args.cases) for line in differing(results, cases()[name])] if args.qualify else []
+    if differ:
+        print(f"counted differently: {'; '.join(differ)}")
+    return int(bool(writer.bad or missing or differ))
 
 
 class CountingWriter(Writer):
@@ -738,7 +768,8 @@ def main(argv=None):
     pt.add_argument("dir")
     pr = sub.add_parser("run")
     pr.add_argument("--cases")
-    pr.add_argument("--systems", default=",".join(SYSTEMS))
+    pr.add_argument("--systems", help="default: every system that can run the case's program")
+    pr.add_argument("--able", action="store_true", help="of --systems, only those that can run the case's program are asked for")
     pr.add_argument("--threads", type=int, default=4, help="every container's CPUs (DOCKER_CPUS) and the engines' thread count")
     pr.add_argument("--runs", type=int, default=3)
     pr.add_argument("--timeout-s", type=int, default=1800)

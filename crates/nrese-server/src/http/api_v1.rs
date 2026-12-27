@@ -213,7 +213,9 @@ pub async fn repository_delete(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
-    state.repositories().delete(&id)?;
+    tokio::task::spawn_blocking(move || state.repositories().delete(&id))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1268,8 +1270,9 @@ fn start_import(
                 Err(JobFailure::Failed(both_failed(&load, &reasoning, retry)))
             }
             Err(ImportIssue::Settle { quarantined, error }) => Err(JobFailure::Failed(
-                rebuild_failed(load, quarantined.as_deref(), &error, retry)
-                    .unwrap_or_else(|| error.to_string()),
+                rebuild_failed(load, quarantined.as_deref(), &error, retry).unwrap_or_else(|| {
+                    format!("the load changed no data. Reasoning failed: {error}")
+                }),
             )),
         };
         job.finish(outcome);

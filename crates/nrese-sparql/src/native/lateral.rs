@@ -39,8 +39,8 @@ impl Context<'_> {
         // A right side that draws is evaluated once per row, as SEP-0006 says, not per key.
         let per_row = self.draws_in(right);
         if !per_row && columns.is_empty() && graph_column.is_none() {
-            // Evaluated per left solution: for none, not at all, so no call in it is made.
-            if left.table.is_empty() {
+            // Evaluated per left solution: for none, not at all, but a call in it is made.
+            if left.table.is_empty() && !self.reads_whole {
                 let mut vars = left.vars.clone();
                 bound_variables(right, &mut vars);
                 let table = nrese_exec::IdTable::new(vars.len());
