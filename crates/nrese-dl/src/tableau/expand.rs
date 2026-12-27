@@ -119,7 +119,6 @@ impl Engine<'_> {
         }
         let mut candidates: Vec<u32> = along.filter(fits).collect();
         candidates.sort_unstable();
-        candidates.dedup();
         k <= candidates.len() && self.distinct(&candidates, k, &mut Vec::new(), 0)
     }
 
@@ -141,9 +140,15 @@ impl Engine<'_> {
         false
     }
 
+    /// The ≥-rule on every node that isn't blocked, whatever its list says; whether anything
+    /// was added. Where no other rule is left to apply, a graph is a model only if not.
+    pub(super) fn look_at_every_node(&mut self) -> Step<bool> {
+        self.blocking.expand_from = 0;
+        self.expand_at_least()
+    }
+
     /// The ≥-rule on every node that isn't blocked; whether anything was added. It looks
-    /// at the nodes that changed since its last pass (the blocking pass collects them), and
-    /// at all of them before a run ends in a model.
+    /// at the nodes that changed since its last pass (the blocking pass collects them).
     pub fn expand_at_least(&mut self) -> Step<bool> {
         self.update_blocking();
         let len = self.g.nodes.len() as u32;

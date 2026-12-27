@@ -138,13 +138,15 @@ fn a_look_at_met_restrictions_keeps_the_deadline() {
     let mut engine = Engine::new(&program, &Config::default());
     assert_eq!(engine.run(&Seed::none()), End::Model);
     let nodes = engine.g.nodes.len();
-    engine.blocking.expand_from = 0;
-    assert_eq!(engine.expand_at_least().ok(), Some(false), "nothing to add");
+    assert_eq!(
+        engine.look_at_every_node().ok(),
+        Some(false),
+        "nothing to add"
+    );
     assert_eq!(engine.g.nodes.len(), nodes);
 
     engine.config.deadline = Some(std::time::Instant::now());
-    engine.blocking.expand_from = 0;
-    let stopped = engine.expand_at_least();
+    let stopped = engine.look_at_every_node();
     assert!(
         matches!(stopped, Err(Stop::GaveUp(_))),
         "looked past its deadline"
