@@ -216,10 +216,10 @@ impl Engine<'_> {
         let mut heap = BinaryHeap::new();
         let floor = floor.min(len);
         if floor < len || floor < self.blocking.extent {
-            // Everything from `floor` on, including what a cut removed since.
+            // The last pass's nodes from `floor` on, including what a cut removed since.
             let upto = (self.blocking.extent as usize).min(self.blocking.cache.len());
             let (cache, table) = (&mut self.blocking.cache, &mut self.blocking.table);
-            for (n, c) in cache[floor as usize..upto].iter_mut().enumerate() {
+            for (n, c) in cache[upto.min(floor as usize)..upto].iter_mut().enumerate() {
                 if let Some(hash) = c.listed.take()
                     && let Some(bucket) = table.get_mut(&hash)
                 {
