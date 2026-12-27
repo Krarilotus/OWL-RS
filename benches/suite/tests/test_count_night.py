@@ -377,7 +377,7 @@ class Report(unittest.TestCase):
         self.assertIn("| against v-1 |", next(line for line in lines if line.startswith("| row |")))
         self.assertIn("| +6.00 %, open |", next(line for line in lines if line.startswith("| other |")))
         # Once open, by the tag's table or a night's, it is open until it is within its bound (0.5 %).
-        for after, says in ((1007.4, "open"), (1005.1, "open"), (1004.9, "about level"), (1002.4, "no more"), (900, "no more")):
+        for after, says in ((1007.4, "open"), (1005.1, "open"), (1004.9, "no more"), (900, "no more")):
             with self.subTest(after):
                 self.assertEqual(self.tonight(1060, after, tag)["first"]["says"], says)
         self.assertIn("; against v-1: 0 open; ", night.table(self.said).splitlines()[0])
@@ -391,18 +391,27 @@ class Report(unittest.TestCase):
         self.assertIn("| **+0.80 %, open, new** |", night.table(self.said))
         again = self.tonight(1004, 1008, tag, self.kept("last"))
         self.assertEqual((again["first"]["new"], self.said["rows"][0]["row"]), (False, "after"))
-        # Opened by a night, it doesn't leave by the margin either; one that never was open is about level there.
+        # Opened by a night, it doesn't leave by the margin either; one that never was open is at its limit there.
         self.assertEqual(self.tonight(1004, 1006, tag, self.kept("last"))["first"]["says"], "open")
-        self.assertEqual(self.tonight(1004, 1006, tag)["first"]["says"], "about level")
+        self.assertEqual(self.tonight(1004, 1006, tag)["first"]["says"], "at its limit")
 
-    def test_where_the_product_s_spread_reaches_the_bound_a_row_is_about_level(self):
+    def test_where_the_product_s_spread_reaches_the_bound_a_row_is_at_its_limit_and_named(self):
         self.rows["other"] = {"case": "c", "crates": ["nrese-store"], "landing": "classify-horn", "bound": 0.01, "sizes": [100, 200]}
         self.asked.pop("other")
-        # 1.6 % above v-1 at a bound of 1 %, by two counts whose equal runs lie 1.7 and 0.8 % apart.
-        for apart, says in ((1700, "about level"), (0, "open")):
+        # 1.6 % above v-1 at a bound of 1 %, by two counts whose equal runs lie 1.7 % apart each.
+        for apart, says in ((1700, "at its limit"), (0, "open")):
             with self.subTest(apart), mock.patch.object(self, "noise", {("after", "other"): apart}):
                 tag = self.two(1000, 1009)
                 self.assertEqual(self.tonight(1009, 1016.1, tag)["first"]["says"], says)
+        # Twice its bound above v-1 at the tag, but unsteady there, so never open; and tonight's head is level with v0.
+        with mock.patch.object(self, "noise", {("after", "other"): 1700}):
+            tag = self.two(1000, 1020)
+        self.assertEqual(next(row for row in self.said["rows"] if row["row"] == "other")["says"], "unsteady")
+        self.assertEqual(self.tonight(1020, 1020, tag)["says"], "no more")
+        lines = night.table(self.said).splitlines()
+        self.assertIn("; against v-1: 0 open, 1 at its limit (other); ", lines[0])
+        self.assertIn("| +2.00 %, at its limit |", next(line for line in lines if line.startswith("| other |")))
+        self.assertEqual(self.said["rows"][0]["row"], "other")
 
     def test_the_last_release_s_own_count_tells_where_the_tag_s_table_no_longer_holds(self):
         # The same program counts 1 % more than at the tag: what the row does has changed, and v-1 wasn't asked.
@@ -466,7 +475,7 @@ class Report(unittest.TestCase):
         tag = self.two(1000, 400)
         self.assertEqual(next(row for row in self.said["rows"] if row["row"] == "other")["says"], "fewer")
         # v0 has the gain already: level with it is no loss, and more than it is one by the usual bound.
-        for after, says, first in ((400, "no more", "no more"), (404, "more", "no more"), (510, "more", "open")):
+        for after, says, first in ((400, "no more", "no more"), (404, "more", "no more"), (501, "more", "no more"), (510, "more", "open")):
             with self.subTest(after):
                 row = self.tonight(400, after, tag)
                 self.assertEqual((row["says"], row["first"]["says"]), (says, first), row)
