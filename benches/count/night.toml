@@ -105,9 +105,10 @@ lookup-limit-again = { bound = 0.015, code = true, case = "lookup-limit", crates
 lookup-ask-again = { code = true, case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
 # What keeping an answer costs a query that nobody has asked: 2,000 rows with a computed value in each, and the same
 # rows without one. point-each is such a query with a small answer.
-# kept-computed less computed, the same query without the cache, is the keeping alone.
+# Each less its form without the cache, computed and plain, is the keeping alone.
 computed = { case = "kept-answers", crates = "query", query = "kept-answers/computed", calls = 200, compare = "bag", rows = 2000, route = ["scan"] }
 kept-computed = { case = "kept-answers", crates = "query", query = "kept-answers/computed", calls = 200, compare = "bag", cache = "no hits", rows = 2000 }
+plain = { case = "kept-answers", crates = "query", query = "kept-answers/plain", calls = 400, compare = "bag", rows = 2000, route = ["scan"] }
 kept-plain = { case = "kept-answers", crates = "query", query = "kept-answers/plain", calls = 400, compare = "bag", cache = "no hits", rows = 2000 }
 filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000 bare=50", calls = 12, compare = "bag", rows = 1, value = "4950", route = ["key count"] }
 ten-patterns = { case = "ten-patterns", crates = "query", query = "ten-patterns/ten", data = "pages rows=100000 partners=1", calls = 30000, compare = "bag", cache = "all hits", rows = 1 }
