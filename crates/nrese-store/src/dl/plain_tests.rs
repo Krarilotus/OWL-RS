@@ -64,8 +64,8 @@ fn class_text(ontology: &Ontology, id: ExprId) -> String {
     let class = |id: &ExprId| class_text(ontology, *id);
     let range = |id: &RangeId| range_text(ontology, *id);
     match ontology.class(id) {
-        ClassExpr::And(xs) => format!("And{:?}", sorted(xs.iter().map(class))),
-        ClassExpr::Or(xs) => format!("Or{:?}", sorted(xs.iter().map(class))),
+        ClassExpr::And(xs) => format!("And{}", sorted(xs.iter().map(class))),
+        ClassExpr::Or(xs) => format!("Or{}", sorted(xs.iter().map(class))),
         ClassExpr::Not(x) => format!("Not({})", class(x)),
         ClassExpr::Some(p, x) => format!("Some({p:?} {})", class(x)),
         ClassExpr::All(p, x) => format!("All({p:?} {})", class(x)),
@@ -92,8 +92,8 @@ fn class_text(ontology: &Ontology, id: ExprId) -> String {
 fn range_text(ontology: &Ontology, id: RangeId) -> String {
     let range = |id: &RangeId| range_text(ontology, *id);
     match ontology.range(id) {
-        DataRange::And(rs) => format!("And{:?}", sorted(rs.iter().map(range))),
-        DataRange::Or(rs) => format!("Or{:?}", sorted(rs.iter().map(range))),
+        DataRange::And(rs) => format!("And{}", sorted(rs.iter().map(range))),
+        DataRange::Or(rs) => format!("Or{}", sorted(rs.iter().map(range))),
         DataRange::Not(r) => format!("Not({})", range(r)),
         DataRange::Literal
         | DataRange::Datatype(_)
@@ -102,10 +102,12 @@ fn range_text(ontology: &Ontology, id: RangeId) -> String {
     }
 }
 
-fn sorted(texts: impl Iterator<Item = String>) -> Vec<String> {
+/// The operands' texts in their order, each as it is: quoted, a text would double its escapes at
+/// each level it is nested in. Each is one word or one bracket, so no two sets read alike.
+fn sorted(texts: impl Iterator<Item = String>) -> String {
     let mut texts: Vec<String> = texts.collect();
     texts.sort();
-    texts
+    format!("[{}]", texts.join(", "))
 }
 
 /// An axiom in full, its expressions and ranges by what they say.
@@ -116,10 +118,10 @@ fn said(ontology: &Ontology, axiom: &Axiom) -> String {
     match axiom {
         Axiom::SubClassOf(a, b) => format!("{kind:?} {} {}", class(a), class(b)),
         Axiom::EquivalentClasses(xs) | Axiom::DisjointClasses(xs) => {
-            format!("{kind:?} {:?}", sorted(xs.iter().map(class)))
+            format!("{kind:?} {}", sorted(xs.iter().map(class)))
         }
         Axiom::DisjointUnion(c, xs) => {
-            format!("{kind:?} {} {:?}", class(c), sorted(xs.iter().map(class)))
+            format!("{kind:?} {} {}", class(c), sorted(xs.iter().map(class)))
         }
         Axiom::ObjectPropertyDomain(p, x) | Axiom::ObjectPropertyRange(p, x) => {
             format!("{kind:?} {p:?} {}", class(x))
@@ -321,6 +323,14 @@ fn count(counts: &mut Counts, kind: usize, judged: &Judged) {
     counts[kind][column] += 1;
 }
 
+/// Names OWL 2 DL has no individual of: the reader leaves out the assertion that has one.
+const RESERVED: [&str; 4] = [
+    OWL_THING,
+    "http://www.w3.org/2001/XMLSchema#integer",
+    "http://www.w3.org/2000/01/rdf-schema#label",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil",
+];
+
 /// A random statement about the names of [`SCHEMA`] and names of its own.
 fn statement(r: &mut Draw) -> Quad {
     let ex = |local: &str| NamedNode::new_unchecked(format!("urn:test:{local}"));
@@ -352,38 +362,46 @@ fn statement(r: &mut Draw) -> Quad {
     let object: Term = match r.below(16) {
         0 => Triple::new(ex("a"), ex("u"), ex("b")).into(),
         1 => NamedNode::new_unchecked("http://www.w3.org/ns/shacl#path").into(),
-        n if n < 9 => ex(r.pick(&["a", "b", "c", "h", "A", "q"])).into(),
+        2 => NamedNode::new_unchecked(r.pick(&RESERVED)).into(),
+        n if n < 10 => ex(r.pick(&["a", "b", "c", "h", "A", "q"])).into(),
         _ => literal,
     };
     Quad::new(subject, predicate, object, GraphName::DefaultGraph)
 }
 
-/// Whether a base may state it with nothing left out for it alone: `literals` are the
-/// properties whose values are literals there, `nodes` those whose values are names.
+/// Whether a base may state it: `literals` are the properties whose values are literals there,
+/// `nodes` those whose values are names. A reserved name may stand anywhere, where the reader
+/// leaves the statement out.
 fn well_formed(q: &Quad, literals: &[&str], nodes: &[&str]) -> bool {
-    let own = |iri: &NamedNode| iri.as_str().starts_with("urn:test:");
+    let own = |iri: &str| iri.starts_with("urn:test:");
     let among = |names: &[&str]| {
         let name = q.predicate.as_str().strip_prefix("urn:test:");
         name.is_some_and(|name| names.contains(&name))
     };
     let object = match &q.object {
-        Term::NamedNode(object) => own(object) && !among(literals),
+        Term::NamedNode(object) => match own(object.as_str()) {
+            true => !among(literals),
+            false => RESERVED.contains(&object.as_str()),
+        },
         Term::Literal(_) => !among(nodes),
         _ => false,
     };
-    q.subject.to_string().starts_with("<urn:test:") && object
+    let subject = q.subject.to_string();
+    let subject = subject.trim_matches(['<', '>']);
+    (own(subject) || RESERVED.contains(&subject)) && object
 }
 
 /// Spec (`nrese_owl::all_plain`, its two rules on kinds included): over random stores with
 /// ontology headers, undeclared properties under characteristics, domains and keys, names of two
-/// kinds, reifiers, triple terms and SHACL content, with a bare second kind counted and fatal,
-/// the deletion of every statement by itself, random insertions by themselves and random
-/// transactions of several: where `bounds::keeps_record` takes a change, over a base with nothing
-/// left out or with a part of it, the reader reads every changed statement as an assertion or an annotation, all else
-/// it says of the pending state is what it says of the base, whether the ontology has keys too,
-/// and the status is what a full read tells. `NRESE_FUZZ_SEED` (default 0) varies the stores;
-/// each run prints how many it judged, how many of them hold each statement of [`SCHEMA`], and
-/// how many changes were taken, how many refused changes do alter the reading, and how many don't.
+/// kinds, reifiers, triple terms, reserved names as values and SHACL content, with a bare second
+/// kind counted and fatal, the deletion of every statement by itself, random insertions by
+/// themselves and random transactions of several: where `bounds::keeps_record` takes a change,
+/// over a base with nothing left out or with a part of it, the reader reads every changed
+/// statement as an assertion or an annotation, all else it says of the pending state is what it
+/// says of the base, whether the ontology has keys too, and the status is what a full read tells.
+/// `NRESE_FUZZ_SEED` (default 0) varies the stores; each run prints how many it judged, how many
+/// of them hold each statement of [`SCHEMA`], and how many changes were taken, how many refused
+/// changes do alter the reading, and how many don't.
 #[test]
 fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
     const STORES: usize = 60;
@@ -394,7 +412,7 @@ fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
     let (mut wrong, mut drawn, mut judged, mut partly) = (Vec::new(), 0, 0, 0);
     let (mut counts, mut holding) = (Counts::default(), [0usize; SCHEMA.len()]);
     // Sixty with a clean record to take; those with a part left out, met on the way, too.
-    while judged < STORES && drawn < 10 * STORES {
+    while judged < STORES && drawn < 20 * STORES {
         drawn += 1;
         let two_kinds_bare = match judged % 2 {
             0 => nrese_owl::Treatment::Counted,

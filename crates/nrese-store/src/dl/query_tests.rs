@@ -1366,6 +1366,20 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
             false,
         ),
         (
+            "the first link of a property whose one name as a value is reserved",
+            format!("{OFF_ROUTE}:x :p owl:Thing , \"v\" . "),
+            &[[":y", ":p", ":z"]],
+            &[],
+            false,
+        ),
+        (
+            "the last such link deleted",
+            format!("{OFF_ROUTE}:x :p owl:Thing , \"v\" . :y :p :z . "),
+            &[],
+            &[[":y", ":p", ":z"]],
+            false,
+        ),
+        (
             "the last literal of a property used with IRIs deleted",
             format!("{OFF_ROUTE}:x :p :y . :z :p \"v\" . "),
             &[],
