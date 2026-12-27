@@ -13,6 +13,7 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 use std::collections::BTreeSet;
 
 const PREFIXES: &str = "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#> \
+    PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
     PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> PREFIX sh: <http://www.w3.org/ns/shacl#> ";
 
 /// What a store may say beside its data, each drawn for one store in five: all that makes the
@@ -47,6 +48,10 @@ const SCHEMA: [&str; 25] = [
     "_:x :q :b ; a :C .",
     ":a owl:sameAs :c .",
 ];
+
+/// A base whose `rdf:type` has no name as a value, and an axiom that reads otherwise once it has.
+const UNTYPED: &str = ":x rdf:type \"v\" . \
+     :A rdfs:subClassOf [ owl:onProperty rdf:type ; owl:hasSelf true ] . ";
 
 /// What the reader made of one state: its assertions, and everything else it says of it. An
 /// expression's id follows the order its class came in, so an axiom is told by its kind and the
@@ -391,17 +396,17 @@ fn well_formed(q: &Quad, literals: &[&str], nodes: &[&str]) -> bool {
     (own(subject) || RESERVED.contains(&subject)) && object
 }
 
-/// Spec (`nrese_owl::all_plain`, its two rules on kinds included): over random stores with
+/// Spec (`nrese_owl::all_plain`, its rules on kinds included): over random stores with
 /// ontology headers, undeclared properties under characteristics, domains and keys, names of two
-/// kinds, reifiers, triple terms, reserved names as values and SHACL content, with a bare second
-/// kind counted and fatal, the deletion of every statement by itself, random insertions by
-/// themselves and random transactions of several: where `bounds::keeps_record` takes a change,
-/// over a base with nothing left out or with a part of it, the reader reads every changed
-/// statement as an assertion or an annotation, all else it says of the pending state is what it
-/// says of the base, whether the ontology has keys too, and the status is what a full read tells.
-/// `NRESE_FUZZ_SEED` (default 0) varies the stores; each run prints how many it judged, how many
-/// of them hold each statement of [`SCHEMA`], and how many changes were taken, how many refused
-/// changes do alter the reading, and how many don't.
+/// kinds, reifiers, triple terms, reserved names as values, SHACL content and an `rdf:type` whose
+/// one value is a literal, with a bare second kind counted and fatal, the deletion of every
+/// statement by itself, random insertions by themselves and random transactions of several: where
+/// `bounds::keeps_record` takes a change, over a base with nothing left out or with a part of it,
+/// the reader reads every changed statement as an assertion or an annotation, all else it says of
+/// the pending state is what it says of the base, whether the ontology has keys too, and the
+/// status is what a full read tells. `NRESE_FUZZ_SEED` (default 0) varies the stores; each run
+/// prints how many it judged, how many of them hold each statement of [`SCHEMA`], and how many
+/// changes were taken, how many refused changes do alter the reading, and how many don't.
 #[test]
 fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
     const STORES: usize = 60;
@@ -432,9 +437,16 @@ fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
         let store = Arc::new(store.unwrap());
         let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Dl));
         let pipeline = crate::MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
-        let mut data =
-            String::from(":A a owl:Class . :p a owl:ObjectProperty . :d a owl:DatatypeProperty . ");
-        let held: Vec<bool> = SCHEMA.iter().map(|_| r.below(5) == 0).collect();
+        // One store in six types nothing by a name: `rdf:type` has a literal alone.
+        let untyped = r.below(6) == 0;
+        let mut data = String::from(match untyped {
+            true => UNTYPED,
+            false => ":A a owl:Class . :p a owl:ObjectProperty . :d a owl:DatatypeProperty . ",
+        });
+        let types = |statement: &str| statement.contains(" a ");
+        let held: Vec<bool> = (SCHEMA.iter())
+            .map(|statement| r.below(5) == 0 && !(untyped && types(statement)))
+            .collect();
         for (statement, _) in SCHEMA.iter().zip(&held).filter(|(_, held)| **held) {
             data += statement;
             data += " ";
@@ -450,7 +462,10 @@ fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
             }
         }
         let some: Vec<Quad> = (0..4 + r.below(8)).map(|_| statement(&mut r)).collect();
-        for q in (some.iter()).filter(|q| well_formed(q, &literals, &nodes)) {
+        let stays = |q: &&Quad| {
+            well_formed(q, &literals, &nodes) && !(untyped && q.predicate.as_str() == RDF_TYPE)
+        };
+        for q in some.iter().filter(stays) {
             data += &format!("{} {} {} . ", q.subject, q.predicate, q.object);
         }
         let insert = crate::SparqlUpdateRequest::new(format!("{PREFIXES}INSERT DATA {{ {data} }}"));
@@ -503,6 +518,67 @@ fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
     for [taken, altering, _] in counts {
         assert!(taken > 20 && altering > 5, "too few of a kind: {counts:?}");
     }
+}
+
+/// Spec (*Mapping to RDF*: a restriction on itself needs an object property, and the reader types
+/// a property without a declaration by its uses, `rdf:type` too): where `rdf:type` has a literal
+/// alone, the first member of a class new to the data gives it a name as a value, and with it
+/// another reading to an axiom on `rdf:type`; deleting that member takes it back. The reader's
+/// findings differ, and neither change is plain. Beside another member's typing nothing turns,
+/// and the insertion is plain.
+#[test]
+fn a_first_typing_by_a_name_that_turns_an_axiom_on_rdf_type_is_not_plain() {
+    let ex = |local: &str| NamedNode::new_unchecked(format!("urn:test:{local}"));
+    let typed = NamedNode::new_unchecked(RDF_TYPE);
+    let member = Quad::new(ex("y"), typed, ex("Fresh"), GraphName::DefaultGraph);
+    // (the case, what the base has beside, whether the member is inserted, taken, altering)
+    let cases = [
+        ("inserted", "", true, false, true),
+        ("deleted", ":y a :Fresh .", false, false, true),
+        ("inserted beside another", ":w a :Old .", true, true, false),
+    ];
+    let mut wrong = Vec::new();
+    for (case, beside, inserting, taken, altering) in cases {
+        let store = StoreService::new(crate::StoreConfig {
+            dl: crate::DlConfig {
+                consistency: crate::DlConsistency::Off,
+                ..crate::DlConfig::default()
+            },
+            ..crate::StoreConfig::in_memory()
+        });
+        let store = Arc::new(store.unwrap());
+        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Dl));
+        let pipeline = crate::MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
+        let insert = format!("{PREFIXES}INSERT DATA {{ {UNTYPED}{beside} }}");
+        pipeline
+            .apply(
+                crate::MutationCommand::Update(crate::SparqlUpdateRequest::new(insert)),
+                &crate::Requester::all(),
+                &crate::MutationTicket::new(),
+            )
+            .unwrap();
+        let base = store.engine().snapshot();
+        let before = reading(&store, &base).unwrap();
+        let judge = Judge {
+            store: &store,
+            base,
+            before,
+        };
+        let member = std::slice::from_ref(&member);
+        let (inserted, deleted) = if inserting {
+            (member, &[][..])
+        } else {
+            (&[][..], member)
+        };
+        let judged = judge.change(inserted, deleted, true).unwrap();
+        if (judged.taken, judged.altering) != (taken, altering) || judged.wrong.is_some() {
+            wrong.push(format!(
+                "{case}: taken for plain {}, {taken} due; altering {}, {altering} due; {:?}",
+                judged.taken, judged.altering, judged.wrong
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 fn statements(snapshot: &Snapshot) -> Vec<Quad> {
