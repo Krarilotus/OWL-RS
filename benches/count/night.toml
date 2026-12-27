@@ -27,14 +27,17 @@
 # `route`: with the cache on, EXPLAIN shows what was kept and not the query's plan.
 
 [release]
+name = "v1.5.1"
+# The tag's own commit, or, where the tag isn't in this line's history, the commit of this line that has its tree. Keep the
+# form of `commit` and `tree`: scripts/lib/over-release.sh reads them too, here and below.
+commit = "825dab14f60eb19d3dd3fbf241a5a18cfba51ba1"
+tree = "c4c12933f9110258179ee8290f67546498357bbe"
+
+# The release that every row is still held against beside the last one (README.md, "Two releases").
+[first]
 name = "v1.5.0"
-# The commit of this line that has the tag's tree: the tag itself isn't in the line's history. Keep the form of
-# `commit`: scripts/lib/over-release.sh reads it too.
 commit = "177a1c070305f7be4c8789d46056333b9dfd27cf"
 tree = "c8fee816ad0f78f66e6242a5a367034819983b08"
-
-# From the second release on, [release] is the last one, and [first], with a `name` and a `commit` like it, the one that every row
-# is still held against beside it (README.md, "Two releases").
 
 [crates]
 query = ["nrese-sparql", "nrese-sparql-syntax", "nrese-sparql-results", "nrese-engine", "nrese-exec", "nrese-store", "nrese-rdf", "nrese-xsd"]

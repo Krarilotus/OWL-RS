@@ -110,7 +110,7 @@ class OverRelease(unittest.TestCase):
             with self.subTest(form=form or "today's"):
                 self.setUp()
                 self.tree_over(crate)
-                left = self.target / "over-release/src/crates/nrese-sparql/src/left.rs"
+                left = self.target / "over-release/release/crates/nrese-sparql/src/left.rs"
                 left.parent.mkdir(parents=True)
                 left.write_text("pub struct GraphPatterns {}\n")
                 code, calls, out = self.over()

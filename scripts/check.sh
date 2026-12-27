@@ -27,7 +27,7 @@
 #                                  reads (benches/suite/tests/contracts.py), the crate scan its
 #                                  own step; cargo-deny's licences, bans and sources where a
 #                                  lockfile, a manifest or deny.toml changed (deny_steps); the
-#                                  programs that count instructions, checked over the release they
+#                                  programs that count instructions, checked over the releases they
 #                                  count against, where one of them changed (scripts/lib/over-release.sh). By
 #                                  hand: HEAD, from its upstream (else from where it left
 #                                  origin's refactor/engine-v2), so a push then finds the pass;

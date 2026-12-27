@@ -62,7 +62,7 @@ build in `job-parts.sh`. Both sides are counted with AFTER's runner and plan.
 
 The crate isn't listed in the root workspace: the product's Dockerfile copies `crates/` and the root
 manifests only, and a member elsewhere would break its build. `job-parts.sh` adds it on both sides alike. The
-price: a gate only checks that the runner compiles over the release, where it changed
+price: a gate only checks that the runner compiles over the releases that `night.toml` names, where it changed
 (scripts/lib/over-release.sh); none lints it or runs its tests. A store call that changed shows as "not comparable" or "no
 count" in the next count and is repaired then. Each job runs the runner's tests and clippy first.
 
