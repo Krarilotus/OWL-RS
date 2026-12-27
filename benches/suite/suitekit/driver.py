@@ -35,7 +35,7 @@ from collections.abc import Mapping
 from functools import cached_property
 from pathlib import Path
 
-from .adapters import ADAPTERS, Context, Endpoint, Nrese, adapter, count_all, post, timed_out
+from .adapters import ADAPTERS, Context, Endpoint, Nrese, adapter, count_all, timed_out
 from . import hosts, ns
 from .answers import Recorder, capped_post
 from .runtime import (KINDS, ApptainerRuntime, DockerRuntime, DryRuntime, Mount, ProcessRuntime, RootfsRuntime,

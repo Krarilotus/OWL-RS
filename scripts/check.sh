@@ -633,8 +633,10 @@ guards() {
   if printf '%s\n' "${files[@]}" | grep -qE '^"?(crates/nrese-(engine|exec|vector)/src/|scripts/check-lock-span\.py$)'; then
     step "lock span" python scripts/check-lock-span.py
   fi
-  # What Cargo resolves a lock file from: the manifests, the toolchain and Cargo's settings, never a source.
-  if printf '%s\n' "${files[@]}" | grep -qE '(^|/)Cargo\.(toml|lock)$|^(rust-toolchain|\.cargo/config)(\.toml)?$'; then
+  # What Cargo resolves a lock file from: the manifests, the toolchain and Cargo's settings, never a source; and
+  # the two checks themselves.
+  if printf '%s\n' "${files[@]}" | grep -qE \
+      '(^|/)Cargo\.(toml|lock)$|^(rust-toolchain|\.cargo/config)(\.toml)?$|^scripts/check-(locks|features)\.sh$'; then
     step locks bash scripts/check-locks.sh
     # No test-only feature in a product build (scripts/check-features.sh, DUR-4).
     step features bash scripts/check-features.sh
@@ -1239,6 +1241,7 @@ case "$mode" in
     step features bash scripts/check-features.sh
     suite_contracts
     step names bash scripts/check-names.sh
+    step "document paths" python scripts/check-doc-paths.py
     step "cargo-deny version" deny_version
     step deny cargo deny --all-features check
     step "deny (bench harness)" cargo deny --manifest-path benches/nrese-bench-harness/Cargo.toml \

@@ -375,7 +375,8 @@ class QuickTier(unittest.TestCase):
                            ("benches/count/src/main.rs", OVER_RELEASE), ("benches/count/Cargo.toml", OVER_RELEASE),
                            ("benches/count/night.toml", OVER_RELEASE), (".cargo/config.toml", OVER_RELEASE, "locks", "features"),
                            ("scripts/lib/over-release.sh", OVER_RELEASE),
-                           ("Cargo.lock", "locks", "features"), ("rust-toolchain.toml", "locks", "features")):
+                           ("Cargo.lock", "locks", "features"), ("rust-toolchain.toml", "locks", "features"),
+                           ("scripts/check-locks.sh", "locks", "features")):
             for mode in ("quick", "push"):
                 with self.subTest(file=file, mode=mode):
                     _, steps, _, out = self.tier(mode, [file])
