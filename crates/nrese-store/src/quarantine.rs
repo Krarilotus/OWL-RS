@@ -1054,8 +1054,8 @@ fn move_to(file: &mut File, at: &mut TextPosition, offset: u64) -> io::Result<()
     let mut text = file.take(offset - at.offset);
     let mut bytes = Vec::with_capacity(WALK);
     while text.by_ref().take(WALK as u64).read_to_end(&mut bytes)? > 0 {
-        if let Some(last) = bytes.iter().rposition(|&byte| byte == b'\n') {
-            at.line += bytes.iter().filter(|&&byte| byte == b'\n').count() as u64;
+        if let Some(last) = memchr::memrchr(b'\n', &bytes) {
+            at.line += memchr::memchr_iter(b'\n', &bytes).count() as u64;
             at.column = 0;
             bytes.drain(..=last);
         }
