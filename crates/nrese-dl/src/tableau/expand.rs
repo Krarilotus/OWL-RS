@@ -108,7 +108,8 @@ impl Engine<'_> {
     }
 
     /// The ≥-rule on every node that isn't blocked; whether anything was added. It looks
-    /// at the nodes that changed since its last pass (the blocking pass collects them).
+    /// at the nodes that changed since its last pass (the blocking pass collects them), and
+    /// at all of them before a run ends in a model.
     pub fn expand_at_least(&mut self) -> Step<bool> {
         self.update_blocking();
         let len = self.g.nodes.len() as u32;
