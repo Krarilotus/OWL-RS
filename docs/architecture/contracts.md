@@ -183,7 +183,7 @@ carries and so with no answers, is a leaf taken under the writer slot.
 The `owl2-dl` bounds (U1) are `Bounds` in `crates/nrese-store/src/dl/bounds.rs:145`. Its `state` and `view` mutexes guard
 serial work only: taking what a read or a commit needs, a revision check, publishing, applying a computed change. The engine's writer slot and
 the mutation pipeline's ground cache (`crates/nrese-store/src/mutation/pipeline.rs:227`) come before the mutation-side `state`, which `install`
-takes after the commit returns (:363). A build cell's `building` mutex (`crates/nrese-exec/src/cell.rs:382`) comes before the `state`/`view`
+takes after the commit returns (:363). A build cell's `building` mutex (`crates/nrese-exec/src/cell.rs:269`) comes before the `state`/`view`
 check its `kept` closure makes. Inside a build cell, the end of a build nests the cell's `building` mutex → the build's `state` mutex → its
 terminal's lock; nothing takes an outer one of these while holding an inner one.
 No path that holds a bounds guard enters the Rayon pool or the dictionary, nor the engine but for the one check below: U1's change, its
