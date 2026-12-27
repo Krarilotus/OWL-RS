@@ -410,7 +410,12 @@ impl<'a> Driver<'a> {
         let t = Instant::now();
         let top = match self.top_known.take() {
             Some(top) => top,
-            None => self.top(tests),
+            None => {
+                // A test that gave up shows less than the Horn part proved.
+                let mut top = self.top(tests);
+                union_into(&mut top, &lower_top);
+                top
+            }
         };
         self.profile.top = t.elapsed();
         // 4. Subsumption tests.
