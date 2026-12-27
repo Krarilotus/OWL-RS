@@ -815,6 +815,45 @@ fn a_key_leaves_an_inconsistent_ontology_inconsistent() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec (Structural Specification §9.5, Direct Semantics §2.3.5: a key makes two named individuals
+/// one only where they share a value of each of its properties): the two members have a model in
+/// which their second values differ, in every order of the individuals and of the key's properties.
+#[test]
+fn two_that_differ_in_one_key_value_have_a_model() {
+    for [x, y] in [
+        [99, 100],
+        [99, 101],
+        [99, 102],
+        [100, 101],
+        [100, 102],
+        [101, 102],
+    ] {
+        for key in [[400, 401], [401, 400]] {
+            let mut b = Build::default();
+            let thing = b.e(ClassExpr::Thing);
+            b.axiom(Axiom::HasKey(thing, Vec::new(), key.to_vec()));
+            b.different(x, y);
+            let class = b.class(1);
+            let successor = b.some(ObjProp::Named(200), class);
+            let five = b.restricted("integer", &[("minInclusive", 5), ("maxInclusive", 5)]);
+            let any = b.datatype("integer");
+            let d = b.e(ClassExpr::DataSome(400, five));
+            let e = b.e(ClassExpr::DataSome(401, any));
+            for individual in 99..=102 {
+                if [x, y].contains(&individual) {
+                    b.assert(d, individual);
+                    b.assert(e, individual);
+                } else {
+                    b.assert(successor, individual);
+                }
+            }
+            let default = consistency(&b.o, &Config::default()).answer;
+            assert_eq!(default, Answer::Consistent, "{x}, {y}, the key {key:?}");
+            assert_eq!(answer(&b.o), Answer::Consistent);
+        }
+    }
+}
+
 #[test]
 fn budgets_give_up() {
     // ∃R.A with A ⊑ ∃R.B ⊓ ∃R.C ... grows; a tiny node budget gives up.
