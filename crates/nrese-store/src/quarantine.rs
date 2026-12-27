@@ -1105,7 +1105,8 @@ impl Reread {
     /// The `length` bytes at `from`, where `in_order` out of a window that serves the statements
     /// after it too.
     fn text(&mut self, from: u64, length: u64, in_order: bool) -> Option<Vec<u8>> {
-        if in_order && let Some(text) = self.window(from)?.get(..length as usize) {
+        let end = usize::try_from(length).ok()?;
+        if in_order && let Some(text) = self.window(from)?.get(..end) {
             return Some(text.to_vec());
         }
         let text = self.read(from, length)?;
@@ -2711,6 +2712,7 @@ mod tests {
         fs::write(&path, document).unwrap();
         let (loaded, listed) = load_on(1, &path, Box::new(|_| ()));
         assert_eq!(loaded.unwrap().quarantined_records, 400);
+        assert_eq!(listed.len(), 400);
         let kept = (listed.into_iter()).map(|s| (s.line, s.column, s.text.unwrap()));
         for (kept, right) in kept.zip(right) {
             assert_eq!(kept, right);
