@@ -861,7 +861,7 @@ fn a_load_reports_as_many_statements_as_it_lost() {
     let lines = |s: &str| format!("<urn:a> <urn:p> \"1\" .\n{s}\n<urn:z> <urn:p> \"1\" .\n");
     let element = |text: &str| format!(r#"<r:Description r:about="urn:s"><e:p r:resource="@@"/><e:q>{text}</e:q><e:r>3</e:r></r:Description>"#);
     let (whole, long) = (element(&"long ".repeat(12_000)), element(&"long ".repeat(14_000)));
-    // Cut at 64 KiB, right after `1.`, it would read as a whole statement.
+    // Longer than a reader's window.
     let cut = format!("<urn:s> <urn:p> {}1.5 ; <urn:q> <@@> .", " ".repeat((64 << 10) - 18));
     let mut wrong = Vec::new();
     for (name, document, statement, bad, good, at_least) in [
@@ -869,8 +869,12 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         ("a.rdf", &xml, r#"<e:C r:about="@@"><e:p>1</e:p><e:q>2</e:q><e:r><e:D r:about="urn:d"/></e:r></e:C>"#, "bad iri", "urn:s", None),
         ("a.rdf", &xml, r#"<r:Description r:about="@@"/>"#, "bad iri", "urn:s", None),
         ("a.rdf", &xml, &whole, "bad iri", "urn:o", None),
-        // Counted by its first 64 KiB, which end inside its second statement.
-        ("a.rdf", &xml, &long, "bad iri", "urn:o", Some(1)),
+        ("a.rdf", &xml, &long, "bad iri", "urn:o", None),
+        // Refused in the name of the element's class, in an `rdf:ID`'s base, and once more behind it.
+        ("a.rdf", &xml, r#"<C xmlns="@@" r:about="urn:s"><e:p>1</e:p></C>"#, "bad iri", "urn:e:", None),
+        ("a.rdf", &xml, r#"<e:C r:about="@@"><e:p r:resource="@@"/><e:q>2</e:q></e:C>"#, "bad iri", "urn:o", None),
+        // What can't be read behind a refused term: at least what was read until there.
+        ("a.rdf", &xml, r#"<e:C r:about="urn:@@"><e:p>1</e:p><e:q r:nodeID="n@@"/></e:C>"#, " ", "x", Some(2)),
         // Its base is relative to the file's.
         ("a.rdf", &alone, r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:" xml:base="sub/"><e:C r:about="@@" e:p="1"/></r:RDF>"#, "bad iri", "s", None),
         ("a.rdf", &xml, r#"<r:Description r:about="urn:s"><@@:p>1</@@:p><e:q>2</e:q></r:Description>"#, "x", "e", Some(1)),
@@ -880,7 +884,10 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         ("a.ttl", &turtle, "e:s e:p 1 ; e:q 2 @@ 3 .", "", ",", Some(1)),
         ("a.ttl", &turtle, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", Some(1)),
         ("a.ttl", &turtle, "<urn:s> <urn:p> <urn:a@@ , 2 . # > .", "", ">", Some(1)),
-        ("a.ttl", &turtle, &cut, "bad iri", "urn:o", Some(1)),
+        ("a.ttl", &turtle, &cut, "bad iri", "urn:o", Some(2)),
+        // A prefix that isn't declared, and a refused term before a real fault.
+        ("a.ttl", &turtle, "e:s e:p 1 ; @@:q 2 ; e:r 3 .", "f", "e", None),
+        ("a.ttl", &turtle, "e:s e:p <a%@@b> ; e:q 2 ; e:r @@ .", "&", "20", Some(2)),
         // A directive holds nothing; without its dot it may have taken a statement with it.
         ("a.ttl", &turtle, "@prefix f@@ <urn:f:> .", "", ":", Some(0)),
         ("a.ttl", &alone, "@prefix e: <urn:e:>@@\ne:s e:p 1, 2 .\n", "", " .", Some(0)),
@@ -888,8 +895,8 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         ("a.trig", &trig, "e:s e:p 1 ; e:r <@@> .", "a%&b", "urn:o", None),
         ("a.trig", &trig, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", Some(1)),
         ("a.trig", &trig, "<urn:s> <urn:p> <urn:a@@ , 2 . # > .", "", ">", Some(1)),
-        ("a.trig", &trig, &cut, "bad iri", "urn:o", Some(1)),
-        ("a.trig", &alone, "<urn:g> { <urn:s> <urn:p> 1 ; <urn:q> <@@> }", "bad iri", "urn:o", Some(1)),
+        ("a.trig", &trig, &cut, "bad iri", "urn:o", Some(2)),
+        ("a.trig", &alone, "<urn:g> { <urn:s> <urn:p> 1 ; <urn:q> <@@> }", "bad iri", "urn:o", Some(2)),
         ("a.jsonld", &json, r#"{"@id": @@, "urn:p": [1, 1], "urn:q": 2}"#, "42", r#""urn:s""#, Some(1)),
         ("a.jsonld", &json, r#"{"@id": "urn:s", "urn:p": {"@value": "2", "@language": @@}, "urn:q": 1}"#, "42", r#""en""#, Some(1)),
         ("a.jsonld", &alone, r#"{"@context": {"id": "@id"}, "@graph": [{"@context": {"id": "urn:id"}, "id": null, "@type": @@}]}"#, "42", r#""urn:C""#, Some(1)),
