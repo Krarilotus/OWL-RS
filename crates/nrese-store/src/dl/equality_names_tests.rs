@@ -134,7 +134,7 @@ fn many_equalities_beside_few_names_are_asked_by_name() {
     assert_eq!(why, None);
     assert!(
         (1..1000).contains(&looked_up) && walked <= looked_up + 100,
-        "{looked_up} terms looked up, {walked} of 6,000 equalities walked"
+        "{looked_up} terms looked up, {walked} equalities walked"
     );
 }
 
@@ -214,8 +214,9 @@ fn asking_of_the_equalities_tells_what_asking_of_every_name_tells() {
         let (every, _) = told(&store);
         OF_EVERY_NAME.set(false);
         found[match &every {
-            Some(why) if why.contains("an individual equal to another") => 0,
+            // Its words hold a name's too.
             Some(why) if why.starts_with("a blank node") => 1,
+            Some(why) if why.contains("an individual equal to another") => 0,
             _ => 2,
         }] += 1;
         if few != every {
