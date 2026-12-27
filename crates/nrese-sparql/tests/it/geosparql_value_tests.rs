@@ -286,8 +286,6 @@ macro_rules! open_faults {
 }
 
 open_faults! {
-    /// Spec (OGC 22-047r1, 10.9.15): the shortest distance between any two points of the shapes.
-    a_distance_in_metres_is_the_shortest_between_any_two_points: "distance";
     /// Spec (OGC 22-047r1, 10.9.19, 10.9.38, Annex B): the points of both, or of either, whatever
     /// the shapes' kinds.
     set_operations_take_and_give_points_and_lines: "set operations";

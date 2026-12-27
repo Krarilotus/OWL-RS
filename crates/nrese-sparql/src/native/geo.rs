@@ -23,9 +23,8 @@
 use std::borrow::Cow;
 
 use geo::{
-    Area, BooleanOps, BoundingRect, Buffer, Centroid, Closest, ClosestPoint, ConvexHull,
-    CoordsIter, Distance, Euclidean, Geodesic, GeodesicArea, HasDimensions, Length, MapCoords,
-    Relate,
+    Area, BooleanOps, BoundingRect, Buffer, Centroid, ConvexHull, CoordsIter, Distance, Euclidean,
+    Geodesic, GeodesicArea, HasDimensions, Length, MapCoords, Relate,
 };
 use geo::{Geometry, LineString, MultiPolygon, Point, Polygon};
 use nrese_exec::{Budget, BudgetExceeded, ChargedVec};
@@ -33,6 +32,7 @@ use nrese_rdf::vocab::{geosparql, xsd};
 use nrese_rdf::{Literal, Term};
 use wkt::{ToWkt, TryFromWkt};
 
+use super::geo_distance::metres_between;
 use super::geo_formats;
 use super::value::boolean_term;
 
@@ -458,27 +458,6 @@ fn lengths(shape: &Geometry<f64>, metric: &dyn Fn(&LineString<f64>) -> f64) -> [
     }
 }
 
-/// The geodesic distance in metres between the nearest points of two geographic shapes.
-fn geodesic_distance(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64> {
-    if a.relate(b).is_intersects() {
-        return Some(0.0);
-    }
-    let mut best = f64::INFINITY;
-    let mut nearest = |from: &Geometry<f64>, to: &Geometry<f64>| {
-        for coord in from.coords_iter() {
-            let point = Point::from(coord);
-            let closest = match to.closest_point(&point) {
-                Closest::Intersection(p) | Closest::SinglePoint(p) => p,
-                Closest::Indeterminate => continue,
-            };
-            best = best.min(Geodesic.distance(point, closest));
-        }
-    };
-    nearest(a, b);
-    nearest(b, a);
-    best.is_finite().then_some(best)
-}
-
 fn polygons(geometry: &Geometry<f64>) -> Option<MultiPolygon<f64>> {
     match geometry {
         Geometry::Polygon(p) => Some(MultiPolygon(vec![p.clone()])),
@@ -871,7 +850,7 @@ pub(crate) fn call(name: &str, args: &[Term]) -> Option<Term> {
             let unit = unit(args.get(2)?)?;
             match a.units() {
                 Units::Geographic => match planar_factor(unit)? {
-                    None => double(geodesic_distance(&a.geometry, &b.geometry)?),
+                    None => double(metres_between(&a.geometry, &b.geometry)?),
                     Some(per_degree) => {
                         double(Euclidean.distance(&a.geometry, &b.geometry) / per_degree)
                     }

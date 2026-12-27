@@ -1,0 +1,228 @@
+//! The distance in metres between two shapes whose coordinates are degrees (CRS84): the shortest
+//! geodesic between any two of their points (OGC 22-047r1, 10.9.15), on the WGS 84 ellipsoid.
+//!
+//! A side is straight in degrees, as the relations read it. Two shapes that don't meet are nearest
+//! at a corner of one of them, so each corner is held against the other's sides. On a side the
+//! nearest place is first looked for in a plane whose axes are scaled at the corner's latitude, and
+//! then moved along the side until the geodesic to the corner stands square to it.
+
+use geo::{
+    Coord, CoordsIter, Distance, Geodesic, GeodesicBearing, Geometry, Line, LinesIter, Point,
+    Relate,
+};
+
+/// The longest piece of a side, in degrees, that is looked at in one go: from far away a longer one
+/// can have more than one nearest place.
+const PIECE: f64 = 1.0;
+
+pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64> {
+    if a.relate(b).is_intersects() {
+        return Some(0.0);
+    }
+    let mut least = f64::INFINITY;
+    for (from, to) in [(a, b), (b, a)] {
+        for at in from.coords_iter() {
+            let mut corner = Corner::new(at, least);
+            each_side(to, &mut |side| corner.side(side));
+            least = corner.least;
+        }
+    }
+    least.is_finite().then_some(least)
+}
+
+/// Every side of the shape; a point is a side without length.
+fn each_side(shape: &Geometry<f64>, each: &mut dyn FnMut(Line<f64>)) {
+    match shape {
+        Geometry::Point(p) => each(Line::new(p.0, p.0)),
+        Geometry::MultiPoint(m) => m.iter().for_each(|p| each(Line::new(p.0, p.0))),
+        Geometry::Line(l) => each(*l),
+        Geometry::LineString(l) => l.lines().for_each(each),
+        Geometry::MultiLineString(m) => m.lines_iter().for_each(each),
+        Geometry::Polygon(p) => p.lines_iter().for_each(each),
+        Geometry::MultiPolygon(m) => m.lines_iter().for_each(each),
+        Geometry::Rect(r) => r.lines_iter().for_each(each),
+        Geometry::Triangle(t) => t.lines_iter().for_each(each),
+        Geometry::GeometryCollection(c) => c.iter().for_each(|g| each_side(g, each)),
+    }
+}
+
+/// Metres to a degree of longitude and to one of latitude, at this latitude.
+fn per_degree(latitude: f64) -> [f64; 2] {
+    const RADIUS: f64 = 6_378_137.0;
+    const ECCENTRICITY_SQUARED: f64 = 0.006_694_379_990_141_317;
+    let (sin, cos) = latitude.to_radians().sin_cos();
+    let w = 1.0 - ECCENTRICITY_SQUARED * sin * sin;
+    [
+        (RADIUS * cos / w.sqrt()).to_radians(),
+        (RADIUS * (1.0 - ECCENTRICITY_SQUARED) / (w * w.sqrt())).to_radians(),
+    ]
+}
+
+/// Where the line from `a` to `b` is nearest to the origin, from 0 to 1, and the square of that
+/// distance, in a plane with these scales.
+fn foot(a: Coord<f64>, b: Coord<f64>, [x, y]: [f64; 2]) -> (f64, f64) {
+    let (a, d) = ([a.x * x, a.y * y], [(b.x - a.x) * x, (b.y - a.y) * y]);
+    let long = d[0] * d[0] + d[1] * d[1];
+    let t = if long > 0.0 {
+        (-(a[0] * d[0] + a[1] * d[1]) / long).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let [u, v] = [a[0] + t * d[0], a[1] + t * d[1]];
+    (t, u * u + v * v)
+}
+
+/// A corner of one shape, and the least distance found so far.
+struct Corner {
+    at: Coord<f64>,
+    least: f64,
+    /// No way shorter than `least` has fewer metres to a degree than these: it doesn't reach a
+    /// latitude where a degree of longitude is shorter.
+    floor: [f64; 2],
+}
+
+impl Corner {
+    fn new(at: Coord<f64>, least: f64) -> Self {
+        let mut corner = Corner {
+            at,
+            least,
+            floor: [0.0; 2],
+        };
+        corner.set(least);
+        corner
+    }
+
+    fn set(&mut self, least: f64) {
+        let [_, latitude] = per_degree(0.0);
+        let farthest = self.at.y.abs() + least / latitude;
+        let longitude = if farthest < 90.0 {
+            per_degree(farthest)[0]
+        } else {
+            0.0
+        };
+        (self.least, self.floor) = (least, [longitude, latitude]);
+    }
+
+    /// Whether every point between the two, given from this corner on, is at least `least` away.
+    fn beyond(&self, a: Coord<f64>, b: Coord<f64>) -> bool {
+        foot(a, b, self.floor).1 >= self.least * self.least
+    }
+
+    /// Takes the side in, each way round the globe on which it comes within 180 degrees.
+    fn side(&mut self, side: Line<f64>) {
+        let (a, b) = (side.start - self.at, side.end - self.at);
+        let first = ((-180.0 - a.x.max(b.x)) / 360.0).ceil().max(-3.0);
+        let last = ((180.0 - a.x.min(b.x)) / 360.0).floor().min(3.0);
+        for turn in first as i32..=last as i32 {
+            let turn = geo::coord! { x: 360.0 * f64::from(turn), y: 0.0 };
+            let (a, b) = (a + turn, b + turn);
+            if self.beyond(a, b) {
+                continue;
+            }
+            if side.start == side.end {
+                self.found(Geodesic.distance(Point(self.at), Point(side.start)));
+                continue;
+            }
+            let long = (b.x - a.x).abs().max((b.y - a.y).abs());
+            let pieces = (long / PIECE).ceil().clamp(1.0, 1024.0) as i32;
+            let end = |n: i32| a + (b - a) * (f64::from(n) / f64::from(pieces));
+            for n in 0..pieces {
+                self.piece(end(n), end(n + 1));
+            }
+        }
+    }
+
+    fn piece(&mut self, a: Coord<f64>, b: Coord<f64>) {
+        if self.beyond(a, b) {
+            return;
+        }
+        let (mut t, _) = foot(a, b, per_degree(self.at.y));
+        let mut last: Option<[f64; 2]> = None;
+        for _ in 0..4 {
+            let place = Point(self.at + a + (b - a) * t);
+            let (bearing, metres) = place.geodesic_bearing_distance(Point(self.at));
+            self.found(metres);
+            let ([x, y], (east, north)) = (per_degree(place.y()), bearing.to_radians().sin_cos());
+            let [x, y] = [(b.x - a.x) * x, (b.y - a.y) * y];
+            let long = x * x + y * y;
+            // How fast the distance shrinks along the side, and how fast that changes: as in a
+            // plane, then as the last two places tell it (from far away the globe bends it much).
+            let slope = east * x + north * y;
+            let bend = last
+                .map(|[before, was]| (was - slope) / (t - before))
+                .filter(|bend| *bend > 0.0)
+                .unwrap_or(long / metres);
+            let next = (t + slope / bend).clamp(0.0, 1.0);
+            // A move this small changes the distance in its twelfth digit.
+            if (next - t).abs() * long.sqrt() <= 1e-6 * metres {
+                return;
+            }
+            (last, t) = (Some([t, slope]), next);
+        }
+    }
+
+    fn found(&mut self, metres: f64) {
+        if metres < self.least {
+            self.set(metres);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geo::LineString;
+
+    /// Spec (OGC 22-047r1, 10.9.15): no two points of the shapes are nearer to each other than the
+    /// distance. Lines of three points, from streets to countries, up to the poles and across the
+    /// 180th meridian, against pairs of points spread over them.
+    #[test]
+    fn no_two_points_are_nearer_than_the_distance() {
+        let mut state = 1u64;
+        let mut random = |most: f64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((state >> 33) as f64 / f64::from(1u32 << 31) * 2.0 - 1.0) * most
+        };
+        let mut apart = 0;
+        for case in 0..240 {
+            let size = [0.01, 1.0, 12.0][case % 3];
+            let middle = [180.0 * f64::from(u8::from(case % 2 == 0)), random(89.0)];
+            let mut line = || {
+                let points = (0..3).map(|_| {
+                    let x = middle[0] + random(size);
+                    let y = (middle[1] + random(size)).clamp(-90.0, 90.0);
+                    [if x > 180.0 { x - 360.0 } else { x }, y]
+                });
+                LineString::from(points.collect::<Vec<_>>())
+            };
+            // A line that jumps over the 180th meridian goes round the globe in degrees: left out.
+            let [a, b] = [line(), line()];
+            if [&a, &b]
+                .iter()
+                .any(|l| l.lines().any(|s| s.dx().abs() > 180.0))
+            {
+                continue;
+            }
+            let spread = |l: &LineString<f64>| -> Vec<Point<f64>> {
+                let on = |s: Line<f64>| {
+                    (0..=24).map(move |i| Point(s.start + s.delta() * (f64::from(i) / 24.0)))
+                };
+                l.lines().flat_map(on).collect()
+            };
+            let (p, q) = (spread(&a), spread(&b));
+            let metres = metres_between(&a.into(), &b.into()).unwrap();
+            let pairs = p
+                .iter()
+                .flat_map(|p| q.iter().map(|q| Geodesic.distance(*p, *q)));
+            let nearest = pairs.fold(f64::INFINITY, f64::min);
+            assert!(
+                metres <= nearest * (1.0 + 1e-9),
+                "case {case}: {metres}, not {nearest}"
+            );
+            apart += u32::from(metres > 0.0);
+        }
+        assert!(apart > 50, "{apart} pairs lie apart");
+    }
+}
