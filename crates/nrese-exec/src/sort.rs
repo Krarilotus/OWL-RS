@@ -124,17 +124,11 @@ fn comparison<const N: usize>(keys: &mut [[u64; N]], dedup: bool) -> usize {
     } else {
         keys.sort_unstable();
     }
-    if !dedup {
-        return keys.len();
+    if dedup {
+        dedup_sorted(keys)
+    } else {
+        keys.len()
     }
-    let mut kept = 0;
-    for i in 0..keys.len() {
-        if kept == 0 || keys[i] != keys[kept - 1] {
-            keys[kept] = keys[i];
-            kept += 1;
-        }
-    }
-    kept
 }
 
 /// The bits of an id's payload; the 4 above them are its kind tag (`TermId`).
