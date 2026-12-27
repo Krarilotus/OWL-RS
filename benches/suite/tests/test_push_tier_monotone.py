@@ -58,6 +58,7 @@ STUBS = {
     "scripts/check-locks.sh": RECORD.format(name="locks"),
     "scripts/check-features.sh": RECORD.format(name="features"),
     "scripts/check-names.sh": RECORD.format(name="names"),
+    "scripts/check-doc-paths.py": "",  # every path the documents name exists (check.sh guards)
     "scripts/miri.sh": RECORD.format(name="miri"),
     "scripts/check-python-names.py": 'import os, sys\nopen(os.environ["CALLS"], "a")'
                                      '.write("python-names " + " ".join(sys.argv[1:]) + "\\n")\n',
@@ -196,7 +197,7 @@ class PushTierMonotone(unittest.TestCase):
         # on every push (none listed here). The fixture's reading of a run, checked once.
         _, stdout, calls, out = self.runs[frozenset({"crates/alpha/src/lib.rs"})]
         steps = {"fmt", "clippy", "docs", "W3C data", "test", "seeds", "crates alone",
-                 "source scans", "crate scan"}
+                 "source scans", "crate scan", "document paths"}
         expected = {("step", s) for s in steps} | {("clippy", "alpha"), ("test", "alpha", "full"),
                                                    ("test", "alpha", "fast"), ("test", "beta", "fast"),
                                                    ("seeds", "alpha"), ("alone", "alpha"), ("alone", "beta")}

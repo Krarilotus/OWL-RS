@@ -243,6 +243,7 @@ STUBS = {
     "scripts/check-locks.sh": RECORD.format(name="locks"),
     "scripts/check-features.sh": RECORD.format(name="features"),
     "scripts/check-names.sh": RECORD.format(name="names"),
+    "scripts/check-doc-paths.py": "",  # every path the documents name exists (check.sh guards)
     "scripts/check-effect.sh": RECORD.format(name="effect"),
     "scripts/check-lock-span.py": 'import os\nopen(os.environ["CALLS"], "a").write("lock-span\\n")\n',
     "scripts/miri.sh": RECORD.format(name="miri"),
@@ -332,7 +333,7 @@ class QuickTier(unittest.TestCase):
         # W3C data there for them; nrese-server's generated views; one
         # seed of alpha's random tests; beta's explorer target; alpha compiled on its own, as push has it (the
         # checklist's one command, 22 Nov 2026: push's steps that run no test); the source scans (none listed here); the
-        # crate scan, which alpha's source reaches (push's selection, contracts.py). Not beta's tests or beta
+        # crate scan, which alpha's source reaches (push's selection, contracts.py); the documents' paths. Not beta's tests or beta
         # alone, Miri, the other suite contracts (none reads it), nor the lock files and the test-only features (no
         # Cargo file changed).
         alone = "guarded check --locked -p alpha --lib --bins --tests"
@@ -352,7 +353,7 @@ class QuickTier(unittest.TestCase):
                    "guarded nextest list --locked --message-format json -p beta",
                    "guarded nextest run --locked --no-fail-fast -p beta -E (binary_id(beta) & test(explore::))", alone]
         steps = {"fmt", "message strings", "clippy", "docs", "W3C data", "test", "generated views", "seeds", "explorer",
-                 "crates alone", "source scans", "crate scan"}
+                 "crates alone", "source scans", "crate scan", "document paths"}
         for has, want in (("", fallback), ("1", nextest)):
             with self.subTest(nextest=bool(has)):
                 code, got, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST=has)

@@ -650,6 +650,9 @@ guards() {
   if printf '%s\n' "${files[@]}" | grep -qE '^(benches|scripts)/'; then
     step names bash scripts/check-names.sh
   fi
+  # The paths the documents name, in all of them on every change: a file that goes or moves breaks a document
+  # the change doesn't touch (scripts/check-doc-paths.py).
+  step "document paths" python scripts/check-doc-paths.py
 }
 # No run of spaces inside a product string: a string continued on the next line without its `\`
 # keeps that line's indentation, and the message reaches its reader with it.
