@@ -127,7 +127,7 @@ def pin_images(tags, programs=()) -> None:
     So does a build named by the job, where one of `programs` wouldn't start in the Rust image (clib.py)."""
     try:
         ns.pin_images(tags, ROOT, run=docker)
-        clib.refuse_newer(programs, rust_image(), ROOT, OWNER, run=docker)
+        clib.refuse_newer(programs, rust_image(), ROOT, OWNER)
     except (ns.ImageError, clib.TooNew) as error:
         sys.exit(str(error))
 

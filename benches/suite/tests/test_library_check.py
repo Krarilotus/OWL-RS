@@ -44,7 +44,7 @@ class Asked(unittest.TestCase):
             (self.build / name).touch()
         self.out, self.err, self.code, self.asked = "glibc 2.36\n" + FITS, "", 0, []
         for held in (patch.object(ns, "pin_images"), patch.object(ns, "image_id", side_effect=lambda tag, *_: tag),
-                     patch.object(ns, "docker", side_effect=self.docker), patch.object(fast, "docker", side_effect=self.docker),
+                     patch.object(ns, "docker", side_effect=self.docker),
                      patch.dict(os.environ, {"NRESE_TARGET_VOLUME": str(self.build), "RUST_IMAGE": IMAGE})):
             held.start()
             self.addCleanup(held.stop)
@@ -78,8 +78,16 @@ class Refusal(Asked):
         self.assertEqual(self.refused(), "")
 
     def test_only_the_programs_named_and_there_are_asked_about(self):
-        self.refused(LAB, "release/examples/classify")
+        with patch("builtins.print") as told:
+            self.assertEqual(self.refused(LAB, "release/examples/classify"), "")
         self.assertEqual([a for a in self.asked[0][0] if a.startswith("/target/")], [f"/target/{LAB}"])
+        self.assertIn("not checked: release/examples/classify", told.call_args.args[0])
+
+    def test_a_build_that_holds_none_of_them_is_no_pass(self):
+        # As a directory named with a typing error: every case would fail by itself.
+        os.environ["NRESE_TARGET_VOLUME"] = str(self.build / "no-such-build")
+        self.assertIn("holds none of release/examples/perf_lab, release/nrese-server", self.refused())
+        self.assertEqual(self.asked, [])
 
     def test_an_image_that_gives_no_answer_is_no_pass_and_its_error_is_told(self):
         self.out, self.err, self.code = "", "docker: no space left on device", 125
@@ -137,8 +145,11 @@ class BeforeTheRun(Asked):
         data.assert_not_called()
 
     def test_a_suite_run_that_doesn_t_mount_the_build_isn_t_asked(self):
+        # nrese-oxigraph has a build of its own, from a checkout beside this one (here: this one stands in).
         self.err = too_new(SERVER)
-        self.suite("nrese-oxigraph")
+        with patch.dict(os.environ, {"NRESE_OXIGRAPH_SRC": str(ROOT)}):
+            _, _, build, _ = self.suite("nrese-oxigraph")
+        build.assert_called_once()  # so the run got past the question
         self.suite("oxigraph")
         self.assertEqual(self.programs(), set())
 
