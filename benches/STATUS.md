@@ -1,13 +1,13 @@
 # Benchmark status
 
-Generated 2026-12-26 by `python benches/suite/suite.py status --write` from [suite/systems.toml](suite/systems.toml), [suite/workloads.toml](suite/workloads.toml) and the run records in [runs/](runs/README.md). Don't edit it by hand: change those and regenerate. How to read and extend it: [README.md](README.md).
+Generated 2026-12-27 by `python benches/suite/suite.py status --write` from [suite/systems.toml](suite/systems.toml), [suite/workloads.toml](suite/workloads.toml) and the run records in [runs/](runs/README.md). Don't edit it by hand: change those and regenerate. How to read and extend it: [README.md](README.md).
 
 ## At a glance
 
-- **Workloads:** 42 (13 partial, 15 planned, 14 ready)
+- **Workloads:** 42 (14 partial, 15 planned, 13 ready)
 - **Systems:** 34 (29 free to publish, 5 only with the vendor's permission)
-- **Pairs** (standard tier × system that can run it; build variants apart): 624; run at least once: 0; ok on their newest run: 0; run, outcome kept locally (`ran*`): 0
-- **NRESE:** 0 of its 108 standard tiers ok on their newest run
+- **Pairs** (standard tier × system that can run it; build variants apart): 592; run at least once: 0; ok on their newest run: 0; run, outcome kept locally (`ran*`): 0
+- **NRESE:** 0 of its 107 standard tiers ok on their newest run
 - **Run records:** 0, newest -
 - **Before the reset:** 0 of the 0 records, and 0 of the 0 newest outcomes: history, not the current engine's (marked †; the v1.6 baseline measures the current engine)
 
@@ -79,7 +79,7 @@ The order the families are measured in ([suite/schedule.toml](suite/schedule.tom
 | 3 | w3c-sparql11 | ready | - | W3C SPARQL 1.1 test suite: query, update, syntax, result formats |
 | 4 | w3c-shacl | ready | - | W3C SHACL test suite |
 | 5 | geosparql | partial | - | GeoSPARQL compliance benchmark (206 queries); Geographica 2 for performance |
-| 6 | clients | ready | - | ResearchSpace on the store; a data-modelling application's export protocol |
+| 6 | clients | partial | - | ResearchSpace on the store; a data-modelling application's export protocol |
 
 ## Coverage
 
@@ -87,22 +87,22 @@ Per workload and system: standard tiers with an `ok` (or `ran*`) newest outcome 
 
 | Workload | State | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | nemo | nemo-schemafirst | nemo-sparq | souffle | vlog | glog | flowlog | owlrl | hermit | openllet | konclude | elk | graphdb | rdfox | allegrograph | stardog | anzograph | qdrant | milvus | pgvector | lancedb | topbraid | pyshacl | maplib | corese |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| lubm | ready | · | · | · | – | – | – | · | – | – | · | · | · | – | – | – | – | · | – | – | – | – | · | · | – | n/a | n/a | – | – | – | – | – | – | – | – |
-| lubm-materialised | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| owl2bench | ready | · | · | · | – | – | – | · | – | – | · | · | · | – | – | – | – | · | – | – | – | – | · | · | – | n/a | n/a | – | – | – | – | – | – | – | – |
+| lubm | ready | · | · | · | – | – | – | · | – | – | · | · | · | – | – | – | – | · | – | – | – | – | · | n/a | – | n/a | n/a | – | – | – | – | – | – | – | – |
+| lubm-materialised | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| owl2bench | ready | · | · | · | – | – | – | · | – | – | · | · | · | – | – | – | – | · | – | – | – | – | · | n/a | – | n/a | n/a | – | – | – | – | – | – | – | – |
 | ldbc-spb | partial | · | n/a | n/a | – | – | – | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – |
-| integration-rg-gs-gnd | partial | · | · | · | – | – | – | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | – | n/a | n/a | – | – | – | – | – | – | – | – |
+| integration-rg-gs-gnd | partial | · | · | · | – | – | – | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | n/a | – | – | – | – | – | – | – | – |
 | real-ontologies | planned | · | · | · | – | – | – | · | – | · | · | · | · | – | – | – | – | · | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
 | consistency | planned | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
 | w3c-owl2-rl | ready | · | n/a | n/a | – | – | – | – | – | – | n/a | n/a | n/a | – | – | – | – | n/a | – | – | – | – | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
 | ore-2015 | partial | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | n/a | – | – | – | – | – | – | – | – | – | – | – |
 | w3c-owl2-dl | ready | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | n/a | – | – | – | – | – | – | – | – | – | – | – |
 | owl2bench-classify | planned | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | n/a | – | – | – | – | – | – | – | – | – | – | – |
-| basics-mix | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| sparqloscope | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| bsbm | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| watdiv | partial | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| sp2bench | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| basics-mix | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| sparqloscope | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| bsbm | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| watdiv | partial | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| sp2bench | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
 | gcare | planned | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
 | wdbench | planned | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
 | write-scaling | ready | · | n/a | n/a | n/a | n/a | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – |
@@ -113,13 +113,13 @@ Per workload and system: standard tiers with an `ok` (or `ran*`) newest outcome 
 | geosparql | partial | · | n/a | n/a | n/a | – | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | – | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – | – |
 | federation | planned | · | · | · | · | · | · | · | – | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | · | – | – | – | – | – | – | – | – |
 | starbench | partial | · | · | – | – | · | – | · | – | · | – | – | – | – | – | – | – | – | – | – | – | – | · | – | – | n/a | – | – | – | – | – | – | – | – | – |
-| geographica2 | planned | · | · | · | · | – | · | · | – | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | – | – | – | – | – | – | – | – | – |
+| geographica2 | planned | · | · | · | · | – | · | · | – | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | – | – | – | – | – | – | – | – | – |
 | fedshop | planned | · | · | · | · | · | · | · | – | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | · | – | – | – | – | – | – | – | – |
 | vibe | planned | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | – | – | – |
 | vector-dbbench | planned | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | – | – | – |
 | larger-than-memory | planned | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| fast | partial | · | · | · | · | · | · | · | · | · | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| clients | ready | · | n/a | n/a | n/a | n/a | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | – | n/a | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – |
+| fast | partial | · | · | · | · | · | · | · | · | · | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| clients | partial | n/a | n/a | n/a | n/a | n/a | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | – | n/a | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – |
 | claros | partial | · | n/a | n/a | – | – | – | n/a | – | – | · | n/a | n/a | · | · | · | n/a | n/a | – | – | – | – | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
 | sspe | planned | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
 | datalog-graphs | partial | · | n/a | – | – | – | – | n/a | – | – | · | n/a | n/a | · | · | · | · | – | – | – | – | – | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
@@ -138,31 +138,31 @@ Per workload and system: standard tiers with an `ok` (or `ran*`) newest outcome 
 
 ready, performance; tasks RT1, RT3, RT2, RT5; kit `benches/reasoning` (suite driver); checked by: inferred set against owlrl or Nemo; the published answers for LUBM(1).
 
-| Tier | nrese | nrese-fsst | nrese-oxigraph | jena | nemo | nemo-schemafirst | nemo-sparq | owlrl | graphdb | rdfox |
-|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | · | · | · | · | · | · | · | · | · | · |
-| 10 | · | · | · | · | · | · | · | · | · | · |
-| 100 | · | · | · | · | · | · | · | · | · | · |
-| 1000 | · | · | · | · | · | · | · | · | · | · |
+| Tier | nrese | nrese-fsst | nrese-oxigraph | jena | nemo | nemo-schemafirst | nemo-sparq | owlrl | graphdb |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | · | · | · | · | · | · | · | · | · |
+| 10 | · | · | · | · | · | · | · | · | · |
+| 100 | · | · | · | · | · | · | · | · | · |
+| 1000 | · | · | · | · | · | · | · | · | · |
 
 ### lubm-materialised: LUBM with the closure precomputed: the 14 queries on every SPARQL engine
 
 ready, performance; tasks RT5; kit `benches/reasoning` (suite driver); checked by: row counts across systems; the published answers for LUBM(1).
 
-| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | rdfox | anzograph |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | · | · | · | · | · | · | · | · | · | · | · | · |
-| 10 | · | · | · | · | · | · | · | · | · | · | · | · |
-| 100 | · | · | · | · | · | · | · | · | · | · | · | · |
+| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | anzograph |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | · | · | · | · | · | · | · | · | · | · | · |
+| 10 | · | · | · | · | · | · | · | · | · | · | · |
+| 100 | · | · | · | · | · | · | · | · | · | · | · |
 
 ### owl2bench: OWL2Bench: one TBox per OWL 2 profile, 22 queries
 
 ready, performance; tasks RT1, RT3; kit `benches/reasoning` (suite driver); checked by: inferred set against owlrl or Nemo; answer counts across systems.
 
-| Tier | nrese | nrese-fsst | nrese-oxigraph | jena | nemo | nemo-schemafirst | nemo-sparq | owlrl | graphdb | rdfox |
-|---|---|---|---|---|---|---|---|---|---|---|
-| rl-1 | · | · | · | · | · | · | · | · | · | · |
-| ql-1 | · | · | · | · | · | · | · | · | · | · |
+| Tier | nrese | nrese-fsst | nrese-oxigraph | jena | nemo | nemo-schemafirst | nemo-sparq | owlrl | graphdb |
+|---|---|---|---|---|---|---|---|---|---|
+| rl-1 | · | · | · | · | · | · | · | · | · |
+| ql-1 | · | · | · | · | · | · | · | · | · |
 
 ### ldbc-spb: LDBC Semantic Publishing Benchmark 2.0 (BBC): queries under inference with continuous updates
 
@@ -177,11 +177,11 @@ partial, performance; tasks RT3, RT5; kit `benches/reasoning/spb` (suite driver)
 
 partial, performance; tasks RT1, RT3; kit `benches/integration` (suite driver); checked by: answer counts across systems within one entailment regime.
 
-| Tier | nrese | nrese-fsst | nrese-oxigraph | jena | graphdb | rdfox |
-|---|---|---|---|---|---|---|
-| example | · | · | · | · | · | · |
-| cohort | · | · | · | · | · | · |
-| full | · | · | · | · | · | · |
+| Tier | nrese | nrese-fsst | nrese-oxigraph | jena | graphdb |
+|---|---|---|---|---|---|
+| example | · | · | · | · | · |
+| cohort | · | · | · | · | · |
+| full | · | · | · | · | · |
 
 ### real-ontologies: DBpedia and YAGO with their ontologies: materialisation over real hierarchies
 
@@ -240,48 +240,48 @@ planned, performance; tasks RT4, RT6; kit `benches/reasoning/dl` (outside the dr
 
 ready, performance; tasks basics; kit `benches/competitors` (suite driver); checked by: row counts across systems.
 
-| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | rdfox | anzograph |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| olympics | · | · | · | · | · | · | · | · | · | · | · | · |
-| yago-tiny | · | · | · | · | · | · | · | · | · | · | · | · |
-| entities-10000000 | · | · | · | · | · | · | · | · | · | · | · | · |
-| dbpedia-core | · | · | · | · | · | · | · | · | · | · | · | · |
-| wikidata-lexemes-60m | · | · | · | · | · | · | · | · | · | · | · | · |
+| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | anzograph |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| olympics | · | · | · | · | · | · | · | · | · | · | · |
+| yago-tiny | · | · | · | · | · | · | · | · | · | · | · |
+| entities-10000000 | · | · | · | · | · | · | · | · | · | · | · |
+| dbpedia-core | · | · | · | · | · | · | · | · | · | · | · |
+| wikidata-lexemes-60m | · | · | · | · | · | · | · | · | · | · | · |
 
 ### sparqloscope: Sparqloscope: 105 generated queries covering the SPARQL 1.1 features one by one
 
 ready, performance; tasks basics; kit `benches/sparql` (suite driver); checked by: the answers every engine of the paper published alike (66 of 105), the others against the reference systems.
 
-| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | rdfox | anzograph |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| sparqloscope-dblp | · | · | · | · | · | · | · | · | · | · | · | · |
+| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | anzograph |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| sparqloscope-dblp | · | · | · | · | · | · | · | · | · | · | · |
 
 ### bsbm: Berlin SPARQL Benchmark V3.1: e-commerce explore and business intelligence mixes, 1 to 64 clients
 
 ready, performance; tasks basics; kit `benches/sparql/bsbm` (suite driver); checked by: the driver's qualification: each system's answers against a reference system's.
 
-| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | rdfox | anzograph |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| bsbm-explore-100m | · | · | · | · | · | · | · | · | · | · | · | · |
-| bsbm-bi-100m | · | · | · | · | · | · | · | · | · | · | · | · |
+| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | anzograph |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| bsbm-explore-100m | · | · | · | · | · | · | · | · | · | · | · |
+| bsbm-bi-100m | · | · | · | · | · | · | · | · | · | · | · |
 
 ### watdiv: WatDiv: diverse query shapes (linear, star, snowflake, complex) as a stress test
 
 partial, performance; tasks basics; kit `benches/sparql` (suite driver); checked by: answers against the reference systems.
 
-| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | rdfox | anzograph |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| watdiv-10m | · | · | · | · | · | · | · | · | · | · | · | · |
-| watdiv-100m | · | · | · | · | · | · | · | · | · | · | · | · |
+| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | anzograph |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| watdiv-10m | · | · | · | · | · | · | · | · | · | · | · |
+| watdiv-100m | · | · | · | · | · | · | · | · | · | · | · |
 
 ### sp2bench: SP2Bench: DBLP-shaped documents, 17 queries (OPTIONAL, negation, long chains, ASK)
 
 ready, performance; tasks basics; kit `benches/sparql` (suite driver); checked by: the result sizes of the SP2Bench paper (Table V).
 
-| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | rdfox | anzograph |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| sp2bench-1m | · | · | · | · | · | · | · | · | · | · | · | · |
-| sp2bench-25m | · | · | · | · | · | · | · | · | · | · | · | · |
+| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | anzograph |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| sp2bench-1m | · | · | · | · | · | · | · | · | · | · | · |
+| sp2bench-25m | · | · | · | · | · | · | · | · | · | · | · |
 
 ### gcare: G-CARE: cardinality estimation for subgraph queries (SIGMOD 2020)
 
@@ -373,12 +373,12 @@ partial, performance; tasks basics; kit `benches/breadth/starbench` (suite drive
 
 planned, performance; tasks space; kit `benches/breadth/geographica2` (suite driver); checked by: answer counts across systems; a dispute settled by a minimised witness.
 
-| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | virtuoso | jena | rdf4j | graphdb | rdfox |
-|---|---|---|---|---|---|---|---|---|---|
-| real | · | · | · | · | · | · | · | · | · |
-| census | · | · | · | · | · | · | · | · | · |
-| synthetic | · | · | · | · | · | · | · | · | · |
-| scalability | · | · | · | · | · | · | · | · | · |
+| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | virtuoso | jena | rdf4j | graphdb |
+|---|---|---|---|---|---|---|---|---|
+| real | · | · | · | · | · | · | · | · |
+| census | · | · | · | · | · | · | · | · |
+| synthetic | · | · | · | · | · | · | · | · |
+| scalability | · | · | · | · | · | · | · | · |
 
 ### fedshop: FedShop200: federated BSBM-like shops, 20 to 200 members, 120 queries
 
@@ -426,19 +426,17 @@ planned, performance; tasks RT1, RT5; kit `none yet` (outside the driver); check
 
 partial, performance; tasks basics, RT1, RT3; kit `benches/fast` (suite driver); checked by: the generator's own answers and pinned counts (fast.py run); answer counts across systems.
 
-| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | rdfox | anzograph |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| q-cycles~plain | · | · | · | · | · | · | · | · | · | · | · | · |
-| rl-hierarchy~closure | · | · | · | · | · | · | · | · | · | · | · | · |
-| rl-clique | · | · | · | · | · | · | · | · | · | · | · | · |
+| Tier | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | graphdb | anzograph |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| q-cycles~plain | · | · | · | · | · | · | · | · | · | · | · |
+| rl-hierarchy~closure | · | · | · | · | · | · | · | · | · | · | · |
+| rl-clique | · | · | · | · | · | · | · | · | · | · | · |
 
 ### clients: ResearchSpace on the store; a data-modelling application's export protocol
 
-ready, conformance; tasks integration; kit `scripts` (suite driver); checked by: the scripts' assertions.
+partial, conformance; tasks integration; kit `scripts` (suite driver); checked by: the scripts' assertions.
 
-| Tier | nrese |
-|---|---|
-| - | · |
+No system can run it yet.
 
 ### claros: Claros (L, LE): RDFox's and GLog's datasets, rules that build large cliques
 
@@ -539,22 +537,22 @@ partial, performance; tasks vector; kit `benches/breadth/vectors` (outside the d
 
 ### Pairs that can run and have no outcome yet
 
-- **lubm:** nrese (1, 10, 100, 1000); jena (1, 10, 100, 1000); nemo (1, 10, 100, 1000); owlrl (1, 10, 100, 1000); graphdb (1, 10, 100, 1000); rdfox (1, 10, 100, 1000)
-- **lubm-materialised:** nrese (1, 10, 100); qlever (1, 10, 100); oxigraph (1, 10, 100); virtuoso (1, 10, 100); jena (1, 10, 100); millenniumdb (1, 10, 100); rdf4j (1, 10, 100); graphdb (1, 10, 100); rdfox (1, 10, 100); anzograph (1, 10, 100)
-- **owl2bench:** nrese (rl-1, ql-1); jena (rl-1, ql-1); nemo (rl-1, ql-1); owlrl (rl-1, ql-1); graphdb (rl-1, ql-1); rdfox (rl-1, ql-1)
+- **lubm:** nrese (1, 10, 100, 1000); jena (1, 10, 100, 1000); nemo (1, 10, 100, 1000); owlrl (1, 10, 100, 1000); graphdb (1, 10, 100, 1000)
+- **lubm-materialised:** nrese (1, 10, 100); qlever (1, 10, 100); oxigraph (1, 10, 100); virtuoso (1, 10, 100); jena (1, 10, 100); millenniumdb (1, 10, 100); rdf4j (1, 10, 100); graphdb (1, 10, 100); anzograph (1, 10, 100)
+- **owl2bench:** nrese (rl-1, ql-1); jena (rl-1, ql-1); nemo (rl-1, ql-1); owlrl (rl-1, ql-1); graphdb (rl-1, ql-1)
 - **ldbc-spb:** nrese (50m, 256m); graphdb (50m, 256m)
-- **integration-rg-gs-gnd:** nrese (example, cohort, full); jena (example, cohort, full); graphdb (example, cohort, full); rdfox (example, cohort, full)
+- **integration-rg-gs-gnd:** nrese (example, cohort, full); jena (example, cohort, full); graphdb (example, cohort, full)
 - **real-ontologies:** nrese (dbpedia-core, yago-tiny); jena (dbpedia-core, yago-tiny); rdf4j (dbpedia-core, yago-tiny); nemo (dbpedia-core, yago-tiny); owlrl (dbpedia-core, yago-tiny); graphdb (dbpedia-core, yago-tiny); anzograph (dbpedia-core, yago-tiny)
 - **consistency:** nrese (lubm-1, owl2bench-rl-1); graphdb (lubm-1, owl2bench-rl-1)
 - **w3c-owl2-rl:** nrese (-)
 - **ore-2015:** nrese (dev, full); hermit (dev, full); openllet (dev, full); konclude (dev, full); elk (dev, full)
 - **w3c-owl2-dl:** nrese (-); hermit (-); openllet (-); konclude (-); elk (-)
 - **owl2bench-classify:** nrese (el-1, dl-1, dl-10); hermit (el-1, dl-1, dl-10); openllet (el-1, dl-1, dl-10); konclude (el-1, dl-1, dl-10); elk (el-1, dl-1, dl-10)
-- **basics-mix:** nrese (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); qlever (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); oxigraph (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); virtuoso (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); jena (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); millenniumdb (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); rdf4j (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); graphdb (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); rdfox (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); anzograph (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m)
-- **sparqloscope:** nrese (sparqloscope-dblp); qlever (sparqloscope-dblp); oxigraph (sparqloscope-dblp); virtuoso (sparqloscope-dblp); jena (sparqloscope-dblp); millenniumdb (sparqloscope-dblp); rdf4j (sparqloscope-dblp); graphdb (sparqloscope-dblp); rdfox (sparqloscope-dblp); anzograph (sparqloscope-dblp)
-- **bsbm:** nrese (bsbm-explore-100m, bsbm-bi-100m); qlever (bsbm-explore-100m, bsbm-bi-100m); oxigraph (bsbm-explore-100m, bsbm-bi-100m); virtuoso (bsbm-explore-100m, bsbm-bi-100m); jena (bsbm-explore-100m, bsbm-bi-100m); millenniumdb (bsbm-explore-100m, bsbm-bi-100m); rdf4j (bsbm-explore-100m, bsbm-bi-100m); graphdb (bsbm-explore-100m, bsbm-bi-100m); rdfox (bsbm-explore-100m, bsbm-bi-100m); anzograph (bsbm-explore-100m, bsbm-bi-100m)
-- **watdiv:** nrese (watdiv-10m, watdiv-100m); qlever (watdiv-10m, watdiv-100m); oxigraph (watdiv-10m, watdiv-100m); virtuoso (watdiv-10m, watdiv-100m); jena (watdiv-10m, watdiv-100m); millenniumdb (watdiv-10m, watdiv-100m); rdf4j (watdiv-10m, watdiv-100m); graphdb (watdiv-10m, watdiv-100m); rdfox (watdiv-10m, watdiv-100m); anzograph (watdiv-10m, watdiv-100m)
-- **sp2bench:** nrese (sp2bench-1m, sp2bench-25m); qlever (sp2bench-1m, sp2bench-25m); oxigraph (sp2bench-1m, sp2bench-25m); virtuoso (sp2bench-1m, sp2bench-25m); jena (sp2bench-1m, sp2bench-25m); millenniumdb (sp2bench-1m, sp2bench-25m); rdf4j (sp2bench-1m, sp2bench-25m); graphdb (sp2bench-1m, sp2bench-25m); rdfox (sp2bench-1m, sp2bench-25m); anzograph (sp2bench-1m, sp2bench-25m)
+- **basics-mix:** nrese (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); qlever (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); oxigraph (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); virtuoso (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); jena (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); millenniumdb (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); rdf4j (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); graphdb (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m); anzograph (olympics, yago-tiny, entities-10000000, dbpedia-core, wikidata-lexemes-60m)
+- **sparqloscope:** nrese (sparqloscope-dblp); qlever (sparqloscope-dblp); oxigraph (sparqloscope-dblp); virtuoso (sparqloscope-dblp); jena (sparqloscope-dblp); millenniumdb (sparqloscope-dblp); rdf4j (sparqloscope-dblp); graphdb (sparqloscope-dblp); anzograph (sparqloscope-dblp)
+- **bsbm:** nrese (bsbm-explore-100m, bsbm-bi-100m); qlever (bsbm-explore-100m, bsbm-bi-100m); oxigraph (bsbm-explore-100m, bsbm-bi-100m); virtuoso (bsbm-explore-100m, bsbm-bi-100m); jena (bsbm-explore-100m, bsbm-bi-100m); millenniumdb (bsbm-explore-100m, bsbm-bi-100m); rdf4j (bsbm-explore-100m, bsbm-bi-100m); graphdb (bsbm-explore-100m, bsbm-bi-100m); anzograph (bsbm-explore-100m, bsbm-bi-100m)
+- **watdiv:** nrese (watdiv-10m, watdiv-100m); qlever (watdiv-10m, watdiv-100m); oxigraph (watdiv-10m, watdiv-100m); virtuoso (watdiv-10m, watdiv-100m); jena (watdiv-10m, watdiv-100m); millenniumdb (watdiv-10m, watdiv-100m); rdf4j (watdiv-10m, watdiv-100m); graphdb (watdiv-10m, watdiv-100m); anzograph (watdiv-10m, watdiv-100m)
+- **sp2bench:** nrese (sp2bench-1m, sp2bench-25m); qlever (sp2bench-1m, sp2bench-25m); oxigraph (sp2bench-1m, sp2bench-25m); virtuoso (sp2bench-1m, sp2bench-25m); jena (sp2bench-1m, sp2bench-25m); millenniumdb (sp2bench-1m, sp2bench-25m); rdf4j (sp2bench-1m, sp2bench-25m); graphdb (sp2bench-1m, sp2bench-25m); anzograph (sp2bench-1m, sp2bench-25m)
 - **gcare:** nrese (gcare-aids, gcare-human, gcare-lubm80, gcare-yago); qlever (gcare-aids, gcare-human, gcare-lubm80, gcare-yago); oxigraph (gcare-aids, gcare-human, gcare-lubm80, gcare-yago); virtuoso (gcare-aids, gcare-human, gcare-lubm80, gcare-yago); jena (gcare-aids, gcare-human, gcare-lubm80, gcare-yago); millenniumdb (gcare-aids, gcare-human, gcare-lubm80, gcare-yago); rdf4j (gcare-aids, gcare-human, gcare-lubm80, gcare-yago); graphdb (gcare-aids, gcare-human, gcare-lubm80, gcare-yago); anzograph (gcare-aids, gcare-human, gcare-lubm80, gcare-yago)
 - **wdbench:** nrese (wdbench); qlever (wdbench); oxigraph (wdbench); virtuoso (wdbench); jena (wdbench); millenniumdb (wdbench); rdf4j (wdbench); graphdb (wdbench); anzograph (wdbench)
 - **write-scaling:** nrese (1m, 10m); graphdb (1m, 10m)
@@ -565,13 +563,12 @@ partial, performance; tasks vector; kit `benches/breadth/vectors` (outside the d
 - **geosparql:** nrese (compliance)
 - **federation:** nrese (-); qlever (-); oxigraph (-); virtuoso (-); jena (-); rdf4j (-); graphdb (-); anzograph (-)
 - **starbench:** nrese (bkr); oxigraph (bkr); jena (bkr); rdf4j (bkr); graphdb (bkr)
-- **geographica2:** nrese (real, census, synthetic, scalability); qlever (real, census, synthetic, scalability); virtuoso (real, census, synthetic, scalability); jena (real, census, synthetic, scalability); rdf4j (real, census, synthetic, scalability); graphdb (real, census, synthetic, scalability); rdfox (real, census, synthetic, scalability)
+- **geographica2:** nrese (real, census, synthetic, scalability); qlever (real, census, synthetic, scalability); virtuoso (real, census, synthetic, scalability); jena (real, census, synthetic, scalability); rdf4j (real, census, synthetic, scalability); graphdb (real, census, synthetic, scalability)
 - **fedshop:** nrese (20, 100, 200); qlever (20, 100, 200); oxigraph (20, 100, 200); virtuoso (20, 100, 200); jena (20, 100, 200); rdf4j (20, 100, 200); graphdb (20, 100, 200); anzograph (20, 100, 200)
 - **vibe:** nrese (agnews-mxbai-1024-euclidean, arxiv-nomic-768-normalized); qdrant (agnews-mxbai-1024-euclidean, arxiv-nomic-768-normalized); milvus (agnews-mxbai-1024-euclidean, arxiv-nomic-768-normalized); pgvector (agnews-mxbai-1024-euclidean, arxiv-nomic-768-normalized); lancedb (agnews-mxbai-1024-euclidean, arxiv-nomic-768-normalized)
 - **vector-dbbench:** nrese (performance768d1m, performance768d1m1p, performance768d1m99p); qdrant (performance768d1m, performance768d1m1p, performance768d1m99p); milvus (performance768d1m, performance768d1m1p, performance768d1m99p); pgvector (performance768d1m, performance768d1m1p, performance768d1m99p); lancedb (performance768d1m, performance768d1m1p, performance768d1m99p)
 - **larger-than-memory:** nrese (16g, 12g, 8g, 6g, 4g, 2g); qlever (16g, 12g, 8g, 6g, 4g, 2g); oxigraph (16g, 12g, 8g, 6g, 4g, 2g); virtuoso (16g, 12g, 8g, 6g, 4g, 2g); jena (16g, 12g, 8g, 6g, 4g, 2g); millenniumdb (16g, 12g, 8g, 6g, 4g, 2g); rdf4j (16g, 12g, 8g, 6g, 4g, 2g); graphdb (16g, 12g, 8g, 6g, 4g, 2g); anzograph (16g, 12g, 8g, 6g, 4g, 2g)
-- **fast:** nrese (q-cycles~plain, rl-hierarchy~closure, rl-clique); qlever (q-cycles~plain, rl-hierarchy~closure, rl-clique); oxigraph (q-cycles~plain, rl-hierarchy~closure, rl-clique); virtuoso (q-cycles~plain, rl-hierarchy~closure, rl-clique); jena (q-cycles~plain, rl-hierarchy~closure, rl-clique); millenniumdb (q-cycles~plain, rl-hierarchy~closure, rl-clique); rdf4j (q-cycles~plain, rl-hierarchy~closure, rl-clique); graphdb (q-cycles~plain, rl-hierarchy~closure, rl-clique); rdfox (q-cycles~plain, rl-hierarchy~closure, rl-clique); anzograph (q-cycles~plain, rl-hierarchy~closure, rl-clique)
-- **clients:** nrese (-)
+- **fast:** nrese (q-cycles~plain, rl-hierarchy~closure, rl-clique); qlever (q-cycles~plain, rl-hierarchy~closure, rl-clique); oxigraph (q-cycles~plain, rl-hierarchy~closure, rl-clique); virtuoso (q-cycles~plain, rl-hierarchy~closure, rl-clique); jena (q-cycles~plain, rl-hierarchy~closure, rl-clique); millenniumdb (q-cycles~plain, rl-hierarchy~closure, rl-clique); rdf4j (q-cycles~plain, rl-hierarchy~closure, rl-clique); graphdb (q-cycles~plain, rl-hierarchy~closure, rl-clique); anzograph (q-cycles~plain, rl-hierarchy~closure, rl-clique)
 - **claros:** nrese (l, le); nemo (l, le); souffle (l, le); vlog (l, le); glog (l, le)
 - **datalog-graphs:** nrese (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); nemo (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); souffle (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); vlog (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); glog (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); flowlog (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql)
 - **commit-latency:** nrese (lubm-10); graphdb (lubm-10)
@@ -639,6 +636,7 @@ partial, performance; tasks vector; kit `benches/breadth/vectors` (outside the d
 - **vector-dbbench** (planned): VectorDBBench: load, recall, QPS and p99 of vector databases, with and without filters. The database vendors' own ground: Qdrant, Milvus, pgvector and LanceDB have clients there; NRESE needs one (SPARQL with nrv:search)
 - **larger-than-memory** (planned): LUBM 1000 under memory caps: load, OWL 2 RL closure and the 14 queries at 16, 12, 8, 6, 4 and 2 GB. Systems with a memory budget of their own degrade (NRESE's budgets, QLever's sort memory, JVM heaps); the others are killed at the cap: failed, never a time
 - **fast** (partial): The fast suite's cases on their comparators: each case under the semantics a system supports. Tier = CASE~SEMANTICS (benches/fast/compete.py prepares the data in the volume nrese-fast-data). NRESE runs every case in benches/fast/fast.py; this workload is the comparison
+- **clients** (partial): ResearchSpace on the store; a data-modelling application's export protocol. Run by hand: the scripts need the ResearchSpace stack and a data-modelling application
 - **claros** (partial): Claros (L, LE): RDFox's and GLog's datasets, rules that build large cliques. The worst case for proof-based deletion; GLog's single-thread result (Claros-L 119 s against RDFox's 2,512 s, reported). The kit runs NRESE (the program as user rules), Soufflé, Nemo, VLog and GLog; RDFox waits for a licence. LE's closure may not fit the build host's 31 GiB on every engine
 - **sspe** (planned): SSPE: single-source path graphs where one deletion invalidates long derivations. Counting beat B/F 10.5 s to 253 s for 1,000 deletions (reported); the fast case deletes-layered is its small cousin. Blocked as published on both sides: its rules add path lengths (`z := z1 + z2`) over a ternary relation, and NRESE's user rules have neither arithmetic nor relations beyond triples; RDFox has no licence here
 - **datalog-graphs** (partial): Datalog graph programs: transitive closure, same generation, CSPA. The batch executor beyond OWL: plain Datalog as N3 rules; Nemo, VLog and Soufflé on their home turf. Extra tiers: tc-G5K (the qualifier), tc-G20K (400 M facts), CSDA, reachability on LiveJournal, Galen (ternary relations: not expressible on NRESE)
