@@ -397,6 +397,9 @@ fn radix_sort(values: &mut [u64], scratch: &mut [u64], bits: u32) {
 /// Sorts `from` on its low `bits` bits into `to` (as long; `from` is scratch afterwards):
 /// a least-significant-digit radix sort whose histograms come from one read, digits all
 /// values share skipped.
+// Built into its callers: single ids sort on all 64 bits, and a loop that knows the number
+// takes a third fewer instructions there.
+#[inline(always)]
 fn bucket_sort(from: &mut [u64], to: &mut [u64], bits: u32) {
     let n = from.len();
     if n <= SMALL || bits == 0 {

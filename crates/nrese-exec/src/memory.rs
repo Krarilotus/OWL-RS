@@ -314,13 +314,12 @@ impl Interval {
     /// Whether this caller is elected: none was yet, or the last one an interval ago.
     pub fn due(&self, now: Instant) -> bool {
         let now = u64::try_from(now.saturating_duration_since(self.started).as_micros())
-            .unwrap_or(u64::MAX)
-            .max(1);
+            .unwrap_or(u64::MAX);
         let last = self.last();
         (last == 0 || now.saturating_sub(last) >= MemoryWatch::INTERVAL_MICROS)
             && self
                 .last
-                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
     }
 
