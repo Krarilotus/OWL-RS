@@ -481,7 +481,8 @@ impl<'a> Source<'a> {
                 let file = File::open(self.path)?;
                 let version = FileVersion::of(file.metadata());
                 let skipping = skipping.map(|skipping| skipping.reading(version));
-                // Open until its last bad statement is recorded: no other file takes its number.
+                // RDF/XML's stays open until its last bad statement is recorded: no other file takes its
+                // number.
                 let mut quads = set(parser).for_reader(BufReader::new(file));
                 // Parse here, intern on the pool; one chunk, its batches in order.
                 let chunk = *next_chunk;

@@ -2686,7 +2686,8 @@ mod tests {
     ///
     /// - Input: bad elements one after another over some four pieces, of many lengths, one of them
     ///   longer than a piece, with characters of two bytes. More than may wait for their records, which
-    ///   are made on the parser's thread or beside it: one after another in either case.
+    ///   are made on the parser's thread or beside it, where the first takes long enough for the parser
+    ///   to come and wait: one after another in either case.
     #[test]
     fn a_text_and_its_place_are_right_wherever_a_piece_ends() {
         let elements: Vec<String> = (0..400)
@@ -2714,7 +2715,12 @@ mod tests {
         let path = dir.path().join("a.rdf");
         fs::write(&path, document).unwrap();
         for threads in [1, 4] {
-            let (loaded, listed) = load_on(threads, &path, Box::new(|_| ()));
+            let slow = |n| {
+                if n == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            };
+            let (loaded, listed) = load_on(threads, &path, Box::new(slow));
             assert_eq!(loaded.unwrap().quarantined_records, 400);
             assert_eq!(listed.len(), 400);
             let kept = (listed.into_iter()).map(|s| (s.line, s.column, s.text.unwrap()));
@@ -2781,6 +2787,8 @@ mod tests {
             let read = path.clone();
             let before = move |n| {
                 if n == 20 {
+                    // The clock of a file system can be coarse.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                     fs::remove_file(&read).unwrap();
                 }
             };

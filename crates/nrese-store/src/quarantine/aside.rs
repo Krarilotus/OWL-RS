@@ -54,8 +54,10 @@ impl<F: Fn(&RdfSyntaxError) -> StoreResult<()> + Sync> Aside<F> {
         if self.waiting.lock().bytes + size > BYTES {
             self.record_all();
         }
-        self.failed()?;
         let mut waiting = self.waiting.lock();
+        if let Some(failed) = waiting.failed.take() {
+            return Err(failed);
+        }
         waiting.bytes += size;
         waiting.errors.push_back(error);
         let count = waiting.errors.len();
@@ -104,6 +106,7 @@ impl<F: Fn(&RdfSyntaxError) -> StoreResult<()> + Sync> Aside<F> {
             waiting.bytes -= held(&error);
             drop(waiting);
             if let Err(failed) = (self.record)(&error) {
+                // Nothing waits after it, and `add` takes nothing more: it is the one told.
                 let mut waiting = self.waiting.lock();
                 waiting.errors.clear();
                 waiting.bytes = 0;
