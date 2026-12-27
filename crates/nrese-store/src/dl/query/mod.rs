@@ -141,7 +141,7 @@ fn read_ontology(
 /// out at its first need and kept with that version ([`nrese_engine::OwnState`]), whose reads a
 /// session's are. An answer that isn't known, its reading stopped or refused, is never kept.
 #[derive(Default)]
-struct PendingReading {
+struct PendingAnswers {
     /// [`reads_differently`]'s, where the ontology decides it, of the view it was decided on: it
     /// reads inferred equalities too.
     differs: std::sync::OnceLock<(nrese_engine::SnapshotIdentity, Option<String>)>,
@@ -149,7 +149,7 @@ struct PendingReading {
     keys: std::sync::OnceLock<bool>,
 }
 
-impl PendingReading {
+impl PendingAnswers {
     /// The one of the pending state `at` reads; `None` for a published one, whose publication
     /// and cache keep these, and for a snapshot whose reads may be cut off.
     fn of(at: Revision<'_>) -> Option<Arc<Self>> {
@@ -640,7 +640,7 @@ pub(crate) fn mark(
         _ => ontology_at(store, snapshot, &stop),
     };
     let keys = || {
-        let kept = PendingReading::of(at);
+        let kept = PendingAnswers::of(at);
         if let Some(&keys) = kept.as_ref().and_then(|kept| kept.keys.get()) {
             return Some(keys);
         }
@@ -724,7 +724,7 @@ const ONLY: &str = "OWL 2 DL may not entail what the OWL 2 RL rules found here, 
 /// individuals only). Off the RL route
 /// only, which both leave (`routed_to_rules` needs neither): what the store's indexes
 /// decide ([`by_index`]), else one read of the ontology `at` ([`ontology_at`], a pending
-/// one's of its own, once: [`PendingReading`]), whose refusal leaves it unknown. First
+/// one's of its own, once: [`PendingAnswers`]), whose refusal leaves it unknown. First
 /// [`left_out`], as recorded (pending: the base's, taken where it tells something, and where
 /// it tells nothing only where the pending changes keep it).
 fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
@@ -759,7 +759,7 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     if let Some(why) = marked().and_then(|mark| mark.clone()) {
         return why;
     }
-    let kept = PendingReading::of(at);
+    let kept = PendingAnswers::of(at);
     if let Some((of, why)) = kept.as_ref().and_then(|kept| kept.differs.get())
         && *of == snapshot.identity()
     {
