@@ -91,6 +91,12 @@ class Job(unittest.TestCase):
             for option in ("--commits", "--queries"):
                 self.assertTrue(all((work / side / before[before.index(option) + 1]).exists() for side in night.SIDES), option)
 
+    def test_the_cache_is_emptied_only_where_the_same_query_may_not_hit(self):
+        for cache, emptied in (({}, False), ({"cache": "all hits"}, False), ({"cache": "no hits"}, True), ({"cache": "no hits", "subject": "u4711"}, False)):
+            with self.subTest(cache), tempfile.TemporaryDirectory() as scratch:
+                args = night.command("row", {"query": "lookups/person", "data": "d", **cache}, "after", 2, {"d": Path(scratch) / "d"}, Path(scratch))
+                self.assertEqual(("--cache-bytes" in args, "--empty-cache" in args), ("cache" in cache, emptied))
+
     def test_the_data_files_names_have_one_length_however_many_there_are(self):
         with mock.patch.object(night.subprocess, "run"):
             files = night.generate(night.listed(), Path("work"))

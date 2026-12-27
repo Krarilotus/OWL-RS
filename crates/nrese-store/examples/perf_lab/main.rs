@@ -2468,6 +2468,9 @@ mod results_tests {
         assert!(again > Some(0), "{again:?}");
         // One timed run each, after three warm-ups that hit too (all but the very first).
         assert_eq!(hits("3", &["--cache-hits"]), [again, again]);
+        // Emptied before each execution, it answers none, whatever ran before.
+        let emptied = ["--cache-hits", "--empty-cache", "--batch", "3"];
+        assert_eq!(hits("3", &emptied), [Some(0), Some(0)]);
         // Reading them walks the whole cache just before a timed run: only where asked for.
         assert_eq!(hits("0", &[]), [None, None]);
     }
