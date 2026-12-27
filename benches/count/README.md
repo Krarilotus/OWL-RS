@@ -108,11 +108,12 @@ which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh 
 - A row above the first release by more than its bound is **open**. The first line names these rows, and they stand above
   the quiet ones, but without a cry, except in the first table that shows one: it stands on top, marked "new". Once open, by
   the tag's table or a night's, a row stays so until its figure is within its bound.
-- **"About level"** is no finding: the figure lies within half a bound of the limit, or within the spreads of its two counts,
-  so it can't be told on which side the row is.
-- **What isn't known is named in the first line too.** "To be counted again": the last release counts otherwise tonight than in
-  its tag's table, though it is the same program. "Not counted": the row is new or has changed. Count the tag's table again.
-  "Answers otherwise": one of the releases or the head rightly gives another answer, so there is no figure.
+- **What isn't known is named in the first line too.** "At its limit": the figure lies above the bound, but by less than half a
+  bound or than the spreads of its two counts, so it isn't shown that the row does. "To be counted again": the last release
+  counts otherwise tonight than in its tag's table, though it is the same program; count that table again. "Not counted": the
+  row is new or has changed since the tag, which asks for the same, or it has no count tonight. "Answers otherwise": the answers
+  of the two releases or of the head differ, so there is no figure, and somebody has to look which is right.
+- A row with a memory limit (`fits`) isn't held against the first release.
 - What makes only the first release dearer or cheaper, such as a change of the perf lab, isn't seen here. So count the head
   against it directly once a week and for each release candidate (`COUNT_BEFORE=<first> night.sh`): a table of its own, to be
   read beside the night's.

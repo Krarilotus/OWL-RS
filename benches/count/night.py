@@ -44,8 +44,8 @@ MORE, UNKNOWN = ("more", "gain shrank", "no longer fits"), ("no count", "not com
 # Why an earlier table is left out after the tool has changed.
 OTHERWISE = "started its processes otherwise"
 # What a row says against the first release where that is no figure: its count at the last release's tag isn't there, or no longer
-# holds, or the first release rightly has another answer.
-MISSING, AGAIN, OTHER = "not counted", "to be counted again", "answers otherwise"
+# holds, or the answers differ. And of a figure above the bound that isn't shown to be.
+MISSING, AGAIN, OTHER, LIMIT = "not counted", "to be counted again", "answers otherwise", "at its limit"
 # What stands in place of "no time here".
 TIMED = "to be timed: it mispredicts more branches"
 # What of a row's definition changes nothing of its count.
@@ -430,9 +430,9 @@ def against_first(row: dict, tag: dict[str, dict], nights: list[dict]) -> dict:
         return {"says": AGAIN}
     # Once open, there or in one of NIGHTS, a row is open until it is within its bound.
     was = then["says"] in MORE or any(one["row"] == row["row"] and one.get("first", {}).get("says") == "open" for table in nights for one in table["rows"])
-    ratio, near = row["ratio"] * then["ratio"], max(width / 2, apart)
+    ratio = row["ratio"] * then["ratio"]
     over = ratio - 1 - row["bound"]
-    says = "open" if over > (0 if was else near) else "no more" if over < -near else "about level"
+    says = "open" if over > (0 if was else max(width / 2, apart)) else LIMIT if over > 0 and ratio > 1 else "no more"
     return {"says": says, "change": ratio - 1, "new": says == "open" and not was}
 
 
@@ -525,7 +525,7 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
     said["best"] = "; ".join([f"{sum('best' in row for row in said['rows'])} of {len(rows)} rows have a best to compare with, from {len(nights)} earlier tables",
                               *(f"{table['job']} has only the rows for {table['crates']}" for table in tables if table["crates"] != "all"), *left])
     said["rows"].sort(key=lambda row: (0 if row["says"] in MORE or row.get("rose") or row.get("first", {}).get("new") else 1 if row["time"] == TIMED else 2 if row["says"] in UNKNOWN
-                                       else 3 if row.get("first", {}).get("says") in ("open", AGAIN, MISSING) else 5 if row["says"] == "planted" else 4,
+                                       else 3 if row.get("first", {}).get("says") in ("open", LIMIT, AGAIN, MISSING) else 5 if row["says"] == "planted" else 4,
                                        -max(row.get("change", 0), row.get("above", 0))))
     return said
 
@@ -543,7 +543,7 @@ def table(said: dict) -> str:
     known, lost = ([row["row"] for row in rows if "branches" in row and bool(row["branches"]) == there] for there in (True, False))
     waits = f"{len(timed)} of {len(known)} simulated rows to be timed{': ' * bool(timed)}{', '.join(timed)}{', not known: ' * bool(lost)}{', '.join(lost)}; " if known or lost else ""
     if first := said["first"] and said["first"]["name"]:
-        told = {says: [row["row"] for row in rows if row["first"]["says"] == says] for says in ("open", AGAIN, MISSING, OTHER)}
+        told = {says: [row["row"] for row in rows if row["first"]["says"] == says] for says in ("open", LIMIT, AGAIN, MISSING, OTHER)}
         known = ", ".join(f"{len(names)} {says}" + (f" ({', '.join(names)})" if names else "") for says, names in told.items() if names or says == "open")
         waits = f"against {first}: {known if any(row['first']['says'] not in (MISSING, OTHER, '-') for row in rows) else 'nothing is known'}; {waits}"
     text = [f"**{'A check of the tool, one commit against itself, no comparison: ' if said['itself'] else ''}{pair or 'No pair'}. "
@@ -557,7 +557,7 @@ def table(said: dict) -> str:
         figures = [f"{100 * row['change']:+.2f} %", above, f"{100 * row['spread']:.2f} %", f"{row['before']:,.0f}", f"{row['after']:,.0f}"] if "change" in row else ["-", above, "-", "-", "-"]
         if first:
             one = row["first"]
-            word = {"open": ", open, new" if one.get("new") else ", open", "about level": ", about level"}.get(one["says"], "")
+            word = {"open": ", open, new" if one.get("new") else ", open", LIMIT: f", {LIMIT}"}.get(one["says"], "")
             figure = f"{100 * one['change']:+.2f} %{word}" if "change" in one else one["says"]
             figures.insert(1, f"**{figure}**" if one.get("new") else figure)
         says = f"**{row['says']}**" if row["says"] in MORE + UNKNOWN else row["says"]
