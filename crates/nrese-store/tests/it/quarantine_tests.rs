@@ -885,11 +885,11 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         ("a.ttl", &turtle, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", Some(1)),
         ("a.ttl", &turtle, "<urn:s> <urn:p> <urn:a@@ , 2 . # > .", "", ">", Some(1)),
         ("a.ttl", &turtle, &cut, "bad iri", "urn:o", Some(2)),
-        // A prefix that isn't declared, and a refused term before a real fault.
-        ("a.ttl", &turtle, "e:s e:p 1 ; @@:q 2 ; e:r 3 .", "f", "e", Some(3)),
+        // What ends the count: a prefix that isn't declared, and a real fault behind a refused term.
+        ("a.ttl", &turtle, "e:s e:p 1, 2 ; @@:q 3 ; e:r 4 .", "f", "e", Some(2)),
         // A `>` or a quote is missing, and what is refused stands in the comment it should be in.
         ("a.ttl", &turtle, r"<urn:s> <urn:p> <urn:x@@.#\q>, 1, 2 .", "", ">", Some(1)),
-        ("a.ttl", &turtle, r#"<urn:s> <urn:p> "x@@, 1, 2 . # "^^u:t ."#, "", "\"", Some(1)),
+        ("a.ttl", &turtle, r#"<urn:s> <urn:p> "x@@ . # "^^u:t, 1, 2 ."#, "", "\"", Some(1)),
         ("a.ttl", &turtle, "e:s e:p <a%@@b> ; e:q 2 ; e:r @@ .", "&", "20", Some(2)),
         // A directive holds nothing; without its dot it may have taken a statement with it.
         ("a.ttl", &turtle, "@prefix f@@ <urn:f:> .", "", ":", Some(0)),
@@ -901,6 +901,7 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         ("a.trig", &alone, "<urn:@@> { <urn:s> <urn:p> 1, 2 . <urn:t> <urn:p> 3 }\n", "a%zz", "g", None),
         ("a.trig", &alone, "GRAPH <urn:@@> { <urn:s> <urn:p> 1, 2 . <urn:t> <urn:p> 3 . }\n", "a b", "g", Some(3)),
         ("a.trig", &alone, "<urn:@@g> { <urn:s> <urn:p> 1 . <urn:t> <urn:p> 2@@ 3 . }\n<urn:h> { <urn:s> <urn:p> 4 }\n", "%", ",", Some(2)),
+        ("a.trig", &alone, "<urn:@@g> { <urn:s> <urn:p> 1 . @@<urn:t> <urn:p> 2 . }\n", "%", "", Some(1)),
         ("a.trig", &trig, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", Some(1)),
         ("a.trig", &trig, "<urn:s> <urn:p> <urn:a@@ , 2 . # > .", "", ">", Some(1)),
         ("a.trig", &trig, &cut, "bad iri", "urn:o", Some(2)),

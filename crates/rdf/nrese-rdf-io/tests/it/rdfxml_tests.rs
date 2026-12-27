@@ -175,10 +175,6 @@ fn what_rdf_xml_cant_hold_is_an_error() {
     assert!(write(&parse("<http://e/s> <http://e/p> \"fine\" .")[0]).is_ok());
 }
 
-/// `xml:lang` takes any text in XML, but a literal's language must be a BCP 47 tag: found by
-/// fuzzing (`nrese-fuzz`), the RDF/XML reader took `"bar"@es/wn` and wrote N-Quads that
-/// didn't read back. Now it refuses the document, as the other readers do; unchecked, it
-/// still takes it.
 /// An element with a refused term is read on under the same rules: an `rdf:ID` twice in it ends
 /// its count, and one that it shares with a later element takes nothing from that one.
 #[test]
@@ -264,6 +260,10 @@ fn recovering_parsers_skip_bad_node_elements_and_go_on() {
     assert!(subjects(&results).is_empty(), "{results:?}");
 }
 
+/// `xml:lang` takes any text in XML, but a literal's language must be a BCP 47 tag: found by
+/// fuzzing (`nrese-fuzz`), the RDF/XML reader took `"bar"@es/wn` and wrote N-Quads that
+/// didn't read back. Now it refuses the document, as the other readers do; unchecked, it
+/// still takes it.
 #[test]
 fn xml_lang_must_be_a_language_tag() {
     let document = |lang: &str| {
