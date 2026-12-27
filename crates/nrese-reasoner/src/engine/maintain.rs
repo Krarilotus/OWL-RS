@@ -505,7 +505,7 @@ pub fn maintain_with(
         let mut republished = BTreeSet::new();
         for fact in tx.deleted().map(triple) {
             let asserted = base.is_asserted(fact, &prep);
-            if !asserted.map_err(|Stopped| delta::Interrupted::default())? {
+            if !asserted.map_err(interrupted)? {
                 deleted.push(fact);
             } else if program.axioms.binary_search(&fact).is_ok()
                 && !base.contains(fact, &prep).map_err(interrupted)?
@@ -549,17 +549,16 @@ pub fn maintain_with(
             // The new inferred facts, as the delta executor reports them (its `insert`): the
             // state tells which storable ones it held before, and none it can't hold (above).
             let inserted_set: HashSet<Triple> = inserted.iter().copied().collect();
-            let stopped = |Stopped| delta::Interrupted::default();
             let mut derived: Vec<Triple> = Vec::new();
             for f in closure
                 .inferred
                 .iter()
                 .map(|t| triple(t.in_default_graph()))
             {
-                if base.is_asserted(f, &prep).map_err(stopped)? {
+                if base.is_asserted(f, &prep).map_err(interrupted)? {
                     continue;
                 }
-                if !(base.contains(f, &prep).map_err(stopped)? && !inserted_set.contains(&f)) {
+                if !(base.contains(f, &prep).map_err(interrupted)? && !inserted_set.contains(&f)) {
                     derived.push(f);
                 }
             }
