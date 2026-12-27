@@ -384,8 +384,7 @@ pub(super) fn holds(pattern: &GraphPattern) -> (bool, bool, usize) {
 /// for variables after the rewriting: those of a search's vocabulary and of lists, in a basic graph
 /// pattern where one of them names such a variable. An `EXISTS` that evaluation joins gets none.
 ///
-/// Known by its text, a triple is open wherever the query writes it, and an open option may be any
-/// search's: the rewriting doesn't keep it from one that a merge gives the same subject.
+/// Known by its text, a triple is open wherever the query writes it.
 pub(super) fn opened(pattern: &GraphPattern) -> HashSet<TriplePattern> {
     let mut open = HashSet::new();
     let mut stack = vec![(Node::Pattern(pattern), HashSet::new(), Vec::new())];
