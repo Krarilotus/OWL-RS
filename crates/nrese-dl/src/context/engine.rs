@@ -21,7 +21,7 @@ use hashbrown::HashMap;
 pub(super) use nrese_exec::lock;
 
 use super::atoms::Atom;
-use super::memory::{Interval, Observer};
+use super::memory::Observer;
 use super::program::Program;
 use super::rules::{Message, Out, State, Worker};
 use super::state::ContextId;
@@ -181,7 +181,8 @@ pub struct Engine {
     exhausted: AtomicBool,
     /// Whether a budget check reads the clock (a deadline, a memory limit or an envelope).
     timed: bool,
-    interval: Interval,
+    /// When the process's memory and the contexts' capacity are read.
+    interval: nrese_exec::memory::Interval,
     /// The capacity envelope's observations (`None`: off).
     observer: Option<Observer>,
     /// Reads the process's memory for `budget.max_memory` (the OS's; a test's that fails).
@@ -233,7 +234,7 @@ impl Engine {
             exhausted: AtomicBool::new(false),
             timed: budget.deadline.is_some() || budget.max_memory.is_some() || observer.is_some(),
             budget,
-            interval: Interval::new(),
+            interval: nrese_exec::memory::Interval::new(),
             observer,
             read_memory: nrese_exec::memory::process_bytes,
             memory_unread: AtomicBool::new(false),
@@ -301,7 +302,7 @@ impl Engine {
         !self.exhausted()
     }
 
-    /// The latest sampling election ([`Interval::last`]).
+    /// The latest sampling election ([`nrese_exec::memory::Interval::last`]).
     pub(super) fn election(&self) -> u64 {
         self.interval.last()
     }

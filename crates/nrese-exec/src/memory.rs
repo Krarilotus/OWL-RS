@@ -286,15 +286,56 @@ pub fn stop_cause(reading: Reading, limit: u64) -> Option<MemoryStopCause> {
     }
 }
 
+/// Elects one caller per [`MemoryWatch::INTERVAL_MICROS`], for a reading many workers ask for:
+/// the one elected reads, and what the others are answered is their caller's to say.
+#[derive(Debug)]
+pub struct Interval {
+    started: Instant,
+    /// Microseconds after `started` of the last election (0: none yet).
+    last: AtomicU64,
+}
+
+impl Interval {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last: AtomicU64::new(0),
+        }
+    }
+
+    /// The latest election (0: none yet); it changes once per interval at most.
+    pub fn last(&self) -> u64 {
+        self.last.load(Ordering::Relaxed)
+    }
+
+    /// Whether this caller is elected: none was yet, or the last one an interval ago.
+    pub fn due(&self, now: Instant) -> bool {
+        let now = u64::try_from(now.saturating_duration_since(self.started).as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let last = self.last();
+        (last == 0 || now.saturating_sub(last) >= MemoryWatch::INTERVAL_MICROS)
+            && self
+                .last
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    /// Elects the next caller whenever it asks.
+    fn reset(&self) {
+        self.last.store(0, Ordering::Relaxed);
+    }
+}
+
 /// A process-wide limit and its latest reading ([`PROCESS`]), read with `read`.
 struct ProcessLimit {
     /// 0: none.
     limit: AtomicU64,
-    /// Microseconds since `epoch` of the last reading.
-    last: AtomicU64,
-    /// That reading's [`MemoryStopCause`], as its code.
+    /// When it is read; made at the first poll.
+    every: OnceLock<Interval>,
+    /// The latest reading's [`MemoryStopCause`], as its code.
     stopped: AtomicU8,
-    epoch: OnceLock<Instant>,
     read: fn() -> Reading,
 }
 
@@ -302,16 +343,17 @@ impl ProcessLimit {
     const fn new(read: fn() -> Reading) -> Self {
         Self {
             limit: AtomicU64::new(0),
-            last: AtomicU64::new(0),
+            every: OnceLock::new(),
             stopped: AtomicU8::new(0),
-            epoch: OnceLock::new(),
             read,
         }
     }
 
     fn set(&self, limit: u64) {
         self.limit.store(limit, Ordering::Relaxed);
-        self.last.store(0, Ordering::Relaxed);
+        if let Some(every) = self.every.get() {
+            every.reset();
+        }
         self.stopped.store(0, Ordering::Relaxed);
     }
 
@@ -322,22 +364,10 @@ impl ProcessLimit {
     /// Whether the latest reading stops work, and why, from that one reading.
     fn stop(&self) -> Option<MemoryStopCause> {
         let limit = self.limit()?;
-        let epoch = self.epoch.get_or_init(Instant::now);
-        let now = u64::try_from(epoch.elapsed().as_micros())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let latest = || MemoryStopCause::of(self.stopped.load(Ordering::Relaxed));
-        let last = self.last.load(Ordering::Relaxed);
-        if last != 0 && now.saturating_sub(last) < MemoryWatch::INTERVAL_MICROS {
-            return latest();
-        }
+        let every = self.every.get_or_init(Interval::new);
         // One reader per interval; the others go on with the last answer.
-        if self
-            .last
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return latest();
+        if !every.due(Instant::now()) {
+            return MemoryStopCause::of(self.stopped.load(Ordering::Relaxed));
         }
         let cause = stop_cause((self.read)(), limit);
         self.stopped
@@ -400,9 +430,8 @@ pub fn process_limit_exceeded() -> bool {
 #[derive(Debug)]
 pub struct MemoryWatch {
     limit: u64,
-    started: Instant,
-    /// Microseconds after `started` of the last reading.
-    last: AtomicU64,
+    /// When the memory is read.
+    every: Interval,
     /// Why it stopped, as a [`MemoryStopCause`]'s code (0: it didn't); set once.
     stopped: AtomicU8,
     read: fn() -> Reading,
@@ -422,8 +451,7 @@ impl MemoryWatch {
     pub fn with_reader(limit: u64, read: fn() -> Reading) -> Self {
         Self {
             limit,
-            started: Instant::now(),
-            last: AtomicU64::new(0),
+            every: Interval::new(),
             stopped: AtomicU8::new(0),
             read,
         }
@@ -452,17 +480,8 @@ impl MemoryWatch {
         if self.stopped.load(Ordering::Relaxed) != 0 {
             return true;
         }
-        let now = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let last = self.last.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < Self::INTERVAL_MICROS && last != 0 {
-            return false;
-        }
         // One reader per interval; the others go on with the old answer.
-        if self
-            .last
-            .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
+        if !self.every.due(Instant::now()) {
             return false;
         }
         let Some(cause) = stop_cause((self.read)(), self.limit) else {
@@ -1548,6 +1567,20 @@ mod tests {
         assert_eq!(state().as_deref(), Some("1"));
         assert!(set_transparent_huge_pages(incoming.as_deref() == Some("1")));
         assert_eq!(state(), incoming);
+    }
+
+    #[test]
+    fn one_caller_is_elected_per_interval() {
+        let interval = Interval::new();
+        let now = Instant::now();
+        assert!(interval.due(now));
+        assert!(!interval.due(now));
+        let later = now + std::time::Duration::from_micros(2 * MemoryWatch::INTERVAL_MICROS);
+        assert!(interval.due(later));
+        assert!(!interval.due(later));
+        interval.reset();
+        assert!(interval.due(later), "the first to ask after a reset");
+        assert!(!interval.due(later));
     }
 
     /// Spec ([`MemoryWatch::exceeded`]: a watch with no reading yet reads at its first poll): a watch made
