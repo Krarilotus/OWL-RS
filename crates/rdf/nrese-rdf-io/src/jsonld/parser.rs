@@ -234,6 +234,7 @@ impl Core {
                                 span: at(start)..at(after),
                                 context: text[self.context.clone()].to_owned(),
                                 graph: None,
+                                lost: (1, true),
                             })
                         });
                         // The element was read whole: a recovering parser skips it and

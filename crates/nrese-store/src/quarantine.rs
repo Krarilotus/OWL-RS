@@ -38,7 +38,6 @@ use crate::mutation::{
 use crate::query::GraphResultFormat;
 use crate::statements::{RdfPayload, StatementOp, StatementsRequest};
 
-mod lost;
 mod version;
 
 pub(crate) use version::FileVersion;
@@ -1055,8 +1054,8 @@ fn move_to(file: &mut File, at: &mut TextPosition, offset: u64) -> io::Result<()
     let mut text = file.take(offset - at.offset);
     let mut bytes = Vec::with_capacity(WALK);
     while text.by_ref().take(WALK as u64).read_to_end(&mut bytes)? > 0 {
-        if let Some(last) = bytes.iter().rposition(|&byte| byte == b'\n') {
-            at.line += bytes.iter().filter(|&&byte| byte == b'\n').count() as u64;
+        if let Some(last) = memchr::memrchr(b'\n', &bytes) {
+            at.line += memchr::memchr_iter(b'\n', &bytes).count() as u64;
             at.column = 0;
             bytes.drain(..=last);
         }
@@ -1303,7 +1302,7 @@ struct Collecting {
     sources: HashMap<usize, (File, TextPosition)>,
     /// The bytes of the contexts kept.
     contexts: u64,
-    /// The sum of [`lost::count`].
+    /// The sum of what each skipped statement held ([`nrese_rdf_io::SkippedStatement::lost`]).
     lost: (u64, bool),
     /// The first statements in the files' order, by file and offset.
     examples: Vec<((usize, u64), QuarantinedStatement)>,
@@ -1345,7 +1344,7 @@ impl Collector<'_> {
         } else if n == LOGGED {
             tracing::warn!(file = %source.path.display(), "more statements quarantined; only counted from here");
         }
-        let mut lost = lost::count(source, version, error);
+        let lost = skipped.map_or((1, true), |s| s.lost);
         let line = matches!(source.format, RdfFormat::NTriples | RdfFormat::NQuads);
         // Counted here for a parser that knows no lines.
         let count_lines = !line && !error.knows_lines();
@@ -1361,10 +1360,8 @@ impl Collector<'_> {
             if count_lines {
                 move_to(&mut reader, &mut counted, start.offset).ok()?;
             }
-            // A line is counted by its start, however little is kept of it.
-            let most = if line { lost::MAX_TEXT } else { 0 };
             // With what a character that starts before the cut can have after it.
-            let read = length.min(longest.max(most).saturating_add(3));
+            let read = length.min(longest.saturating_add(3));
             let mut bytes = Vec::new();
             reader.seek(SeekFrom::Start(start.offset)).ok()?;
             (&mut reader).take(read).read_to_end(&mut bytes).ok()?;
@@ -1380,9 +1377,6 @@ impl Collector<'_> {
         let placed = error.knows_lines() || count_lines && bytes.is_some();
         let (mut truncated, mut not_utf8) = (false, false);
         let text = bytes.map(|mut bytes| {
-            if line {
-                lost = lost::of_line(source, &bytes);
-            }
             if length > longest {
                 truncated = true;
                 bytes.truncate(cut(&bytes, longest));
@@ -2215,8 +2209,8 @@ mod tests {
         );
     }
 
-    // Spec: docs/design/quarantine.md section 1: a load goes on where the count can't read its
-    // file again, which was removed meanwhile, and counts one at least.
+    // Spec: docs/design/quarantine.md section 1: a load goes on where its file was removed
+    // meanwhile, and counts what it lost as if the file were there.
     #[test]
     fn an_error_is_counted_though_its_file_was_removed_during_the_load() {
         let dir = tempfile::tempdir().unwrap();
@@ -2244,8 +2238,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         collector.add(0, version, &errors[1]).unwrap();
         let quarantined = collector.commit(true).unwrap();
-        // Two of the first statement, one of the second.
-        assert_eq!((quarantined.count, quarantined.lost), (2, (3, true)));
+        assert_eq!((quarantined.count, quarantined.lost), (2, (4, true)));
     }
 
     // Spec: docs/design/quarantine.md section 2: a text longer than
@@ -2500,8 +2493,8 @@ mod tests {
 
     /// Spec: docs/design/quarantine.md sections 1 and 2: what a record has of a file is of the
     /// file the load read. Where that file is changed or gone before a bad statement is read
-    /// again, its record is without its text, the statement counts as one, at least, those before
-    /// it keep theirs, and the load goes on.
+    /// again, its record is without its text, those before it keep theirs, the load goes on, and
+    /// counts what it lost all the same.
     #[test]
     fn a_record_has_nothing_of_a_file_changed_during_the_load() {
         // Two bad statements around a good one; how many a bad one holds, and whether that is
@@ -2596,17 +2589,17 @@ mod tests {
                         .map(|s| (s.text.map(|text| text.contains("old")), s.line > 0))
                         .collect();
                     let gone = (None, name == "a.ttl");
-                    let (first, lost) = match at {
-                        0 => (gone, 1),
-                        _ => ((Some(true), true), holds.0),
+                    let first = match at {
+                        0 => gone,
+                        _ => (Some(true), true),
                     };
                     // On Windows a file that is open stays as it was once it is removed: what
                     // is read there is of the file read. Only its path no longer leads to it.
-                    let (second, at_least) = match cfg!(windows) && *what == "removed" && at == 1 {
-                        true => ((Some(true), name != "a.nt"), name != "a.nt"),
-                        false => (gone, true),
+                    let second = match cfg!(windows) && *what == "removed" && at == 1 {
+                        true => (Some(true), name != "a.nt"),
+                        false => gone,
                     };
-                    if !matches!(loaded, Ok((1, told)) if told == (lost + 1, at_least))
+                    if !matches!(loaded, Ok((1, told)) if told == (2 * holds.0, holds.1))
                         || kept != [first, second]
                     {
                         wrong.push((name, what, at, loaded, kept));
