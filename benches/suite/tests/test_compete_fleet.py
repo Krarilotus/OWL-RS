@@ -161,7 +161,33 @@ class CompeteJobs(unittest.TestCase):
         self.assertGreater(len(licensed), 3)
         for name in licensed:
             jobs, (entry,) = made({**CASE, "systems": [f"{name}:plain"]})
-            self.assertEqual((jobs, entry), ([], f"mixed {name}:plain (licensed; fast.py compete --licensed)"))
+            why = "licensed; fast.py compete --licensed" if name in compete_fleet.compete.SUITE_SYSTEMS else compete_fleet.compete.NO_ADAPTER
+            self.assertEqual((jobs, entry), ([], f"mixed {name}:plain ({why})"))
+
+    def test_a_system_without_an_adapter_is_never_compared_and_the_reason_says_so(self):
+        # The stores run through the suite's adapters. A system may stand in the registry for its published figures alone:
+        # no licence makes it comparable, so the reason names the adapter, not the licence.
+        import tomllib
+        compete = compete_fleet.compete
+        self.assertEqual(compete.SUITE_SYSTEMS - set(adapters.ADAPTERS), set())
+        registry = tomllib.loads((fast.ROOT / "benches/suite/systems.toml").read_text(encoding="utf-8"))
+        refused = [name for name, system in registry.items() if system.get("refused")]
+        self.assertGreater(len(refused), 1)
+        for name in refused:
+            for licensed in (False, True):
+                with self.subTest(system=name, licensed=licensed):
+                    of, why = compete.runner(CASE, name, "plain", licensed)
+                    self.assertIsNone(of)
+                    self.assertIn("a system without one can't be compared", why)
+
+    def test_asking_for_a_system_without_an_adapter_ends_with_that_sentence(self):
+        # Asked for by name it would else be left out without a word: no case declares it.
+        asked = compete_fleet.compete.asked
+        for systems in ("nosuch", "jena,nosuch:plain"):
+            with self.subTest(systems=systems), self.assertRaisesRegex(SystemExit, "^nosuch: .*a system without one can't be compared$"):
+                asked(systems)
+        self.assertEqual(asked("jena,hermit:dl"), {"jena", "hermit:dl"})
+        self.assertIsNone(asked(None))
 
     def test_a_case_with_no_runner_writes_no_job_and_is_listed_with_its_reason(self):
         # Spec: PROTOCOL.md section 3, a pairing that can't run is reported as such. A job for it would only take a
