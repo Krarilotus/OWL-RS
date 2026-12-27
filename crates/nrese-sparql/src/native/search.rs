@@ -568,9 +568,10 @@ pub(super) enum SearchIn {
     Reader(Option<(Option<Reservation>, TextScope)>),
 }
 
-/// The most spare room, in bytes, a search's rows keep: what a few hits leave, for which moving
-/// them costs a small search more than the room is worth.
-const SPARE_KEPT: usize = 64;
+/// The most spare room, in bytes, a search's rows keep: three rows of four columns, the most a
+/// search has. Moving the columns for less costs a search of a few hits more than the room is
+/// worth.
+const SPARE_KEPT: usize = 3 * 4 * size_of::<u64>();
 
 /// An output's number, and its column or the value put in ([`Context::places`]).
 type Place = (usize, Result<usize, Option<u64>>);
