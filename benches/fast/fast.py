@@ -2326,9 +2326,10 @@ def case_manifest(catalog: list[dict], root: Path = ROOT) -> dict:
             elif query == "@cache-log":
                 series[name] = ["_"]  # the replay is one timing (samples())
             else:
-                args = case.get("args", [])  # the set, then again after each file of commits
+                # The set (not with --after-only), then again after each file of commits.
+                args = case.get("args", [])
                 after = [Path(file).stem for flag, file in zip(args, args[1:]) if flag == "--then-commits"]
-                series[name] = [p.stem + state for state in ["", *(f"@{s}" for s in after)] for p in paths]
+                series[name] = [p.stem + state for state in [""] * ("--after-only" not in args) + [f"@{s}" for s in after] for p in paths]
         elif case.get("metric") == "cold_ms":
             modes = case.get("page_cache", ["warm"])
             cache_modes[name] = modes
