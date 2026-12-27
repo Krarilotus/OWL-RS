@@ -254,7 +254,7 @@ fn sink(
     match pattern {
         // Into the inputs up to the last search; the calls after it are joined to what is left.
         GraphPattern::Join { mut inputs } if ranked && inputs.iter().any(call) => {
-            let bound: Vec<Variable> = inputs.iter().flat_map(certain).collect();
+            let bound: std::collections::HashSet<_> = inputs.iter().flat_map(certain).collect();
             let last = inputs.iter().rposition(ranks).map_or(0, |at| at + 1);
             if !variables.iter().all(|v| bound.contains(v)) || !inputs[last..].iter().any(call) {
                 return Err(Box::new((conjunct, GraphPattern::Join { inputs })));

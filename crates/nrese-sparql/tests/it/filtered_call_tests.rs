@@ -393,11 +393,11 @@ fn own_exists(item: &str, m: Option<&str>) -> bool {
     item != "m" || m.is_some()
 }
 
-/// Spec: what a query leaves in the result cache is right for every later one, and an UPDATE
-/// writes what its WHERE gives as a query. After each query whose FILTER no row passes, and whose
-/// endpoint is down, the patterns beside its search answer with the same cache as without one.
+/// Spec: what a query leaves in the result cache is right for every later one. After each query
+/// whose FILTER no row passes, and whose endpoint is down, the patterns beside its search answer
+/// with the same cache as without one.
 #[test]
-fn a_call_not_made_leaves_the_cache_and_an_update_right() {
+fn a_call_not_made_leaves_the_cache_right() {
     let world = World::new(DOWN, None, 70);
     for case in cases().iter().step_by(7).filter(|case| !(case.passes)("n")) {
         let cache = Arc::new(ResultCache::new(16 << 20).admitting_all());
@@ -417,14 +417,39 @@ fn a_call_not_made_leaves_the_cache_and_an_update_right() {
                 "{query}"
             );
         }
-        let pattern = &query[query.find('{').unwrap()..];
-        let update = format!("{PREFIXES}INSERT {{ ?a :got ?c }} WHERE {pattern}");
-        let update = SparqlParser::new().parse_update(&update).unwrap();
+    }
+}
+
+/// Spec: SPARQL 1.1 Update §3.1.3: an INSERT writes its template for each row of its WHERE, so
+/// what that gives as a query: `:n` with its answer where it passes the FILTER, else nothing.
+#[test]
+fn an_update_writes_for_the_rows_that_pass_a_filter_around_the_group() {
+    let world = World::new(UP, None, 70);
+    let update = |text: &str| {
+        let update = SparqlParser::new()
+            .parse_update(&format!("{PREFIXES}{text}"))
+            .unwrap();
         let options = UpdateOptions {
             services: Some(Services(world.far.clone())),
             ..UpdateOptions::default()
         };
-        apply_update(&mut world.local.transaction(), &update, &options)
-            .unwrap_or_else(|error| panic!("{error}: {query}"));
+        let mut tx = world.local.transaction();
+        apply_update(&mut tx, &update, &options).unwrap_or_else(|error| panic!("{error}: {text}"));
+        tx.commit().unwrap();
+    };
+    for case in cases().iter().step_by(7) {
+        let passes = (case.passes)("n");
+        if passes && case.named == Some(DOWN) {
+            continue;
+        }
+        let pattern = &case.query[case.query.find('{').unwrap()..];
+        update(&format!("INSERT {{ ?a :got ?c }} WHERE {pattern}"));
+        let written = if passes { "n on" } else { "" };
+        assert_eq!(
+            world.answer("SELECT ?a ?c { ?a :got ?c }", None).0,
+            Ok(written.to_owned()),
+            "{pattern}"
+        );
+        update("DELETE WHERE { ?a :got ?c }");
     }
 }
