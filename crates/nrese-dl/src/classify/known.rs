@@ -254,12 +254,7 @@ fn exact_for(
     }
     let role_ids: Vec<crate::context::atoms::RoleId> =
         seen.iter().filter_map(|&r| saturated.role_of(r)).collect();
-    if triggers.is_empty()
-        && role_ids.is_empty()
-        && local.is_empty()
-        && part.len() == n.clauses.len()
-        && saturated.complete()
-    {
+    if part.len() == n.clauses.len() && saturated.complete() {
         lower.exact = true;
     }
     super::trace(&format!(
