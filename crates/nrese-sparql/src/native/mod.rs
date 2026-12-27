@@ -2206,10 +2206,22 @@ impl<'a> Context<'a> {
         bytes: usize,
     ) -> NativeResult<()> {
         if held.charge_unrecorded(bytes).is_err() {
-            self.let_cache_go();
-            held.charge(bytes)
-                .map_err(QueryEvaluationError::MemoryLimit)?;
+            return self.charge_without_cache(held, bytes);
         }
+        Ok(())
+    }
+
+    /// [`Self::charge`]'s second try, kept out of the way of a charge that has room.
+    #[cold]
+    #[inline(never)]
+    fn charge_without_cache(
+        &self,
+        held: &mut Reservation<impl std::ops::Deref<Target = Budget>>,
+        bytes: usize,
+    ) -> NativeResult<()> {
+        self.let_cache_go();
+        held.charge(bytes)
+            .map_err(QueryEvaluationError::MemoryLimit)?;
         Ok(())
     }
 
@@ -2258,6 +2270,7 @@ impl<'a> Context<'a> {
     /// Charges a join's hash table over `rows` build rows (a key, a row number and the
     /// table's slack per row), held while the join runs: released when it drops, on the
     /// join's error path too.
+    #[inline]
     fn charge_hash_table(&self, rows: usize) -> NativeResult<Reservation<&Budget>> {
         let mut held = Reservation::new(&*self.budget);
         self.charge(&mut held, rows.saturating_mul(32))?;
@@ -5964,14 +5977,18 @@ impl<'a> Context<'a> {
         let entry = size_of::<(Chunk<'_>, usize)>();
         let columns = vars.len() * (size_of::<Vec<u64>>() + size_of::<u64>());
         let lists = chunks.saturating_mul(4 * entry + columns);
-        // Room for them and for the table it starts with, one chunk's at the least, before its row
-        // limit is worked out: the cache of decoded terms lets go where that has none beside it.
+        // Room for them and for the table it starts with, one chunk's at the least: the cache of
+        // decoded terms lets go where that has none beside it. Asked only where the row limit,
+        // whose rows have room twice, shows that it may be short.
         let first = if chunks == 0 { rows } else { PROBE_CHUNK };
-        let first = IdTable::new(vars.len()).bytes_for_rows(first);
-        self.charge(
-            &mut Reservation::new(&*self.budget),
-            lists.saturating_add(first),
-        )?;
+        let least = lists.saturating_add(first.saturating_mul(8 * vars.len()));
+        let mut max_rows = self.max_rows(vars.len());
+        if max_rows.saturating_mul(16 * vars.len()) < least {
+            self.charge(&mut Reservation::new(&*self.budget), least)?;
+            // Charged, so the process's limit has been read, if it couldn't be before.
+            self.room_unread.set(false);
+            max_rows = self.max_rows(vars.len());
+        }
         let mut probe = Probe {
             snapshot: &self.snapshot,
             model: self.model,
@@ -5982,7 +5999,7 @@ impl<'a> Context<'a> {
             positions: &positions,
             graphs: self.merge_set.as_ref().filter(|_| scan.merged()),
             width: vars.len(),
-            max_rows: self.max_rows(vars.len()),
+            max_rows,
             seeks: std::sync::Mutex::default(),
         };
         let token = self.cancellation.clone();
@@ -6045,14 +6062,15 @@ impl<'a> Context<'a> {
                 }
             }
         };
-        let mut out = probed(&probe);
-        while matches!(out, Err(ProbeStop::TooManyRows))
-            && self.more_rows(vars.len(), probe.max_rows)
-        {
-            probe.max_rows = self.max_rows(vars.len());
-            probe.seeks = std::sync::Mutex::default();
-            out = probed(&probe);
-        }
+        let out = loop {
+            match probed(&probe) {
+                Err(ProbeStop::TooManyRows) if self.more_rows(vars.len(), probe.max_rows) => {
+                    probe.max_rows = self.max_rows(vars.len());
+                    probe.seeks = std::sync::Mutex::default();
+                }
+                out => break out,
+            }
+        };
         let (out, held) = match out {
             Ok(out) => out,
             Err(ProbeStop::Cancelled) => return Err(QueryEvaluationError::Cancelled.into()),
