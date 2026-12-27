@@ -196,7 +196,8 @@ same address. Without it, no request authenticates.
 - The server listens only where the proxy reaches it, and the proxy's TLS passes a scanner.
 - Backups are scheduled, and a [restore was drilled](backups.md#a-complete-drill).
 - `/metrics` is scraped and the log collected, with alerts on `5xx` answers
-  (`nrese_http_responses_total`) and on the data volume's free space.
+  (`nrese_http_responses_total`) and on the data volume's free space. The metric's `5xx` counts the
+  502 and 504 of a failing [`SERVICE` endpoint](http-api.md#status-codes) too; the log tells of each 500.
 - The ontology preload, if any, was tried on a copy.
 
 ## Loading data
