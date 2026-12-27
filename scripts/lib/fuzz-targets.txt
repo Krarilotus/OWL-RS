@@ -21,6 +21,9 @@
 # not run: nrese-reasoner:lib:tests::delta_equals_rematerialisation_over_cycles_in_either_order_of_names - its seeds are pinned: a new seed can show a rare old fault, which would stop an unrelated landing; sweeps draw new seeds with the variable
 # not run: nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::history::the_seeded_replay_agrees_in_a_drawn_order_of_names - its seeds are pinned: a new seed can show a rare old fault, which would stop an unrelated landing; sweeps draw new seeds with the variable
 # not run: nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::history::maintained_histories_equal_a_rebuild - its seeds are pinned: a new seed can show a rare old fault, which would stop an unrelated landing; new seeds are drawn in sweeps (NRESE_HISTORY_SEEDS)
+# not run: nrese-sparql:it:filtered_call_tests::an_endpoint_after_a_search_is_asked_for_the_rows_that_pass_a_filter_around_the_group - its cases are fixed: it calls its own file's `cases`, not the function of that name that reads the variable
+# not run: nrese-sparql:it:filtered_call_tests::a_call_not_made_leaves_the_cache_right - its cases are fixed: it calls its own file's `cases`, not the function of that name that reads the variable
+# not run: nrese-sparql:it:filtered_call_tests::an_update_writes_for_the_rows_that_pass_a_filter_around_the_group - its cases are fixed: it calls its own file's `cases`, not the function of that name that reads the variable
 nrese-dl:bounds:fuzz::u1_is_a_model_when_clash_free_and_contains_l
 nrese-dl:classify:taxonomies_equal_brute_force
 nrese-dl:classify:types_equal_brute_force

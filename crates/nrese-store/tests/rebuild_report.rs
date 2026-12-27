@@ -162,9 +162,12 @@ fn a_split_that_brings_a_clash_is_refused_and_leaves_the_published_state_as_it_w
          INSERT DATA { ex:x rdf:type ex:B . }",
     );
     assert_refused_for(result, "cax-adc", "the split and type insert");
+    let work = commits.last_reasoning_run().unwrap().work;
+    assert_ne!(work.region_terms, 0, "the split's region was recomputed");
     assert_eq!(
-        commits.last_reasoning_run().unwrap().work.plan,
-        nrese_reasoner::delta::policy::Plan::Recompute
+        work.plan,
+        nrese_reasoner::delta::policy::Plan::Rebuild,
+        "a split over a compact stack ends in a rebuild"
     );
     assert_eq!(
         state(&store),
