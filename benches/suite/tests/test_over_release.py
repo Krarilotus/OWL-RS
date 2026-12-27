@@ -20,19 +20,24 @@ READS = ("scripts/lib/over-release.sh",)
 ROOT = Path(__file__).resolve().parents[3]
 BASH = shutil.which("bash")
 LAB = "crates/nrese-store/examples/perf_lab/main.rs"
-# The build admission, called in the release's source: each call one line in $CALLS, then what it found there. A call
-# holding FAIL_AT ends with FAIL_AS, one holding ALSO_AT with 101.
+# The build admission, called in the release's source: each call one line in $CALLS, then what it found there. It says of our
+# crates what cargo does, except of STALE: a crate that cargo takes for compiled. A call holding FAIL_AT ends with FAIL_AS, one
+# holding ALSO_AT with 101.
 GUARDED = """#!/bin/sh
 { echo "$*"
   cat benches/count/src/main.rs crates/nrese-store/examples/perf_lab/* crates/nrese-sparql/src/lib.rs .cargo/config.toml toolchain
   grep -c '"benches/count"' Cargo.toml
   echo "warnings $CARGO_BUILD_WARNINGS, target ${CARGO_TARGET_DIR##*/gate-target/}"; } >> "$CALLS"
 mkdir -p "$CARGO_TARGET_DIR" && : > "$CARGO_TARGET_DIR/built"
+for crate in nrese-count nrese-sparql nrese-store; do
+  [ "$crate" = "${STALE:-}" ] || echo "    Checking $crate v1.0.0 ($PWD/crates/$crate)" >&2
+done
 case "$*" in *"${FAIL_AT:-no failure planted}"*) exit "${FAIL_AS:-101}" ;; *"${ALSO_AT:-no failure planted}"*) exit 101 ;; esac
 exit 0
 """
-# cargo metadata resolves the lock: the runner's entry, and with LOCKS another package's.
+# cargo tree names the crates of a build; cargo metadata resolves the lock: the runner's entry, and with LOCKS another package's.
 CARGO = """#!/bin/sh
+[ "$1" != tree ] || { printf 'nrese-store v1.0.0 (%s)\\nserde v1.0.0\\nnrese-sparql v1.0.0 (*)\\n' "$PWD"; exit 0; }
 [ -z "${METADATA_FAILS:-}" ] || exit 101
 printf '\\n[[package]]\\nname = "nrese-count"\\n' >> Cargo.lock
 [ -z "${LOCKS:-}" ] || printf '\\n[[package]]\\nname = "%s"\\n' "$LOCKS" >> Cargo.lock
@@ -110,12 +115,12 @@ class OverRelease(unittest.TestCase):
             with self.subTest(form=form or "today's"):
                 self.setUp()
                 self.tree_over(crate)
-                left = self.target / "over-release/src/crates/nrese-sparql/src/left.rs"
+                left = self.target / "over-release/release/src/crates/nrese-sparql/src/left.rs"
                 left.parent.mkdir(parents=True)
                 left.write_text("pub struct GraphPatterns {}\n")
                 code, calls, out = self.over()
                 seen = ["this tree's runner", "this tree's lab", crate.strip(), "this tree's settings",
-                        "the release's toolchain", "1", "warnings allow, target over-release/target"]
+                        "the release's toolchain", "1", "warnings allow, target over-release/release/target"]
                 self.assertEqual((code, calls), (0, [RUNNER, *seen, PERF_LAB + form, *seen]), f"SPEC over-release\n{out}")
 
     def test_where_two_releases_are_named_the_programs_are_checked_over_each(self):
@@ -135,6 +140,13 @@ class OverRelease(unittest.TestCase):
         self.commit({"benches/count/night.toml": listed.read_text().replace("0" * 40, tree)})
         code, calls, out = self.over(FAIL_AT=RUNNER)
         self.assertEqual((code, sum("--locked" in c for c in calls)), (101, 4), f"SPEC over-each\n{out}")
+
+    def test_a_crate_that_is_not_compiled_from_the_release_s_own_source_fails_it(self):
+        # Spec: cargo goes by the files' times, so it can take a crate that another tree left for compiled, and says nothing. Then
+        # nothing was shown of this release, whatever the exit.
+        self.tree_over()
+        code, _, out = self.over(STALE="nrese-sparql")
+        self.assertEqual((code, "nrese-sparql wasn't compiled from the release's own source" in out), (1, True), f"SPEC over-own\n{out}")
 
     def test_either_program_that_no_longer_builds_fails_it_and_both_are_tried(self):
         # The guard's 75 is no verdict, and stands over the other's failure (check.sh's header).
