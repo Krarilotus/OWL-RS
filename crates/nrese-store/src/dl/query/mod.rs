@@ -1575,11 +1575,9 @@ fn conditions(
         Some(Some(None)) | None => {}
         Some(None) => completeness.incomplete(source, UNCHECKED.to_owned()),
         Some(Some(Some(witness))) => {
-            let mut pattern = QuadPattern::all();
-            pattern.object = Some(witness);
-            let seen = asserted_in(snapshot, own, &pattern);
-            let what = (seen.then(|| snapshot.decode(witness)).flatten())
-                .map_or_else(|| "a literal".into(), |t| format!("the literal {t}"));
+            // A reader of some graphs is told no reason under `owl2-dl`, so not which it is.
+            let named = own.is_none().then(|| snapshot.decode(witness)).flatten();
+            let what = named.map_or_else(|| "a literal".into(), |t| format!("the literal {t}"));
             completeness.incomplete(source, format!("the store holds {what}: {ILL_TYPED}"));
         }
     }

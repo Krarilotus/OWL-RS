@@ -299,9 +299,8 @@ fn a_reader_is_told_the_first_unread_import_of_their_graphs() {
 
 /// Spec (docs/spec/reasoning-semantics.md, a restricted reader is told `not-certified` under
 /// `owl2-dl`): the index work of a status there beside an ill-typed literal, which no read is
-/// told `complete` of, is bounded by the reader's graphs, whether graphs they can't read state
-/// it once or 1,000 times: at most 16 statements and four for each of the reader's two graphs, a
-/// listing of the two stored and a seek in each of theirs.
+/// told `complete` of, is the same whether graphs they can't read state it once or 1,000 times,
+/// but that a search of more keys compares more.
 #[cfg(debug_assertions)]
 #[test]
 fn a_status_under_owl2_dl_is_bounded_beside_a_hidden_ill_typed_literal() {
@@ -336,7 +335,7 @@ fn a_status_under_owl2_dl_is_bounded_beside_a_hidden_ill_typed_literal() {
     });
     let bounded = |reader: usize| {
         let ([keys, runs, compared], few) = (work[1][reader], work[0][reader]);
-        keys <= few[0] + 30 && runs <= few[1] + 20 && compared <= few[2] + 300
+        keys <= few[0] && runs <= few[1] && compared <= few[2] + 300
     };
     assert!(bounded(0) && bounded(1), "by prefix and by list: {work:?}");
 }

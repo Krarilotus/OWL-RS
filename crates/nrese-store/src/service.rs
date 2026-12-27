@@ -326,7 +326,7 @@ impl PublicationBasis {
             return kept.clone();
         }
         let decided = decide(snapshot);
-        if let Some(slot) = slot.filter(|_| Self::keeps(snapshot)) {
+        if let Some(slot) = slot.filter(|_| snapshot.shared_state().is_some()) {
             let _ = slot.set((identity, decided.clone()));
         }
         decided
@@ -2948,8 +2948,6 @@ impl StoreService {
 
     /// The graphs of `snapshot` that `prepared`'s reader may read, where it may not read every
     /// one, for its status: their list is held in an envelope of its own, under the query's limit.
-    /// No stop is handed on: with one, `hold` may answer `true` of a statement no graph of theirs
-    /// holds, and the status would have to name no literal by it (`conditions`' witness).
     fn readable_graphs<'a>(
         &self,
         prepared: &'a PreparedQuery,
