@@ -474,3 +474,49 @@ impl Engine<'_> {
         self.g.nodes[n as usize].flags & flag::INDIRECTLY_BLOCKED != 0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use nrese_owl::{Axiom, ClassExpr, ExprId, ObjProp, Ontology, normalise};
+
+    use super::super::depset::DepSetId;
+    use super::super::engine::{Engine, proof};
+    use super::super::program::Program;
+    use super::super::search::{End, Seed};
+    use super::super::{Config, engine::Lit};
+
+    /// Spec (JAIR 2009, Definition 9): a node is blocked by one with the same labels, however
+    /// many passes there were. Two individuals have a `p`-neighbour in `A` each, and the
+    /// first blocks the second until that one is in `B` too.
+    #[test]
+    fn a_changed_node_is_looked_at_in_every_pass() {
+        let mut o = Ontology::default();
+        let a = ExprId(o.classes.intern(ClassExpr::Class(1)));
+        let b = ExprId(o.classes.intern(ClassExpr::Class(2)));
+        let some = ExprId(o.classes.intern(ClassExpr::Some(ObjProp::Named(10), a)));
+        for (class, individual) in [(some, 100), (some, 101), (b, 102)] {
+            o.axioms.push(Axiom::ClassAssertion(class, individual));
+        }
+        o.sources.resize_with(o.axioms.len(), Vec::new);
+        let poll = &mut nrese_owl::Poll::unstopped();
+        let program = Program::compile_within(&o, &normalise(&o), poll).expect("never stops");
+        let mut engine = Engine::new(&program, &Config::default());
+        assert_eq!(engine.run(&Seed::none()), End::Model);
+        let nodes = engine.g.nodes.len() as u32;
+        let second = (0..nodes).find(|&n| engine.blocked(n)).expect("one is");
+        let label = engine.g.labels(engine.roots[2]).last();
+        let in_b = label.expect("it is in B").concept;
+
+        // The passes go on from the last a 32-bit count has, up to the node's own stamp.
+        let stamp = engine.blocking.queued[second as usize];
+        engine.blocking.pass = u32::MAX.into();
+        for _ in 0..stamp {
+            engine.update_blocking();
+        }
+        let more = Lit::Concept(in_b, second);
+        let done = engine.assert(more, DepSetId::EMPTY, proof::ASSERTED);
+        assert!(done.is_ok());
+        engine.update_blocking();
+        assert!(!engine.blocked(second), "its labels are its own now");
+    }
+}
