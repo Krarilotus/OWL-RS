@@ -395,7 +395,8 @@ class Sides:
         status, ms, answer = next(self.readings["nrese"])
         (path,) = case.get("check") or {"answer": None}
         checks = [{"path": path, "expected": answer, "got": answer, "ok": True}] if case.get("check") else []
-        return {"status": status, "metric": ms, "checks": checks, "notes": [], "result": {"answer": answer}}
+        # `read` and `write` as every classifier of ours prints them.
+        return {"status": status, "metric": ms, "checks": checks, "notes": [], "result": {"answer": answer, "read": 0.0, "write": 0.0}}
 
     def docker(self, argv, **kwargs):
         done = subprocess.CompletedProcess(argv, 0, "", "")
@@ -406,7 +407,7 @@ class Sides:
             rows = []
             for line in manifest.read_text(encoding="utf-8").splitlines():
                 case, system, task, _ = line.split("\t")
-                if case == compete.START:  # a process's own start, on an ontology of one axiom
+                if case == "process-start":  # a process's own start, on an ontology of one axiom
                     rows.append("\t".join((case, system, task, "consistent", "7", "", "")) + "\n")
                     continue
                 self.order.append(system)

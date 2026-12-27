@@ -536,11 +536,14 @@ def comparator(what: str, argv: list[str], timeout: float, memory_gb: int, name:
             return None
 
 
-def dl_reading(case: dict, system: str, task: str, work: str, run: int, file: str = "") -> dict:
-    """One reference reasoner on the case's ontology, or on `file`, in a JVM of its own (the DL kit's image)."""
+def dl_reading(case: dict, system: str, task: str, work: str, run: int) -> dict:
+    """One reference reasoner on the case's ontology (START's: one axiom) in a JVM of its own (the DL kit's image)."""
     # The ontology as the fast suite's volume holds it, mounted at /work here.
-    file = file or "/work/" + fast.data_file(case["data"]).removeprefix("/fast/")
+    file = "/work/" + fast.data_file(case["data"]).removeprefix("/fast/")
     fast.SCRATCH.mkdir(parents=True, exist_ok=True)
+    if case["name"] == START:
+        file = f"/out/{work}.start.nt"
+        (fast.SCRATCH / f"{work}.start.nt").write_text("<e:a> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <e:b> .\n", encoding="utf-8", newline="\n")
     manifest, results = (fast.SCRATCH / f"{work}.{part}.tsv" for part in ("manifest", "results"))
     results.unlink(missing_ok=True)
     manifest.write_text(f"{case['name']}\t{system}\t{task}\t{file}\n", encoding="utf-8", newline="\n")
@@ -575,9 +578,7 @@ def dl_run(case: dict, systems: list[str], runs: int) -> dict:
                          **{s: partial(dl_reading, case, s, task, work) for s in systems}}, runs)
     nrese, results = settled(readings.pop("nrese")), {name: settled(found) for name, found in readings.items()}
     if "konclude" in results:
-        fast.hosts.evidence_path(fast.SCRATCH / f"{work}.start.nt").write_text(
-            "<e:a> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <e:b> .\n", encoding="utf-8", newline="\n")
-        results["konclude"]["start_ms"] = dl_reading({**case, "name": START}, "konclude", task, work, 1, f"/out/{work}.start.nt")["ms"]
+        results["konclude"]["start_ms"] = dl_reading({**case, "name": START}, "konclude", task, work, 1)["ms"]
     out = {"data": case["data"], "results": results, "wall_s": round(time.monotonic() - started, 1), "span": DL_SPAN,
            "limit_s": case["timeout_s"], "nrese_ms": nrese["ms"], "nrese_status": nrese["status"], "nrese_runs": nrese["runs"],
            "nrese_answer": nrese["answer"] if task == "consistency" else None,
