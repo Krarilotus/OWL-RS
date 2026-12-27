@@ -2995,9 +2995,9 @@ est_min = 1
 [[case]]
 name = "exists-ql"
 area = "query"
-what = "FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL: what preparing a tiny one costs. Five rows have a value that isn't inside, and fail"
+what = "FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL, beside 200,000 statements that it doesn't touch: what preparing a tiny one costs in a store like a user's. Five rows have a value that isn't inside, and fail"
 semantics = "owl2-ql"
-data = "outer rows=20 values=20 matches=20"
+data = "outer rows=20 values=20 matches=20 foreign=200000"
 args = ["--reason", "owl2-ql", "--runs", "50", "--batch", "100"]
 queries = "exists-ql"
 metric = "sum_p50_ms"
