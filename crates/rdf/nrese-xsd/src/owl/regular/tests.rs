@@ -184,3 +184,27 @@ fn cells_combine_region_and_patterns() {
     let rest = cell(Family::Strings, 6, Target::Text, &[(&p, false)]);
     assert_eq!(rest.count(&lengths(2, Some(2))), Count::exact(52 * 52 - 2));
 }
+
+/// Appendix G of XML Schema 1.1 Part 2 bounds no part of an expression.
+#[test]
+fn a_large_expression_is_read() {
+    let of = |before: &str, inner: &str, after: &str| {
+        let source = format!("{}{inner}{}", before.repeat(20_000), after.repeat(20_000));
+        pattern(&source).expect("an expression").dfa.clone()
+    };
+    let once = of("(", "a", ")");
+    assert!(once.matches("a") && !once.matches("") && !once.matches("aa"));
+    let any = of("(", "a", ")*");
+    assert!(any.matches("") && any.matches("aaa") && !any.matches("b"));
+    // `[a]` less `[a]` less `[a]` …: an even number of times leaves `a`.
+    let class = of("[a-", "[a]", "]");
+    assert!(class.matches("a") && !class.matches("b"));
+}
+
+/// An expression that this reader can't take is an error like any other.
+#[test]
+fn an_expression_past_the_bound_is_an_error() {
+    let of = |n: usize| pattern(&format!("{}a{}", "(".repeat(n), ")".repeat(n)));
+    assert!(of(1 << 16).is_ok());
+    assert!(of((1 << 16) + 1).is_err());
+}
