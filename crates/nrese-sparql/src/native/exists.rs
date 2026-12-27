@@ -17,8 +17,10 @@
 //!   decides that before the query starts.
 //!
 //! An `EXISTS` nested in an expression (`FILTER(?x || EXISTS {…})`, `BIND(EXISTS {…} AS
-//! ?b)`, an OPTIONAL's condition) becomes a boolean column that the expression reads in
-//! its place ([`Context::with_exists`]).
+//! ?b)`, an OPTIONAL's condition, an ORDER BY key) becomes a boolean column that the
+//! expression reads in its place ([`Context::with_exists`]). One in an aggregate's argument
+//! is refused as unsupported, as is one in an ORDER BY key whose pattern has a triple term
+//! with variables.
 
 use std::collections::HashMap;
 
@@ -27,6 +29,7 @@ use nrese_sparql_syntax::algebra::{
     AggregateExpression, Expression, GraphPattern, OrderExpression,
 };
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern};
+use nrese_sparql_syntax::visit::Node;
 
 use nrese_engine::{Seek, TermId};
 use nrese_exec::join::{
@@ -476,6 +479,19 @@ impl Context<'_> {
                     false => "the pattern per distinct value of the row it reads",
                 };
                 note("exists per value", detail.to_owned(), solutions.table.len());
+                return Ok(solutions);
+            }
+            // No row is left to test. The pattern is evaluated all the same where an `EXISTS` in it
+            // has a `SERVICE`: that one's rows are the pattern's, so its requests are made, and
+            // what is wrong with a vector search is told.
+            let mut calls =
+                |node: Node<'_>| matches!(node, Node::Pattern(GraphPattern::Service { .. }));
+            if solutions.table.is_empty() && !pattern.find(&mut calls) {
+                note(
+                    joined,
+                    "EXISTS not read: no row is left to test".to_owned(),
+                    0,
+                );
                 return Ok(solutions);
             }
             // One evaluation, one semi- or anti-join. Only the shared variables' distinct

@@ -195,7 +195,7 @@ class PushTierMonotone(unittest.TestCase):
         # beta depends on it; a crate's sources reach the crate scan (its own step); the source scans run
         # on every push (none listed here). The fixture's reading of a run, checked once.
         _, stdout, calls, out = self.runs[frozenset({"crates/alpha/src/lib.rs"})]
-        steps = {"fmt", "clippy", "W3C data", "test", "seeds", "locks", "features", "crates alone",
+        steps = {"fmt", "clippy", "docs", "W3C data", "test", "seeds", "locks", "features", "crates alone",
                  "source scans", "crate scan"}
         expected = {("step", s) for s in steps} | {("clippy", "alpha"), ("test", "alpha", "full"),
                                                    ("test", "alpha", "fast"), ("test", "beta", "fast"),

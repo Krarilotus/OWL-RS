@@ -1365,6 +1365,171 @@ async fn kept_quarantine_without_publication_says_when_to_send_again() {
     );
 }
 
+/// What `work` returns, and what it logged, its blocking tasks included. Each thread that runs
+/// those calls `on_thread` first.
+fn with_its_log<T>(
+    on_thread: impl Fn() + Send + Sync + 'static,
+    work: impl Future<Output = T>,
+) -> (T, String) {
+    use std::io::{Read, Seek};
+
+    let mut log = tempfile::tempfile().unwrap();
+    let subscriber = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.try_clone().unwrap())
+            .finish(),
+    );
+    // While a process has a single subscriber, a line that another test's thread logs first
+    // is switched off for every thread. With a second one it stays on.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let logging = tracing::dispatcher::set_default(&subscriber);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            std::mem::forget(tracing::dispatcher::set_default(&subscriber));
+            on_thread();
+        })
+        .build()
+        .unwrap();
+    let answer = runtime.block_on(work);
+    // Waits for the blocking tasks, which may log after they answered.
+    drop(runtime);
+    drop(logging);
+    log.rewind().unwrap();
+    let mut logged = String::new();
+    log.read_to_string(&mut logged).unwrap();
+    (answer, logged)
+}
+
+/// Spec (docs/ops/http-api.md, status 500): the server's log has the error. An import that
+/// panics in the server: the log names the panic and the repository once, and the answer gives
+/// only the advice.
+#[test]
+fn an_import_that_panics_logs_the_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let ((status, body), logged) = with_its_log(|| {}, async {
+        let (app, _) = import_on_disk(dir.path(), |store| {
+            store.panic_next_bulk_load(nrese_store::LoadPanic::BeforeRead);
+        });
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/repositories/nrese/import",
+            Some("application/n-triples"),
+            MIXED_UPLOAD,
+        )
+        .await
+    });
+
+    let panic = "simulated failure in a bulk load at BeforeRead";
+    let errors = logged.lines().filter(|line| line.contains("ERROR"));
+    let named = errors
+        .filter(|line| line.contains(panic) && line.contains("repository=nrese"))
+        .count();
+    assert_eq!(named, 1, "{status}: {body}\n{logged}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let problem: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        problem["detail"],
+        "whether it was applied is unknown: read the data before sending it again",
+        "{body}"
+    );
+    assert!(!body.contains(panic), "{body}");
+}
+
+/// Spec (docs/ops/http-api.md, status 500): the server's log has the error. An upload whose
+/// unreadable line can't be recorded, a file standing where the quarantine's directory
+/// belongs, puts nothing in: one line of the log names that cause, and so does the answer.
+#[test]
+fn an_import_the_server_cannot_finish_logs_its_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let ((status, body), logged) = with_its_log(|| {}, async {
+        let (app, _) = import_on_disk(dir.path(), |_| {});
+        std::fs::write(dir.path().join("quarantine"), "").unwrap();
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/repositories/nrese/import",
+            Some("application/n-triples"),
+            MIXED_UPLOAD,
+        )
+        .await
+    });
+
+    let cause = "quarantine is not a directory";
+    let errors = logged.lines().filter(|line| line.contains("ERROR"));
+    let named = errors.filter(|line| line.contains(cause)).count();
+    assert_eq!(named, 1, "{status}: {body}\n{logged}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains(cause), "{body}");
+}
+
+/// Spec (docs/ops/http-api.md, status 500): the server's log has the error. An update whose
+/// commit can't be made durable, then a Graph Store write the store refuses because of it: the
+/// log names each cause once. Whether the first is in isn't known: its answer gives only the
+/// advice, and the log its repository. The second is refused before it begins: its answer says why.
+#[test]
+fn a_write_that_fails_in_its_commit_logs_its_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    // A store found in place, not made: its first commit syncs the log's directory.
+    drop(StoreService::new(StoreConfig::on_disk(dir.path())).unwrap());
+    let wal = dir.path().join("wal");
+    // The threads that run the writes can't sync that directory.
+    let unsynced = move || {
+        nrese_engine::fault_points::fail_dir_sync_of(Some((
+            wal.as_path(),
+            std::io::ErrorKind::Other,
+        )));
+    };
+    let (answers, logged) = with_its_log(unsynced, async {
+        let app = test_app_with_store_config(
+            StoreConfig::on_disk(dir.path()),
+            PolicyConfig::default(),
+            ReasonerConfig::for_mode(nrese_reasoner::ReasoningMode::Disabled),
+        )
+        .unwrap();
+        let update = send(
+            &app,
+            Method::POST,
+            "/dataset/update",
+            Some("application/sparql-update"),
+            "INSERT DATA { <urn:ex:s> <urn:ex:p> <urn:ex:o> }",
+        )
+        .await;
+        let graph = send(
+            &app,
+            Method::PUT,
+            "/dataset/data?graph=urn:ex:g",
+            Some("application/n-triples"),
+            "<urn:ex:s> <urn:ex:p> <urn:ex:o> .",
+        )
+        .await;
+        [update, graph]
+    });
+
+    let causes = [
+        "failed (a fault point's)",
+        "the write-ahead log failed earlier",
+    ];
+    let count = |text: &str| {
+        let errors = logged.lines().filter(|line| line.contains("ERROR"));
+        errors.filter(|line| line.contains(text)).count()
+    };
+    assert_eq!(causes.map(count), [1, 1], "{answers:?}\n{logged}");
+    let mut lines = logged.lines();
+    let told = lines.find(|line| line.contains("a write's outcome is unknown"));
+    let told = told.unwrap_or_else(|| panic!("{answers:?}\n{logged}"));
+    assert!(told.contains("repository=nrese"), "{told}");
+    let unknown = "whether it was applied is unknown: read the data before sending it again";
+    let refused = "graph write failed: storage engine error: the write-ahead log failed earlier; reopen the engine to recover";
+    for ((status, body), told) in answers.iter().zip([unknown, refused]) {
+        assert_eq!(*status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let problem: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(problem["detail"], told, "{body}");
+    }
+}
+
 /// An import job that published nothing, whose quarantine file was placed but couldn't be
 /// made durable or taken back: failed, saying when sending (an upload) or loading (the
 /// import directory's files) it again is safe, and to check again after a restart.

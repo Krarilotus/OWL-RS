@@ -147,6 +147,7 @@ benches/
     ├── integration/     RG × GS × GND: the HisQu integration workload
     ├── clients/         RDF4J, Jena and rdflib clients, and an application's, against NRESE
     ├── oracle/          Jena's ARQ as a second oracle for SPARQL answers
+    ├── release-diff/    the last release and a candidate asked the same, every difference listed
     ├── oxigraph-comparison/  NRESE's RDF bundle against Oxigraph's libraries
     ├── nrese-bench-harness/  the Rust HTTP client: query-mix, write-scaling, compatibility packs
     ├── probes/          single measurements: HTTP latency, large results, memory, autocompletion
@@ -179,6 +180,7 @@ benches/
 | [term-reads-count](term-reads-count/src/lib.rs) | instructions and allocations per row of the engine's committed term reads and a transaction's pending deltas, A against B (a count case pending its registry kind; Linux, under `perf stat`) | `term-reads-count --shape … --op …`, `--count allocs` | the job's directory | — |
 | [count](count/README.md) | instructions of seven store cases, two commits against each other; it reports and decides nothing (callgrind, one fleet job) | `count.sh BEFORE AFTER`, `count.sh report JOB` | the fleet job's results | — |
 | [count, night plan](count/README.md#the-night-plan) | instructions of the catalogue's cases on the last release and on one head, by row and crate | `night.sh [HEAD] [--crates A,B]`, `night.sh report JOB` | the fleet job's results | — |
+| [release-diff](release-diff/README.md) | what a candidate answers differently from the last release: random queries, also through `SERVICE`, and some 1,160 OWL 2 stores under three regimes; no time | `run.sh [CANDIDATE [RELEASE [INPUTS]]]` | the fleet job's results | — |
 | [cluster](cluster/README.md) | the suite on a SLURM cluster | `suite.sbatch` | the job's directory | record in `runs/` |
 
 A case without an answer check times only that it ran: consult its checks before reading

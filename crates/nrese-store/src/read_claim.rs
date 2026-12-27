@@ -193,6 +193,7 @@ pub(crate) enum Evidence<'a> {
         incomplete: &'a [String],
         verdict: Verdict,
         outside: Option<nrese_sparql::Outside>,
+        joined_kinds: Option<String>,
     },
     Printed {
         query: &'a nrese_sparql_syntax::Query,
@@ -310,10 +311,14 @@ impl StoreService {
                 incomplete,
                 verdict,
                 outside,
+                joined_kinds,
             } => {
                 let mut status = Completeness::under(nrese_sparql::Regime::Owl2Dl);
                 for why in incomplete {
                     status.incomplete("dl", why.clone());
+                }
+                if let Some(why) = joined_kinds {
+                    status.unsound("dl", why);
                 }
                 status.outside = outside;
                 (Some(status), ConsistencyStatus::Unknown, Some(verdict))

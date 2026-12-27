@@ -258,6 +258,36 @@ impl Ranges {
         matches!(self.get(id), DataRange::Literal)
     }
 
+    /// Whether `id` is an undefined datatype that has a value under every reading.
+    pub fn is_valued(&self, id: RangeId) -> bool {
+        matches!(self.get(id), DataRange::Datatype(t) if !self.definitions.contains_key(t)
+            && (self.data.iris.get(t))
+                .is_some_and(|iri| nrese_owl::vocab::VALUED_DATATYPES.contains(&iri.as_str())))
+    }
+
+    /// Whether no clash of data values is there only for want of a value outside the map, which
+    /// the theory doesn't count (`DatatypeTheory`). It could be one where every
+    /// constraint on a value allows a value outside. So all of those together have to leave more
+    /// values of the map than a run has nodes. Each range is asked, and its complement, which a
+    /// branch may state; those that take few values away, as an enumeration's or a literal's
+    /// complement, don't count: all of them together take fewer than are asked for.
+    pub fn leave_room(&self) -> bool {
+        let mut taken = ValueSet::empty();
+        for range in &self.evals {
+            for side in [range, &range.not()] {
+                let takes = side.over.complement();
+                if !side.foreign_over || takes.count().below(1 << 16) {
+                    continue;
+                }
+                if !taken.combines(&takes) {
+                    return false;
+                }
+                taken = taken.union(&takes);
+            }
+        }
+        taken.complement().count().at_least(1 << 63)
+    }
+
     /// Evaluates every range (call once all are interned).
     pub fn finish(&mut self) {
         self.finish_within(&mut Poll::unstopped())

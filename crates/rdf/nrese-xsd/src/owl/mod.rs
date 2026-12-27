@@ -23,4 +23,4 @@ pub use rational::{NumberError, Rational};
 pub use regular::PatternError;
 pub use set::{Count, ValueSet, facet};
 pub use texts::MAX_PATTERNS;
-pub use value::{LiteralError, Value};
+pub use value::{LiteralError, Value, is_ill_typed_outside_map};
