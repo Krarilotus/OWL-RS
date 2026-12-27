@@ -312,8 +312,8 @@ fn a_range_one_run_alone_holds_is_read_by_column() {
 /// Spec (`IndexVersion::next_named_graph`): the graphs that hold a visible quad, in order, as a
 /// full scan has them, over several runs and once they are merged: with graphs a commit
 /// creates, two it empties, one that loses its first quad, one its first 39 and every one its
-/// last. The skip takes a search in each run and, where a graph's first quad is deleted, the
-/// graph's count; it merges none of the runs' keys (a merge decodes a block of them for the one
+/// last. The skip takes a search in each run and, where a graph's first quad is deleted, asks
+/// whether it holds another; it merges none of the runs' keys (a merge decodes a block of them for the one
 /// it takes), however many are deleted.
 #[test]
 fn listing_graphs_merges_no_keys() {
@@ -359,6 +359,37 @@ fn listing_graphs_merges_no_keys() {
     let quads: Vec<_> = version.scan(&QuadPattern::all()).collect();
     let (found, merged) = listed(&IndexVersion::from_quads(Layout::Quads, quads));
     assert_eq!((found, merged), (scanned(&version), 0), "merged");
+}
+
+/// Spec (`IndexVersion::next_named_graph`): beside a graph of 100,000 quads whose first a commit
+/// deleted, a listing reads no more of that commit's 1,563 or more tombstone words than says that
+/// the graph holds another: none where the commit's length says so, else a few. A graph it
+/// emptied isn't listed.
+#[test]
+fn listing_graphs_reads_few_tombstones_of_a_large_graph() {
+    use crate::witness::{Site, get};
+    const N: u64 = 100_000;
+    let quad = |s: u64, p: u64| EncodedQuad::new(term(s), term(p), term(2), graph(1));
+    let base = (0..N).map(|s| quad(s, 1)).collect();
+    let base = IndexVersion::from_quads(Layout::Quads, base);
+    for (deleted, inserted, words) in [
+        (1, N, Some(0)),
+        (1_000, N, Some(0)),
+        (N, 1, Some(0)),
+        // As many entries as the graph had: each could be a deletion.
+        (1_000, N - 1_000, Some(33)),
+        (N, 0, None),
+    ] {
+        let deletes: Vec<_> = (0..deleted).map(|s| quad(s, 1)).collect();
+        let inserts: Vec<_> = (N - inserted..N).map(|s| quad(s, 3)).collect();
+        let version = base.with_run(Run::from_delta(Layout::Quads, &inserts, &deletes));
+        let before = get(Site::TombstoneWords);
+        let listed = version.next_named_graph(None);
+        let read = get(Site::TombstoneWords) - before;
+        let told = format!("{deleted} deleted, {inserted} inserted: {read} words");
+        assert_eq!(listed, words.map(|_| graph(1)), "{told}");
+        assert!(words.is_none_or(|most| read <= most), "{told}");
+    }
 }
 
 /// Spec (`IndexVersion::next_named_graph`): the same graphs as a full scan, while graphs of two

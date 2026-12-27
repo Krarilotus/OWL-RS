@@ -775,9 +775,7 @@ impl<R: RunReference> IndexVersion<R> {
     /// O(g·r log n) instead of a full scan. The first key of each run answers it, with no merge,
     /// which would decode a block of each run's keys for one: a run holds a key once, so the
     /// least of them is visible where the runs' signs for it add up to more than nothing. Where
-    /// it was deleted, the graph's exact count says whether it holds another
-    /// ([`Self::count_plan`]: two searches a run and a word for each 64 entries of one with
-    /// tombstones), however many were.
+    /// it was deleted, [`Self::holds`] says whether the graph holds another, however many were.
     pub(crate) fn next_named_graph(&self, after: Option<TermId>) -> Option<TermId> {
         let mut first = match after {
             Some(graph) => graph.raw().checked_add(1)?,
@@ -815,11 +813,55 @@ impl<R: RunReference> IndexVersion<R> {
                 return None;
             }
             let graph = least[0];
-            if sign > 0 || self.count_plan(&from(graph, graph)) > 0 {
+            if sign > 0 || self.holds(&from(graph, graph)) {
                 return Some(TermId::from_raw(graph));
             }
             first = graph + 1;
         }
+    }
+
+    /// Whether a visible quad matches `plan` (without a default-graph post-filter):
+    /// [`Self::count_plan`]'s sum, read only as far as this takes. A tombstone cancels an insert
+    /// of an older run, so there are at most as many in a run as entries before it: where the
+    /// ranges' lengths leave more than those can cancel, two searches a run decide. Else the
+    /// tombstone words are read until those left couldn't cancel the rest.
+    fn holds(&self, plan: &AccessPlan) -> bool {
+        /// The words read between two looks at the sum.
+        const WORDS: usize = 32;
+        debug_assert!(!plan.exclude_default_graph);
+        let Some(adapted) = self.layout.adapt(plan) else {
+            return false;
+        };
+        let (mut entries, mut most, mut unread) = (0, 0, 0);
+        let mut with_tombstones = Vec::new();
+        for run in self.runs.iter() {
+            let perm = run.permutation(adapted.permutation);
+            let (start, end) = perm.range(&adapted.low, &adapted.high);
+            let len = end - start;
+            if !perm.tombstones.is_empty() && len > 0 {
+                most += len.min(entries);
+                unread += len;
+                with_tombstones.push((perm, start, end));
+            }
+            entries += len;
+        }
+        if entries > 2 * most {
+            return true;
+        }
+        let mut deleted = 0;
+        for (perm, start, end) in with_tombstones {
+            let mut at = start;
+            while at < end {
+                let upto = ((at / 64 + WORDS) * 64).min(end);
+                deleted += perm.tombstones_in(at, upto) as usize;
+                unread -= upto - at;
+                if entries > 2 * (deleted + unread) {
+                    return true;
+                }
+                at = upto;
+            }
+        }
+        false
     }
 
     /// Exact number of visible quads matching `plan`. By the exact-delta invariant each
