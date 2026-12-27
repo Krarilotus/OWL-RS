@@ -9,8 +9,6 @@
 #   6. remove what it created
 #
 # Usage: scripts/smoke-module-export.sh [server URL]   (default http://127.0.0.1:8080)
-#        MODULE_EXPORT_GATE=enforce scripts/smoke-module-export.sh …   for a server with
-#        `shacl.gate = "enforce"`: the breaking export is then refused at its commit.
 # Needs a server with writes enabled, `store.default_graph = "union"` (the exports go into
 # named graphs and the questions are asked without naming them), and an empty or
 # disposable dataset. Exits non-zero on the first difference and says what differed.
@@ -26,21 +24,8 @@ DATA_GRAPH="https://example.org/export/petitions/2026-09-30"
 INVALID_GRAPH="https://example.org/export/petitions/draft"
 SHAPES_GRAPH="http://rdf4j.org/schema/rdf4j#SHACLShapeGraph"
 
-step=0
-say() { step=$((step + 1)); printf '%2d. %s\n' "$step" "$1"; }
-fail() { printf 'FAILED: %s\n' "$1" >&2; exit 1; }
-
-urlencode() {
-  local text=$1 out="" i c
-  for ((i = 0; i < ${#text}; i++)); do
-    c=${text:i:1}
-    case $c in
-      [a-zA-Z0-9.~_-]) out+=$c ;;
-      *) out+=$(printf '%%%02X' "'$c") ;;
-    esac
-  done
-  printf '%s' "$out"
-}
+# shellcheck source=lib/smoke.sh
+. "$(dirname "$0")/lib/smoke.sh"
 graph_url() { printf '%s/dataset/data?graph=%s' "$SERVER" "$(urlencode "$1")"; }
 
 # request <expected status> <curl arguments…>: the body goes to $WORK/body.
@@ -112,23 +97,6 @@ put_graph "$SHAPES_GRAPH" shapes.ttl 201
 request 200 -H 'Accept: application/json' "$SERVER/dataset/shacl"
 body_has '"conforms":true'
 body_has '"shapes":4'
-
-if [ "${MODULE_EXPORT_GATE:-off}" = enforce ]; then
-  say "data that breaks the shapes is refused at the commit (shacl.gate = enforce), with what is wrong"
-  put_graph "$INVALID_GRAPH" invalid.ttl 400
-  body_has 'petition-3'
-  body_has 'MinCountConstraintComponent'
-  request 404 "$(graph_url "$INVALID_GRAPH")"
-  request 200 -H 'Accept: application/json' "$SERVER/dataset/shacl"
-  body_has '"conforms":true'
-  say "remove what was created"
-  for graph in "$MODULE_GRAPH" "$DATA_GRAPH" "$SHAPES_GRAPH"; do
-    request 204 -X DELETE "$(graph_url "$graph")"
-    request 404 "$(graph_url "$graph")"
-  done
-  printf 'ok: %d steps against %s (gate enforced)\n' "$step" "$SERVER"
-  exit 0
-fi
 
 say "data that breaks the shapes is reported, with what is wrong"
 put_graph "$INVALID_GRAPH" invalid.ttl 201

@@ -202,6 +202,16 @@ def shared(kind: str) -> str:
     return os.environ.get(variable) or default
 
 
+def target_mount(volume_name: str) -> str:
+    """What containers mount as /target: the directory of prebuilt binaries a job names (NRESE_TARGET_VOLUME,
+    absolute), so one harness times any revision's build; else the checkout's own VOLUME_NAME. A volume name from
+    outside is refused: another job's would be its build to time and its volume to remove."""
+    given = os.environ.get("NRESE_TARGET_VOLUME", "")
+    if given and not os.path.isabs(given):
+        raise SystemExit(f"NRESE_TARGET_VOLUME={given}: a directory of binaries (absolute), not a volume name")
+    return given or volume_name
+
+
 def executable() -> str:
     found = os.environ.get("NRESE_DOCKER") or "docker"
     return shutil.which(found) or found

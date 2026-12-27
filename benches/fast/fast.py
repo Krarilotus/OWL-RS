@@ -76,19 +76,6 @@ def bench_volume() -> str:
 TARGET_VOLUME = ns.name("target", ROOT)
 CARGO_VOLUME = ns.shared("cargo")
 OWNER = "fast"
-
-
-def target_mount() -> str:
-    """What the containers mount as /target: the directory of prebuilt binaries a job names
-    (NRESE_TARGET_VOLUME, absolute), as the suite's adapters take it (adapters.target_mount), so
-    one harness times any revision's build; else this checkout's own build volume. A volume name
-    from outside is refused: another job's name would be its build to time."""
-    given = os.environ.get("NRESE_TARGET_VOLUME", "")
-    if not given:
-        return TARGET_VOLUME
-    if not os.path.isabs(given):
-        raise SystemExit(f"NRESE_TARGET_VOLUME={given}: a directory of binaries (absolute), not a volume name")
-    return given
 # Its scratch in the shared fast volume.
 VOLUME_SCRATCH = f"/fast/scratch/{ns.name('scratch', ROOT)}"
 # The host lock under which shared fast data is made (generated or concatenated): one job at a time.
@@ -412,7 +399,7 @@ def container(kind: str, cap_gb: float, command: list[str], env: dict | None = N
     if not measured and declared:
         memory = declared  # an unmeasured container (a generator's) measures nothing: it takes what the job declares
     argv = [*run_args(name, memory, cpus()), "--rm", *queue_label(),
-            "-v", f"{target_mount()}:/target:ro", "-v", f"{data_volume()}:/fast",
+            "-v", f"{ns.target_mount(TARGET_VOLUME)}:/target:ro", "-v", f"{data_volume()}:/fast",
             "-v", f"{bench_volume()}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
             "-v", f"{host_path(SCRATCH)}:/out"]
     for key, value in (env or {}).items():
@@ -2346,12 +2333,7 @@ def case_manifest(catalog: list[dict], root: Path = ROOT) -> dict:
     fingerprint = hashlib.sha256(json.dumps([catalog, queries, series], sort_keys=True).encode()).hexdigest()
     return {"fingerprint": fingerprint, "series": series, "clients": clients,
             "counters": required_counters, "cache_modes": cache_modes,
-            "invocations": {c["name"]: invocation_plan(c) for c in catalog},
-            "invocation_series": {c["name"]: [
-                (["_", *([ready_name(c, " ".join(c["sweep"][i["sweep"]]))] if ready_timed(c) else [])]
-                 if c.get("sweep") else [s for s in series.get(c["name"], [])
-                 if c["name"] not in cache_modes or s.startswith(i["cache"] + "/")])
-                for i in invocation_plan(c)] for c in catalog}}
+            "invocations": {c["name"]: invocation_plan(c) for c in catalog}}
 
 
 def vector_recall(case: dict, expect: dict) -> dict[str, float]:
@@ -3190,7 +3172,6 @@ def clean(args) -> int:
     cleanup: what carries its namespace and checkout, nothing else, ns.clean); the fast data
     volume only with `--data`, by hand, and never while a container uses it: it is shared by
     every job on the host and holds copies of the verified inputs besides the generated data."""
-    import shutil
     if runtime() == "native":
         shutil.rmtree(SCRATCH, ignore_errors=True)
         files(f"rm -rf '{VOLUME_SCRATCH}'")

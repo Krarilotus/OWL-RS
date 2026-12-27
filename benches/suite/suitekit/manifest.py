@@ -162,7 +162,6 @@ def machine(runtime: str, root: Path | None = None) -> dict:
         out["fleet_host"] = os.environ["FLEET_HOST"]
     # The private overlay the host's entry came from (hosts.py): part of a run's identity, so that
     # compare never sets side by side runs whose hosts two overlays described.
-    from . import hosts
     overlay = hosts.resolve_overlay()
     out["overlay"] = overlay.identity if overlay else None
     registry = hosts.load()  # the run snapshot, when recording an invocation
