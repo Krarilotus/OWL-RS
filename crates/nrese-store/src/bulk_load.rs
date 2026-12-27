@@ -50,6 +50,8 @@ const BATCH_BYTES: usize = 64 << 20;
 /// How many bad statements, and bytes of what they are read under, may wait for their records
 /// ([`Aside`]): enough that the parser seldom waits.
 const WAITING: (usize, usize) = (64, 1 << 20);
+/// How many a task is started for: one for each would cost the parser a thread's waking each.
+const TOGETHER: usize = 16;
 /// Batches a parsing thread adds between releases of the memory it freed ([`memory`]):
 /// about 256 thousand quads. Each release takes well under a millisecond; at one per two
 /// million quads per thread, freed memory reached 3 GB at the end of DBpedia's parse.
@@ -157,8 +159,8 @@ struct Waiting {
 }
 
 impl Aside {
-    /// Hands `error` to the task that records, a new one on `scope` where there is none. Where as
-    /// many wait as may ([`WAITING`]), the parser works for the pool until fewer do.
+    /// Hands `error` to the task that records, a new one on `scope` once [`TOGETHER`] wait and there
+    /// is none. Where as many wait as may ([`WAITING`]), the parser works for the pool until fewer do.
     fn add<'scope>(
         &'scope self,
         scope: &rayon::Scope<'scope>,
@@ -171,9 +173,10 @@ impl Aside {
         }
         waiting.bytes += under(&error);
         waiting.errors.push_back(error);
-        let taken = std::mem::replace(&mut waiting.taken, true);
+        let enough = waiting.errors.len() >= TOGETHER || waiting.bytes >= WAITING.1;
+        let start = enough && !std::mem::replace(&mut waiting.taken, true);
         drop(waiting);
-        if !taken {
+        if start {
             scope.spawn(move |_| self.record(skipping));
         }
         while self.full() {
@@ -210,9 +213,12 @@ impl Aside {
         }
     }
 
-    /// The end of the file, `parsed`, its tasks done: a record that failed was of a statement
-    /// before it.
-    fn end<T>(&self, parsed: StoreResult<T>) -> StoreResult<T> {
+    /// The end of the file, `parsed`, its tasks done: records what still waits. A record that failed
+    /// was of a statement before the end.
+    fn end<T>(&self, skipping: Option<Skipping<'_, '_>>, parsed: StoreResult<T>) -> StoreResult<T> {
+        if let Some(skipping) = skipping {
+            self.record(skipping);
+        }
         self.0.lock().failed.take().map_or(parsed, Err)
     }
 }
@@ -573,7 +579,7 @@ impl<'a> Source<'a> {
                 *next_chunk += 1;
                 let in_flight = &AtomicUsize::new(0);
                 let aside = &Aside::default();
-                aside.end(rayon::scope(|scope| {
+                let parsed = rayon::scope(|scope| {
                     let mut batch = Vec::with_capacity(BATCH);
                     let mut terms = TripleTerms::default();
                     let (mut parsed, mut number, mut bytes) = (0, 0, 0);
@@ -618,7 +624,8 @@ impl<'a> Source<'a> {
                     terms.check(load, &batch)?;
                     load.add_checked_at(chunk, number, &batch);
                     Ok(parsed)
-                }))
+                });
+                aside.end(skipping, parsed)
             }
         }
         .map_err(|error: StoreError| match error {
