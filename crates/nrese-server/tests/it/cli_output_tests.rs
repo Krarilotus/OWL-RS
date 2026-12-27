@@ -572,6 +572,126 @@ fn published_load_names_its_kept_quarantine() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// Spec (docs/ops/server-setup.md, the command `load`: with reasoning on, it derives the
+/// inferences again after the files' statements are committed): so it does where the load is
+/// published and its quarantine record couldn't be kept, which it then reports. Where the
+/// rebuild fails too, it reports both.
+#[cfg(feature = "fault-points")]
+#[test]
+fn a_published_load_without_its_quarantine_record_has_its_inferences()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("mixed.nt");
+    std::fs::write(
+        &file,
+        "<urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:D> .\n\
+         <urn:a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:C> .\n\
+         this is not a statement\n",
+    )?;
+    let load = |data: &Path, memory: Option<&str>| {
+        let mut command = nrese(dir.path(), data);
+        command
+            .env("NRESE_REASONING_MODE", "rdfs")
+            .env("NRESE_TEST_FAIL_QUARANTINE_COMMIT", "1")
+            .arg("load")
+            .arg(&file);
+        if let Some(memory) = memory {
+            command.env("NRESE_PROCESS_MEMORY_BYTES", memory);
+        }
+        run(&mut command)
+    };
+    let unkept = "Error: the load completed at published revision 1. Its quarantine record couldn't be kept: simulated failure. Don't load it again.";
+
+    let data = dir.path().join("data");
+    let output = load(&data, None)?;
+    let store = nrese_store::StoreService::new(nrese_store::StoreConfig::on_disk(&data))?;
+    let answer = store.execute_query_str("ASK { <urn:a> a <urn:D> }")?;
+    let answer = String::from_utf8(answer.payload)?;
+    assert!(answer.contains("true"), "{answer}\n{}", output.stderr);
+    assert!(!output.status.success(), "{}", output.status);
+    let told = output.stderr.lines().find(|l| l.starts_with("Error:"));
+    assert_eq!(told, Some(unkept), "{}", output.stderr);
+
+    // Without a readable process memory no limit can stop the rebuild.
+    if nrese_exec::memory::READS_MEMORY {
+        let output = load(&dir.path().join("limited"), Some("1MiB"))?;
+        assert!(!output.status.success(), "{}", output.status);
+        for expected in [unkept, "The rebuild of the inferences didn't complete"] {
+            assert!(output.stderr.contains(expected), "{}", output.stderr);
+        }
+    }
+    Ok(())
+}
+
+/// The files below `dir`, with their contents.
+fn contents(
+    dir: &Path,
+) -> std::io::Result<std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>> {
+    let (mut files, mut dirs) = (std::collections::BTreeMap::new(), vec![dir.to_owned()]);
+    while let Some(next) = dirs.pop() {
+        for entry in std::fs::read_dir(next)? {
+            let path = entry?.path();
+            match path.is_dir() {
+                true => dirs.push(path),
+                false => drop(files.insert(path.clone(), std::fs::read(&path)?)),
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Spec (docs/ops/http-api.md, `GET /api/v1/repositories`: stored settings of the default
+/// repository that fail their checks stop the server's start; docs/ops/server-setup.md,
+/// `check-config` fails when the configuration is invalid): with a word that names no choice
+/// in its `repository.json`, every command that takes these settings refuses, names the file,
+/// the word and the repair, and leaves the data directory as it was.
+#[test]
+fn stored_settings_with_an_unknown_word_are_refused_before_anything_is_touched()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let file = dir.path().join("one.nt");
+    std::fs::write(&file, "<urn:a> <urn:p> <urn:b> .\n")?;
+    let loaded = run(nrese(dir.path(), &data).arg("load").arg(&file))?;
+    assert!(loaded.status.success(), "{}", loaded.stderr);
+    let load = ["load", file.to_str().ok_or("a path that is no text")?];
+    let commands: [&[&str]; 4] = [&["check-config"], &["query", "ASK {}"], &load, &[]];
+    let mut wrong = Vec::new();
+    for (setting, word) in [
+        ("search_scope", "readers"),
+        ("ql_rewriting", "onn"),
+        ("outside_profile", "dl-parts"),
+    ] {
+        let settings = serde_json::json!({ setting: word });
+        std::fs::write(data.join("repository.json"), settings.to_string())?;
+        let before = contents(&data)?;
+        for command in commands {
+            // Another reasoning than the store's: a command that went on would derive.
+            let output = run(nrese(dir.path(), &data)
+                .env("NRESE_REASONING_MODE", "rdfs")
+                .env("NRESE_BIND_ADDR", "127.0.0.1:0")
+                .args(command))?;
+            let named = [
+                setting,
+                word,
+                "repository.json",
+                "Repair or remove the file",
+            ]
+            .iter()
+            .all(|part| output.stderr.contains(part));
+            let untouched = contents(&data)? == before;
+            if output.status.success() || !named || !untouched {
+                wrong.push(format!(
+                    "{setting}, {command:?}: {}, named {named}, untouched {untouched}\n{}",
+                    output.status, output.stderr
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// A load whose rebuild of the inferences meets the process's memory limit, with only errors
 /// logged: the error names the revision the load published and says not to load it again, and
 /// the store holds the data at that revision. A load that published nothing claims no revision.

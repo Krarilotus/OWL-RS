@@ -454,9 +454,14 @@ pub(super) fn check_later_writes(fixture: crate::generator::Case, require_delta:
                     "{mode}, cold={cold}, write={i}",
                 );
                 if require_delta && i != 0 {
-                    assert_ne!(
-                        pipeline.last_reasoning_run().unwrap().work.plan,
-                        Plan::Rebuild
+                    // The last write takes the row away. Where that splits a class of a stack
+                    // kept over representatives, the commit is rebuilt.
+                    let split = mode == "compact" && i == 2 && fixture.watch[1] == "owl:sameAs";
+                    let plan = pipeline.last_reasoning_run().unwrap().work.plan;
+                    assert_eq!(
+                        plan == Plan::Rebuild,
+                        split,
+                        "{mode}, cold={cold}, write={i}: {plan:?}",
                     );
                 }
             }
