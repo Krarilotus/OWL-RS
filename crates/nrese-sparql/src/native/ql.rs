@@ -147,7 +147,7 @@ pub(crate) fn rewrite_query(
 ) -> (GraphPattern, QlReport) {
     let (search, outside, blanks) = holds(pattern);
     let open = outside.then(|| opened(pattern));
-    let open = open.unwrap_or_default();
+    let (open, filled) = open.unwrap_or_default();
     let mut rewriter = Rewriter {
         tbox,
         snapshot,
@@ -160,6 +160,7 @@ pub(crate) fn rewrite_query(
         named: HashSet::new(),
         searches: search || !open.is_empty(),
         open,
+        filled,
         report: QlReport::default(),
     };
     let needed = match needed {
@@ -208,6 +209,8 @@ struct Rewriter<'a> {
     searches: bool,
     /// What values from outside can make a search's, or no search's ([`opened`]).
     open: HashSet<TriplePattern>,
+    /// The variables that get such a value.
+    filled: HashSet<Variable>,
     report: QlReport,
 }
 
@@ -1302,9 +1305,11 @@ impl Rewriter<'_> {
                             }
                             (triple, None) => triple,
                         },
-                        // An option no search takes stays a statement's, beside whatever search.
+                        // An option no search takes stays a statement's, beside whatever search: as
+                        // written in a basic graph pattern without a call under its name.
                         NamedNodePattern::NamedNode(p)
                             if !(free[*n] || own[*n] || search::names_call(p.as_str()))
+                                && parts[*n] == [0]
                                 && !self.open.contains(&patterns[*n]) =>
                         {
                             let (triple, bound) = stored(triple, made);
@@ -1406,19 +1411,20 @@ impl Rewriter<'_> {
     /// What keeps the searches of `patterns` apart where a branch makes terms one (`merged`): evaluation
     /// gives an option to the call with its subject, once the values are in. So where the searches name
     /// one subject only, or have no option, any name will do. Else:
-    /// - where one of their triples is `open`, each subject keeps its name (the variables returned), since a
-    ///   value may make it one with whatever stands there. So does what a `bds:search` finds where a constant
-    ///   would stand for it, which would make the search a statement;
+    /// - where one of their subjects, or a term made one with another, gets a value from outside, or a
+    ///   predicate does, each subject keeps its name (the variables returned), since the value may make it one
+    ///   with whatever stands there. So does what a `bds:search` finds where a constant would stand for it, or
+    ///   such a value, which would make the search a statement;
     /// - else two calls that come under one name are written in basic graph patterns of their own,
     ///   as a search reads only the one it stands in (each triple's returned, 0 the branch's; a list's that
-    ///   several calls read are those of all).
+    ///   several calls read are those of all), and an option without a call apart from them.
     fn apart(
         &self,
         patterns: &[TriplePattern],
         names: &Names<'_>,
         merged: &[(u32, QTerm)],
     ) -> (HashSet<u32>, Vec<Vec<usize>>) {
-        let (_, own) = names.places;
+        let (free, _) = names.places;
         let at = |term: &TermPattern| {
             let term: TermPattern = match term {
                 TermPattern::BlankNode(b) => internal::blank_variable(b).into(),
@@ -1431,7 +1437,12 @@ impl Rewriter<'_> {
             let to = at(term).and_then(|v| merged.iter().find(|(m, _)| *m == v));
             to.map_or_else(|| term.clone(), |(_, to)| self.term(*to, names))
         };
-        let open = patterns.iter().any(|t| self.open.contains(t));
+        let filled = |term: &TermPattern| {
+            matches!(term, TermPattern::Variable(v)
+                if self.filled.contains(v))
+        };
+        let mut open = (merged.iter())
+            .any(|(v, to)| filled(&names.term(*v)) || filled(&self.term(*to, names)));
         // Each triple of the searches: its place, its subject, a list's as the first item, what the
         // branch would write for that, and whether the triple is a call.
         let mut found = Vec::new();
@@ -1442,12 +1453,18 @@ impl Rewriter<'_> {
                 NamedNodePattern::Variable(_) if held => false,
                 _ => continue,
             };
-            let first = |t: &&TriplePattern| {
-                t.subject == triple.subject
+            // As evaluation reads a list: on blank nodes only.
+            let first = |(t, free): &(&TriplePattern, &bool)| {
+                !**free
+                    && t.subject == triple.subject
+                    && matches!(t.subject, TermPattern::BlankNode(_))
                     && matches!(&t.predicate, NamedNodePattern::NamedNode(p) if *p == rdf::FIRST)
             };
-            let subject = (patterns.iter().find(first)).map_or(&triple.subject, |t| &t.object);
-            if open || own[n] {
+            let listed = patterns.iter().zip(free).find(first);
+            let subject = listed.map_or(&triple.subject, |(t, _)| &t.object);
+            if !free[n] {
+                let variable = matches!(triple.predicate, NamedNodePattern::Variable(_));
+                open |= variable || filled(subject);
                 found.push((n, subject, written(subject), call));
             }
         }
@@ -1458,7 +1475,7 @@ impl Rewriter<'_> {
             let literal = matches!(&patterns[*n].predicate, NamedNodePattern::NamedNode(p)
                 if search::finds_literal(p.as_str()));
             if open && option && beside.iter().any(|t| t.1 != *subject)
-                || literal && !matches!(to, TermPattern::Variable(_))
+                || literal && (!matches!(to, TermPattern::Variable(_)) || filled(to))
             {
                 kept.extend([*subject, &patterns[*n].subject].into_iter().filter_map(at));
             } else if !open && option {
@@ -1468,12 +1485,13 @@ impl Rewriter<'_> {
                         calls.push(call);
                     }
                 }
-                parts[*n] = vec![calls.iter().position(|call| call == subject).unwrap_or(0)];
+                let part = calls.iter().position(|call| call == subject);
+                parts[*n] = vec![part.unwrap_or(calls.len())];
             }
         }
         // A call's lists stand with it, with each call that reads them.
         let cells: Vec<usize> = (0..patterns.len())
-            .filter(|n| own[*n] && plain(&patterns[*n]))
+            .filter(|n| !free[*n] && plain(&patterns[*n]))
             .collect();
         cells.iter().for_each(|cell| parts[*cell].clear());
         for (n, ..) in found.iter().filter(|t| t.3) {

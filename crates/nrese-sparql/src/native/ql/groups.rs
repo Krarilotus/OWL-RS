@@ -26,7 +26,7 @@ pub(crate) fn gathered(
     let (_, outside, blanks) = holds(pattern);
     (blanks > 1).then_some(())?;
     let open = outside.then(|| opened(pattern));
-    let open = &open.unwrap_or_default();
+    let (open, _) = &open.unwrap_or_default();
     let labels: HashSet<Variable> = (shared_blanks(pattern, open).0.iter())
         .map(internal::blank_variable)
         .collect();
@@ -384,9 +384,10 @@ pub(super) fn holds(pattern: &GraphPattern) -> (bool, bool, usize) {
 /// for variables after the rewriting: those of a search's vocabulary and of lists, in a basic graph
 /// pattern where one of them names such a variable. An `EXISTS` that evaluation joins gets none.
 ///
-/// Known by its text, a triple is open wherever the query writes it.
-pub(super) fn opened(pattern: &GraphPattern) -> HashSet<TriplePattern> {
-    let mut open = HashSet::new();
+/// Known by its text, a triple is open wherever the query writes it. Beside them the variables that get
+/// such a value where a pattern names a search.
+pub(super) fn opened(pattern: &GraphPattern) -> (HashSet<TriplePattern>, HashSet<Variable>) {
+    let (mut open, mut filled) = (HashSet::new(), HashSet::new());
     let mut stack = vec![(Node::Pattern(pattern), HashSet::new(), Vec::new())];
     while let Some((node, mut given, around)) = stack.pop() {
         match node {
@@ -401,8 +402,11 @@ pub(super) fn opened(pattern: &GraphPattern) -> HashSet<TriplePattern> {
                 };
                 let theirs: Vec<_> = patterns.iter().filter(|t| search(t) || cell(t)).collect();
                 let named = |t: &&TriplePattern| touched(t).iter().any(|v| given.contains(v));
-                if patterns.iter().any(search) && theirs.iter().any(named) {
-                    open.extend(theirs.into_iter().cloned());
+                if patterns.iter().any(search) {
+                    if theirs.iter().any(named) {
+                        open.extend(theirs.into_iter().cloned());
+                    }
+                    filled.extend(given);
                 }
             }
             Node::Pattern(GraphPattern::Lateral { left, right }) => {
@@ -427,7 +431,7 @@ pub(super) fn opened(pattern: &GraphPattern) -> HashSet<TriplePattern> {
             }
         }
     }
-    open
+    (open, filled)
 }
 
 /// What the searches of a pattern take of it ([`super::search::taken`]).

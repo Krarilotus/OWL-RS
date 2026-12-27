@@ -151,16 +151,19 @@ another pattern uses matches stored terms only. In every other pattern what the 
 binds is known. An option no search takes, a stored score say, is an ordinary triple in a pattern
 without a search, and read as a stored statement beside one, whatever a branch makes one with its
 subject. Where a branch makes a search's variable one with another term, that term is written into the
-search's triples too, and the variable gets its value after them.
+search's triples too, and the variable gets its value after them, unless a name decides which triples are one
+search.
 
 **Which triples are one search** is what the query's text says, with the values put in: a call and the options
 written on its subject. A branch that makes two nodes one must not change that. Where the searches of a pattern
-have one subject, or no option, another name changes nothing. Else, where the pattern's search is known, two
-calls that come under one name are written in basic graph patterns of their own, since a search reads only the
-one it stands in. Where nothing is concluded from it, a value may still make a subject any node, so each
-subject keeps its name, and a `sameTerm` beside the pattern holds it to the other term. So does what a
-`bds:search` finds where a constant would stand for it, which would make the search a statement. A name that
-is kept stands for the other term in all that the branch writes, unless that is a constant or kept too.
+have one subject, or no option, another name changes nothing. Else two calls that come under one name are
+written in basic graph patterns of their own, since a search reads only the one it stands in, and so is an option
+on a node without a call, which is read as a stored statement there. Whether the words are written or come from
+outside makes no difference to that. But where a value from outside may give one of the searches' subjects, a
+term that the branch makes one with another, or a predicate, it may make a subject any node: then each subject
+keeps its name, and a `sameTerm` beside the pattern holds it to the other term. So does what a `bds:search` finds
+where a constant or such a value would stand for it, which would make the search a statement. A name that is kept
+stands for the other term in all that the branch writes, unless that is a constant or kept too.
 
 **Tree witnesses** (Kikot et al.), per basic graph pattern: a connected set `tᵢ` of the
 pattern's existential variables (blank nodes, and variables nothing outside the pattern
