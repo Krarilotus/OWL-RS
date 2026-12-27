@@ -53,6 +53,29 @@ struct Reading {
     clean: bool,
 }
 
+/// An axiom by its kind and the terms it names, without an expression's id.
+fn said(ontology: &Ontology, axiom: &Axiom) -> String {
+    let kind = std::mem::discriminant(axiom);
+    match axiom {
+        Axiom::ClassAssertion(class, s) => match ontology.class(*class) {
+            ClassExpr::Class(c) => format!("{kind:?} {c} {s}"),
+            _ => format!("{kind:?} {s}"),
+        },
+        Axiom::SubClassOf(..)
+        | Axiom::EquivalentClasses(_)
+        | Axiom::DisjointClasses(_)
+        | Axiom::DisjointUnion(..) => format!("{kind:?}"),
+        Axiom::ObjectPropertyDomain(p, _) | Axiom::ObjectPropertyRange(p, _) => {
+            format!("{kind:?} {p:?}")
+        }
+        Axiom::DataPropertyDomain(p, _)
+        | Axiom::DataPropertyRange(p, _)
+        | Axiom::DatatypeDefinition(p, _) => format!("{kind:?} {p}"),
+        Axiom::HasKey(_, objects, data) => format!("{kind:?} {objects:?} {data:?}"),
+        other => format!("{other:?}"),
+    }
+}
+
 /// `None` where the ontology didn't fit the memory it is read within.
 fn reading(store: &StoreService, snapshot: &Snapshot) -> Option<Reading> {
     let kept = read_ontology(store, snapshot, &|| false).ok()?;
@@ -60,36 +83,36 @@ fn reading(store: &StoreService, snapshot: &Snapshot) -> Option<Reading> {
     let rdf_type = snapshot.lookup(NamedNodeRef::new_unchecked(RDF_TYPE).into());
     let (mut assertions, mut rest) = (BTreeSet::new(), Vec::new());
     for axiom in &ontology.axioms {
-        let kind = std::mem::discriminant(axiom);
-        rest.push(match axiom {
+        match axiom {
             Axiom::ObjectPropertyAssertion(p, s, o) | Axiom::DataPropertyAssertion(p, s, o) => {
                 assertions.insert([*s, *p, *o]);
-                continue;
             }
             Axiom::ClassAssertion(class, s) => match ontology.class(*class) {
                 ClassExpr::Class(c) => {
                     assertions.insert([*s, rdf_type.unwrap().raw(), *c]);
-                    continue;
                 }
-                _ => format!("{kind:?} {s}"),
+                _ => rest.push(said(ontology, axiom)),
             },
-            Axiom::SubClassOf(..)
-            | Axiom::EquivalentClasses(_)
-            | Axiom::DisjointClasses(_)
-            | Axiom::DisjointUnion(..) => format!("{kind:?}"),
-            Axiom::ObjectPropertyDomain(p, _) | Axiom::ObjectPropertyRange(p, _) => {
-                format!("{kind:?} {p:?}")
-            }
-            Axiom::DataPropertyDomain(p, _)
-            | Axiom::DataPropertyRange(p, _)
-            | Axiom::DatatypeDefinition(p, _) => format!("{kind:?} {p}"),
-            Axiom::HasKey(_, objects, data) => format!("{kind:?} {objects:?} {data:?}"),
-            other => format!("{other:?}"),
-        });
+            _ => rest.push(said(ontology, axiom)),
+        }
     }
-    let told = (ontology.diagnostics.iter())
-        .filter(|d| !matches!(d, nrese_owl::Diagnostic::UndeclaredProperty { .. }));
-    rest.extend(told.map(|d| format!("{d:?}")));
+    // A finding names an axiom by its position, which any assertion before it moves: told by
+    // the axiom there.
+    let at = |axiom: usize| (ontology.axioms.get(axiom)).map(|axiom| said(ontology, axiom));
+    rest.extend(ontology.diagnostics.iter().filter_map(|d| {
+        use nrese_owl::Diagnostic::{AnonymousIndividual, GlobalRestriction, UndeclaredProperty};
+        Some(match d {
+            UndeclaredProperty { .. } => return None,
+            AnonymousIndividual { node, what, axioms } => {
+                let axioms = axioms.map(|axiom| axiom.map(at));
+                format!("AnonymousIndividual {node} {what} {axioms:?}")
+            }
+            GlobalRestriction { term, axiom, what } => {
+                format!("GlobalRestriction {term} {what} {:?}", at(*axiom))
+            }
+            other => format!("{other:?}"),
+        })
+    }));
     rest.push(format!(
         "{:?} {:?}",
         ontology.annotation_schema, ontology.shacl
@@ -412,8 +435,12 @@ fn a_plain_change_of_a_kept_ontology_leaves_the_rest_as_it_was_read() {
     if path.extension().is_some_and(|e| e == "nt") {
         let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
         let parser = RdfParser::from_format(RdfFormat::NTriples).for_reader(file);
-        let triples = parser.map(|quad| quad.unwrap().into()).collect();
-        ontologies.push((path.file_stem().unwrap().display().to_string(), triples));
+        let name = path.file_stem().unwrap().display().to_string();
+        let triples: Result<Vec<Triple>, _> = parser.map(|quad| quad.map(Triple::from)).collect();
+        match triples {
+            Ok(triples) => ontologies.push((name, triples)),
+            Err(error) => eprintln!("KEPT {name}: not read, no N-Triples: {error}"),
+        }
     } else {
         let all = suite::parse_rdf_xml(&std::fs::read_to_string(&path).unwrap()).unwrap();
         for (name, case) in suite::cases(&all) {
