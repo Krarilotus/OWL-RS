@@ -416,7 +416,8 @@ pub(crate) fn explain(
     ctx.trace = Some(RefCell::default());
     let solutions = ctx.eval_root(&pattern, options.pin.as_ref())?;
     ctx.check()?;
-    let steps = ctx.trace.take().unwrap_or_default().into_inner();
+    let mut steps = ctx.trace.take().unwrap_or_default().into_inner();
+    (steps.iter_mut()).for_each(|step| search::unmark(&mut step.detail));
     // CONSTRUCT and DESCRIBE count triples, without retaining a constructed graph.
     let rows = match form {
         Form::Select | Form::Ask => solutions.table.len(),
@@ -468,6 +469,7 @@ pub(crate) fn plan(
                 estimated_rows: None,
             }),
     );
+    (steps.iter_mut()).for_each(|step| search::unmark(&mut step.detail));
     Ok((rewrites, steps, ql))
 }
 
@@ -1593,6 +1595,21 @@ fn bound_variables(pattern: &GraphPattern, out: &mut Vec<Variable>) {
             out.push(v.clone());
         }
     });
+}
+
+/// No rows, with a column for each of `vars` but `private`.
+fn none_over(vars: impl IntoIterator<Item = Variable>, private: &[Variable]) -> Solutions {
+    let mut out: Vec<Variable> = Vec::new();
+    for v in vars {
+        if !out.contains(&v) && !private.contains(&v) {
+            out.push(v);
+        }
+    }
+    Solutions {
+        table: IdTable::new(out.len()),
+        vars: out,
+        ordered: false,
+    }
 }
 
 /// `pattern` under its `conditions`: one filter over their balanced conjunction (ADR-0012).
@@ -2986,7 +3003,7 @@ impl<'a> Context<'a> {
                 }
                 // The most selective input first, the others from its rows (`sideways`);
                 // a path from the values the inputs before it bind to one of its ends.
-                self.join_inputs(inputs)
+                self.join_inputs(inputs, &mut Vec::new())
             }
             GraphPattern::LeftJoin {
                 left,
@@ -3004,6 +3021,19 @@ impl<'a> Context<'a> {
                     None => self.eval(right)?,
                 };
                 self.left_join(left, right, expression.as_ref())
+            }
+            // Names that the rewriting holds together beside a search go into its pattern ([`search::hold`]).
+            GraphPattern::Filter { expr, inner } if self.as_written && search::holds(expr) => {
+                let (mut held, rest) = search::held_apart(expr);
+                let mut solutions = match &**inner {
+                    GraphPattern::Bgp { patterns } => self.bgp(patterns, &[], &mut held)?,
+                    GraphPattern::Join { inputs } => self.join_inputs(inputs, &mut held)?,
+                    other => self.eval(other)?,
+                };
+                for conjunct in held.into_iter().map(|(c, _)| c).chain(rest) {
+                    solutions = self.filter(solutions, conjunct)?;
+                }
+                Ok(solutions)
             }
             GraphPattern::Filter { expr, inner } => match &**inner {
                 GraphPattern::Bgp { patterns } => {

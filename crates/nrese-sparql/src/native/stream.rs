@@ -328,18 +328,7 @@ impl Context<'_> {
 
     /// No rows, with the columns of `patterns`' variables.
     pub(super) fn empty_of(&self, patterns: &[TriplePattern]) -> Solutions {
-        let mut vars = Vec::new();
-        for triple in patterns {
-            for v in triple_variables(triple) {
-                if !vars.contains(&v) {
-                    vars.push(v);
-                }
-            }
-        }
-        Solutions {
-            table: IdTable::new(vars.len()),
-            vars,
-            ordered: false,
-        }
+        let vars = patterns.iter().flat_map(triple_variables);
+        super::none_over(vars, &[])
     }
 }
