@@ -41,7 +41,8 @@ use nrese_sparql_syntax::algebra::{Expression, Function, GraphPattern};
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern};
 use nrese_sparql_syntax::visit::Node;
 
-use super::expression_variables;
+use super::{expression_variables, stopped};
+use crate::CancellationToken;
 
 /// Whether [`push_filters`] can change a pattern with this node in it: only a filter or an
 /// OPTIONAL's condition moves; every other node is rebuilt as it was.
@@ -62,14 +63,21 @@ pub(super) fn changes_at(node: &GraphPattern) -> bool {
 pub(super) type Charge<'c> = &'c dyn Fn(usize) -> bool;
 
 /// `pattern` with its filters pushed down, in every sub-pattern; their copies charged to
-/// `charge`.
-pub(super) fn push_filters(pattern: GraphPattern, charge: Charge<'_>) -> GraphPattern {
-    let boxed = |pattern: Box<GraphPattern>| Box::new(push_filters(*pattern, charge));
+/// `charge`. Asks `stop`, the request's, at each conjunct.
+pub(super) fn push_filters(
+    pattern: GraphPattern,
+    charge: Charge<'_>,
+    stop: Option<&CancellationToken>,
+) -> GraphPattern {
+    let boxed = |pattern: Box<GraphPattern>| Box::new(push_filters(*pattern, charge, stop));
     match pattern {
         GraphPattern::Filter { expr, inner } => {
-            let mut pattern = push_filters(*inner, charge);
+            let mut pattern = push_filters(*inner, charge, stop);
             let mut kept = Vec::new();
             for conjunct in conjuncts(expr) {
+                if stopped(stop) {
+                    break;
+                }
                 if !movable(&conjunct) {
                     kept.push(conjunct);
                     continue;
@@ -98,9 +106,12 @@ pub(super) fn push_filters(pattern: GraphPattern, charge: Charge<'_>) -> GraphPa
             expression,
         } => {
             let left = boxed(left);
-            let mut right = push_filters(*right, charge);
+            let mut right = push_filters(*right, charge, stop);
             let mut kept = Vec::new();
             for conjunct in expression.map(conjuncts).unwrap_or_default() {
+                if stopped(stop) {
+                    break;
+                }
                 let variables = expression_variables(&conjunct);
                 if movable(&conjunct) && covers(&right, &variables) {
                     right = place(conjunct, &variables, right, charge);
@@ -117,13 +128,13 @@ pub(super) fn push_filters(pattern: GraphPattern, charge: Charge<'_>) -> GraphPa
         GraphPattern::Join { inputs } => GraphPattern::Join {
             inputs: inputs
                 .into_iter()
-                .map(|p| push_filters(p, charge))
+                .map(|p| push_filters(p, charge, stop))
                 .collect(),
         },
         GraphPattern::Union { inputs } => GraphPattern::Union {
             inputs: inputs
                 .into_iter()
-                .map(|p| push_filters(p, charge))
+                .map(|p| push_filters(p, charge, stop))
                 .collect(),
         },
         GraphPattern::Minus { left, right } => GraphPattern::Minus {
@@ -448,6 +459,17 @@ fn covers(pattern: &GraphPattern, variables: &[Variable]) -> bool {
 /// The most variables that are looked through one by one: hashing so few costs more.
 const LOOKED_THROUGH: usize = 32;
 
+/// Those of `names` that `others` has too, in their order.
+pub(super) fn among(mut names: Vec<Variable>, others: &[Variable]) -> Vec<Variable> {
+    if names.len() <= LOOKED_THROUGH {
+        names.retain(|v| others.contains(v));
+    } else {
+        let others: HashSet<&Variable> = others.iter().collect();
+        names.retain(|v| others.contains(v));
+    }
+    names
+}
+
 /// The variables bound in every solution of `pattern`.
 pub(crate) fn certain(pattern: &GraphPattern) -> Vec<Variable> {
     let (mut out, mut seen) = (Vec::<Variable>::new(), HashSet::new());
@@ -461,7 +483,8 @@ pub(crate) fn certain(pattern: &GraphPattern) -> Vec<Variable> {
         if seen.is_empty() {
             seen.extend(out.iter().cloned());
         }
-        if seen.insert(variable.clone()) {
+        if !seen.contains(variable) {
+            seen.insert(variable.clone());
             out.push(variable.clone());
         }
     };
@@ -493,16 +516,8 @@ pub(crate) fn certain(pattern: &GraphPattern) -> Vec<Variable> {
         // What every input binds.
         GraphPattern::Union { inputs } => {
             if let Some((first, rest)) = inputs.split_first() {
-                let mut all = certain(first);
-                for bound in rest.iter().map(certain) {
-                    if all.len() <= LOOKED_THROUGH {
-                        all.retain(|v| bound.contains(v));
-                    } else {
-                        let bound: HashSet<Variable> = bound.into_iter().collect();
-                        all.retain(|v| bound.contains(v));
-                    }
-                }
-                return all;
+                let rest = rest.iter().map(certain);
+                return rest.fold(certain(first), |all, bound| among(all, &bound));
             }
         }
         GraphPattern::Graph { name, inner } => {
@@ -521,20 +536,10 @@ pub(crate) fn certain(pattern: &GraphPattern) -> Vec<Variable> {
                 }
             }
         }
-        GraphPattern::Project { inner, variables } => {
-            certain(inner)
-                .iter()
-                .filter(|v| variables.contains(v))
-                .for_each(&mut add);
-        }
-        GraphPattern::Group {
+        GraphPattern::Project { inner, variables }
+        | GraphPattern::Group {
             inner, variables, ..
-        } => {
-            certain(inner)
-                .iter()
-                .filter(|v| variables.contains(v))
-                .for_each(&mut add);
-        }
+        } => return among(certain(inner), variables),
         // The left side's rows, some extended or removed. `BIND` may fail and leave its
         // variable unbound.
         GraphPattern::LeftJoin { left: inner, .. }
@@ -557,7 +562,7 @@ mod tests {
 
     /// Pushed down with room for every copy.
     fn push_filters(pattern: GraphPattern) -> GraphPattern {
-        super::push_filters(pattern, &|_| true)
+        super::push_filters(pattern, &|_| true, None)
     }
 
     /// The WHERE clause of `SELECT * WHERE { … }` after pushdown, as SPARQL.
@@ -666,7 +671,7 @@ mod tests {
             asked.set(asked.get() + bytes);
             false
         };
-        assert_eq!(super::push_filters(pattern.clone(), &refuse), pattern);
+        assert_eq!(super::push_filters(pattern.clone(), &refuse, None), pattern);
         assert!(asked.get() > 0);
     }
 
@@ -681,7 +686,7 @@ mod tests {
                 charged.set(charged.get() + bytes);
                 true
             };
-            super::push_filters(group_of(group), &charge);
+            super::push_filters(group_of(group), &charge, None);
             charged.get()
         };
         let one = charged("?a :p ?b . ?b :q+ ?c FILTER(?b != :x)");
@@ -887,6 +892,12 @@ mod tests {
             assert_eq!(certain(twice), named(0, n));
             let either = format!("{{ {} }} UNION {{ {} }}", chain(0, n), chain(1, n + 1));
             assert_eq!(certain(either), named(1, n));
+            let names: String = (1..=n).rev().map(|i| format!("?v{i} ")).collect();
+            for more in ["", "GROUP BY "] {
+                let by = if more.is_empty() { "" } else { &names };
+                let some = format!("{{ SELECT {names} {{ {} }} {more}{by} }}", chain(0, n));
+                assert_eq!(certain(some), named(1, n));
+            }
         }
     }
 }

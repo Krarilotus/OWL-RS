@@ -1004,7 +1004,7 @@ fn optimised<'q>(
         ("join-groups", &crate::plan::rewrite),
         ("eager-aggregation", &eager),
         ("filter-pushdown", &|pattern| {
-            pushdown::push_filters(pattern.clone(), &charge)
+            pushdown::push_filters(pattern.clone(), &charge, ctx.cancellation.as_ref())
         }),
     ];
     // Whether a pattern with this node in it is one the pass can change, in the passes' order.
@@ -2135,6 +2135,15 @@ impl<'a> Context<'a> {
                 micros: start.elapsed().as_micros() as u64,
                 cache: None,
             });
+        }
+    }
+
+    /// Fails a stopped request's planning at the step that asks ([`stopped`]).
+    #[cfg_attr(test, track_caller)]
+    fn go_on(&self) -> NativeResult<()> {
+        match stopped(self.cancellation.as_ref()) {
+            true => Err(QueryEvaluationError::Cancelled.into()),
+            false => Ok(()),
         }
     }
 
@@ -3694,9 +3703,7 @@ impl<'a> Context<'a> {
                 None => {
                     let mut vars = Vec::new();
                     for triple in triples {
-                        if stopped(self.cancellation.as_ref()) {
-                            return Err(QueryEvaluationError::Cancelled.into());
-                        }
+                        self.go_on()?;
                         for v in triple_variables(triple) {
                             if !vars.contains(&v) {
                                 vars.push(v);
@@ -3754,6 +3761,7 @@ impl<'a> Context<'a> {
             };
             let mut found: Vec<ranges::Hint> = Vec::new();
             for s in &scans {
+                self.go_on()?;
                 let Slot::Var(object) = &s.slots[2] else {
                     continue;
                 };
@@ -3875,8 +3883,9 @@ impl<'a> Context<'a> {
             .zip(&counts)
             .zip(&ranged)
             .map(|((scan, &count), ranged)| {
+                self.go_on()?;
                 if ranged.is_some() || self.as_written {
-                    return count;
+                    return Ok(count);
                 }
                 let vars = scan.vars();
                 let factor: f64 = filters
@@ -3884,13 +3893,13 @@ impl<'a> Context<'a> {
                     .filter(|(_, read)| !read.is_empty() && read.iter().all(|v| vars.contains(v)))
                     .map(|(conjunct, _)| pushdown::selectivity(conjunct))
                     .product();
-                if count == 0 {
+                Ok(if count == 0 {
                     0
                 } else {
                     ((count as f64 * factor).ceil() as u64).max(1)
-                }
+                })
             })
-            .collect();
+            .collect::<NativeResult<_>>()?;
         let links = triple_joins::planned(filters);
         // What planning reads for the overlap counts is kept for the steps that read the same
         // data ([`reads`]). None under a LIMIT, whose morsels may probe where a whole pattern
@@ -3980,12 +3989,8 @@ impl<'a> Context<'a> {
         };
         let in_order: Vec<bool> = match limit {
             Some(_) => (0..order.len())
-                .map(|at| {
-                    let goes_on = !stopped(self.cancellation.as_ref());
-                    goes_on.then(|| at > 0 && in_order(at))
-                })
-                .collect::<Option<_>>()
-                .ok_or(QueryEvaluationError::Cancelled)?,
+                .map(|at| self.go_on().map(|()| at > 0 && in_order(at)))
+                .collect::<NativeResult<_>>()?,
             None => Vec::new(),
         };
         let head = limit
@@ -4092,9 +4097,7 @@ impl<'a> Context<'a> {
             // than that one gave rows, however many rows the joins before it made of them.
             let first_rows = result.table.len();
             for (step, &next) in order.iter().enumerate().skip(from) {
-                if stopped(self.cancellation.as_ref()) {
-                    return Err(QueryEvaluationError::Cancelled.into());
-                }
+                self.go_on()?;
                 let start = Instant::now();
                 let shared: Vec<Variable> = scans[next]
                     .vars()
@@ -4400,9 +4403,7 @@ impl<'a> Context<'a> {
                 None => {
                     let mut vars = result.vars.clone();
                     for triple in triples {
-                        if stopped(self.cancellation.as_ref()) {
-                            return Err(QueryEvaluationError::Cancelled.into());
-                        }
+                        self.go_on()?;
                         for v in triple_variables(triple) {
                             if !vars.contains(&v) {
                                 vars.push(v);
@@ -4446,9 +4447,7 @@ impl<'a> Context<'a> {
             .collect();
         let mut left: Vec<usize> = (0..scans.len()).collect();
         while !left.is_empty() {
-            if stopped(self.cancellation.as_ref()) {
-                return Err(QueryEvaluationError::Cancelled.into());
-            }
+            self.go_on()?;
             let connected = |i: &usize| {
                 scans[*i].vars().iter().any(|v| result.column(v).is_some())
                     || triple_joins::link(filters, &result, &scans[*i], &self.snapshot).is_some()
@@ -5211,9 +5210,7 @@ impl<'a> Context<'a> {
         }
         let mut vars: Vec<Variable> = Vec::new();
         for scan in scans {
-            if stopped(self.cancellation.as_ref()) {
-                return None;
-            }
+            self.go_on().ok()?;
             for v in scan.vars() {
                 if !vars.contains(&v) {
                     vars.push(v);
@@ -5223,9 +5220,7 @@ impl<'a> Context<'a> {
         let patterns: Option<Vec<[wcoj::Pos; 3]>> = scans
             .iter()
             .map(|scan| {
-                if stopped(self.cancellation.as_ref()) {
-                    return None;
-                }
+                self.go_on().ok()?;
                 // Default-graph patterns only: the graph is constant.
                 Some([0, 1, 2].map(|c| match &scan.slots[c] {
                     Slot::Const(id) => wcoj::Pos::Const(id.raw()),
