@@ -20,8 +20,9 @@ const PREFIXES: &str = "PREFIX : <http://e/> PREFIX mine: <http://e/mine/> ";
 /// `owl2-rl` a key on a property not declared an object property. The `own` graphs `mine:` hold
 /// ten names, labels and links, or one of each a graph. `hidden` statements of each kind the
 /// status asks for stand in ten graphs `theirs:`, before the reader's own in every index: names,
-/// links, links by `:q`, which the reader's graphs never use, and cardinalities. Those graphs
-/// and terms are there with none hidden too, so that stores differ in the hidden statements.
+/// links, links by `:q`, which the reader's graphs never use, cardinalities and imports. Those
+/// graphs and terms are there with none hidden too, so that stores differ in the hidden
+/// statements.
 fn store(ruleset: Ruleset, own: usize, hidden: usize) -> StoreService {
     use std::fmt::Write;
     let store = StoreService::new(StoreConfig {
@@ -37,7 +38,7 @@ fn store(ruleset: Ruleset, own: usize, hidden: usize) -> StoreService {
     for g in 0..10 {
         writeln!(
             data,
-            "theirs:g{g} {{ :t :names :name , :p , :q , owl:maxCardinality . }}"
+            "theirs:g{g} {{ :t :names :name , :p , :q , owl:maxCardinality , owl:imports . }}"
         )
         .unwrap();
     }
@@ -45,7 +46,7 @@ fn store(ruleset: Ruleset, own: usize, hidden: usize) -> StoreService {
         writeln!(
             data,
             "theirs:g{} {{ :h{i} :name \"hidden {i}\" ; :p :i{i} ; :q :i{i} ; \
-             owl:maxCardinality \"2\"^^xsd:nonNegativeInteger . }}",
+             owl:maxCardinality \"2\"^^xsd:nonNegativeInteger ; owl:imports :i{i} . }}",
             i % 10
         )
         .unwrap();
@@ -161,12 +162,12 @@ const UNUSED: &str = "SELECT ?x ?y { ?x :unused ?y }";
 /// Spec (the module's): the index work of a status is bounded by the graphs its reader may read
 /// and the graphs stored, whatever the others hold. The bound, by hand, for `own` graphs beside
 /// ten others: at most four of a query's questions meet statements of the other graphs only (its
-/// literals, the cardinalities or the term, in the rewriting's report and in the answer's
-/// status), each a scan of at most `4 * own + 20` statements and a seek in each of the
+/// literals, the cardinalities or the term, and the imports in the rewriting's report and in the
+/// answer's status), each a scan of at most `4 * own + 20` statements and a seek in each of the
 /// reader's `own + 1` graphs; the graphs' names are listed at most five times: twice by the
 /// evaluation, once each by the rewriting, its report and the status. That is nine runs a graph
-/// at most. A property with no literal, and a term no statement uses, ask nothing of any
-/// graph. A search compares at most 40 keys here, two halvings of some 500,000. The first answer
+/// at most. A property with no literal, and a term no statement uses, ask of the imports alone.
+/// A search compares at most 40 keys here, two halvings of some 500,000. The first answer
 /// of a store builds the reader's view, so the second is counted. The largest `hidden` is past
 /// the bound, so that a scan of what the others hold would be too.
 #[cfg(debug_assertions)]
@@ -229,6 +230,115 @@ fn a_status_reads_within_its_readers_many_graphs_under_owl2_ql() {
 #[test]
 fn a_status_reads_within_its_readers_many_graphs_under_owl2_rl() {
     reads_within_its_readers_graphs(Ruleset::Owl2Rl, 1_000, &[0, 40_000]);
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, the status names an import no loaded ontology
+/// answers): a reader of some graphs is told the import a reader of every graph would be, were
+/// theirs the only graphs, whichever of their graphs states it, by prefix and by list: with
+/// more imports than are read before their graphs are sought in, and beside more in graphs they
+/// can't read. The first of theirs is loaded, so it isn't the one.
+#[test]
+fn a_reader_is_told_the_first_unread_import_of_their_graphs() {
+    for (own, hidden) in [(3, 0), (3, 100), (40, 0), (40, 300)] {
+        let data = |hidden: usize| {
+            use std::fmt::Write;
+            let mut data =
+                "@prefix : <http://e/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .\n"
+                    .to_owned();
+            for i in 0..hidden {
+                writeln!(
+                    data,
+                    "<http://e/theirs/g{i}> {{ :h{i} owl:imports :a{i} . }}"
+                )
+                .unwrap();
+            }
+            for i in (0..own).rev() {
+                writeln!(data, "<http://e/mine/g{i}> {{ :x{i} owl:imports :o{i} . }}").unwrap();
+            }
+            data + "<http://e/mine/g1> { :o0 a owl:Ontology . } :C a owl:Class ."
+        };
+        let told_import = |data: &str, scope: &ReadScope| -> Vec<String> {
+            let store = StoreService::new(StoreConfig {
+                ql_rewriting: QlRewritingMode::On,
+                ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
+            })
+            .unwrap();
+            crate::support::load_past_the_pipeline(&store, data);
+            store.rematerialise(Ruleset::Owl2Rl).unwrap();
+            store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+            let (_, _, reasons) = answer(&store, UNUSED, scope);
+            (reasons.into_iter().filter(|r| r.contains("owl:imports"))).collect()
+        };
+        let expected = told_import(&data(0), &ReadScope::All);
+        assert_eq!(expected.len(), 1, "setup: {expected:?}");
+        let by_list = GraphAccess {
+            patterns: GraphPatterns {
+                graphs: (0..own).map(|i| format!("http://e/mine/g{i}")).collect(),
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
+            inferred: true,
+            inferred_by_support: true,
+            ..GraphAccess::default()
+        };
+        let [(_, by_prefix), _] = readers(1);
+        for scope in [by_prefix, ReadScope::Graphs(Arc::new(by_list))] {
+            let found = told_import(&data(hidden), &scope);
+            // The ids that order the imports follow the load, which the hidden ones change.
+            let named = |r: &String| r.contains("<http://e/o") && !r.contains("<http://e/o0>");
+            assert!(
+                found.len() == 1 && named(&found[0]),
+                "{own}, {hidden}: {found:?}"
+            );
+            if hidden == 0 {
+                assert_eq!(found, expected, "{own} graphs");
+            }
+        }
+    }
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, a restricted reader is told `not-certified` under
+/// `owl2-dl`): the index work of a status there beside an ill-typed literal, which no read is
+/// told `complete` of, is bounded by the reader's graphs, whether graphs they can't read state
+/// it once or 1,000 times: at most 16 statements and four for each of the reader's two graphs, a
+/// listing of the two stored and a seek in each of theirs.
+#[cfg(debug_assertions)]
+#[test]
+fn a_status_under_owl2_dl_is_bounded_beside_a_hidden_ill_typed_literal() {
+    use nrese_reasoner::{ReasonerConfig, ReasoningMode};
+    let work = [1, 1_000].map(|hidden| {
+        let mut data =
+            "@prefix : <http://e/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+                        <http://e/mine/g> { :x :p :y . } :C a :D .\n<http://e/theirs/g> {"
+                .to_owned();
+        for i in 0..hidden {
+            data += &format!(" :h{i} :age \"x\"^^xsd:integer .");
+        }
+        let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+        crate::support::load_past_the_pipeline(&store, &(data + " }"));
+        let program = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl).materialised_program();
+        store.rematerialise(program.clone().unwrap()).unwrap();
+        store.use_reasoning_rules(program);
+        store.use_dl(true, false);
+        readers(1).map(|(reader, scope)| {
+            let first = answer(&store, LINKS, &scope);
+            assert_eq!(
+                first,
+                (1, "not-certified".to_owned(), Vec::new()),
+                "{reader}"
+            );
+            store.clear_query_cache();
+            let before = index_work();
+            answer(&store, LINKS, &scope);
+            let after = index_work();
+            std::array::from_fn::<_, 3, _>(|i| after[i] - before[i])
+        })
+    });
+    let bounded = |reader: usize| {
+        let ([keys, runs, compared], few) = (work[1][reader], work[0][reader]);
+        keys <= few[0] + 30 && runs <= few[1] + 20 && compared <= few[2] + 300
+    };
+    assert!(bounded(0) && bounded(1), "by prefix and by list: {work:?}");
 }
 
 const UNTOLD: &str = "the rules may equate two literals as one value";

@@ -27,6 +27,7 @@ mod explanation_tests;
 #[cfg(target_os = "linux")]
 mod full_volume_tests;
 mod graph_alias_input_tests;
+mod header_properties_tests;
 mod hidden_union_writes;
 mod ill_typed_literal_status_tests;
 mod image_backup_tests;
