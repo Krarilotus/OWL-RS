@@ -315,14 +315,20 @@ impl Context<'_> {
     /// As written for a search the query may hold, not because the request asks for it, the basic
     /// graph patterns the join starts with, up to one with a relation computed from geometries,
     /// are joined in one go: their searches first, each with the options and lists of its own
-    /// pattern, then all their other triples ([`Self::searched`]).
-    pub(super) fn join_inputs(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
+    /// pattern, then all their other triples ([`Self::searched`]). Of `filters`, those applied on the
+    /// way are taken out.
+    pub(super) fn join_inputs(
+        &self,
+        inputs: &[GraphPattern],
+        filters: &mut Vec<(&Expression, Vec<Variable>)>,
+    ) -> NativeResult<Solutions> {
         let for_search = self.as_written && !self.asked_as_written;
         let run: Vec<_> = (inputs.iter())
             .map_while(|p| triples(p).filter(|_| for_search))
             .take_while(|triples| !triples.iter().any(|t| self.is_spatial(t)))
             .collect();
-        let together = (run.len() > 1).then(|| super::search::split_each(&run));
+        let one = run.len() == 1 && !filters.is_empty();
+        let together = (one || run.len() > 1).then(|| super::search::split_each(&run));
         let values = |p: &GraphPattern| matches!(p, GraphPattern::Values { .. });
         let candidates = || {
             inputs
@@ -353,7 +359,7 @@ impl Context<'_> {
             Some(parts) => {
                 let rows = match parts.0.is_empty() {
                     true => self.bgp_from(self.unit()?, &parts.1, &mut Vec::new())?,
-                    false => self.searched(parts, None, &mut Vec::new())?,
+                    false => self.searched(parts, None, filters)?,
                 };
                 (rows, (run.len()..inputs.len()).collect())
             }

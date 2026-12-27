@@ -155,18 +155,25 @@ search's triples too, and the variable gets its value after them, unless a name 
 search.
 
 **Which triples are one search** is what the query's text says, with the values put in: a call and the options
-written on its subject. A branch that makes two nodes one must not change that. Where the searches of a pattern
-have one subject, or no option, another name changes nothing. Else what is written on each subject stands in a
-basic graph pattern of its own, since a search reads only the one it stands in; an option on a node without a call
-is read as a stored statement there. That holds under two names too: canonical answers may give two constants one
-name after the rewriting. A score with a blank node is no search's anywhere, but a stored statement. Whether the
-words are written or come from outside makes no difference to that, nor does a value for one subject alone. But
-where values from outside may make two of the subjects one, two variables or a variable and a constant, the text
-says only then whose option it is: each subject keeps its name, and a `sameTerm` beside the pattern holds it to
-the other term. So does what a `bds:search` finds where a constant or such a value would stand for it, which
-would make the search a statement. A name that is kept stands for the other term in all that the branch writes,
-unless that is a constant or kept too. A list's nodes are the search's alone: no other term stands for them, and
-nothing is held to them.
+written on its subject. A branch that makes two nodes one must not change that, and the values may not be known
+yet. So the triples of the searches keep the names they are written with, all in one pattern, and evaluation
+decides, as it does without the rewriting. What the branch makes one is held together beside the pattern by
+`sameTerm`. Once evaluation has read the searches, it writes one name for two that are held so, or the constant,
+in all they look up (`native/search.rs`), so nothing is compared pair by pair. All other triples get the branch's
+one name here. A list's node that a search reads isn't bound, so its comparison counts only where it is.
+
+Three names are the branch's in a search's triples too:
+- **One subject.** Where the searches of a pattern name one subject only, another name changes nothing, and a
+  constant there spares a look at every match. A blank node, which may be a list, and a literal that is found keep
+  their names even so.
+- **An output.** A search may leave it empty, and then it is bound by the rest of the pattern.
+- **A value from outside an `EXISTS`.** The `EXISTS` is evaluated once and joined, so the text with the value in it is
+  never seen. A variable that every solution outside binds stands for its value, as a constant does: where a branch
+  makes it one with another such variable or a constant, the search's triples get that one name. A variable that a
+  solution may leave unbound isn't known to stand for a value, so it keeps its own; the row that it would give is
+  missing.
+
+A score with a blank node is no search's anywhere, but a stored statement.
 
 **Tree witnesses** (Kikot et al.), per basic graph pattern: a connected set `tᵢ` of the
 pattern's existential variables (blank nodes, and variables nothing outside the pattern
