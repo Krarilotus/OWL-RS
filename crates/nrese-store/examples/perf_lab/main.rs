@@ -352,6 +352,28 @@ mod freed_tests {
         assert_eq!(freed, Some(4096));
     }
 
+    /// Spec: the tests of one process share the two switches, and some call `run`. A run without
+    /// the options leaves a count that is on, or a measurement beside it would read nothing.
+    #[test]
+    fn a_run_leaves_a_count_that_is_on() {
+        use std::sync::atomic::Ordering;
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("nrese-switches-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        std::fs::write(dir.join("q.rq"), "SELECT (7 AS ?n) {}").expect("written");
+        let raw = vec!["--queries".to_owned(), dir.display().to_string()];
+        let args = super::parse_args(raw).expect("arguments");
+        let switches = [&super::COUNT_ALLOCATIONS, &super::COUNT_LIVE];
+        let before = switches.map(|switch| switch.swap(true, Ordering::SeqCst));
+        let ended = super::run(&args, &mut super::Report::default()).map_err(|e| e.to_string());
+        let on = switches.map(|switch| switch.load(Ordering::SeqCst));
+        for (switch, was) in switches.into_iter().zip(before) {
+            switch.store(was, Ordering::SeqCst);
+        }
+        std::fs::remove_dir_all(&dir).expect("removed");
+        assert_eq!((ended, on), (Ok(()), [true, true]));
+    }
+
     /// `--count-allocations` alone counts calls and bytes, as base's perf lab does: the live
     /// count (and so its peaks) stays where it was, however much is held. (Holding `ONE`: no
     /// `bytes_freed_by` switches live counting on meanwhile.)
@@ -1560,8 +1582,9 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
     if args.settings {
         return Ok(());
     }
-    COUNT_ALLOCATIONS.store(args.count_allocations, Ordering::Relaxed);
-    COUNT_LIVE.store(args.count_live, Ordering::Relaxed);
+    // Both begin off. Switched on only: a run in one test must not end a count in another.
+    COUNT_ALLOCATIONS.fetch_or(args.count_allocations, Ordering::Relaxed);
+    COUNT_LIVE.fetch_or(args.count_live, Ordering::Relaxed);
     if let Some(kernel) = &args.kernel {
         report
             .sections

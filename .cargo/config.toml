@@ -19,6 +19,15 @@ target-dir = "target"
 # by their code alone. A pipeline that exports its own value wins (force = false).
 # 1767225600 is 2026-01-01T00:00:00Z.
 SOURCE_DATE_EPOCH = { value = "1767225600", force = false }
+# The C code of our dependencies is compiled as C17, on Linux only (by the target's name). GCC 15
+# reads C as C23 where nothing is said, and the C library's headers then turn `strtol` into a name
+# of its 2.38: a program built on such a host doesn't start where the library is older, as in the
+# benchmarks' image (2.36). mimalloc names no C version, and gets the default of the compilers
+# before GCC 15. ring asks for C11 itself, which this replaces: flags from the environment come
+# last. A value that is set already wins (force = false). GCC 8 or later: an earlier one doesn't
+# know gnu17, and a flag from the environment isn't tried first.
+CFLAGS_x86_64_unknown_linux_gnu = { value = "-std=gnu17", force = false }
+CFLAGS_aarch64_unknown_linux_gnu = { value = "-std=gnu17", force = false }
 
 [profile.dev]
 # File and line in backtraces, no variable information: the debugger isn't how this

@@ -33,7 +33,9 @@ pub async fn run(
             .allows(&pipeline.store().config().shapes_graph)
     });
     let ticket = MutationTicket::checking(access.rights.clone());
+    let repository = state.repository_id().to_owned();
     let answer = super::effect::run(
+        state.repository_id(),
         ticket.clone(),
         timeout,
         timeout_message,
@@ -42,7 +44,7 @@ pub async fn run(
         move |ticket, _| {
             pipeline
                 .apply(command, &requester, ticket)
-                .map_err(|error| map_error(&policy, error, timeout_message))
+                .map_err(|error| map_error(&policy, &repository, error, timeout_message))
         },
     )
     .await;
@@ -89,13 +91,18 @@ const OLDER_FILE: &str = "If an earlier version exported this document, load it,
 /// The HTTP status of a failed mutation, including conflicts with the repository's state.
 /// The store classifies its errors ([`StoreError::is_request_error`]); the transport only
 /// maps the classes, so every mutation kind reports a storage failure the same way.
-fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str) -> ApiError {
+fn map_error(
+    policy: &PolicyConfig,
+    repository: &str,
+    error: MutationError,
+    timeout_message: &str,
+) -> ApiError {
     match error {
         MutationError::Store { kind, source } => {
             if source.is_unsettled() {
-                crate::access::unsettled(&source.to_string())
+                crate::access::unsettled(Some(repository), &source.to_string())
             } else if source.is_server_memory_limit() {
-                ApiError::unavailable(format!(
+                ApiError::out_of_memory(format!(
                     "{source} (budgets.total_query_memory, NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES)"
                 ))
             } else if source.is_memory_limit() {
@@ -153,7 +160,7 @@ mod tests {
     use crate::policy::PolicyConfig;
 
     fn status(error: MutationError) -> StatusCode {
-        map_error(&PolicyConfig::default(), error, "timeout")
+        map_error(&PolicyConfig::default(), "nrese", error, "timeout")
             .into_response()
             .status()
     }
@@ -260,6 +267,7 @@ mod tests {
         let response = |source| {
             map_error(
                 &PolicyConfig::default(),
+                "nrese",
                 MutationError::Store { kind, source },
                 "timeout",
             )
@@ -312,6 +320,7 @@ mod tests {
             ));
             map_error(
                 &PolicyConfig::default(),
+                "nrese",
                 MutationError::Store {
                     kind: MutationKind::Update,
                     source,

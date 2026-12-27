@@ -345,12 +345,13 @@ pub(crate) fn plan_status(
     store: &StoreService,
     read: Revision<'_>,
     prepared: &PreparedQuery,
+    mode: DlAnswers,
     cancellation: &CancellationToken,
 ) -> StoreResult<crate::Claim> {
     let analysis = analyse(prepared.query());
     let decided = decided(store, read.snapshot(), prepared, cancellation)?;
     let status = match decided.as_ref() {
-        Ok(at) => plan_status_built(store, prepared, &analysis, at, cancellation)?,
+        Ok(at) => plan_status_built(store, (prepared, &analysis, mode), at, cancellation)?,
         Err(why) => fallback(store, prepared, why),
     };
     Ok(composed(
@@ -1214,6 +1215,7 @@ fn spelling_reason(
     let canonical = canonical && classes.as_ref().is_some_and(|classes| !classes.is_empty());
     let stored = classes.as_ref().map(|_| snapshot.stored());
     let stored = stored.as_ref().unwrap_or(snapshot);
+    let mut spelled = None;
     for comparison @ (what, by) in compared {
         for p in by {
             // Canonical reads can rename assertions in named graphs. Their evidence
@@ -1230,7 +1232,14 @@ fn spelling_reason(
             };
             let representative =
                 predicate.map(|p| classes.as_ref().map_or(p, |c| c.representative(p)));
-            match stored_spelling_evidence(stored, reads.model, predicate, representative) {
+            let spelled = spelled.get_or_insert_with(|| {
+                let access = reads.access.as_deref();
+                of_the_version(snapshot, access, |kept| &kept.spelled, |_| Arc::default())
+            });
+            let question = (reads.model, predicate, representative);
+            match spelled.or_ask(question, || {
+                stored_spelling_evidence(stored, reads.model, predicate, representative)
+            }) {
                 Some(false) => {}
                 Some(true) => return Some(format!("the query compares {what}: {COMPARED}")),
                 None => return Some(unchecked(comparison)),
@@ -1238,6 +1247,39 @@ fn spelling_reason(
         }
     }
     None
+}
+
+/// What [`stored_spelling_evidence`] reads of a version: the model, the predicate, and the
+/// representative its class is read by.
+type SpellingQuestion = (ReadModel, Option<TermId>, Option<TermId>);
+
+/// The answers of [`stored_spelling_evidence`] over one version, for the first questions that had
+/// one: each has a place, written once, so reading takes no lock. Any further one is asked anew.
+#[derive(Debug, Default)]
+pub(crate) struct Spelled([std::sync::OnceLock<(SpellingQuestion, bool)>; 32]);
+
+impl Spelled {
+    /// The answer kept for `question`, or what `ask` says, kept if there is a place. `None`, a
+    /// question that could not be checked, is never kept.
+    fn or_ask(
+        &self,
+        question: SpellingQuestion,
+        ask: impl FnOnce() -> Option<bool>,
+    ) -> Option<bool> {
+        let known = |place: &&std::sync::OnceLock<(SpellingQuestion, bool)>| {
+            place.get().is_none_or(|(of, _)| *of == question)
+        };
+        let place = self.0.iter().find(known);
+        if let Some((_, answer)) = place.and_then(|place| place.get()) {
+            return Some(*answer);
+        }
+        let answer = ask()?;
+        if let Some(place) = place {
+            // Another read may have taken the place meanwhile: then this answer isn't kept.
+            let _ = place.set((question, answer));
+        }
+        Some(answer)
+    }
 }
 
 fn stored_spelling_evidence(
@@ -1522,10 +1564,11 @@ pub(crate) const UNCHECKED: &str = "the data are not yet checked for an ill-type
 /// Whether `id` is an ill-typed literal (RDF 1.1 Concepts §3.3): a datatype of the OWL 2
 /// datatype map, a lexical form outside its lexical space, as the map's owner decides it
 /// (`nrese_xsd::owl::Value::parse`, which the RL datatype rules and the DL reader read too);
-/// or an `rdf:JSON` literal outside its lexical space (`nrese_dl::datatypes::json_lexical_space`).
+/// or one of XML Schema's others, such as `xsd:date` (`is_ill_typed_outside_map`); or an
+/// `rdf:JSON` literal outside its lexical space (`nrese_dl::datatypes::json_lexical_space`).
 /// An inline literal is a canonical form of its datatype, so only the dictionary's are read.
 pub(crate) fn is_ill_typed(id: TermId, decode: &dyn Fn(TermId) -> Option<Term>) -> bool {
-    use nrese_xsd::owl::{Datatype, LiteralError, Value};
+    use nrese_xsd::owl::{Datatype, LiteralError, Value, is_ill_typed_outside_map};
     if !id.kind().is_dictionary_literal() {
         return false;
     }
@@ -1541,6 +1584,7 @@ pub(crate) fn is_ill_typed(id: TermId, decode: &dyn Fn(TermId) -> Option<Term>) 
         None => {
             iri == "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON"
                 && !nrese_dl::datatypes::json_lexical_space(literal.value())
+                || is_ill_typed_outside_map(iri, literal.value())
         }
     }
 }
@@ -1925,8 +1969,7 @@ pub(crate) fn negation_rule(
 
 fn plan_status_built(
     store: &StoreService,
-    prepared: &PreparedQuery,
-    analysis: &Analysis,
+    (prepared, analysis, mode): (&PreparedQuery, &Analysis, DlAnswers),
     (snapshot, view): &(Snapshot, Arc<View>),
     cancellation: &CancellationToken,
 ) -> StoreResult<Status> {
@@ -1987,7 +2030,8 @@ fn plan_status_built(
         status.path("closed-predicates");
         return Ok(status);
     }
-    if view.unavailable.is_some() {
+    if view.unavailable.is_some() && !proves_candidates((prepared, analysis, mode), view, snapshot)
+    {
         return Ok(status);
     }
     status.add(
@@ -2117,6 +2161,24 @@ pub(crate) enum Read {
     Lower(Snapshot),
 }
 
+/// Whether a read goes on past a U1 that bounds no answer, to its candidates: its only gaps data
+/// values it invents or can't read ([`View::invents_only`]); in the default mode; a monotone read, no CONSTRUCT;
+/// and U1 has facts beyond L on what it reads that an answer can name. The plan and the run ask
+/// it alike. Each candidate returned is proved, so the read stays sound; its status keeps U1's
+/// reason (added before every path), never `complete`.
+fn proves_candidates(
+    (prepared, analysis, mode): (&PreparedQuery, &Analysis, DlAnswers),
+    view: &View,
+    snapshot: &Snapshot,
+) -> bool {
+    view.invents_only()
+        && mode == DlAnswers::CertainWhereComplete
+        && analysis.not_monotone.is_none()
+        && !matches!(prepared.query(), Query::Construct { .. })
+        && !no_gap(analysis, view, snapshot)
+        && !no_named_gap(analysis, view, snapshot)
+}
+
 fn decide_answers(
     store: &StoreService,
     prepared: &PreparedQuery,
@@ -2190,7 +2252,8 @@ fn decide_answers(
         #[cfg(not(debug_assertions))]
         return Ok(status.stream(lower_view(view)));
     }
-    if view.unavailable.is_some() {
+    if view.unavailable.is_some() && !proves_candidates((prepared, analysis, mode), view, snapshot)
+    {
         return Ok(status.stream(lower_view(view)));
     }
     if mode == DlAnswers::Sound {
@@ -2425,7 +2488,8 @@ fn decide_answers(
         }
         (lower, _) => (lower, Counts::default(), None),
     };
-    if counts.upper == Some(counts.lower) {
+    // A U1 that bounds no answer ([`proves_candidates`]) claims no equality of bounds.
+    if counts.upper == Some(counts.lower) && view.unavailable.is_none() {
         status.path("bounds-equal");
     }
     if counts.unresolved > 0 {

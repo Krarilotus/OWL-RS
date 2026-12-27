@@ -203,6 +203,52 @@ fn service_answers_equal_the_same_data_read_locally() {
     }
 }
 
+/// Spec: SPARQL 1.1 Federated Query §2: the endpoint evaluates the block, so its rows are the
+/// ones the endpoint's data gives. Here the block's two triples share no variable, only a path
+/// links them (`a/:partOf*`, then a pattern on the path's end).
+#[test]
+fn a_service_block_with_a_pattern_after_a_path_gives_its_rows() {
+    let quad = |s: &str, p: NamedNode, o: Term| Quad::new(ex(s), p, o, GraphName::DefaultGraph);
+    let a = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let label = |l: &str| Term::from(Literal::new_simple_literal(l));
+    let options = QueryOptions {
+        services: Some(Services(Arc::new(Endpoint {
+            engine: engine(&[
+                quad("rex", a.clone(), ex("Dog").into()),
+                quad("tom", a, ex("Cat").into()),
+                quad("Dog", ex("partOf"), ex("Mammal").into()),
+                quad("Cat", ex("partOf"), ex("Mammal").into()),
+                quad("Dog", ex("label"), label("dog")),
+                quad("Cat", ex("label"), label("cat")),
+                quad("Mammal", ex("label"), label("mammal")),
+            ]),
+            queries: Mutex::default(),
+            fail: false,
+        }))),
+        ..QueryOptions::default()
+    };
+    let local = engine(&[
+        quad("rex", ex("owner"), ex("ann").into()),
+        quad("tom", ex("owner"), ex("bob").into()),
+    ]);
+    let expected = Ok(vec![
+        format!("<{EX}rex> \"dog\""),
+        format!("<{EX}rex> \"mammal\""),
+        format!("<{EX}tom> \"cat\""),
+        format!("<{EX}tom> \"mammal\""),
+    ]);
+    for beside in [String::new(), format!("?x <{EX}owner> ?o .")] {
+        let answers = ["", "SILENT"].map(|silent| {
+            let query = format!(
+                "SELECT ?x ?l WHERE {{ {beside} SERVICE {silent} <{REMOTE}> \
+                 {{ ?x a/<{EX}partOf>* ?c . ?c <{EX}label> ?l }} }}"
+            );
+            rows(&local, &query, &options)
+        });
+        assert_eq!(answers, [expected.clone(), expected.clone()], "{beside}");
+    }
+}
+
 #[test]
 fn silent_services_fail_into_one_empty_solution() {
     let (local, remote) = data();
@@ -1067,6 +1113,39 @@ fn a_named_endpoint_beside_no_rows_is_asked_once_for_one_row() {
                     wrong.push(format!(
                         "{query}: {answer:?}, asked for {calls:?}, not {asks:?}"
                     ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An `EXISTS` that no row is left to be tested by asks an endpoint for none, whose call would be
+/// made for each row. An `EXISTS` inside it is tested by the rows of the pattern around it, so its
+/// call is made as for any row (SPARQL 1.1 Federated Query §2.3: once, and a failure fails the
+/// query unless SILENT).
+#[test]
+fn an_exists_that_tests_no_row_makes_the_calls_of_the_one_inside_it_alone() {
+    let (local, endpoints) = items_and_endpoints();
+    let mut wrong = Vec::new();
+    for (name, silent) in [
+        ("down", ""),
+        ("up", ""),
+        ("down", "SILENT "),
+        ("up", "SILENT "),
+    ] {
+        for not in ["", "NOT "] {
+            let call = format!("SERVICE {silent}<http://{name}.example/> {{ ?a :type ?c }}");
+            let inside = format!("?z :in :list FILTER EXISTS {{ {call} }}");
+            for (inner, made) in [(call, 0), (inside, 1)] {
+                let query = format!("SELECT * {{ ?x :none ?y FILTER {not}EXISTS {{ {inner} }} }}");
+                let (answer, calls) = asked(&local, &endpoints, &query);
+                let right = match (name, silent, made) {
+                    ("down", "", 1) => answer.as_ref().is_err_and(|e| e.contains("down")),
+                    _ => none(&answer),
+                };
+                if !right || calls.len() != made {
+                    wrong.push(format!("{query}: {answer:?}, asked for {calls:?}"));
                 }
             }
         }

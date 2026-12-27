@@ -152,9 +152,11 @@ pub fn read_manifest(dir: &Path) -> StoreResult<ImageManifest> {
 
 /// Restores the backup in `backup` and the WAL segments in `logs` after it (an archive,
 /// `wal-archive/` of a store with `wal_archive`, and the store's live `wal/` where it is
-/// still there) into `data_dir`, which must be empty apart from `LOCK` and an empty `wal/`,
-/// up to revision `until` and the commits made up to `until_micros` (microseconds since
-/// 1970; else as far as the log goes). Returns the manifest, the revision restored, and
+/// still there) into `data_dir`, which must be empty apart from `LOCK`, `store.role` and an
+/// empty `wal/`, up to revision `until` and the commits made up to `until_micros` (microseconds
+/// since 1970; else as far as the log goes). The image alone, without `logs` or a point to stop at,
+/// needs only a `data_dir` that holds no store, as [`restore_image`] does: what else is there
+/// stays. Returns the manifest, the revision restored, and
 /// why recovery stopped with the time of the last commit kept. The replay's merges are not
 /// limited ([`restore_until_within`] limits them).
 pub fn restore_until(
@@ -212,32 +214,22 @@ pub fn restore_until_within(
     place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
     let lock = StoreLock::acquire(data_dir)?;
     check_unfinished_restore(data_dir)?;
+    // A store that is there first: its files aren't a removed store's.
+    check_holds_no_store(data_dir)?;
     check_target(data_dir)?;
     let wal = data_dir.join("wal");
-    for entry in fs::read_dir(data_dir).map_err(|e| io(e, data_dir))? {
-        let entry = entry.map_err(|e| io(e, data_dir))?;
-        if entry.file_name() == "LOCK" || entry.file_name() == ROLE_FILE {
-            continue;
-        }
-        if entry.file_name() != "wal"
-            || !entry.file_type().map_err(|e| io(e, &wal))?.is_dir()
-            || fs::read_dir(&wal)
-                .map_err(|e| io(e, &wal))?
-                .next()
-                .is_some()
-        {
-            return Err(StoreError::Configuration(format!(
-                "{} must be empty for a point-in-time restore",
-                data_dir.display()
-            )));
-        }
+    // The image alone is one file, there whole or not at all: other files may stay, and an
+    // interrupted restore needs no mark.
+    let point_in_time = !logs.is_empty() || until.is_some() || until_micros.is_some();
+    if point_in_time {
+        check_empty(data_dir, &wal)?;
+        let pending = format!(
+            "image_revision={}\nuntil={until:?}\nuntil_micros={until_micros:?}\n",
+            manifest.revision
+        );
+        place_bytes(data_dir, RESTORE_PENDING, pending.as_bytes())?;
     }
     forget_role(data_dir)?;
-    let pending = format!(
-        "image_revision={}\nuntil={until:?}\nuntil_micros={until_micros:?}\n",
-        manifest.revision
-    );
-    place_bytes(data_dir, RESTORE_PENDING, pending.as_bytes())?;
     place::copy(&image, &data_dir.join(name)).map_err(|e| io(e, &image))?;
     place::create_dir_all(&wal).map_err(|e| io(e, &wal))?;
     // Those that can hold a revision after the image go along.
@@ -259,10 +251,33 @@ pub fn restore_until_within(
         },
         compaction_memory,
     )?;
-    let marker = data_dir.join(RESTORE_PENDING);
-    fs::remove_file(&marker).map_err(|e| io(e, &marker))?;
-    place::sync_dir(data_dir).map_err(|e| io(e, data_dir))?;
+    if point_in_time {
+        let marker = data_dir.join(RESTORE_PENDING);
+        fs::remove_file(&marker).map_err(|e| io(e, &marker))?;
+        place::sync_dir(data_dir).map_err(|e| io(e, data_dir))?;
+    }
     Ok((manifest, revision, report))
+}
+
+/// Refuses a target of a point-in-time restore that holds more than `LOCK`, a role and an empty
+/// `wal`.
+fn check_empty(data_dir: &Path, wal: &Path) -> StoreResult<()> {
+    for entry in fs::read_dir(data_dir).map_err(|e| io(e, data_dir))? {
+        let entry = entry.map_err(|e| io(e, data_dir))?;
+        if entry.file_name() == "LOCK" || entry.file_name() == ROLE_FILE {
+            continue;
+        }
+        if entry.file_name() != "wal"
+            || !entry.file_type().map_err(|e| io(e, wal))?.is_dir()
+            || fs::read_dir(wal).map_err(|e| io(e, wal))?.next().is_some()
+        {
+            return Err(StoreError::Configuration(format!(
+                "{} must be empty for a point-in-time restore",
+                data_dir.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Of two copies of one log segment (regular files), the one to replay: one segment name is
@@ -369,23 +384,7 @@ pub fn place_image(
     place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
     let _lock = StoreLock::acquire(data_dir)?;
     check_unfinished_restore(data_dir)?;
-    let holds_store = |dir: &Path| -> bool {
-        fs::read_dir(dir).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.ends_with(".nck")
-                    || (name == "wal"
-                        && fs::read_dir(entry.path()).is_ok_and(|mut wal| wal.next().is_some()))
-            })
-        })
-    };
-    if holds_store(data_dir) {
-        return Err(StoreError::Configuration(format!(
-            "{} holds a store: restore into an empty data directory",
-            data_dir.display()
-        )));
-    }
+    check_holds_no_store(data_dir)?;
     check_target(data_dir)?;
     match role {
         Some(role) => crate::store_role::record(data_dir, role)?,
@@ -396,6 +395,28 @@ pub fn place_image(
     // leave a short image, or one with regions that never landed, under the name.
     place::copy(image, &target).map_err(|e| io(e, image))?;
     Ok(manifest)
+}
+
+/// Refuses a directory that holds a store: a checkpoint, or a `wal` with something in it. What
+/// can't be read is refused with its error, as is a `wal` that is no directory.
+fn check_holds_no_store(data_dir: &Path) -> StoreResult<()> {
+    for entry in fs::read_dir(data_dir).map_err(|e| io(e, data_dir))? {
+        let entry = entry.map_err(|e| io(e, data_dir))?;
+        let (name, path) = (entry.file_name(), entry.path());
+        if name.to_string_lossy().ends_with(".nck")
+            || name == "wal"
+                && fs::read_dir(&path)
+                    .map_err(|e| io(e, &path))?
+                    .next()
+                    .is_some()
+        {
+            return Err(StoreError::Configuration(format!(
+                "{} holds a store: restore into an empty data directory",
+                data_dir.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a restore or an offline load into `data_dir` before anything is made there, while a

@@ -335,7 +335,7 @@ pub(crate) fn map_query_error(policy: &PolicyConfig, error: StoreError) -> ApiEr
 
 /// The 503 of a read refused for the memory all queries share: it may succeed later.
 fn server_memory_in_use(error: StoreError) -> ApiError {
-    ApiError::unavailable(format!(
+    ApiError::out_of_memory(format!(
         "{error} (budgets.total_query_memory, NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES)"
     ))
 }
@@ -387,9 +387,12 @@ pub(crate) fn refused_or(error: StoreError, otherwise: fn(String) -> ApiError) -
 /// request answered here was applied.
 pub(crate) fn memory_stopped(error: &StoreError) -> Option<ApiError> {
     Some(match error.process_memory_stop()? {
-        stop @ StoreError::ProcessMemoryLimit { .. } => ApiError::busy(format!(
-            "{stop}; nothing was applied (budgets.process_memory, NRESE_PROCESS_MEMORY_BYTES)"
-        )),
+        stop @ StoreError::ProcessMemoryLimit { .. } => ApiError::Memory {
+            detail: format!(
+                "{stop}; nothing was applied (budgets.process_memory, NRESE_PROCESS_MEMORY_BYTES)"
+            ),
+            retry: true,
+        },
         stop => ApiError::internal(format!("{stop}; nothing was applied")),
     })
 }

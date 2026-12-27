@@ -110,7 +110,11 @@ class Job(unittest.TestCase):
                 self.assertTrue(line.startswith(f"{side}\trow\t2\t1\t5\t0"), line)
             self.assertEqual([place for *_, place in started], [work / side for side in night.SIDES for _ in range(2)])
             for argv, env, _ in started:
-                self.assertEqual(set(env), {"RAYON_NUM_THREADS", "VALGRIND_LIB"})
+                self.assertEqual(set(env), {"RAYON_NUM_THREADS", "VALGRIND_LIB", "GLIBC_TUNABLES"})
+                # As in a landing's count (job.sh): a block that the library copies by the byte counts ten times as much.
+                self.assertEqual(env["GLIBC_TUNABLES"], report.COPIES)
+                # And a table tells by its START that another setting was there.
+                self.assertIn(report.COPIES, night.START)
                 self.assertEqual([], [x for x in (*argv, *env.values()) if Path(x).is_absolute() or scratch in str(x)])
             self.assertEqual(started[0][:2], started[2][:2])
             self.assertEqual(started[1][:2], started[3][:2])
@@ -245,16 +249,15 @@ class Report(unittest.TestCase):
         self.assertEqual([name for name in ("star", "other", "after") if "above" in rows[name]], ["star", "after"])
 
     def test_a_row_that_is_never_comparable_is_held_against_such_a_night(self):
-        # The head rightly infers more than the release, every night: its best is all that shows a rise. A landing row's best may have
-        # started otherwise, another short row's not.
+        # The head rightly infers more than the release, every night: its best is all that shows a rise.
         self.rows["other"] = {"case": "c", "crates": ["nrese-store"], "landing": "rebuild", "bound": 0.005, "sizes": [100, 200]}
         self.asked.pop("other")
-        self.said_by, self.start = {("before", name, calls): "rows 6" for name, calls in (("other", 100), ("other", 200), ("after", 200))}, ""
-        self.assertEqual([self.report()[name]["says"] for name in ("other", "after")], ["not comparable"] * 2)
-        best, self.start, self.calls["after", "other"] = self.kept("best"), "same", 1100
-        rows = self.report(best=[best])
-        self.assertEqual((rows["other"]["says"], rows["other"].get("rose"), "above" in rows["after"]), ("not comparable", True, False))
-        self.assertAlmostEqual(rows["other"]["above"], 0.1)
+        self.said_by = {("before", "other", calls): "rows 6" for calls in (100, 200)}
+        self.assertEqual(self.report()["other"]["says"], "not comparable")
+        best, self.calls["after", "other"] = self.kept("best"), 1100
+        row = self.report(best=[best])["other"]
+        self.assertEqual((row["says"], row.get("rose")), ("not comparable", True))
+        self.assertAlmostEqual(row["above"], 0.1)
         self.assertEqual(self.said["rows"][0]["row"], "other")
         # The head answers otherwise than that night.
         self.said_by |= {("after", "other", calls): "rows 8" for calls in (100, 200)}
@@ -292,19 +295,26 @@ class Report(unittest.TestCase):
         self.texts.clear()
         self.assertFalse(any("above" in row for row in self.report(best=best).values()), "nobody knows the texts")
 
-    def test_a_table_from_before_the_same_start_is_no_best_for_the_shortest_rows(self):
-        # Its short rows, and one of different queries, moved with the length of the job's name.
-        self.calls |= {(side, name): 30_000 for side in night.SIDES for name in ("other", "after")}
-        self.rows["after"] = {**self.rows["after"], "subject": "u1"}
+    def test_a_table_whose_processes_started_otherwise_is_no_best_and_the_first_one_after_it_says_so(self):
+        # What a process sees at its start, and how it copies large blocks, moves any row, and not alike on both sides: a long one and a
+        # landing row too.
+        self.rows["landing"] = {"case": "c", "crates": ["nrese-store"], "landing": "rebuild", "bound": 0.005, "sizes": [100, 200]}
+        self.calls |= {(side, name): 30_000 for side in night.SIDES for name in ("other", "landing")}
+        changed = "the tool has changed since the earlier tables, so no row has a best to compare with"
         self.start = ""
         self.report()
-        before, self.start = [self.kept("before")], "same"
-        rows = self.report(best=before)
-        self.assertEqual([name for name in ("star", "other", "after") if "above" in rows[name]], ["other"])
-        self.assertIn("; before started its processes otherwise, so it is no best for the short rows", self.said["best"])
-        rows = self.report(best=[self.kept("now")])
-        self.assertTrue(all("above" in rows[name] for name in ("star", "other", "after")))
-        self.assertNotIn("otherwise", self.said["best"])
+        before, self.start = self.kept("before"), "same"
+        self.assertEqual([], [name for name, row in self.report(best=[before]).items() if "above" in row])
+        self.assertIn(changed, night.table(self.said).splitlines()[0])
+        self.assertIn("; before started its processes otherwise", self.said["best"])
+        now = self.kept("now")
+        rows = self.report(best=[before, now])
+        self.assertTrue(all("above" in rows[name] for name in ("star", "other", "after", "landing")))
+        self.assertNotIn(changed, night.table(self.said))
+        self.assertIn("; before started its processes otherwise", self.said["best"])
+        # A job without a count has no start of its own to hold against theirs.
+        self.report(result={"state": "failed"}, best=[now])
+        self.assertNotIn(changed, night.table(self.said))
 
     def test_a_table_that_is_no_basis_is_left_out_and_named(self):
         self.report()
