@@ -696,6 +696,7 @@ mod tests {
     fn a_filter_from_outside_stays_on_top_of_a_group_with_a_vector_search() {
         let search = "SERVICE <urn:nrese:vector:search> { ?v <urn:nrese:vector:near> \"[1]\" }";
         let group = format!("?a :e ?v . {search}");
+        let far = "SERVICE :far { ?a :p ?w }";
         let (filter, other) = ("FILTER(?a = :x)", "?a :p ?b . ?b :q+ ?c");
         let below = format!("{{ ?a :p ?b {filter} }} ?b :q+ ?c");
         for (from, to) in [
@@ -717,6 +718,56 @@ mod tests {
                 "{ SELECT ?a WHERE { { ?a :e ?v FILTER(?a = :x) } SERVICE :far { ?v :p ?w } } }"
                     .into(),
             ),
+            // An endpoint after the search is joined to the rows the filter leaves, also under a
+            // BIND, an OPTIONAL and an ORDER BY; what the search ranks it ranks whole.
+            (
+                format!("{{ SELECT * WHERE {{ {group} {far} }} }} {filter}"),
+                format!("{{ SELECT * WHERE {{ {{ {group} {filter} }} {far} }} }}"),
+            ),
+            (
+                format!(
+                    "GRAPH :g {{ {group} {far} OPTIONAL {{ ?a :r ?d }} BIND(1 AS ?e) }} {filter}"
+                ),
+                format!(
+                    "GRAPH :g {{ {{ {group} {filter} }} {far} OPTIONAL {{ ?a :r ?d }} BIND(1 AS ?e) }}"
+                ),
+            ),
+            (
+                format!("GRAPH :g {{ {group} OPTIONAL {{ {far} }} }} {filter}"),
+                format!("GRAPH :g {{ {{ {group} {filter} }} OPTIONAL {{ {far} }} }}"),
+            ),
+            // Braces that hold the search with a BIND, and the pattern beside them, take it each.
+            (
+                format!("GRAPH :g {{ ?a :p ?b {{ {group} {far} BIND(1 AS ?e) }} }} {filter}"),
+                format!(
+                    "GRAPH :g {{ {{ ?a :p ?b {filter} }}
+                     {{ {{ {group} {filter} }} {far} BIND(1 AS ?e) }} }}"
+                ),
+            ),
+            // Past the OPTIONAL of one before another.
+            (
+                format!("GRAPH :g {{ {group} OPTIONAL {{ {far} }} {far} }} {filter}"),
+                format!("GRAPH :g {{ {{ {{ {group} {filter} }} OPTIONAL {{ {far} }} }} {far} }}"),
+            ),
+            // A second search ranks what the first found, also as the group's OPTIONAL.
+            (
+                format!("GRAPH :g {{ {group} OPTIONAL {{ {search} }} }} {filter}"),
+                format!("GRAPH :g {{ {{ {group} OPTIONAL {{ {search} }} }} {filter} }}"),
+            ),
+            // One before the last search is part of what that ranks.
+            (
+                format!("GRAPH :g {{ {group} {far} {search} {far} }} {filter}"),
+                format!("GRAPH :g {{ {{ {group} {far} {search} {filter} }} {far} }}"),
+            ),
+            // A filter on the endpoint's answer, or on a BIND, stays above it.
+            (
+                format!("GRAPH :g {{ {group} {far} }} FILTER(?w = :x)"),
+                format!("GRAPH :g {{ {{ {group} {far} }} FILTER(?w = :x) }}"),
+            ),
+            (
+                format!("GRAPH :g {{ {group} {far} BIND(1 AS ?e) }} FILTER(?e = 1)"),
+                format!("GRAPH :g {{ {{ {group} {far} BIND(1 AS ?e) }} FILTER(?e = 1) }}"),
+            ),
             // Its own group's filter goes to what binds its variables.
             (
                 format!("{group} {filter}"),
@@ -737,6 +788,7 @@ mod tests {
             format!("{{ SELECT ?a WHERE {{ {group} }} }}"),
             format!("{{ {group} }} UNION {{ ?a :p ?b }}"),
             format!("GRAPH :g {{ {group} }}"),
+            format!("GRAPH :g {{ {group} SERVICE :far {{ ?a :p ?w }} }}"),
         ] {
             let depth = |filters: usize| {
                 let filters = "FILTER(?a != :x) ".repeat(filters);
