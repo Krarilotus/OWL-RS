@@ -99,8 +99,9 @@ fn read_again(
         return Ok((0, true));
     }
     let read = |text: &str| {
-        let text = context.as_bytes().chain(text.as_bytes());
-        read(parser(source)?.for_reader(text), 0)
+        // In one piece: a reader would clear 64 KiB for its window at each statement.
+        let text = [context.as_str(), text].concat();
+        read(parser(source)?.for_slice(text.as_bytes()), 0)
     };
     match read(&text)? {
         (lost, false) if length <= MAX_AGAIN => Ok((lost, false)),
