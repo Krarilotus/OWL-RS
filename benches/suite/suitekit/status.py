@@ -29,6 +29,7 @@ LEGEND = ("`ok` every repetition loaded, every step and query execution ok · `p
 
 
 def verdict(system: dict, workload: dict) -> str | None:
+    """None if the workload runs on the system, else what is missing."""
     have = set(system.get("capabilities", []))
     missing = [c for c in workload.get("needs", []) if c not in have]
     alternatives = workload.get("any", [])

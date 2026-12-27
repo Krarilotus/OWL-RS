@@ -45,6 +45,7 @@ from .datasets import Store
 from .manifest import OPERATIONAL_SETTINGS, Manifest, ManifestError, append_attempts, image_ids
 from .manifest import git as checkout_state
 from .schema import FIELDS, Result, Writer, problems, read
+from .status import verdict
 from .summary import adjudications, summarise
 from .workloads import plans
 
@@ -120,15 +121,6 @@ def bash() -> str:
             if (parent / "usr/bin/bash.exe").exists():
                 return str(parent / "usr/bin/bash.exe")
     sys.exit("no Git Bash found: set NRESE_BASH to its bash.exe")
-
-
-def verdict(system: dict, workload: dict) -> str | None:
-    have = set(system.get("capabilities", []))
-    missing = [c for c in workload.get("needs", []) if c not in have]
-    alternatives = workload.get("any", [])
-    if alternatives and not have & set(alternatives):
-        missing.append(" or ".join(alternatives))
-    return ", ".join(missing) or None
 
 
 def slug(text: str) -> str:

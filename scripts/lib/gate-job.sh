@@ -54,13 +54,6 @@ export PATH="$HOME/.cargo/bin:$PATH"
 # Nothing here may reach a Docker daemon (the shared host's volumes and images belong to others).
 export DOCKER_HOST=unix:///nonexistent/owlrs-gate-has-no-docker.sock
 infra() { echo "gate-job: $*" >&2; exit 3; }
-# A tool's run, its output shown only when it fails.
-quiet() {
-  local log
-  log=$(mktemp)
-  "$@" > "$log" 2>&1 || { tail -20 "$log" >&2; rm -f "$log"; return 1; }
-  rm -f "$log"
-}
 
 # Where this mode's entries live, each mode's under its own lock: push's at the cache's root, quick's
 # under quick/ (above).
@@ -139,9 +132,11 @@ cargo_home=$cache/cargo
 # the host's failure, not the tree's (the development machine's WSL VM, 20 Oct 2026: every build script failed).
 linker=${NRESE_GATE_CC:-cc}
 command -v "$linker" > /dev/null || infra "no C compiler and linker ($linker) on this host: its owner installs one (build-essential)"
+# shellcheck source=suite-python.sh
+. "$tool/scripts/lib/suite-python.sh"
 # ... and one that links: a tiny program, built.
 printf 'int main(void) { return 0; }\n' > "$home/link-probe.c"
-quiet "$linker" "$home/link-probe.c" -o "$home/link-probe" \
+suite_python_quiet "$linker" "$home/link-probe.c" -o "$home/link-probe" \
   || infra "the C compiler here ($linker) doesn't link a program: its owner repairs it (build-essential)"
 rm -f -- "$home/link-probe.c" "$home/link-probe"
 # The tools, made or changed by one job at a time (both modes take this lock).
@@ -155,14 +150,14 @@ if [ -z "$host_rustup" ]; then
   if ! command -v rustup > /dev/null; then
     init=$(mktemp)
     curl -fsSL --max-time 300 https://sh.rustup.rs -o "$init" \
-      && quiet sh "$init" -y --no-modify-path --profile minimal --default-toolchain none \
+      && suite_python_quiet sh "$init" -y --no-modify-path --profile minimal --default-toolchain none \
       || infra "no rustup (the gate's own, under $cache)"
     rm -f -- "$init"
   fi
 fi
 channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
 # Never rustup itself: the host's owners keep it (--no-self-update).
-quiet rustup toolchain install "$channel" --no-self-update --profile minimal --component rustfmt,clippy \
+suite_python_quiet rustup toolchain install "$channel" --no-self-update --profile minimal --component rustfmt,clippy \
   || infra "no toolchain $channel"
 # The gate's pinned tools (scripts/lib/gate-tools.txt); check.sh checks them again.
 pin() { sed -n "s/^$1 //p" "$tool/scripts/lib/gate-tools.txt" | tr -d '\r'; }
@@ -177,7 +172,7 @@ nightly=$(pin miri)
 # Miri, for the push tier's nrese-exec step (scripts/miri.sh, which builds under this worktree:
 # its target directory stays where the next gate runs it).
 if [ "$mode" = push ] && ! cargo "+$nightly" miri --version > /dev/null 2>&1; then
-  quiet rustup toolchain install "$nightly" --no-self-update --profile minimal --component miri \
+  suite_python_quiet rustup toolchain install "$nightly" --no-self-update --profile minimal --component miri \
     || infra "no Miri on $nightly"
 fi
 # A tree whose miri.sh asks for plain `+nightly` (before the pin) gets the pinned one, the main
@@ -203,14 +198,12 @@ deny_want=$(pin cargo-deny)
 deny=$cache/tools/cargo-deny-$deny_want
 if [ ! -x "$deny/bin/cargo-deny" ]; then
   rm -rf -- "$deny" "$deny.part"
-  quiet cargo install --locked --quiet cargo-deny --version "$deny_want" --root "$deny.part" \
+  suite_python_quiet cargo install --locked --quiet cargo-deny --version "$deny_want" --root "$deny.part" \
     && mv -- "$deny.part" "$deny" || infra "no cargo-deny $deny_want"
 fi
 export PATH="$deny/bin:$PATH"
 exec 7>&-
 # The suite contracts' Python packages, in an environment of their own (scripts/lib/suite-python.sh).
-# shellcheck source=suite-python.sh
-. "$tool/scripts/lib/suite-python.sh"
 pybin=$(suite_python "$home" "$tool/benches/suite/requirements.txt" python3) || infra "no Python for the suite"
 export PATH="$pybin:$PATH"
 # The console's Node (scripts/lib/gate-node.sh), first on PATH, where the push changes the console:

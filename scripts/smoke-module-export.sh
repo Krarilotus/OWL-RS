@@ -24,21 +24,8 @@ DATA_GRAPH="https://example.org/export/petitions/2026-09-30"
 INVALID_GRAPH="https://example.org/export/petitions/draft"
 SHAPES_GRAPH="http://rdf4j.org/schema/rdf4j#SHACLShapeGraph"
 
-step=0
-say() { step=$((step + 1)); printf '%2d. %s\n' "$step" "$1"; }
-fail() { printf 'FAILED: %s\n' "$1" >&2; exit 1; }
-
-urlencode() {
-  local text=$1 out="" i c
-  for ((i = 0; i < ${#text}; i++)); do
-    c=${text:i:1}
-    case $c in
-      [a-zA-Z0-9.~_-]) out+=$c ;;
-      *) out+=$(printf '%%%02X' "'$c") ;;
-    esac
-  done
-  printf '%s' "$out"
-}
+# shellcheck source=lib/smoke.sh
+. "$(dirname "$0")/lib/smoke.sh"
 graph_url() { printf '%s/dataset/data?graph=%s' "$SERVER" "$(urlencode "$1")"; }
 
 # request <expected status> <curl arguments…>: the body goes to $WORK/body.
