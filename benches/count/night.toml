@@ -130,6 +130,8 @@ kept-plain = { case = "kept-answers", crates = "query", query = "kept-answers/pl
 filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000 bare=50", calls = 12, compare = "bag", rows = 1, value = "4950", route = ["key count"] }
 ten-patterns = { case = "ten-patterns", crates = "query", query = "ten-patterns/ten", data = "pages rows=100000 partners=1", calls = 30000, compare = "bag", cache = "all hits", rows = 1 }
 filter-ids = { case = "filter-ids", crates = "query", query = "filter-ids/or", data = "kinds rows=100000 keep=100", calls = 20, compare = "bag", rows = 1, value = "1000", route = ["filter"] }
+integers-times = { case = "filter-arithmetic", crates = "query", query = "filter-arithmetic/older", calls = 300, compare = "bag", rows = 1, value = "1882", route = ["filter"] }
+vector-first = { case = "vector-first", crates = "query", query = "vector-first/nearest", data = "vectors items=1000 dim=4 kinds=10", calls = 1000, compare = "bag", rows = 10, route = ["vector search first"] }
 exists-tiny = { case = "exists-tiny", crates = "query", query = "exists-tiny/exists", data = "outer rows=20 values=20 matches=20 foreign=200000", calls = 3000, compare = "bag", rows = 10, route = ["semi join"] }
 exists-ql = { code = true, case = "exists-ql", crates = "query", query = "exists-ql/exists", data = "outer rows=20 values=20 matches=20 foreign=200000", args = ["--reason", "owl2-ql"], calls = 3000, compare = "bag", rows = 15, route = ["semi join"] }
 exists-ql-large = { case = "exists-ql-large", crates = "query", query = "exists-ql-large/not-exists", data = "outer rows=300 values=100 matches=100000 apart=1", args = ["--reason", "owl2-ql"], calls = 100, compare = "bag", rows = 147, route = ["group walk"] }
