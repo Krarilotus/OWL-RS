@@ -29,8 +29,7 @@
 # Its tools: the tree's toolchain (rust-toolchain.toml), the pinned cargo-nextest and Miri
 # nightly (scripts/lib/gate-tools.txt), the suite's Python packages and, for a push that changes
 # the console, the pinned Node (scripts/lib/gate-node.sh). What one gate could change under another
-# lies in the gate's own directory, under its lock: Python's, Node and the stand-in for `cargo
-# +nightly` (shim/). Once per host: the toolchains and nextest, under the tools' lock
+# lies in the gate's own directory, under its lock: Python's and Node. Once per host: the toolchains and nextest, under the tools' lock
 # (tools/lock), which both modes take, nextest one directory per version. No step reaches a
 # Docker daemon.
 #
@@ -179,15 +178,6 @@ nightly=$(pin miri)
 if [ "$mode" = push ] && ! cargo "+$nightly" miri --version > /dev/null 2>&1; then
   quiet rustup toolchain install "$nightly" --no-self-update --profile minimal --component miri \
     || infra "no Miri on $nightly"
-fi
-# A tree whose miri.sh asks for plain `+nightly` (before the pin) gets the pinned one, the main
-# PC's, not whatever nightly is today. Push's only: Miri runs in no other mode.
-if [ "$mode" = push ] && grep -q 'cargo +nightly' scripts/miri.sh 2> /dev/null; then
-  mkdir -p "$home/shim"
-  printf '#!/bin/sh\nif [ "$1" = +nightly ]; then shift; exec %s "+%s" "$@"; fi\nexec %s "$@"\n' \
-    "$(command -v cargo)" "$nightly" "$(command -v cargo)" > "$home/shim/cargo"
-  chmod +x "$home/shim/cargo"
-  export PATH="$home/shim:$PATH"
 fi
 # ... and the one the checks get: cargo looks for `cargo nextest` in $CARGO_HOME/bin before PATH, where a
 # host's own cargo-nextest would stand in for the pinned one. A version command that fails counts as
