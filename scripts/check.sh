@@ -96,8 +96,8 @@
 #                                  nor a push pass for it, and it lands nothing. Beside it, a job of its
 #                                  own runs `nightly-outside` (below): the outside reasoners' check,
 #                                  which needs Docker; its verdict is its own job's.
-#        scripts/check.sh [all]    milestones and CI: everything, both Cargo workspaces,
-#                                  doc tests, cargo-deny, the console.
+#        scripts/check.sh [all]    milestones: everything, both Cargo workspaces, doc tests,
+#                                  cargo-deny, the console. CI runs a part of it (ci.yml).
 #        scripts/check.sh crates FILE...
 #                                  the workspace crates the push tier lints and tests for
 #                                  these changed files, one per line; nothing else runs.
