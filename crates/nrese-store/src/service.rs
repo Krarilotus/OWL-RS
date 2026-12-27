@@ -2923,6 +2923,7 @@ impl StoreService {
                 decided,
                 Some(at.snapshot()),
                 self.canonical_spelling_read(prepared, snapshot),
+                own.as_ref(),
             );
         }
         if !reported {
@@ -3014,6 +3015,7 @@ impl StoreService {
                 "dl",
                 Some(at.snapshot()),
                 self.canonical_spelling_read(prepared, at.snapshot()),
+                self.readable_graphs(prepared, at.snapshot()).as_ref(),
             );
             return Some(status);
         }
@@ -3041,6 +3043,7 @@ impl StoreService {
             "rules",
             Some(at.snapshot()),
             self.canonical_spelling_read(prepared, at.snapshot()),
+            self.readable_graphs(prepared, at.snapshot()).as_ref(),
         );
         Some(status)
     }

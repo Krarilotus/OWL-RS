@@ -200,6 +200,66 @@ impl<'a> ReadableGraphs<'a> {
         let pattern = QuadPattern { graph, ..*pattern };
         (self.snapshot).quads_for_pattern_in(ReadModel::Asserted, &pattern)
     }
+
+    /// The asserted statements of `pattern` in each of these graphs in turn. Most hold none, and
+    /// are asked that first: opening a scan costs several times as much.
+    fn sought(&self, pattern: QuadPattern) -> impl Iterator<Item = EncodedQuad> + '_ {
+        self.each()
+            .filter(move |&g| self.holds(&pattern, g))
+            .flat_map(move |g| self.scan(&pattern, GraphSelector::Exact(g)))
+    }
+
+    /// The asserted statements in these graphs that match `pattern`, its graph left aside, some
+    /// perhaps twice.
+    pub fn stated(&self, pattern: QuadPattern) -> impl Iterator<Item = EncodedQuad> + '_ {
+        let mut every = self.scan(&pattern, GraphSelector::Any);
+        let (mut others, mut sought) = (0, None);
+        std::iter::from_fn(move || {
+            while sought.is_none() {
+                let statement = every.next()?;
+                if self.has(statement.graph) {
+                    return Some(statement);
+                }
+                others += 1;
+                if self.past(others) {
+                    sought = Some(self.sought(pattern));
+                }
+            }
+            sought.as_mut()?.next()
+        })
+    }
+
+    /// The first `wanted` one of the asserted statements in these graphs with `predicate`, by
+    /// object, as a scan over every graph has them.
+    pub fn first(
+        &self,
+        predicate: TermId,
+        mut wanted: impl FnMut(&EncodedQuad) -> bool,
+    ) -> Option<EncodedQuad> {
+        let mut pattern = QuadPattern::all();
+        pattern.predicate = Some(predicate);
+        let mut others = 0;
+        for statement in self.scan(&pattern, GraphSelector::Any) {
+            if self.has(statement.graph) {
+                if wanted(&statement) {
+                    return Some(statement);
+                }
+                continue;
+            }
+            others += 1;
+            if self.past(others) {
+                // Each graph's own first, read no further than the least found before it.
+                let own = self.each().filter(|&g| self.holds(&pattern, g));
+                return own.fold(None, |least: Option<EncodedQuad>, g| {
+                    (self.scan(&pattern, GraphSelector::Exact(g)))
+                        .take_while(|q| least.is_none_or(|least| q.object < least.object))
+                        .find(&mut wanted)
+                        .or(least)
+                });
+            }
+        }
+        None
+    }
 }
 
 /// The default graph merged from `ids` (sorted, each once): nothing, the store's default
