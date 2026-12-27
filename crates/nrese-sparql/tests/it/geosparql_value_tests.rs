@@ -288,12 +288,7 @@ macro_rules! open_faults {
 open_faults! {
     /// Spec (OGC 22-047r1, 10.9.15): the shortest distance between any two points of the shapes.
     a_distance_in_metres_is_the_shortest_between_any_two_points: "distance";
-    /// Spec (OGC 22-047r1, 10.9.24 and 10.9.25): an area's length is its boundary's, all rings.
-    the_length_of_an_area_is_that_of_all_its_rings: "length";
     /// Spec (OGC 22-047r1, 10.9.19, 10.9.38, Annex B): the points of both, or of either, whatever
     /// the shapes' kinds.
     set_operations_take_and_give_points_and_lines: "set operations";
-    /// Spec (OGC 22-047r1, 10.8.1.3, 10.9.1, 10.9.39): a shape keeps the reference system its
-    /// literal names.
-    a_shape_keeps_the_reference_system_it_names: "reference system";
 }
