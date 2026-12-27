@@ -1227,8 +1227,8 @@ const LEFT_UNBOUND: [&str; 2] = [
         FILTER NOT EXISTS { :a :p ?g } } }",
 ];
 
-/// The number of rows of `text` over a `:C` and a label, and its status.
-fn told(more: &str, text: &str) -> (usize, String) {
+/// The rows of `text` over a `:C` and a label, and its status.
+fn read(more: &str, text: &str) -> (Vec<Vec<Option<Term>>>, String) {
     let data = format!(
         "{}:a a :C . :s :label \"alpha\" . {more}",
         restrictions(AXIOMS)
@@ -1237,7 +1237,13 @@ fn told(more: &str, text: &str) -> (usize, String) {
     let request = SparqlQueryRequest::all(format!("{PREFIXES}{text}"));
     let result = world.on.execute_query(&request).unwrap();
     let told = result.completeness.expect("a status").header();
-    (solutions(&result.payload).1.len(), told)
+    (solutions(&result.payload).1, told)
+}
+
+/// [`read`] by its number of rows.
+fn told(more: &str, text: &str) -> (usize, String) {
+    let (rows, told) = read(more, text);
+    (rows.len(), told)
 }
 
 #[test]
@@ -1395,6 +1401,93 @@ fn two_searches_of_one_node_each_read_their_own_score() {
     assert_eq!(told(stored, text).0, 1);
 }
 
+/// Spec (the same): the score each of them reads is its own word's, whoever gives the words or the node.
+/// `:a` has a stored score too, which neither reads.
+#[test]
+fn two_searches_of_one_node_read_the_scores_of_their_words() {
+    let stored = ":a :label \"alpha\", \"beta gamma delta\" ; <http://www.ontotext.com/owlim/lucene#score> 7 .
+        :a rdf:first :q . :c :label \"beta\" .";
+    let score = |word: &str| {
+        let text = format!("SELECT ?r {{ :a luc:idx \"{word}\" ; luc:score ?r }}");
+        read(stored, &text).0.concat()
+    };
+    let right = [[score("alpha"), score("beta")].concat()];
+    assert!(
+        right[0].len() == 2 && right[0][0] != right[0][1],
+        "{right:?}"
+    );
+    for (outside, one, two) in [
+        ("", "\"alpha\"", "\"beta\""),
+        (
+            "VALUES (?w ?v) { (\"alpha\" \"beta\") } LATERAL",
+            "?w",
+            "?v",
+        ),
+        (
+            "VALUES (?w ?v ?y) { (\"alpha\" \"beta\" :a) } LATERAL",
+            "?w",
+            "?v",
+        ),
+    ] {
+        let text = format!(
+            "SELECT ?r ?t {{ {outside} {{ ?x luc:idx {one} ; luc:score ?r ; :p _:m .
+            ?y luc:idx {two} ; luc:score ?t ; :p _:m }} }}"
+        );
+        assert_eq!(read(stored, &text).0, right, "{text}");
+    }
+    // A value for `?y` in another part of the query is none here.
+    let text = "SELECT ?r ?t { { ?x luc:idx \"alpha\" ; luc:score ?r ; :p _:m .
+        ?y luc:idx \"beta\" ; luc:score ?t ; :p _:m }
+        UNION { VALUES ?y { :none } LATERAL { ?q luc:idx \"none\" . ?y luc:score ?r } } }";
+    assert_eq!(read(stored, text).0, right, "{text}");
+    // An `rdf:first` of the node itself makes it no list.
+    let text = "SELECT ?r ?t { ?x luc:idx \"alpha\" ; luc:score ?r ; rdf:first ?q ; :p _:m .
+        ?y luc:idx \"beta\" ; luc:score ?t ; :p _:m }";
+    assert_eq!(read(stored, text).0, right, "{text}");
+}
+
+/// Spec (the same: a list is `rdf:first` and `rdf:rest` on blank nodes): a search's node with an `rdf:first` is
+/// itself what the search finds, and what the statement names is another node, also where a value gives it.
+#[test]
+fn a_node_with_an_item_is_no_list_beside_a_node_given_from_outside() {
+    let stored = ":a <http://www.ontotext.com/owlim/lucene#score> 7 . :s rdf:first :a .";
+    let text = "SELECT * { VALUES ?y { :a } LATERAL { ?y :p _:m . ?z :p _:m ; luc:score ?t .
+        ?x luc:idx \"alpha\" ; rdf:first ?q . ?q :p _:m } }";
+    assert_eq!(told(stored, text).0, 1);
+}
+
+/// Spec (the same: a call without its word is no search): a call and a score that no word reaches are
+/// statements, also where another part of the query writes the same call and gets a word there.
+#[test]
+fn a_call_that_no_word_reaches_is_a_statement_wherever_else_it_is_written() {
+    let stored = ":s a :C ; <http://www.ontotext.com/owlim/lucene#idx> \"w\" ;
+        <http://www.ontotext.com/owlim/lucene#score> 7 .";
+    for node in ["?x", ":s"] {
+        let text = format!(
+            "SELECT * {{ {{ {node} luc:idx ?w ; :p _:m . ?z :p _:m ; luc:score ?r }}
+            UNION {{ VALUES ?w {{ \"none\" }} LATERAL {{ {node} luc:idx ?w }} }} }}"
+        );
+        assert_eq!(told(stored, &text).0, 1, "{text}");
+    }
+}
+
+/// Spec (the same): a value from outside for a node beside a search says nothing of the search's own node, but
+/// that the two are one.
+#[test]
+fn a_node_given_from_outside_beside_two_searches_leaves_each_its_score() {
+    let more = ":s a :C ; :label \"beta gamma delta\" ; :link :s . :c :label \"beta\" .";
+    let score = read(more, "SELECT ?r { :s luc:idx \"beta\" ; luc:score ?r }").0;
+    assert_eq!(score.len(), 1);
+    for text in [
+        "SELECT ?r { VALUES ?y { :s } LATERAL { ?y :p _:m . ?x luc:idx \"alpha\" ; :p _:m .
+            :s luc:idx \"beta\" ; luc:score ?r } }",
+        "SELECT ?r { VALUES (?w ?v) { (\"alpha\" \"beta\") } LATERAL { :s :p _:m .
+            ?x luc:idx ?w ; :p _:m . ?y luc:idx ?v ; luc:score ?r ; :link ?x } }",
+    ] {
+        assert_eq!(read(more, text).0, score, "{text}");
+    }
+}
+
 /// Statements with a search's predicates, which a search whose word is a literal doesn't read.
 const STORED_CALLS: &str = ":n <http://www.ontotext.com/owlim/lucene#idx> :m ;
     <http://www.bigdata.com/rdf/search#search> :m .";
@@ -1436,7 +1529,7 @@ fn two_searches_of_one_node_each_read_their_own_score_where_a_lateral_gives_the_
     }
 }
 
-/// Spec (docs/ops/http-api.md, Full-text search: a `LATERAL` puts values into a search; SPARQL 1.2, the values
+/// Spec (docs/ops/http-api.md, Full-text search: a `LATERAL` puts values into a search; SEP-0006, the values
 /// of the left side's solution stand for its variables on the right): where the value is the search's own node,
 /// the pattern reads that node's score, and where it is another node, none.
 #[test]
@@ -1532,10 +1625,18 @@ fn a_score_of_a_third_node_is_no_search_s() {
 #[test]
 fn a_literal_that_is_found_is_not_the_node_it_is_made_one_with() {
     let stored = ":a <http://www.bigdata.com/rdf/search#search> \"alpha\" .";
-    for (outside, word) in [("", "\"alpha\""), ("VALUES ?w { \"alpha\" } LATERAL", "?w")] {
-        let text =
-            format!("SELECT ?l {{ {outside} {{ ?l bds:search {word} ; :p _:m . :a :p _:m }} }}");
-        assert_eq!(told(stored, &text).0, 0, "{text}");
+    for (outside, word, node) in [
+        ("", "\"alpha\"", ":a"),
+        ("VALUES ?w { \"alpha\" } LATERAL", "?w", ":a"),
+        ("VALUES ?y { :a } LATERAL", "\"alpha\"", "?y"),
+    ] {
+        for pattern in [
+            format!("?l bds:search {word} ; :p _:m . {node} :p _:m"),
+            format!("{node} :p _:m . ?l bds:search {word} ; :p _:m"),
+        ] {
+            let text = format!("SELECT ?l {{ {outside} {{ {pattern} }} }}");
+            assert_eq!(told(stored, &text).0, 0, "{text}");
+        }
     }
 }
 
@@ -1568,6 +1669,8 @@ fn a_name_for_a_searchs_node_and_another_is_one_everywhere() {
 #[test]
 fn two_searches_made_one_keep_the_score_of_the_first() {
     let stored = ":s :label \"beta\" ; a :C .";
+    let score = read(stored, "SELECT ?r { :s luc:idx \"alpha\" ; luc:score ?r }").0;
+    assert_eq!(score.len(), 1);
     for (outside, one, two) in [
         ("", "\"alpha\"", "\"beta\""),
         (
@@ -1577,10 +1680,10 @@ fn two_searches_made_one_keep_the_score_of_the_first() {
         ),
     ] {
         let text = format!(
-            "SELECT ?x ?y ?r {{ {outside} {{ ?x luc:idx {one} ; luc:score ?r ; :p _:m .
+            "SELECT ?r {{ {outside} {{ ?x luc:idx {one} ; luc:score ?r ; :p _:m .
             ?y luc:idx {two} ; :p _:m }} }}"
         );
-        assert_eq!(told(stored, &text).0, 1, "{text}");
+        assert_eq!(read(stored, &text).0, score, "{text}");
         // The same with lists: the score of the first by its slot, that of the second by its option.
         let text = format!(
             "SELECT ?x ?y ?r ?t {{ {outside} {{ (?x ?r) luc:idx {one} . ?x :p _:m .
