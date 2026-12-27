@@ -1,7 +1,7 @@
 //! A table grows into more room than it needs where the query's memory limit allows it. Spec:
-//! once finished it gives that room back, but for at most [`SPARE_KEPT`] (a text search's rows all
-//! of it) and as far as the budget has room for one column twice ([`fitted`]). So the step after
-//! it isn't refused under a higher limit for that room, on any number of threads.
+//! once finished it gives that room back, but for at most [`SPARE_KEPT`] (a text search's rows
+//! [`search::SPARE_KEPT`]) and as far as the budget has room for one column twice ([`fitted`]). So
+//! the step after it isn't refused under a higher limit for that room, on any number of threads.
 
 use super::*;
 use nrese_engine::{Engine, EngineConfig};
@@ -190,7 +190,7 @@ fn a_text_search_leaves_its_spare_room_to_the_step_after_it() {
     }
 }
 
-/// Spec: a text search's rows keep no spare room, however little.
+/// Spec: a text search's rows keep no spare room where it is more than [`search::SPARE_KEPT`].
 ///
 /// - Input: 1,000 literals with the word searched for, whose rows grow into room for 1,024: 192
 ///   bytes a column more than they need.

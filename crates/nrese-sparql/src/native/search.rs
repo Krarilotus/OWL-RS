@@ -568,6 +568,10 @@ pub(super) enum SearchIn {
     Reader(Option<(Option<Reservation>, TextScope)>),
 }
 
+/// The most spare room, in bytes, a search's rows keep: what a few hits leave, for which moving
+/// them costs a small search more than the room is worth.
+const SPARE_KEPT: usize = 64;
+
 /// An output's number, and its column or the value put in ([`Context::places`]).
 type Place = (usize, Result<usize, Option<u64>>);
 
@@ -594,12 +598,14 @@ impl Context<'_> {
         for search in &searches {
             let start = std::time::Instant::now();
             let mut found = self.search(search)?;
-            // Its rows grew by doubling: the steps after it have all the room they don't need.
+            // Its rows grew by doubling: the steps after it have the room they don't need.
             let bytes = found.table.memory_bytes();
-            self.take_table_charge(bytes);
-            let mut held = Reservation::adopt(&*self.budget, bytes);
-            super::fitted(&mut found.table, &mut held, 0);
-            self.transfer_table_charge(held);
+            if bytes - found.table.bytes_for_rows(found.table.len()) > SPARE_KEPT {
+                self.take_table_charge(bytes);
+                let mut held = Reservation::adopt(&*self.budget, bytes);
+                super::fitted(&mut found.table, &mut held, SPARE_KEPT);
+                self.transfer_table_charge(held);
+            }
             if self.trace.is_some() {
                 let rows = found.table.len();
                 self.note("text search", format!("{search:?}"), None, rows, start);
