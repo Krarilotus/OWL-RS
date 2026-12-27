@@ -736,13 +736,14 @@ fn a_limit_over_an_optional_call_that_fails_fails_the_query() {
     }
 }
 
-/// Spec: SPARQL 1.1 Federated Query §2.3: a query with a SERVICE that fails fails as a whole. A
-/// LIMIT takes rows of the answer there would be (SPARQL 1.1 §18.6), so it fails too where the
-/// call is in an EXISTS of an OPTIONAL that a row beyond the LIMIT needs: here the first row
-/// matches nothing. Under SILENT no call fails, and the LIMIT gives its rows. A predicate that is a
-/// variable takes the query another way there, which evaluates it as written.
+/// Spec: SPARQL 1.1 §15.5: a LIMIT gives at most so many of the solutions. The call in an EXISTS of
+/// an OPTIONAL is made for a row of the left side: here not for the first one, which matches
+/// nothing, so a LIMIT that takes that row makes no call, and an endpoint that is down fails nothing.
+/// Without a LIMIT the row that needs the call fails the query (Federated Query §2.3), unless
+/// SILENT. A predicate that is a variable takes the query another way there, which evaluates it as
+/// written: it may fail.
 #[test]
-fn a_limit_keeps_the_failure_of_a_call_in_an_exists_of_an_optional() {
+fn a_limit_makes_no_call_in_an_exists_of_an_optional_for_a_row_it_leaves_out() {
     let (local, endpoints) = items_and_endpoints();
     let mut groups = Vec::new();
     for silent in ["", "SILENT "] {
@@ -753,26 +754,29 @@ fn a_limit_keeps_the_failure_of_a_call_in_an_exists_of_an_optional() {
             for bind in ["", "BIND(1 AS ?k)"] {
                 for right in [matched.clone(), format!("{{ {matched} }}")] {
                     let group = format!("?x :in :list {bind} OPTIONAL {{ {right} }}");
-                    groups.push((group, silent.is_empty()));
+                    groups.push((group, silent.is_empty(), asks == "?u ?v ?w"));
                 }
             }
         }
     }
     let mut wrong = Vec::new();
-    for (group, fails) in groups {
-        for (query, rows) in [
-            (format!("SELECT * {{ {group} }}"), 50),
-            (format!("SELECT * {{ {group} }} LIMIT 0"), 0),
-            (format!("SELECT * {{ {group} }} LIMIT 1"), 1),
-            (format!("ASK {{ {group} }}"), 1),
+    for (group, required, as_written) in groups {
+        for (query, rows, cut) in [
+            (format!("SELECT * {{ {group} }}"), 50, false),
+            (format!("SELECT * {{ {group} }} LIMIT 0"), 0, true),
+            (format!("SELECT * {{ {group} }} LIMIT 1"), 1, true),
+            (format!("ASK {{ {group} }}"), 1, true),
         ] {
-            let (answer, _) = asked(&local, &endpoints, &query);
+            let (answer, calls) = asked(&local, &endpoints, &query);
             let right = match &answer {
-                Err(error) => fails && error.contains("down"),
-                Ok(given) => !fails && given.len() == rows,
+                Err(error) => required && (!cut || as_written) && error.contains("down"),
+                Ok(given) => {
+                    given.len() == rows && (cut && (as_written || calls.is_empty()) || !required)
+                }
             };
             if !right {
-                wrong.push(format!("{query}: {:?}", answer.map(|given| given.len())));
+                let answer = answer.map(|given| given.len());
+                wrong.push(format!("{query}: {answer:?}, asked for {calls:?}"));
             }
         }
     }
@@ -1027,12 +1031,14 @@ fn a_run_with_a_label_in_a_service_is_sent_with_its_comparison() {
     assert_eq!(answer, Ok(vec!["<item1>".to_owned()]));
 }
 
-/// Spec: SPARQL 1.1 Federated Query §3.2: a SERVICE with a written IRI is evaluated by itself,
-/// `eval(D(G), Service(IRI, P, false))`, an error where the call fails, so the query fails though
-/// no row stands beside the call; §2.3: under SILENT a failure is none, so there is nothing to
-/// ask for. One request, for one row at most: its answer joins nothing.
+/// Spec: SPARQL 1.1 §18.5: a join with no solutions, and an OPTIONAL after none, has none, whatever
+/// the endpoint answers. docs/ops/config-reference.md, Federation: a SERVICE joined to a pattern is
+/// sent the values the pattern binds, so where it binds none there is nothing to send, and an
+/// endpoint that is down fails nothing. One that shares no variable is sent no values with rows
+/// either: it is asked once, for one row at most, and under SILENT not at all. So is one in an
+/// OPTIONAL under a LIMIT or in an ASK, whatever it shares.
 #[test]
-fn a_named_endpoint_beside_no_rows_is_asked_once_for_one_row() {
+fn a_named_endpoint_beside_no_rows_is_sent_no_values() {
     let (local, endpoints) = items_and_endpoints();
     let search = "OPTIONAL { SERVICE <urn:nrese:vector:search> { ?y <urn:nrese:vector:near> \"[1, 0]\"^^<urn:nrese:vector:vector> } }";
     let mut wrong = Vec::new();
@@ -1044,21 +1050,27 @@ fn a_named_endpoint_beside_no_rows_is_asked_once_for_one_row() {
     ] {
         let call = |block: &str| format!("SERVICE {silent}<http://{name}.example/> {{ {block} }}");
         let (shared, apart) = (call("?x :type ?c"), call("?a :type ?c"));
-        for group in [
-            format!("?x :none ?y . {shared}"),
-            format!("?x :none ?y . {apart}"),
-            format!("VALUES ?x {{ }} {shared}"),
-            format!("?x :none ?y OPTIONAL {{ {shared} }}"),
-            format!("?x :none ?y OPTIONAL {{ {apart} }}"),
-            format!("?x :none ?y OPTIONAL {{ {shared} }} {search}"),
+        // Whether values would be sent, and whether that holds under a LIMIT too.
+        for (group, sends, limited) in [
+            (format!("?x :none ?y . {shared}"), true, true),
+            (format!("?x :none ?y . {apart}"), false, false),
+            (format!("VALUES ?x {{ }} {shared}"), true, true),
+            (format!("?x :none ?y OPTIONAL {{ {shared} }}"), true, false),
+            (format!("?x :none ?y OPTIONAL {{ {apart} }}"), false, false),
+            (
+                format!("?x :none ?y OPTIONAL {{ {shared} }} {search}"),
+                true,
+                true,
+            ),
         ] {
-            for query in [
-                format!("SELECT * {{ {group} }}"),
-                format!("SELECT * {{ {group} }} LIMIT 1"),
-                format!("ASK {{ {group} }}"),
+            for (query, sends) in [
+                (format!("SELECT * {{ {group} }}"), sends),
+                (format!("SELECT * {{ {group} }} LIMIT 1"), limited),
+                (format!("ASK {{ {group} }}"), limited),
             ] {
                 let (answer, calls) = asked(&local, &endpoints, &query);
                 let (right, asks) = match (name, silent) {
+                    _ if sends => (none(&answer), vec![]),
                     ("down", "") => (answer.as_ref().is_err_and(|e| e.contains("down")), vec![0]),
                     (_, "") => (none(&answer), vec![1]),
                     _ => (none(&answer), vec![]),
@@ -1108,15 +1120,16 @@ fn an_exists_that_tests_no_row_makes_the_calls_of_the_one_inside_it_alone() {
 }
 
 /// Spec: SEP-0006: LATERAL evaluates its right side for each solution of its left. So a call in it
-/// is made for a solution, though no row stands beside the call in there, and for none it is not
-/// made: its endpoint may be down.
+/// is made for a solution, though no row stands beside the call in there (it shares no variable
+/// with the pattern without solutions, so it is asked for one row), and for none it is not made:
+/// its endpoint may be down.
 #[test]
 fn a_call_in_a_lateral_is_made_for_the_solutions_on_its_left_alone() {
     let (local, endpoints) = items_and_endpoints();
     let mut wrong = Vec::new();
     for (left, made) in [("", false), ("1", true)] {
         for (name, answers) in [("down", 0), ("up", 1)] {
-            let call = format!("SERVICE <http://{name}.example/> {{ ?x :type ?c }}");
+            let call = format!("SERVICE <http://{name}.example/> {{ ?y :type ?c }}");
             let group = format!("VALUES ?a {{ {left} }} LATERAL {{ VALUES ?x {{ }} {call} }}");
             for query in [
                 format!("SELECT * {{ {group} }}"),
