@@ -125,33 +125,30 @@ impl Engine<'_> {
         }
         let mut candidates: Vec<u32> = along.filter(fits).collect();
         candidates.sort_unstable();
-        Ok(k <= candidates.len() && self.distinct(&candidates, k, &mut Vec::new(), 0, clock)?)
+        Ok(k <= candidates.len() && self.distinct(&candidates, k, clock)?)
     }
 
-    /// Whether `k` of `candidates` are pairwise unequal.
-    fn distinct(
-        &self,
-        candidates: &[u32],
-        k: usize,
-        chosen: &mut Vec<u32>,
-        from: usize,
-        clock: &mut Option<u32>,
-    ) -> Step<bool> {
-        if chosen.len() == k {
-            return Ok(true);
-        }
-        for i in from..candidates.len() {
+    /// Whether `k` of `candidates` are pairwise unequal. The search keeps its place in a list.
+    fn distinct(&self, candidates: &[u32], k: usize, clock: &mut Option<u32>) -> Step<bool> {
+        let mut chosen: Vec<usize> = Vec::new();
+        let mut next = 0;
+        while chosen.len() < k {
+            let Some(&c) = candidates.get(next) else {
+                // None is left beside those chosen: the last of them gives way.
+                let Some(last) = chosen.pop() else {
+                    return Ok(false);
+                };
+                next = last + 1;
+                continue;
+            };
             self.tick(clock)?;
-            let c = candidates[i];
-            if chosen.iter().all(|&o| self.g.unequal(o, c).is_some()) {
-                chosen.push(c);
-                if self.distinct(candidates, k, chosen, i + 1, clock)? {
-                    return Ok(true);
-                }
-                chosen.pop();
+            let unequal = |&o: &usize| self.g.unequal(candidates[o], c).is_some();
+            if chosen.iter().all(unequal) {
+                chosen.push(next);
             }
+            next += 1;
         }
-        Ok(false)
+        Ok(true)
     }
 
     /// One more unit of the look at a run's end, which asks for the time every 1,024. An
