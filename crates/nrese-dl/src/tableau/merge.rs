@@ -59,9 +59,11 @@ impl Engine<'_> {
     }
 
     /// Marks every descendant of `node` pruned.
-    fn prune(&mut self, node: u32) {
+    pub(super) fn prune(&mut self, node: u32) {
         let len = self.g.nodes.len() as u32;
         for n in node + 1..len {
+            #[cfg(test)]
+            super::prune_tests::count_read();
             let parent = self.g.nodes[n as usize].parent;
             if parent == NONE {
                 continue;

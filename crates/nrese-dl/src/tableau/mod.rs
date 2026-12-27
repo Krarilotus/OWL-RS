@@ -37,6 +37,8 @@ mod ni;
 mod portfolio;
 mod probe;
 mod program;
+#[cfg(test)]
+mod prune_tests;
 mod retract;
 mod search;
 mod telemetry;
