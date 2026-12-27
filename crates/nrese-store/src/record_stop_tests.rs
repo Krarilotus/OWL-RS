@@ -68,3 +68,46 @@ fn a_read_stopped_in_its_record_check_keeps_nothing_for_its_session() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Spec: whether pending changes keep their base's record matters to a status under `owl2-dl`
+/// alone, so a read inside a transaction asks it there and under no other mode.
+#[test]
+fn only_a_read_under_owl2_dl_asks_whether_its_changes_keep_the_record() {
+    let asked = [ReasoningMode::Owl2Dl, ReasoningMode::Owl2Rl].map(|mode| {
+        let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(mode));
+        let pipeline = MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
+        let update = |text: &str| SparqlUpdateRequest::new(format!("{PREFIXES}{text}"));
+        pipeline
+            .apply(
+                MutationCommand::Update(update("INSERT DATA { :rex a :Pet . }")),
+                &Requester::all(),
+                &MutationTicket::new(),
+            )
+            .unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&asked);
+        seam::set(&store.dl().bounds, Point::Record, move || {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst)
+        });
+        let request = crate::SparqlQueryRequest::all(format!("{PREFIXES}ASK {{ :fido a :Pet }}"));
+        let prepared = store.prepare_query(&request).unwrap();
+        let ops = vec![StatementOp::Update(update(
+            "INSERT DATA { :fido a :Pet . }",
+        ))];
+        let mut out = Vec::new();
+        store
+            .run_query_pending(
+                &StatementsRequest::new(ops),
+                &prepared,
+                &CancellationToken::new(),
+                &mut out,
+            )
+            .unwrap();
+        assert!(!out.is_empty(), "{mode:?}: no answer");
+        // An unfired hook would fire for a later store at this one's place.
+        seam::set(&store.dl().bounds, Point::Record, || {});
+        asked.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    assert_eq!(asked, [true, false], "under owl2-dl, under owl2-rl");
+}

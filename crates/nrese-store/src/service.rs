@@ -3435,9 +3435,12 @@ impl StoreService {
         )
         .map_err(crate::StoreError::refusal_within)?;
         let cancelled = || cancellation.is_cancelled();
-        #[cfg(test)]
-        crate::dl::bounds::seam::at(&self.dl().bounds, crate::dl::bounds::seam::Point::Record);
-        let keeps_record = crate::dl::bounds::keeps_record(&tx, &budget, &cancelled);
+        // Only a status under `owl2-dl` asks it (`dl::query::mark`).
+        let keeps_record = Certificate::route(&base, &self.dl).0 && {
+            #[cfg(test)]
+            crate::dl::bounds::seam::at(&self.dl().bounds, crate::dl::bounds::seam::Point::Record);
+            crate::dl::bounds::keeps_record(&tx, &budget, &cancelled)
+        };
         // A stop inside the check answers "don't keep" for this request alone: it ends
         // cancelled, as its other stops end it, and its session keeps nothing of it.
         cancellation.check()?;
