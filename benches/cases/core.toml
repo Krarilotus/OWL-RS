@@ -2948,14 +2948,14 @@ est_min = 1
 [[case]]
 name = "search-forms-ql"
 area = "query"
-what = "a text search in four forms under OWL 2 QL, over a property that an axiom generates: alone; written as a list and joined with that property; beside a join that shares nothing with it; and with three outputs beside every statement of the property. 2 to 60 rows, and 3,060 for the last"
+what = "a text search in five forms under OWL 2 QL, over a property that an axiom generates: alone; joined with that property, written as a list with one output and with three; beside a join that shares nothing with it; and with three outputs beside every statement of the property. 2 to 60 rows, and 3,060 for the last"
 semantics = "owl2-ql"
-data = "tiny things=2000 searched=1"
+data = "tiny things=2000 scarce=1"
 args = ["--reason", "owl2-ql", "--runs", "50", "--batch", "20"]
 queries = "search-forms-ql"
 metric = "sum_p50_ms"
-check = { "q.alone.rows" = "expect.hits", "q.beside.rows" = "expect.beside", "q.list.rows" = "expect.scarce", "q.outputs.rows" = "expect.outputs" }
-route = { "q.alone.operators" = "has text search", "q.beside.operators" = "has text search", "q.list.operators" = "has text search", "q.outputs.operators" = "has text search" }
+check = { "q.alone.rows" = "expect.hits", "q.beside.rows" = "expect.beside", "q.list.rows" = "expect.scarce", "q.outputs.rows" = "expect.outputs", "q.scores.rows" = "expect.scarce" }
+route = { "q.alone.operators" = "has text search", "q.beside.operators" = "has text search", "q.list.operators" = "has text search", "q.outputs.operators" = "has text search", "q.scores.operators" = "has text search" }
 cap_gb = 4
 systems = []
 est_min = 1

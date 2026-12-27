@@ -1038,8 +1038,8 @@ fn some_p(nt: &mut Nt) -> std::io::Result<()> {
 /// is beta, the others alpha. The answers: the `few` with a `p`, the rare with one, and the outer
 /// rows for which an alpha has their value; without a value any alpha is one.
 ///
-/// With `searched=1` more texts to search in: a hundred middling ones, and scarce in three, two of
-/// them of subjects with a stated `p`, the third's has none. Then `hits` are the texts with the word
+/// With `scarce=1` three more texts have the word scarce, two of them of subjects with a stated `p`,
+/// the third's has none. Then `hits` are the texts with the word
 /// rare, `beside` each of them with each `few` that has a `p`, `outputs` each with each stated `p`,
 /// and `scarce` those of the scarce with one. `axioms` adds so many classes that have a property
 /// nobody asks about, with a class and a property above them.
@@ -1067,13 +1067,9 @@ fn tiny(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
         nt.t(&ex(x), &label, text)?;
     }
     nt.t(&ex("odd"), &few, &one)?;
-    if p.get("searched", 0) == 1 {
+    if p.get("scarce", 0) == 1 {
         for (x, text) in [("x0", "scarce"), ("x4", "scarce too"), ("odd", "scarce")] {
             nt.t(&ex(x), &label, &format!("\"{text}\""))?;
-        }
-        for i in 0..100 {
-            let x = ex(format!("x{}", 4 * i));
-            nt.t(&x, &label, &format!("\"middling {i}\""))?;
         }
     }
     for i in 0..p.get("axioms", 0) {
@@ -2501,7 +2497,7 @@ mod page_text_and_document_tests {
         let (plain, few_lines) = answered(super::tiny, &[("things", 600)]);
         let (expect, lines) = answered(
             super::tiny,
-            &[("things", 600), ("searched", 1), ("axioms", 5)],
+            &[("things", 600), ("scarce", 1), ("axioms", 5)],
         );
         assert!(few_lines.iter().all(|line| lines.contains(line)));
         for same in ["few", "rare", "found", "hits", "beside", "outputs"] {
@@ -2521,10 +2517,7 @@ mod page_text_and_document_tests {
         };
         let has_p = |s: &&&String| stated.iter().any(|(x, _)| x == *s);
         let (rare, scarce) = (hits("rare"), hits("scarce"));
-        assert_eq!(
-            (rare.len(), scarce.len(), hits("middling").len()),
-            (3, 3, 100)
-        );
+        assert_eq!((rare.len(), scarce.len()), (3, 3));
         assert_eq!(expect["hits"], rare.len());
         assert_eq!(expect["scarce"], scarce.iter().filter(has_p).count());
         assert_eq!(expect["outputs"], rare.len() * stated.len());
