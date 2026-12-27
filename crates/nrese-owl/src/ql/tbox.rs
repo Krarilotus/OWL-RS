@@ -5,7 +5,7 @@
 //! *base* when the materialisation applies it to named individuals ([`Closure`]); the
 //! rewriting adds only what the others give.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use super::hazards::Hazard;
 use super::witness::Work;
@@ -541,19 +541,15 @@ fn reach_paid(
     work: &Work,
 ) -> Result<Vec<u32>, ()> {
     let mut seen = HashSet::new();
-    let mut queue: VecDeque<u32> = start.into_iter().filter(|&s| seen.insert(s)).collect();
-    let mut out = Vec::new();
-    while let Some(id) = queue.pop_front() {
+    let mut out: Vec<u32> = start.into_iter().filter(|&s| seen.insert(s)).collect();
+    let mut read = 0;
+    while let Some(&id) = out.get(read) {
+        read += 1;
         let next = &edges[id as usize];
         if !work.take(1 + next.len()) {
             return Err(());
         }
-        out.push(id);
-        for &next in next {
-            if seen.insert(next) {
-                queue.push_back(next);
-            }
-        }
+        out.extend(next.iter().filter(|&&next| seen.insert(next)));
     }
     Ok(out)
 }
