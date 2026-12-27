@@ -1353,8 +1353,9 @@ struct Collecting {
     out: Option<BufWriter<File>>,
     /// The statements (in memory).
     held: Vec<QuarantinedStatement>,
-    /// The load's files, open for the text and the line of their statements.
-    sources: HashMap<usize, Reread>,
+    /// The file of the load read again last, open for its next statements. A load reads its files
+    /// one after another: none of an earlier one stays open.
+    source: Option<(usize, Reread)>,
     /// The bytes of the contexts kept.
     contexts: u64,
     /// The sum of what each skipped statement held ([`nrese_rdf_io::SkippedStatement::lost`]).
@@ -1408,10 +1409,9 @@ impl Collector<'_> {
         // Taken out, and put back only where the file is still the one read.
         let bytes = version.and_then(|version| {
             skipped?;
-            let open = inner.sources.remove(&file);
-            let mut reread = match open.filter(|open| open.version == version) {
-                Some(open) => open,
-                None => Reread::open(&source.path, version)?,
+            let mut reread = match inner.source.take() {
+                Some((of, open)) if of == file && open.version == version => open,
+                _ => Reread::open(&source.path, version)?,
             };
             // A parser that knows no lines reads its file in order, not in parts.
             let place = match count_lines {
@@ -1422,7 +1422,7 @@ impl Collector<'_> {
             let read = length.min(longest.saturating_add(3));
             let bytes = reread.text(start.offset, read, count_lines)?;
             start = place;
-            inner.sources.insert(file, reread);
+            inner.source = Some((file, reread));
             Some(bytes)
         });
         let placed = error.knows_lines() || count_lines && bytes.is_some();
