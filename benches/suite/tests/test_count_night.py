@@ -68,6 +68,13 @@ class List(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "the name is nrese-dl"):
             night.listed("dl")
 
+    def test_the_last_release_is_told_by_its_commit_first(self):
+        # night.sh and the comparison of a candidate's answers (release-diff/run.sh) read the first word, night-job.sh both.
+        named = tomllib.loads((ROOT / "benches/count/night.toml").read_text(encoding="utf-8"))["release"]
+        with mock.patch("sys.stdout", io.StringIO()) as said:
+            self.assertEqual(night.main(["release"]), 0)
+        self.assertEqual(said.getvalue().split(), [named["commit"], named["tree"]])
+
     def test_every_row_s_texts_and_the_catalogue_s_size_are_read_from_a_commit(self):
         files = night.texts("HEAD")
         self.assertEqual([], [name for name, row in night.listed().items() if night.made_of(row, files) is None])
