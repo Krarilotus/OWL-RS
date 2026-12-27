@@ -132,7 +132,10 @@ impl Engine<'_> {
     fn expand_at_least_inner(&mut self, nodes: &[u32]) -> Step<bool> {
         let mut changed = false;
         let len = self.g.nodes.len() as u32;
-        for &s in nodes.iter().filter(|&&s| s < len) {
+        for (i, &s) in nodes.iter().filter(|&&s| s < len).enumerate() {
+            if i % 1024 == 1023 {
+                self.check_time()?;
+            }
             let node = &self.g.nodes[s as usize];
             if node.numbers == NONE || !node.live() || self.blocked(s) {
                 continue;
