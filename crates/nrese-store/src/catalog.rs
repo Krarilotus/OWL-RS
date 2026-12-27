@@ -315,8 +315,8 @@ impl Effective {
 
     /// The default repository's, from the settings stored for it in `template`'s data
     /// directory (none stored: the template's own). Also the server's start uses it, for the
-    /// reasoning it brings the default store's inferences in line with; a refusal names the
-    /// file and its repair.
+    /// reasoning it brings the default store's inferences in line with. Settings that
+    /// [`Catalog::open`] would refuse are refused here too, naming the file and its repair.
     pub fn of_default(
         template: &StoreConfig,
         server: &ReasonerConfig,
@@ -324,10 +324,12 @@ impl Effective {
         let settings = stored_default_settings(template)
             .map_err(CatalogError::Store)?
             .unwrap_or_default();
-        Self::of(&settings, template, server).map_err(|error| {
-            let file = default_settings_file(template).unwrap_or_default();
-            CatalogError::Store(repair(&file, &error.to_string()))
-        })
+        check_stored(&settings, server)
+            .and_then(|_| Self::of(&settings, template, server))
+            .map_err(|error| {
+                let file = default_settings_file(template).unwrap_or_default();
+                CatalogError::Store(repair(&file, &error.to_string()))
+            })
     }
 
     /// The reasoning in effect: the repository's own, else `server`'s.
@@ -1583,7 +1585,7 @@ impl Catalog {
         let listed = self.unavailable.write().remove(id);
         // The store goes with the last request that holds it, and takes no more writes.
         if let Some(repository) = repository {
-            repository.pipeline.read().retire();
+            repository.pipeline.read().retire_removed();
         }
         if let Some(Err(crate::metadata::WriteError { error, .. })) = written {
             let why = format!(

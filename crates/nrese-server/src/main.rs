@@ -688,6 +688,7 @@ fn load_and_settle(
         bulk_load(store, load, &progress)
     }));
     let load_effect = progress.load_effect();
+    let defect = loaded.is_err();
     let load = loaded.unwrap_or_else(|_| match load_effect.revision() {
         Some(revision) => Err(anyhow::anyhow!(
             "the bulk load stopped on a defect after publishing revision {revision}. Don't load it again.{}",
@@ -696,7 +697,7 @@ fn load_and_settle(
         None => Err(anyhow::anyhow!("the bulk load stopped on a defect")),
     });
     log_publication(load_effect);
-    load.and_then(|()| {
+    let settle = || -> Result<()> {
         let Some(program) = program else {
             return Ok(());
         };
@@ -738,7 +739,15 @@ fn load_and_settle(
             println!("consistency: not-assessed");
         }
         Ok(())
-    })
+    };
+    match load {
+        // A load that is installed needs its inferences, whatever failed after it.
+        Err(load) if load_effect.revision().is_some() && !defect => match settle() {
+            Ok(()) => Err(load),
+            Err(settling) => Err(anyhow::anyhow!("{load:#}\n{settling:#}")),
+        },
+        load => load.and_then(|()| settle()),
+    }
 }
 
 fn log_publication(effect: WriteEffect) {
