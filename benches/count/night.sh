@@ -42,6 +42,8 @@ python benches/count/night.py check "$crates" > /dev/null || exit 2
 read -r release _ < <(python benches/count/night.py release)
 tool=$(git rev-parse HEAD) && head=$(git rev-parse -q --verify "$head^{commit}") \
   && before=$(git rev-parse -q --verify "${COUNT_BEFORE:-$release}^{commit}") || { echo "count: no such commit" >&2; exit 2; }
+# A release's tag can be another commit than the one the list names, with the same tree: no night would take its table.
+before=$(python benches/count/night.py named "$before" | tr -d '\r') head=$(python benches/count/night.py named "$head" | tr -d '\r')
 [ "$before" != "$head" ] || [ -n "${COUNT_BEFORE:-}" ] || { echo "count: HEAD is the release; to check the tool, set COUNT_BEFORE to it" >&2; exit 2; }
 # The job gets one checkout, this one's commit: both sides must be in its history.
 for side in "$before" "$head"; do
