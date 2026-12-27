@@ -106,6 +106,12 @@ fn dataset(r: &mut Rng) -> String {
         out.push_str(&format!(
             ":s {score} 7, 8 ; :rank 7 . :a {score} 7 ; :rank 7 . "
         ));
+        // A node for a score, which no search gives, and an item without a rest: no list.
+        if r.chance(60) {
+            out.push_str(&format!(
+                ":s {score} :s . :a {score} :a . :a rdf:first :b . "
+            ));
+        }
     }
     if r.chance(40) {
         let bds = "http://www.bigdata.com/rdf/search#";
@@ -246,7 +252,7 @@ impl Group {
     /// A search or a score, and what the rewriting may conclude from it: a label on both sides of a
     /// `BIND` that reads it, two nodes it makes one, an `EXISTS` over what it leaves unbound.
     fn aimed(&mut self, r: &mut Rng) {
-        let search = [15, 15, 32, 23, 35][r.below(5)];
+        let search = [15, 15, 32, 23, 35, 36, 37, 38][r.below(8)];
         self.part(r, search);
         for _ in 0..r.below(3) {
             let label = [0, 17, 34][r.below(3)];
@@ -264,7 +270,7 @@ impl Group {
 
     /// Something that may use the label.
     fn side(&mut self, r: &mut Rng) {
-        let way = r.below(36);
+        let way = r.below(39);
         self.part(r, way);
     }
 
@@ -348,6 +354,21 @@ impl Group {
                 }
                 false => format!("{subject} luc:idx \"alpha\" ; luc:score ?r ."),
             },
+            // The same where the blank node is a node of the pattern too.
+            36 => {
+                let call = format!("{subject} luc:idx \"alpha\" ;");
+                let node = format!("_:n{i} . _:n{i} :p _:m .");
+                let read = format!("?score{i} {node} FILTER(?score{i} = luc:score)");
+                let written = format!("{call} luc:score {node}");
+                self.plain.push((written.clone(), format!("{call} {read}")));
+                written
+            }
+            // An item of what is found, which makes it no list.
+            37 => format!("{subject} luc:idx \"alpha\" ; rdf:first {node} ."),
+            // A list whose node has a successor, which the search doesn't read.
+            38 => format!(
+                "_:h{i} rdf:first {subject} ; rdf:rest rdf:nil ; luc:idx \"alpha\" ; :p _:m ."
+            ),
             // Calls that share a node: one's list, another's subject.
             26 => {
                 let list = format!("_:m rdf:first {subject} ; rdf:rest rdf:nil");
@@ -650,6 +671,7 @@ const VALUES: &[&str] = &[
     ":a :b",
     ":s :a",
     ":b UNDEF",
+    "UNDEF",
     "1 2",
     "7",
     "\"alpha\" \"alpha one\"",

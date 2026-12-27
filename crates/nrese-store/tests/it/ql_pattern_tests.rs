@@ -1452,9 +1452,87 @@ fn two_searches_of_one_node_read_the_scores_of_their_words() {
         "SELECT ?r ?t { VALUES (?w ?v) { (\"alpha\" \"beta\") } LATERAL { :a :p _:m .
             _:h luc:idx ?w ; luc:score ?r ; rdf:first ?q ; :p _:m .
             _:i luc:idx ?v ; luc:score ?t ; rdf:first ?q ; :p _:m } }",
+        // Nor is a name that gets a value, which the first node is made one with, the second search's.
+        "SELECT ?r ?t { VALUES ?u { :a } LATERAL { ?u :p _:m .
+            ?x luc:idx \"alpha\" ; luc:score ?r ; :p _:m . :a luc:idx \"beta\" ; luc:score ?t } }",
     ] {
         assert_eq!(read(stored, text).0, right, "{text}");
     }
+}
+
+/// Spec (the same: a score is a variable, and a list stands on blank nodes): `:a` is found and has an anonymous
+/// `:p`, so it is every node of these patterns. Statements that a search doesn't read join as statements, what it
+/// reads stays its own, and a solution outside that gives nothing changes nothing.
+#[test]
+fn a_search_beside_statements_of_its_own_predicates_finds_its_node() {
+    let word = "luc:idx \"alpha\"";
+    let list = "_:h rdf:first ?x ; rdf:rest rdf:nil";
+    let scored = ":a <http://www.ontotext.com/owlim/lucene#score> :a .";
+    let listed = ":a rdf:first :a ; rdf:rest rdf:nil .";
+    let mut wrong = Vec::new();
+    for (stored, outside, pattern) in [
+        // A score with a blank node: the stored one, whose object is a node of the pattern too.
+        (
+            scored,
+            "",
+            format!("?y {word} ; :p _:m . ?x {word} ; luc:score _:s . _:s :p _:m"),
+        ),
+        (
+            scored,
+            "",
+            format!("?x {word} ; luc:score _:s . _:s :p _:m . ?y {word} ; :p _:m"),
+        ),
+        (
+            scored,
+            "VALUES ?w { \"alpha\" } LATERAL",
+            "?y luc:idx ?w ; :p _:m . ?x luc:idx ?w ; luc:score _:s . _:s :p _:m".to_owned(),
+        ),
+        // A list whose item comes from outside, and whose node is written beside it.
+        (
+            listed,
+            "VALUES ?x { :a } LATERAL",
+            format!("{list} ; {word} ; :p _:m . :a :p _:m ; luc:score ?r"),
+        ),
+        (
+            "",
+            "VALUES ?x { :a } LATERAL",
+            format!("{list} ; {word} ; :p _:m . :a :p _:m ; luc:score ?r"),
+        ),
+        (
+            "",
+            "",
+            format!("{list} ; {word} ; :p _:m . :a :p _:m . ?x luc:score ?r"),
+        ),
+        // An item of the search's node, which is a list's node of another search.
+        (
+            ":a rdf:first :b .",
+            "VALUES ?w { \"alpha\" } LATERAL",
+            format!(
+                "?x luc:idx ?w ; rdf:first _:h . _:h rdf:first ?y ; rdf:rest rdf:nil ; {word} .
+                ?y luc:score ?r ; :p _:m . :a :p _:m"
+            ),
+        ),
+        // No value, and one, for the node of one search.
+        (
+            "",
+            "VALUES ?x { UNDEF } LATERAL",
+            format!("?x {word} ; luc:score ?r ; :p _:m . ?y {word} ; :p _:m"),
+        ),
+        (
+            "",
+            "VALUES ?x { UNDEF :a :b } LATERAL",
+            format!("?x {word} ; luc:score ?r ; :p _:m . ?y {word} ; :p _:m"),
+        ),
+    ] {
+        let more = format!(":a :label \"alpha\" . {stored}");
+        let text =
+            format!("SELECT DISTINCT ?x {{ {outside} {{ {pattern} }} FILTER(sameTerm(?x, :a)) }}");
+        let (got, told) = told(&more, &text);
+        if got != 1 {
+            wrong.push(format!("{got} rows, right 1, {told}: {text} {stored}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Spec (the same, and docs/ops/config-reference.md, `reasoner.equality_answers`: canonical answers give equal
@@ -1660,6 +1738,17 @@ fn a_score_of_a_third_node_is_no_search_s() {
                 "VALUES ?w { \"alpha\" }",
                 "?x luc:idx ?w ; :p _:m . ?y :p _:m . ?z :p _:m ; luc:score ?r",
                 0,
+            ),
+            // The predicate alone from outside: the score of the node it is written on.
+            (
+                "VALUES ?op { luc:score }",
+                "?x luc:idx \"alpha\" ; :p _:m . ?z :p _:m ; ?op ?r",
+                0,
+            ),
+            (
+                "VALUES ?op { luc:score }",
+                "?x luc:idx \"alpha\" ; ?op ?r ; :p _:m . ?z :p _:m",
+                1,
             ),
         ] {
             let text = format!("SELECT * {{ {outside} LATERAL {{ {pattern} }} }}");
