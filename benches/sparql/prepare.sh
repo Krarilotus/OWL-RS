@@ -13,10 +13,9 @@
 # generators run in throwaway containers named sparql-prep-*, capped (8 CPUs, 8 GB, lowest
 # priority) so that they never compete with a colleague's work on a shared host.
 set -euo pipefail
-# This job's names (scripts/lib/ns.sh): its containers and volumes; the shared datasets' volume.
+# This job's names (scripts/lib/ns.sh): its containers and volumes.
 NS_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$NS_ROOT/scripts/lib/ns.sh"
-DATA_VOLUME=$(ns_shared data)
 # Shared datasets are prepared one at a time per host (their staging, the .part and .parts
 # files, and their publication): this script runs again under the host's datasets lock.
 ns_serialize datasets "$0" "$@"

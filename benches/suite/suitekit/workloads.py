@@ -12,7 +12,6 @@ Workloads without a definition here are planned: the driver skips them and says 
 """
 from __future__ import annotations
 
-import os
 import re
 import sys
 from dataclasses import dataclass, field

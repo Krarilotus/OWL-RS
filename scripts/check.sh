@@ -127,7 +127,6 @@ mode=${1:-all}
 # changes the build's fingerprint, so the gate and plain clippy runs would not share
 # artifacts.
 export CARGO_BUILD_WARNINGS=deny
-[ "$mode" = --changed ] && mode=commit
 guarded=scripts/cargo-guarded.sh
 declare -a results=()
 # The temporary files and directories this run made, removed however it ends (an `exit` deep in a step too).

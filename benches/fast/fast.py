@@ -2344,12 +2344,7 @@ def case_manifest(catalog: list[dict], root: Path = ROOT) -> dict:
     fingerprint = hashlib.sha256(json.dumps([catalog, queries, series], sort_keys=True).encode()).hexdigest()
     return {"fingerprint": fingerprint, "series": series, "clients": clients,
             "counters": required_counters, "cache_modes": cache_modes,
-            "invocations": {c["name"]: invocation_plan(c) for c in catalog},
-            "invocation_series": {c["name"]: [
-                (["_", *([ready_name(c, " ".join(c["sweep"][i["sweep"]]))] if ready_timed(c) else [])]
-                 if c.get("sweep") else [s for s in series.get(c["name"], [])
-                 if c["name"] not in cache_modes or s.startswith(i["cache"] + "/")])
-                for i in invocation_plan(c)] for c in catalog}}
+            "invocations": {c["name"]: invocation_plan(c) for c in catalog}}
 
 
 def vector_recall(case: dict, expect: dict) -> dict[str, float]:
@@ -3169,7 +3164,6 @@ def clean(args) -> int:
     cleanup: what carries its namespace and checkout, nothing else, ns.clean); the fast data
     volume only with `--data`, by hand, and never while a container uses it: it is shared by
     every job on the host and holds copies of the verified inputs besides the generated data."""
-    import shutil
     if runtime() == "native":
         shutil.rmtree(SCRATCH, ignore_errors=True)
         files(f"rm -rf '{VOLUME_SCRATCH}'")

@@ -31,7 +31,6 @@ import hashlib
 import json
 import os
 import re
-import sys
 import time
 import urllib.error
 import urllib.parse
@@ -1416,7 +1415,3 @@ ADAPTERS = {a.key: a for a in (Nrese, NreseOxigraph, NreseFsst, Qlever, Oxigraph
 def adapter(key: str) -> Adapter | None:
     cls = ADAPTERS.get(key)
     return cls() if cls else None
-
-
-def warn(text: str):
-    print(text, file=sys.stderr)
