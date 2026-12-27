@@ -1579,7 +1579,8 @@ fn conditions(
             // transaction reads its base's witness, and may have deleted it.
             let mut stated = QuadPattern::all();
             stated.object = Some(witness);
-            let held = own.is_none() && snapshot.exists_in(ReadModel::Asserted, &stated);
+            let first = || (snapshot.quads_for_pattern_in(ReadModel::Asserted, &stated)).next();
+            let held = own.is_none() && first().is_some();
             let named = held.then(|| snapshot.decode(witness)).flatten();
             let what = named.map_or_else(|| "a literal".into(), |t| format!("the literal {t}"));
             completeness.incomplete(source, format!("the store holds {what}: {ILL_TYPED}"));

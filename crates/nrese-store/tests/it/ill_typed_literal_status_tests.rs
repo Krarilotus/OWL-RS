@@ -351,6 +351,33 @@ fn a_literal_a_transaction_deleted_is_not_named_inside_it() {
     }
 }
 
+/// Spec (contract A §6.5: a status pays per read only for what depends on that read): whether the
+/// store still holds the literal is read off its first statement. A version's second read counts
+/// no more deletions beside 12,800 statements with it than beside 64, where their commit deleted
+/// another.
+#[cfg(debug_assertions)]
+#[test]
+fn a_second_read_seeks_the_ill_typed_literal_to_its_first_statement() {
+    use nrese_engine::witness::{Site, get};
+    let counted = [64, 12_800].map(|n| {
+        let pipeline = open("owl2-dl", None);
+        update(&pipeline, "INSERT DATA { :a :d \"well\" . :b :d \"well\" }");
+        let held: String = (0..n)
+            .map(|i| format!(":s{i} :d \"abc\"^^xsd:integer . "))
+            .collect();
+        let body = format!("DELETE DATA {{ :a :d \"well\" }} ; INSERT DATA {{ {held} }}");
+        update(&pipeline, &body);
+        let store = pipeline.store();
+        read(store);
+        store.clear_query_cache();
+        let before = get(Site::TombstoneWords);
+        let (_, reasons) = read(store);
+        assert!(reasons.iter().any(|r| r.contains("\"abc\"")), "{reasons:?}");
+        get(Site::TombstoneWords) - before
+    });
+    assert!(counted[1] <= counted[0] + 5, "tombstone words: {counted:?}");
+}
+
 /// Deleting the literal restores the profile's normal verdict; on disk, after a reopen without
 /// a rebuild, too, with no rebuild (a store in memory rebuilds at its first commit anyway).
 #[test]
