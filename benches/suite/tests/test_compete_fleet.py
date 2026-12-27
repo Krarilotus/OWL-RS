@@ -123,7 +123,7 @@ class CompeteJobs(unittest.TestCase):
         self.assertLess(script.index("docker build"), script.index("fast.py compete"))
         self.assertIn(f"docker image rm {own}", script[script.index("trap "):script.index(" EXIT")])
         with patch.dict(os.environ, {"NRESE_DL_IMAGE": "nrese-bench/dl-reference:x"}):
-            self.assertEqual(fast.dl_image(), "nrese-bench/dl-reference:x")
+            self.assertEqual(fast.dl_image.__wrapped__(), "nrese-bench/dl-reference:x")  # not the name another test asked for before
 
     def test_a_job_takes_one_git_input_its_checkout(self):
         # The fleet stages one git input per job, its checkout (F150): a second would never be staged.
