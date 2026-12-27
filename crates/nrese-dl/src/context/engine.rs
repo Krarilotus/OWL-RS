@@ -17,6 +17,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use hashbrown::HashMap;
+// A poisoned lock means a worker panicked; the scope re-raises that panic anyway.
+pub(super) use nrese_exec::lock;
 
 use super::atoms::Atom;
 use super::memory::{Interval, Observer};
@@ -91,13 +93,6 @@ impl Context {
             self.queued.store(inbox.bytes(), Relaxed);
         }
     }
-}
-
-/// A poisoned lock means a worker panicked; the scope re-raises that panic anyway.
-pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 const BASE: usize = 256;

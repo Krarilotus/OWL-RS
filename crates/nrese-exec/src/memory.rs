@@ -778,9 +778,7 @@ mod imp {
 
     pub fn peak_process_bytes() -> Option<u64> {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
-        let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        Some(kib * 1024)
+        super::meminfo_bytes(&status, "VmHWM:")
     }
 
     /// Writing 5 resets the high-water mark to the resident set (Linux 4.0 on).
@@ -924,7 +922,8 @@ fn statm_bytes(text: &str, page: u64) -> Option<Statm> {
     })
 }
 
-/// A `/proc/meminfo` field (`MemTotal:`, `MemAvailable:`) in bytes.
+/// A `/proc/meminfo` field (`MemTotal:`, `MemAvailable:`) in bytes, or one of
+/// `/proc/self/status`, whose lines are alike.
 #[cfg(any(target_os = "linux", test))]
 fn meminfo_bytes(text: &str, field: &str) -> Option<u64> {
     let line = text.lines().find(|line| line.starts_with(field))?;

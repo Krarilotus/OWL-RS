@@ -85,6 +85,13 @@ pub use table::IdTable;
 /// A hash map keyed by term ids, with the fast hasher the operators use.
 pub type IdMap<V> = hashbrown::HashMap<u64, V, foldhash::fast::FixedState>;
 
+/// Locks `mutex`, one a panic poisoned too: for state whose owner tells that panic another way.
+pub fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// An unbound value (SPARQL `UNDEF`, from OPTIONAL or VALUES). Tag 15, which the engine never
 /// assigns; it sorts after every stored id.
 pub const UNDEF: u64 = u64::MAX;

@@ -11,9 +11,11 @@
 use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::pin;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Poll, Waker, ready};
 use std::time::{Duration, Instant};
+
+use crate::lock;
 
 type Shared<O> = Arc<(Mutex<State<O>>, Condvar)>;
 
@@ -49,10 +51,6 @@ const WAIT_CAP: Duration = Duration::from_secs(3600);
 pub const STOP_POLL: Duration = Duration::from_millis(50);
 
 type Fallback<O> = Box<dyn FnOnce() -> O + Send>;
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// One operation's end, recorded once: its reader and its guard, which records what
 /// `fallback` returns if it is dropped before any end.

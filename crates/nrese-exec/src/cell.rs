@@ -25,10 +25,11 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
 use crate::budget::{Budget, BudgetExceeded, Reservation};
+use crate::lock;
 use crate::terminal::{Guard, STOP_POLL, Terminal, terminal};
 
 /// How a build runs its parallel work, and so who may wait for it (the module docs).
@@ -44,10 +45,6 @@ pub enum Kind {
 /// value (or build it some other way that waits for nothing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Busy;
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// How a build ended, named by its builder ([`Builder::end`], [`Builder::finish`]).
 pub enum End<V> {
