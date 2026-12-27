@@ -766,6 +766,16 @@ class Planner(unittest.TestCase):
             with self.subTest(name), self.assertRaises(paired.Refused):
                 self.job(self.plan(**change))
 
+    def test_every_question_asked_of_the_server_is_refused_and_read_by_curl_s_microsecond(self):
+        """The server prints no settings and no precision, whichever of its questions a case times."""
+        asked = [c for c in rg.cases_registry.load() if c.get("tool", "").startswith("endpoint-")]
+        self.assertEqual({c["tool"] for c in asked}, set(fast.ENDPOINT_TOOLS))
+        for case in asked:
+            with self.subTest(case["name"]):
+                self.assertAlmostEqual(paired.step_of(case, "time/request", None, False, 1).unit, 1e-3)
+                with self.assertRaisesRegex(paired.Refused, "times the server"):
+                    self.job(self.plan(controls=[{"case": case["name"], "rows": None, "skips": "x", "changes": []}]))
+
     def test_what_is_said_of_the_release_gate_s_base_is_not_said_of_another_reference(self):
         """Spec (benches/release-tradeoffs.toml): v1.5's measurement build doesn't parse --memory-mib, so its tableau cases
         aren't run on `base`, a control or a failing input. A paired job calls its reference `base` too, and v1.5.0 parses

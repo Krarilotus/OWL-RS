@@ -2359,7 +2359,7 @@ MAX_RUNS, MAX_REPEAT = 2000, 30
 PROCESS_S = 15.0       # a case's fresh processes a pass, at most this long together ...
 MAX_PROCESSES = 5      # ... and at most this many (a process that started differently, outvoted)
 PROCESS_BLOCKS = 15    # only where this many blocks alone don't reach the target
-PROCESS_TOOLS = ("perf_lab", "tableau", "classify-el", "classify-horn", "endpoint-classify")
+PROCESS_TOOLS = ("perf_lab", "tableau", "classify-el", "classify-horn", "endpoint-classify", "endpoint-consistency")
 KEPT = ("runs", "warmup", "batch", "batch_queries", "repeat", "processes")
 BATCH_SAMPLE_MS = 0.05  # a batched sample lasts at least this (50 µs: the timer's steps far below)
 BATCH_BELOW_MS = 0.25   # queries batched: those whose 2 % loss is below the 5 µs resolution
@@ -3649,7 +3649,7 @@ def paired_plan(declared: dict, catalog: list[dict]) -> dict:
         case = by_name.get(name)
         if case is None:
             raise paired.Refused(f"no case {name} in the harness's benches/cases/: it goes there first, reviewed")
-        if case.get("tool") == "endpoint-classify":
+        if case.get("tool", "").startswith("endpoint-"):
             raise paired.Refused(f"{name} times the server, which prints no settings and no precision")
         if str(case.get("queries", "")).startswith("@watdiv"):
             raise paired.Refused(f"{name} reads WatDiv's query sets, a second git input, and the fleet takes one: another control")
