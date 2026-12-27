@@ -2564,6 +2564,43 @@ mod page_text_and_document_tests {
         );
     }
 
+    /// Spec: with `foreign=N` a small question's data stand in a store as a user has it: N statements more, four
+    /// properties with a fifth of them each and many with a hundred at most. They change no answer: beside the types of
+    /// other classes they have no term that the small data has, and no word that is searched for.
+    #[test]
+    fn foreign_statements_make_the_store_large_and_change_no_answer() {
+        type Asked = (Generator, &'static [(&'static str, u64)]);
+        let small: [Asked; 2] = [
+            (super::tiny, &[("things", 600), ("scarce", 1)]),
+            (super::outer, &[("rows", 20), ("values", 20)]),
+        ];
+        for (generator, params) in small {
+            let (plain, few) = answered(generator, params);
+            let (expect, lines) = answered(generator, &[params, &[("foreign", 20_000)]].concat());
+            assert_eq!(plain, expect);
+            assert_eq!(few, lines[..few.len()]);
+            let more = &lines[few.len()..];
+            assert_eq!(more.len(), 20_000);
+            let own: std::collections::BTreeSet<&String> = few.iter().flatten().collect();
+            let mut each = std::collections::BTreeMap::<&String, usize>::new();
+            for [s, p, o] in more {
+                *each.entry(p).or_default() += 1;
+                assert!(!own.contains(s) && !own.contains(o), "{s} {p} {o}");
+                assert!(*p == super::rdf("type") || !own.contains(p), "{p}");
+                for word in ["rare", "scarce", "alpha", "beta", "common"] {
+                    assert!(!o.contains(word), "{o}");
+                }
+            }
+            let mut sizes: Vec<usize> = each.into_values().collect();
+            sizes.sort_unstable_by(|a, b| b.cmp(a));
+            assert_eq!(sizes[..4], [4_000; 4]);
+            assert!(
+                sizes.len() == 44 && sizes[4..].iter().all(|&n| n == 100),
+                "{sizes:?}"
+            );
+        }
+    }
+
     /// Spec: `bare` texts have no `@` but a word that ends in `q`, a digit and `z`, every digit in
     /// turn, and no other text has a `q`; without `bare` all have an address.
     #[test]
