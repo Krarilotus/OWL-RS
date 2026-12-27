@@ -157,8 +157,10 @@ def print_queries(case: dict) -> dict:
         elif len(rest) >= 4:
             entry[form] = {"nrese_rows": rest[0], "printed_rows": rest[1], "same": rest[2] == "yes",
                            "status": rest[3], "expressible": True}
-    return {"verdicts": verdicts, "exit": code, "wall_s": round(wall, 1),
-            "error": err.strip().splitlines()[-1][:200] if code not in (0, 1) and err.strip() else ""}
+    # It ends with 1 where a printed query answers differently, and then says so; any other end is one before its last query.
+    whole = code == 0 or code == 1 and "printed queries answer differently" in err
+    return {"verdicts": verdicts, "exit": code, "wall_s": round(wall, 1), "whole": whole,
+            "error": "" if whole else (err.strip().splitlines() or ["no word"])[-1][:200]}
 
 
 def printed_dir(case: dict, form: str, verdicts: dict) -> Path | None:
@@ -512,8 +514,10 @@ def nrese_reading(case: dict, run: int) -> dict:
     answer = next((a for a in (check.get("got"), result.get("answer"), result.get("hash"), result.get("subsumptions")) if a is not None), None)
     right = record["status"] in ("ok", "off-route")  # off its route, an answer is still right and its time its own
     ms = record.get("metric")
-    if case.get("tool") == "endpoint-classify" and ms is not None:
-        ms += result["load_ms"]  # the case's own time is the request alone; a reference's starts at the file
+    # From the file to the answer, as a reference's: what the case's own time leaves out of that, or counts after it.
+    apart, sign = {"endpoint-classify": ("load_ms", 1), "classify-horn": ("read", 1), "classify-el": ("write", -1)}.get(case.get("tool"), ("", 0))
+    if sign and ms is not None:
+        ms += sign * result[apart]
     return {"status": record["status"], "answer": str(answer) if answer is not None and (right or record["status"] == "wrong") else None,
             "ms": ms if right else None, "detail": "; ".join(record.get("notes", []))}
 
@@ -729,7 +733,9 @@ def compete(args) -> int:
             not_expressible = sum(1 for f in printed["verdicts"].values() if not f.get("paths", {}).get("expressible", True))
             print(f"  printer: {len(printed['verdicts'])} queries; same rows as NRESE: paths {fast_counts['paths']}, "
                   f"values {fast_counts['values']}; not expressible: {not_expressible}")
-            for form in () if args.counts_only else ("paths", "values"):
+            if not printed["whole"]:
+                result["no_runner"].append(f"rewritten: NRESE's printer failed, exit {printed['exit']}: {printed['error']}")
+            for form in () if args.counts_only or not printed["whole"] else ("paths", "values"):
                 directory = printed_dir(case, form, printed["verdicts"])
                 if directory is None:
                     result["no_runner"].append(f"rewritten-{form}: no printed query with NRESE's rows")
@@ -745,7 +751,7 @@ def compete(args) -> int:
     for (name, semantics), (case, systems) in jobs.items():
         copy_volume_files(case)
         if semantics == "closure" and export_closure(case) is None:
-            report["cases"][name]["no_runner"].append("closure export failed")
+            report["cases"][name]["no_runner"].append("closure: NRESE's export failed")
             continue
         queries = fast.cache_log() if case.get("queries") == "@cache-log" else None
         # A case's tracks (defaults, best configuration) each run with their own settings.
@@ -782,6 +788,7 @@ def compete(args) -> int:
     outcomes = {c["name"]: c.get("outcome", "ok") for c in cases}
     failed = {case: f"{r['status']} {r['detail']}" for case, found in report["cases"].items() for c in found["comparisons"].values()
               for r in c.get("nrese_runs", []) if r["status"] not in ("ok", "off-route", outcomes[case])}
+    failed |= {case: why for case, found in report["cases"].items() for why in found["no_runner"] if "NRESE's" in why and " failed" in why}
     for case, why in failed.items():
         print(f"NRESE's own run failed: {case}: {why}")
     return 1 if broken or failed else 0
