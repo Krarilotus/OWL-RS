@@ -1441,7 +1441,9 @@ mod tests {
 
     #[test]
     fn a_watch_trips_past_its_limit_and_stays_tripped() {
-        assert!(!MemoryWatch::new(u64::MAX).exceeded());
+        let within = MemoryWatch::new(u64::MAX);
+        assert!(!within.exceeded());
+        assert!(!within.exceeded(), "nor asked again between two readings");
         let watch = MemoryWatch::new(1);
         assert!(watch.exceeded());
         assert!(watch.exceeded());
