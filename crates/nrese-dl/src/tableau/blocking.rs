@@ -64,8 +64,8 @@ pub struct Blocking {
     /// rechecked harmlessly).
     blocked_by: HashMap<u32, Vec<u32>>,
     /// The pass a node was last queued in.
-    queued: Vec<u32>,
-    pass: u32,
+    queued: Vec<u64>,
+    pass: u64,
     /// The nodes the ≥-rule must look at again (checked or changed since its last pass):
     /// these, and every node from `expand_from` on.
     pub expand: Vec<u32>,
@@ -209,7 +209,7 @@ impl Engine<'_> {
         if !self.config.incremental_blocking {
             floor = touched.iter().copied().fold(floor, u32::min);
         }
-        self.blocking.pass = self.blocking.pass.wrapping_add(1);
+        self.blocking.pass += 1;
         if self.blocking.cache.len() < len as usize {
             self.blocking.cache.resize(len as usize, Cached::default());
         }
