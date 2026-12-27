@@ -89,8 +89,8 @@ accepts everything they hold, the other rows' rises too. A release's own table i
 stays first until it is back, or until the row gets a wider `bound` in `night.toml`, which then holds against the release and
 every night too. A row with a wider bound that is above its best by more than 0.5 % says so in words, whatever else it says.
 
-- Only the same row counts: its definition, its query's and update's text, for a landing row the runner's source, and
-  the head's own answer. A row that isn't comparable with the release is held against a night when it wasn't either. If the
+- Only the same row counts: its definition, the text of its query, update and rules, for a landing row the runner's source,
+  and the head's own answer. A row that isn't comparable with the release is held against a night when it wasn't either. If the
   perf lab has changed, the row says so: the change may then be the lab's.
 - Only a table whose processes started like today's counts: relative paths, a fixed environment, the same settings of the C
   library. After a change of these the first table says in its first line that the tool has changed; count the heads that
@@ -110,8 +110,8 @@ every night too. A row with a wider bound that is above its best by more than 0.
 | **gain shrank** | the row's bound is below 0, a gain that has to stay, and it no longer does |
 | **unsteady** | the spread leaves open whether the change is beyond the bound |
 | fits, **no longer fits** | the query was answered within the row's memory limit, or no more on the head; it is not counted |
-| not comparable, not compared | the sides answer differently, or one of them doesn't build; both are one program |
-| no count | a run failed or answered wrongly; every row, if the job didn't end well or a file is missing |
+| not comparable, not compared | the sides answer differently, or keep different parts of the answer in the cache; one of them doesn't build, or both are one program |
+| no count | a run failed or answered wrongly, or didn't keep the answer of a `kept-` row; every row, if the job didn't end well or a file is missing |
 
 - **Code lines missed, branches mispredicted,** the release to the head, a call: for the smallest rows, simulated in three
   runs beside the five, with a second-level cache (`[code]` in `night.toml`). A query can be slower at the same count because the
