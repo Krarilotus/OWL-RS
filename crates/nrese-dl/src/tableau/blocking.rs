@@ -417,10 +417,15 @@ impl Engine<'_> {
         }
     }
 
-    /// Recomputes every node's blocking status from scratch.
+    /// Recomputes every node's blocking status from scratch, to read a finished graph: the
+    /// ≥-rule's list stays as it is.
     pub fn recompute_blocking(&mut self) {
+        let expand = std::mem::take(&mut self.blocking.expand);
+        let from = self.blocking.expand_from;
         self.g.full_from = 0;
         self.update_blocking();
+        self.blocking.expand = expand;
+        self.blocking.expand_from = from;
     }
 
     /// The oracle: every node's status as a recomputation from scratch has it (panics on
