@@ -34,6 +34,8 @@
 //! `STRUUID` or `BNODE` (evaluated per row: fewer rows, other draws), and without
 //! variables.
 
+use std::collections::HashSet;
+
 use nrese_rdf::Variable;
 use nrese_sparql_syntax::algebra::{Expression, Function, GraphPattern};
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern};
@@ -443,11 +445,23 @@ fn covers(pattern: &GraphPattern, variables: &[Variable]) -> bool {
     variables.iter().all(|v| bound.contains(v))
 }
 
+/// The most variables that are looked through one by one: hashing so few costs more.
+const LOOKED_THROUGH: usize = 32;
+
 /// The variables bound in every solution of `pattern`.
 pub(crate) fn certain(pattern: &GraphPattern) -> Vec<Variable> {
-    let mut out = Vec::new();
+    let (mut out, mut seen) = (Vec::<Variable>::new(), HashSet::new());
     let mut add = |variable: &Variable| {
-        if !out.contains(variable) {
+        if out.len() < LOOKED_THROUGH {
+            if !out.contains(variable) {
+                out.push(variable.clone());
+            }
+            return;
+        }
+        if seen.is_empty() {
+            seen.extend(out.iter().cloned());
+        }
+        if seen.insert(variable.clone()) {
             out.push(variable.clone());
         }
     };
@@ -479,11 +493,16 @@ pub(crate) fn certain(pattern: &GraphPattern) -> Vec<Variable> {
         // What every input binds.
         GraphPattern::Union { inputs } => {
             if let Some((first, rest)) = inputs.split_first() {
-                let rest: Vec<Vec<Variable>> = rest.iter().map(certain).collect();
-                certain(first)
-                    .iter()
-                    .filter(|v| rest.iter().all(|other| other.contains(v)))
-                    .for_each(&mut add);
+                let mut all = certain(first);
+                for bound in rest.iter().map(certain) {
+                    if all.len() <= LOOKED_THROUGH {
+                        all.retain(|v| bound.contains(v));
+                    } else {
+                        let bound: HashSet<Variable> = bound.into_iter().collect();
+                        all.retain(|v| bound.contains(v));
+                    }
+                }
+                return all;
             }
         }
         GraphPattern::Graph { name, inner } => {
@@ -846,5 +865,28 @@ mod tests {
             pushed("{ ?a :p ?b . ?b :q+ ?c FILTER(?a = :x) } UNION { ?a :r ?b }"),
             written("{ { ?a :p ?b FILTER(?a = :x) } ?b :q+ ?c } UNION { ?a :r ?b }")
         );
+    }
+
+    /// Each once, in the order the pattern names them, however many there are.
+    #[test]
+    fn many_certainly_bound_variables_are_named_once_each() {
+        let chain = |from: usize, to: usize| {
+            let triple = |i: usize| format!("?v{i} :p ?v{} . ", i + 1);
+            (from..to).map(triple).collect::<String>()
+        };
+        let certain = |group: String| {
+            let names = super::certain(&group_of(&group));
+            let names: Vec<String> = names.iter().map(|v| v.as_str().to_owned()).collect();
+            names
+        };
+        let named = |from: usize, to: usize| -> Vec<String> {
+            (from..=to).map(|i| format!("v{i}")).collect()
+        };
+        for n in [2, 31, 32, 80] {
+            let twice = format!("{} {}", chain(0, n), chain(0, n));
+            assert_eq!(certain(twice), named(0, n));
+            let either = format!("{{ {} }} UNION {{ {} }}", chain(0, n), chain(1, n + 1));
+            assert_eq!(certain(either), named(1, n));
+        }
     }
 }

@@ -91,6 +91,8 @@ mod sideways;
 #[cfg(test)]
 mod spare_room_tests;
 mod spatial;
+#[cfg(test)]
+mod stop_tests;
 mod stream;
 mod strings;
 mod substitute;
@@ -1669,6 +1671,16 @@ impl Solutions {
     fn column(&self, variable: &Variable) -> Option<usize> {
         self.vars.iter().position(|v| v == variable)
     }
+}
+
+/// Whether the request is stopped, cancelled or past its time: what a loop over a query's parts asks
+/// at each step, as a query may be long. What the loop then leaves unfinished is never used: the
+/// query ends with [`Context::check`]'s error, or [`crate::Resources::check`]'s.
+#[cfg_attr(test, track_caller)]
+fn stopped(stop: Option<&CancellationToken>) -> bool {
+    #[cfg(test)]
+    stop_tests::asked();
+    stop.is_some_and(CancellationToken::is_cancelled)
 }
 
 struct Context<'a> {
@@ -3682,6 +3694,9 @@ impl<'a> Context<'a> {
                 None => {
                     let mut vars = Vec::new();
                     for triple in triples {
+                        if stopped(self.cancellation.as_ref()) {
+                            return Err(QueryEvaluationError::Cancelled.into());
+                        }
                         for v in triple_variables(triple) {
                             if !vars.contains(&v) {
                                 vars.push(v);
@@ -3964,7 +3979,13 @@ impl<'a> Context<'a> {
             by.is_some() && scans[order[at]].vars().iter().filter(known).eq(by)
         };
         let in_order: Vec<bool> = match limit {
-            Some(_) => (0..order.len()).map(|at| at > 0 && in_order(at)).collect(),
+            Some(_) => (0..order.len())
+                .map(|at| {
+                    let goes_on = !stopped(self.cancellation.as_ref());
+                    goes_on.then(|| at > 0 && in_order(at))
+                })
+                .collect::<Option<_>>()
+                .ok_or(QueryEvaluationError::Cancelled)?,
             None => Vec::new(),
         };
         let head = limit
@@ -4071,6 +4092,9 @@ impl<'a> Context<'a> {
             // than that one gave rows, however many rows the joins before it made of them.
             let first_rows = result.table.len();
             for (step, &next) in order.iter().enumerate().skip(from) {
+                if stopped(self.cancellation.as_ref()) {
+                    return Err(QueryEvaluationError::Cancelled.into());
+                }
                 let start = Instant::now();
                 let shared: Vec<Variable> = scans[next]
                     .vars()
@@ -4376,6 +4400,9 @@ impl<'a> Context<'a> {
                 None => {
                     let mut vars = result.vars.clone();
                     for triple in triples {
+                        if stopped(self.cancellation.as_ref()) {
+                            return Err(QueryEvaluationError::Cancelled.into());
+                        }
                         for v in triple_variables(triple) {
                             if !vars.contains(&v) {
                                 vars.push(v);
@@ -4419,6 +4446,9 @@ impl<'a> Context<'a> {
             .collect();
         let mut left: Vec<usize> = (0..scans.len()).collect();
         while !left.is_empty() {
+            if stopped(self.cancellation.as_ref()) {
+                return Err(QueryEvaluationError::Cancelled.into());
+            }
             let connected = |i: &usize| {
                 scans[*i].vars().iter().any(|v| result.column(v).is_some())
                     || triple_joins::link(filters, &result, &scans[*i], &self.snapshot).is_some()
@@ -4747,6 +4777,8 @@ impl<'a> Context<'a> {
             .iter()
             .zip(counts)
             .zip(&own)
+            // Stopped, the rest is left out: [`Self::with_sets`] plans nothing then.
+            .take_while(|_| !stopped(self.cancellation.as_ref()))
             .map(|((scan, &count), own)| {
                 let star = match &scan.slots[0] {
                     Slot::Var(v) => self.star(scan, count, index_of(v.clone())),
@@ -5168,7 +5200,8 @@ impl<'a> Context<'a> {
     }
 
     /// `scans` as a worst-case-optimal join's patterns over their variables, if they are a
-    /// cyclic BGP the executor joins so: at least three patterns, all in the default graph.
+    /// cyclic BGP the executor joins so: at least three patterns, all in the default graph. `None`
+    /// for a stopped request too, whose planning then ends it.
     fn cyclic_patterns(
         &self,
         scans: &[ScanPattern],
@@ -5178,25 +5211,32 @@ impl<'a> Context<'a> {
         }
         let mut vars: Vec<Variable> = Vec::new();
         for scan in scans {
+            if stopped(self.cancellation.as_ref()) {
+                return None;
+            }
             for v in scan.vars() {
                 if !vars.contains(&v) {
                     vars.push(v);
                 }
             }
         }
-        let patterns: Vec<[wcoj::Pos; 3]> = scans
+        let patterns: Option<Vec<[wcoj::Pos; 3]>> = scans
             .iter()
             .map(|scan| {
+                if stopped(self.cancellation.as_ref()) {
+                    return None;
+                }
                 // Default-graph patterns only: the graph is constant.
-                [0, 1, 2].map(|c| match &scan.slots[c] {
+                Some([0, 1, 2].map(|c| match &scan.slots[c] {
                     Slot::Const(id) => wcoj::Pos::Const(id.raw()),
                     Slot::Var(v) => {
                         wcoj::Pos::Var(vars.iter().position(|x| x == v).expect("collected above"))
                     }
                     Slot::Merged => unreachable!("only the graph position is merged"),
-                })
+                }))
             })
             .collect();
+        let patterns = patterns?;
         wcoj::cyclic(&patterns, vars.len()).then_some((vars, patterns))
     }
 

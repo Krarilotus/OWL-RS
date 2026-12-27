@@ -224,8 +224,17 @@ fn decode(unseen: &std::cell::RefCell<Vec<Term>>, snapshot: &Snapshot, id: u64) 
 }
 
 impl Rewriter<'_> {
+    /// Whether the request is stopped ([`super::stopped`]).
+    #[cfg_attr(test, track_caller)]
+    fn stopped(&self) -> bool {
+        super::stopped(self.stop.and_then(|s| s.cancellation.as_ref()))
+    }
+
     fn walk(&mut self, pattern: &GraphPattern, needed: &Needed, set: bool) -> GraphPattern {
         use GraphPattern as P;
+        if self.stopped() {
+            return P::default();
+        }
         let boxed = |p: GraphPattern| Box::new(p);
         // What the rewriting doesn't enter here may miss answers (design §7).
         if !self.named.is_empty()
@@ -271,14 +280,18 @@ impl Rewriter<'_> {
                         .enumerate()
                         .filter(|(_, input)| !is_written(input))
                         .map(|(i, input)| {
+                            if self.stopped() {
+                                return None;
+                            }
                             let others = mentions
                                 .iter()
                                 .enumerate()
                                 .filter(|&(j, _)| j != i)
                                 .flat_map(|(_, m)| m.iter().cloned());
-                            self.walk(input, &needed.with(others), set)
+                            Some(self.walk(input, &needed.with(others), set))
                         })
-                        .collect(),
+                        .collect::<Option<_>>()
+                        .unwrap_or_default(),
                 };
                 if one { P::join_all(vec![join]) } else { join }
             }
@@ -552,6 +565,9 @@ impl Rewriter<'_> {
     /// A basic graph pattern, rewritten if the QL part of the schema adds to it.
     fn bgp(&mut self, patterns: &[TriplePattern], needed: &Needed, set: bool) -> GraphPattern {
         let (mut cq, mut terms, mut places) = self.query(patterns, needed);
+        if self.stopped() {
+            return GraphPattern::default();
+        }
         // A term the query uses as a predicate and never as a class, which the axioms can
         // make hold of an individual no statement names.
         let predicate = |t: u64| {
@@ -1116,6 +1132,9 @@ impl Rewriter<'_> {
         };
         let mut atoms = Vec::new();
         for (n, triple) in patterns.iter().enumerate() {
+            if self.stopped() {
+                break;
+            }
             let term = |t: &TermPattern, terms: &mut Vec<TermPattern>| -> Option<QTerm> {
                 match t {
                     TermPattern::Variable(_) | TermPattern::BlankNode(_) => {

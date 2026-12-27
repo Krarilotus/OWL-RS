@@ -13,15 +13,18 @@ use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::{Node, NodeMut};
 
 use super::{mentioned, used};
+use crate::CancellationToken;
+use crate::native::stopped;
 
 /// `pattern` as the rewriting reads it where patterns of one group share a blank node (`None` if
 /// none do): a label on both sides of a path, a `VALUES` or a `BIND` is one existential (SPARQL
 /// 1.1 Query's erratum query-17: a label may be reused across property paths), so the triples
 /// connected with it are brought into one basic graph pattern, one conjunctive query. The query
-/// returns `returned`, or what `pattern` binds.
+/// returns `returned`, or what `pattern` binds. `stop` is the request's, asked at each step.
 pub(crate) fn gathered(
     pattern: &GraphPattern,
     returned: Option<&[Variable]>,
+    stop: Option<&CancellationToken>,
 ) -> Option<GraphPattern> {
     let (_, outside, blanks) = holds(pattern);
     (blanks > 1).then_some(())?;
@@ -45,6 +48,9 @@ pub(crate) fn gathered(
     // Each with whether it is asked for a set, in which nothing tells copies apart.
     let mut stack = vec![(NodeMut::Pattern(&mut copy), false)];
     while let Some((node, set)) = stack.pop() {
+        if stopped(stop) {
+            return None;
+        }
         match node {
             NodeMut::Pattern(p) if !entered(p) => {}
             // An aggregate's `EXISTS` isn't read.
@@ -53,9 +59,9 @@ pub(crate) fn gathered(
             }
             NodeMut::Pattern(p) => {
                 if let GraphPattern::Join { inputs } = p {
-                    drop_paths(inputs, &labels, &read, open, set);
+                    drop_paths(inputs, &labels, &read, open, set, stop);
                     if !calls {
-                        across_bind(inputs, &labels, &read, open);
+                        across_bind(inputs, &labels, &read, open, stop);
                     }
                     gather(inputs, &labels, open);
                     *p = GraphPattern::join_all(std::mem::take(inputs));
@@ -127,6 +133,7 @@ fn drop_paths(
     read: &HashSet<Variable>,
     open: &HashSet<TriplePattern>,
     set: bool,
+    stop: Option<&CancellationToken>,
 ) {
     use nrese_sparql_syntax::algebra::PropertyPathExpression as Path;
     let mut held: Vec<TermPattern> = Vec::new();
@@ -159,7 +166,7 @@ fn drop_paths(
     let draws = |e: &Expression| e.find(&mut super::pushdown::draw);
     let each = |(v, e): &(Variable, Expression)| read.contains(v) && draws(e);
     let mut stack: Vec<&mut GraphPattern> = inputs.iter_mut().collect();
-    while let Some(p) = stack.pop() {
+    while let Some(p) = stack.pop().filter(|_| !stopped(stop)) {
         match p {
             GraphPattern::Extend { bindings, .. } if bindings.iter().any(each) => {}
             GraphPattern::Extend { inner, .. } => stack.push(inner),
@@ -185,6 +192,7 @@ fn across_bind(
     labels: &HashSet<Variable>,
     read: &HashSet<Variable>,
     open: &HashSet<TriplePattern>,
+    stop: Option<&CancellationToken>,
 ) {
     let [GraphPattern::Extend { inner, bindings }, after @ ..] = &mut inputs[..] else {
         return;
@@ -215,7 +223,7 @@ fn across_bind(
     late.extend(binds().flat_map(|(_, e)| used(e)));
     late.retain(|v| !certain.contains(v));
     let after = after.iter_mut().map(|p| (p, late.clone())).collect();
-    if let Some(mut up) = taken(after, &both, open) {
+    if let Some(mut up) = taken(after, &both, open, stop) {
         up.insert(0, std::mem::take(&mut **inner));
         **inner = GraphPattern::join_all(up);
         return;
@@ -237,7 +245,7 @@ fn across_bind(
             p => inside.push((p, read)),
         }
     }
-    let down = taken(inside, &both, open);
+    let down = taken(inside, &both, open, stop);
     inputs.extend(down.into_iter().flatten());
 }
 
@@ -248,6 +256,7 @@ fn taken(
     mut inputs: Vec<(&mut GraphPattern, HashSet<Variable>)>,
     labels: &HashSet<Variable>,
     open: &HashSet<TriplePattern>,
+    stop: Option<&CancellationToken>,
 ) -> Option<Vec<GraphPattern>> {
     let mut parts = Vec::new();
     for (i, (input, not)) in inputs.iter().enumerate() {
@@ -257,6 +266,9 @@ fn taken(
         let (mut stay, mut left) = parted(patterns.clone(), open);
         let (mut reached, mut out) = (labels.clone(), Vec::new());
         loop {
+            if stopped(stop) {
+                return None;
+            }
             let near = |t: &TriplePattern| touched(t).iter().any(|v| reached.contains(v));
             let (now, far): (Vec<_>, Vec<_>) = left.into_iter().partition(near);
             left = far;
