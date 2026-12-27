@@ -229,8 +229,7 @@ impl DirectResults<'_> {
     /// dictionary terms ([`Snapshot::with_views`]).
     ///
     /// Always built into the loop over the rows: as a call it takes the two lookups under `view` out
-    /// of the loop with it, 40 to 55 instructions more for each value written. A hint (`#[inline]`)
-    /// changed nothing.
+    /// of the loop with it. A hint (`#[inline]`) isn't enough.
     #[inline(always)]
     fn id<'v>(&self, id: u64, view: &'v dyn Fn(TermId) -> Option<TermView<'v>>, out: &mut Vec<u8>) {
         let format = self.format.results_format();
