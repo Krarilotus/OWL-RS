@@ -428,3 +428,37 @@ fn unequal_values_past_the_patterns_of_one_set_are_searched() {
         assert_eq!(verdict, *want, "{of:?}");
     }
 }
+
+/// Spec (OWL 2 Structural Specification, 9.4 and 11.2): a defined datatype has the values of
+/// its range, however many definitions share one; of one defined through itself no value is
+/// certain and none that its range allows is ruled out.
+#[test]
+fn a_defined_datatype_has_the_values_of_its_range() {
+    let mut f = Fixture::new();
+    let integer = f.r(DataRange::Datatype(f.integer));
+    let top = f.r(DataRange::Datatype(1000));
+    let mut definitions = HashMap::new();
+    for i in 0..60 {
+        let below = [0, 1].map(|side| f.r(DataRange::Datatype(1002 + 2 * i + side)));
+        let both = f.r(DataRange::And(below.to_vec()));
+        definitions.extend([(1000 + 2 * i, both), (1001 + 2 * i, both)]);
+    }
+    definitions.extend([(1120, integer), (1121, integer)]);
+    let mut parts: Vec<_> = (2000..4000)
+        .map(|name| f.r(DataRange::Datatype(name)))
+        .collect();
+    let itself = parts[0];
+    parts.push(integer);
+    let within = f.r(DataRange::And(parts));
+    definitions.extend((2000..4000).map(|name| (name, within)));
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), definitions);
+    ranges.finish();
+    let (one, text) = (
+        Value::Real(Rational::integer(1).unwrap()),
+        Value::String("a".into()),
+    );
+    let values = ranges.eval(top);
+    assert!(values.is_exact() && values.under.contains(&one) && !values.over.contains(&text));
+    let values = ranges.eval(itself);
+    assert!(!values.is_exact() && !values.under.contains(&one) && values.over.contains(&one));
+}
