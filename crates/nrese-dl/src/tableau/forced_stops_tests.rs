@@ -244,3 +244,22 @@ fn a_refutation_at_hand_is_not_lost_to_the_deadline() {
         "four are more than three"
     );
 }
+
+/// The answer doesn't depend on the thread it runs on.
+#[test]
+fn a_large_restriction_is_checked() {
+    use super::engine::Engine;
+    use super::search::{End, Seed};
+    let min = |thing| ClassExpr::Min(1_000, ObjProp::Named(10), thing);
+    let mut o = star(min, 1_000..2_000, 1_000);
+    o.sources.resize_with(o.axioms.len(), Vec::new);
+    let program = compiled(&o);
+    let mut engine = Engine::new(&program, &Config::default());
+    assert_eq!(engine.run(&Seed::none()), End::Model);
+    let looked = std::thread::scope(|scope| {
+        let small = std::thread::Builder::new().stack_size(64 << 10);
+        let look = || engine.look_at_every_node().ok();
+        small.spawn_scoped(scope, look).expect("starts").join()
+    });
+    assert_eq!(looked.expect("ends"), Some(false), "it is met");
+}
