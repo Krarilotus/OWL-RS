@@ -86,8 +86,8 @@ ratio to the release stands above its lowest in them, and at which commit that w
 than its bound, or above any other of them, both spreads taken off, stands first every night, whatever it says against
 the release, until it is back or somebody accepts it: from then on, the tables before that day are no longer given. That
 accepts everything they hold, the other rows' rises too. A release's own table is always given, so what stands above that
-stays first until it is back: there is no way yet to accept a single row. A row with a wider bound that is above its best
-by more than 0.5 % says so in words, whatever else it says.
+stays first until it is back, or until the row gets a wider `bound` in `night.toml`, which then holds against the release and
+every night too. A row with a wider bound that is above its best by more than 0.5 % says so in words, whatever else it says.
 
 - Only the same row counts: its definition, its query's and update's text, for a landing row the runner's source, and
   the head's own answer. A row that isn't comparable with the release is held against a night when it wasn't either. If the
