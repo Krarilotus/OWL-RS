@@ -193,7 +193,8 @@ class Step(NamedTuple):
 
 
 # The precision of a tool that says nothing of it (v1.5.0 and later): what its source prints, in ms.
-SILENT_MS = {"perf_lab": 1e-3, "tableau": 1e-3, "classify-horn": 0.1, "classify-el": 0.1, "endpoint-classify": 1e-3}
+SILENT_MS = {"perf_lab": 1e-3, "tableau": 1e-3, "classify-horn": 0.1, "classify-el": 0.1, "endpoint-classify": 1e-3,
+             "endpoint-consistency": 1e-3}
 
 
 def step_of(case: dict, row: str, digits: int | None, batched: bool, grid_ns: int) -> Step:

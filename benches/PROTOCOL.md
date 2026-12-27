@@ -533,6 +533,8 @@ The release gate asks whether any workload lost; this asks how much one fix can 
   the digest its attempt recorded before anything was timed; and that the report and the settings read before the first
   block, kept as they were when it began, are of the job's latest attempt, the report of these very passes. It reads the
   cases as the harness holds them.
+- *One host.* A look builds and reads the settings on the host that times it, beside other work, and has that host
+  alone from its first block.
 - *The clock.* Each raw reading is checked by its printed unit, which the tool declares (`time_digits`; a tool that says
   nothing prints as v1.5.0 does); the clock's own grid is measured in every block. What the two may add to a bound is at
   most a tenth of the precision, else the row stays undecided.

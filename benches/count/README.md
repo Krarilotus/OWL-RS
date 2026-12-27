@@ -85,8 +85,9 @@ share can cost far more time than instructions, so only a time beside a row clea
 ratio to the release stands above its lowest in them, and at which commit that was. A row that is above it by more
 than its bound, or above any other of them, both spreads taken off, stands first every night, whatever it says against
 the release, until it is back or somebody accepts it: from then on, the tables before that day are no longer given. That
-accepts everything they hold, the other rows' rises too. A row with a wider bound that is above its best by more than
-0.5 % says so in words, whatever else it says.
+accepts everything they hold, the other rows' rises too. A release's own table is always given, so what stands above that
+stays first until it is back, or until the row gets a wider `bound` in `night.toml`, which then holds against the release and
+every night too. A row with a wider bound that is above its best by more than 0.5 % says so in words, whatever else it says.
 
 - Only the same row counts: its definition, its query's and update's text, for a landing row the runner's source, and
   the head's own answer. A row that isn't comparable with the release is held against a night when it wasn't either. If the
@@ -94,7 +95,8 @@ accepts everything they hold, the other rows' rises too. A row with a wider boun
 - Only a table whose processes started like today's counts: relative paths, a fixed environment, the same settings of the C
   library. After a change of these the first table says in its first line that the tool has changed; count the heads that
   hold a best once more.
-- Only a head in this head's history counts, so a package isn't held against a line it doesn't hold.
+- Only a head in this head's history counts, so a package isn't held against a line it doesn't hold; and a
+  release's tag (`v1.5.1`), which every head is held against, though a patch release stands on a branch of its own.
 - "Not known" is not "unchanged". Under the table stands how many rows have a best, and which tables were left out.
 
 **A table clears only what its rows run.** A change in code that no row runs shows as no more.
