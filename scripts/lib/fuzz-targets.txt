@@ -36,6 +36,7 @@ nrese-engine:lib:engine::snapshot::point_tests::a_point_read_answers_the_quads_a
 nrese-engine:lib:index::model_tests::a_range_one_run_alone_holds_is_read_by_column
 nrese-engine:lib:index::model_tests::arbitrary_compaction_windows_preserve_contents
 nrese-engine:lib:index::model_tests::default_graph_versions_turn_into_quad_versions_at_a_named_graph
+nrese-engine:lib:index::model_tests::listing_graphs_matches_a_scan_while_graphs_empty_and_fill
 nrese-engine:lib:index::model_tests::old_versions_are_unaffected_by_later_writes
 nrese-engine:lib:index::model_tests::random_commits_with_policy_compaction_match_the_model
 nrese-fuzz:it:parsers_hold_on_their_corpora_and_mutations

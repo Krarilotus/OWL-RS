@@ -309,6 +309,95 @@ fn a_range_one_run_alone_holds_is_read_by_column() {
     }
 }
 
+/// Spec (`IndexVersion::next_named_graph`): the graphs that hold a visible quad, in order, as a
+/// full scan has them, over several runs and once they are merged: with graphs a commit
+/// creates, two it empties, one that loses its first quad, one its first 39 and every one its
+/// last. The skip takes a search in each run and, where a graph's first quad is deleted, the
+/// graph's count; it merges none of the runs' keys (a merge decodes a block of them for the one
+/// it takes), however many are deleted.
+#[test]
+fn listing_graphs_merges_no_keys() {
+    use crate::witness::{Site, get};
+    let quad = |g: u64, s: u64| EncodedQuad::new(term(s), term(1), term(2), graph(g));
+    let listed = |version: &IndexVersion| -> (Vec<TermId>, u64) {
+        let before = get(Site::MergeWork);
+        let graphs = std::iter::successors(version.next_named_graph(None), |&g| {
+            version.next_named_graph(Some(g))
+        });
+        let graphs = graphs.collect();
+        (graphs, get(Site::MergeWork) - before)
+    };
+    let scanned = |version: &IndexVersion| -> Vec<TermId> {
+        let graphs: BTreeSet<_> = version.scan(&QuadPattern::all()).map(|q| q.graph).collect();
+        (graphs.into_iter().filter(|g| !g.is_default_graph())).collect()
+    };
+    // The default graph and 1 to 200, three quads each, but forty in the hundredth.
+    let base = (0..=200).flat_map(|g| [quad(g, 0), quad(g, 1), quad(g, 2)]);
+    let base = base.chain((3..40).map(|s| quad(100, s)));
+    let mut version = IndexVersion::from_quads(Layout::Quads, base.collect());
+    let created: Vec<_> = (201..=210).map(|g| quad(g, 0)).collect();
+    let later: Vec<_> = (1..=200).map(|g| quad(g, 2)).collect();
+    // Two in a row, so that a skip past one meets the other.
+    let emptied = [50, 51].map(|g| [quad(g, 0), quad(g, 1)]).concat();
+    let many: Vec<_> = (0..39).filter(|&s| s != 2).map(|s| quad(100, s)).collect();
+    for (what, inserts, deletes, graphs) in [
+        ("one run", &[][..], &[][..], 200),
+        ("graphs created", &created, &[], 210),
+        ("a later quad of each deleted", &[], &later, 210),
+        ("two graphs deleted whole", &[], &emptied, 208),
+        ("a graph's first quad deleted", &[], &[quad(60, 0)], 208),
+        ("all of a graph's but the last", &[], &many, 208),
+        ("the last too", &[], &[quad(100, 39)], 207),
+    ] {
+        if !(inserts.is_empty() && deletes.is_empty()) {
+            version = version.with_run(Run::from_delta(Layout::Quads, inserts, deletes));
+        }
+        let (found, merged) = listed(&version);
+        assert_eq!(found, scanned(&version), "{what}");
+        assert_eq!((found.len(), merged), (graphs, 0), "{what}");
+    }
+    let quads: Vec<_> = version.scan(&QuadPattern::all()).collect();
+    let (found, merged) = listed(&IndexVersion::from_quads(Layout::Quads, quads));
+    assert_eq!((found, merged), (scanned(&version), 0), "merged");
+}
+
+/// Spec (`IndexVersion::next_named_graph`): the same graphs as a full scan, while graphs of two
+/// quads empty and fill again, over runs that insert, delete and insert again a graph's first
+/// quad, merged now and then. (The histories above rarely empty a graph: theirs hold up to 125
+/// quads.)
+#[test]
+fn listing_graphs_matches_a_scan_while_graphs_empty_and_fill() {
+    let mut emptied = 0;
+    for seed in 0..20 {
+        let mut rng = Rng(fuzz(400 + seed));
+        let mut model = BTreeSet::new();
+        let mut version = IndexVersion::empty(Layout::Quads);
+        for step in 0..60 {
+            let changed: BTreeSet<_> = (0..=rng.below(4))
+                .map(|_| (rng.below(5), rng.below(2)))
+                .map(|(g, s)| EncodedQuad::new(term(s), term(1), term(2), graph(g)))
+                .collect();
+            let (deletes, inserts): (Vec<_>, Vec<_>) =
+                changed.into_iter().partition(|quad| model.contains(quad));
+            model.retain(|quad| !deletes.contains(quad));
+            model.extend(inserts.iter().copied());
+            version = version.with_run(Run::from_delta(Layout::Quads, &inserts, &deletes));
+            if rng.below(8) == 0 {
+                let merged = merge_runs(version.runs());
+                version = version.with_compacted(0..version.runs().len(), merged);
+            }
+            let graphs: BTreeSet<_> = model.iter().map(|q| q.graph).collect();
+            emptied += usize::from(deletes.iter().any(|q| !graphs.contains(&q.graph)));
+            let expected = (graphs.into_iter()).filter(|g| !g.is_default_graph());
+            let listed = std::iter::successors(version.next_named_graph(None), |&g| {
+                version.next_named_graph(Some(g))
+            });
+            assert!(listed.eq(expected), "seed {seed} step {step}: {model:?}");
+        }
+    }
+    assert!(emptied > 100, "setup: {emptied} commits emptied a graph");
+}
+
 /// Replay pinned seeds when the tier is unset or `landing`, with no seed or count.
 fn pinned_compactions() -> bool {
     !crate::check_tier::nightly()
