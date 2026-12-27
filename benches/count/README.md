@@ -110,7 +110,7 @@ every night too. A row with a wider bound that is above its best by more than 0.
 | **gain shrank** | the row's bound is below 0, a gain that has to stay, and it no longer does |
 | **unsteady** | the spread leaves open whether the change is beyond the bound |
 | fits, **no longer fits** | the query was answered within the row's memory limit, or no more on the head; it is not counted |
-| not comparable, not compared | the sides answer differently, or keep different parts of the answer in the cache; one of them doesn't build, or both are one program |
+| not comparable, not compared | the sides answer differently, keep a different number of parts of the answer in the cache, or one of them doesn't build; both are one program |
 | no count | a run failed or answered wrongly, or didn't keep the answer of a `kept-` row; every row, if the job didn't end well or a file is missing |
 
 - **Code lines missed, branches mispredicted,** the release to the head, a call: for the smallest rows, simulated in three

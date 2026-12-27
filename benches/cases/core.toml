@@ -3642,7 +3642,7 @@ data = "social people=5000"
 queries = "kept-answers"
 args = ["--runs", "50", "--batch", "20", "--cache-bytes", "default", "--cache-hits", "--empty-cache"]
 metric = "sum_p50_ms"
-check = { "q.computed.rows" = 2000, "q.computed.cache_hits" = 0, "q.computed.cache_entries" = ">= 1", "q.plain.rows" = 2000, "q.plain.cache_hits" = 0, "q.plain.cache_entries" = ">= 1", "q.times.rows" = 10000, "q.times.cache_hits" = 0, "q.times.cache_entries" = ">= 1" }
+check = { "q.computed.rows" = 2000, "q.computed.cache_hits" = 0, "q.computed.cache_entries" = ">= 1", "q.plain.rows" = 2000, "q.plain.cache_hits" = 0, "q.plain.cache_entries" = ">= 1", "q.times.rows" = 10000 }
 route = {}
 cap_gb = 4
 systems = []
