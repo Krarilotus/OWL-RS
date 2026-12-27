@@ -381,21 +381,20 @@ pub(crate) fn refused_or(error: StoreError, otherwise: fn(String) -> ApiError) -
 
 /// The answer to a request the process's memory stopped, wherever it met the stop (also
 /// inside an update's pattern, [`StoreError::process_memory_stop`]): at the limit the server
-/// is busy and the same request may succeed later ([`at_the_limit`]); an unreadable memory is
-/// its fault. Neither is the client's. `None` for any other error.
+/// is busy, with `Retry-After` and the limit's setting, and the same request may succeed
+/// later; an unreadable memory is its fault. Neither is the client's. `None` for any other
+/// error, a stop after an install among them ([`StoreError::Installed`]): so nothing of a
+/// request answered here was applied.
 pub(crate) fn memory_stopped(error: &StoreError) -> Option<ApiError> {
     Some(match error.process_memory_stop()? {
-        stop @ StoreError::ProcessMemoryLimit { .. } => at_the_limit(stop),
-        stop => ApiError::internal(stop.to_string()),
+        stop @ StoreError::ProcessMemoryLimit { .. } => ApiError::Memory {
+            detail: format!(
+                "{stop}; nothing was applied (budgets.process_memory, NRESE_PROCESS_MEMORY_BYTES)"
+            ),
+            retry: true,
+        },
+        stop => ApiError::internal(format!("{stop}; nothing was applied")),
     })
-}
-
-/// A stop at the process's memory limit: busy, with `Retry-After`, naming its setting.
-pub(crate) fn at_the_limit(stop: &StoreError) -> ApiError {
-    ApiError::Memory {
-        detail: format!("{stop} (budgets.process_memory, NRESE_PROCESS_MEMORY_BYTES)"),
-        retry: true,
-    }
 }
 
 pub async fn execute_update(

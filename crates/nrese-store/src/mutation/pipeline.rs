@@ -842,8 +842,9 @@ impl MutationPipeline {
             #[cfg(test)]
             crate::service::hooks::run(&crate::service::hooks::BEFORE_REVALIDATION);
             // In quarantine the commit checked only its own facts: revalidate everything, so
-            // the store leaves quarantine once the data is repaired. The commit itself stands,
-            // and its caller is told of both.
+            // the store leaves quarantine once the data is repaired. The commit itself stands:
+            // where this fails, its caller got what it asked for, the store says whether it is
+            // still in quarantine, and the log says why.
             if quarantined
                 && let Err(error) = self
                     .store
@@ -851,9 +852,6 @@ impl MutationPipeline {
                 && !(matches!(error, StoreError::MaterialisationCancelled) && self.is_retired())
             {
                 tracing::error!(%error, "revalidation after a commit in quarantine failed");
-                if summary.revision != before {
-                    return Err(store_error(error));
-                }
             }
             return Ok(report);
         }
