@@ -150,9 +150,11 @@ class Report(unittest.TestCase):
         self.last = "0\trows 7"
         # What git knows: each text at the tool's commit, and whether an earlier head is in this one's history.
         self.texts, self.history = {"fast/queries/s/q.rq": "1", "fast/queries/s/other.rq": "2", "fast/updates/after-load/hundred.ru": "3", "count/src/main.rs": "4"}, True
+        # The release tags on an earlier head.
+        self.tags = ""
         patch = mock.patch.object(night, "git", lambda asked, *_: {
             "ls-tree": "".join(f"100644 blob {blob}\tbenches/{path}\n" for path, blob in self.texts.items()),
-            "grep": "c:one.toml:5\nc:two.toml:4\n", "merge-base": "" if self.history else None}[asked])
+            "grep": "c:one.toml:5\nc:two.toml:4\n", "merge-base": "" if self.history else None, "tag": self.tags}[asked])
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -326,6 +328,17 @@ class Report(unittest.TestCase):
             self.assertFalse(any("above" in row for row in self.report(best=[kept]).values()))
             self.assertIn(why, night.table(self.said))
             self.assertIn("no row has a best to compare with", night.table(self.said))
+
+    def test_a_release_s_own_table_is_a_best_for_every_head(self):
+        # A patch release stands on a branch of its own: what a row cost there may not come back on any other.
+        self.calls["after", "other"], self.history = 900, False
+        self.report()
+        release = self.kept("release")
+        self.calls["after", "other"] = 1000
+        self.assertNotIn("above", self.report(best=[release])["other"])
+        self.tags = "v0.1\n"
+        row = self.report(best=[release])["other"]
+        self.assertEqual((row["says"], row["rose"], row["best"], self.said["rows"][0]["row"]), ("no more", True, "bbbbbbbbb", "other"))
 
     def test_json_is_an_option_anywhere_and_a_best_that_is_no_table_stops_the_report(self):
         self.report()
