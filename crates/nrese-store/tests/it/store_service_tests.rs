@@ -89,6 +89,7 @@ fn the_ontology_file_takes_every_extension_a_load_takes() {
         (&["ttl", "turtle", "trig", "n3"], triple),
         (&["rdf", "xml", "owl", "rdfxml", "OWL"], xml),
         (&["jsonld", "json"], json),
+        (&["brf"], triple),
     ];
     let holds = |service: &StoreService| {
         let ask = "ASK { <http://example.com/s> <http://example.com/p> <http://example.com/o> }";
@@ -100,6 +101,10 @@ fn the_ontology_file_takes_every_extension_a_load_takes() {
         for extension in extensions {
             let path = temp.path().join(format!("ontology.{extension}"));
             fs::write(&path, text).unwrap();
+            if *extension == "brf" {
+                let triples = temp.path().join("ontology.nt");
+                nrese_store::convert_file(&triples, &path).unwrap();
+            }
             let loaded = new_in_memory_service().unwrap();
             let request = nrese_store::BulkLoadRequest {
                 files: vec![path.clone()],
