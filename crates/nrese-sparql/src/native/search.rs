@@ -568,6 +568,11 @@ pub(super) enum SearchIn {
     Reader(Option<(Option<Reservation>, TextScope)>),
 }
 
+/// The most spare room, in bytes, a search's rows keep: three rows of four columns, the most a
+/// search has. Moving the columns for less costs a search of a few hits more than the room is
+/// worth.
+const SPARE_KEPT: usize = 3 * 4 * size_of::<u64>();
+
 /// An output's number, and its column or the value put in ([`Context::places`]).
 type Place = (usize, Result<usize, Option<u64>>);
 
@@ -593,7 +598,15 @@ impl Context<'_> {
         let mut tables = Vec::with_capacity(searches.len() + 1);
         for search in &searches {
             let start = std::time::Instant::now();
-            let found = self.search(search)?;
+            let mut found = self.search(search)?;
+            // Its rows grew by doubling: the steps after it have the room they don't need.
+            let bytes = found.table.memory_bytes();
+            if bytes - found.table.bytes_for_rows(found.table.len()) > SPARE_KEPT {
+                self.take_table_charge(bytes);
+                let mut held = Reservation::adopt(&*self.budget, bytes);
+                super::fitted(&mut found.table, &mut held, SPARE_KEPT);
+                self.transfer_table_charge(held);
+            }
             if self.trace.is_some() {
                 let rows = found.table.len();
                 self.note("text search", format!("{search:?}"), None, rows, start);
@@ -1055,9 +1068,10 @@ impl Context<'_> {
         let solutions = super::bind_graph(solutions, &graph, super::RowGraphs::Each(graph_of_row));
         // Where the search bound the graph variable itself, its column was replaced: what
         // the result no longer holds is released.
-        self.budget
-            .release(charged.saturating_sub(solutions.table.memory_bytes()));
-        self.returned_table_charge(solutions.table.memory_bytes());
+        let bytes = solutions.table.memory_bytes();
+        debug_assert!(charged >= bytes, "its charge");
+        self.budget.release(charged.saturating_sub(bytes));
+        self.returned_table_charge(bytes);
         Ok(solutions)
     }
 

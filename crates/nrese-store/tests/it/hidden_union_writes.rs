@@ -298,3 +298,31 @@ fn repair_with_an_inferred_disjointness_axiom_uses_the_settled_closure() {
         "ex:p rdfs:domain ?u . ?u owl:disjointWith ex:C",
     );
 }
+
+/// Spec (docs/spec/reasoning-semantics.md, consistency on commit: a write that brings a new
+/// violation is refused, in a store already inconsistent too): declaring a hidden union an
+/// `owl:Class` makes its members things (scm-cls, cax-sco). `ex:x` is one, and is in a class
+/// disjoint from `owl:Thing`, so the write brings a clash on it, beside an old one or not.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn declaring_a_hidden_union_a_class_is_refused_for_the_clash_of_its_members() {
+    let mut accepted = Vec::new();
+    for old in ["", "ex:old a owl:Nothing ."] {
+        for history in HISTORIES {
+            let data = format!(
+                "{old} _:u owl:unionOf (ex:A ex:B) . ex:x a ex:R ; ex:p ex:x .
+                 ex:R owl:onProperty ex:p ; owl:allValuesFrom _:u ; owl:disjointWith owl:Thing ."
+            );
+            with_store(history, &owl_rl(), &data, |writer| {
+                assert_eq!(writer.store().is_quarantined(), !old.is_empty(), "base");
+                let verdict = writer.execute_update_str(&format!(
+                    "{PREFIXES}INSERT {{ ?u a owl:Class }} WHERE {{ ex:R owl:allValuesFrom ?u }}"
+                ));
+                if verdict.is_ok() {
+                    accepted.push(format!("{old:?} {history:?}"));
+                }
+            });
+        }
+    }
+    assert!(accepted.is_empty(), "accepted: {accepted:?}");
+}

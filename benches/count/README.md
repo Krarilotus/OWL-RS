@@ -62,7 +62,7 @@ build in `job-parts.sh`. Both sides are counted with AFTER's runner and plan.
 
 The crate isn't listed in the root workspace: the product's Dockerfile copies `crates/` and the root
 manifests only, and a member elsewhere would break its build. `job-parts.sh` adds it on both sides alike. The
-price: a gate only checks that the runner compiles over the release, where it changed
+price: a gate only checks that the runner compiles over the releases that `night.toml` names, where it changed
 (scripts/lib/over-release.sh); none lints it or runs its tests. A store call that changed shows as "not comparable" or "no
 count" in the next count and is repaired then. Each job runs the runner's tests and clippy first.
 
@@ -85,19 +85,47 @@ share can cost far more time than instructions, so only a time beside a row clea
 ratio to the release stands above its lowest in them, and at which commit that was. A row that is above it by more
 than its bound, or above any other of them, both spreads taken off, stands first every night, whatever it says against
 the release, until it is back or somebody accepts it: from then on, the tables before that day are no longer given. That
-accepts everything they hold, the other rows' rises too. A release's own table is always given, so what stands above that
-stays first until it is back, or until the row gets a wider `bound` in `night.toml`, which then holds against the release and
-every night too. A row with a wider bound that is above its best by more than 0.5 % says so in words, whatever else it says.
+accepts everything they hold, the other rows' rises too. A wider `bound` in `night.toml` accepts one row's rise, against the
+release and every night. A row with a wider bound that is above its best by more than 0.5 % says so in words, whatever else it says.
 
-- Only the same row counts: its definition, its query's and update's text, for a landing row the runner's source, and
-  the head's own answer. A row that isn't comparable with the release is held against a night when it wasn't either. If the
+- Only the same row counts: its definition, the text of its query, update and rules, for a landing row the runner's source,
+  and the head's own answer. A row that isn't comparable with the release is held against a night when it wasn't either. If the
   perf lab has changed, the row says so: the change may then be the lab's.
 - Only a table whose processes started like today's counts: relative paths, a fixed environment, the same settings of the C
   library. After a change of these the first table says in its first line that the tool has changed; count the heads that
   hold a best once more.
-- Only a head in this head's history counts, so a package isn't held against a line it doesn't hold; and a
-  release's tag (`v1.5.1`), which every head is held against, though a patch release stands on a branch of its own.
+- Only a head in this head's history counts, so a package isn't held against a line it doesn't hold. A commit with a
+  release's tag counts for every head, though a patch release stands on a branch of its own.
 - "Not known" is not "unchanged". Under the table stands how many rows have a best, and which tables were left out.
+
+**Two releases.** The word in a table is always against the last release. While `night.toml` also names a `[first]` one, each
+row has a second figure against that: the head's ratio to the last release times the last release's own ratio to the first,
+which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh <last release>`). Give that table with
+`--best` every night.
+
+- A bound below 0, a gain that has to stay, holds against the first release; against the last one the usual 0.5 % does.
+- A row above the first release by more than its bound is **open**. The first line names these rows, and they stand above
+  the quiet ones, but without a cry, except in the first table that shows one: it stands on top, marked "new". Once open, by
+  the tag's table or a night's, a row stays so until its figure is within its bound. A guarded gain that the last release
+  didn't have yet is "new" too when a head loses it.
+- A figure within its bound has no word, also where the spreads of its two counts reach over the bound.
+- **What isn't known is named in the first line too:**
+  - "At its limit": the figure lies above the bound, but by less than half of it or than both spreads together, whichever is
+    more, so it isn't shown that the row does. A guarded gain (a bound below 0) isn't named there: its margin is 0.25 points or
+    both spreads, and by so little it is still a gain.
+  - "To be counted again": the last release counts otherwise tonight than in its tag's table, though it is the same program.
+    Count that table again.
+  - "Not counted": the row is new or has changed since the tag, or has no count in that table: count it again. Or it has no
+    count tonight.
+  - "Answers otherwise": the answers of the two releases or of the head differ, or the sides of a `kept-` row keep a different
+    number of parts of the same answer. There is no figure, and somebody has to look.
+- A row with a memory limit (`fits`) isn't held against the first release.
+- What makes only the first release dearer or cheaper, such as a change of the perf lab, isn't seen here. So count the head
+  against it directly once a week and for each release candidate (`COUNT_BEFORE=<first> night.sh`): a table of its own, to be
+  read beside the night's.
+- With a new last release the bests begin anew: the nights against an earlier one are left out.
+- Mispredicted branches and missed code lines are held against the last release alone.
+- A wider `bound` holds in all of these: against both releases, and in the check on the tag's table.
 
 **A table clears only what its rows run.** A change in code that no row runs shows as no more.
 
@@ -107,11 +135,11 @@ every night too. A row with a wider bound that is above its best by more than 0.
 | fewer | by more than the spread and more than the bound |
 | more, within its bound | by more than the spread |
 | no more | the rest that was compared |
-| **gain shrank** | the row's bound is below 0, a gain that has to stay, and it no longer does |
+| **gain shrank** | in a count against the first release: the row's bound is below 0, a gain that has to stay, and it no longer does |
 | **unsteady** | the spread leaves open whether the change is beyond the bound |
 | fits, **no longer fits** | the query was answered within the row's memory limit, or no more on the head; it is not counted |
-| not comparable, not compared | the sides answer differently, or one of them doesn't build; both are one program |
-| no count | a run failed or answered wrongly; every row, if the job didn't end well or a file is missing |
+| not comparable, not compared | the sides answer differently, keep a different number of parts of the answer in the cache, or one of them doesn't build; both are one program |
+| no count | a run failed or answered wrongly, or didn't keep the answer of a `kept-` row; every row, if the job didn't end well or a file is missing |
 
 - **Code lines missed, branches mispredicted,** the release to the head, a call: for the smallest rows, simulated in three
   runs beside the five, with a second-level cache (`[code]` in `night.toml`). A query can be slower at the same count because the
@@ -130,10 +158,14 @@ every night too. A row with a wider bound that is above its best by more than 0.
   24.04, with 6 and with 16 cores; a job takes an hour to an hour and a half.
 - **The perf labs' features:** the lab is an example, so it is built with its side's dev-dependencies. What they
   turn on and a server doesn't have is counted too; the report names where the sides differ.
+- **The size of the store:** how a query is prepared depends on it, and the step for `exists-ql` lies between 75 statements,
+  its own, and some thousands. So it asks beside 200,000 that it doesn't touch, as in a user's store. The other small
+  questions under OWL 2 QL have 5,000 of their own.
 - **The result cache** keeps a part of a query only if it took 20 microseconds or more. Under the counter all
   takes longer, so the cached rows also count keeping what a server would let go. The row with another subject
   at each call holds the lab's own work for each query file too, about two fifths of it, so a change shows
-  smaller there. An ASK and a LIMIT with changing subjects aren't counted: equal runs lay too far apart.
+  smaller there. The `kept-` rows empty the cache before each call, which is counted too. An ASK and a LIMIT
+  with changing subjects aren't counted: equal runs lay too far apart.
 
 **What reads as no more here and may be slower,** besides time, memory, disk, waiting and HTTP: what a process
 does once (its start, the first execution, the first half of a load); copying more memory, which counts about a tenth of an

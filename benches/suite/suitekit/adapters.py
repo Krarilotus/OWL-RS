@@ -31,18 +31,17 @@ import hashlib
 import json
 import os
 import re
-import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import hosts, ns
 from .manifest import docker_memory_bytes
-from .runtime import DockerRuntime, Measured, Mount, Runtime, Server, Spec, memory_now, slice_limit_mib
+from .runtime import ROOT, DockerRuntime, Measured, Mount, Runtime, Server, Spec, memory_now, slice_limit_mib
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -69,18 +68,6 @@ def images_for(adapter, root: Path) -> list[str]:
     (DockerRuntime.pin). An adapter's containers take their image from the same declarations."""
     ctx = Context(None, root, root, root, Mount("-", "/data"), [], 0, dict(os.environ), "images")
     return [*adapter.images(ctx), *(image for image, _ in adapter.builds())]
-
-
-def target_mount(kind: str) -> str:
-    """A build's /target: a directory of prebuilt binaries the job names (NRESE_TARGET_VOLUME,
-    an absolute path), else this checkout's own volume. A volume name from outside is refused:
-    another job's name would be its build to time and its volume to remove."""
-    given = os.environ.get("NRESE_TARGET_VOLUME", "")
-    if given and kind == "target":
-        if not os.path.isabs(given):
-            raise SystemExit(f"NRESE_TARGET_VOLUME={given}: a directory of binaries (absolute), not a volume name")
-        return given
-    return ns.name(kind, Path(__file__).resolve().parents[3])
 
 
 @dataclass
@@ -444,7 +431,7 @@ class Nrese(Adapter):
     runtimes = {"docker", "apptainer", "rootfs", "process"}
     # The Docker build's output, mounted at /target: this checkout's own volume (ns.py), or a
     # directory of prebuilt binaries a job names (NRESE_TARGET_VOLUME, an absolute path).
-    target_volume = target_mount("target")
+    target_volume = ns.target_mount(ns.name("target", ROOT))
     bin_setting = "NRESE_BIN"
 
     def source(self, ctx: Context) -> Path:
@@ -568,7 +555,7 @@ class NreseOxigraph(Nrese):
     baseline/pre-oxigraph-migration`) or wherever NRESE_OXIGRAPH_SRC points."""
 
     key = "nrese-oxigraph"
-    target_volume = target_mount("oxigraph-target")
+    target_volume = ns.name("oxigraph-target", ROOT)
     bin_setting = "NRESE_OXIGRAPH_BIN"
 
     def source(self, ctx):
@@ -1416,7 +1403,3 @@ ADAPTERS = {a.key: a for a in (Nrese, NreseOxigraph, NreseFsst, Qlever, Oxigraph
 def adapter(key: str) -> Adapter | None:
     cls = ADAPTERS.get(key)
     return cls() if cls else None
-
-
-def warn(text: str):
-    print(text, file=sys.stderr)
