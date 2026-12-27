@@ -406,12 +406,15 @@ class Sides:
             rows = []
             for line in manifest.read_text(encoding="utf-8").splitlines():
                 case, system, task, _ = line.split("\t")
+                if case == compete.START:  # a process's own start, on an ontology of one axiom
+                    rows.append("\t".join((case, system, task, "consistent", "7", "", "")) + "\n")
+                    continue
                 self.order.append(system)
                 status, ms = next(self.readings[system])
                 if status == "killed":  # at the memory cap: the task it was on has no row
                     done.returncode = 137
                     break
-                rows.append("\t".join((case, system, task, status, str(ms), "")) + "\n")
+                rows.append("\t".join((case, system, task, status, str(ms), "", "convert=40ms axioms=3" if system == "konclude" else "")) + "\n")
                 if status == "timeout":  # Runner.java writes the row, then leaves the rest to a fresh JVM
                     done.returncode = 3
                     break
@@ -440,6 +443,15 @@ class Repeats(unittest.TestCase):
         # A repetition is a fresh process on NRESE's side too: its own repeats inside one would warm it alone.
         self.assertEqual([(c["repeat"], c["cap_gb"]) for c in sides.cases], [(1, compete.DL_MEMORY_GB)] * 3)
         self.assertIn("reading the file", found["span"])
+
+    def test_what_lies_beside_a_process_s_clock_is_on_record_and_its_own_start_too(self):
+        """Konclude is a process of its own: its start is inside its time, our conversion of the file isn't."""
+        sides = Sides([("ok", 2.0, "consistent")], hermit=[("consistent", 30)], konclude=[("consistent", 50)])
+        found = competed(DL, 1, sides.run_case, sides.docker)[0]["comparisons"]["dl"]
+        konclude, hermit = found["results"]["konclude"], found["results"]["hermit"]
+        self.assertEqual((konclude["ms"], konclude["start_ms"], konclude["runs"][0]["beside"]), (50.0, 7.0, "convert=40ms axioms=3"))
+        self.assertNotIn("start_ms", hermit)
+        self.assertIn("start_ms", found["span"])
 
     def test_a_reasoner_that_ran_out_of_time_never_ends_the_next_one(self):
         # A reasoner behind one that timed out was recorded as a timeout of exactly the limit and never started.
