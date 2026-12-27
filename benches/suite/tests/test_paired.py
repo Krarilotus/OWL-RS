@@ -719,6 +719,23 @@ class Planner(unittest.TestCase):
         self.assertEqual(job["env"]["GATE_ORDERS"].split(), [str(o) for o in declared["orders"]])
         self.assertEqual(sum("git" in i["source"] for i in job["inputs"]), 1)
 
+    def test_a_look_has_its_host_alone_only_from_its_first_block(self):
+        """benches/PROTOCOL.md §5, "One host": it builds and reads the settings beside other work, on the host that times."""
+        for case, contained in (("rl-clique", False), ("rl-single-thread", True)):  # its data's maker runs in a container
+            with self.subTest(case):
+                job = self.job(self.plan(controls=[{"case": case, "rows": None, "skips": "nothing", "changes": []}]))
+                alone = [s for k, s in enumerate(job["steps"]) if k not in job.get("untimed_steps", [])]
+                self.assertEqual((job["class"], alone[0][2:4]), ("exclusive", ["block", "1"]))
+                self.assertEqual([s[2] for s in job["steps"] if s not in alone][1:], ["paired-ready"])
+                self.assertIn("release-gate.sh build", job["steps"][0][2])
+                # The fleet takes the declared containers out of every step's ask; the builds need 4.2 GB beside them.
+                boxes = job.get("containers", [])
+                self.assertEqual(bool(boxes), contained)
+                for needs in (job["step_needs"][k] for k in job["untimed_steps"]):
+                    self.assertGreater(needs["ram_gb"] - sum(b["memory_gb"] for b in boxes), 4.2)
+                    self.assertLessEqual(sum(b["cpus"] for b in boxes), needs["cores"])
+                    self.assertLess(needs["cores"], job["requires"]["cores"], "SPEC beside other work")
+
     def test_the_same_comparison_meets_its_own_mark_however_it_is_asked_again(self):
         """Spec §3: a look's mark lies in its job's directory on the host, so asking again with other orders, another
         count of them or other words must name the same job; another precision or another row is another question."""
@@ -765,6 +782,16 @@ class Planner(unittest.TestCase):
                              ("a control that doesn't say what it skips", {"controls": [{"case": "rl-clique", "rows": None, "skips": "", "changes": []}]})):
             with self.subTest(name), self.assertRaises(paired.Refused):
                 self.job(self.plan(**change))
+
+    def test_every_question_asked_of_the_server_is_refused_and_read_by_curl_s_microsecond(self):
+        """The server prints no settings and no precision, whichever of its questions a case times."""
+        asked = [c for c in rg.cases_registry.load() if c.get("tool", "").startswith("endpoint-")]
+        self.assertEqual({c["tool"] for c in asked}, set(fast.ENDPOINT_TOOLS))
+        for case in asked:
+            with self.subTest(case["name"]):
+                self.assertAlmostEqual(paired.step_of(case, "time/request", None, False, 1).unit, 1e-3)
+                with self.assertRaisesRegex(paired.Refused, "times the server"):
+                    self.job(self.plan(controls=[{"case": case["name"], "rows": None, "skips": "x", "changes": []}]))
 
     def test_what_is_said_of_the_release_gate_s_base_is_not_said_of_another_reference(self):
         """Spec (benches/release-tradeoffs.toml): v1.5's measurement build doesn't parse --memory-mib, so its tableau cases

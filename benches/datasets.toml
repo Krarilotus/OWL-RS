@@ -157,15 +157,16 @@ sha256 = "e4880dcde336255da817a622c60545c07556b97246457b1af58484bcc8916b51"
 frozen = "2026-10-12"
 
 [[dataset]]
-file = "geographica2/real.nq"
+file = "geographica2/real-nocrs.nq"
 workload = "geographica2"
 tier = "real"
 role = "core"
 made_by = "bash benches/breadth/geographica2/prepare.sh (data under $NRESE_BREADTH/data)"
 source = "https://geographica2.di.uoa.gr/datasets/ (fetched 2026-10-12; archive SHA-256s in the kit's fetch log)"
-bytes = 821070891
-sha256 = "9af00c5e1bbb2da674d8048195e5a3e6d18599835f0c763531afc4ea6ea349b2"
-frozen = "2026-10-12"
+# 2,065,155 quads, 123,842 WKT literals without Strabon's prefix; it replaced real.nq, which had it (9af00c5e...).
+bytes = 815745685
+sha256 = "c5c2eb31ce9b137e2394f2795a1f5fb44688fb716c056c21491c6112788b57d4"
+frozen = "2026-10-13"
 
 [[dataset]]
 file = "geographica2/scalability-10m.nt"

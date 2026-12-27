@@ -1,0 +1,3 @@
+PREFIX e: <http://example.org/fast/>
+PREFIX text: <http://jena.apache.org/text#>
+SELECT ?x WHERE { (?x ?score ?l) text:query (e:label "scarce") . ?x e:p _:m }

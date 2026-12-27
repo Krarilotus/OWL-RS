@@ -50,6 +50,8 @@ use reads::{Buffer, List, Reads};
 mod pushdown;
 pub(crate) use pushdown::{certain, per_solution};
 #[cfg(test)]
+mod bind_charge_tests;
+#[cfg(test)]
 mod budget_tests;
 #[cfg(test)]
 mod column_read_tests;
@@ -2796,12 +2798,7 @@ impl<'a> Context<'a> {
                 Some(column) => solutions.table.column(column).to_vec(),
                 None => vec![UNDEF; solutions.table.len()],
             };
-            let mut solutions = solutions;
-            let mut columns = std::mem::take(&mut solutions.table).into_columns();
-            columns.push(values);
-            solutions.vars.push(variable.clone());
-            solutions.table = IdTable::from_columns(columns);
-            return self.produced(solutions);
+            return self.with_column(solutions, variable, values);
         }
         let (solutions, plain, added) = if contains_any_exists(expression) {
             self.with_exists(solutions, expression)?
@@ -2835,12 +2832,24 @@ impl<'a> Context<'a> {
         for row in 0..solutions.table.len() {
             values.push(value(row)?);
         }
-        let mut solutions = self.drop_added(solutions, added)?;
-        let mut columns = std::mem::take(&mut solutions.table).into_columns();
-        columns.push(values);
-        solutions.vars.push(variable.clone());
-        solutions.table = IdTable::from_columns(columns);
-        self.produced(solutions)
+        let solutions = self.drop_added(solutions, added)?;
+        self.with_column(solutions, variable, values)
+    }
+
+    /// `solutions` (charged) with `values` as `variable`'s column: that alone is charged, the
+    /// others keep their charge ([`Self::reshaped`]).
+    fn with_column(
+        &self,
+        solutions: Solutions,
+        variable: &Variable,
+        values: Vec<u64>,
+    ) -> NativeResult<Solutions> {
+        let growth = values.capacity().saturating_mul(size_of::<u64>());
+        self.reshaped(solutions, growth, |mut solutions| {
+            solutions.table.push_column(values);
+            solutions.vars.push(variable.clone());
+            solutions
+        })
     }
 
     fn eval_operator(&self, pattern: &GraphPattern) -> NativeResult<Solutions> {
@@ -3012,7 +3021,7 @@ impl<'a> Context<'a> {
                 self.extend_all(solutions, bindings)
             }
             GraphPattern::Minus { left, right } => {
-                let left = self.eval(left)?;
+                let mut left = self.eval(left)?;
                 let right = match self.looked_up(&left, right)? {
                     Some(found) => found,
                     None => self.eval(right)?,
@@ -3022,22 +3031,20 @@ impl<'a> Context<'a> {
                     self.consumed(right);
                     return Ok(left);
                 }
-                let mut table = left.table;
-                if has_undef(&table, &lk) || has_undef(&right.table, &rk) {
+                // Its rows go in place and its columns keep their room: so does its charge.
+                let table = &mut left.table;
+                if has_undef(table, &lk) || has_undef(&right.table, &rk) {
                     // A row goes if a compatible row shares a variable both bind.
-                    let removed = compatible_mask(&table, &right.table, &lk, &rk, true)
+                    let removed = compatible_mask(table, &right.table, &lk, &rk, true)
                         .map_err(QueryEvaluationError::from)?;
                     table.retain_mask(&removed.iter().map(|r| !r).collect::<Vec<_>>());
                 } else {
-                    anti_join_in_place(&mut table, &right.table, &lk, &rk)
+                    anti_join_in_place(table, &right.table, &lk, &rk)
                         .map_err(QueryEvaluationError::from)?;
                 }
                 self.consumed(right);
-                self.produced(Solutions {
-                    vars: left.vars,
-                    table,
-                    ordered: left.ordered,
-                })
+                self.check()?;
+                Ok(left)
             }
             GraphPattern::Values {
                 variables,
