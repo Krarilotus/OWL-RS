@@ -414,21 +414,22 @@ impl<K: Eq + Hash + Clone, V> Builder<'_, K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V> Drop for Builder<'_, K, V> {
-    /// The one transition of a build's end, under the cell's lock, then the build's `state`
-    /// (then the end's own): the entry removed, the end counted, the work let go, the end
-    /// recorded and the waiters woken, all in one critical section. So a waiter hears the
+    /// The one transition of a build's end, under the cell's lock: the entry removed, then,
+    /// under the build's `state` too (then the end's own), the end counted, the work let go,
+    /// the end recorded and the waiters woken, all in one critical section. So a waiter hears the
     /// end only once the key is free, and the end is counted before it. (No test shows that
     /// order: a waiter that reads the end inside this section claims, too, only once the cell's
     /// lock is free.)
     fn drop(&mut self) {
         let mut building = lock(&self.cell.building);
-        let mut state = lock(&self.build.state);
-        let pending = state.pending.take();
+        // Before the build's `state` is locked: no key is hashed while a waiter waits for it.
         let ended = building.remove(&self.key);
         debug_assert!(
             ended.is_some_and(|build| Arc::ptr_eq(&build, &self.build)),
             "a key's entry stays its builder's until the builder's drop"
         );
+        let mut state = lock(&self.build.state);
+        let pending = state.pending.take();
         self.cell.counts.add(pending.as_ref());
         state.work = None;
         // A named end recorded, else the guard's fallback (`Abandoned`) as it drops.

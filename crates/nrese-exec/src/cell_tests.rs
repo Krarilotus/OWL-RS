@@ -174,7 +174,8 @@ fn a_waiter_woken_by_an_end_never_claims_the_ended_build() {
 /// Spec (the module docs): a build's end wakes its waiters. A thread asleep on a sliced build's
 /// `changed` hears the end by the drop's notice, and the end is recorded by then: a waiter's
 /// own sleeps end by themselves too (`STOP_POLL`), which would hide a notice left out. The
-/// thread holds the build's `state` until it sleeps, so the drop can't come before.
+/// thread holds the build's `state` until it sleeps, so the drop can't come before. The time
+/// is asked as well: a wait that runs out looks for the end once more, and would find it.
 #[test]
 fn a_sleeping_waiter_is_woken_by_the_build_s_end() {
     let cell: Arc<BuildCell<u64, u64>> = Arc::default();
@@ -185,12 +186,13 @@ fn a_sleeping_waiter_is_woken_by_the_build_s_end() {
     let (ready, asleep) = mpsc::channel();
     let waiter = std::thread::spawn(move || {
         let state = lock(&build.state);
+        let asleep_from = Instant::now();
         let _ = ready.send(());
         let (_state, slept) = build
             .changed
             .wait_timeout_while(state, PATIENCE, |_| build.end.get().is_none())
             .unwrap();
-        !slept.timed_out()
+        !slept.timed_out() && asleep_from.elapsed() < PATIENCE
     });
     asleep.recv_timeout(PATIENCE).expect("the waiter started");
     builder.end(End::Empty);

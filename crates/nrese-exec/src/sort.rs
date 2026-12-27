@@ -61,43 +61,28 @@ pub fn sort_dedup_ids(ids: &mut Vec<u64>) {
     ids.dedup();
 }
 
-/// What a sort did, for tests and lab counters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Method {
-    /// By comparison.
-    Comparison,
-    /// By radix over packed words of this many significant bits.
-    Radix { bits: u32 },
-}
-
-/// How [`sort_keys`] would sort `keys`: by comparison, or by radix over how many bits.
-pub fn method<const N: usize>(keys: &[[u64; N]]) -> Method {
-    if keys.len() < RADIX_FROM || !likely_one_word(keys) {
-        return Method::Comparison;
-    }
-    match Layout::of(keys) {
-        Some(layout) if layout.words() == 1 && N >= 2 => Method::Radix { bits: layout.bits },
-        _ => Method::Comparison,
-    }
-}
-
 /// Sorts (and with `dedup` deduplicates) `keys`; returns the number of keys kept, which
 /// are at the front.
 fn sort_inner<const N: usize>(keys: &mut [[u64; N]], dedup: bool) -> usize {
+    const {
+        assert!(
+            N >= 2,
+            "one id a key leaves no room for the scratch: `sort_dedup_ids`"
+        )
+    };
     if keys.len() < RADIX_FROM || !likely_one_word(keys) {
         return comparison(keys, dedup);
     }
     let Some(layout) = Layout::of(keys) else {
         return comparison(keys, dedup);
     };
-    match layout.words() {
-        0 => {
-            // Every key the same.
-            if dedup { keys.len().min(1) } else { keys.len() }
-        }
-        // The scratch fits in place from two ids a key on. Keys that need two words sort
-        // faster by comparison (10 M of 116 bits: 71–128 ms against 99–177 by radix).
-        1 if N >= 2 => radix(keys, &layout, dedup),
+    match layout.bits {
+        // Every key the same.
+        0 if dedup => 1,
+        0 => keys.len(),
+        1..=64 => radix(keys, &layout, dedup),
+        // Keys that need two words sort faster by comparison (10 M of 116 bits: 71–128 ms
+        // against 99–177 by radix).
         _ => comparison(keys, dedup),
     }
 }
@@ -110,7 +95,7 @@ const SAMPLE: usize = 4096;
 fn likely_one_word<const N: usize>(keys: &[[u64; N]]) -> bool {
     let step = (keys.len() / SAMPLE).max(1);
     let sample: Vec<[u64; N]> = keys.iter().step_by(step).copied().collect();
-    Layout::of(&sample).is_some_and(|layout| layout.words() <= 1 && N >= 2)
+    Layout::of(&sample).is_some_and(|layout| layout.bits <= 64)
 }
 
 fn comparison<const N: usize>(keys: &mut [[u64; N]], dedup: bool) -> usize {
@@ -215,11 +200,6 @@ impl<const N: usize> Layout<N> {
         })
     }
 
-    /// Words a packed key takes.
-    fn words(&self) -> usize {
-        self.bits.div_ceil(64) as usize
-    }
-
     /// `key` packed into the low [`Self::bits`] bits of a word (they are at most 64), component
     /// 0 highest.
     #[inline]
@@ -300,9 +280,9 @@ fn radix<const N: usize>(keys: &mut [[u64; N]], layout: &Layout<N>, dedup: bool)
     radix_sort(packed, &mut front[..n], layout.bits);
     let len = if dedup { dedup_sorted(packed) } else { n };
     // Unpack: keys from `top` on are written over packed words, so theirs are kept aside.
-    let aside: Vec<u64> = packed[top.min(len)..len].to_vec();
-    let (keys, _) = front.as_chunks_mut::<N>();
     let below = top.min(len);
+    let aside: Vec<u64> = packed[below..len].to_vec();
+    let (keys, _) = front.as_chunks_mut::<N>();
     keys[..below]
         .par_iter_mut()
         .zip(packed[..below].par_iter())
@@ -462,6 +442,27 @@ fn bucket_sort(from: &mut [u64], to: &mut [u64], bits: u32) {
 mod tests {
     use super::*;
 
+    /// How a sort goes.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Method {
+        Comparison,
+        /// By radix over packed words of this many significant bits.
+        Radix {
+            bits: u32,
+        },
+    }
+
+    /// How [`sort_keys`] would sort `keys`.
+    fn method<const N: usize>(keys: &[[u64; N]]) -> Method {
+        if keys.len() < RADIX_FROM || !likely_one_word(keys) {
+            return Method::Comparison;
+        }
+        match Layout::of(keys) {
+            Some(layout) if (1..=64).contains(&layout.bits) => Method::Radix { bits: layout.bits },
+            _ => Method::Comparison,
+        }
+    }
+
     struct Rng(u64);
 
     impl Rng {
@@ -561,6 +562,7 @@ mod tests {
             check(keys(&mut rng, n, [40, 40]));
             // Components that straddle a word, and the full width of one.
             check(keys(&mut rng, n, [63, 1, 64, 0]));
+            check(keys(&mut rng, n, [64, 0]));
             // Objects of two kinds.
             check(mixed(&mut rng, n));
         }
@@ -575,6 +577,8 @@ mod tests {
         assert_eq!(method(&wide), Method::Comparison, "two words");
         let pairs = keys(&mut rng, 10_000, [30, 30]);
         assert_eq!(method(&pairs), Method::Radix { bits: 60 });
+        let full = keys(&mut rng, 10_000, [64, 0]);
+        assert_eq!(method(&full), Method::Radix { bits: 64 }, "a whole word");
         // Two kinds of objects: a rank bit above the wider payload range (25 bits), not
         // the 61 bits from the smallest IRI to the largest string.
         let mixed = mixed(&mut rng, 10_000);

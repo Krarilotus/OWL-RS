@@ -295,15 +295,17 @@ pub struct Interval {
     last: AtomicU64,
 }
 
-impl Interval {
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Self {
+/// Started now, no caller elected yet.
+impl Default for Interval {
+    fn default() -> Self {
         Self {
             started: Instant::now(),
             last: AtomicU64::new(0),
         }
     }
+}
 
+impl Interval {
     /// The latest election (0: none yet); it changes once per interval at most.
     pub fn last(&self) -> u64 {
         self.last.load(Ordering::Relaxed)
@@ -364,7 +366,7 @@ impl ProcessLimit {
     /// Whether the latest reading stops work, and why, from that one reading.
     fn stop(&self) -> Option<MemoryStopCause> {
         let limit = self.limit()?;
-        let every = self.every.get_or_init(Interval::new);
+        let every = self.every.get_or_init(Interval::default);
         // One reader per interval; the others go on with the last answer.
         if !every.due(Instant::now()) {
             return MemoryStopCause::of(self.stopped.load(Ordering::Relaxed));
@@ -451,7 +453,7 @@ impl MemoryWatch {
     pub fn with_reader(limit: u64, read: fn() -> Reading) -> Self {
         Self {
             limit,
-            every: Interval::new(),
+            every: Interval::default(),
             stopped: AtomicU8::new(0),
             read,
         }
@@ -1013,7 +1015,8 @@ mod tests {
     use super::*;
 
     /// The process limit is read as set, holds past it, and doesn't latch: under a limit
-    /// no process meets again, it no longer holds. In a process of its own ([`alone`]), as
+    /// no process meets again, it no longer holds. A new limit is read at once, not an
+    /// interval after the last reading. In a process of its own ([`alone`]), as
     /// the limit is the process's; the limit it found is set again.
     ///
     /// [`alone`]: crate::measure::alone
@@ -1030,6 +1033,8 @@ mod tests {
         assert_eq!(process_limit_stop(), Some(MemoryStopCause::OverLimit));
         set_process_limit(u64::MAX);
         assert!(!process_limit_exceeded(), "no process holds that much");
+        set_process_limit(1);
+        assert!(process_limit_exceeded(), "a new limit is read at once");
         set_process_limit(0);
         assert_eq!(process_limit(), None);
         assert!(!process_limit_exceeded());
@@ -1571,7 +1576,7 @@ mod tests {
 
     #[test]
     fn one_caller_is_elected_per_interval() {
-        let interval = Interval::new();
+        let interval = Interval::default();
         let now = Instant::now();
         assert!(interval.due(now));
         assert!(!interval.due(now));

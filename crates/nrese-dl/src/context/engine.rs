@@ -234,7 +234,7 @@ impl Engine {
             exhausted: AtomicBool::new(false),
             timed: budget.deadline.is_some() || budget.max_memory.is_some() || observer.is_some(),
             budget,
-            interval: nrese_exec::memory::Interval::new(),
+            interval: nrese_exec::memory::Interval::default(),
             observer,
             read_memory: nrese_exec::memory::process_bytes,
             memory_unread: AtomicBool::new(false),
