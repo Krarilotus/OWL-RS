@@ -93,7 +93,7 @@ fn a_column_without_spare_room_is_not_moved() {
     let mut table = IdTable::from_columns(vec![exact, doubled]);
     let mut held = Reservation::new(&*ctx.budget);
     held.charge(table.memory_bytes()).unwrap();
-    fitted(&mut table, &mut held);
+    fitted(&mut table, &mut held, SPARE_KEPT);
     assert_eq!(table.column(0).as_ptr(), at, "the first column moved");
     assert_eq!(table.columns(), values);
     assert_eq!((table.memory_bytes(), held.bytes()), (16_000, 16_000));

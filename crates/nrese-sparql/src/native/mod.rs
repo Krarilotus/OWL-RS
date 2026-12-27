@@ -6309,7 +6309,7 @@ impl<'a> Context<'a> {
             let detail = format!("{triple} until {limit} rows");
             self.note("limit pushdown", detail, estimate, out.len(), start);
         }
-        fitted(&mut out, &mut out_held);
+        fitted(&mut out, &mut out_held, SPARE_KEPT);
         let solutions = Solutions {
             vars: vars_unique,
             table: out,
@@ -8139,7 +8139,7 @@ impl Probe<'_> {
         }
         finish(&cursor);
         grow(out.len() - counted)?;
-        fitted(&mut out, &mut held);
+        fitted(&mut out, &mut held, SPARE_KEPT);
         Ok((out, held))
     }
 
@@ -8494,17 +8494,21 @@ fn reserve_rows<B: std::ops::Deref<Target = Budget>>(
     grow(doubled).or_else(|_| grow(needed))
 }
 
-/// The most spare room, in bytes, a finished table keeps ([`fitted`]): below it, moving the
-/// columns costs a small query more than the room is worth.
+/// The most spare room, in bytes, a finished table keeps ([`fitted`]) where moving the columns
+/// for less costs a small query more than the room is worth.
 const SPARE_KEPT: usize = 1 << 10;
 
-/// The finished `table` without its spare room, so that the step after it finds as much room as
-/// where the table couldn't double ([`reserve_rows`]). Column by column, each one's old room
-/// released before the next moves, as far as the budget has room for one column twice; `held`
-/// holds exactly the table's capacity throughout.
-fn fitted<B: std::ops::Deref<Target = Budget>>(table: &mut IdTable, held: &mut Reservation<B>) {
+/// The finished `table` without its spare room, where that is more than `kept` bytes, so that
+/// the step after it finds as much room as where the table couldn't double ([`reserve_rows`]).
+/// Column by column, each one's old room released before the next moves, as far as the budget has
+/// room for one column twice; `held` holds exactly the table's capacity throughout.
+fn fitted<B: std::ops::Deref<Target = Budget>>(
+    table: &mut IdTable,
+    held: &mut Reservation<B>,
+    kept: usize,
+) {
     let spare = held.bytes() - table.bytes_for_rows(table.len());
-    if table.width() == 0 || spare <= SPARE_KEPT {
+    if table.width() == 0 || spare <= kept {
         return;
     }
     let mut columns = std::mem::take(table).into_columns();
