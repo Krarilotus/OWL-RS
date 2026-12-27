@@ -865,7 +865,7 @@ impl<R: BufRead> RdfXmlParser<R> {
                     ..
                 }) = self.stack.last()
                 {
-                    return self.literal_start(&start);
+                    return self.literal_start(&start, attributes);
                 }
                 let element = self.element(&start, attributes)?;
                 self.start(element, &start)
@@ -1550,7 +1550,7 @@ impl<R: BufRead> RdfXmlParser<R> {
     /// A start tag inside an XML literal, written in exclusive canonical form: the
     /// namespaces its name and attributes use, unless an enclosing element of the literal
     /// already declared them alike; then the attributes, sorted by namespace and name.
-    fn literal_start(&mut self, start: &BytesStart<'_>) -> Step<()> {
+    fn literal_start(&mut self, start: &BytesStart<'_>, raw: Vec<RawAttribute<'_>>) -> Step<()> {
         let name = start.name().as_ref().to_owned();
         // The prefixes the element uses ("" for the default namespace), with their IRIs.
         let mut used: Vec<(String, String)> = Vec::new();
@@ -1563,14 +1563,9 @@ impl<R: BufRead> RdfXmlParser<R> {
         let element_namespace = namespace_of(&prefix).unwrap_or_default();
         used.push((prefix, element_namespace));
         let mut attributes: Vec<(String, String, String, String)> = Vec::new();
-        for attribute in start.attributes().with_checks(true) {
-            let attribute =
-                attribute.map_err(|e| self.error(format!("a malformed attribute: {e}")))?;
+        for attribute in raw {
             let key = attribute.key;
             let key_text: &str = key.as_ref();
-            if key_text == "xmlns" || key_text.starts_with("xmlns:") {
-                continue;
-            }
             let value = self.attribute_value(attribute.value)?.into_owned();
             let (namespace, local) = match key.prefix() {
                 Some(p) => {

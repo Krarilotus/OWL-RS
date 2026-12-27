@@ -1065,14 +1065,31 @@ impl Reread {
         })
     }
 
+    /// The place of the statement that starts at `start`, and its first `length` bytes. `in_order`:
+    /// its parser reads the file in order and counts no lines.
+    fn statement(
+        &mut self,
+        start: TextPosition,
+        length: u64,
+        in_order: bool,
+    ) -> Option<(TextPosition, Vec<u8>)> {
+        let place = match in_order {
+            true => self.place(start.offset)?,
+            false => start,
+        };
+        let text = self.text(start.offset, length, in_order)?;
+        // Asked after any reading, and of a window held too: a parser that has read on since can have
+        // read a changed file.
+        self.version.is(&self.file).then_some((place, text))
+    }
+
     /// The bytes from `from` on, at most `length`: fewer at the file's end.
     fn read(&mut self, from: u64, length: u64) -> Option<Vec<u8>> {
         // Its length known, one call to the system reads them: `read_to_end` feels its way with five.
-        let mut bytes = vec![0; length.min(self.version.after(from)) as usize];
+        let mut bytes = vec![0; usize::try_from(length.min(self.version.after(from))).ok()?];
         self.file.seek(SeekFrom::Start(from)).ok()?;
         self.file.read_exact(&mut bytes).ok()?;
-        // Asked after the reading, so that a change during it counts.
-        self.version.is(&self.file).then_some(bytes)
+        Some(bytes)
     }
 
     /// The bytes held from `from` on, one at least but at the file's end.
@@ -1104,7 +1121,7 @@ impl Reread {
         };
         while at.offset < offset {
             let held = self.window(at.offset)?;
-            let bytes = &held[..held.len().min((offset - at.offset) as usize)];
+            let bytes = &held[..(held.len() as u64).min(offset - at.offset) as usize];
             if bytes.is_empty() {
                 return None;
             }
@@ -1413,14 +1430,10 @@ impl Collector<'_> {
                 Some((of, open)) if of == file && open.version == version => open,
                 _ => Reread::open(&source.path, version)?,
             };
-            // A parser that knows no lines reads its file in order, not in parts.
-            let place = match count_lines {
-                true => reread.place(start.offset)?,
-                false => start,
-            };
             // With what a character that starts before the cut can have after it.
             let read = length.min(longest.saturating_add(3));
-            let bytes = reread.text(start.offset, read, count_lines)?;
+            // A parser that knows no lines reads its file in order, not in parts.
+            let (place, bytes) = reread.statement(start, read, count_lines)?;
             start = place;
             inner.source = Some((file, reread));
             Some(bytes)
@@ -2537,20 +2550,9 @@ mod tests {
     /// Spec: docs/design/quarantine.md sections 1 and 2: what a record has of a file is of the
     /// file the load read. Where that file is changed or gone before a bad statement is read
     /// again, its record is without its text, those before it keep theirs, the load goes on, and
-    /// counts what it lost all the same. A file parsed in its order is read again a window at a
-    /// time: a statement held with the one before it keeps its text too.
+    /// counts what it lost all the same.
     #[test]
     fn a_record_has_nothing_of_a_file_changed_during_the_load() {
-        let elements = |between: &str| {
-            format!(
-                r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:">
-<r:Description r:about="urn:a b" e:p="old" e:q="old"/>{between}
-<r:Description r:about="urn:s" e:p="kept"/>
-<r:Description r:about="urn:c d" e:p="old" e:q="old"/>
-</r:RDF>"#
-            )
-        };
-        let (near, far) = (elements(""), elements(&" ".repeat(WINDOW)));
         // Two bad statements around a good one; how many a bad one holds, and whether that is
         // told exactly.
         let documents = [
@@ -2564,8 +2566,15 @@ mod tests {
                 "<urn:a b> <urn:p> \"old\", \"old2\" .\n<urn:s> <urn:p> \"kept\" .\n<urn:c d> <urn:p> \"old\", \"old2\" .\n",
                 (2, true),
             ),
-            ("a.rdf", &*near, (2, false)),
-            ("a.rdf", &*far, (2, false)),
+            (
+                "a.rdf",
+                r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:">
+<r:Description r:about="urn:a b" e:p="old" e:q="old"/>
+<r:Description r:about="urn:s" e:p="kept"/>
+<r:Description r:about="urn:c d" e:p="old" e:q="old"/>
+</r:RDF>"#,
+                (2, false),
+            ),
             (
                 "a.jsonld",
                 r#"[{"@id": 1, "urn:p": "old"}, {"@id": "urn:s", "urn:p": "kept"}, {"@id": 2, "urn:p": "old"}]"#,
@@ -2616,17 +2625,13 @@ mod tests {
             for (what, change) in changes.iter().chain(&unseen) {
                 // Before the first bad statement is read again, or the second.
                 for at in [0, 1] {
-                    // The reader itself meets a cut in what it hasn't read yet, and ends the load.
-                    if (*what, at) == ("cut", 0) && document.len() > WINDOW {
-                        continue;
-                    }
                     let dir = tempfile::tempdir().unwrap();
                     let path = dir.path().join(name);
                     fs::write(&path, document).unwrap();
-                    let (read, old, change) = (path.clone(), document.to_owned(), *change);
+                    let (read, change) = (path.clone(), *change);
                     let before = move |n| {
                         if n == at {
-                            change(&read, &old);
+                            change(&read, document);
                         }
                     };
                     let (loaded, listed) = load_on(1, &path, Box::new(before));
@@ -2646,9 +2651,7 @@ mod tests {
                     };
                     // On Windows a file that is open stays as it was once it is removed: what
                     // is read there is of the file read. Only its path no longer leads to it.
-                    let open = cfg!(windows) && *what == "removed";
-                    let held = ["a.rdf", "a.jsonld"].contains(&name) && document.len() < WINDOW;
-                    let second = match at == 1 && (open || held) {
+                    let second = match cfg!(windows) && *what == "removed" && at == 1 {
                         true => (Some(true), name != "a.nt"),
                         false => gone,
                     };
@@ -2673,6 +2676,45 @@ mod tests {
             assert!(listed.iter().all(|s| s.text.is_some() && s.line > 0));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec: docs/design/quarantine.md section 2: a record has its element verbatim, and the line and
+    /// column it starts at, wherever a piece of the file that is read back ends.
+    ///
+    /// - Input: bad elements one after another over some four pieces, of many lengths, one of them
+    ///   longer than a piece, with characters of two bytes.
+    #[test]
+    fn a_text_and_its_place_are_right_wherever_a_piece_ends() {
+        let elements: Vec<String> = (0..400)
+            .map(|i| {
+                let long = if i == 200 { WINDOW } else { i * 7 % 1000 };
+                format!(
+                    "<r:Description r:about=\"urn:a {i}\" e:p=\"{}\"/>",
+                    "é".repeat(long / 2)
+                )
+            })
+            .collect();
+        // Two on each line, the second behind a character of two bytes in a comment.
+        let mut document = String::from(
+            "<r:RDF xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"urn:e:\">\n",
+        );
+        let mut right = Vec::new();
+        for (line, pair) in elements.chunks(2).enumerate() {
+            document += &format!("{}<!--é-->{}\n", pair[0], pair[1]);
+            let column = pair[0].chars().count() + "<!--é-->".chars().count();
+            right.push((line as u64 + 2, 1, pair[0].clone()));
+            right.push((line as u64 + 2, column as u64 + 1, pair[1].clone()));
+        }
+        document += "</r:RDF>";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rdf");
+        fs::write(&path, document).unwrap();
+        let (loaded, listed) = load_on(1, &path, Box::new(|_| ()));
+        assert_eq!(loaded.unwrap().quarantined_records, 400);
+        let kept = (listed.into_iter()).map(|s| (s.line, s.column, s.text.unwrap()));
+        for (kept, right) in kept.zip(right) {
+            assert_eq!(kept, right);
+        }
     }
 
     /// Spec: docs/design/quarantine.md section 2: a record's line is the document's. A part of an
