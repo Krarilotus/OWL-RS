@@ -98,6 +98,9 @@ REPORTS = Path(os.environ.get("NRESE_BENCH_REPORTS") or Path.home() / "nrese-ben
 CASE_TIMEOUT_S = 900
 # A tool handed the case's limit stopped itself up to 1.7 s past it (the tableau, October 2026).
 TOOL_GRACE_S = 10
+# A DL tool's process is killed after this at most, however many files it is handed: each within its
+# limit, they could take days. One file's limit is never cut. The catalogue's longest needs minutes.
+TOOL_KILL_S = 3600
 ENV = {**os.environ, "MSYS_NO_PATHCONV": "1"}
 
 
@@ -398,8 +401,8 @@ def container(kind: str, cap_gb: float, command: list[str], env: dict | None = N
     if runtime() == "native":
         return process(name, cap_gb, command, env, timeout, measured)
     memory, declared = f"{cap_gb}g", ns.declared_memory()
-    if not measured and declared and ns._bytes(memory) <= ns._bytes(declared):
-        memory = declared  # an unmeasured container's cap (a generator's) is a ceiling: a job's larger one is kept
+    if not measured and declared:
+        memory = declared  # an unmeasured container (a generator's) measures nothing: it takes what the job declares
     argv = [*run_args(name, memory, cpus()), "--rm", *queue_label(),
             "-v", f"{target_mount()}:/target:ro", "-v", f"{data_volume()}:/fast",
             "-v", f"{bench_volume()}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
@@ -1482,9 +1485,11 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         command = ["/target/release/examples/tableau_consistency", "--timeout", timeout,
                    "--memory-mib", envelope, *files]
         # The tool stops itself at its limit and says so (`gave-up`); its clock starts after
-        # reading and normalising, each file's anew. The harness's kill is the backstop,
-        # TOOL_GRACE_S after that limit: a tool that ignores it still ends as `timeout`.
-        backstop = timeout_s and max(timeout_s, int(timeout) + TOOL_GRACE_S)
+        # reading and normalising, each file's anew. The harness's kill is the backstop, that limit
+        # and TOOL_GRACE_S for every file, TOOL_KILL_S at most: a tool that ignores it still ends
+        # as `timeout`.
+        one = int(timeout) + TOOL_GRACE_S
+        backstop = timeout_s and max(timeout_s, one, min(one * len(files), TOOL_KILL_S))
         # Fresh processes (`processes`), their rows pooled; a failing one ends the case.
         rows, says, wall = [], [], 0.0
         for _ in range(int(case.get("processes", 1))):
@@ -1745,11 +1750,10 @@ def timed_metric(case: dict) -> str:
 # "Loaded and ready" (D16-606, decided on 14 Nov 2026): a load case's load plus
 # the planner statistics the load command builds before it returns (perf_lab's `statistics_ms`,
 # timed apart from `load_s`, which stays as it is), where the side reports such a build; a side
-# without one (main's has no such step) is ready when loaded. Compared against main only: base's
-# perf_lab never builds them while base's server does (0dcc8e70f), so its `ready` through perf_lab
-# would leave out a step its product runs (release_gate.py family_of, compare_case).
+# without one (main's has no such step) is ready when loaded. Compared against every build but the one entries
+# call `base` (cases.py ENTRY_BUILDS): its perf_lab never builds them while its server does (0dcc8e70f), so its
+# `ready` through perf_lab would leave out a step its product runs (release_gate.py family_of, compare_case).
 READY = "ready"
-READY_SIDES = ("main",)
 
 
 def ready_timed(case: dict) -> bool:
@@ -1773,9 +1777,10 @@ def ready_series(case: dict, result: dict) -> dict[str, list[float]]:
     return out
 
 
-def ready_not_compared(dimension: str, side: str) -> str | None:
-    """Why a `ready` dimension isn't compared against `side`; None for any other, or a side it is."""
-    if dimension.split(" ")[0] != f"time/{READY}" or side in READY_SIDES:
+def ready_not_compared(dimension: str, side: str, names: frozenset[str]) -> str | None:
+    """Why a `ready` dimension isn't compared against `side` (NAMES: cases.entry_names()); None for any other, or a
+    side it is."""
+    if dimension.split(" ")[0] != f"time/{READY}" or "base" not in names:
         return None
     return (f"not comparable against {side}: its perf lab leaves out the statistics build its server runs at load "
             "(load_s, the case's other series, compares the load proper)")
@@ -2893,17 +2898,17 @@ def block(args) -> int:
         cases = list(cases)
         random.Random(drawn(seed, "cases", args.block)).shuffle(cases)
     with block_copies(sides, args.fresh_copies, args.block) as timed:
-        return timed_block(args, timed, catalog, cases, prepared, order, place, seed, absent_sides(catalog))
+        return timed_block(args, timed, catalog, cases, prepared, order, place, seed, absent_sides(catalog, sides))
 
 
-def absent_sides(catalog: list[dict]) -> dict[tuple[str, str], str]:
+def absent_sides(catalog: list[dict], sides: list[dict]) -> dict[tuple[str, str], str]:
     """Each (case, baseline) the block doesn't run, and why (release_gate.declared_absent): the
-    catalogue's product gaps and the owner's absences in this tree's policy file; of a paired job's `base`, its own."""
+    catalogue's product gaps and the owner's absences in this tree's policy file."""
     import release_gate
     path = ROOT / release_gate.POLICY_FILE
     policy = release_gate.load_policy(path.read_text(encoding="utf-8")) if path.is_file() else release_gate.NO_POLICY
-    declared = os.environ.get("GATE_PAIRED")
-    return release_gate.declared_absent(catalog, policy, json.loads(declared)["reference"] if declared else None)
+    return release_gate.declared_absent(catalog, policy, {s["name"]: s["revision"] for s in sides if s["name"] != "cand"},
+                                        release_gate.stated_releases())
 
 
 @hosts.run_snapshot
@@ -2912,8 +2917,9 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                 absent: dict[tuple[str, str], str] | None = None) -> int:
     """The block's runs; a side ABSENT for a case isn't run: its record says so, in its place. A host
     not in its declared state (undeclared_host()) runs none: exit 75, no pass written."""
-    from release_gate import round_inputs
+    from release_gate import round_inputs, stated_releases
 
+    releases = stated_releases()  # never the candidate's: it is held to the case's own `check` alone
     state = host_state()
     if why := undeclared_host(state):
         print(f"block {args.block}: refused, the host is not in its declared state: {why}", file=sys.stderr)
@@ -2955,7 +2961,10 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                               "verdict": {"verdict": "absent", "whose": "-"}}
                 else:
                     try:
-                        record = run_case(case, f"gate-{args.block}-{name}", 1)
+                        held = cases_registry.held_to(case, releases.get(name))
+                        record = run_case(held, f"gate-{args.block}-{name}", 1)
+                        if held is not case:
+                            record["held_to"] = releases[name]
                     except Exception as error:  # a case that breaks mustn't stop the block
                         record = {"case": case["name"], "rep": 1, "status": "failed", "notes": [str(error)[:300]],
                                   "checks": [], "routes": [], "samples": {}, "metric": None,
@@ -2982,7 +2991,8 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                 else:
                     use_side(by_name[name])
                     try:
-                        record = run_case(case, f"gate-{args.block}-{name}-reversed", 1, sweep_order="reversed")
+                        record = run_case(cases_registry.held_to(case, releases.get(name)),
+                                          f"gate-{args.block}-{name}-reversed", 1, sweep_order="reversed")
                     except Exception as error:  # beside the rows: it mustn't stop the block
                         record = {"case": case["name"], "status": "failed", "notes": [str(error)[:300]]}
                 record.update(order="reversed", started_ns=start_ns, finished_ns=time.time_ns(), side=name)
