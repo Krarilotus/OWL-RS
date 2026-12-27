@@ -11,7 +11,8 @@ WORKDIR /src
 COPY runner/pom.xml .
 RUN mvn -q -B dependency:go-offline
 COPY runner/src src
-RUN mvn -q -B -o package -DskipTests
+# The runner's two limits, by its own test: no image with a wrong one.
+RUN mvn -q -B -o package -DskipTests && java -cp target/test-classes:target/dl-runner.jar nrese.dl.LimitsTest
 
 # Konclude's build needs libpcre3 and GLib, which newer Ubuntu bases dropped: Debian 12
 # with the Temurin JRE copied in.
