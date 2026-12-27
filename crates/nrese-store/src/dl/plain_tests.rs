@@ -76,6 +76,27 @@ fn said(ontology: &Ontology, axiom: &Axiom) -> String {
     }
 }
 
+/// The reader's findings. One names an axiom by its position, which any assertion before it
+/// moves: it is told by the axiom there. That a property needs a declaration isn't one.
+fn findings(ontology: &Ontology) -> Vec<String> {
+    use nrese_owl::Diagnostic::{AnonymousIndividual, GlobalRestriction, UndeclaredProperty};
+    let at = |axiom: usize| (ontology.axioms.get(axiom)).map(|axiom| said(ontology, axiom));
+    let told = ontology.diagnostics.iter().filter_map(|d| {
+        Some(match d {
+            UndeclaredProperty { .. } => return None,
+            AnonymousIndividual { node, what, axioms } => {
+                let axioms = axioms.map(|axiom| axiom.map(at));
+                format!("AnonymousIndividual {node} {what} {axioms:?}")
+            }
+            GlobalRestriction { term, axiom, what } => {
+                format!("GlobalRestriction {term} {what} {:?}", at(*axiom))
+            }
+            other => format!("{other:?}"),
+        })
+    });
+    told.collect()
+}
+
 /// `None` where the ontology didn't fit the memory it is read within.
 fn reading(store: &StoreService, snapshot: &Snapshot) -> Option<Reading> {
     let kept = read_ontology(store, snapshot, &|| false).ok()?;
@@ -96,23 +117,7 @@ fn reading(store: &StoreService, snapshot: &Snapshot) -> Option<Reading> {
             _ => rest.push(said(ontology, axiom)),
         }
     }
-    // A finding names an axiom by its position, which any assertion before it moves: told by
-    // the axiom there.
-    let at = |axiom: usize| (ontology.axioms.get(axiom)).map(|axiom| said(ontology, axiom));
-    rest.extend(ontology.diagnostics.iter().filter_map(|d| {
-        use nrese_owl::Diagnostic::{AnonymousIndividual, GlobalRestriction, UndeclaredProperty};
-        Some(match d {
-            UndeclaredProperty { .. } => return None,
-            AnonymousIndividual { node, what, axioms } => {
-                let axioms = axioms.map(|axiom| axiom.map(at));
-                format!("AnonymousIndividual {node} {what} {axioms:?}")
-            }
-            GlobalRestriction { term, axiom, what } => {
-                format!("GlobalRestriction {term} {what} {:?}", at(*axiom))
-            }
-            other => format!("{other:?}"),
-        })
-    }));
+    rest.extend(findings(ontology));
     rest.push(format!(
         "{:?} {:?}",
         ontology.annotation_schema, ontology.shacl
@@ -413,6 +418,62 @@ fn none_wrong(wrong: &[String]) {
     );
 }
 
+/// Spec (the judge of the comparisons here): a finding that names the same axiom at another
+/// position is the same, and one that names another axiom is another. `:x`, a blank node with
+/// two named neighbours, is found with the two assertions that link it; an assertion before
+/// them moves both; and the same finding with `:c :p :d` for one of them is told apart.
+#[test]
+fn a_finding_is_told_by_the_axiom_it_names_not_by_its_position() {
+    use nrese_owl::Diagnostic::AnonymousIndividual;
+    let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+    let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Dl));
+    let pipeline = crate::MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
+    let data = ":p a owl:ObjectProperty . :a :p _:x . :b :p _:x . :c :p :d .";
+    super::cancellation_tests::commit(&pipeline, &format!("INSERT DATA {{ {data} }}"));
+    let base = store.engine().snapshot();
+    let mut tx = store.engine().speculative(unlimited());
+    let ex = |local: &str| NamedNode::new_unchecked(format!("urn:test:{local}"));
+    let typed = NamedNode::new_unchecked(RDF_TYPE);
+    let member = Quad::new(ex("c"), typed, ex("A"), GraphName::DefaultGraph);
+    tx.try_insert(member.as_ref()).unwrap();
+    let pending = tx.pending_snapshot().unwrap();
+    let [before, after] = [&base, &pending].map(|at| read_ontology(&store, at, &|| false).unwrap());
+    let positions = |ontology: &Ontology| -> Vec<usize> {
+        let found = ontology.diagnostics.iter().filter_map(|d| match d {
+            AnonymousIndividual { axioms, .. } => Some(axioms.iter().flatten().copied()),
+            _ => None,
+        });
+        found.flatten().collect()
+    };
+    let (at, moved) = (positions(before.value()), positions(after.value()));
+    assert_eq!(
+        (at.len(), moved.len()),
+        (2, 2),
+        "setup: one finding, two axioms"
+    );
+    assert_ne!(at, moved, "setup: the new assertion moves them");
+    assert_eq!(
+        findings(before.value()),
+        findings(after.value()),
+        "the same axioms at other positions"
+    );
+    let mut wrong = Ontology::clone(before.value());
+    let assertion = |axiom: &Axiom| matches!(axiom, Axiom::ObjectPropertyAssertion(..));
+    let other = (wrong.axioms.iter().enumerate())
+        .position(|(position, axiom)| assertion(axiom) && !at.contains(&position))
+        .expect("the third link");
+    for finding in &mut wrong.diagnostics {
+        if let AnonymousIndividual { axioms, .. } = finding {
+            axioms[0] = Some(other);
+        }
+    }
+    assert_ne!(
+        findings(before.value()),
+        findings(&wrong),
+        "a finding on another axiom passed for the same"
+    );
+}
+
 #[path = "../../tests/w3c_owl2_suite/mod.rs"]
 #[allow(dead_code)]
 mod suite;
@@ -423,7 +484,8 @@ mod suite;
 /// the reader says where they are taken. `NRESE_PLAIN_CORPUS` names the W3C's OWL 2 test cases
 /// (`all.rdf`, scripts/fetch-w3c-tests.sh) or one N-Triples file. A line for each ontology says
 /// what was judged; one the reader leaves a part of out has no clean record to take, and one too
-/// large for the store's memory isn't read: each is said and passed by.
+/// large for the store's memory isn't read: each is said and passed by. A statement a load sets
+/// aside (`InvalidStatements::Quarantine`) is skipped, and said.
 #[test]
 #[ignore = "reads ontologies kept outside the repository: NRESE_PLAIN_CORPUS"]
 fn a_plain_change_of_a_kept_ontology_leaves_the_rest_as_it_was_read() {
@@ -436,11 +498,19 @@ fn a_plain_change_of_a_kept_ontology_leaves_the_rest_as_it_was_read() {
         let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
         let parser = RdfParser::from_format(RdfFormat::NTriples).for_reader(file);
         let name = path.file_stem().unwrap().display().to_string();
-        let triples: Result<Vec<Triple>, _> = parser.map(|quad| quad.map(Triple::from)).collect();
-        match triples {
-            Ok(triples) => ontologies.push((name, triples)),
-            Err(error) => eprintln!("KEPT {name}: not read, no N-Triples: {error}"),
+        let (mut triples, mut skipped) = (Vec::new(), 0);
+        for quad in parser {
+            match quad {
+                Ok(quad) => triples.push(Triple::from(quad)),
+                // A load by default sets such a statement aside and keeps the others.
+                Err(error) if !error.ends_document() => skipped += 1,
+                Err(error) => panic!("{name}: {error}"),
+            }
         }
+        if skipped > 0 {
+            eprintln!("SKIPPED {name}: {skipped} statements that are no N-Triples");
+        }
+        ontologies.push((name, triples));
     } else {
         let all = suite::parse_rdf_xml(&std::fs::read_to_string(&path).unwrap()).unwrap();
         for (name, case) in suite::cases(&all) {
