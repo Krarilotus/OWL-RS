@@ -142,17 +142,7 @@ impl Signature {
     /// The parts of its literals and the IRIs of its datatype and facets (what a reader
     /// gives an ontology in `Ontology::data`).
     pub fn data_terms(&self) -> DataTerms {
-        let mut data = DataTerms::default();
-        for (i, &t) in self.literals.iter().enumerate() {
-            data.literals.insert(
-                t,
-                Literal {
-                    lexical: i.to_string(),
-                    datatype: Some(format!("{XSD}integer")),
-                    language: None,
-                },
-            );
-        }
+        let mut data = integers(&self.literals);
         data.iris.insert(self.integer, format!("{XSD}integer"));
         data.iris
             .insert(self.facets[0], format!("{XSD}minInclusive"));
@@ -237,6 +227,22 @@ impl Profile {
     }
 }
 
+/// The parts of `literals`: the integers 0, 1, ... in their order.
+pub(crate) fn integers(literals: &[Term]) -> DataTerms {
+    let mut data = DataTerms::default();
+    for (i, &t) in literals.iter().enumerate() {
+        data.literals.insert(
+            t,
+            Literal {
+                lexical: i.to_string(),
+                datatype: Some(format!("{XSD}integer")),
+                language: None,
+            },
+        );
+    }
+    data
+}
+
 struct Gen<'a> {
     rng: &'a mut Rng,
     sig: &'a Signature,
@@ -253,9 +259,9 @@ impl Gen<'_> {
         RangeId(self.o.ranges.intern(range))
     }
 
-    /// Any object property expression (inverses outside EL).
-    fn any_role(&mut self) -> ObjProp {
-        let p = self.rng.pick(&self.sig.object_properties);
+    /// An object property expression over one of `properties` (inverses outside EL).
+    fn role(&mut self, properties: &[Term]) -> ObjProp {
+        let p = self.rng.pick(properties);
         if !self.profile.el && self.rng.one_in(4) {
             ObjProp::Inverse(p)
         } else {
@@ -265,14 +271,13 @@ impl Gen<'_> {
 
     /// A simple object property expression.
     fn simple_role(&mut self) -> ObjProp {
-        let p = self
-            .rng
-            .pick(&self.sig.object_properties[..self.sig.simple.max(1)]);
-        if !self.profile.el && self.rng.one_in(4) {
-            ObjProp::Inverse(p)
-        } else {
-            ObjProp::Named(p)
-        }
+        let sig = self.sig;
+        self.role(&sig.object_properties[..sig.simple.max(1)])
+    }
+
+    fn any_role(&mut self) -> ObjProp {
+        let sig = self.sig;
+        self.role(&sig.object_properties)
     }
 
     fn range(&mut self) -> RangeId {
@@ -284,10 +289,8 @@ impl Gen<'_> {
                 DataRange::Restriction(integer, vec![(facet, self.rng.pick(&lits))])
             }
             2 => {
-                let mut v = vec![self.rng.pick(&lits), self.rng.pick(&lits)];
-                v.sort_unstable();
-                v.dedup();
-                DataRange::OneOf(v)
+                let v = vec![self.rng.pick(&lits), self.rng.pick(&lits)];
+                DataRange::OneOf(canonical(v))
             }
             _ => {
                 let inner = self.range();
@@ -359,10 +362,8 @@ impl Gen<'_> {
                     ClassExpr::HasValue(self.any_role(), self.rng.pick(&inds))
                 }
                 11 if self.profile.nominals => {
-                    let mut v = vec![self.rng.pick(&inds), self.rng.pick(&inds)];
-                    v.sort_unstable();
-                    v.dedup();
-                    ClassExpr::OneOf(v)
+                    let v = vec![self.rng.pick(&inds), self.rng.pick(&inds)];
+                    ClassExpr::OneOf(canonical(v))
                 }
                 12 if self.profile.data && !self.sig.data_properties.is_empty() => {
                     ClassExpr::DataSome(self.rng.pick(&self.sig.data_properties), self.range())
@@ -481,8 +482,8 @@ impl Gen<'_> {
         if self.profile.el {
             return Some(match self.rng.below(12) {
                 0..=4 => Axiom::SubClassOf(self.class(depth), self.class(depth)),
-                5 => Axiom::EquivalentClasses(self.pair(depth)).nary()?,
-                6 => Axiom::DisjointClasses(self.pair(1)).nary()?,
+                5 => nary(Axiom::EquivalentClasses(self.pair(depth)))?,
+                6 => nary(Axiom::DisjointClasses(self.pair(1)))?,
                 7 => Axiom::ObjectPropertyDomain(
                     ObjProp::Named(self.rng.pick(&props)),
                     self.class(1),
@@ -502,8 +503,8 @@ impl Gen<'_> {
         let data = self.sig.data_properties.clone();
         Some(match self.rng.below(24) {
             0..=4 => Axiom::SubClassOf(self.class(depth), self.class(depth)),
-            5 => Axiom::EquivalentClasses(self.pair(depth)).nary()?,
-            6 => Axiom::DisjointClasses(self.pair(1)).nary()?,
+            5 => nary(Axiom::EquivalentClasses(self.pair(depth)))?,
+            6 => nary(Axiom::DisjointClasses(self.pair(1)))?,
             7 => {
                 let class = self.rng.pick(&self.sig.classes);
                 let parts = self.pair(1);
@@ -586,9 +587,7 @@ impl Gen<'_> {
                 )
             }
             22 if self.profile.abox && self.profile.nominals => {
-                let mut v = vec![self.rng.pick(&inds), self.rng.pick(&inds)];
-                v.sort_unstable();
-                v.dedup();
+                let v = canonical(vec![self.rng.pick(&inds), self.rng.pick(&inds)]);
                 if v.len() < 2 {
                     return None;
                 }
@@ -603,17 +602,11 @@ impl Gen<'_> {
     }
 }
 
-trait Nary {
-    fn nary(self) -> Option<Axiom>;
-}
-
-impl Nary for Axiom {
-    /// `None` for an n-ary axiom with fewer than two operands.
-    fn nary(self) -> Option<Axiom> {
-        match &self {
-            Axiom::EquivalentClasses(v) | Axiom::DisjointClasses(v) if v.len() < 2 => None,
-            _ => Some(self),
-        }
+/// `None` for an n-ary axiom with fewer than two operands.
+fn nary(axiom: Axiom) -> Option<Axiom> {
+    match &axiom {
+        Axiom::EquivalentClasses(v) | Axiom::DisjointClasses(v) if v.len() < 2 => None,
+        _ => Some(axiom),
     }
 }
 
@@ -642,8 +635,6 @@ pub fn ontology(rng: &mut Rng, sig: &Signature, profile: Profile) -> Ontology {
     o.data = sig.data_terms();
     o
 }
-
-// Transformations ------------------------------------------------------------------------
 
 /// Rebuilds `o` with every term mapped by `f` (an injective renaming keeps the meaning, up
 /// to the renaming). n-ary operands are sorted again.
@@ -782,11 +773,6 @@ fn map_axiom(
 ) -> Axiom {
     let mut c = |x: ExprId, out: &mut Ontology| map_class(o, out, x, f, classes, ranges);
     let props = |v: &[ObjProp]| -> Vec<ObjProp> { v.iter().map(|&p| map_prop(p, f)).collect() };
-    let sorted = |mut v: Vec<ObjProp>| {
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
     let terms = |v: &[Term]| canonical(v.iter().map(|&t| f(t)).collect());
     match a {
         Axiom::Declaration(k, t) => Axiom::Declaration(*k, f(*t)),
@@ -807,8 +793,10 @@ fn map_axiom(
         Axiom::SubObjectPropertyOf(chain, sup) => {
             Axiom::SubObjectPropertyOf(props(chain), map_prop(*sup, f))
         }
-        Axiom::EquivalentObjectProperties(v) => Axiom::EquivalentObjectProperties(sorted(props(v))),
-        Axiom::DisjointObjectProperties(v) => Axiom::DisjointObjectProperties(sorted(props(v))),
+        Axiom::EquivalentObjectProperties(v) => {
+            Axiom::EquivalentObjectProperties(canonical(props(v)))
+        }
+        Axiom::DisjointObjectProperties(v) => Axiom::DisjointObjectProperties(canonical(props(v))),
         Axiom::InverseObjectProperties(x, y) => {
             let (x, y) = (map_prop(*x, f), map_prop(*y, f));
             Axiom::InverseObjectProperties(x.min(y), x.max(y))
@@ -831,7 +819,7 @@ fn map_axiom(
         }
         Axiom::HasKey(x, ps, ds) => {
             let x = c(*x, out);
-            Axiom::HasKey(x, sorted(props(ps)), terms(ds))
+            Axiom::HasKey(x, canonical(props(ps)), terms(ds))
         }
         Axiom::ClassAssertion(x, i) => Axiom::ClassAssertion(c(*x, out), f(*i)),
         Axiom::ObjectPropertyAssertion(p, s, t) => {
@@ -1118,8 +1106,6 @@ pub fn encode_complements(o: &Ontology, count: usize, fresh: &mut dyn FnMut() ->
     out.sources.resize(out.axioms.len(), Vec::new());
     out
 }
-
-// Rules ----------------------------------------------------------------------------------
 
 /// The terms random rules use beyond a [`Signature`]: variables (`{FUZZ}x0`, … for
 /// individuals, `{FUZZ}w0`, … for data values) and SWRL's built-ins `swrlb:add` and

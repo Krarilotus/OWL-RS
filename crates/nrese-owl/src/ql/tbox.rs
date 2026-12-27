@@ -562,18 +562,7 @@ fn reach_paid(
 
 /// Everything reachable from `start` along `edges`, `start` included.
 fn reach(edges: &[Vec<u32>], start: impl IntoIterator<Item = u32>) -> Vec<u32> {
-    let mut seen = HashSet::new();
-    let mut queue: VecDeque<u32> = start.into_iter().filter(|&s| seen.insert(s)).collect();
-    let mut out = Vec::new();
-    while let Some(id) = queue.pop_front() {
-        out.push(id);
-        for &next in &edges[id as usize] {
-            if seen.insert(next) {
-                queue.push_back(next);
-            }
-        }
-    }
-    out
+    reach_paid(edges, start, &Work::new(usize::MAX)).expect("no bound")
 }
 
 impl Builder {
@@ -712,9 +701,6 @@ impl Builder {
         }
     }
 
-    /// A role inclusion; `base` if the materialisation applies it (`prp-spo1`,
-    /// `prp-inv1/2`, `prp-symp`, `prp-eqp1/2`): every one, through an inverse expression
-    /// too, since its facts are generalised triples (`x [owl:inverseOf p] y`).
     /// Disjoint class expressions: each part's members are in every other part's
     /// complement, which the TBox doesn't read. So with two parts or
     /// more, each part is recorded negated.
@@ -725,6 +711,9 @@ impl Builder {
         }
     }
 
+    /// A role inclusion; `base` if the materialisation applies it (`prp-spo1`,
+    /// `prp-inv1/2`, `prp-symp`, `prp-eqp1/2`): every one, through an inverse expression
+    /// too, since its facts are generalised triples (`x [owl:inverseOf p] y`).
     fn role(&mut self, sub: Role, sup: Role, base: bool) {
         self.roles.push((sub, sup, base));
     }
