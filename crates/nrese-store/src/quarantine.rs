@@ -1067,11 +1067,12 @@ impl Reread {
 
     /// The bytes from `from` on, at most `length`: fewer at the file's end.
     fn read(&mut self, from: u64, length: u64) -> Option<Vec<u8>> {
-        let mut bytes = Vec::new();
+        // Its length known, one call to the system reads them: `read_to_end` feels its way with five.
+        let mut bytes = vec![0; length.min(self.version.after(from)) as usize];
         self.file.seek(SeekFrom::Start(from)).ok()?;
-        let read = (&mut self.file).take(length).read_to_end(&mut bytes);
+        self.file.read_exact(&mut bytes).ok()?;
         // Asked after the reading, so that a change during it counts.
-        (read.is_ok() && self.version.is(&self.file)).then_some(bytes)
+        self.version.is(&self.file).then_some(bytes)
     }
 
     /// The bytes held from `from` on, one at least but at the file's end.
