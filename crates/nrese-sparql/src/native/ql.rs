@@ -386,7 +386,8 @@ impl Rewriter<'_> {
                     .cloned()
                     .collect();
                 let around = self.given.clone();
-                self.given.retain(|v| variables.contains(v));
+                let out: HashSet<&Variable> = variables.iter().collect();
+                self.given.retain(|v| out.contains(v));
                 let inner = boxed(self.walk(inner, &Needed::Only(kept), set));
                 self.given = around;
                 P::Project {
@@ -512,7 +513,7 @@ impl Rewriter<'_> {
     ) -> GraphPattern {
         let correlated: HashSet<Variable> = mentioned(pattern)
             .into_iter()
-            .filter(|v| outer.bound.contains(v))
+            .filter(|v| outer.bound.contains(v) || self.given.contains(v))
             .collect();
         self.negated(polarity, "a negated EXISTS", |this| {
             let before = this.report.patterns;
@@ -1453,10 +1454,9 @@ impl Rewriter<'_> {
     }
 }
 
-/// The variables of a pattern that stay as they are written in every branch, by their places in `terms`:
-/// evaluation says which triples are one search, by the names in the query's text with the values in it, so another
-/// name in a search's triple could make it another search. Where the searches name one subject only,
-/// any name will do, but for a blank node's, which may be a list, and a literal's that is found.
+/// The variables of a pattern that stay as they are written in every branch, by their places in `terms`: evaluation
+/// says which triples are one search, by the names in them with the values put in. Where the searches name one
+/// subject only, any name will do, but for a blank node's, which may be a list, and a literal's that is found.
 fn own_names(patterns: &[TriplePattern], free: &[bool], terms: &[TermPattern]) -> HashSet<u32> {
     let theirs = || (patterns.iter().zip(free)).filter_map(|(t, free)| (!free).then_some(t));
     let named = |t: &TriplePattern, which: &dyn Fn(&str) -> bool| match &t.predicate {
@@ -1476,12 +1476,14 @@ fn own_names(patterns: &[TriplePattern], free: &[bool], terms: &[TermPattern]) -
     // What a search gives beside its node, also in a list after the first item, unless a call begins its
     // list there: a slot that it may leave empty, and then another name fills.
     let blank = |term: &TermPattern| matches!(term, TermPattern::BlankNode(_));
+    let cells = theirs().filter(|t| item(t) || rest(t)).map(|t| &t.subject);
+    let cells: HashSet<&TermPattern> = cells.collect();
     let later: HashSet<&TermPattern> = theirs().filter(|t| rest(t)).map(|t| &t.object).collect();
-    let calls = theirs().filter(|t| !item(t) && !rest(t));
+    let calls = theirs().filter(|t| any(t) || named(t, &search::names_call));
     let heads: HashSet<&TermPattern> = calls.flat_map(|t| [&t.subject, &t.object]).collect();
     let slot = |t: &TriplePattern| {
         named(t, &search::names_search)
-            || any(t) && !blank(&t.subject)
+            || any(t) && !(blank(&t.subject) && cells.contains(&t.subject))
             || item(t) && later.contains(&t.subject) && !heads.contains(&t.subject)
     };
     let ends = theirs().flat_map(|t| match one {

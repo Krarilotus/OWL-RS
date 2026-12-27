@@ -1609,6 +1609,57 @@ fn a_list_that_ends_in_another_searchs_list_leaves_its_node_the_name() {
     assert_eq!(told(":a :label \"alpha\" .", text).0, 0);
     let scored = ":a :label \"alpha\" ; <http://www.ontotext.com/owlim/lucene#score> 7 .";
     assert_eq!(told(scored, text).0, 1);
+    // A score on that end alone makes no search begin there: it is a stored one of any node, and the graph's place
+    // gives `?y` nothing.
+    let text = "SELECT DISTINCT ?y { _:h rdf:first ?x ; rdf:rest _:i ; luc:idx \"alpha\" .
+        _:i rdf:first ?s ; rdf:rest _:j . _:j rdf:first ?o ; rdf:rest _:l .
+        _:l rdf:first ?y ; rdf:rest rdf:nil ; luc:score ?r . ?y :p _:m . :a :p _:m }";
+    let scored = ":a :label \"alpha\" . :n <http://www.ontotext.com/owlim/lucene#score> 7 .";
+    assert_eq!(told(scored, text).0, 1);
+}
+
+/// Spec (docs/ops/http-api.md, EXPLAIN: the steps that ran): beside a search that finds nothing no pattern is read, and
+/// the plan says so. The answer has every column all the same.
+#[test]
+fn a_plan_says_that_nothing_is_read_beside_an_empty_search() {
+    let world = World::new(&format!("{}:s :p :o .", restrictions(AXIOMS)), AXIOMS);
+    let text = "SELECT * { ?x luc:idx \"nothing\" ; :p ?o . ?s :p ?y }";
+    let (query, snapshot) = (parse(text).unwrap(), world.data.snapshot());
+    let plan = nrese_sparql::explain_query(&snapshot, &query, &QueryOptions::default()).unwrap();
+    let steps: Vec<_> = plan.steps.iter().map(|s| (&*s.operator, s.rows)).collect();
+    assert!(steps.contains(&("not read", 0)), "{steps:?}");
+    assert!(
+        !steps.iter().any(|(operator, _)| operator.contains("join")),
+        "{steps:?}"
+    );
+    let answer = evaluate(&snapshot, &query, &QueryOptions::default()).unwrap();
+    assert_eq!(
+        (answer.header, answer.rows.len()),
+        (names(&["?x", "?o", "?s", "?y"]), 0)
+    );
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): a plan shows which names the rewriting made one, and nothing of how evaluation
+/// knows its conditions.
+#[test]
+fn a_plan_shows_the_names_made_one_as_a_query_writes_it() {
+    let data = format!(
+        "{}:a a :C ; :label \"alpha\", \"beta\" .",
+        restrictions(AXIOMS)
+    );
+    let world = World::new(&data, AXIOMS);
+    let text = "SELECT ?x ?y { ?x luc:idx \"alpha\" ; :p _:m . ?y luc:idx \"beta\" ; luc:score ?r ; :p _:m }";
+    let options = QueryOptions {
+        ql: ql(true),
+        ..QueryOptions::default()
+    };
+    let plan = nrese_sparql::explain_query(&world.data.snapshot(), &parse(text).unwrap(), &options);
+    let plan = format!("{:?}", plan.unwrap());
+    assert!(
+        plan.contains("sameTerm(?y, ?x)") || plan.contains("sameTerm(?x, ?y)"),
+        "{plan}"
+    );
+    assert!(!plan.contains("held"), "{plan}");
 }
 
 /// Spec (docs/design/ql-rewriting.md §3): two searches whose nodes the rewriting makes one are joined on it, not hit

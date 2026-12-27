@@ -1,6 +1,5 @@
-//! Two names for one node beside a search. Which triples are one search is what the query's text says, so where
-//! the OWL 2 QL rewriting makes two nodes one it leaves both names in the searches' triples and holds them
-//! together beside the pattern ([`hold`]); once the searches are read, one name is written for the two
+//! Two names for one node beside a search. The query's text says which triples are one search, so the OWL 2 QL
+//! rewriting leaves both in them, held together beside the pattern ([`hold`]) until the searches are read
 //! ([`one_name`]).
 
 use std::collections::{HashMap, HashSet};
@@ -10,12 +9,14 @@ use nrese_sparql_syntax::algebra::Expression;
 use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 
-use super::Search;
+use super::Solutions;
+use crate::native::expression_variables;
 
 /// What marks a condition of the rewriting's own ([`hold`]): a literal whose datatype no query can write. It
 /// has no truth value, so `mark || condition` holds where the condition does, and reads no name.
+const MARK: &str = " held";
 fn mark() -> Expression {
-    let datatype = Datatype::new(NamedNode::new_unchecked(" held")).expect("no language's");
+    let datatype = Datatype::new(NamedNode::new_unchecked(MARK)).expect("no language's");
     Expression::Literal(Literal::new_typed_literal("", datatype))
 }
 
@@ -37,7 +38,7 @@ fn held(conjunct: &Expression) -> Option<(&Variable, TermPattern)> {
     let Expression::Or(marked, same) = conjunct else {
         return None;
     };
-    (**marked == mark()).then_some(())?;
+    matches!(&**marked, Expression::Literal(l) if l.datatype().as_str() == MARK).then_some(())?;
     let same = match &**same {
         Expression::Or(_, same) => same,
         _ => same,
@@ -65,6 +66,11 @@ pub(in crate::native) fn holds(expression: &Expression) -> bool {
     }
 }
 
+/// `expression` as `EXPLAIN` shows it, without the mark.
+pub(in crate::native) fn shown(expression: &Expression) -> String {
+    (expression.to_string()).replace(&format!("{} || ", mark()), "")
+}
+
 /// Conditions with the names each reads, and others.
 type Apart<'a> = (Vec<(&'a Expression, Vec<Variable>)>, Vec<&'a Expression>);
 
@@ -73,43 +79,35 @@ pub(in crate::native) fn held_apart(expression: &Expression) -> Apart<'_> {
     let (mut conjuncts, mut names) = (Vec::new(), Vec::new());
     crate::native::pushdown::conjuncts_of(expression, &mut conjuncts);
     conjuncts.retain(|conjunct| {
-        let Some((x, term)) = held(conjunct) else {
-            return true;
-        };
-        let mut read = vec![x.clone()];
-        if let TermPattern::Variable(v) = term {
-            read.push(v);
+        let held = held(conjunct).is_some();
+        if held {
+            names.push((*conjunct, expression_variables(conjunct)));
         }
-        names.push((*conjunct, read));
-        false
+        !held
     });
     (names, conjuncts)
 }
 
-/// Writes one name for each two that `filters` hold together, in the lookups of `searches` and in
-/// `triples`, which bind both; those conditions are done. Each name that is gone, with its term. One
-/// that a search itself gives, that is `given` from elsewhere, or that stands as a predicate, stays.
+/// Writes one name for each two that `filters` hold together in `triples`, the searches' lookups among them,
+/// which bind both; those conditions are done. Each name that is gone, with its term. One that is a column of
+/// `tables` already, or that stands as a predicate, stays.
 pub(super) fn one_name(
-    searches: &mut [Search],
     triples: &mut [TriplePattern],
-    given: Vec<Variable>,
+    tables: &[Solutions],
     filters: &mut Vec<(&Expression, Vec<Variable>)>,
 ) -> Vec<(Variable, TermPattern)> {
     if filters.is_empty() {
         return Vec::new();
     }
-    let mut stays: HashSet<TermPattern> =
-        (searches.iter().flat_map(Search::vars).map(Into::into)).collect();
-    stays.extend(given.into_iter().map(Into::into));
-    let lookups = searches.iter_mut().filter_map(|s| s.lookup.as_mut());
-    let mut all: Vec<_> = lookups.chain(triples.iter_mut()).collect();
+    let given = tables.iter().flat_map(|rows| rows.vars.iter().cloned());
+    let mut stays: HashSet<TermPattern> = given.map(Into::into).collect();
     // The lists are read: a blank node left is the variable it stands for, as a scan has it.
     let name = |term: &TermPattern| match term {
         TermPattern::BlankNode(b) => internal::blank_variable(b).into(),
         term => term.clone(),
     };
     let mut bound = HashSet::new();
-    for triple in &all {
+    for triple in triples.iter() {
         bound.extend([&triple.subject, &triple.object].map(name));
         if let NamedNodePattern::Variable(v) = &triple.predicate {
             stays.insert(v.clone().into());
@@ -132,7 +130,7 @@ pub(super) fn one_name(
         gone.push((x.clone(), term));
         false
     });
-    for end in (all.iter_mut()).flat_map(|t| [&mut t.subject, &mut t.object]) {
+    for end in (triples.iter_mut()).flat_map(|t| [&mut t.subject, &mut t.object]) {
         if let Some(term) = names.get(&name(end)) {
             *end = term.clone();
         }

@@ -39,8 +39,16 @@ const ALSO: &str = ":also";
 const FRAMES: [&str; 4] = ["LATERAL", "FILTER EXISTS", "FILTER NOT EXISTS", ""];
 
 /// What else may give the values outside an `EXISTS`, beside a `VALUES` next to it: the text shows of the first
-/// that they are there, of the second not, and the third stands outside another `EXISTS`.
-const GIVEN: [&str; 3] = ["BIND", "OPTIONAL", "an outer EXISTS"];
+/// that they are there, of the second not, and the others stand outside another `EXISTS`, each with something else
+/// between the two.
+const GIVEN: [&str; 6] = [
+    "BIND",
+    "OPTIONAL",
+    "two levels out, a VALUES",
+    "two levels out, a BIND",
+    "two levels out, an OPTIONAL",
+    "two levels out, nothing",
+];
 
 type Triple = [String; 3];
 
@@ -157,6 +165,12 @@ const SHAPES: &[(&str, &str, &str, &str)] = &[
         "?op",
         "bds:maxRank , bds:rank",
         "?l bds:search \"alpha\" . ?l ?op ?y . ?y :p _:m . :a :p _:m",
+    ),
+    (
+        "an option's name from outside, on a node without one",
+        "?op",
+        "bds:maxRank , bds:rank",
+        "_:l bds:search \"alpha\" . _:l ?op ?y . ?y :p _:m . :a :p _:m",
     ),
     (
         "a literal's call from outside",
@@ -364,12 +378,18 @@ impl Shape {
             "" => format!("{values} {pattern}"),
             frame => format!("{values} {frame} {{ {pattern} }}"),
         };
-        let body = match given {
-            "an outer EXISTS" => {
-                let inner = group("VALUES ?k { 1 }", &self.pattern());
+        let body = match given.strip_prefix("two levels out, ") {
+            Some(between) => {
+                let between = match between {
+                    "a VALUES" => "VALUES ?k { 1 }",
+                    "a BIND" => "BIND(1 AS ?k)",
+                    "an OPTIONAL" => "OPTIONAL { :a :none ?k }",
+                    _ => "",
+                };
+                let inner = group(between, &self.pattern());
                 format!("{outside} FILTER EXISTS {{ {inner} }}")
             }
-            _ => group(&outside, &self.pattern()),
+            None => group(&outside, &self.pattern()),
         };
         let text = format!("{head} WHERE {{ {body} }}");
         let none = [vec!["UNDEF".to_owned(); self.outside.len()]];
@@ -465,7 +485,8 @@ fn by_hand(triples: &[Triple]) -> String {
         taken.extend(cells);
         found.push((node, word, predicate == "luc:idx"));
     }
-    let mut out = String::new();
+    // A blank node that is found is a node of the data: a name stands for it.
+    let (mut out, mut named) = (String::new(), Vec::new());
     for (n, [subject, predicate, object]) in triples.iter().enumerate() {
         let its = found
             .iter()
@@ -500,13 +521,11 @@ fn by_hand(triples: &[Triple]) -> String {
             Some(rank) if !rank.starts_with("_:") => out.push_str("FILTER(false) "),
             _ => {}
         }
-        if node.starts_with('?') {
-            out.push_str(&format!("VALUES {node} {{ {word} }} "));
-        }
+        let name = node.replace("_:", "?blank_");
+        out.push_str(&format!("VALUES {name} {{ {word} }} "));
+        named.push(node.clone());
         taken.extend(its);
     }
-    // A blank node that is found is a node of the data: a name stands for it.
-    let mut named = Vec::new();
     for (node, word, _) in &found {
         let hits = FOUND.iter().find(|(w, _)| w == word).expect("a word").1;
         let name = match node.strip_prefix("_:") {
@@ -607,10 +626,19 @@ fn a_search_is_what_the_text_says_with_its_values() {
             }
             let changed = (written.changed().into_iter())
                 .flat_map(|(change, shape)| FRAMES.map(|f| (change.clone(), f, shape.query(f))));
-            let written = &written;
+            // Two solutions further out: what stands between must not lose which is which.
+            let mut two = written.clone();
+            if let [row] = &written.rows[..] {
+                two.rows.push(vec![":b".to_owned(); row.len()]);
+            }
+            let (written, two) = (&written, &two);
             let given = GIVEN.iter().flat_map(|given| {
                 (["FILTER EXISTS", "FILTER NOT EXISTS"].into_iter()).filter_map(move |frame| {
-                    let query = written.query_given(frame, given)?;
+                    let shape = match given.starts_with("two") {
+                        true => two,
+                        false => written,
+                    };
+                    let query = shape.query_given(frame, given)?;
                     Some((format!("given by {given}"), frame, query))
                 })
             });
@@ -666,17 +694,20 @@ fn a_search_is_what_the_text_says_with_its_values() {
     );
 }
 
-/// The shapes in `searches-wrong.txt`, each in an `EXISTS` and in a `NOT EXISTS`.
+/// The shapes in `searches-wrong.txt`, each in an `EXISTS` and in a `NOT EXISTS`, or in one if it says so.
 fn known(only: &str) -> BTreeSet<(String, String)> {
     let lines = include_str!("searches-wrong.txt").lines();
     let shapes = lines.filter(|l| !l.starts_with('#') && l.contains(only));
     let mut out = BTreeSet::new();
     for (at, changes) in shapes.filter_map(|l| l.split_once(" # ")) {
-        let (shape, stored) = at.split_once(" | ").expect("a shape and what is stored");
-        for (change, frame) in (changes.split(" ; "))
-            .flat_map(|change| ["FILTER EXISTS", "FILTER NOT EXISTS"].map(|f| (change, f)))
-        {
-            out.insert((format!("{shape} | {frame} | {stored}"), change.to_owned()));
+        let mut at = at.split(" | ");
+        let (shape, stored, only) = (at.next().unwrap(), at.next().unwrap(), at.next());
+        for frame in ["EXISTS", "NOT EXISTS"] {
+            let here = only.is_none_or(|only| only == frame);
+            for change in changes.split(" ; ").filter(|_| here) {
+                let at = format!("{shape} | FILTER {frame} | {stored}");
+                out.insert((at, change.to_owned()));
+            }
         }
     }
     out

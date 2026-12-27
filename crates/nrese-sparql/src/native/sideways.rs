@@ -317,8 +317,7 @@ impl Context<'_> {
     /// As written for a search the query may hold, not because the request asks for it, the basic
     /// graph patterns the join starts with, up to one with a relation computed from geometries,
     /// are joined in one go: their searches first, each with the options and lists of its own
-    /// pattern, then all their other triples ([`Self::searched`]). Of `filters`, those applied on the
-    /// way are taken out.
+    /// pattern, then all their other triples ([`Self::searched`]). `filters` loses what is applied.
     pub(super) fn join_inputs(
         &self,
         inputs: &[GraphPattern],

@@ -1591,6 +1591,21 @@ fn bound_variables(pattern: &GraphPattern, out: &mut Vec<Variable>) {
     });
 }
 
+/// No rows, with a column for each of `vars` but `private`.
+fn none_over(vars: impl IntoIterator<Item = Variable>, private: &[Variable]) -> Solutions {
+    let mut out: Vec<Variable> = Vec::new();
+    for v in vars {
+        if !out.contains(&v) && !private.contains(&v) {
+            out.push(v);
+        }
+    }
+    Solutions {
+        table: IdTable::new(out.len()),
+        vars: out,
+        ordered: false,
+    }
+}
+
 /// `pattern` under its `conditions`: one filter over their balanced conjunction (ADR-0012).
 fn one_filter(pattern: GraphPattern, conditions: Vec<Expression>) -> GraphPattern {
     match Expression::balanced(conditions, Expression::And) {
@@ -7882,7 +7897,7 @@ fn describe(pattern: &GraphPattern) -> (&'static str, String) {
                 .map(ToString::to_string)
                 .unwrap_or_default(),
         ),
-        GraphPattern::Filter { expr, .. } => ("filter", expr.to_string()),
+        GraphPattern::Filter { expr, .. } => ("filter", search::shown(expr)),
         GraphPattern::Union { .. } => ("union", String::new()),
         GraphPattern::Extend { bindings, .. } => (
             "bind",

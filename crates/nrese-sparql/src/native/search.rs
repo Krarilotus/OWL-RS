@@ -80,7 +80,7 @@ use super::{Context, GraphScope, NativeResult, Solutions};
 
 mod names;
 
-pub(super) use names::{held_apart, hold, holds};
+pub(super) use names::{held_apart, hold, holds, shown};
 
 const BDS: &str = "http://www.bigdata.com/rdf/search#";
 const JENA_QUERY: &str = "http://jena.apache.org/text#query";
@@ -598,36 +598,9 @@ impl Context<'_> {
     /// holds together are one here ([`names::one_name`]).
     pub(super) fn searched(
         &self,
-        (mut searches, mut triples, private): (Vec<Search>, Vec<TriplePattern>, Vec<Variable>),
-        seed: Option<Solutions>,
-        filters: &mut Vec<(&Expression, Vec<Variable>)>,
-    ) -> NativeResult<Solutions> {
-        let mut given = seed
-            .as_ref()
-            .map_or_else(Vec::new, |rows| rows.vars.clone());
-        if let GraphScope::Variable(graph) = &*self.graph.borrow() {
-            given.push(graph.clone());
-        }
-        let named = names::one_name(&mut searches, &mut triples, given, filters);
-        // The other conditions wait for the whole pattern: a search may leave what they read unbound.
-        let found = self.found_together((searches, triples, private), seed)?;
-        named.into_iter().try_fold(found, |rows, (x, term)| {
-            let column = match term {
-                TermPattern::Variable(v) => {
-                    let at = rows.column(&v).expect("a triple binds it");
-                    rows.table.column(at).to_vec()
-                }
-                TermPattern::NamedNode(n) => vec![self.id(&n.into())?; rows.table.len()],
-                _ => unreachable!("a name is held to a variable or an IRI"),
-            };
-            self.with_column(rows, &x, column)
-        })
-    }
-
-    fn found_together(
-        &self,
         (searches, mut triples, private): (Vec<Search>, Vec<TriplePattern>, Vec<Variable>),
         seed: Option<Solutions>,
+        filters: &mut Vec<(&Expression, Vec<Variable>)>,
     ) -> NativeResult<Solutions> {
         let mut tables = Vec::with_capacity(searches.len() + 1);
         for search in &searches {
@@ -641,6 +614,20 @@ impl Context<'_> {
             triples.extend(search.lookup.clone());
         }
         tables.extend(seed);
+        let full = |tables: &[Solutions]| tables.iter().all(|t| !t.table.is_empty());
+        if !full(&tables) {
+            // No row comes of it, whatever the triples hold: they aren't read, nor is a condition asked.
+            filters.clear();
+            if self.trace.is_some() {
+                let detail = format!("{} pattern(s): a table before them is empty", triples.len());
+                self.note("not read", detail, None, 0, std::time::Instant::now());
+            }
+            let mut vars: Vec<Variable> = tables.iter().flat_map(|t| t.vars.clone()).collect();
+            vars.extend(triples.iter().flat_map(super::triple_variables));
+            tables.into_iter().for_each(|table| self.consumed(table));
+            return Ok(super::none_over(vars, &private));
+        }
+        let named = names::one_name(&mut triples, &tables, filters);
         // One table meets no other: its triples are read as they stand.
         let mut rest = Vec::new();
         if tables.len() == 1 {
@@ -652,8 +639,7 @@ impl Context<'_> {
         let mut patterns: Vec<_> = (triples.into_iter())
             .map(|t| ((false, 0), super::triple_variables(&t), t))
             .collect();
-        let full = |tables: &[Solutions]| tables.iter().all(|t| !t.table.is_empty());
-        if tables.len() > 1 && full(&tables) {
+        if tables.len() > 1 {
             for (order, _, triple) in &mut patterns {
                 order.1 = self.scan_pattern(triple).map_or(0, |s| {
                     self.snapshot.estimate_in(self.model, &s.quad_pattern())
@@ -739,7 +725,19 @@ impl Context<'_> {
         }
         let last = tables.pop().expect("a search's table");
         rest.extend(patterns.into_iter().map(|(_, _, triple)| triple));
-        let result = self.stated_from(last, &rest, &mut Vec::new())?;
+        // The conditions left wait for the whole pattern: a search may leave what they read unbound.
+        let mut result = self.stated_from(last, &rest, &mut Vec::new())?;
+        for (x, term) in named {
+            let column = match term {
+                TermPattern::Variable(v) => {
+                    let at = result.column(&v).expect("a triple binds it");
+                    result.table.column(at).to_vec()
+                }
+                TermPattern::NamedNode(n) => vec![self.id(&n.into())?; result.table.len()],
+                _ => unreachable!("a name is held to a variable or an IRI"),
+            };
+            result = self.with_column(result, &x, column)?;
+        }
         if private.is_empty() {
             return Ok(result);
         }
