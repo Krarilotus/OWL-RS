@@ -109,10 +109,13 @@ lookup-ask-again = { code = true, case = "lookup-ask", crates = "query", query =
 # call has no count, and one whose sides keep different parts isn't comparable. Each less its form without the cache,
 # computed and plain, is what the cache costs such a query: the keeping, the emptying before each call, and the longer way
 # of a query of one pattern, which goes without its join planning where there is no cache.
-# A server may keep less of kept-plain: a part has to take 20 microseconds, and under the counter all takes longer.
+# Under the counter kept-plain keeps its rows as a part too; a server keeps only the written answer, as such a part has to
+# take 20 microseconds. plain-times watches the writer's other way: a value that lies in its id, as numbers and points in time
+# do, isn't looked up in the dictionary but decoded.
 computed = { case = "kept-answers", crates = "query", query = "kept-answers/computed", calls = 50, compare = "bag", rows = 2000, route = ["scan"] }
 kept-computed = { case = "kept-answers", crates = "query", query = "kept-answers/computed", calls = 50, compare = "bag", cache = "no hits", rows = 2000 }
 plain = { case = "kept-answers", crates = "query", query = "kept-answers/plain", calls = 100, compare = "bag", rows = 2000, route = ["scan"] }
+plain-times = { case = "kept-answers", crates = "query", query = "kept-answers/times", calls = 10, compare = "bag", rows = 10000, route = ["scan"] }
 kept-plain = { case = "kept-answers", crates = "query", query = "kept-answers/plain", calls = 100, compare = "bag", cache = "no hits", rows = 2000 }
 filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000 bare=50", calls = 12, compare = "bag", rows = 1, value = "4950", route = ["key count"] }
 ten-patterns = { case = "ten-patterns", crates = "query", query = "ten-patterns/ten", data = "pages rows=100000 partners=1", calls = 30000, compare = "bag", cache = "all hits", rows = 1 }
