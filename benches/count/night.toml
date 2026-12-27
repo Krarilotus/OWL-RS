@@ -33,8 +33,8 @@ name = "v1.5.0"
 commit = "177a1c070305f7be4c8789d46056333b9dfd27cf"
 tree = "c8fee816ad0f78f66e6242a5a367034819983b08"
 
-# From the second release on, [release] is the last one, and [first], with a `name` and a `commit` like it, the one that every row
-# is still held against beside it (README.md, "Two releases").
+# From the second release on, [release] is the last one, and [first], with a `name`, a `commit` and a `tree` like it, the one that
+# every row is still held against beside it (README.md, "Two releases").
 
 [crates]
 query = ["nrese-sparql", "nrese-sparql-syntax", "nrese-sparql-results", "nrese-engine", "nrese-exec", "nrese-store", "nrese-rdf", "nrese-xsd"]
