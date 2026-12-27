@@ -1031,8 +1031,7 @@ fn foreign(p: &Params, nt: &mut Nt) -> std::io::Result<()> {
     for i in 0..p.get("foreign", 0) / 5 {
         let thing = ex(format!("foreign{i}"));
         nt.t(&thing, &rdf("type"), &ex(format!("Foreign{}", i % 50)))?;
-        let title = format!("\"title {i} of w{}\"", i % 5_000);
-        nt.t(&thing, &ex("foreignTitle"), &title)?;
+        nt.t(&thing, &ex("foreignTitle"), &format!("\"title {i}\""))?;
         nt.t(&thing, &ex("foreignLink"), &ex(format!("foreign{}", i / 2)))?;
         nt.t(&thing, &ex("foreignNumber"), &typed(i, "integer"))?;
         let (small, other) = (
@@ -1063,8 +1062,7 @@ fn some_p(nt: &mut Nt) -> std::io::Result<()> {
 /// the third's has none. Then `hits` are the texts with the word
 /// rare, `beside` each of them with each `few` that has a `p`, `outputs` each with each stated `p`,
 /// and `scarce` those of the scarce with one. `axioms` adds so many classes that have a property
-/// nobody asks about, with a class and a property above them; `foreign` so many other statements
-/// ([`foreign`]).
+/// nobody asks about, with a class and a property above them.
 fn tiny(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     some_p(nt)?;
     let (label, few, one) = (ex("label"), ex("few"), typed(1, "integer"));
@@ -1126,7 +1124,6 @@ fn tiny(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     e.insert("beside".into(), json!(3 * kept));
     e.insert("outputs".into(), json!(3 * stated));
     e.insert("scarce".into(), json!(2));
-    foreign(p, nt)?;
     Ok(e)
 }
 
@@ -2589,40 +2586,32 @@ mod page_text_and_document_tests {
     }
 
     /// Spec: with `foreign=N` a small question's data stand in a store as a user has it: N statements more, four
-    /// properties with a fifth of them each and many with a hundred at most. They change no answer: beside the types of
-    /// other classes they have no term that the small data has, and no word that is searched for.
+    /// properties with a fifth of them each and many with a hundred. They change no answer: beside the types of
+    /// other classes they have no term that the small data has.
     #[test]
     fn foreign_statements_make_the_store_large_and_change_no_answer() {
-        type Asked = (Generator, &'static [(&'static str, u64)]);
-        let small: [Asked; 2] = [
-            (super::tiny, &[("things", 600), ("scarce", 1)]),
-            (super::outer, &[("rows", 20), ("values", 20)]),
-        ];
-        for (generator, params) in small {
-            let (plain, few) = answered(generator, params);
-            let (expect, lines) = answered(generator, &[params, &[("foreign", 20_000)]].concat());
-            assert_eq!(plain, expect);
-            assert_eq!(few, lines[..few.len()]);
-            let more = &lines[few.len()..];
-            assert_eq!(more.len(), 20_000);
-            let own: std::collections::BTreeSet<&String> = few.iter().flatten().collect();
-            let mut each = std::collections::BTreeMap::<&String, usize>::new();
-            for [s, p, o] in more {
-                *each.entry(p).or_default() += 1;
-                assert!(!own.contains(s) && !own.contains(o), "{s} {p} {o}");
-                assert!(*p == super::rdf("type") || !own.contains(p), "{p}");
-                for word in ["rare", "scarce", "alpha", "beta", "common"] {
-                    assert!(!o.contains(word), "{o}");
-                }
-            }
-            let mut sizes: Vec<usize> = each.into_values().collect();
-            sizes.sort_unstable_by(|a, b| b.cmp(a));
-            assert_eq!(sizes[..4], [4_000; 4]);
-            assert!(
-                sizes.len() == 44 && sizes[4..].iter().all(|&n| n == 100),
-                "{sizes:?}"
-            );
+        let small = [("rows", 20), ("values", 20)];
+        let (plain, few) = answered(super::outer, &small);
+        let (expect, lines) =
+            answered(super::outer, &[&small[..], &[("foreign", 20_000)]].concat());
+        assert_eq!(plain, expect);
+        assert_eq!(few, lines[..few.len()]);
+        let more = &lines[few.len()..];
+        assert_eq!(more.len(), 20_000);
+        let own: std::collections::BTreeSet<&String> = few.iter().flatten().collect();
+        let mut each = std::collections::BTreeMap::<&String, usize>::new();
+        for [s, p, o] in more {
+            *each.entry(p).or_default() += 1;
+            assert!(!own.contains(s) && !own.contains(o), "{s} {p} {o}");
+            assert!(*p == super::rdf("type") || !own.contains(p), "{p}");
         }
+        let mut sizes: Vec<usize> = each.into_values().collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(sizes[..4], [4_000; 4]);
+        assert!(
+            sizes.len() == 44 && sizes[4..].iter().all(|&n| n == 100),
+            "{sizes:?}"
+        );
     }
 
     /// Spec: `bare` texts have no `@` but a word that ends in `q`, a digit and `z`, every digit in
