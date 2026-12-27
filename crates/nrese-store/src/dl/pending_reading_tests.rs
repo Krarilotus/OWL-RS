@@ -66,7 +66,7 @@ const NAMED: &str = "ASK { :tib a :Pet }";
 const UNNAMED: &str = "ASK { :nobody a :Pet }";
 const KEYS: &str = "the ontology has keys";
 
-/// Spec (design record "one owner for what a reader's status rests on", loss 3): the reads of
+/// Spec (what a version's ontology tells is asked once for that version): the reads of
 /// one state of a transaction read its whole ontology at most once between them, and each is
 /// told what a first read of that state is told, whichever of the two questions (does OWL 2 DL
 /// read the data otherwise than the rules, does the ontology have keys) it or an earlier read

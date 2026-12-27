@@ -150,7 +150,7 @@ fn well_formed(q: &Quad) -> bool {
     q.subject.to_string().starts_with("<urn:test:") && object
 }
 
-/// Spec (design 5b, K5.6 and K5.7, with the rules of a standing kind): over random stores with
+/// Spec (`nrese_owl::all_plain`, its two rules on kinds included): over random stores with
 /// ontology headers, undeclared properties under characteristics, domains and keys, names of two
 /// kinds, reifiers, triple terms and SHACL content, with a bare second kind counted and fatal,
 /// the deletion of every statement by itself, random insertions by themselves and random
