@@ -1369,7 +1369,6 @@ fn two_searches_nodes_with_one_anonymous_successor_are_one_node() {
 const SCORE_OF_ANOTHER: &str = "?x luc:idx \"alpha\" ; :p _:m . ?z :p _:m ; luc:score ?r";
 
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn a_score_of_another_node_stays_its_own_where_a_lateral_gives_the_word() {
     let pattern = SCORE_OF_ANOTHER.replace("\"alpha\"", "?w");
     let text =
@@ -1378,7 +1377,6 @@ fn a_score_of_another_node_stays_its_own_where_a_lateral_gives_the_word() {
 }
 
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn a_score_of_another_node_stays_its_own_where_a_lateral_repeats_its_text() {
     let text = format!(
         "SELECT ?x ?z ?r WHERE {{ {{ {SCORE_OF_ANOTHER} }} UNION {{ VALUES ?z {{ :none }}
@@ -1390,12 +1388,268 @@ fn a_score_of_another_node_stays_its_own_where_a_lateral_repeats_its_text() {
 /// Spec (the same): each of two searches reads its own score, also where the rewriting makes their
 /// nodes one. `:a` has a stored score too, which neither reads, so the two scores are equal.
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn two_searches_of_one_node_each_read_their_own_score() {
     let stored = ":a :label \"alpha\" ; <http://www.ontotext.com/owlim/lucene#score> 7 .";
     let text = "SELECT ?x ?y WHERE { ?x luc:idx \"alpha\" ; luc:score ?r ; :p _:m .
         ?y luc:idx \"alpha\" ; luc:score ?t ; :p _:m . FILTER(sameTerm(?r, ?t)) }";
     assert_eq!(told(stored, text).0, 1);
+}
+
+/// Statements with a search's predicates, which a search whose word is a literal doesn't read.
+const STORED_CALLS: &str = ":n <http://www.ontotext.com/owlim/lucene#idx> :m ;
+    <http://www.bigdata.com/rdf/search#search> :m .";
+
+/// Spec (the same, and SPARQL 1.1 §18.6: an `EXISTS` holds for a solution or not): `:s` has a score by its
+/// search and none stored, so no `?z` made one with it has one. Whether the word is written or a solution
+/// outside gives it, for each row where the pattern draws, and whatever statements the store holds.
+#[test]
+fn a_score_of_another_node_stays_its_own_in_an_exists() {
+    let mut wrong = Vec::new();
+    for stored in ["", STORED_CALLS] {
+        for (outside, word) in [("", "\"alpha\""), ("VALUES ?w { \"alpha\" }", "?w")] {
+            for draw in ["", "BIND(RAND() AS ?drawn)", "FILTER(RAND() < 2)"] {
+                for (exists, rows) in [("EXISTS", 0), ("NOT EXISTS", 1)] {
+                    let text = format!(
+                        "SELECT ?k {{ VALUES ?k {{ 1 }} {outside} FILTER {exists} {{
+                        ?z :p _:m ; luc:score ?r . :s luc:idx {word} ; :p _:m . {draw} }} }}"
+                    );
+                    let (got, told) = told(&format!(":s a :C . {stored}"), &text);
+                    if got != rows {
+                        wrong.push(format!("{got} rows, right {rows}, {told}: {text} {stored}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec (the same): two searches keep their own scores also where a `LATERAL` gives their words.
+#[test]
+fn two_searches_of_one_node_each_read_their_own_score_where_a_lateral_gives_the_word() {
+    let stored = ":a :label \"alpha\" ; <http://www.ontotext.com/owlim/lucene#score> 7 .";
+    for calls in ["", STORED_CALLS] {
+        let text = "SELECT ?x ?y WHERE { VALUES ?w { \"alpha\" } LATERAL {
+            ?x luc:idx ?w ; luc:score ?r ; :p _:m .
+            ?y luc:idx ?w ; luc:score ?t ; :p _:m . FILTER(sameTerm(?r, ?t)) } }";
+        assert_eq!(told(&format!("{stored} {calls}"), text).0, 1, "{calls}");
+    }
+}
+
+/// Spec (docs/ops/http-api.md, Full-text search: a `LATERAL` puts values into a search; SPARQL 1.2, the values
+/// of the left side's solution stand for its variables on the right): where the value is the search's own node,
+/// the pattern reads that node's score, and where it is another node, none.
+#[test]
+fn a_score_belongs_to_the_node_a_lateral_gives() {
+    let mut wrong = Vec::new();
+    for stored in ["", STORED_CALLS] {
+        for (outside, node, rows) in [
+            ("VALUES ?z { :s }", ":s", 1),
+            ("VALUES ?z { :a }", ":s", 0),
+            ("VALUES (?z ?x) { (:s :s) }", "?x", 1),
+            ("VALUES (?z ?x) { (:a :s) }", "?x", 0),
+            // The score's predicate comes from there too, or the search's word, beside its node or not.
+            ("VALUES (?z ?score) { (:s luc:score) }", ":s", 1),
+            ("VALUES (?z ?score) { (:a luc:score) }", ":s", 0),
+            ("VALUES ?score { luc:score }", ":s", 0),
+            ("VALUES (?z ?x ?w) { (:s :s \"alpha\") }", "?x", 1),
+            ("VALUES (?z ?x ?w) { (:a :s \"alpha\") }", "?x", 0),
+        ] {
+            let score = if outside.contains("?score") {
+                "?score"
+            } else {
+                "luc:score"
+            };
+            let word = if outside.contains("?w") {
+                "?w"
+            } else {
+                "\"alpha\""
+            };
+            let text = format!(
+                "SELECT * {{ {outside} LATERAL {{ ?z :p _:m ; {score} ?r .
+                {node} luc:idx {word} ; :p _:m }} }}"
+            );
+            let (got, told) = told(&format!(":s a :C . {stored}"), &text);
+            if got != rows {
+                wrong.push(format!("{got} rows, right {rows}, {told}: {text} {stored}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec (the same): the score of a third node, which a value makes one with neither search's node as the query
+/// writes them, though the rewriting makes one of them that very node, or the two searches' nodes one. And the
+/// nodes of three names, two of them made one by the rewriting and the third by the value.
+#[test]
+fn a_score_of_a_third_node_is_no_search_s() {
+    let mut wrong = Vec::new();
+    for stored in ["", STORED_CALLS] {
+        for (outside, pattern, rows) in [
+            (
+                "VALUES ?u { :s }",
+                "?u luc:score ?r . ?x luc:idx \"alpha\" ; :p _:m . :s :p _:m",
+                0,
+            ),
+            (
+                "VALUES (?u ?w) { (:s \"alpha\") }",
+                "?u luc:score ?r . ?x luc:idx ?w ; :p _:m . :s :p _:m",
+                0,
+            ),
+            (
+                "VALUES (?u ?x) { (:s :s) }",
+                "?u luc:score ?r . ?x luc:idx \"alpha\" ; :p _:m . :s :p _:m",
+                1,
+            ),
+            (
+                "VALUES ?z { :s }",
+                "?z :p _:m . ?x luc:idx \"alpha\" ; luc:score ?r ; :p _:m",
+                1,
+            ),
+            (
+                "VALUES (?x ?u) { (:s :s) }",
+                "?x luc:idx \"alpha\" ; :p _:m . ?y luc:idx \"alpha beta\" ; :p _:m . ?u luc:score ?r",
+                1,
+            ),
+            (
+                "VALUES ?w { \"alpha\" }",
+                "?x luc:idx ?w ; :p _:m . ?y :p _:m . ?z :p _:m ; luc:score ?r",
+                0,
+            ),
+        ] {
+            let text = format!("SELECT * {{ {outside} LATERAL {{ {pattern} }} }}");
+            let (got, told) = told(&format!(":s a :C . {stored}"), &text);
+            if got != rows {
+                wrong.push(format!("{got} rows, right {rows}, {told}: {text} {stored}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec (docs/ops/http-api.md, Full-text search): what `bds:search` finds is a literal, so it is no node, and
+/// what the store says of a node with that predicate is not found by it.
+#[test]
+fn a_literal_that_is_found_is_not_the_node_it_is_made_one_with() {
+    let stored = ":a <http://www.bigdata.com/rdf/search#search> \"alpha\" .";
+    for (outside, word) in [("", "\"alpha\""), ("VALUES ?w { \"alpha\" } LATERAL", "?w")] {
+        let text =
+            format!("SELECT ?l {{ {outside} {{ ?l bds:search {word} ; :p _:m . :a :p _:m }} }}");
+        assert_eq!(told(stored, &text).0, 0, "{text}");
+    }
+}
+
+/// Spec (OWL 2 QL: every individual has a `:p`, so any two may share one): a name that a branch uses for the
+/// search's node and for another's is bound in all that the branch says of it, that it is an individual too.
+#[test]
+fn a_name_for_a_searchs_node_and_another_is_one_everywhere() {
+    let every = "owl:Thing rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ;
+        owl:someValuesFrom owl:Thing ] .";
+    let world = World::new(&format!("{every} :b :label \"alpha\" ; :q 1 ."), &[]);
+    let mut wrong = Vec::new();
+    for (outside, word) in [("", "\"alpha\""), ("VALUES ?w { \"alpha\" } LATERAL", "?w")] {
+        for pattern in [
+            format!("?y :q ?v ; :p _:m . ?x luc:idx {word} ; :p _:m"),
+            format!("?x luc:idx {word} ; :p _:m . ?y :q ?v ; :p _:m"),
+        ] {
+            let text = format!("SELECT ?x ?y WHERE {{ {outside} {{ {pattern} }} }}");
+            for (route, got) in world.routes(&text, true) {
+                let got = got.map(|got| got.short());
+                if !matches!(&got, Ok(got) if got.ends_with("1 rows: (:b :b)")) {
+                    wrong.push(format!("{route}: {got:?}, right (:b :b): {text}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (the same): two searches whose nodes are made one join there, where only the first has a score.
+#[test]
+fn two_searches_made_one_keep_the_score_of_the_first() {
+    let stored = ":s :label \"beta\" ; a :C .";
+    for (outside, one, two) in [
+        ("", "\"alpha\"", "\"beta\""),
+        (
+            "VALUES (?w ?v) { (\"alpha\" \"beta\") } LATERAL",
+            "?w",
+            "?v",
+        ),
+    ] {
+        let text = format!(
+            "SELECT ?x ?y ?r {{ {outside} {{ ?x luc:idx {one} ; luc:score ?r ; :p _:m .
+            ?y luc:idx {two} ; :p _:m }} }}"
+        );
+        assert_eq!(told(stored, &text).0, 1, "{text}");
+        // The same with lists: the score of the first by its slot, that of the second by its option.
+        let text = format!(
+            "SELECT ?x ?y ?r ?t {{ {outside} {{ (?x ?r) luc:idx {one} . ?x :p _:m .
+            (?y ?u) luc:idx {two} . ?y luc:score ?t ; :p _:m }} }}"
+        );
+        assert_eq!(told(stored, &text).0, 1, "{text}");
+    }
+}
+
+/// Spec (docs/ops/http-api.md, Full-text search): a call reads its whole list, also where the list is the end of
+/// another call's, whichever stands first and whichever has the option.
+#[test]
+fn two_searches_made_one_read_a_list_they_share() {
+    // `_:l` is the list `(?y)`, the end of `(?x ?s ?o ?y)`, whose fourth item, the graph, stays unbound.
+    let long =
+        "_:h rdf:first ?x ; rdf:rest _:i ; luc:idx \"alpha\" . _:i rdf:first ?s ; rdf:rest _:j .
+        _:j rdf:first ?o ; rdf:rest _:l .";
+    let short = "_:l rdf:first ?y ; rdf:rest rdf:nil ; luc:idx \"alpha\" .";
+    let mut wrong = Vec::new();
+    for calls in [format!("{long} {short}"), format!("{short} {long}")] {
+        for option in ["", "?x luc:score ?r .", "?y luc:score ?r ."] {
+            let text = format!("SELECT * {{ {calls} {option} ?x :p _:m . ?y :p _:m }}");
+            let (got, told) = told(":s a :C .", &text);
+            if got != 1 {
+                wrong.push(format!("{got} rows, right 1, {told}: {text}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec (docs/design/ql-rewriting.md §2: two nodes that share an unnamed partner may be one): a search joins
+/// with what is written of the node it is made one with, whichever of the two the query names, and each
+/// variable gets the node.
+#[test]
+fn a_search_joins_what_is_written_of_the_node_it_is_made_one_with() {
+    let mut wrong = Vec::new();
+    for (pattern, rows) in [
+        (
+            "?x luc:idx \"alpha\" ; :p _:m . ?z :p _:m ; :label ?l",
+            "(\"alpha\" :s :s)",
+        ),
+        (
+            "?z :p _:m ; :label ?l . ?x luc:idx \"alpha\" ; :p _:m",
+            "(\"alpha\" :s :s)",
+        ),
+        (
+            "?x luc:idx \"alpha\" ; :p _:m . :s :p _:m BIND(:s AS ?z) BIND(1 AS ?l)",
+            "(1 :s :s)",
+        ),
+        (
+            "?x text:query \"alpha\" ; :p _:m . ?z :p _:m ; :label ?l",
+            "(\"alpha\" :s :s)",
+        ),
+    ] {
+        let data = format!(
+            "{}:a a :C ; :label \"beta\" . :s a :C ; :label \"alpha\" .",
+            restrictions(AXIOMS)
+        );
+        let world = World::new(&data, AXIOMS);
+        for (route, got) in world.routes(&format!("SELECT ?l ?x ?z WHERE {{ {pattern} }}"), true) {
+            let got = got.map(|got| got.short());
+            if !matches!(&got, Ok(got) if got.split_once("rows: ").is_some_and(|got| got.1 == rows))
+            {
+                wrong.push(format!("{route}: {got:?}, right {rows}: {pattern}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Spec (docs/design/ql-rewriting.md §2): a label on both sides of a `BIND` is one existential, also
@@ -1525,7 +1779,8 @@ fn a_shared_label_takes_only_the_triples_connected_with_it() {
 
 /// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: a search's node that the rewriting makes one
 /// with `:s7` leaves the triples on the search's score with its one hit. They give 100 rows; read
-/// without it, the nodes that share a hub make 200,000 pairs.
+/// without it, the nodes that share a hub make 200,000 pairs. So too where the search has 1,999 hits,
+/// none of them `:s7`: no row.
 #[test]
 fn a_node_made_one_with_a_constant_leaves_the_other_triples_with_the_search() {
     let e = |name: &str| format!("<http://e/{name}>");
@@ -1553,12 +1808,16 @@ fn a_node_made_one_with_a_constant_leaves_the_other_triples_with_the_search() {
         ));
     }
     let engine = engine(&nquads);
-    let query = parse(
-        "SELECT ?g ?t WHERE { :s7 :p _:m . ?g luc:idx \"rare\" ; luc:score ?r ; :p _:m .
-            ?s :value ?r . ?s :link ?k . ?t :link ?k }",
-    )
-    .unwrap();
-    for as_written in [false, true] {
+    let rare = "SELECT ?g ?t WHERE { :s7 :p _:m . ?g luc:idx \"rare\" ; luc:score ?r ; :p _:m .
+            ?s :value ?r . ?s :link ?k . ?t :link ?k }";
+    let common = "SELECT ?g ?t WHERE { :s7 :p _:m . ?g luc:idx \"common\" ; :p _:m ; :link ?k .
+            ?t :link ?k }";
+    let ways = [(rare, 100), (common, 0)];
+    for (text, rows, as_written) in ways
+        .iter()
+        .flat_map(|&(t, n)| [(t, n, false), (t, n, true)])
+    {
+        let query = parse(text).unwrap();
         let options = QueryOptions {
             ql: ql(true),
             as_written,
@@ -1569,8 +1828,8 @@ fn a_node_made_one_with_a_constant_leaves_the_other_triples_with_the_search() {
             ..QueryOptions::default()
         };
         let answer = evaluate(&engine.snapshot(), &query, &options)
-            .unwrap_or_else(|e| panic!("as_written={as_written}: {e}"));
-        assert_eq!(answer.rows.len(), 100, "as_written={as_written}");
+            .unwrap_or_else(|e| panic!("as_written={as_written}: {e}: {text}"));
+        assert_eq!(answer.rows.len(), rows, "as_written={as_written}: {text}");
     }
 }
 
