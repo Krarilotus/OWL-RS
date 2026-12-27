@@ -107,6 +107,21 @@ class DriverKind(unittest.TestCase):
                 self.assertEqual(sorted((r["task"], r["system"]) for r in rows if r["task"] in ("load", "reason")), timed)
                 self.assertIn(("count:Tc", "4"), {(r["item"], r["rows"]) for r in rows})
 
+    def test_a_wrong_total_of_a_qualifying_run_keeps_its_row_without_its_time(self):
+        """Every relation's count can be right and the engine's own total not: the run fails, and its record has to say why."""
+        writes = ("import pathlib, sys; sys.path.insert(0, 'benches/suite'); from suitekit.schema import Result, Writer; "
+                  "Writer(pathlib.Path(sys.argv[1]) / 'results.csv').write(Result(date='d', host='h', runtime='docker', system='vlog', version='-', publish='free', "
+                  "workload='datalog-graphs', tier='g', regime='custom', run=1, task='reason', status='wrong', ms=7.0, rows=4, note='derived 4, expected 5')); sys.exit(1)")
+        with tempfile.TemporaryDirectory() as tmp:
+            results = Path(tmp)
+            suite = SimpleNamespace(results=results, stamp="run-1", date="d", host="h", say=lambda *a: None, written=[],
+                                    args=SimpleNamespace(dry_run=False, runs=1), root=ROOT, publish=lambda k: "free", writer=Writer(results / "results.csv"))
+            suite.host_command = lambda command, log=None, **kw: Suite.host_command(suite, command, log, **kw)
+            suite.emit = lambda base, **fields: Suite.emit(suite, base, **fields)
+            Suite.driver(suite, workloads.Plan("datalog-graphs", "g", kind="driver", driver=[[sys.executable, "-c", writes, "{results}/qualify"]]), ["vlog"])
+            (row,) = [r for r in read(results / "results.csv") if r["task"] == "reason"]
+        self.assertEqual((row["status"], row["ms"], row["note"]), ("wrong", "", "derived 4, expected 5"))
+
     def test_the_reasoning_workloads_have_driver_plans(self):
         plans = {name: workloads.plans(ROOT, name, None, {}) for name in ("claros", "datalog-graphs", "commit-latency")}
         for name, found in plans.items():

@@ -479,6 +479,32 @@ class Repeats(unittest.TestCase):
                 case = {**DL, "systems": ["hermit:dl"], **({"outcome": declared} if declared else {})}
                 self.assertEqual(competed(case, 1, sides.run_case, sides.docker)[0]["exit"], code)
 
+    def test_every_tool_of_ours_is_timed_from_the_file_to_its_answer(self):
+        """A reference's time holds its reading of the file and ends with its answer, so each tool's does, whatever its case is timed by:
+        `classify` counts the writing of its result too, `context_classify` leaves its reading out, the server its load."""
+        parts = {"read": 5.0, "write": 30.0, "load_ms": 40.0}
+        for tool, ms in (("classify-el", 70.0), ("classify-horn", 105.0), ("endpoint-classify", 140.0), ("endpoint-consistency", 100.0), ("tableau", 100.0)):
+            record = {"status": "ok", "metric": 100.0, "result": {**parts, "hash": "h"}}
+            with self.subTest(tool), patch.object(fast, "run_case", return_value=record):
+                self.assertEqual(compete.nrese_reading({"name": "c", "tool": tool}, 1)["ms"], ms)
+
+    def test_a_printer_or_an_export_of_ours_that_failed_fails_the_comparison_and_no_store_runs(self):
+        """The printer ends with 1 both where a printed query answers differently, which it then says, and where it broke off:
+        the queries it never reached would be missing without a word."""
+        line = "q01       paths            3        3  yes  complete          90      1.0      1.0      1.0"
+        head, differ = f"query form\n{line}", "1 printed queries answer differently"
+        case = {"name": "ql", "semantics": "owl2-ql", "data": "graph nodes=4", "cap_gb": 4, "metric": "sum_p50_ms", "queries": "lubm", "check": {}, "rewrite": "expressible"}
+        for pair, code, out, err, failed in (("rewritten", 0, head, "", False), ("rewritten", 1, head, differ, False), ("rewritten", 1, head, "Error: no room", True),
+                                             ("rewritten", 137, "", "", True), ("closure", 0, "", "", False), ("closure", 3, "", "no room", True)):
+            with self.subTest(pair=pair, code=code, err=err), patch.object(fast, "container", return_value=(code, out, err, 1.0)), \
+                    patch.object(compete, "printed_dir", return_value=Path("printed")):
+                # No closure lies there from before: `test -s` finds none.
+                found, suites = competed({**case, "systems": [f"qlever:{pair}"]}, 1, docker=lambda argv, **_: subprocess.CompletedProcess(argv, int("test" in argv), "", ""))
+                self.assertEqual(not suites, failed)
+                self.assertEqual([why for why in found["no_runner"] if "NRESE's" in why and " failed" in why] != [], failed)
+                if failed:  # else the stand-in for the suite, which leaves no rows, decides the exit
+                    self.assertEqual(found["exit"], 1)
+
     def test_nemo_and_nrese_reason_once_in_every_repetition(self):
         sides = Sides([("ok", ms, "42") for ms in (3.0, 1.0, 2.0)], nemo=[(30, 42), (10, 42), (20, 42)])
         found = competed(RULES, 3, sides.run_case, sides.docker)[0]["comparisons"]["nemo:custom"]
