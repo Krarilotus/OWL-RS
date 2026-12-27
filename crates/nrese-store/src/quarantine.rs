@@ -2683,7 +2683,8 @@ mod tests {
     /// column it starts at, wherever a piece of the file that is read back ends.
     ///
     /// - Input: bad elements one after another over some four pieces, of many lengths, one of them
-    ///   longer than a piece, with characters of two bytes.
+    ///   longer than a piece, with characters of two bytes. More than may wait for their records, which
+    ///   are made on the parser's thread or beside it: one after another in either case.
     #[test]
     fn a_text_and_its_place_are_right_wherever_a_piece_ends() {
         let elements: Vec<String> = (0..400)
@@ -2710,12 +2711,54 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.rdf");
         fs::write(&path, document).unwrap();
-        let (loaded, listed) = load_on(1, &path, Box::new(|_| ()));
-        assert_eq!(loaded.unwrap().quarantined_records, 400);
-        assert_eq!(listed.len(), 400);
-        let kept = (listed.into_iter()).map(|s| (s.line, s.column, s.text.unwrap()));
-        for (kept, right) in kept.zip(right) {
-            assert_eq!(kept, right);
+        for threads in [1, 4] {
+            let (loaded, listed) = load_on(threads, &path, Box::new(|_| ()));
+            assert_eq!(loaded.unwrap().quarantined_records, 400);
+            assert_eq!(listed.len(), 400);
+            let kept = (listed.into_iter()).map(|s| (s.line, s.column, s.text.unwrap()));
+            for (kept, right) in kept.zip(&right) {
+                assert_eq!(kept, *right, "{threads} threads");
+            }
+        }
+    }
+
+    /// Spec: docs/design/quarantine.md section 3: a load whose bad statements can't be recorded fails,
+    /// and publishes nothing, also where their records are made beside the parser.
+    #[test]
+    fn a_record_that_fails_beside_the_parser_ends_the_load() {
+        for bad in [1, 200] {
+            for threads in [1, 4] {
+                let dir = tempfile::tempdir().unwrap();
+                let store_dir = dir.path().join("store");
+                let elements: String = (0..bad)
+                    .map(|i| format!("<r:Description r:about=\"urn:a {i}\" e:p=\"bad\"/>"))
+                    .collect();
+                let document = format!(
+                    "<r:RDF xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"urn:e:\">\
+                     <r:Description r:about=\"urn:s\" e:p=\"good\"/>{elements}</r:RDF>"
+                );
+                let path = dir.path().join("a.rdf");
+                fs::write(&path, document).unwrap();
+                let store =
+                    crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+                // A file where the quarantine's directory would be made for the first of them.
+                fs::write(store_dir.join(DIR), "").unwrap();
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+                let loaded = pool.build().unwrap().install(|| {
+                    store.bulk_load(&crate::BulkLoadRequest {
+                        files: vec![path],
+                        replace: false,
+                        graph: crate::GraphTarget::DefaultGraph,
+                        invalid: Some(InvalidStatements::Quarantine),
+                    })
+                });
+                assert!(
+                    matches!(loaded, Err(StoreError::Io(_))),
+                    "{bad} bad, {threads} threads: {loaded:?}"
+                );
+                assert_eq!(store.quarantine().open_count(), 0);
+                assert_eq!(store.engine().snapshot().revision(), 0);
+            }
         }
     }
 

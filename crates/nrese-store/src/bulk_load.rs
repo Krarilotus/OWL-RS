@@ -19,6 +19,7 @@
 //!   XML or JSON, any error in N3 or Binary RDF, a file that ends inside a statement (it may
 //!   be cut off), and a read error. Strict, the first error stops the load.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nrese_engine::{BulkLoad, BulkMode, Engine, ReadModel, memory};
 use nrese_rdf::{BlankNode, GraphName, NamedOrBlankNode, Quad, Term};
-use nrese_rdf_io::{RdfFormat, RdfParseError, RdfParser};
+use nrese_rdf_io::{RdfFormat, RdfParseError, RdfParser, RdfSyntaxError};
 use rayon::prelude::*;
 
 use crate::error::{StoreError, StoreResult};
@@ -46,6 +47,9 @@ const BATCH: usize = 32 * 1024;
 /// Bytes at which a batch is interned, as well as at [`BATCH`] statements; the batches waiting
 /// to be interned hold no more.
 const BATCH_BYTES: usize = 64 << 20;
+/// How many bad statements, and bytes of what they are read under, may wait for their records
+/// ([`Aside`]): enough that the parser seldom waits.
+const WAITING: (usize, usize) = (64, 1 << 20);
 /// Batches a parsing thread adds between releases of the memory it freed ([`memory`]):
 /// about 256 thousand quads. Each release takes well under a millisecond; at one per two
 /// million quads per thread, freed memory reached 3 GB at the end of DBpedia's parse.
@@ -112,19 +116,110 @@ impl Skipping<'_, '_> {
         Self { version, ..self }
     }
 
-    /// `Ok` (quarantined) for a syntax error the parser reads on after, the error otherwise:
-    /// skipping one that ends its document would load its first part as the whole. A triple
-    /// term nested past the reader's limit is the bound's refusal, not a statement to skip.
+    /// Quarantines the statement of `error`, if it is one to skip ([`skipped`]).
     fn skip(&self, error: RdfParseError) -> StoreResult<()> {
-        match error {
-            error if error.ends_document() => Err(error.into()),
-            RdfParseError::Syntax(syntax) if syntax.term_too_deep().is_some() => {
-                Err(RdfParseError::Syntax(syntax).into())
+        self.record(&skipped(error)?)
+    }
+
+    fn record(&self, error: &RdfSyntaxError) -> StoreResult<()> {
+        self.collector.add(self.file, self.version, error)
+    }
+}
+
+/// `Ok` for a syntax error the parser reads on after, the error otherwise: skipping one that ends
+/// its document would load its first part as the whole. A triple term nested past the reader's
+/// limit is the bound's refusal, not a statement to skip.
+fn skipped(error: RdfParseError) -> StoreResult<RdfSyntaxError> {
+    match error {
+        error if error.ends_document() => Err(error.into()),
+        RdfParseError::Syntax(syntax) if syntax.term_too_deep().is_some() => {
+            Err(RdfParseError::Syntax(syntax).into())
+        }
+        RdfParseError::Syntax(syntax) => Ok(syntax),
+        error => Err(error.into()),
+    }
+}
+
+/// The bad statements of a file parsed on one thread, quarantined beside it, so that the parser
+/// doesn't wait for their records: in their order, by one task of the pool at a time.
+#[derive(Default)]
+struct Aside(parking_lot::Mutex<Waiting>);
+
+#[derive(Default)]
+struct Waiting {
+    errors: VecDeque<RdfSyntaxError>,
+    /// The bytes of what they are read under.
+    bytes: usize,
+    /// A task is at them, or will be.
+    taken: bool,
+    /// Why one couldn't be recorded: the load ends with it.
+    failed: Option<StoreError>,
+}
+
+impl Aside {
+    /// Hands `error` to the task that records, a new one on `scope` where there is none. Where as
+    /// many wait as may ([`WAITING`]), the parser works for the pool until fewer do.
+    fn add<'scope>(
+        &'scope self,
+        scope: &rayon::Scope<'scope>,
+        skipping: Skipping<'scope, 'scope>,
+        error: RdfSyntaxError,
+    ) -> StoreResult<()> {
+        let mut waiting = self.0.lock();
+        if let Some(failed) = waiting.failed.take() {
+            return Err(failed);
+        }
+        waiting.bytes += under(&error);
+        waiting.errors.push_back(error);
+        let taken = std::mem::replace(&mut waiting.taken, true);
+        drop(waiting);
+        if !taken {
+            scope.spawn(move |_| self.record(skipping));
+        }
+        while self.full() {
+            // The task may stand in this thread's own queue.
+            if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                std::thread::yield_now();
             }
-            RdfParseError::Syntax(syntax) => self.collector.add(self.file, self.version, &syntax),
-            error => Err(error.into()),
+        }
+        Ok(())
+    }
+
+    fn full(&self) -> bool {
+        let waiting = self.0.lock();
+        waiting.errors.len() >= WAITING.0 || waiting.bytes >= WAITING.1
+    }
+
+    /// Records what waits, until nothing does.
+    fn record(&self, skipping: Skipping<'_, '_>) {
+        loop {
+            let mut waiting = self.0.lock();
+            let Some(error) = waiting.errors.pop_front() else {
+                waiting.taken = false;
+                return;
+            };
+            waiting.bytes -= under(&error);
+            drop(waiting);
+            if let Err(failed) = skipping.record(&error) {
+                *self.0.lock() = Waiting {
+                    failed: Some(failed),
+                    ..Waiting::default()
+                };
+                return;
+            }
         }
     }
+
+    /// The end of the file, `parsed`, its tasks done: a record that failed was of a statement
+    /// before it.
+    fn end<T>(&self, parsed: StoreResult<T>) -> StoreResult<T> {
+        self.0.lock().failed.take().map_or(parsed, Err)
+    }
+}
+
+/// The bytes of what the statement of `error` is read under.
+fn under(error: &RdfSyntaxError) -> usize {
+    error.statement().map_or(0, |s| s.context.len())
 }
 
 /// How far a bulk load is, and a way to stop it: shared with whoever watches it (an import
@@ -477,7 +572,8 @@ impl<'a> Source<'a> {
                 let chunk = *next_chunk;
                 *next_chunk += 1;
                 let in_flight = &AtomicUsize::new(0);
-                rayon::scope(|scope| {
+                let aside = &Aside::default();
+                aside.end(rayon::scope(|scope| {
                     let mut batch = Vec::with_capacity(BATCH);
                     let mut terms = TripleTerms::default();
                     let (mut parsed, mut number, mut bytes) = (0, 0, 0);
@@ -488,7 +584,7 @@ impl<'a> Source<'a> {
                             // counts.
                             (Err(error), Some(skipping)) => {
                                 terms.check(load, &batch)?;
-                                skipping.skip(error)?;
+                                aside.add(scope, *skipping, skipped(error)?)?;
                                 continue;
                             }
                             (Err(error), None) => {
@@ -522,7 +618,7 @@ impl<'a> Source<'a> {
                     terms.check(load, &batch)?;
                     load.add_checked_at(chunk, number, &batch);
                     Ok(parsed)
-                })
+                }))
             }
         }
         .map_err(|error: StoreError| match error {
