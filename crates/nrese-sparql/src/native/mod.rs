@@ -8502,15 +8502,26 @@ const SPARE_KEPT: usize = 1 << 10;
 /// the step after it finds as much room as where the table couldn't double ([`reserve_rows`]).
 /// Column by column, each one's old room released before the next moves, as far as the budget has
 /// room for one column twice; `held` holds exactly the table's capacity throughout.
+#[inline(always)]
 fn fitted<B: std::ops::Deref<Target = Budget>>(
     table: &mut IdTable,
     held: &mut Reservation<B>,
     kept: usize,
 ) {
     let spare = held.bytes() - table.bytes_for_rows(table.len());
-    if table.width() == 0 || spare <= kept {
-        return;
+    if spare > kept && table.width() > 0 {
+        moved_to_fit(table, held);
     }
+}
+
+/// [`fitted`]'s move, apart from its question: most tables of a small query have nothing to give
+/// back, and a call for each cost it more than the question.
+#[cold]
+#[inline(never)]
+fn moved_to_fit<B: std::ops::Deref<Target = Budget>>(
+    table: &mut IdTable,
+    held: &mut Reservation<B>,
+) {
     let mut columns = std::mem::take(table).into_columns();
     for column in columns.iter_mut().filter(|c| c.capacity() > c.len()) {
         if held.charge_unrecorded(size_of_val(&column[..])).is_err() {
