@@ -2993,6 +2993,22 @@ systems = []
 est_min = 1
 
 [[case]]
+name = "exists-tiny"
+area = "query"
+what = "FILTER EXISTS over 20 outer rows, of which ten have what it asks for, beside 200,000 statements that it doesn't touch, without reasoning: what preparing a tiny one costs in a store like a user's"
+semantics = "none"
+data = "outer rows=20 values=20 matches=20 foreign=200000"
+args = ["--runs", "50", "--batch", "100"]
+queries = "exists-tiny"
+metric = "sum_p50_ms"
+check = { "q.exists.rows" = 10 }
+pinned = "the generator gives every other outer row a value"
+route = { "q.exists.operators" = "has semi join" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "exists-ql"
 area = "query"
 what = "FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL, beside 200,000 statements that it doesn't touch: what preparing a tiny one costs in a store like a user's. Five rows have a value that isn't inside, and fail"

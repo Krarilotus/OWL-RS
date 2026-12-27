@@ -86,12 +86,17 @@ top-offset = { case = "q-topk-shapes", crates = "query", query = "q-topk-shapes/
 limit-again = { bound = 0.015, code = true, case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-pattern", calls = 60000, compare = "rows", cache = "all hits", rows = 10 }
 limit-join = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-join", calls = 200, compare = "rows", rows = 10, route = ["limit pushdown", "join"] }
 limit-optional = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-optional", calls = 1000, compare = "rows", rows = 10, route = ["limit pushdown", "index join"] }
+# limit-expression, and path-near below, ask a smaller network: there a query that reads on after its answer costs little enough to
+# be counted beside one that stops.
+limit-union = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-union", calls = 1000, compare = "rows", rows = 10, route = ["union"] }
+limit-expression = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-expression", data = "social people=1000", calls = 1000, compare = "rows", rows = 10, route = ["scan"] }
 ask-again = { code = true, case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/ask-pattern", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
 strings = { case = "op-strings", crates = "query", query = "op-strings/contains", calls = 500, compare = "bag", rows = 1, value = "71", route = ["dictionary string test"] }
 dates = { case = "op-dates", crates = "query", query = "op-dates/born-1990s", calls = 60, compare = "bag", rows = 1, value = "944", route = ["key count"] }
 construct = { case = "q-construct", crates = "query", query = "construct/pairs", calls = 12, compare = "bag", rows = 40000, route = ["scan"] }
 path-reach = { case = "q-paths", crates = "query", query = "q-paths/follows-reach", calls = 15, compare = "bag", rows = 1, value = "5000", route = ["path"] }
 path-short = { case = "q-paths", crates = "query", query = "q-paths/broader-closure", calls = 15000, compare = "bag", rows = 4, route = ["path"] }
+path-near = { case = "q-path-ends", crates = "query", query = "path-ends/near", data = "social people=500 paths=1", calls = 600, compare = "bag", rows = 1, route = ["path"] }
 after-star = { case = "q-after-commits", crates = "query", query = "q-after-commits/untouched-star-count", calls = 50, after = "hundred", compare = "bag", rows = 1, value = "5000", route = ["join"] }
 after-tags = { case = "q-after-commits", crates = "query", query = "q-after-commits/touched-tags-used", calls = 100, after = "hundred", compare = "bag", rows = 1509, route = ["distinct", "scan"] }
 commit-insert = { case = "commits-plain", crates = "commit", commits = ".commits.ru", data = "churn people=5000 changes=6000", calls = 3000 }
@@ -125,6 +130,7 @@ kept-plain = { case = "kept-answers", crates = "query", query = "kept-answers/pl
 filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000 bare=50", calls = 12, compare = "bag", rows = 1, value = "4950", route = ["key count"] }
 ten-patterns = { case = "ten-patterns", crates = "query", query = "ten-patterns/ten", data = "pages rows=100000 partners=1", calls = 30000, compare = "bag", cache = "all hits", rows = 1 }
 filter-ids = { case = "filter-ids", crates = "query", query = "filter-ids/or", data = "kinds rows=100000 keep=100", calls = 20, compare = "bag", rows = 1, value = "1000", route = ["filter"] }
+exists-tiny = { case = "exists-tiny", crates = "query", query = "exists-tiny/exists", data = "outer rows=20 values=20 matches=20 foreign=200000", calls = 3000, compare = "bag", rows = 10, route = ["semi join"] }
 exists-ql = { code = true, case = "exists-ql", crates = "query", query = "exists-ql/exists", data = "outer rows=20 values=20 matches=20 foreign=200000", args = ["--reason", "owl2-ql"], calls = 3000, compare = "bag", rows = 15, route = ["semi join"] }
 exists-ql-large = { case = "exists-ql-large", crates = "query", query = "exists-ql-large/not-exists", data = "outer rows=300 values=100 matches=100000 apart=1", args = ["--reason", "owl2-ql"], calls = 100, compare = "bag", rows = 147, route = ["group walk"] }
 join-ql = { code = true, case = "tiny-ql", crates = "query", query = "tiny-ql/join", data = "tiny things=2000", args = ["--reason", "owl2-ql"], calls = 1000, compare = "bag", rows = 20, route = ["union", "index join"] }
