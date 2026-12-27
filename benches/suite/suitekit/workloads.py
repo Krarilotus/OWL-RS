@@ -220,7 +220,7 @@ def write_scaling(root: Path, tier: str, settings: dict) -> Plan:
 
 
 def clients(root: Path, tier: str, settings: dict) -> Plan:
-    return Plan("clients", tier, kind="kit", systems={"nrese"},
+    return Plan("clients", tier, kind="kit", systems=set(),
                 unavailable="needs the ResearchSpace stack (ops/researchspace) and a data-modelling application: "
                             "run scripts/smoke-researchspace.sh and scripts/smoke-module-export.sh by hand")
 

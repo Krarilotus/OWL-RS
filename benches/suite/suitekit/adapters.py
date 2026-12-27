@@ -22,8 +22,8 @@ Systems without SPARQL (Nemo, the owlrl oracle) have their closure answered by O
 
 The start commands are those of the kits (benches/competitors/scorecard.sh,
 benches/reasoning/reasoning-scorecard.sh, benches/integration/run.sh). What no kit has run
-yet is marked UNVERIFIED: the first run with a licence confirms it (RDFox; GraphDB with a
-ruleset; AnzoGraph through the suite).
+yet is marked UNVERIFIED: the first run with a licence confirms it (GraphDB with a ruleset;
+AnzoGraph through the suite).
 """
 from __future__ import annotations
 
@@ -1200,43 +1200,6 @@ class Graphdb(Adapter):
             return "-"
 
 
-class Rdfox(Adapter):
-    """UNVERIFIED until a licensed run: an in-memory sandbox that imports the inputs (and,
-    for OWL 2 RL, their OWL axioms as rules: importaxioms), then serves its endpoint."""
-
-    key = "rdfox"
-    regimes = {"none": "", "owl2-rl": "importaxioms"}
-    serves_from_load = True
-    persistent = False
-
-    def images(self, ctx):
-        return [ctx.setting("RDFOX_IMAGE", "oxfordsemantic/rdfox:7.6b")]
-
-    def supports(self, ctx, inputs, regime):
-        if not ctx.licence("RDFOX_LICENSE", "RDFox.lic"):
-            return "needs RDFox.lic in the licences directory, or RDFOX_LICENSE=/path"
-        return super().supports(ctx, inputs, regime)
-
-    def load(self, ctx, store, inputs, regime):
-        port = ctx.listen(12110)
-        script = ["dstore create bench", "active bench", *(f"import {i}" for i in inputs)]
-        if regime == "owl2-rl":
-            script.append("importaxioms")
-        script += [f"set endpoint.port {port}", "endpoint start"]
-        (ctx.work / "load.rdfox").write_text("\n".join(script) + "\n", encoding="utf-8")
-        spec = Spec(ctx.name("serve"), self.images(ctx)[0],
-                    ["-license-file", "/license/RDFox.lic", "sandbox", "/work", "exec /work/load.rdfox"],
-                    mounts=ctx.mounts(Mount(ctx.licence("RDFOX_LICENSE", "RDFox.lic"), "/license/RDFox.lic")),
-                    port=port, entrypoint=True, keep_stdin=True, memory=ctx.memory)
-        base = ctx.runtime.url(spec) + "/datastores/bench/sparql"
-        self.endpoint = self.start(ctx, spec, Endpoint(base, base), timeout_s=ctx.timeout_s)
-        return Step(Measured(self.endpoint.restart_ms or 0.0, None, 0),
-                    note="in memory; start-up included; UNVERIFIED")
-
-    def serve(self, ctx, store, regime):
-        return self.endpoint
-
-
 class Anzograph(Adapter):
     """In memory (at most 8 GB unregistered); loads with SPARQL LOAD into the running
     server, start-up excluded. Docker only."""
@@ -1410,7 +1373,7 @@ class Owlrl(ClosureAdapter):
 
 
 ADAPTERS = {a.key: a for a in (Nrese, NreseOxigraph, NreseFsst, Qlever, Oxigraph, Jena, Virtuoso, MillenniumDB, Rdf4j,
-                                 Graphdb, Rdfox, Anzograph, Nemo, NemoSchemaFirst, NemoSparq, Owlrl)}
+                                 Graphdb, Anzograph, Nemo, NemoSchemaFirst, NemoSparq, Owlrl)}
 
 
 def adapter(key: str) -> Adapter | None:
