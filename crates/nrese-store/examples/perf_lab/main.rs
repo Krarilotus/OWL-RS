@@ -2456,7 +2456,7 @@ mod results_tests {
         // Ten thousand pairs summed into one row: worth keeping.
         let heavy =
             "SELECT (SUM(STRLEN(CONCAT(STR(?a), STR(?b)))) AS ?n) { ?a <e:p> ?x . ?b <e:p> ?y }";
-        let hits = |warmup: &str, more: &[&str]| {
+        let told = |field: &str, warmup: &str, more: &[&str]| {
             let mut args = vec![
                 "--warmup",
                 warmup,
@@ -2469,8 +2469,9 @@ mod results_tests {
             let queries = [("a-first", heavy), ("b-again", heavy)];
             let (ended, queries, _) = lab("hits", &queries, &args, &[]);
             assert_eq!(ended, Ok(()));
-            [0, 1].map(|i: usize| queries[i]["cache_hits"].as_u64())
+            [0, 1].map(|i: usize| queries[i][field].as_u64())
         };
+        let hits = |warmup: &str, more: &[&str]| told("cache_hits", warmup, more);
         let [first, again] = hits("0", &["--cache-hits"]);
         assert_eq!(first, Some(0));
         assert!(again > Some(0), "{again:?}");
@@ -2479,6 +2480,9 @@ mod results_tests {
         // Emptied before each execution, it answers none, whatever ran before.
         let emptied = ["--cache-hits", "--empty-cache", "--batch", "3"];
         assert_eq!(hits("3", &emptied), [Some(0), Some(0)]);
+        // It is emptied, not off: the last execution's answer is in it.
+        let kept = told("cache_entries", "3", &emptied);
+        assert!(kept.iter().all(|entries| *entries > Some(0)), "{kept:?}");
         // Reading them walks the whole cache just before a timed run: only where asked for.
         assert_eq!(hits("0", &[]), [None, None]);
     }

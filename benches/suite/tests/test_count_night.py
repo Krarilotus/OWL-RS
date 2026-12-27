@@ -439,6 +439,22 @@ class Report(unittest.TestCase):
             self.rows["other"] = {**self.rows["star"], **change}
             self.assertIn(f"answered rows 7, {why}", self.report()["other"]["why"][0])
 
+    def test_an_answer_that_is_kept_no_longer_is_no_gain(self):
+        for kept in (3, 0):
+            said = {"queries": [{"rows": 7, "cache_entries": kept}], "cache": {"hits": 0}}
+            self.assertEqual(night.answer(said), f"no hits, {kept} kept, rows 7")
+        # The cache is emptied before each call of a row that may not hit and has no subject to change.
+        self.rows["other"] = {**self.rows["other"], "cache": "no hits"}
+        for before, after, says, why in (("3 kept, ", "3 kept, ", "no more", ""), ("3 kept, ", "0 kept, ", "no count", "after answered no hits, 0 kept, rows 7, not no hits, some kept, 7"),
+                                         ("3 kept, ", "", "no count", "after answered no hits, rows 7, not no hits, some kept, 7"), ("3 kept, ", "1 kept, ", "not comparable", "before no hits, 3 kept, rows 7, after no hits, 1 kept, rows 7")):
+            with self.subTest(after):
+                said = {"before": f"no hits, {before}rows 7", "after": f"no hits, {after}rows 7"}
+                self.asked["other"] = {side: {**self.asked["other"][side], "answer": said[side]} for side in night.SIDES}
+                self.said_by = {(side, "other", calls): said[side] for side in night.SIDES for calls in (100, 200)}
+                row = self.report()["other"]
+                self.assertEqual(row["says"], says, row)
+                self.assertIn(why, " ".join(row["why"]))
+
     def test_a_load_under_rules_counts_only_with_the_facts_they_derive(self):
         report = {"loaded": 7, "reason": {"inferred": 30}}
         self.assertEqual((night.answer({"loaded": 7}), night.answer(report)), ("loaded 7", "inferred 30, loaded 7"))
