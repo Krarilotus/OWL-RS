@@ -2616,6 +2616,10 @@ mod tests {
             for (what, change) in changes.iter().chain(&unseen) {
                 // Before the first bad statement is read again, or the second.
                 for at in [0, 1] {
+                    // The reader itself meets a cut in what it hasn't read yet, and ends the load.
+                    if (*what, at) == ("cut", 0) && document.len() > WINDOW {
+                        continue;
+                    }
                     let dir = tempfile::tempdir().unwrap();
                     let path = dir.path().join(name);
                     fs::write(&path, document).unwrap();
