@@ -231,13 +231,13 @@ def fast_data_name(spec: str) -> str:
     if spec.startswith("volume:"):
         return spec[len("volume:"):]
     kind, *params = spec.split()
-    # The multi-graph kinds write N-Quads (perf_lab generate geo4, social4, support-stress),
+    # The multi-graph kinds write N-Quads (perf_lab generate geo4, listed, social4, support-stress),
     # `turtle` and `entities-turtle` Turtle.
     suffix = ".nq" if kind in QUAD_KINDS else ".ttl" if kind in TURTLE_KINDS else ".nt"
     return "-".join([kind, *[p.replace("=", "") for p in params]]) + suffix
 
 
-QUAD_KINDS = ("geo4", "social4", "support-stress")
+QUAD_KINDS = ("geo4", "listed", "social4", "support-stress")
 TURTLE_KINDS = ("turtle", "entities-turtle")
 
 

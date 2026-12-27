@@ -98,7 +98,7 @@ def generate(rows: dict, work: Path) -> dict[str, Path]:
     for spec in dict.fromkeys(x for row in rows.values() if "landing" not in row for x in (row["data"], row.get("twice")) if x):
         kind, *settings = spec.split()
         # One character each: a name's length is a part of what a process sees at its start.
-        files[spec] = work / f"data-{(string.digits + string.ascii_lowercase)[len(files)]}.{'ttl' if 'turtle' in kind else 'nt'}"
+        files[spec] = work / f"data-{(string.digits + string.ascii_lowercase)[len(files)]}.{'ttl' if 'turtle' in kind else 'nq' if kind == 'listed' else 'nt'}"
         subprocess.run([work / "bin/lab-after", "generate", kind, files[spec], *settings], check=True, timeout=900, stdout=subprocess.DEVNULL)
     return files
 

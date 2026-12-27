@@ -2473,6 +2473,21 @@ systems = []
 est_min = 1
 
 [[case]]
+name = "listed-graphs"
+area = "query"
+what = "two of 512 named graphs listed by FROM: a join of two patterns over them, 200 rows, and the first ten rows of a pattern that has 51,000 in the other graphs. What the graphs that aren't listed cost"
+semantics = "none"
+data = "listed graphs=512 things=100"
+args = ["--runs", "50", "--batch", "5"]
+queries = "listed-graphs"
+metric = "sum_p50_ms"
+check = { "q.join.rows" = "expect.in_two", "q.limit.rows" = 10, "loaded" = "expect.statements" }
+route = {  }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "vector-first"
 absent = { main = "vector search" }
 area = "service"
