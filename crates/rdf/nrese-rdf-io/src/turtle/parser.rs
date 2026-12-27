@@ -1073,7 +1073,12 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     }
 
     fn error(&self, at: usize, message: impl Into<String>) -> RdfParseError {
-        let position = self.input.position_at(at);
+        // Behind a refused term no other error is told: its place isn't worked out, which reads the
+        // line from its start.
+        let position = match &self.refused {
+            None => self.input.position_at(at),
+            Some(_) => TextPosition::default(),
+        };
         RdfSyntaxError::new(message, position..position).into()
     }
 
@@ -1187,11 +1192,21 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     fn refused_iri(&mut self, token: &Token, error: RdfParseError) -> Step<Span> {
         let text = std::str::from_utf8(&self.input.data()[token.text.clone()]);
         let whole = match token.kind {
-            // A character IRIs can't hold may stand behind a `>` that is missing.
-            Kind::IriRef { .. } => {
-                text.is_ok_and(|text| !text.bytes().any(|b| b != b'\\' && NOT_IN_IRI[b as usize]))
+            // An escape that is none may stand in a comment, behind a `>` that is missing.
+            Kind::IriRef { escaped: true }
+                if !text.is_ok_and(|text| decode_iri(text, &mut String::new()).is_ok()) =>
+            {
+                return Err(error);
             }
-            Kind::PrefixedName { .. } => text.is_ok(),
+            Kind::IriRef { escaped: true } => true,
+            // So may a character IRIs can't hold: what follows is counted, but not for certain.
+            Kind::IriRef { .. } => {
+                text.is_ok_and(|text| !text.bytes().any(|b| NOT_IN_IRI[b as usize]))
+            }
+            // And a prefix that isn't declared may be text behind a quote that is missing.
+            Kind::PrefixedName { colon, .. } => {
+                text.is_ok_and(|text| self.prefixes.contains_key(&text[..colon]))
+            }
             _ => return Err(error),
         };
         self.refuse(error, whole)?;

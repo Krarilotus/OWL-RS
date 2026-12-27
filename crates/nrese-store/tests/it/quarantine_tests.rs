@@ -886,7 +886,10 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         ("a.ttl", &turtle, "<urn:s> <urn:p> <urn:a@@ , 2 . # > .", "", ">", Some(1)),
         ("a.ttl", &turtle, &cut, "bad iri", "urn:o", Some(2)),
         // A prefix that isn't declared, and a refused term before a real fault.
-        ("a.ttl", &turtle, "e:s e:p 1 ; @@:q 2 ; e:r 3 .", "f", "e", None),
+        ("a.ttl", &turtle, "e:s e:p 1 ; @@:q 2 ; e:r 3 .", "f", "e", Some(3)),
+        // A `>` or a quote is missing, and what is refused stands in the comment it should be in.
+        ("a.ttl", &turtle, r"<urn:s> <urn:p> <urn:x@@.#\q>, 1, 2 .", "", ">", Some(1)),
+        ("a.ttl", &turtle, r#"<urn:s> <urn:p> "x@@, 1, 2 . # "^^u:t ."#, "", "\"", Some(1)),
         ("a.ttl", &turtle, "e:s e:p <a%@@b> ; e:q 2 ; e:r @@ .", "&", "20", Some(2)),
         // A directive holds nothing; without its dot it may have taken a statement with it.
         ("a.ttl", &turtle, "@prefix f@@ <urn:f:> .", "", ":", Some(0)),

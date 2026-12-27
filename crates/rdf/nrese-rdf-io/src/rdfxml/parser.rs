@@ -200,6 +200,9 @@ pub(crate) struct RdfXmlParser<R: BufRead> {
     /// The work of every entity inclusion so far (see [`RdfXmlParser::entity`]), and of the
     /// current top-level reference's.
     expanded: Cell<u64>,
+    /// The same of the elements read on for their count alone: they take none of the others'
+    /// allowance. The two change places while one is read on.
+    expanded_unseen: Cell<u64>,
     reference: Cell<u64>,
 }
 
@@ -260,6 +263,7 @@ impl<R: BufRead> RdfXmlParser<R> {
             refused: OnceCell::new(),
             lost: 0,
             expanded: Cell::new(0),
+            expanded_unseen: Cell::new(0),
             reference: Cell::new(0),
         }
     }
@@ -294,7 +298,7 @@ impl<R: BufRead> RdfXmlParser<R> {
         self.queue.clear();
         self.done = true;
         // The document ends here: that error is the next one, as where the skipping meets it.
-        let refused = self.refused.take();
+        let refused = self.take_refused();
         let over = refused.is_some() && (self.broken || matches!(error, RdfParseError::Io(_)));
         if let Some(refused) = refused {
             let last = std::mem::replace(&mut error, refused.into());
@@ -336,7 +340,7 @@ impl<R: BufRead> RdfXmlParser<R> {
         if self.stack.len() > self.outermost() {
             return None;
         }
-        let refused = self.refused.take()?;
+        let refused = self.take_refused()?;
         let lost = (std::mem::take(&mut self.lost), false);
         let skipped = self.outermost_skipped(lost);
         let error = RdfParseError::from(refused.with_statement(skipped));
@@ -351,11 +355,19 @@ impl<R: BufRead> RdfXmlParser<R> {
         match error {
             RdfParseError::Syntax(syntax) if self.settings.recover && self.namespaces.len() > 1 => {
                 // Only the first is told.
-                let _ = self.refused.set(syntax);
+                if self.refused.set(syntax).is_ok() {
+                    self.expanded.swap(&self.expanded_unseen);
+                }
                 Ok(())
             }
             error => Err(error),
         }
+    }
+
+    fn take_refused(&mut self) -> Option<RdfSyntaxError> {
+        let refused = self.refused.take()?;
+        self.expanded.swap(&self.expanded_unseen);
+        Some(refused)
     }
 
     /// The outermost node element, open until here, as skipped.

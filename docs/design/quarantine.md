@@ -59,11 +59,11 @@ only what is wrong in it. The count is exact only where that is certain; elsewhe
 - **RDF/XML, Turtle, TriG:** a term that is refused, an IRI, a language tag or the datatype of a
   language string without a tag, doesn't stop the reader: it reads the statement or element on,
   gives nothing more of it, and counts what it would have given. Read to its end, only such terms
-  were wrong and the count is exact, but where a Turtle or TriG IRI holds a character that none can:
-  its `>` may be missing, and a second statement in it. What can't be read ends the count: it is
-  what was read until there, or one, "at least". A Turtle or TriG directive counts as none, "at
-  least", since it may have taken a statement with it. RDF/XML's statements before the error were
-  loaded and don't count.
+  were wrong and the count is exact, but where a Turtle or TriG IRI holds a character that none can,
+  or a prefix isn't declared: a `>` or a quote before it may be missing. What can't be read ends
+  the count: it is what was read until there, or one, "at least". A Turtle or TriG directive counts
+  as none, "at least", since it may have taken a statement with it. RDF/XML's statements before the
+  error were loaded and don't count.
 - **JSON-LD:** never exact. A skipped element counts as one.
 
 The count is made in the pass that reads the document, never by a second one. What can't be read to
