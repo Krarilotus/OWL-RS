@@ -406,6 +406,8 @@ impl Context<'_> {
                     ordered: false,
                 })
             })?;
+            // Only their column is read from here on: the other patterns have the groups' room.
+            drop(groups);
             let rest: Vec<TriplePattern> = patterns
                 .iter()
                 .enumerate()
