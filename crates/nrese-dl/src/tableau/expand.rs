@@ -89,6 +89,40 @@ impl Engine<'_> {
         None
     }
 
+    /// Whether `s` has the neighbours the at-least restriction `number` asks for.
+    fn met(&self, s: u32, number: &Number) -> bool {
+        let role = number.role.role;
+        if number.role.inverse {
+            let edges = self.g.in_edges(s).filter(|(_, e)| e.role == role);
+            self.enough(s, number, edges.map(|(_, e)| e.from))
+        } else {
+            let edges = self.g.out_edges(s).filter(|(_, e)| e.role == role);
+            self.enough(s, number, edges.map(|(_, e)| e.to))
+        }
+    }
+
+    /// Whether as many as `number` asks for of the nodes `along` its role from `s` are live,
+    /// in its filler, each a successor of `s` or not blocked, and pairwise unequal. The first
+    /// is enough for most restrictions, and none is listed then.
+    fn enough(&self, s: u32, number: &Number, mut along: impl Iterator<Item = u32>) -> bool {
+        let fits = |&n: &u32| {
+            let filled = match number.filler {
+                Filler::Top => true,
+                Filler::Is(c) => self.g.concept(n, c).is_some(),
+                Filler::Not(c) => self.g.negative(n, c).is_some(),
+            };
+            filled && self.g.live(n) && (self.g.nodes[n as usize].parent == s || !self.blocked(n))
+        };
+        let k = number.n as usize;
+        if k <= 1 {
+            return k == 0 || along.any(|n| fits(&n));
+        }
+        let mut candidates: Vec<u32> = along.filter(fits).collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        k <= candidates.len() && self.distinct(&candidates, k, &mut Vec::new(), 0)
+    }
+
     /// Whether `k` of `candidates` are pairwise unequal.
     fn distinct(&self, candidates: &[u32], k: usize, chosen: &mut Vec<u32>, from: usize) -> bool {
         if chosen.len() == k {
@@ -148,16 +182,7 @@ impl Engine<'_> {
                 .collect();
             for (index, dep) in facts {
                 let number = self.p.at_least[index as usize];
-                let candidates: Vec<u32> = self
-                    .neighbours(s, &number)
-                    .into_iter()
-                    .map(|(n, _)| n)
-                    .filter(|&n| self.g.nodes[n as usize].parent == s || !self.blocked(n))
-                    .collect();
-                let met = number.n as usize <= candidates.len()
-                    && (number.n <= 1
-                        || self.distinct(&candidates, number.n as usize, &mut Vec::new(), 0));
-                if met {
+                if self.met(s, &number) {
                     continue;
                 }
                 self.check_time()?;
