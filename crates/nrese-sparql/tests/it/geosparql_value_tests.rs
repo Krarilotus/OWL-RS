@@ -35,7 +35,7 @@ enum Answer {
     Unreadable,
 }
 
-fn cases() -> impl Iterator<Item = Case> {
+fn table_cases() -> impl Iterator<Item = Case> {
     let lines = VALUES.lines().filter(|l| !l.starts_with('#'));
     lines.map(|line| {
         let mut columns: Vec<&'static str> = line.split('\t').collect();
@@ -188,7 +188,7 @@ fn told(case: &Case, found: &str) -> String {
 fn check(fault: &str) {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut wrong = Vec::new();
-    for case in cases().filter(|case| case.fault == fault) {
+    for case in table_cases().filter(|case| case.fault == fault) {
         let (how, found) = asked(&engine, &case);
         if how != Answer::Right {
             wrong.push(told(&case, &found));
@@ -205,12 +205,12 @@ fn check(fault: &str) {
 fn geosparql_functions_answer_what_the_standard_says() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let silent = |case: &Case| case.kind == "none" || case.today == Answer::NoValue;
-    let answered: Vec<_> = cases()
+    let answered: Vec<_> = table_cases()
         .filter(|case| case.today == Answer::Right && !silent(case))
         .flat_map(|case| names(case.expression))
         .collect();
     let mut wrong = Vec::new();
-    for case in cases() {
+    for case in table_cases() {
         let fault = case.fault;
         assert!(
             fault.is_empty() || FAULTS.contains(&fault),

@@ -465,9 +465,10 @@ needs = ["query", "update"]
 source = "scripts/smoke-researchspace.sh, scripts/smoke-module-export.sh"
 licence = "ours"
 tiers = ["-"]
-state = "ready"
+state = "partial"
 kit = "scripts"
 check = "the scripts' assertions"
+note = "Run by hand: the scripts need the ResearchSpace stack and a data-modelling application"
 
 # --- the home-turf benchmarks scheduled first (12 Oct 2026; suite/schedule.toml) ----------
 
