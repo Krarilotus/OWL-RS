@@ -79,9 +79,10 @@ the document, from its first character to where parsing resumed after it, the `@
 `@prefix` directives in effect, and its TriG block's graph. The line formats give the
 line; Turtle and TriG the statement up to its `.` (the recovery's own unit); RDF/XML the
 outermost node element and JSON-LD the element of the document's array, by their byte
-offsets. The loader reads the span's bytes back from the file, and counts the lines before
-an RDF/XML or JSON-LD one there, once over the file for all of a load's errors: built on the
-error path only.
+offsets. The loader reads the span's bytes back from the file. An RDF/XML or JSON-LD file is
+parsed in its order, so it is read back in that order too, 64 KiB at a time: a piece gives the
+text and the line of every bad element in it, and all of a load's errors read the file once. Built
+on the error path only.
 
 **A file mustn't be changed while it is loaded.** What is read back is only of the file the parser
 itself opened: its length and the time it was written are the same before and after the reading,
@@ -93,7 +94,9 @@ then, as when a directory's link is switched, the record has no line, and neithe
 the error that ends a load: they give the byte, and no place where that is the file's first.
 The record has its text only where an earlier bad statement of the file was read again before,
 which keeps the file open for the next
-ones. So it is on Windows with a file that is removed: open, it stays readable.
+ones. So it is on Windows with a file that is removed: open, it stays readable. A bad element of
+RDF/XML or JSON-LD that was read back in one piece with an earlier one keeps its text and line,
+whatever happens to the file after.
 
 What this can't see:
 
