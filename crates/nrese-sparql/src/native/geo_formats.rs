@@ -14,6 +14,27 @@ use geo::{
 use quick_xml::events::{BytesStart, Event};
 use serde_json::{Value, json};
 
+/// How many brackets (WKT) or elements (GML) of a literal may stand in each other: a deeper one is
+/// no geometry. serde_json reads GeoJSON to 127 values.
+const MAX_NESTING: usize = 128;
+
+/// Whether a WKT text's brackets nest deeper than [`MAX_NESTING`]. Nothing but a collection does:
+/// no other text is looked through.
+pub(super) fn wkt_too_deep(text: &str) -> bool {
+    const COLLECTION: &[u8] = b"GEOMETRYCOLLECTION";
+    let first = text.as_bytes().get(..COLLECTION.len());
+    let mut open = 0usize;
+    first.is_some_and(|word| word.eq_ignore_ascii_case(COLLECTION))
+        && text.bytes().any(|byte| {
+            match byte {
+                b'(' => open += 1,
+                b')' => open = open.saturating_sub(1),
+                _ => {}
+            }
+            open > MAX_NESTING
+        })
+}
+
 /// The geometry of a GeoJSON text.
 pub(super) fn from_geojson(text: &str) -> Option<Geometry<f64>> {
     geojson_geometry(&serde_json::from_str(text).ok()?)
@@ -254,6 +275,7 @@ fn parse_xml(text: &str) -> Option<Element> {
     let mut stack: Vec<Element> = Vec::new();
     loop {
         match reader.read_event().ok()? {
+            Event::Start(_) if stack.len() == MAX_NESTING => return None,
             Event::Start(start) => stack.push(Element::open(&start)?),
             Event::Empty(start) => {
                 let element = Element::open(&start)?;

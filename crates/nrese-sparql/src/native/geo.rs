@@ -216,6 +216,9 @@ pub(super) fn parse_literal(value: &str, datatype: &str) -> Option<Shape> {
             let geometry = if text.is_empty() {
                 Geometry::GeometryCollection(geo::GeometryCollection::default())
             } else {
+                if geo_formats::wkt_too_deep(text) {
+                    return None;
+                }
                 Geometry::<f64>::try_from_wkt_str(text).ok()?
             };
             (crs, geometry)
