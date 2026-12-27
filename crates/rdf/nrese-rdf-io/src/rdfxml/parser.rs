@@ -328,6 +328,11 @@ impl<R: BufRead> RdfXmlParser<R> {
     fn read_on(&mut self) -> Option<RdfParseError> {
         self.lost += self.queue.len() as u64;
         self.queue.clear();
+        // The element's own start tag, of an empty one: `start` puts it one byte late.
+        let event = self.reader.buffer_position() - self.buffer.len() as u64;
+        if event + 1 == self.outermost_start {
+            self.outermost_start = event;
+        }
         if self.stack.len() > self.outermost() {
             return None;
         }
@@ -1114,7 +1119,8 @@ impl<R: BufRead> RdfXmlParser<R> {
         let inherited = self.scope(&element)?;
         let expects_node = match self.stack.last().map(|s| &s.frame) {
             None | Some(Frame::Rdf) => {
-                // One past it for an empty element, in which nothing can fail.
+                // One past it for an empty element, in which nothing can fail but its own terms
+                // (`read_on`).
                 self.outermost_start = self.reader.buffer_position() - tag.len() as u64 - 2;
                 true
             }

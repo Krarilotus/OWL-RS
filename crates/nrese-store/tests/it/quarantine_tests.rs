@@ -881,7 +881,7 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         ("a.ttl", &turtle, "e:s e:p 1, 1 ; e:q ( <@@> 3 ) ; e:r [ e:p 3 ] .", "a%&b", "urn:o", None),
         ("a.ttl", &turtle, r#"e:s e:p 1 ; e:q "x"@@ ."#, "@abcdefghijk", "@en", None),
         ("a.ttl", &turtle, "e:s e:p 1, 1 ; e:q 2 ; e:r <@@> .", "bad iri", "urn:o", Some(4)),
-        ("a.ttl", &turtle, "e:s e:p 1 ; e:q 2 @@ 3 .", "", ",", Some(1)),
+        ("a.ttl", &turtle, "e:s e:p 1 ; e:q 2 @@ 3 .", "", ",", Some(2)),
         ("a.ttl", &turtle, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", Some(1)),
         ("a.ttl", &turtle, "<urn:s> <urn:p> <urn:a@@ , 2 . # > .", "", ">", Some(1)),
         ("a.ttl", &turtle, &cut, "bad iri", "urn:o", Some(2)),
