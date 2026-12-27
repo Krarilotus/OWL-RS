@@ -359,6 +359,8 @@ pub(crate) struct TurtleParser<'a, R> {
     /// `statement_failed`.
     refused: Option<Box<Refused>>,
     directive: bool,
+    /// The triples of a refused graph's block, dropped as they were read (`refused_block`).
+    unseen: u64,
     /// The current statement.
     arena: String,
     triples: Vec<Triple>,
@@ -465,6 +467,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             ending: Ending::Dot,
             refused: None,
             directive: false,
+            unseen: 0,
             arena: String::new(),
             triples: Vec::new(),
             handed_out: 0,
@@ -536,10 +539,13 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     fn statement_failed(&mut self, read: Step<()>, start: Start) -> RdfParseError {
         // Its triples are what it would give, up to where it can't be read.
         let read_whole = read.is_ok();
+        let given = std::mem::take(&mut self.unseen) + self.triples.len() as u64;
         let given = match std::mem::take(&mut self.directive) {
             // It gives none; without its dot it may have taken a statement with it.
             true => 0,
-            false => (self.triples.len() as u64).max(1),
+            // A refused graph's block may be empty; what can't be read may hold one.
+            false if read_whole => given,
+            false => given.max(1),
         };
         self.abort_statement();
         let start = self.input.resolve(start);
@@ -1177,7 +1183,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         Ok(())
     }
 
-    /// [`Self::iri`], of a term of triples: one that is refused leaves the statement to be read on
+    /// [`Self::iri`], of a term of triples or a graph's name: one that is refused leaves the statement to be read on
     /// ([`Self::refuse`]), with no text.
     #[inline]
     fn term_iri(&mut self, token: &Token) -> Step<Span> {
@@ -1308,7 +1314,14 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         if self.settings.n3 {
             return self.n3_statement();
         }
-        let token = self.take()?;
+        let token = match self.take() {
+            Ok(token) => token,
+            Err(error) => {
+                // `@prfix`: a directive misspelt, no token.
+                self.directive = self.input.data().get(self.input.position) == Some(&b'@');
+                return Err(error);
+            }
+        };
         let trig = self.settings.trig;
         match token.kind {
             Kind::Eof => {
@@ -1346,6 +1359,9 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                     _ => self.graph_label(&label)?,
                 };
                 self.expect(Kind::OpenBrace, "expected '{' after the graph's name")?;
+                if self.refused.is_some() {
+                    return self.refused_block();
+                }
                 self.open_block(Some(label))
             }
             Kind::OpenBrace if trig && !self.in_block => self.open_block(None),
@@ -1367,11 +1383,10 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                     _ => Term::Iri(self.ends_with(Ending::Head, |p| p.term_iri(&token))?),
                 };
                 if self.peek()? == Kind::OpenBrace {
-                    // A graph's name, refused: its block is skipped.
-                    if let Some(refused) = self.refused.take() {
-                        return Err(self.ending_noted(Ending::Head, refused.error));
-                    }
                     self.take()?;
+                    if self.refused.is_some() {
+                        return self.refused_block();
+                    }
                     let label = match term {
                         Term::Iri(span) => GraphLabel::Iri(
                             self.arena[span.start as usize..span.end as usize].to_owned(),
@@ -1421,6 +1436,30 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             .map(|_| ())
     }
 
+    /// The block of a graph whose name is refused, past its `{`: read to its `}` for what it holds,
+    /// a statement at a time, and none of it given.
+    #[cold]
+    #[inline(never)]
+    fn refused_block(&mut self) -> Step<()> {
+        self.in_block = true;
+        let read = self.ends_with(Ending::Block, |p| {
+            loop {
+                p.unseen += p.triples.len() as u64;
+                p.arena.clear();
+                p.triples.clear();
+                p.triple_terms.clear();
+                let token = p.take()?;
+                if token.kind == Kind::CloseBrace {
+                    return Ok(());
+                }
+                p.triples_from(token)?;
+                p.end_of_triples()?;
+            }
+        });
+        self.in_block = false;
+        read
+    }
+
     fn open_block(&mut self, label: Option<GraphLabel>) -> Step<()> {
         self.in_block = true;
         self.graph = label;
@@ -1430,7 +1469,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     fn graph_label(&mut self, token: &Token) -> Step<GraphLabel> {
         match token.kind {
             Kind::IriRef { .. } | Kind::PrefixedName { .. } => {
-                let span = self.iri(token)?;
+                let span = self.term_iri(token)?;
                 Ok(GraphLabel::Iri(
                     self.arena[span.start as usize..span.end as usize].to_owned(),
                 ))
@@ -1562,11 +1601,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                 let subject = self.within(Kind::OpenParen, |p| p.collection(1))?;
                 self.predicate_object_list(subject, 0)
             }
-            _ => {
-                // `@prfix`: a directive misspelt.
-                self.directive = matches!(first.kind, Kind::LangTag { .. });
-                Err(self.unexpected(&first, "expected a subject"))
-            }
+            _ => Err(self.unexpected(&first, "expected a subject")),
         }
     }
 

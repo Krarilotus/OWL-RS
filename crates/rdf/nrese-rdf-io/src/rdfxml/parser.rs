@@ -197,6 +197,8 @@ pub(crate) struct RdfXmlParser<R: BufRead> {
     /// would give ([`RdfXmlParser::refuse`]), and how many statements that was so far.
     refused: OnceCell<RdfSyntaxError>,
     lost: u64,
+    /// The `rdf:ID`s of that element behind the term.
+    ids_unseen: HashSet<String>,
     /// The work of every entity inclusion so far (see [`RdfXmlParser::entity`]), and of the
     /// current top-level reference's.
     expanded: Cell<u64>,
@@ -262,6 +264,7 @@ impl<R: BufRead> RdfXmlParser<R> {
             pending: None,
             refused: OnceCell::new(),
             lost: 0,
+            ids_unseen: HashSet::new(),
             expanded: Cell::new(0),
             expanded_unseen: Cell::new(0),
             reference: Cell::new(0),
@@ -367,6 +370,7 @@ impl<R: BufRead> RdfXmlParser<R> {
     fn take_refused(&mut self) -> Option<RdfSyntaxError> {
         let refused = self.refused.take()?;
         self.expanded.swap(&self.expanded_unseen);
+        self.ids_unseen.clear();
         Some(refused)
     }
 
@@ -376,17 +380,12 @@ impl<R: BufRead> RdfXmlParser<R> {
         self.stack.truncate(top);
         self.namespaces.truncate(top);
         self.capturing = 0;
-        self.skipped_from(self.outermost_start, lost)
-    }
-
-    /// The text from the reader's offset `start` to here, as skipped.
-    fn skipped_from(&self, start: u64, lost: (u64, bool)) -> SkippedStatement {
         let at = |offset| TextPosition {
             offset: offset + self.mark.unwrap_or(0),
             ..TextPosition::default()
         };
         SkippedStatement {
-            span: at(start)..at(self.reader.buffer_position()),
+            span: at(self.outermost_start)..at(self.reader.buffer_position()),
             context: self.header.clone(),
             graph: None,
             lost,
@@ -471,10 +470,8 @@ impl<R: BufRead> RdfXmlParser<R> {
             }
         }
         self.buffer = buffer;
-        self.stack.truncate(top);
-        self.namespaces.truncate(top);
-        self.capturing = 0;
-        Some(self.skipped_from(start, lost))
+        self.outermost_start = start;
+        Some(self.outermost_skipped(lost))
     }
 
     /// The document's byte reached: past the element the current quad came from.
@@ -739,7 +736,9 @@ impl<R: BufRead> RdfXmlParser<R> {
         // An element that isn't given takes no name from the others.
         let new = match self.refused.get() {
             None => self.ids.insert(iri.as_str().to_owned()),
-            Some(_) => !self.ids.contains(iri.as_str()),
+            Some(_) => {
+                !self.ids.contains(iri.as_str()) && self.ids_unseen.insert(iri.as_str().to_owned())
+            }
         };
         if !new {
             return Err(self.error(format!("rdf:ID {id:?} is used twice")));

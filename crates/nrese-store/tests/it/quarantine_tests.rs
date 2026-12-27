@@ -870,7 +870,7 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         ("a.rdf", &xml, r#"<r:Description r:about="@@"/>"#, "bad iri", "urn:s", None),
         ("a.rdf", &xml, &whole, "bad iri", "urn:o", None),
         ("a.rdf", &xml, &long, "bad iri", "urn:o", None),
-        // Refused in the name of the element's class, in an `rdf:ID`'s base, and once more behind it.
+        // Refused in the name of the element's class, and once more behind it.
         ("a.rdf", &xml, r#"<C xmlns="@@" r:about="urn:s"><e:p>1</e:p></C>"#, "bad iri", "urn:e:", None),
         ("a.rdf", &xml, r#"<e:C r:about="@@"><e:p r:resource="@@"/><e:q>2</e:q></e:C>"#, "bad iri", "urn:o", None),
         // What can't be read behind a refused term: at least what was read until there.
@@ -895,7 +895,12 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         ("a.ttl", &turtle, "@prefix f@@ <urn:f:> .", "", ":", Some(0)),
         ("a.ttl", &alone, "@prefix e: <urn:e:>@@\ne:s e:p 1, 2 .\n", "", " .", Some(0)),
         ("a.trig", &alone, "@prefix e: <urn:e:>@@\ne:s e:p 1, 2 .\n", "", " .", Some(0)),
+        ("a.ttl", &turtle, "@p@@ix f: <urn:f:> .", "rf", "ref", Some(0)),
         ("a.trig", &trig, "e:s e:p 1 ; e:r <@@> .", "a%&b", "urn:o", None),
+        // A refused graph name takes its block with it.
+        ("a.trig", &alone, "<urn:@@> { <urn:s> <urn:p> 1, 2 . <urn:t> <urn:p> 3 }\n", "a%zz", "g", None),
+        ("a.trig", &alone, "GRAPH <urn:@@> { <urn:s> <urn:p> 1, 2 . <urn:t> <urn:p> 3 . }\n", "a b", "g", Some(3)),
+        ("a.trig", &alone, "<urn:@@g> { <urn:s> <urn:p> 1 . <urn:t> <urn:p> 2@@ 3 . }\n<urn:h> { <urn:s> <urn:p> 4 }\n", "%", ",", Some(2)),
         ("a.trig", &trig, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", Some(1)),
         ("a.trig", &trig, "<urn:s> <urn:p> <urn:a@@ , 2 . # > .", "", ">", Some(1)),
         ("a.trig", &trig, &cut, "bad iri", "urn:o", Some(2)),

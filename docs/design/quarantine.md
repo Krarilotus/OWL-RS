@@ -53,12 +53,13 @@ only what is wrong in it. The count is exact only where that is certain; elsewhe
 
 - **N-Triples, N-Quads:** a line is one statement. That is exact where the line reads as a single
   one once what its IRIs can't hold is percent-encoded. If it doesn't, is longer than 1 MiB, or has
-  `%3C` or, in an IRI, `<`, it is "at least" one: there may be a second one on it, as where files are
+  a `<` in an IRI, it is "at least" one: there may be a second one on it, as where files are
   joined without a line end. A line that doesn't start with `<` or `_`, a byte order mark aside,
   counts as none, "at least": `VERSION`, or the rest of a statement with a line break in a string.
 - **RDF/XML, Turtle, TriG:** a term that is refused, an IRI, a language tag or the datatype of a
   language string without a tag, doesn't stop the reader: it reads the statement or element on,
-  gives nothing more of it, and counts what it would have given. Read to its end, only such terms
+  gives nothing more of it, and counts what it would have given; so it does with the block of a TriG
+  graph whose name is refused. Read to its end, only such terms
   were wrong and the count is exact, but where a Turtle or TriG IRI holds a character that none can,
   or a prefix isn't declared: a `>` or a quote before it may be missing. What can't be read ends
   the count: it is what was read until there, or one, "at least". A Turtle or TriG directive counts

@@ -611,7 +611,7 @@ struct LangDir {
 /// mark aside, else one. The one is exact where the line reads as a single statement but for what
 /// its IRIs can't hold and its language tags. Any other may hold a second one, as where files are
 /// joined without a line end, or be the first line of one that was broken; so may one whose IRI
-/// holds a `<`, plain or escaped: the first has no end.
+/// holds a `<`: the first has no end.
 #[cold]
 #[inline(never)]
 fn lost(line: &[u8], quads: bool) -> (u64, bool) {
@@ -620,7 +620,7 @@ fn lost(line: &[u8], quads: bool) -> (u64, bool) {
     if !matches!(start.trim_ascii_start().first(), Some(b'<' | b'_')) {
         return (0, true);
     }
-    if line.len() > MAX_STATEMENT_TEXT || memchr::memmem::find(line, b"%3C").is_some() {
+    if line.len() > MAX_STATEMENT_TEXT {
         return (1, true);
     }
     let mut parser = LineParser::new(
