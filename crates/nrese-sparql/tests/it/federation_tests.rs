@@ -737,6 +737,7 @@ fn a_limit_over_an_optional_call_that_fails_fails_the_query() {
         let group =
             format!("{left} OPTIONAL {{ SERVICE <http://down.example/> {{ ?x :type ?c }} }}");
         for query in [
+            format!("SELECT * {{ {group} }} LIMIT 0"),
             format!("SELECT * {{ {group} }} LIMIT 5"),
             format!("ASK {{ {group} }}"),
         ] {
@@ -744,6 +745,49 @@ fn a_limit_over_an_optional_call_that_fails_fails_the_query() {
             assert!(answer.is_err_and(|e| e.contains("down")), "{query}");
         }
     }
+}
+
+/// Spec: docs/ops/config-reference.md, Federation: in an OPTIONAL whose rows a LIMIT cuts, up to 200
+/// values go with the request, and beyond that the block goes once, without them. A vector search
+/// in a later OPTIONAL ranks all rows, so there the LIMIT cuts none. The endpoint has a type for
+/// each of the 1,000 items.
+#[test]
+fn a_limit_over_an_optional_call_sends_one_request() {
+    let quads = |p: &str, o: &str| -> Vec<Quad> {
+        let quad = |i| {
+            Quad::new(
+                ex(&format!("item{i}")),
+                ex(p),
+                ex(o),
+                GraphName::DefaultGraph,
+            )
+        };
+        (0..1_000).map(quad).collect()
+    };
+    let local = engine(&quads("in", "list"));
+    let endpoints = Arc::new(Asked {
+        data: engine(&quads("type", "T")),
+        calls: Mutex::default(),
+    });
+    let search = "OPTIONAL { SERVICE <urn:nrese:vector:search> { ?y <urn:nrese:vector:near> \"[1, 0]\"^^<urn:nrese:vector:vector> } }";
+    let mut wrong = Vec::new();
+    for silent in ["", "SILENT "] {
+        let call = format!("OPTIONAL {{ SERVICE {silent}<http://up.example/> {{ ?x :type ?c }} }}");
+        for (group, limit, answered) in [
+            (call.clone(), 200, 200),
+            (call.clone(), 201, 1_000),
+            (call.clone(), 1_000, 1_000),
+            (format!("{call} {search}"), 1, 1_000),
+        ] {
+            let query = format!("SELECT ?x ?c {{ ?x :in :list {group} }} LIMIT {limit}");
+            let (answer, calls) = asked(&local, &endpoints, &query);
+            let rows = answer.map(|rows| rows.iter().filter(|row| row.ends_with("<T>")).count());
+            if rows != Ok(limit) || calls != [answered] {
+                wrong.push(format!("{query}: {rows:?}, asked for {calls:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Spec: SPARQL 1.1 §15.5: a LIMIT gives at most so many of the solutions. The call in an EXISTS of
@@ -764,6 +808,7 @@ fn a_limit_makes_no_call_in_an_exists_of_an_optional_for_a_row_it_leaves_out() {
                 let group = format!("?x :in :list {bind} OPTIONAL {{ {right} }}");
                 for (query, rows, whole) in [
                     (format!("SELECT * {{ {group} }}"), 50, true),
+                    (format!("SELECT * {{ {group} }} LIMIT 0"), 0, false),
                     (format!("SELECT * {{ {group} }} LIMIT 1"), 1, false),
                     (format!("ASK {{ {group} }}"), 1, false),
                 ] {
@@ -1180,8 +1225,9 @@ fn an_exists_that_tests_no_row_makes_the_calls_of_the_one_inside_it_alone() {
 
 /// Spec: SEP-0006: LATERAL evaluates its right side for each solution of its left, with that
 /// solution's values: for none, a call that reads them isn't made. A right side that reads none of
-/// them is the same for each solution and is evaluated once; there a call stands beside no rows as
-/// anywhere else ([`a_named_endpoint_beside_no_rows_is_sent_no_values`]).
+/// them is the same for each solution and is evaluated once. After no solution SEP-0006 asks for no
+/// evaluation, and each release so far makes the call there all the same: the row without a left
+/// solution whose call shares nothing (`?y`) holds that, not the specification.
 #[test]
 fn a_call_in_a_lateral_is_made_once_if_it_reads_nothing_of_the_left() {
     let (local, endpoints) = items_and_endpoints();
