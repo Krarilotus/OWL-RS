@@ -56,8 +56,8 @@ materialisation about 100 B per final statement at peak.
 | SPARQL, synthetic | Sparqloscope on our datasets | WatDiv | LUBM materialised, basics mix |
 | SPARQL, real logs | | WDBench (Wikidata, from logs): later, on a cluster | basics mix's hand-written mixes only |
 | Updates, writes under readers | LDBC SPB; commit latency under 0-64 readers (ours) | BSBM explore and update | write scaling, concurrency scorecard, soak |
-| Rule reasoning | LUBM, OWL2Bench RL | real ontologies (DBpedia, YAGO); Datalog graph programs (TC, SG, CSPA) | LUBM, OWL2Bench (QL wrong today) |
-| Incremental maintenance | SSPE, Claros (clique-targeted), LUBM batches | | commit latency on LUBM (`local-bulk.sh`) only |
+| Rule reasoning | LUBM, OWL2Bench RL | real ontologies (DBpedia, YAGO); Datalog graph programs (TC, SG, CSPA) | LUBM, OWL2Bench |
+| Incremental maintenance | SSPE, Claros (clique-targeted), LUBM batches | | commit latency on LUBM: `reasoning/maintenance` (0, 1, 8, 64 readers), `local-bulk.sh` (none); on generated data the fast case `commits-readers` (8) |
 | OWL 2 DL | ORE 2015 | OWL2Bench EL/DL classification; PAGOdA's test suite (query answering) | W3C DL suite, ORE dev subset, random EL |
 | OWL 2 QL / OBDA | | NPD; LUBM∃ | OWL2Bench QL |
 | SHACL | | ERA-SHACL | W3C suite |
@@ -147,7 +147,7 @@ Later goals, from QLever's other strengths (catalogue rows only; no work now):
 | Benchmark | Measures; who publishes | Check | Shows about NRESE | Mark | Now |
 |---|---|---|---|---|---|
 | LDBC SPB 2.0 (BBC) | editorial updates under an RDFS-to-OWL 2 RL ontology with concurrent aggregation agents; GraphDB publishes audited results | the official validator (query results and inference) | per-commit maintenance under readers against GraphDB's design; also needs full-text and GeoSPARQL in the advanced mix | core | planned |
-| Commit latency under readers (ours, report item 20) | commit p50/p99 under 0, 1, 8, 64 readers with the closure complete at every commit; nobody publishes it | committed state equals rematerialisation | the paper's claim | core | partial: `local-bulk.sh` (no readers) |
+| Commit latency under readers (ours, report item 20) | commit p50/p99 under 0, 1, 8, 64 readers with the closure complete at every commit; nobody publishes it | committed state equals rematerialisation | the paper's claim | core | partial: `reasoning/maintenance/maintenance.py` (0, 1, 8, 64 readers); 8 readers in the fast case `commits-readers` |
 | BSBM explore and update | the explore mix with updates interleaved, multi-client | qualification mode | write throughput without reasoning against others | representative | probes only |
 | Write scaling | single and batch writes at 1 M, 10 M | statements read back | P1 gate (< 5 ms at 10 M) | covered | ready |
 | Concurrency scorecard | throughput with concurrent clients, writes under read load | counts | | covered | `competitors/scorecard.sh` |
@@ -375,7 +375,7 @@ about 30 min per system. This is QLever's and Virtuoso's home turf.
 
 | Benchmark | Measures | Check | Mark | Now |
 |---|---|---|---|---|
-| Memory-budget series (report item 20): LUBM 1000 load, reasoning and queries under 16, 12, 8, 6, 4, 2 GB caps | the slowdown curve, or where it stops | the same closure and answers as uncapped | core | bulk-load budget measured on DBpedia only (5.47 → 4.02 GB peak, +18 % time) |
+| Memory-budget series (report item 20): LUBM 1000 load, reasoning and queries under 16, 12, 8, 6, 4, 2 GB caps | the slowdown curve, or where it stops | the same closure and answers as uncapped | core | a bulk load under its budget only: the fast cases `mem-load-2g-spill` and `mem-load-20m-2g-spill` |
 | WDBench under a cap | real queries on 1.2 B statements with less RAM than the data | counts | representative; later, on a cluster | – |
 | Wikidata truthy | 8 B statements on one node | counts | later (a cluster) | – |
 
