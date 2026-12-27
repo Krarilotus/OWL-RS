@@ -406,6 +406,8 @@ impl Context<'_> {
                     ordered: false,
                 })
             })?;
+            // Only their column is read from here on: the other patterns have the groups' room.
+            drop(groups);
             let rest: Vec<TriplePattern> = patterns
                 .iter()
                 .enumerate()
@@ -561,8 +563,7 @@ impl Context<'_> {
                        values: &mut Vec<Option<Vec<u64>>>|
          -> NativeResult<()> {
             for &a in selected {
-                held.charge(group_count.saturating_mul(8))
-                    .map_err(QueryEvaluationError::MemoryLimit)?;
+                self.charge(held, group_count.saturating_mul(8))?;
                 values[a] = Some(self.aggregate_column(solutions, members, &aggregates[a], 0)?);
             }
             Ok(())
