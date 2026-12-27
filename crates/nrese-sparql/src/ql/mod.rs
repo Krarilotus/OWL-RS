@@ -1002,7 +1002,9 @@ fn has_equality(snapshot: &Snapshot, access: Option<&GraphAccess>) -> bool {
         let mut stated = QuadPattern::all();
         stated.predicate = Some(same_as);
         match access {
-            None => snapshot.exists_in(ReadModel::Asserted, &stated),
+            None => (snapshot.quads_for_pattern_in(ReadModel::Asserted, &stated))
+                .next()
+                .is_some(),
             Some(access) => {
                 ReadableGraphs::new(snapshot, access, crate::Resources::default()).asserts(&stated)
             }

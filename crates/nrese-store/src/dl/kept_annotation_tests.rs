@@ -515,3 +515,51 @@ fn a_snapshot_with_a_read_budget_neither_leaves_nor_takes_a_kept_answer() {
         );
     }
 }
+
+/// Spec (contract A §6.5: a status pays per read only for what depends on that read): a property
+/// the first of 1,000 ontology headers states is sought in no other, and only a walk to the last
+/// is kept with the version, for the next.
+#[cfg(debug_assertions)]
+#[test]
+fn a_header_property_is_sought_no_further_than_the_header_that_states_it() {
+    use nrese_engine::witness::{Site, get};
+    let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+    let mut data = ":a owl:sameAs :b . :x :plain :y . ".to_owned();
+    for i in 0..1_000 {
+        data += &format!(":o{i} a owl:Ontology ; :by{i} :someone . ");
+    }
+    let insert = format!("INSERT DATA {{ {data} }}");
+    commit(&pipeline(&store, ReasoningMode::Owl2Rl), &insert);
+    let version = store.engine().snapshot();
+    let read = |property: &str| {
+        let before = get(Site::ScanSteps);
+        let read = [Some(format!("urn:test:{property}"))];
+        let told = copied(&version, None, &read).is_some();
+        (told, get(Site::ScanSteps) - before)
+    };
+    // By the order of the walk, which the store's ids decide.
+    let first = header_properties(&version, None).next().unwrap();
+    let first = version.decode(first).unwrap().to_string();
+    let first = first
+        .trim_matches(['<', '>'])
+        .trim_start_matches("urn:test:");
+    let kept = || {
+        PublicationBasis::of(&version)
+            .unwrap()
+            .headers
+            .get()
+            .is_some()
+    };
+    let (told, steps) = read(first);
+    assert!(
+        told && steps <= 20 && !kept(),
+        "the first's: {told}, {steps}"
+    );
+    let (told, steps) = read("plain");
+    assert!(
+        !told && steps >= 1_000 && kept(),
+        "an ordinary one: {told}, {steps}"
+    );
+    let (told, steps) = read("plain");
+    assert!(!told && steps <= 20, "again: {told}, {steps}");
+}

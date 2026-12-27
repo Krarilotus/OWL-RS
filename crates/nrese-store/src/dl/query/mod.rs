@@ -1479,8 +1479,8 @@ fn may_equate_literals(
 ///   may be missing. Its grant alone decides this.
 /// - Under `owl2-dl` and `owl2-ql`, an ill-typed literal the version holds, as `certificate`
 ///   finds it on its first need under `store`'s memory stop (`Certificate::ill_typed`): every
-///   read, [`ILL_TYPED`], naming the literal where the reader's graphs hold it; [`UNCHECKED`]
-///   while the search hasn't ended.
+///   read, [`ILL_TYPED`], naming the literal to a reader of every graph where the read's own
+///   data hold it; [`UNCHECKED`] while the search hasn't ended.
 pub(crate) fn withhold(
     completeness: &mut Completeness,
     (query, reads): (&Query, &Reads),
@@ -1575,8 +1575,12 @@ fn conditions(
         Some(Some(None)) | None => {}
         Some(None) => completeness.incomplete(source, UNCHECKED.to_owned()),
         Some(Some(Some(witness))) => {
-            // A reader of some graphs is told no reason under `owl2-dl`, so not which it is.
-            let named = own.is_none().then(|| snapshot.decode(witness)).flatten();
+            // A reader of some graphs is told no reason under `owl2-dl`, so not which it is. A
+            // transaction reads its base's witness, and may have deleted it.
+            let mut stated = QuadPattern::all();
+            stated.object = Some(witness);
+            let held = own.is_none() && snapshot.exists_in(ReadModel::Asserted, &stated);
+            let named = held.then(|| snapshot.decode(witness)).flatten();
             let what = named.map_or_else(|| "a literal".into(), |t| format!("the literal {t}"));
             completeness.incomplete(source, format!("the store holds {what}: {ILL_TYPED}"));
         }
@@ -1928,27 +1932,33 @@ fn copied<'a>(
     // about the ontology's node ([`header_properties`]), which the reader reads as annotations
     // where they are declared no object or data property: undeclared, they name no annotation
     // property by a declaration, and an equality copies them.
-    // Found as far as a question needs, and once for the read's several properties. Every
-    // graph's are kept with a publication: an ordinary property's read would else walk every
-    // header to its end, at each query.
+    // Found as far as a question needs, and once for the read's several properties. Once every
+    // graph's were walked to the end, as an ordinary property's read has to, they are kept with
+    // the publication.
     let found = std::cell::RefCell::new((
         Vec::new(),
         std::iter::once_with(|| header_properties(snapshot, own)).flatten(),
     ));
     let headers = |wanted: &dyn Fn(TermId) -> bool| {
         use crate::service::PublicationBasis;
-        if own.is_none() && PublicationBasis::keeps(snapshot) {
-            let every = |s: &Snapshot| header_properties(s, None).collect();
-            let at = snapshot.asserted_identity();
-            let kept: Arc<[TermId]> = PublicationBasis::kept(snapshot, |b| &b.headers, at, every);
-            return kept.iter().copied().any(wanted);
+        let every = own.is_none() && PublicationBasis::keeps(snapshot);
+        let kept = PublicationBasis::of(snapshot).filter(|_| every);
+        let at = snapshot.asserted_identity();
+        if let Some((of, properties)) = kept.and_then(|basis| basis.headers.get())
+            && *of == at
+        {
+            return properties.iter().copied().any(wanted);
         }
         let (found, rest) = &mut *found.borrow_mut();
-        found.iter().copied().any(wanted)
+        let one = found.iter().copied().any(wanted)
             || rest.any(|p| {
                 found.push(p);
                 wanted(p)
-            })
+            });
+        if let Some(basis) = kept.filter(|_| !one) {
+            let _ = basis.headers.set((at, found.as_slice().into()));
+        }
+        one
     };
     read.iter().find(|p| match p.as_deref() {
         None => {
