@@ -27,11 +27,11 @@ from suitekit.workloads import Plan  # noqa: E402
 READS = ("benches/",)
 
 
-def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, failing=None) -> tuple[dict, list[list[str]]]:
+def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, failing=None, then=()) -> tuple[dict, list[list[str]]]:
     """`fast.py compete` on CASE alone: its entry in compete.json, and the argv of every suite run it starts. Nothing
     runs: NRESE's own runs are `run_case`'s records, its containers `docker`'s answers, a suite run is `suite`'s (its
-    options) and leaves no rows; `failing`: a suite run ends with this code, having said this much. The entry's `exit`
-    is compete's own exit code."""
+    options) and leaves no rows; `failing`: a suite run ends with this code, having said this much; `then`: the cases
+    asked for after it. The entry's `exit` is compete's own exit code."""
     done = subprocess.CompletedProcess([], 0, "", "")
     suites = []
 
@@ -48,12 +48,12 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, fail
                 suite(options)
         return subprocess.CompletedProcess(command, failing[0], "", "") if failing else done
 
-    args = SimpleNamespace(cases=case["name"], areas=None, systems=None, runs=runs, licensed=False,
+    args = SimpleNamespace(cases=",".join(c["name"] for c in (case, *then)), areas=None, systems=None, runs=runs, licensed=False,
                            counts_only=False)
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as patched:
         root = Path(tmp).resolve()
         for target, name, value in (
-                (fast, "load_cases", lambda: [case]), (fast, "ensure_data", lambda spec: {}),
+                (fast, "load_cases", lambda: [case, *then]), (fast, "ensure_data", lambda spec: {}),
                 (fast.manifest, "git", lambda root: {}),
                 (fast, "pin_images", lambda tags: None), (fast, "pinned", lambda tag: tag),
                 (fast, "quiet_slot", lambda what: contextlib.nullcontext({})), (fast, "SCRATCH", root / "scratch"),
@@ -156,10 +156,10 @@ class BothViews(unittest.TestCase):
     """Every query is asked by a plain client and by the same client acknowledging at once, each view from the same
     start: a server of its own, its caches empty. The second would else time what the first left in them."""
 
-    def cycle(self, received="9", clients=(), wrong="", **system):
+    def cycle(self, received="9", clients=(), wrong="", fails=False, lost=False, **system):
         """The servers' life, results.csv, prompt.csv and the prompt view's answer verdicts of NRESE and QLever, each in
         both cache modes; `received`: how often the library says it acknowledged a receipt; `wrong`: whose server
-        answers otherwise at its own address."""
+        answers otherwise at its own address; `fails`: every query does; `lost`: a restarted server has no such address."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             (root / "queries").mkdir()
@@ -176,12 +176,12 @@ class BothViews(unittest.TestCase):
                 ms = 1.0 if environ else 44.0
                 level = {"errors": 0, "completed": 40, "queries_per_s": 1.0, "per_query": [{"id": "q1", "p99_ms": ms}]}
                 Path(command[command.index("--report-json") + 1]).write_text(json.dumps(
-                    {"queries": [{"id": "q1", "rows": 1, "first_ms": ms, "latencies_ms": [ms]}],
+                    {"queries": [{"id": "q1", "error": "HTTP 500"} if fails else {"id": "q1", "rows": 1, "first_ms": ms, "latencies_ms": [ms]}],
                      "throughput": level if "--clients" in command else None}), encoding="utf-8")
                 return 0
 
             suite.say, suite.host_command, suite.prompt_library = Mock(), client, root / "library.so"
-            suite.runtime.direct = lambda server, url: f"{url}?direct"
+            suite.runtime.direct = Mock(side_effect=["direct", None, None] * 2) if lost else lambda server, url: f"{url}?direct"
             answer = lambda url, *_, **__: (200, json.dumps({"head": {"vars": ["x"]}, "results": {"bindings": [
                 {"x": {"type": "literal", "value": "wrong" if wrong and "direct" in url and key == wrong else "right"}}]}}))
             store = SimpleNamespace(**{**dict(
@@ -244,6 +244,16 @@ class BothViews(unittest.TestCase):
                 self.assertEqual({r["status"] for r in rows}, {"ok"})
         level = lambda received: {r["status"] for r in self.cycle(received=received, clients=(32,))[2] if r["item"] == "clients-32"}
         self.assertEqual((level("40"), level("41")), ({"failed"}, {"ok"}))
+        refused = {r["note"] for r in self.cycle(received="40", clients=(32,))[2] if r["item"] == "clients-32"}
+        self.assertEqual(refused, {"no throughput report: the client acknowledged 40 receives at once for 41 queries"})
+
+    def test_only_a_view_that_took_place_can_hold_a_store_s_failure(self):
+        # Every query failed. The library leaves its count at the client's end, 0 too: without one it never loaded, and a server
+        # without an address was never asked.
+        for what, received, lost, items in (("no count", None, False, {"*"}), ("a count of 0", "0", False, {"q1"}), ("no address", "0", True, {"*"})):
+            with self.subTest(what):
+                prompt = self.cycle(received, fails=True, lost=lost)[2]
+                self.assertEqual({(r["item"], r["status"]) for r in prompt if r["task"] == "query"}, {(item, "failed") for item in items})
 
     def test_a_query_that_timed_out_at_first_is_owed_no_receipt(self):
         # One query answered three times, one never: three receipts are all there can be.
@@ -449,6 +459,25 @@ class Repeats(unittest.TestCase):
                 case = {**DL, "systems": ["hermit:dl"], **({"timeout_s": own} if own else {})}
                 found = competed(case, 1, sides.run_case, sides.docker)[0]["comparisons"]["dl"]
                 self.assertEqual((found.get("limit_s"), sides.cases[0].get("timeout_s"), sides.limits), (limit, limit, [limit]))
+
+    def test_a_case_whose_known_answers_are_too_old_is_booked_as_failed_and_the_next_one_runs(self):
+        sides = Sides([("ok", 2.0, "consistent")], hermit=[("consistent", 30), ("consistent", 30)])
+        old, following = ({**DL, "name": name, "systems": ["hermit:dl"], "check": {"answer": "expect.answer"}} for name in ("old", "following"))
+        refuse = fast.run_case  # its data's known answers, which competed() leaves empty, lack the one asked for
+        found = competed(old, 1, lambda case, *given: (refuse if case["name"] == "old" else sides.run_case)(case, *given),
+                         sides.docker, then=[following])[0]
+        dl = found["comparisons"]["dl"]
+        self.assertEqual((dl["nrese_status"], dl["nrese_ms"], "ratio" in dl["results"]["hermit"], found["exit"]), ("failed", None, False, 1))
+        self.assertRegex(dl["nrese_runs"][0]["detail"], "missing input: .*expect.json.* answer")
+        self.assertEqual(sides.order, ["hermit", "nrese", "hermit"])
+
+    def test_a_run_of_ours_that_failed_fails_the_comparison_unless_the_case_declares_it(self):
+        for status, declared, code in (("ok", None, 0), ("off-route", None, 0), ("gave-up", "gave-up", 0), ("ok", "gave-up", 0),
+                                       ("failed", None, 1), ("wrong", None, 1), ("gave-up", None, 1), ("failed", "gave-up", 1)):
+            with self.subTest(status=status, declared=declared):
+                sides = Sides([(status, 2.0, "consistent")], hermit=[("consistent", 30)])
+                case = {**DL, "systems": ["hermit:dl"], **({"outcome": declared} if declared else {})}
+                self.assertEqual(competed(case, 1, sides.run_case, sides.docker)[0]["exit"], code)
 
     def test_nemo_and_nrese_reason_once_in_every_repetition(self):
         sides = Sides([("ok", ms, "42") for ms in (3.0, 1.0, 2.0)], nemo=[(30, 42), (10, 42), (20, 42)])

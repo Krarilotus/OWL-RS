@@ -1,0 +1,4 @@
+# A person who takes a course is a student: two class conditions that meet only through the one between them.
+@prefix e: <http://example.org/fast/> .
+
+{ ?x a e:Person . ?x e:takesCourse ?y . ?y a e:Course } => { ?x a e:Student } .

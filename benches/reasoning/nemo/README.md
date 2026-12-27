@@ -40,6 +40,34 @@ encodings leave out Table 8 and the axiomatic triples, as their headers state.
 `compare_inferred.py` drops statements about RDF/RDFS/XSD vocabulary, so the normalised
 comparison shows no difference.
 
+NRESE has since added 15 statements that no rule's premise gives: `prp-ap`'s nine annotation
+properties, `cls-thing` and `cls-nothing1` (`owl:Thing` and `owl:Nothing` are classes), and
+`scm-cls` for these two, each its own subclass and equivalent class. The encodings leave those
+out too (axiomatic triples). The difference on LUBM 1 and 10 is now exactly these 47: 830,018
+against 829,971 on LUBM 10. Both sides leave out `eq-ref`, `x sameAs x` for every term.
+
+### NRESE's full RDFS against [rdfs-full.rls](rdfs-full.rls)
+
+A check only, no system of the suite: every pattern of W3C's RDF 1.1 Semantics (sections 8.1.1
+and 9.2.1, without `rdfD1`) on its axiomatic triples. Statement by statement, the ontology's
+blank nodes under fixed names:
+
+| Tier | NRESE | `rdfs-full.rls` | Only in NRESE | Only in the encoding |
+|---|---|---|---|---|
+| LUBM 1 | 43,566 | 43,554 | 12 | 0 |
+| LUBM 10 | 526,325 | 526,313 | 12 | 0 |
+
+- **The 12** are six statements each about `rdf:HTML` and `rdf:XMLLiteral`. NRESE recognises
+  both as datatypes, the encoding only `rdf:langString` and `xsd:string`, which RDF 1.1
+  requires; it leaves the others open.
+- **Both sides leave out** `rdfD1`, a new blank node for each typed literal, and the infinitely
+  many axioms of `rdf:_1`, `rdf:_2`, ....
+- Whoever wrote the encoding had read NRESE's own rules before, so its check is owlrl, the
+  reference implementation by other authors.
+- **Against owlrl on LUBM 1** (its RDFS closure with axiomatic triples; literal subjects, which
+  are no RDF, dropped): 43,542 the same. owlrl recognises `rdf:XMLLiteral` and not the two that
+  RDF 1.1 requires: six statements only in owlrl, twelve only in the encoding.
+
 ### `nemo` against `nemo-schemafirst`
 
 The two are identical on LUBM 1 and 10 and OWL2Bench RL-1, blank
