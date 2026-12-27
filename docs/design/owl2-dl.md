@@ -394,6 +394,7 @@ struct HotNode {                     // expansion and blocking data only: one ca
 - **Nominals and numbers:**
   - The NI rule and at-most merging in the order the calculus prescribes. Motik et al. discuss the "yo-yo" effects that otherwise arise.
   - Counting before merging where the clauses fix class sizes: the number module, [§ Number reasoning layers](#number-reasoning-layers).
+- **The end of a run:** the queues tell which nodes changed. Before a graph counts as a model, the ∃ expansion looks at every node once more, whether or not it changed; the search goes on if it adds a successor.
 - **Search:**
   - **Semantic branching:** after `C` fails, `¬C` is added.
   - **Dependency-directed backjumping:** on a clash, jump to the latest branch point the clash depends on.
