@@ -68,6 +68,36 @@ fn within(work: &[u64; 3], least: &[u64; 3], more: [u64; 3]) -> bool {
     (0..3).all(|i| work[i] <= least[i] + more[i])
 }
 
+/// Spec (contract A §6.5, the owner's bar item 9: a status pays per read only for what depends
+/// on that read): after a version's first read, a read of an ordinary property by a reader of
+/// every graph takes as much of the index beside 10 or 1,000 ontology headers as beside none.
+#[cfg(debug_assertions)]
+#[test]
+fn a_read_pays_nothing_for_the_stores_ontology_headers() {
+    let mut wrong = Vec::new();
+    for mode in MODES {
+        let work = [0, 10, 1_000].map(|headers| {
+            let mut data = ":a owl:sameAs :b . :x :p :y . ".to_owned();
+            for i in 0..headers {
+                data += &format!(":o{i} a owl:Ontology ; rdfs:label \"{i}\" ; :by :someone . ");
+            }
+            let pipeline = store(mode, &data);
+            let query = "SELECT ?x ?y { ?x :p ?y }";
+            told(&pipeline, query, &ReadScope::All);
+            pipeline.store().clear_query_cache();
+            index_work(|| {
+                told(&pipeline, query, &ReadScope::All);
+            })
+        });
+        // The lists are of the same runs: a few reads more where the vocabulary is known, and
+        // each search of a longer list compares some keys more.
+        if work.iter().any(|w| !within(w, &work[0], [10, 10, 300])) {
+            wrong.push(format!("{mode:?}: {work:?} beside 0, 10 and 1,000 headers"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Spec (docs/spec/reasoning-semantics.md, a restricted reader's status says nothing about
 /// graphs they can't read): a read of an ordinary property by a reader by support, beside an
 /// equality they see, is bounded by their graphs, whatever headers another graph holds: at most
