@@ -5,6 +5,8 @@ Spec: fleet Spec 9, as tests/test_launch_owner.py reads it: a container made dur
 declared container of its own, matched by its memory (and its CPUs, where declared); one without stops the step.
 A comparison job on a shared host runs `fast.py compete`, whose helpers and measured containers are all its own."""
 import contextlib
+import io
+import json
 import os
 import sys
 import tempfile
@@ -79,6 +81,36 @@ class FastLaunchOwner(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 compete.suite_run(case, "plain", ["oxigraph"], 1, "stamp")
         self.assertEqual(seen.get("NRESE_QUIET_TOKEN"), "tok-3")
+
+    @unittest.skipUnless(Path("/proc").is_dir(), "the slot's watcher runs on Linux")
+    def test_a_comparison_s_slot_leaves_the_watcher_s_words_with_the_results(self):
+        # In Docker too: the slot's containers carry its token. Nobody watches a ten-hour run, so what disturbed it is read after.
+        verdict = {"verdict": "disturbed", "watcher": 2, "samples": 9, "unowned_share": 0.5, "disturbers": {"postgres in database": 60}}
+
+        def launch(_start, _command, environ, **_):
+            Path(environ["NRESE_QUIET_VERDICT"]).write_text(json.dumps(verdict), encoding="utf-8")
+            return SimpleNamespace(stdout=io.StringIO("held tok-4\n"), stdin=io.StringIO(), wait=lambda timeout: 0)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fast.hosts, "launch", launch), patch.dict(os.environ), \
+                patch.object(fast, "runtime", return_value="docker"), patch.object(fast, "SLOT_LOG", Path(tmp) / "watch.jsonl", create=True):
+            os.environ.pop("NRESE_QUIET_SLOT", None)
+            for what in ("one", "two"):
+                with fast.quiet_slot(what) as reading:
+                    pass
+            lines = [json.loads(line) for line in (Path(tmp) / "watch.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual((reading["verdict"], reading["disturbers"]), ("disturbed", {"postgres in database": 60}))
+        self.assertEqual([(line["what"], line["verdict"], line["disturbers"]) for line in lines],
+                         [(what, "disturbed", {"postgres in database": 60}) for what in ("one", "two")])
+
+    def test_who_disturbed_a_run_stays_out_of_the_record_for_the_repository(self):
+        # The names are other people's processes and containers.
+        seen = {"verdict": "disturbed", "watcher": 2, "samples": 9, "unowned_share": 0.5}
+        watch = {**seen, "disturbers": {"postgres in database": 60}}
+        with tempfile.TemporaryDirectory() as tmp:
+            full = Path(tmp) / "full.json"
+            full.write_text(json.dumps({"machine": {}, "watch": watch, "records": [{"case": "c", "watch": watch}]}), encoding="utf-8")
+            kept = json.loads(fast.write_compact(full, Path(tmp) / "compact.json").read_text(encoding="utf-8"))
+        self.assertEqual([kept["watch"], kept["records"][0]["watch"]], [seen, seen])
 
     def test_a_container_asking_another_memory_is_refused_before_it_starts(self):
         # The watcher would stop the whole step at it; refused here, nothing runs.

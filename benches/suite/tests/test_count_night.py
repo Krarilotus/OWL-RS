@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-READS = ("benches/count/", "benches/cases/", "benches/fast/queries/", "benches/fast/updates/after-load/", "crates/**/Cargo.toml",
+READS = ("benches/count/", "benches/cases/", "benches/fast/queries/", "benches/fast/updates/after-load/", "benches/fast/rules/", "crates/**/Cargo.toml",
          "benches/suite/tests/test_job_namespace.py", "scripts/lib/fleet-job.sh")
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -53,6 +53,11 @@ class List(unittest.TestCase):
                     self.assertTrue((ROOT / "benches/fast/updates/after-load" / f"{row['after']}.ru").is_file())
                 if "commits" in row:
                     self.assertIn("{data}" + row["commits"], case["args"])
+                # A path among the args would be sought where the process starts, and its text not be known.
+                self.assertNotIn("--rules", row.get("args", []))
+                if "rules" in row:
+                    self.assertTrue((ROOT / f"benches/fast/rules/{row['rules']}.n3").is_file())
+                    self.assertIn(f"/src/benches/fast/rules/{row['rules']}.n3", case["args"])
 
     def test_crates_take_only_their_rows_and_the_planted_pair(self):
         rows = night.listed("nrese-dl")
@@ -72,7 +77,7 @@ class List(unittest.TestCase):
 class Job(unittest.TestCase):
     def test_both_sides_get_the_same_arguments_and_none_names_a_place_of_the_host(self):
         # The length of a path among the arguments moves the count of a short query (by 0.6 %).
-        row = {"query": "lookups/person", "subject": "u4711", "commits": ".ru", "after": "hundred", "data": "d", "sizes": (2, 4)}
+        row = {"query": "lookups/person", "subject": "u4711", "commits": ".ru", "after": "hundred", "rules": "tc", "data": "d", "sizes": (2, 4)}
         with tempfile.TemporaryDirectory() as scratch:
             work = Path(scratch)
             (work / "d.ru").write_text("one\ntwo\n", encoding="utf-8")
@@ -81,6 +86,7 @@ class Job(unittest.TestCase):
             before, after = (night.command("row", row, side, 2, {"d": work / "d"}, work) for side in night.SIDES)
             self.assertEqual(before, after)
             self.assertEqual([], [x for x in before if Path(x).is_absolute() or scratch in x])
+            self.assertEqual(before[before.index("--rules") + 1], "../rules/tc.n3")
             # The sides run at the same time, so each has its own files, in the directory it is started in.
             for option in ("--commits", "--queries"):
                 self.assertTrue(all((work / side / before[before.index(option) + 1]).exists() for side in night.SIDES), option)
@@ -149,10 +155,12 @@ class Report(unittest.TestCase):
         # How the last of its simulated runs ended, and its answer.
         self.last = "0\trows 7"
         # What git knows: each text at the tool's commit, and whether an earlier head is in this one's history.
-        self.texts, self.history = {"fast/queries/s/q.rq": "1", "fast/queries/s/other.rq": "2", "fast/updates/after-load/hundred.ru": "3", "count/src/main.rs": "4"}, True
-        patch = mock.patch.object(night, "git", lambda asked, *_: {
+        self.texts, self.history = {"fast/queries/s/q.rq": "1", "fast/queries/s/other.rq": "2", "fast/updates/after-load/hundred.ru": "3", "count/src/main.rs": "4", "fast/rules/tc.n3": "5"}, True
+        # The tags on ccccccccc, an earlier head.
+        self.tags = ""
+        patch = mock.patch.object(night, "git", lambda asked, *rest: {
             "ls-tree": "".join(f"100644 blob {blob}\tbenches/{path}\n" for path, blob in self.texts.items()),
-            "grep": "c:one.toml:5\nc:two.toml:4\n", "merge-base": "" if self.history else None}[asked])
+            "grep": "c:one.toml:5\nc:two.toml:4\n", "merge-base": "" if self.history else None, "tag": self.tags if rest == ("--points-at", "ccccccccc") else ""}[asked])
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -279,12 +287,14 @@ class Report(unittest.TestCase):
     def test_only_the_same_row_with_the_same_answer_has_a_best(self):
         self.rows["other"] = {**self.rows["other"], "query": "s/other"}
         self.rows["landing"] = {"case": "c", "crates": ["nrese-store"], "landing": "rebuild", "bound": 0.005, "sizes": [100, 200]}
-        self.calls |= {(side, "landing"): 1000 for side in night.SIDES}
+        self.rows["rules"] = {**self.rows["star"], "rules": "tc"}
+        self.asked["rules"] = self.asked["star"]
+        self.calls |= {(side, name): 1000 for side in night.SIDES for name in ("landing", "rules")}
         self.report()
-        best, every = [self.kept("best")], {"star", "other", "after", "landing"}
+        best, every = [self.kept("best")], {"star", "other", "after", "landing", "rules"}
         digest = {side: {**self.asked["other"][side], "digest": "e"} for side in night.SIDES}
         for what, changed, lost in ((self.texts, {}, set()), (self.texts, {"fast/queries/s/other.rq": "9"}, {"other"}), (self.texts, {"fast/updates/after-load/hundred.ru": "9"}, {"after"}),
-                                    (self.texts, {"count/src/main.rs": "9"}, {"landing"}), (self.asked, {"other": digest}, {"other"}),
+                                    (self.texts, {"count/src/main.rs": "9"}, {"landing"}), (self.texts, {"fast/rules/tc.n3": "9"}, {"rules"}), (self.asked, {"other": digest}, {"other"}),
                                     (self.said_by, {(side, "after", 200): "rows 8" for side in night.SIDES}, {"after"}),
                                     (self.rows, {"other": {**self.rows["other"], "args": ["--reason", "rdfs"]}}, {"other"})):
             with self.subTest(changed), mock.patch.dict(what, changed):
@@ -326,6 +336,21 @@ class Report(unittest.TestCase):
             self.assertFalse(any("above" in row for row in self.report(best=[kept]).values()))
             self.assertIn(why, night.table(self.said))
             self.assertIn("no row has a best to compare with", night.table(self.said))
+
+    def test_a_release_s_own_table_is_a_best_for_every_head(self):
+        # A patch release stands on a branch of its own: what a row cost there may not come back on any other.
+        self.calls["after", "other"], self.history = 900, False
+        with mock.patch.object(self, "pair", "a" * 40 + " " + "c" * 40):
+            self.report()
+            release = self.kept("release")
+        self.calls["after", "other"] = 1000
+        for self.tags in ("", "v0.1.0-pre.1\n", "v0-prototype\n"):
+            with self.subTest(self.tags):
+                self.assertNotIn("above", self.report(best=[release])["other"])
+                self.assertIn("release counted ccccccccc, which isn't in this head's history and has no release's tag here", self.said["best"])
+        self.tags = "kept\nv0.1.0\n"
+        row = self.report(best=[release])["other"]
+        self.assertEqual((row["says"], row["rose"], row["best"], self.said["rows"][0]["row"]), ("no more", True, "ccccccccc", "other"))
 
     def test_json_is_an_option_anywhere_and_a_best_that_is_no_table_stops_the_report(self):
         self.report()
@@ -407,6 +432,21 @@ class Report(unittest.TestCase):
         for change, why in (({"rows": 8}, "not 8"), ({"cache": "all hits"}, "not all hits, 7")):
             self.rows["other"] = {**self.rows["star"], **change}
             self.assertIn(f"answered rows 7, {why}", self.report()["other"]["why"][0])
+
+    def test_a_load_under_rules_counts_only_with_the_facts_they_derive(self):
+        report = {"loaded": 7, "reason": {"inferred": 30}}
+        self.assertEqual((night.answer({"loaded": 7}), night.answer(report)), ("loaded 7", "inferred 30, loaded 7"))
+        self.rows["other"] = {**self.rows["other"], "inferred": 30}
+        # A rule that derives nothing is no gain.
+        for said, says in (("inferred 30, loaded 7", "no more"), ("inferred 0, loaded 7", "no count"), ("inferred 301, loaded 7", "no count"), ("loaded 7", "no count")):
+            with self.subTest(said):
+                self.asked["other"]["after"] = {**self.asked["other"]["before"], "answer": said}
+                self.asked["other"]["before"] = {**self.asked["other"]["before"], "answer": "inferred 30, loaded 7"}
+                self.said_by = {(side, "other", calls): "inferred 30, loaded 7" for side in night.SIDES for calls in (100, 200)}
+                row = self.report()["other"]
+                self.assertEqual(row["says"], says, row)
+                if says == "no count":
+                    self.assertIn(f"after answered {said}, not inferred 30, 7", row["why"])
 
     def test_sides_whose_counted_runs_answer_differently_are_not_comparable(self):
         # A landing row expects no answer of its own, and no row knows the one of its larger size.

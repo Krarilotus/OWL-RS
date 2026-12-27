@@ -38,7 +38,7 @@ SEMANTICS = {"none", "rdfs", "rdfs-full", "rdfs-plus", "owl-horst", "owl2-ql", "
 # rewritten queries, or its own reasoner or service under that name.
 COMPARATOR_SEMANTICS = {"plain", "closure", "rewritten", "rdfs", "rdfs-plus", "owl-horst", "owl2-rl", "owl2-ql",
                         "custom", "el", "dl", "shacl", "text", "geosparql", "federation", "vector"}
-TOOLS = {"perf_lab", "tableau", "classify-el", "classify-horn", "endpoint-classify"}
+TOOLS = {"perf_lab", "tableau", "classify-el", "classify-horn", "endpoint-classify", "endpoint-consistency"}
 OUTCOMES = {"ok", "memory-limit", "gave-up", "timeout", "unsupported", "wrong"}
 
 # A run held at its memory cap until its time limit stopped at that cap: with no swap the kernel can
@@ -97,8 +97,8 @@ KEYS = {
 # `wall`, the harness's time of the whole process (fast.py PROCESS_WALL), in which it still counts.
 TOOL_PHASES = {"classify-el": ("read", "normalise", "prepare", "saturate", "assemble", "write"),
                "classify-horn": ("read", "owl", "write"),
-               # The server's answer to GET /dataset/classification (fast.py endpoint_script).
-               "endpoint-classify": ("request",)}
+               # The server's one timed request (fast.py ENDPOINT_TOOLS).
+               "endpoint-classify": ("request",), "endpoint-consistency": ("request",)}
 WHOLE_RUN = "wall"
 
 

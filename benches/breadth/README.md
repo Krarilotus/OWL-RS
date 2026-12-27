@@ -47,6 +47,34 @@ the backlog.
 Licensed systems run on our machines only; their rows carry
 `publish = permission` and their numbers are never committed ([competitors/README.md](../competitors/README.md)).
 
+## Geographica 2: the form every store is asked in
+
+The real-world data and queries aren't the published files as they stand: those left some stores without an answer.
+
+- **Data:** the archives write each WKT literal with a reference-system prefix as Strabon spells it. RDF4J evaluates no
+  such literal, and the paper loaded every store but Strabon without it. [prepare.sh](geographica2/prepare.sh) removes the
+  prefix from 123,842 literals and changes nothing else.
+- **Queries:** the published lists are one store's dialect of the micro queries (`ext:area`, buffers in degrees), and some of
+  their macro queries use prefixes they don't declare. `queries/real` and `queries/census` hold what the benchmark's own
+  runtime (commit `8bc1fe1`) sends RDF4J, GeoSPARQL's functions with metres, but for the two radii, the area's unit and
+  the two queries left out below. Every store gets the same text. One query keeps Strabon's `strdf:extent`,
+  which GeoSPARQL has no function for.
+
+Against the published lists, query by query (prefixes written out, white space aside):
+
+| Queries | Beside the published ones |
+|---|---|
+| 01 to 03, 07 to 13, 15 to 29 | the same |
+| 04, 05 (`Buffer`) | 4,000 metres for 0.04 degrees. The runtime's own text says 4 metres, a thousand times less; the radius here follows its query 14 |
+| 14 (`Point_Buffer`) | 3,000 metres for 0.03 degrees |
+| 06 (`Area_CLC`) | `geof:area` for `ext:area`, with its unit: GeoSPARQL 1.1 asks for one, the runtime's text gives none. A store without that function gives no value but as many rows, so read this query with captured answers only |
+| `macro_computestatistics` 00 to 02 | another rectangle: 77 by 53 km around Chios for 9 by 5 km in Athens |
+| `macro_rapidmapping` 00 to 05 | another area: the Peloponnese to Attica for most of the mainland; `Get_hotspots` and `Get_coniferous_forests_in_fire` ask for another moment too |
+| `macro_mapsearch` 00, `macro_reversegeocoding` 00 and 01, the two of `census` | another place name, point or address |
+| `macro_mapsearch` 01 and 02 (`Get_Around_POIs`, `Get_Around_Roads`) | **left out:** both lists compare each geometry with the literal `"null"`, which is no geometry, so they time how a store meets an error |
+
+So the macro queries' times aren't comparable with published ones; between stores run here they are.
+
 ## Findings so far
 
 - Vector search, filtered recall (defect, fixed 12 October): `vector-knn-filtered`'s

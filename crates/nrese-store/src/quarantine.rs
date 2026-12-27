@@ -1156,7 +1156,7 @@ pub fn readmit(
     let (revision, later) = match (applied, ticket.write_effect().revision()) {
         (Ok(MutationCommitReport::Applied { revision }), _) => (revision, Ok(())),
         (Ok(other), _) => unreachable!("statements produced {other:?}"),
-        // Admitted, and a later step failed: resolved, and told of both.
+        // Admitted, should a later step ever fail: resolved, and told of both.
         (Err(error), Some(revision)) => (revision, Err(error)),
         (Err(error), None) => {
             if noted.get().is_some() {
