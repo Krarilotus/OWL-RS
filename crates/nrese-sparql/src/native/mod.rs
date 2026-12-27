@@ -1511,12 +1511,8 @@ fn scans_everywhere(pattern: &GraphPattern, graph: &Variable, spatial: bool) -> 
 
 /// True if `expression` holds an `EXISTS` at any depth.
 fn contains_any_exists(expression: &Expression) -> bool {
-    expression.find(&mut is_exists)
-}
-
-fn is_exists(node: nrese_sparql_syntax::visit::Node<'_>) -> bool {
     use nrese_sparql_syntax::visit::Node;
-    matches!(node, Node::Expression(Expression::Exists(_)))
+    expression.find(&mut |node| matches!(node, Node::Expression(Expression::Exists(_))))
 }
 
 fn supported_term(term: &TermPattern) -> bool {
@@ -2660,7 +2656,8 @@ impl<'a> Context<'a> {
     /// passes it through, and an expression over one pattern is evaluated for the rows kept, if
     /// they are few ([`Context::few_of`]); then a UNION is read arm by arm, and stops at the one
     /// that brings enough. Anything else is evaluated whole. A SERVICE with a written IRI is asked
-    /// in an OPTIONAL after no rows too, on its own: its failure fails the query.
+    /// in an OPTIONAL after no rows too, on its own: its failure fails the query. So it is where the
+    /// rows have more values than one request takes: once, without them.
     fn eval_limited(&self, pattern: &GraphPattern, limit: usize) -> NativeResult<Solutions> {
         let is_search = |p: &GraphPattern| matches!(p, GraphPattern::Service { name, .. } if vectors::is_search(name));
         match pattern {
@@ -2684,8 +2681,15 @@ impl<'a> Context<'a> {
                 } = &**right
                 {
                     left.table.slice(0, Some(limit));
-                    let written = matches!(name, NamedNodePattern::NamedNode(_));
-                    if !left.table.is_empty() || !written || is_search(right) {
+                    let written =
+                        matches!(name, NamedNodePattern::NamedNode(_)) && !is_search(right);
+                    let many = |keys: Solutions| {
+                        let many = keys.table.len() > crate::service::BIND_CHUNK;
+                        self.consumed(keys);
+                        many
+                    };
+                    let values = || self.keys(&left, &sets::in_scope(inner));
+                    if !written || !(left.table.is_empty() || values().is_some_and(many)) {
                         let attach = federation::Attach::Optional(expression.as_ref());
                         return self.service_attached(name, inner, *silent, left, attach);
                     }

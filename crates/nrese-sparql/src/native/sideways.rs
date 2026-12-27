@@ -612,7 +612,7 @@ impl Context<'_> {
 
     /// The distinct rows of `solutions` over the variables of `variables` it has; `None`
     /// if there are none, or one is unbound somewhere.
-    fn keys(&self, solutions: &Solutions, variables: &[Variable]) -> Option<Solutions> {
+    pub(super) fn keys(&self, solutions: &Solutions, variables: &[Variable]) -> Option<Solutions> {
         let columns: Vec<(Variable, usize)> = variables
             .iter()
             .filter_map(|v| solutions.column(v).map(|c| (v.clone(), c)))
