@@ -38,7 +38,6 @@ use crate::mutation::{
 use crate::query::GraphResultFormat;
 use crate::statements::{RdfPayload, StatementOp, StatementsRequest};
 
-mod lost;
 mod version;
 
 pub(crate) use version::FileVersion;
@@ -1303,7 +1302,7 @@ struct Collecting {
     sources: HashMap<usize, (File, TextPosition)>,
     /// The bytes of the contexts kept.
     contexts: u64,
-    /// The sum of [`lost::count`].
+    /// The sum of what each skipped statement held ([`nrese_rdf_io::SkippedStatement::lost`]).
     lost: (u64, bool),
     /// The first statements in the files' order, by file and offset.
     examples: Vec<((usize, u64), QuarantinedStatement)>,
@@ -1345,7 +1344,7 @@ impl Collector<'_> {
         } else if n == LOGGED {
             tracing::warn!(file = %source.path.display(), "more statements quarantined; only counted from here");
         }
-        let mut lost = lost::count(source, version, error);
+        let lost = skipped.map_or((1, true), |s| s.lost);
         let line = matches!(source.format, RdfFormat::NTriples | RdfFormat::NQuads);
         // Counted here for a parser that knows no lines.
         let count_lines = !line && !error.knows_lines();
@@ -1361,10 +1360,8 @@ impl Collector<'_> {
             if count_lines {
                 move_to(&mut reader, &mut counted, start.offset).ok()?;
             }
-            // A line is counted by its start, however little is kept of it.
-            let most = if line { lost::MAX_TEXT } else { 0 };
             // With what a character that starts before the cut can have after it.
-            let read = length.min(longest.max(most).saturating_add(3));
+            let read = length.min(longest.saturating_add(3));
             let mut bytes = Vec::new();
             reader.seek(SeekFrom::Start(start.offset)).ok()?;
             (&mut reader).take(read).read_to_end(&mut bytes).ok()?;
@@ -1380,9 +1377,6 @@ impl Collector<'_> {
         let placed = error.knows_lines() || count_lines && bytes.is_some();
         let (mut truncated, mut not_utf8) = (false, false);
         let text = bytes.map(|mut bytes| {
-            if line {
-                lost = lost::of_line(source, &bytes);
-            }
             if length > longest {
                 truncated = true;
                 bytes.truncate(cut(&bytes, longest));

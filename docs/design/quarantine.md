@@ -56,19 +56,20 @@ only what is wrong in it. The count is exact only where that is certain; elsewhe
   `%3C` or, in an IRI, `<`, it is "at least" one: there may be a second one on it, as where files are
   joined without a line end. A line that doesn't start with `<` or `_`, a byte order mark aside,
   counts as none, "at least": `VERSION`, or the rest of a statement with a line break in a string.
-- **RDF/XML, Turtle, TriG:** the skipped text is read once more, as it stands but with its IRIs and
-  language tags unchecked. If it reads to its end, only such a term was wrong and the count is
-  exact. If not, it is what that reading gave, or one; for Turtle and TriG the text is read again
-  with its IRIs percent-encoded, which finds more. A text longer than 64 KiB is counted by its
-  first 64 KiB, "at least". A Turtle or TriG statement that starts with a directive counts as none, "at
+- **RDF/XML, Turtle, TriG:** a term that is refused, an IRI, a language tag or the datatype of a
+  language string without a tag, doesn't stop the reader: it reads the statement or element on,
+  gives nothing more of it, and counts what it would have given. Read to its end, only such terms
+  were wrong and the count is exact, but where a Turtle or TriG IRI holds a character that none can:
+  its `>` may be missing, and a second statement in it. What can't be read ends the count: it is
+  what was read until there, or one, "at least". A Turtle or TriG directive counts as none, "at
   least", since it may have taken a statement with it. RDF/XML's statements before the error were
   loaded and don't count.
 - **JSON-LD:** never exact. A skipped element counts as one.
 
-What can't be read to its end counts as one at least, though it may hold none. So does what can't
-be read again because its file was changed or is gone (section 2). A load that quarantined anything
-reports one statement at least, also where its records count as none. How much of a text is kept
-changes nothing of the count.
+The count is made in the pass that reads the document, never by a second one. What can't be read to
+its end counts as one at least, though it may hold none. A load that quarantined anything reports
+one statement at least, also where its records count as none. How much of a text is kept, or whether
+the file is still there for it (section 2), changes nothing of the count.
 
 ## 2. What is kept
 
