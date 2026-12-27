@@ -1,11 +1,15 @@
-"""Conformance kits prepare and require pinned data and retain suite counts.
+"""Conformance kits prepare and require pinned data and retain suite counts; no refused system can start;
+`suite.py data` lists the catalogue.
 
     python -m unittest discover benches/suite/tests
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,9 +19,9 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "benches/suite"))
 
 
-from suitekit import driver, workloads  # noqa: E402
+from suitekit import adapters, datasets, driver, workloads  # noqa: E402
 
-READS = ("benches/suite/suitekit/*",)
+READS = ("benches/suite/suitekit/*", "benches/suite/systems.toml")
 
 
 class W3CRequired(unittest.TestCase):
@@ -70,6 +74,31 @@ class W3CRequired(unittest.TestCase):
                 "W3C OWL 2 RL test cases (RDF-based semantics): 86 passed, 0 failed (0 expected), 3 skipped",
                 "GeoSPARQL compliance benchmark: 194 of 212 queries match the reference, 18 don't (18 disputed)",
                 "skipped: W3C rdf-tests not found (run scripts/fetch-w3c-tests.sh)"])
+
+
+class Commands(unittest.TestCase):
+    def test_no_system_marked_refused_has_an_adapter(self):
+        """systems.toml `refused`: a vendor that refused us an evaluation is never measured, so nothing here can
+        start its system, name its image or count a cell as able to run."""
+        systems = tomllib.loads((ROOT / "benches/suite/systems.toml").read_text(encoding="utf-8"))
+        refused = [key for key, system in systems.items() if system.get("refused")]
+        self.assertTrue(refused)
+        self.assertEqual([key for key in refused if key in adapters.ADAPTERS], [])
+
+    def test_data_lists_each_catalogued_file_with_its_state(self):
+        """`suite.py data` without a word lists the catalogue against the files that are there."""
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            (Path(tmp) / "benches").mkdir()
+            data.mkdir()
+            (data / "here.nt").write_bytes(b"12345")
+            (Path(tmp) / "benches/datasets.toml").write_text(
+                'budget_gb = 1\n[[dataset]]\nfile = "here.nt"\nbytes = 5\n[[dataset]]\nfile = "gone.nt"\nbytes = 5\n',
+                encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(datasets.main(["--data", str(data)], {}, Path(tmp)), 0)
+        states = {line.split()[0]: line.split()[2] for line in out.getvalue().splitlines() if ".nt" in line}
+        self.assertEqual(states, {"here.nt": "frozen", "gone.nt": "missing"})
 
 
 if __name__ == "__main__":
