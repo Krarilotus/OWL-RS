@@ -212,10 +212,7 @@ impl ReadOnce {
         let failed = self.failed.load(Ordering::Acquire);
         #[cfg(test)]
         self.joined.fetch_add(1, Ordering::AcqRel);
-        let mut latest = self
-            .reading
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut latest = crate::lock(&self.reading);
         let known = self.known.load(Ordering::Acquire);
         if known != 0 {
             return Ok(known);

@@ -8,7 +8,7 @@
 //! without (serve-memory measurements, 11 Nov 2026). `Bulk` takes both: on while a bulk
 //! load or a materialisation runs, off while serving.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 
 /// How transparent huge pages back the process's memory (Linux; elsewhere there are none
 /// to switch, and every mode does nothing).
@@ -41,7 +41,7 @@ static STATE: Mutex<State> = Mutex::new(State {
 /// The state, also after a panic under its lock: its two values hold no invariant between
 /// them that a panic could break halfway, and the switch is set again at the next change.
 fn state() -> MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(PoisonError::into_inner)
+    crate::lock(&STATE)
 }
 
 /// Sets the process's mode, at a store's opening. `On`, the default, changes nothing, the
