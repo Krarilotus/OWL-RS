@@ -63,7 +63,7 @@ DL_MEMORY_GB = 10
 
 SUITE_SYSTEMS = {"qlever", "oxigraph", "virtuoso", "jena", "rdf4j", "nemo", "owlrl", "graphdb", "anzograph"}
 DL_SYSTEMS = {"hermit", "openllet", "konclude", "elk"}
-NO_ADAPTER = "compete has no adapter for it, and a system without one can't be compared"
+NOT_STARTED = "compete can't start it, so it isn't compared"
 CONSISTENCY_TOOLS = ("tableau", "endpoint-consistency")  # the DL tools that ask whether an ontology is consistent; the others classify
 LICENSED = {name for name, system in tomllib.loads((fast.ROOT / "benches/suite/systems.toml").read_text(encoding="utf-8")).items()
             if system.get("publish") == "permission"}
@@ -110,7 +110,7 @@ def runner(case: dict, system: str, semantics: str, licensed: bool = False) -> t
     if why := (case.get("not_run") or {}).get(f"{system}:{semantics}"):
         return None, why  # the case says why the pair gives no fair measurement yet
     if system not in SUITE_SYSTEMS | DL_SYSTEMS:
-        return None, NO_ADAPTER
+        return None, NOT_STARTED
     if system in LICENSED and not licensed:
         return None, "licensed; fast.py compete --licensed"
     if system in DL_SYSTEMS and semantics in ("dl", "el"):
@@ -183,10 +183,10 @@ def printed_dir(case: dict, form: str, verdicts: dict) -> Path | None:
 
 
 def asked(systems: str | None) -> set[str] | None:
-    """The comparators `--systems` names, whole or by their system (None: every one); it ends at one without an adapter."""
+    """The comparators `--systems` names, whole or by their system (None: every one); it ends at one compete can't start."""
     names = set(systems.split(",")) if systems else None
     if missing := sorted({name.partition(":")[0] for name in names or ()} - SUITE_SYSTEMS - DL_SYSTEMS):
-        sys.exit(f"{', '.join(missing)}: {NO_ADAPTER}")
+        sys.exit("\n".join(f"{name}: {NOT_STARTED}" for name in missing))
     return names
 
 

@@ -161,12 +161,12 @@ class CompeteJobs(unittest.TestCase):
         self.assertGreater(len(licensed), 3)
         for name in licensed:
             jobs, (entry,) = made({**CASE, "systems": [f"{name}:plain"]})
-            why = "licensed; fast.py compete --licensed" if name in compete_fleet.compete.SUITE_SYSTEMS else compete_fleet.compete.NO_ADAPTER
+            why = "licensed; fast.py compete --licensed" if name in compete_fleet.compete.SUITE_SYSTEMS else compete_fleet.compete.NOT_STARTED
             self.assertEqual((jobs, entry), ([], f"mixed {name}:plain ({why})"))
 
-    def test_a_system_without_an_adapter_is_never_compared_and_the_reason_says_so(self):
+    def test_a_system_compete_cannot_start_is_never_compared_and_the_reason_says_so(self):
         # The stores run through the suite's adapters. A system may stand in the registry for its published figures alone:
-        # no licence makes it comparable, so the reason names the adapter, not the licence.
+        # no licence makes it comparable, so the reason isn't the licence.
         import tomllib
         compete = compete_fleet.compete
         self.assertEqual(compete.SUITE_SYSTEMS - set(adapters.ADAPTERS), set())
@@ -178,13 +178,13 @@ class CompeteJobs(unittest.TestCase):
                 with self.subTest(system=name, licensed=licensed):
                     of, why = compete.runner(CASE, name, "plain", licensed)
                     self.assertIsNone(of)
-                    self.assertIn("a system without one can't be compared", why)
+                    self.assertEqual(why, "compete can't start it, so it isn't compared")
 
-    def test_asking_for_a_system_without_an_adapter_ends_with_that_sentence(self):
+    def test_asking_for_a_system_compete_cannot_start_ends_with_that_sentence(self):
         # Asked for by name it would else be left out without a word: no case declares it.
         asked = compete_fleet.compete.asked
         for systems in ("nosuch", "jena,nosuch:plain"):
-            with self.subTest(systems=systems), self.assertRaisesRegex(SystemExit, "^nosuch: .*a system without one can't be compared$"):
+            with self.subTest(systems=systems), self.assertRaisesRegex(SystemExit, "^nosuch: compete can't start it, so it isn't compared$"):
                 asked(systems)
         self.assertEqual(asked("jena,hermit:dl"), {"jena", "hermit:dl"})
         self.assertIsNone(asked(None))
