@@ -28,9 +28,37 @@ impl Open {
         Self { store, session }
     }
 
+    /// The same with the consistency of a commit checked as `consistency` says; `None` where the
+    /// commit is refused.
+    fn checked(consistency: crate::DlConsistency, data: &str) -> Option<Self> {
+        let store = Arc::new(
+            StoreService::new(crate::StoreConfig {
+                dl: crate::DlConfig {
+                    consistency,
+                    ..crate::DlConfig::default()
+                },
+                ..crate::StoreConfig::in_memory()
+            })
+            .unwrap(),
+        );
+        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Dl));
+        let pipeline = crate::MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
+        let insert = format!("{MARK_PREFIXES}INSERT DATA {{ {OFF_ROUTE}{data} }}");
+        let command = crate::MutationCommand::Update(SparqlUpdateRequest::new(insert));
+        let requester = crate::Requester::all();
+        let ticket = crate::MutationTicket::new();
+        pipeline.apply(command, &requester, &ticket).ok()?;
+        let session = store.sessions().begin(None).unwrap();
+        Some(Self { store, session })
+    }
+
     /// Adds the insertion of `data` to the transaction.
     fn insert(&self, data: &str) {
-        let update = format!("{MARK_PREFIXES}INSERT DATA {{ {data} }}");
+        self.update(&format!("INSERT DATA {{ {data} }}"));
+    }
+
+    fn update(&self, text: &str) {
+        let update = format!("{MARK_PREFIXES}{text}");
         let ops = vec![StatementOp::Update(SparqlUpdateRequest::new(update))];
         assert!(self.store.sessions().add(&self.session, None, ops).unwrap());
     }
@@ -179,6 +207,102 @@ fn an_operation_added_after_a_read_is_seen_by_the_next() {
         [false, true, false],
         "before {before:?}\nafter {after:?}\nundone {undone:?}"
     );
+}
+
+/// Spec (a query that names an individual the data doesn't is told where the ontology has a key;
+/// *Mapping to RDF*: a restriction on itself needs an object property, and the reader types a
+/// property without a logical declaration by its uses, an annotation property too): the class
+/// that has the key is a restriction on `:p`'s self, which is one only once `:p` has a name as a
+/// value. Inserting the first such value gives the ontology its key, and deleting the last takes
+/// it, and the read inside the transaction is told so. Where the commit's consistency check
+/// refuses the base, that is said.
+#[test]
+fn a_key_an_annotations_value_gives_or_takes_is_told_inside_the_transaction() {
+    let base = ":p a owl:AnnotationProperty . :x :p \"v\" . [] a owl:Restriction ; \
+                owl:onProperty :p ; owl:hasSelf true ; owl:hasKey ( :id ) . ";
+    let linked = format!("{base}:y :p :z . ");
+    let cases = [
+        (
+            "the first name as a value",
+            base,
+            "INSERT DATA { :y :p :z }",
+            true,
+        ),
+        (
+            "the last deleted",
+            linked.as_str(),
+            "DELETE DATA { :y :p :z }",
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for consistency in [crate::DlConsistency::Off, crate::DlConsistency::Inline] {
+        for (case, data, update, due) in cases {
+            let Some(open) = Open::checked(consistency, data) else {
+                eprintln!("REFUSED: {case}, consistency {consistency:?}: the base isn't committed");
+                assert_ne!(consistency, crate::DlConsistency::Off, "{case}: the base");
+                continue;
+            };
+            eprintln!("COMMITTED: {case}, consistency {consistency:?}");
+            open.update(update);
+            let (told, _) = open.read(UNNAMED);
+            if told.iter().any(|reason| reason.contains(KEYS)) != due {
+                wrong.push(format!(
+                    "{case}, consistency {consistency:?}: a key is due: {due}; told {told:#?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec (a reader of some graphs is told no status under `owl2-dl`, and nothing of a graph it
+/// can't read, by the work of its read either): inside a transaction such a reader's read reads
+/// no ontology, whether or not a hidden graph uses the property it writes, with another kind of
+/// value. The control: a reader of every graph, told the status, has it read where the kinds
+/// differ.
+#[test]
+fn a_limited_readers_pending_read_does_no_work_that_tells_of_a_hidden_graph() {
+    let everyone = crate::ReadScope::All;
+    let mine = crate::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
+        patterns: nrese_sparql::GraphPatterns {
+            graphs: vec!["urn:test:mine".to_owned()],
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
+        inferred: true,
+        inferred_by_support: true,
+        ..nrese_sparql::GraphAccess::default()
+    }));
+    let read = |hidden: &str, scope: &crate::ReadScope| {
+        let open = Open::on(&format!("GRAPH :theirs {{ {hidden} }} "));
+        open.insert(":x :salary \"v\" .");
+        let text = format!("{MARK_PREFIXES}{NAMED}");
+        let request = crate::SparqlQueryRequest::new(text, scope.clone());
+        let prepared = open.store.prepare_query(&request).unwrap();
+        let pending = StatementsRequest {
+            ops: open.store.sessions().pending(&open.session, None).unwrap(),
+            session: Some(open.session.clone()),
+        };
+        ONTOLOGY_READS.set(0);
+        let (mut told, cancel) = (None, CancellationToken::new());
+        let report = |status: Option<crate::Claim>, _| {
+            told = status.map(|status| status.header());
+            None
+        };
+        (open.store)
+            .run_query_pending_reporting(&pending, &prepared, &cancel, Vec::new(), report)
+            .unwrap();
+        (told, ONTOLOGY_READS.get())
+    };
+    let (unused, used) = (":y :age 3 .", ":y :salary :z .");
+    let [without, with] = [unused, used].map(|hidden| read(hidden, &mine));
+    assert_eq!(without, with, "without a hidden use, and with one");
+    assert_eq!(
+        with.1, 0,
+        "whole ontologies read for a reader told no status"
+    );
+    assert_eq!(read(used, &everyone).1, 1, "setup: the kinds differ");
 }
 
 /// Spec (the same: nothing unknown is kept): a read whose ontology didn't fit the bounds'

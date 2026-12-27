@@ -5,6 +5,7 @@
 use super::cancellation_tests::Draw;
 use super::*;
 use crate::dl::bounds::keeps_record;
+use nrese_owl::{DataRange, RangeId};
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, Quad, Term, Triple};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
@@ -15,7 +16,7 @@ const PREFIXES: &str = "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002
 
 /// What a store may say beside its data, each drawn for one store in five: all that makes the
 /// kind of a name, or of a statement, hang on something else.
-const SCHEMA: [&str; 23] = [
+const SCHEMA: [&str; 25] = [
     ":h a owl:Ontology .",
     ":h a owl:Ontology ; :q \"v\" .",
     ":h a owl:Ontology ; :u \"v\" ; rdfs:label \"h\" .",
@@ -37,6 +38,9 @@ const SCHEMA: [&str; 23] = [
      owl:annotatedTarget :b ; :u \"why\" ] .",
     "[ a owl:NegativePropertyAssertion ; owl:sourceIndividual :a ; owl:assertionProperty :u ; \
      owl:targetValue \"v\" ] .",
+    "[ a owl:Restriction ; owl:onProperty :n ; owl:hasSelf true ; owl:hasKey ( :q ) ] .",
+    ":n rdfs:label \"n\" . :B owl:equivalentClass [ a owl:Restriction ; owl:onProperty :n ; \
+     owl:hasValue :b ] .",
     ":S sh:path :q .",
     ":a :s <<( :a :u :b )>> .",
     "_:x :q :b ; a :C .",
@@ -53,33 +57,105 @@ struct Reading {
     clean: bool,
 }
 
-/// An axiom by its kind and the terms it names, without an expression's id.
+/// A class expression by what it says: its operands in the order of their texts, as their ids,
+/// and with them their order, follow the order the expressions came in.
+fn class_text(ontology: &Ontology, id: ExprId) -> String {
+    let class = |id: &ExprId| class_text(ontology, *id);
+    let range = |id: &RangeId| range_text(ontology, *id);
+    match ontology.class(id) {
+        ClassExpr::And(xs) => format!("And{:?}", sorted(xs.iter().map(class))),
+        ClassExpr::Or(xs) => format!("Or{:?}", sorted(xs.iter().map(class))),
+        ClassExpr::Not(x) => format!("Not({})", class(x)),
+        ClassExpr::Some(p, x) => format!("Some({p:?} {})", class(x)),
+        ClassExpr::All(p, x) => format!("All({p:?} {})", class(x)),
+        ClassExpr::Min(n, p, x) => format!("Min({n:?} {p:?} {})", class(x)),
+        ClassExpr::Max(n, p, x) => format!("Max({n:?} {p:?} {})", class(x)),
+        ClassExpr::Exact(n, p, x) => format!("Exact({n:?} {p:?} {})", class(x)),
+        ClassExpr::DataSome(p, r) => format!("DataSome({p} {})", range(r)),
+        ClassExpr::DataAll(p, r) => format!("DataAll({p} {})", range(r)),
+        ClassExpr::DataMin(n, p, r) => format!("DataMin({n:?} {p} {})", range(r)),
+        ClassExpr::DataMax(n, p, r) => format!("DataMax({n:?} {p} {})", range(r)),
+        ClassExpr::DataExact(n, p, r) => format!("DataExact({n:?} {p} {})", range(r)),
+        // Of terms alone.
+        ClassExpr::Class(_)
+        | ClassExpr::Thing
+        | ClassExpr::Nothing
+        | ClassExpr::OneOf(_)
+        | ClassExpr::HasValue(..)
+        | ClassExpr::HasSelf(_)
+        | ClassExpr::DataHasValue(..) => format!("{:?}", ontology.class(id)),
+    }
+}
+
+/// [`class_text`] of a data range.
+fn range_text(ontology: &Ontology, id: RangeId) -> String {
+    let range = |id: &RangeId| range_text(ontology, *id);
+    match ontology.range(id) {
+        DataRange::And(rs) => format!("And{:?}", sorted(rs.iter().map(range))),
+        DataRange::Or(rs) => format!("Or{:?}", sorted(rs.iter().map(range))),
+        DataRange::Not(r) => format!("Not({})", range(r)),
+        DataRange::Literal
+        | DataRange::Datatype(_)
+        | DataRange::OneOf(_)
+        | DataRange::Restriction(..) => format!("{:?}", ontology.range(id)),
+    }
+}
+
+fn sorted(texts: impl Iterator<Item = String>) -> Vec<String> {
+    let mut texts: Vec<String> = texts.collect();
+    texts.sort();
+    texts
+}
+
+/// An axiom in full, its expressions and ranges by what they say.
 fn said(ontology: &Ontology, axiom: &Axiom) -> String {
     let kind = std::mem::discriminant(axiom);
+    let class = |id: &ExprId| class_text(ontology, *id);
+    let range = |id: &RangeId| range_text(ontology, *id);
     match axiom {
-        Axiom::ClassAssertion(class, s) => match ontology.class(*class) {
-            ClassExpr::Class(c) => format!("{kind:?} {c} {s}"),
-            _ => format!("{kind:?} {s}"),
-        },
-        Axiom::SubClassOf(..)
-        | Axiom::EquivalentClasses(_)
-        | Axiom::DisjointClasses(_)
-        | Axiom::DisjointUnion(..) => format!("{kind:?}"),
-        Axiom::ObjectPropertyDomain(p, _) | Axiom::ObjectPropertyRange(p, _) => {
-            format!("{kind:?} {p:?}")
+        Axiom::SubClassOf(a, b) => format!("{kind:?} {} {}", class(a), class(b)),
+        Axiom::EquivalentClasses(xs) | Axiom::DisjointClasses(xs) => {
+            format!("{kind:?} {:?}", sorted(xs.iter().map(class)))
         }
-        Axiom::DataPropertyDomain(p, _)
-        | Axiom::DataPropertyRange(p, _)
-        | Axiom::DatatypeDefinition(p, _) => format!("{kind:?} {p}"),
-        Axiom::HasKey(_, objects, data) => format!("{kind:?} {objects:?} {data:?}"),
-        other => format!("{other:?}"),
+        Axiom::DisjointUnion(c, xs) => {
+            format!("{kind:?} {} {:?}", class(c), sorted(xs.iter().map(class)))
+        }
+        Axiom::ObjectPropertyDomain(p, x) | Axiom::ObjectPropertyRange(p, x) => {
+            format!("{kind:?} {p:?} {}", class(x))
+        }
+        Axiom::DataPropertyDomain(p, x) => format!("{kind:?} {p} {}", class(x)),
+        Axiom::DataPropertyRange(p, r) | Axiom::DatatypeDefinition(p, r) => {
+            format!("{kind:?} {p} {}", range(r))
+        }
+        Axiom::HasKey(x, objects, data) => {
+            format!("{kind:?} {} {objects:?} {data:?}", class(x))
+        }
+        Axiom::ClassAssertion(x, s) => format!("{kind:?} {} {s}", class(x)),
+        Axiom::Declaration(..)
+        | Axiom::SubObjectPropertyOf(..)
+        | Axiom::EquivalentObjectProperties(_)
+        | Axiom::DisjointObjectProperties(_)
+        | Axiom::InverseObjectProperties(..)
+        | Axiom::ObjectCharacteristic(..)
+        | Axiom::SubDataPropertyOf(..)
+        | Axiom::EquivalentDataProperties(_)
+        | Axiom::DisjointDataProperties(_)
+        | Axiom::FunctionalDataProperty(_)
+        | Axiom::ObjectPropertyAssertion(..)
+        | Axiom::NegativeObjectPropertyAssertion(..)
+        | Axiom::DataPropertyAssertion(..)
+        | Axiom::NegativeDataPropertyAssertion(..)
+        | Axiom::SameIndividual(_)
+        | Axiom::DifferentIndividuals(_) => format!("{axiom:?}"),
     }
 }
 
 /// The reader's findings. One names an axiom by its position, which any assertion before it
 /// moves: it is told by the axiom there. That a property needs a declaration isn't one.
 fn findings(ontology: &Ontology) -> Vec<String> {
-    use nrese_owl::Diagnostic::{AnonymousIndividual, GlobalRestriction, UndeclaredProperty};
+    use nrese_owl::Diagnostic::{
+        AnonymousIndividual, GlobalRestriction, NonSimpleProperty, UndeclaredProperty,
+    };
     let at = |axiom: usize| (ontology.axioms.get(axiom)).map(|axiom| said(ontology, axiom));
     let told = ontology.diagnostics.iter().filter_map(|d| {
         Some(match d {
@@ -88,6 +164,11 @@ fn findings(ontology: &Ontology) -> Vec<String> {
                 let axioms = axioms.map(|axiom| axiom.map(at));
                 format!("AnonymousIndividual {node} {what} {axioms:?}")
             }
+            NonSimpleProperty {
+                property,
+                axiom,
+                what,
+            } => format!("NonSimpleProperty {property} {what} {:?}", at(*axiom)),
             GlobalRestriction { term, axiom, what } => {
                 format!("GlobalRestriction {term} {what} {:?}", at(*axiom))
             }
@@ -293,8 +374,8 @@ fn well_formed(q: &Quad, literals: &[&str], nodes: &[&str]) -> bool {
 /// ontology headers, undeclared properties under characteristics, domains and keys, names of two
 /// kinds, reifiers, triple terms and SHACL content, with a bare second kind counted and fatal,
 /// the deletion of every statement by itself, random insertions by themselves and random
-/// transactions of several: where `bounds::keeps_record` takes a change over a base with nothing
-/// left out, the reader reads every changed statement as an assertion or an annotation, all else
+/// transactions of several: where `bounds::keeps_record` takes a change, over a base with nothing
+/// left out or with a part of it, the reader reads every changed statement as an assertion or an annotation, all else
 /// it says of the pending state is what it says of the base, whether the ontology has keys too,
 /// and the status is what a full read tells. `NRESE_FUZZ_SEED` (default 0) varies the stores;
 /// each run prints how many it judged, how many of them hold each statement of [`SCHEMA`], and
@@ -306,9 +387,9 @@ fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(0);
     let mut r = Draw(fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x706c_6169);
-    let (mut wrong, mut drawn, mut judged) = (Vec::new(), 0, 0);
+    let (mut wrong, mut drawn, mut judged, mut partly) = (Vec::new(), 0, 0, 0);
     let (mut counts, mut holding) = (Counts::default(), [0usize; SCHEMA.len()]);
-    // A store the reader leaves a part of out has no clean record to take: another is drawn.
+    // Sixty with a clean record to take; those with a part left out, met on the way, too.
     while judged < STORES && drawn < 10 * STORES {
         drawn += 1;
         let two_kinds_bare = match judged % 2 {
@@ -361,10 +442,10 @@ fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
         }
         let base = store.engine().snapshot();
         let before = reading(&store, &base).unwrap();
-        if !before.clean {
-            continue;
+        match before.clean {
+            true => judged += 1,
+            false => partly += 1,
         }
-        judged += 1;
         for (times, held) in holding.iter_mut().zip(held) {
             *times += usize::from(held);
         }
@@ -391,7 +472,7 @@ fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
         }
     }
     eprintln!(
-        "NRESE_FUZZ_SEED={fuzz}: judged {judged} of {drawn} stores; [taken, refused and altering, \
+        "NRESE_FUZZ_SEED={fuzz}: judged {judged} of {drawn} stores, and {partly} with a part left out; [taken, refused and altering, \
          refused and not] by deletion, insertion, several: {counts:?}; holding each statement of \
          the schema: {holding:?}"
     );
@@ -421,7 +502,9 @@ fn none_wrong(wrong: &[String]) {
 /// Spec (the judge of the comparisons here): a finding that names the same axiom at another
 /// position is the same, and one that names another axiom is another. `:x`, a blank node with
 /// two named neighbours, is found with the two assertions that link it; an assertion before
-/// them moves both; and the same finding with `:c :p :d` for one of them is told apart.
+/// them moves both; and the same finding with `:c :p :d` for one of them is told apart. `:D`,
+/// a datatype defined twice, is found with its second definition; the finding on its first,
+/// an axiom of the same kind about the same name, is told apart too.
 #[test]
 fn a_finding_is_told_by_the_axiom_it_names_not_by_its_position() {
     use nrese_owl::Diagnostic::AnonymousIndividual;
@@ -472,6 +555,41 @@ fn a_finding_is_told_by_the_axiom_it_names_not_by_its_position() {
         findings(&wrong),
         "a finding on another axiom passed for the same"
     );
+
+    let store = StoreService::new(crate::StoreConfig {
+        dl: crate::DlConfig {
+            consistency: crate::DlConsistency::Off,
+            ..crate::DlConfig::default()
+        },
+        ..crate::StoreConfig::in_memory()
+    });
+    let store = Arc::new(store.unwrap());
+    let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Dl));
+    let pipeline = crate::MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
+    let data = ":D a rdfs:Datatype . :D owl:equivalentClass :R , :S .";
+    super::cancellation_tests::commit(&pipeline, &format!("INSERT DATA {{ {data} }}"));
+    let twice = read_ontology(&store, &store.engine().snapshot(), &|| false).unwrap();
+    let definitions: Vec<usize> = (twice.value().axioms.iter().enumerate())
+        .filter(|(_, axiom)| matches!(axiom, Axiom::DatatypeDefinition(..)))
+        .map(|(position, _)| position)
+        .collect();
+    let mut wrong = Ontology::clone(twice.value());
+    let mut moved = 0;
+    for finding in &mut wrong.diagnostics {
+        if let nrese_owl::Diagnostic::GlobalRestriction { axiom, what, .. } = finding
+            && what.contains("multiple definitions")
+        {
+            assert_eq!(definitions[1..], [*axiom], "setup: on the second of two");
+            *axiom = definitions[0];
+            moved += 1;
+        }
+    }
+    assert_eq!(moved, 1, "setup: one finding");
+    assert_ne!(
+        findings(twice.value()),
+        findings(&wrong),
+        "a finding on the other definition passed for the same"
+    );
 }
 
 #[path = "../../tests/w3c_owl2_suite/mod.rs"]
@@ -483,8 +601,8 @@ mod suite;
 /// insertions of a statement's property and value about another's subject, change nothing else
 /// the reader says where they are taken. `NRESE_PLAIN_CORPUS` names the W3C's OWL 2 test cases
 /// (`all.rdf`, scripts/fetch-w3c-tests.sh) or one N-Triples file. A line for each ontology says
-/// what was judged; one the reader leaves a part of out has no clean record to take, and one too
-/// large for the store's memory isn't read: each is said and passed by. A statement a load sets
+/// what was judged, and whether the reader leaves a part of it out; one too large for the
+/// store's memory isn't read, which is said. A statement a load sets
 /// aside (`InvalidStatements::Quarantine`) is skipped, and said.
 #[test]
 #[ignore = "reads ontologies kept outside the repository: NRESE_PLAIN_CORPUS"]
@@ -547,10 +665,11 @@ fn a_plain_change_of_a_kept_ontology_leaves_the_rest_as_it_was_read() {
             eprintln!("KEPT {name}: not read, {} statements", triples.len());
             continue;
         };
-        if !before.clean {
-            eprintln!("KEPT {name}: a part left out, {} statements", triples.len());
-            continue;
-        }
+        let partly = if before.clean {
+            ""
+        } else {
+            " (a part left out)"
+        };
         judged += 1;
         let stated = statements(&base);
         let judge = Judge {
@@ -602,7 +721,7 @@ fn a_plain_change_of_a_kept_ontology_leaves_the_rest_as_it_was_read() {
         }
         eprintln!(
             "KEPT {name}: judged, {} statements, {asked} asked, {taken} taken, {declined} \
-             assertions or annotations declined, changes {counts:?}",
+             assertions or annotations declined, changes {counts:?}{partly}",
             stated.len()
         );
     }

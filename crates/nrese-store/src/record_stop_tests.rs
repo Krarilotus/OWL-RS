@@ -70,10 +70,26 @@ fn a_read_stopped_in_its_record_check_keeps_nothing_for_its_session() {
 }
 
 /// Spec: whether pending changes keep their base's record matters to a status under `owl2-dl`
-/// alone, so a read inside a transaction asks it there and under no other mode.
+/// alone, so a read inside a transaction asks it there and under no other mode; and not for a
+/// reader of some graphs, who is told no such status and would learn from the time it takes
+/// what a graph it can't read says.
 #[test]
 fn only_a_read_under_owl2_dl_asks_whether_its_changes_keep_the_record() {
-    let asked = [ReasoningMode::Owl2Dl, ReasoningMode::Owl2Rl].map(|mode| {
+    let some = ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
+        patterns: nrese_sparql::GraphPatterns {
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
+        inferred: true,
+        inferred_by_support: true,
+        ..nrese_sparql::GraphAccess::default()
+    }));
+    let reads = [
+        (ReasoningMode::Owl2Dl, ReadScope::All),
+        (ReasoningMode::Owl2Rl, ReadScope::All),
+        (ReasoningMode::Owl2Dl, some),
+    ];
+    let asked = reads.map(|(mode, scope)| {
         let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
         let reasoner = ReasonerService::new(ReasonerConfig::for_mode(mode));
         let pipeline = MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
@@ -90,7 +106,8 @@ fn only_a_read_under_owl2_dl_asks_whether_its_changes_keep_the_record() {
         seam::set(&store.dl().bounds, Point::Record, move || {
             seen.store(true, std::sync::atomic::Ordering::SeqCst)
         });
-        let request = crate::SparqlQueryRequest::all(format!("{PREFIXES}ASK {{ :fido a :Pet }}"));
+        let text = format!("{PREFIXES}ASK {{ :fido a :Pet }}");
+        let request = crate::SparqlQueryRequest::new(text, scope);
         let prepared = store.prepare_query(&request).unwrap();
         let ops = vec![StatementOp::Update(update(
             "INSERT DATA { :fido a :Pet . }",
@@ -109,5 +126,9 @@ fn only_a_read_under_owl2_dl_asks_whether_its_changes_keep_the_record() {
         seam::set(&store.dl().bounds, Point::Record, || {});
         asked.load(std::sync::atomic::Ordering::SeqCst)
     });
-    assert_eq!(asked, [true, false], "under owl2-dl, under owl2-rl");
+    assert_eq!(
+        asked,
+        [true, false, false],
+        "under owl2-dl, under owl2-rl, under owl2-dl for a reader of some graphs"
+    );
 }
