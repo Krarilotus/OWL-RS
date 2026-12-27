@@ -6,7 +6,8 @@
 CASES/manifest.tsv is run in one JVM per batch (start-up paid once), results appended to
 CASES/results.tsv, taxonomies under CASES/tax. Resumable: tasks with a result are
 skipped. A reasoner that stops answering (HermiT ignores interrupts in some loops) is
-caught by a watchdog: no new result for the timeout plus a grace period stops the
+caught by a watchdog: no new result for twice the timeout (a process's own, and our work
+beside it: Runner.java) plus a grace period stops the
 container, the stalled task is recorded as `timeout`, and the batch resumes after it.
 The container is always removed.
 """
@@ -85,7 +86,7 @@ def run(cases, timeout, cpus, memory, name=None):
                                    capture_output=True, text=True).stdout.strip()
             if state != "true":
                 break
-            if time.monotonic() - last > timeout + GRACE:
+            if time.monotonic() - last > 2 * timeout + GRACE:
                 stalled = True
                 subprocess.run(["docker", "stop", "-t", "2", name], capture_output=True)
                 break

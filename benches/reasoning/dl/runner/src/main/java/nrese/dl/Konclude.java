@@ -1,7 +1,5 @@
 package nrese.dl;
 
-import java.io.FileOutputStream;
-import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -13,7 +11,6 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 
-import org.semanticweb.owlapi.formats.FunctionalSyntaxDocumentFormat;
 import org.semanticweb.owlapi.model.AxiomType;
 import org.semanticweb.owlapi.model.OWLAxiom;
 import org.semanticweb.owlapi.model.OWLClass;
@@ -42,20 +39,19 @@ final class Konclude {
     /** A Konclude process's outcome: an answer (status, detail), or its output file. */
     private record Outcome(String[] answer, Path output) {}
 
-    static String[] run(String id, String task, OWLOntology o, Path dir, long timeout) throws Exception {
+    static String[] run(String id, String task, OWLOntology o, Path dir, long timeout, Runner.Clock clock)
+            throws Exception {
         if (!task.equals("consistency") && !task.equals("classify") && !task.equals("realise")) {
             return new String[] {"unsupported", "Konclude's command line has no " + task};
         }
         Path work = Files.createTempDirectory("konclude");
         try {
             Path input = work.resolve("input.ofn");
-            try (OutputStream out = new FileOutputStream(input.toFile())) {
-                o.getOWLOntologyManager().saveOntology(o, new FunctionalSyntaxDocumentFormat(), out);
-            }
+            Runner.convert(o, input, clock);
             if (task.equals("consistency")) {
-                return process(work, "consistency", input, timeout).answer();
+                return process(work, "consistency", input, timeout, clock).answer();
             }
-            Outcome classified = process(work, "classification", input, timeout);
+            Outcome classified = process(work, "classification", input, timeout, clock);
             if (classified.answer() != null) {
                 return classified.answer();
             }
@@ -65,7 +61,7 @@ final class Konclude {
                 if (task.equals("classify")) {
                     return Runner.written(dir, id, "konclude", Runner.taxonomy(hierarchy, structural));
                 }
-                Outcome realised = process(work, "realization", input, timeout);
+                Outcome realised = process(work, "realization", input, timeout, clock);
                 if (realised.answer() != null) {
                     return realised.answer();
                 }
@@ -82,7 +78,8 @@ final class Konclude {
     }
 
     /** One Konclude command; an answer when it ends without an output to read. */
-    private static Outcome process(Path work, String command, Path input, long timeout) throws Exception {
+    private static Outcome process(Path work, String command, Path input, long timeout, Runner.Clock clock)
+            throws Exception {
         Path output = work.resolve(command + ".ofn");
         Path logFile = work.resolve(command + ".log");
         // As many workers as the container has CPUs, as every system of a comparison gets them. The JVM
@@ -91,8 +88,11 @@ final class Konclude {
         List<String> line = command.equals("consistency")
             ? List.of(BINARY, "consistency", "-w", workers, "-i", input.toString())
             : List.of(BINARY, command, "-w", workers, "-i", input.toString(), "-o", output.toString());
+        clock.go();
         Process p = new ProcessBuilder(line).redirectErrorStream(true).redirectOutput(logFile.toFile()).start();
-        if (!p.waitFor(timeout, TimeUnit.SECONDS)) {
+        boolean ended = p.waitFor(timeout, TimeUnit.SECONDS);
+        clock.stop();
+        if (!ended) {
             p.destroyForcibly().waitFor();
             return new Outcome(new String[] {"timeout", ""}, null);
         }

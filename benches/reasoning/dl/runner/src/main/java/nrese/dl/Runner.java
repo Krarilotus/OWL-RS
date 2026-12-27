@@ -49,7 +49,8 @@ import org.semanticweb.owlapi.reasoner.SimpleConfiguration;
  * {@code entailment} (premise entails every logical axiom of the conclusion),
  * {@code classify} or {@code realise}; or {@code ntriples}, any reasoner: the premise converted to
  * {@code OUT_DIR/id.nt} for systems that read RDF. A result line is
- * {@code id<TAB>reasoner<TAB>task<TAB>status<TAB>millis<TAB>detail}, status one of
+ * {@code id<TAB>reasoner<TAB>task<TAB>status<TAB>millis<TAB>detail<TAB>beside}, millis and
+ * beside as {@link Clock} says, status one of
  * {@code consistent}, {@code inconsistent}, {@code entailed}, {@code not-entailed},
  * {@code classified} (detail: the taxonomy's SHA-256), {@code realised} (detail: the
  * realisation's SHA-256, {@code OUT_DIR/id.reasoner.real}), {@code unsupported},
@@ -89,12 +90,14 @@ public final class Runner {
                 String id = f[0], reasoner = f[1], task = f[2];
                 String premise = f[3], conclusion = f.length > 4 ? f[4] : null;
                 AtomicReference<OWLReasoner> running = new AtomicReference<>();
-                long start = System.nanoTime();
+                Clock clock = new Clock();
+                // A process keeps its limit itself; what lies beside its clock, our work, has the limit once more.
+                boolean process = reasoner.equals("konclude") || reasoner.equals("elk-0.4.3");
                 String[] result;
                 Future<String[]> future = pool.submit(
-                    () -> run(id, reasoner, task, premise, conclusion, dir, timeout, running));
+                    () -> run(id, reasoner, task, premise, conclusion, dir, timeout, running, clock));
                 try {
-                    result = future.get(timeout, TimeUnit.SECONDS);
+                    result = future.get(process ? 2 * timeout : timeout, TimeUnit.SECONDS);
                 } catch (TimeoutException e) {
                     OWLReasoner r = running.get();
                     if (r != null) {
@@ -105,13 +108,14 @@ public final class Runner {
                         }
                     }
                     future.cancel(true);
-                    result = new String[] {"timeout", ""};
+                    // A process that ran out of time said so itself: here it is our conversion or our reading.
+                    result = process ? new String[] {"error", "our work beside the reasoner took longer than its limit"}
+                        : new String[] {"timeout", ""};
                 } catch (java.util.concurrent.ExecutionException e) {
                     result = failure(e.getCause());
                 }
-                long ms = (System.nanoTime() - start) / 1_000_000;
-                w.write(String.join("\t", id, reasoner, task, result[0], Long.toString(ms),
-                    clean(result[1])));
+                w.write(String.join("\t", id, reasoner, task, result[0], Long.toString(clock.millis()),
+                    clean(result[1]), clock.beside()));
                 w.newLine();
                 w.flush();
                 if (result[0].equals("timeout")) {
@@ -123,6 +127,79 @@ public final class Runner {
         }
         pool.shutdownNow();
         System.exit(0);
+    }
+
+    /**
+     * A task's time: from the reading of its file to the reasoner's answer. It stops when the answer
+     * is there; what this runner then asks and writes for the canonical form isn't the reasoner's. A
+     * reasoner that is a process of its own is timed from its start to its end alone, and what this
+     * runner did for it stands {@code beside}: {@code convert=12ms axioms=7 sha256=...}.
+     */
+    static final class Clock {
+        private final long made = System.nanoTime();
+        private long since = made;
+        private long total;
+        private boolean runs = true;
+        private final StringBuilder beside = new StringBuilder();
+
+        synchronized void stop() {
+            if (runs) {
+                total += System.nanoTime() - since;
+                runs = false;
+            }
+        }
+
+        /** Forgets what ran so far: the process it is for hasn't started. */
+        synchronized void reset() {
+            total = 0;
+            runs = false;
+        }
+
+        synchronized void go() {
+            since = System.nanoTime();
+            runs = true;
+        }
+
+        synchronized long millis() {
+            stop();
+            return total / 1_000_000;
+        }
+
+        synchronized void beside(String what) {
+            beside.append(beside.length() == 0 ? "" : " ").append(what);
+        }
+
+        synchronized String beside() {
+            return clean(beside.toString());
+        }
+
+        long sinceMade() {
+            return (System.nanoTime() - made) / 1_000_000;
+        }
+    }
+
+    /**
+     * The ontology in functional syntax for a process of its own, outside the clock, and read again:
+     * its axioms are the same, or there is no comparison. Blank individuals have other names in every
+     * reading, so with those only the axioms' number is held.
+     */
+    static void convert(OWLOntology o, Path input, Clock clock) throws Exception {
+        clock.reset();
+        try (var out = Files.newOutputStream(input)) {
+            o.getOWLOntologyManager().saveOntology(o,
+                new org.semanticweb.owlapi.formats.FunctionalSyntaxDocumentFormat(), out);
+        }
+        clock.beside("convert=" + clock.sinceMade() + "ms axioms=" + o.getLogicalAxiomCount()
+            + " sha256=" + HexFormat.of().formatHex(
+                MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(input))).substring(0, 16));
+        OWLOntology again = loadFile(input);
+        boolean same = o.getAnonymousIndividuals().isEmpty()
+            ? Set.copyOf(o.getLogicalAxioms()).equals(Set.copyOf(again.getLogicalAxioms()))
+            : o.getLogicalAxiomCount() == again.getLogicalAxiomCount();
+        if (!same) {
+            throw new IllegalStateException("the conversion changes the ontology: " + o.getLogicalAxiomCount()
+                + " logical axioms before, " + again.getLogicalAxiomCount() + " after");
+        }
     }
 
     static String clean(String s) {
@@ -162,7 +239,7 @@ public final class Runner {
     }
 
     private static String[] run(String id, String name, String task, String premise,
-            String conclusion, Path dir, long timeout, AtomicReference<OWLReasoner> running)
+            String conclusion, Path dir, long timeout, AtomicReference<OWLReasoner> running, Clock clock)
             throws Exception {
         OWLOntology o;
         try {
@@ -187,10 +264,10 @@ public final class Runner {
             return new String[] {"converted", id + ".ofn"};
         }
         if (name.equals("konclude")) {
-            return Konclude.run(id, task, o, dir, timeout);
+            return Konclude.run(id, task, o, dir, timeout, clock);
         }
         if (name.equals("elk-0.4.3")) {
-            return Elk043.run(id, task, o, dir, timeout);
+            return Elk043.run(id, task, o, dir, timeout, clock);
         }
         OWLReasoner r = factory(name).createReasoner(o, new SimpleConfiguration(timeout * 1000));
         running.set(r);
@@ -225,6 +302,7 @@ public final class Runner {
                         return new String[] {"inconsistent", ""};
                     }
                     r.precomputeInferences(InferenceType.CLASS_HIERARCHY);
+                    clock.stop();
                     return written(dir, id, name, taxonomy(o, r));
                 }
                 case "realise": {
@@ -232,6 +310,7 @@ public final class Runner {
                         return new String[] {"inconsistent", ""};
                     }
                     r.precomputeInferences(InferenceType.CLASS_HIERARCHY, InferenceType.CLASS_ASSERTIONS);
+                    clock.stop();
                     return realised(dir, id, name, realisation(o, r));
                 }
                 default:

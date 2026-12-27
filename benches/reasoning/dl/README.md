@@ -6,6 +6,7 @@ The correctness infrastructure of [docs/design/owl2-dl.md](../../../docs/design/
 | File | What |
 |---|---|
 | `runner/` | NRESE's own runner for HermiT 1.4.5.519, ELK 0.6.0 and Openllet 2.6.5, all on OWL API 5.1.20, and, as processes of their own, KoncludeCLI 0.7.0-1138 and ELK 0.4.3's command line (`elk-0.4.3`, classification only; the detail column adds its own stage times, since the task includes starting its JVM; `ELK043_WORKERS` sets its threads): consistency, entailment and classification with a timeout per task (a fresh JVM after a timeout), a batch per JVM, the canonical taxonomy, conversions to N-Triples and functional syntax. Not ROBOT, not OWLLink (§11). |
+| | A task's time runs from the reading of its file to the reasoner's answer: the canonical taxonomy is made outside it. Konclude and ELK 0.4.3 are timed from their process's start to its end; the conversion for them is checked (the same axioms, read again) and stands in the row's last column with its time |
 | `Dockerfile` | builds the runner into `nrese-bench/dl-reference` |
 | `reference.py` | runs a manifest on the image with a watchdog (a reasoner that ignores interrupts is stopped and recorded as `timeout`); resumable |
 | `w3c.py` | the W3C OWL 2 test cases of species DL under the direct semantics: `prepare`, `manifest`, `compare` against the test types, `published` and `against` for the working group's results of 14 December 2009 |

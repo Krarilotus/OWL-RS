@@ -1,7 +1,5 @@
 package nrese.dl;
 
-import java.io.FileOutputStream;
-import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -11,7 +9,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import org.semanticweb.owlapi.formats.FunctionalSyntaxDocumentFormat;
 import org.semanticweb.owlapi.model.AxiomType;
 import org.semanticweb.owlapi.model.OWLEquivalentClassesAxiom;
 import org.semanticweb.owlapi.model.OWLOntology;
@@ -40,16 +37,15 @@ final class Elk043 {
 
     private Elk043() {}
 
-    static String[] run(String id, String task, OWLOntology o, Path dir, long timeout) throws Exception {
+    static String[] run(String id, String task, OWLOntology o, Path dir, long timeout, Runner.Clock clock)
+            throws Exception {
         if (!task.equals("classify")) {
             return new String[] {"unsupported", "ELK 0.4.3's command line: classification only here"};
         }
         Path work = Files.createTempDirectory("elk043");
         try {
             Path input = work.resolve("input.ofn");
-            try (OutputStream out = new FileOutputStream(input.toFile())) {
-                o.getOWLOntologyManager().saveOntology(o, new FunctionalSyntaxDocumentFormat(), out);
-            }
+            Runner.convert(o, input, clock);
             Path output = work.resolve("taxonomy.ofn");
             Path logFile = work.resolve("elk.log");
             List<String> line = new ArrayList<>(List.of("java", "-Xmx8g", "-jar", JAR,
@@ -57,8 +53,11 @@ final class Elk043 {
             if (!WORKERS.isEmpty()) {
                 line.addAll(List.of("-w", WORKERS));
             }
+            clock.go();
             Process p = new ProcessBuilder(line).redirectErrorStream(true).redirectOutput(logFile.toFile()).start();
-            if (!p.waitFor(timeout, TimeUnit.SECONDS)) {
+            boolean ended = p.waitFor(timeout, TimeUnit.SECONDS);
+            clock.stop();
+            if (!ended) {
                 p.destroyForcibly().waitFor();
                 return new String[] {"timeout", ""};
             }

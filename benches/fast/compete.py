@@ -427,9 +427,11 @@ def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dic
 
 
 # What a time of each route covers, on both sides (the record states it).
-DL_SPAN = ("reading the file to the answer, process and JVM start left out; NRESE's at its endpoint is the load, which decides "
-           "a consistency, and for a classification the request after it; a classification's also holds writing its "
-           "result, Konclude's also the conversion of the file to its syntax and its own process start")
+DL_SPAN = ("from reading the file to the reasoner's answer; NRESE's at its endpoint is the load, which decides a consistency, and for "
+           "a classification the request after it, its answer in JSON included. Outside every time: a server's and a JVM's start, our "
+           "conversion of the file for Konclude and our reading and writing of a reference's result. Inside Konclude's alone: "
+           "the start of its process (`start_ms`: its whole time on an ontology of one axiom) and the writing of its hierarchy")
+START = "process-start"  # the id of that ontology's task
 RULES_SPAN = "the rules alone, as each engine reports them: loading and process start left out"
 
 
@@ -534,18 +536,19 @@ def comparator(what: str, argv: list[str], timeout: float, memory_gb: int, name:
             return None
 
 
-def dl_reading(case: dict, system: str, task: str, work: str, run: int) -> dict:
-    """One reference reasoner on the case's ontology in a JVM of its own (the DL kit's image)."""
+def dl_reading(case: dict, system: str, task: str, work: str, run: int, file: str = "") -> dict:
+    """One reference reasoner on the case's ontology, or on `file`, in a JVM of its own (the DL kit's image)."""
     # The ontology as the fast suite's volume holds it, mounted at /work here.
-    file = fast.data_file(case["data"]).removeprefix("/fast/")
+    file = file or "/work/" + fast.data_file(case["data"]).removeprefix("/fast/")
     fast.SCRATCH.mkdir(parents=True, exist_ok=True)
     manifest, results = (fast.SCRATCH / f"{work}.{part}.tsv" for part in ("manifest", "results"))
     results.unlink(missing_ok=True)
-    manifest.write_text(f"{case['name']}\t{system}\t{task}\t/work/{file}\n", encoding="utf-8", newline="\n")
+    manifest.write_text(f"{case['name']}\t{system}\t{task}\t{file}\n", encoding="utf-8", newline="\n")
     done = comparator(f"compete {case['name']} {system}",
                       ["-v", f"{fast.data_volume()}:/work", fast.pinned(fast.dl_image()), "batch", f"/out/{manifest.name}",
-                       f"/out/{results.name}", f"/work/{work}-tax", str(case["timeout_s"])], case["timeout_s"] + 300, DL_MEMORY_GB, work)
-    # Its one row: id, reasoner, task, status, ms, detail (Runner.java); none when it was stopped before it answered.
+                       f"/out/{results.name}", f"/work/{work}-tax", str(case["timeout_s"])], 2 * case["timeout_s"] + 300, DL_MEMORY_GB, work)
+    # Its one row: id, reasoner, task, status, ms, detail, what lies beside its clock (Runner.java); none when it was
+    # stopped before it answered.
     row = results.read_text(encoding="utf-8").rstrip("\n").split("\t") if results.exists() else []
     if len(row) >= 5:
         status, ms, detail = row[3], float(row[4]), row[5] if len(row) > 5 else ""
@@ -557,7 +560,7 @@ def dl_reading(case: dict, system: str, task: str, work: str, run: int) -> dict:
         status, ms, detail = "failed", None, f"exit {done.returncode}: {(done.stderr or done.stdout).strip()}"
     # A classification's answer is its taxonomy's hash, the row's detail.
     answer = detail if status == "classified" else status if status in ("consistent", "inconsistent") else None
-    return {"status": status, "answer": answer, "ms": ms if answer else None, "detail": detail}
+    return {"status": status, "answer": answer, "ms": ms if answer else None, "detail": detail, "beside": row[6] if len(row) > 6 else ""}
 
 
 def dl_run(case: dict, systems: list[str], runs: int) -> dict:
@@ -571,6 +574,10 @@ def dl_run(case: dict, systems: list[str], runs: int) -> dict:
     readings = repeated({"nrese": partial(nrese_reading, case),
                          **{s: partial(dl_reading, case, s, task, work) for s in systems}}, runs)
     nrese, results = settled(readings.pop("nrese")), {name: settled(found) for name, found in readings.items()}
+    if "konclude" in results:
+        fast.hosts.evidence_path(fast.SCRATCH / f"{work}.start.nt").write_text(
+            "<e:a> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <e:b> .\n", encoding="utf-8", newline="\n")
+        results["konclude"]["start_ms"] = dl_reading({**case, "name": START}, "konclude", task, work, 1, f"/out/{work}.start.nt")["ms"]
     out = {"data": case["data"], "results": results, "wall_s": round(time.monotonic() - started, 1), "span": DL_SPAN,
            "limit_s": case["timeout_s"], "nrese_ms": nrese["ms"], "nrese_status": nrese["status"], "nrese_runs": nrese["runs"],
            "nrese_answer": nrese["answer"] if task == "consistency" else None,
