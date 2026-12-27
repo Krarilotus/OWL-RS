@@ -36,7 +36,7 @@
 //! so this crate knows nothing about RDF, SPARQL or the dictionary.
 //!
 //! Two ids are reserved for executors and never stored: [`UNDEF`], an unbound value, and
-//! the [`COMPUTED_TAG`] range, values computed during a query (for example a sum) that
+//! the `COMPUTED_TAG` range, values computed during a query (for example a sum) that
 //! have no stored id.
 
 pub mod budget;
@@ -65,8 +65,8 @@ pub mod terminal;
 pub mod workers;
 
 pub use budget::{
-    Budget, BudgetExceeded, Charged, ChargedVec, Envelope, Gauge, Grant, Hold, Part, Pool,
-    Reservation, Room, RowsPast, Share, SharedBudget, limit_text,
+    Budget, BudgetExceeded, Charged, ChargedVec, Envelope, Gauge, Grant, Part, Pool, Reservation,
+    Room, RowsPast, Share, SharedBudget, limit_text,
 };
 pub use charged_map::ChargedMap;
 pub use held::{Held, Meter, Unmetered};
@@ -98,7 +98,7 @@ pub const UNDEF: u64 = u64::MAX;
 
 /// The kind tag (top 4 bits) of ids for values computed during a query; the payload indexes
 /// the query's own table of computed terms. The engine never assigns tag 14.
-pub const COMPUTED_TAG: u64 = 14;
+pub(crate) const COMPUTED_TAG: u64 = 14;
 
 /// The id of the `index`-th computed term of a query.
 pub const fn computed_id(index: u64) -> u64 {
