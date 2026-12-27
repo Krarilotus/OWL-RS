@@ -602,7 +602,7 @@ impl Gen<'_> {
     }
 }
 
-/// `None` for an n-ary axiom with fewer than two operands.
+/// `None` for equivalent or disjoint classes with fewer than two operands.
 fn nary(axiom: Axiom) -> Option<Axiom> {
     match &axiom {
         Axiom::EquivalentClasses(v) | Axiom::DisjointClasses(v) if v.len() < 2 => None,
