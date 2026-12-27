@@ -291,11 +291,15 @@ pub struct Program {
     /// contradiction they hold derives no clash. Only [`Program::proves_consistency`]
     /// depends on this. The answers U1 misses where a dropped head fixes a value U1 invents
     /// are covered by the clause that invents it: its axioms are in [`Program::incomplete`].
-    pub unchecked: Vec<(usize, &'static str)>,
+    /// With a property whose value the body reads, if it does: without one it says nothing.
+    pub unchecked: Vec<(usize, &'static str, Option<Term>)>,
     /// Whether the reader left part of the source out (a fatal diagnostic), or read a name
     /// of two kinds as one (`Diagnostic::joins_kinds`): U1 is of what was read, so it proves
     /// nothing about the source's consistency.
     pub left_out: bool,
+    /// Whether the exact engines' proofs hold beside values outside the datatype map
+    /// ([`crate::datatypes::Ranges::leave_room`]).
+    pub leaves_room: bool,
     /// U1's own terms, for [`Program::is_internal`].
     internal: HashSet<Term>,
     /// [`Program::compared_predicates`], read once the rules are complete.
@@ -477,10 +481,12 @@ impl Program {
     /// Whether a clash-free U1 proves the ontology consistent (PAGOdA, Theorem 5.5 (i)):
     /// U1 covers every axiom but for the values it invents ([`INVENTED_VALUE`]), checks
     /// every clause's `⊥`, and nothing was left out.
-    pub fn proves_consistency(&self) -> bool {
+    /// U1 holds a statement of a property only where `holds` says so: a model needs no other.
+    pub fn proves_consistency(&self, holds: impl Fn(Term) -> bool) -> bool {
         // An invented value removes no atom, and what could fix it is in `unchecked`.
         let invented = |&(_, why): &(usize, &str)| why == INVENTED_VALUE;
-        self.incomplete.iter().all(invented) && self.unchecked.is_empty() && !self.left_out
+        let vacuous = |&(.., read): &(usize, &str, Option<Term>)| read.is_some_and(|p| !holds(p));
+        self.incomplete.iter().all(invented) && self.unchecked.iter().all(vacuous) && !self.left_out
     }
 
     /// Notation3, the store's user-rule language: one `{ body } => { head } .` per rule,

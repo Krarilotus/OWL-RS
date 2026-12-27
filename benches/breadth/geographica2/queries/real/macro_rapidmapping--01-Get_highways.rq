@@ -1,6 +1,23 @@
+PREFIX clc: <http://geo.linkedopendata.gr/corine/ontology#> 
+PREFIX noa: <http://teleios.di.uoa.gr/ontologies/noaOntology.owl#> 
+PREFIX gadm: <http://www.gadm.org/ontology#> 
+PREFIX lgdo: <http://linkedgeodata.org/ontology/> 
+PREFIX geonames: <http://www.geonames.org/ontology#> 
+PREFIX gag: <http://geo.linkedopendata.gr/gag/ontology/> 
+PREFIX lgdp: <http://linkedgeodata.org/property/> 
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> 
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> 
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> 
-PREFIX geof: <http://www.opengis.net/def/function/geosparql/>  
+PREFIX strdf: <http://strdf.di.uoa.gr/ontology#> 
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/> 
+PREFIX geo: <http://www.opengis.net/ont/geosparql#> 
+PREFIX geo-sf: <http://www.opengis.net/ont/sf#> 
+PREFIX ext: <http://rdf.useekm.com/ext#> 
+PREFIX dbpedia: <http://dbpedia.org/property/> 
+PREFIX ns: <http://geographica.di.uoa.gr/dataset/> 
+PREFIX owl: <http://www.w3.org/2002/07/owl#> 
+PREFIX census: <http://geographica.di.uoa.gr/cencus/ontology#> 
+
 
 SELECT ?r ?rName ?rGeo ?rGeoWKT 
 WHERE { 
@@ -10,5 +27,5 @@ WHERE {
        <http://linkedgeodata.org/ontology/hasGeometry> ?rGeo . 
     ?rGeo <http://linkedgeodata.org/ontology/asWKT> ?rGeoWKT. 
   } 
-  FILTER(geof:sfIntersects(?rGeoWKT, "POLYGON((20.7858013633644 36.9947301001973,20.6070018260972 40.8452031365591,26.111857027467 40.875795540161,26.0004221014641 37.02141161985,20.7858013633644 36.9947301001973))"^^<http://www.opengis.net/ont/geosparql#wktLiteral>))
-}
+  FILTER(geof:sfIntersects(?rGeoWKT, "POLYGON((21.1977585844267 36.7889031514456,21.1131866243314 38.9853661109877,24.2997739346122 39.020707800394,24.2909776921478 36.821571486331,21.1977585844267 36.7889031514456))"^^<http://www.opengis.net/ont/geosparql#wktLiteral>))
+} 

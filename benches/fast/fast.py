@@ -46,6 +46,7 @@ import time
 import threading
 import tomllib
 import uuid
+from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -233,6 +234,10 @@ def queue_label() -> list[str]:
     return ["--label", f"nrese.queue={os.environ['QUEUE_JOB']}"] if os.environ.get("QUEUE_JOB") else []
 
 
+# Where each slot's reading is kept, a line a slot (compete.py: watch.jsonl beside its record); None: with the case's record alone.
+SLOT_LOG: Path | None = None
+
+
 @contextlib.contextmanager
 def quiet_slot(what: str):
     """Holds the machine's quiet slot (scripts/quiet-slot.sh: one timing at a time, no build of
@@ -266,12 +271,15 @@ def quiet_slot(what: str):
         holder.wait(timeout=60)
         reading.update(watch_record(kept, "case", unwatchable(slot=True)))
         kept.unlink(missing_ok=True)
+        if SLOT_LOG:
+            with open(hosts.evidence_path(SLOT_LOG), "a", encoding="utf-8") as log:
+                log.write(json.dumps({"what": what, **reading}) + "\n")
 
 
 def unwatchable(slot: bool = False) -> str | None:
     """Why what this process times can't be watched here, if it can't. The Docker runtime's own
-    containers aren't the measurement's process family, so the watcher would count them as load."""
-    return ("docker runtime" if runtime() != "native"
+    containers aren't the measurement's process family: the watcher knows them by a slot's token alone."""
+    return ("docker runtime" if runtime() != "native" and not slot
             else "GATE_QUIET=0" if not slot and os.environ.get("GATE_QUIET") == "0"
             else None if Path("/proc").is_dir() else "not Linux")
 
@@ -284,7 +292,7 @@ def watch_record(verdict: Path, scope: str, why: str | None = None) -> dict:
     except (OSError, ValueError):
         found = {}
     watch = {"verdict": found.get("verdict", "unwatched"), "watcher": found.get("watcher", 1) if found else 2,
-             "scope": scope, "samples": found.get("samples", 0), "unowned_share": found.get("unowned_share", 0.0)}
+             "scope": scope, "samples": found.get("samples", 0), "unowned_share": found.get("unowned_share", 0.0), **({"disturbers": found["disturbers"]} if found.get("disturbers") else {})}
     if watch["verdict"] == "unwatched":
         watch["why"] = why or found.get("why") or "the watcher wrote no verdict"
     return watch
@@ -1140,12 +1148,22 @@ def profile_line(stderr: str, stdout: str, prefix: str = "profile ") -> dict:
     return {}
 
 
+class OldAnswers(RuntimeError):
+    """Generated data whose known answers, an older generator's, lack the one a case asks for."""
+
+
 def run_case(case: dict, label: str, rep: int, sweep_order: str | None = None) -> dict:
     """Runs a case once; the record: status, metric, samples, memory, checks, routes. `sweep_order` "reversed":
     its sweep entries in reverse (reversed_plan())."""
     case = measured(case)
     expect = ensure_data(case["data"])
     alt_expect = ensure_data(case["data_alt"]) if case.get("data_alt") else {}
+    for path, want in case.get("check", {}).items():
+        # The file is found by its name; without the answer asked for, a right one would read as wrong.
+        spec, known = (case["data_alt"], alt_expect) if path.startswith("alt.") else (case["data"], expect)
+        if isinstance(want, str) and want.startswith("expect.") and want.removeprefix("expect.") not in known:
+            raise OldAnswers(f"missing input: {data_file(spec)}.expect.json, an older generator's, doesn't hold "
+                             f"{want.removeprefix('expect.')}; without that file the data is made again")
     for extra in case.get("extra", []):
         ensure_data(extra)
     data = data_file(case["data"])
@@ -1595,38 +1613,44 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 record["status"] = "failed"
                 record["notes"].append(f"missing input: reference taxonomy {case['reference']} "
                                        "(fast.py compete writes it; benches/hosts.toml inputs.fast)")
-    elif tool == "endpoint-classify":
+    elif tool in ENDPOINT_TOOLS:
         # Fresh servers (`processes`), each in the case's scope and each its own observation: its
-        # request (curl's time_total; the server's start and the load outside it), its answer judged
-        # against the reference, its scope's peak (the load included). One wrong answer makes the
-        # case wrong; a process without an answer ends it, its checks unchecked.
-        times, wall, judged = [], 0.0, []
+        # request (curl's time_total; the server's start and, for a classification, the load outside
+        # it), its answer as the case checks it, its scope's peak (the load included). One wrong
+        # answer makes the case wrong; a process without an answer ends it, its checks unchecked.
+        times, loads, wall, judged, asked = [], [], 0.0, [], ENDPOINT_TOOLS[tool]
         for i in range(int(case.get("processes", 1))):
-            command = ["bash", "-c", endpoint_script(data, free_port(), f"/out/{name}")]
+            command = ["bash", "-c", endpoint_script(data, free_port(), f"/out/{name}", tool)]
             code, out, err, w = container(name, case["cap_gb"], command, timeout=timeout_s)
             wall += w
             found = ENDPOINT_REQUEST.findall(err)
+            loads += [float(seconds) * 1000 for seconds in ENDPOINT_LOAD.findall(err)]
             one: dict = {}
             if code == 0 and not found:
-                code, err = 1, f"{err}\nno classification request (fast-endpoint-request)"
+                code, err = 1, f"{err}\nno {asked} request (fast-endpoint-request)"
             if code != 0 and (code in (124, 137) or not found):  # the case's limit, or never asked
                 record["status"] = classify_failure(code, err, {})
                 record["notes"].append(err.strip()[-300:])
             elif code != 0:  # the request itself failed (curl's exit): no answer
                 record["status"] = NOT_ANSWERED
                 record["notes"].append(f"not answered: the request failed (curl exit {code}, HTTP {found[-1][0]})")
-            elif (answer := endpoint_answer(int(found[-1][0]), SCRATCH / f"{name}.json"))[0] is None:
+            elif (answer := (endpoint_word if tool == "endpoint-consistency" else endpoint_answer)(
+                    int(found[-1][0]), SCRATCH / f"{name}.json"))[0] is None:
                 record["status"] = NOT_ANSWERED
                 record["notes"].append(answer[1])
-            elif not seed_from_inputs(case["reference"]):
+            elif case.get("reference") and not seed_from_inputs(case["reference"]):
                 record["status"] = "failed"
                 record["notes"].append(f"missing input: reference taxonomy {case['reference']}")
             else:
                 times.append(float(found[-1][1]) * 1000)
-                (SCRATCH / f"{name}.tsv").write_text("".join(f"{a}\t{b}\n" for a, b in closed(answer[0])),
-                                                     encoding="utf-8")
-                one = {"phase_samples": {"request": [times[-1]]}, "taxonomy_equal": same_taxonomy(case)}
-                judged.append(one["taxonomy_equal"])
+                if tool == "endpoint-consistency":
+                    one = {"answer": answer[0]}
+                else:
+                    pairs = closed(answer[0])
+                    (SCRATCH / f"{name}.tsv").write_text("".join(f"{a}\t{b}\n" for a, b in pairs), encoding="utf-8")
+                    one = {"subsumptions": len(pairs), **({"taxonomy_equal": same_taxonomy(case)} if case.get("reference") else {})}
+                judged.append(one)
+                one = {**one, "phase_samples": {"request": [times[-1]]}}
             observations.append({**invocation_observation(case, one, err, {"sweep": 0, "repeat": i, "cache": "warm"}),
                                  "exit": code, "checks": [check(p, want, one, expect, alt_expect)
                                                           for p, want in case.get("check", {}).items()] if one else []})
@@ -1634,9 +1658,11 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 break
         result = {"samples_ms": times, "phase_samples": {"request": times},
                   "whole_ms": statistics.median(times) if times else None,
-                  **({"taxonomy_equal": next((j for j in judged if j != "true"), "true")} if judged else {})}
+                  "load_ms": statistics.median(loads) if loads else None,
+                  **next((one for one in judged if any(check(p, want, one, expect, alt_expect)["ok"] is False
+                                                       for p, want in case.get("check", {}).items())), judged[-1] if judged else {})}
         record["wall_s"] = round(wall, 2)
-    if tool not in ("perf_lab", "endpoint-classify"):
+    if tool != "perf_lab" and tool not in ENDPOINT_TOOLS:
         observations.append({**invocation_observation(case, result, err, invocation_plan(case)[0]), "exit": code})
     record.update(invocation_observation(case, result, err, {}))
     record.pop("identity")
@@ -1647,7 +1673,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
             record["cache_peaks"].setdefault(observation["identity"]["cache"], []).append(observation["peak_mib"])
     record["checks"] = [check(path, want, result, expect, alt_expect) for path, want in case.get("check", {}).items()]
     record["checks"] = refusals_unjudged(record["checks"], observations[-1].get("refused", {}) if observations else {})
-    if record["status"] == NOT_ANSWERED or (tool == "endpoint-classify" and "taxonomy_equal" not in result):
+    if record["status"] == NOT_ANSWERED or (tool in ENDPOINT_TOOLS and not result["samples_ms"]):
         # No answer to judge: its checks are neither right nor wrong (an observation's judged ones stay).
         record["checks"] = [{**c, "ok": None, "note": "not answered"} for c in record["checks"]]
     record["routes"] = [route(path, want, result) for path, want in case.get("route", {}).items()]
@@ -1842,7 +1868,11 @@ def same_taxonomy(case: dict) -> str | None:
 ENDPOINT_ENV = {"NRESE_STORE_MODE": "in-memory", "NRESE_REASONING_MODE": "disabled",
                 "NRESE_QUERY_TIMEOUT_MS": "300000", "NRESE_GRAPH_WRITE_TIMEOUT_MS": "300000",
                 "NRESE_MAX_RDF_UPLOAD_BYTES": str(1 << 30)}
+# What each tool asks such a server. `endpoint-consistency` serves under OWL 2 DL: the server decides the
+# ontology's consistency in the load, one write, which is the request timed; then it is asked for its word.
+ENDPOINT_TOOLS = {"endpoint-classify": "classification", "endpoint-consistency": "consistency"}
 ENDPOINT_REQUEST = re.compile(r"^fast-endpoint-request (\d{3}) (\S+)$", re.M)
+ENDPOINT_LOAD = re.compile(r"^fast-endpoint-load \d{3} (\S+)$", re.M)
 # An answer the server didn't give: not 200, or marked refused, undecided or incomplete. No answer
 # to judge, so never a wrong one and never a pass (as QUERY_MEMORY_LIMIT); no case declares it.
 NOT_ANSWERED = "not-answered"
@@ -1854,21 +1884,32 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def endpoint_script(data: str, port: int, out: str) -> str:
-    """The shell that serves `data` on `port` and asks once for its classification: the request's
-    status and seconds on stderr (ENDPOINT_REQUEST), its answer in `out`.json."""
-    base = f"http://127.0.0.1:{port}"
-    env = " ".join(f"{k}={v}" for k, v in {**ENDPOINT_ENV, "NRESE_BIND_ADDR": f"127.0.0.1:{port}"}.items())
+def endpoint_script(data: str, port: int, out: str, tool: str = "endpoint-classify") -> str:
+    """The shell that serves `data` on `port` and asks the tool's question once: the load's and the timed
+    request's status and seconds on stderr (ENDPOINT_LOAD, ENDPOINT_REQUEST), its answer in `out`.json."""
+    base, word = f"http://127.0.0.1:{port}", tool == "endpoint-consistency"
+    said = "-w 'fast-endpoint-request %{http_code} %{time_total}\\n'"
+    env = " ".join(f"{k}={v}" for k, v in {**ENDPOINT_ENV, **({"NRESE_REASONING_MODE": "owl2-dl"} if word else {}), "NRESE_BIND_ADDR": f"127.0.0.1:{port}"}.items())
     return (f"for v in $(compgen -e | grep '^NRESE_' | grep -vx NRESE_LAYOUT_PAD); do unset $v; done; "
             f"env {env} /target/release/nrese-server > {out}-server.log 2>&1 & pid=$!; "
             "trap 'kill $pid 2>/dev/null; wait $pid' EXIT; "
             f"for i in $(seq 600); do curl -sf -o /dev/null --max-time 5 {base}/readyz && break; kill -0 $pid "
             "2>/dev/null || { echo 'endpoint: the server ended before it was ready' >&2; exit 3; }; sleep 0.1; done; "
             f"c=$(curl -sS -o {out}-load.txt --max-time 300 -X PUT -H 'Content-Type: application/n-triples' "
-            f"--data-binary @{data} '{base}/dataset/data?default' -w '%{{http_code}}'); "
-            "case $c in 2??) ;; *) echo \"endpoint: the load answered $c\" >&2; exit 4;; esac; "
-            f"curl -sS -o {out}.json --max-time 310 -w 'fast-endpoint-request %{{http_code}} %{{time_total}}\\n' "
-            f"'{base}/dataset/classification' >&2")
+            f"--data-binary @{data} '{base}/dataset/data?default' -w '%{{http_code}} %{{time_total}}'); "
+            "case ${c%% *} in 2??) ;; *) echo \"endpoint: the load answered $c\" >&2; exit 4;; esac; echo \"fast-endpoint-load $c\" >&2; "
+            + (f"echo \"fast-endpoint-request $c\" >&2; curl -sSf -o {out}.json --max-time 30 {base}/dataset/info" if word else
+               f"curl -sS -o {out}.json --max-time 310 {said} '{base}/dataset/classification' >&2"))
+
+
+def endpoint_word(http: int, path: Path) -> tuple[str | None, str]:
+    """The server's word on its data's consistency (`/dataset/info`), or None and why it has none."""
+    try:
+        word = json.loads(path.read_text(encoding="utf-8"))["consistency"]
+        path.unlink()
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return None, f"not answered: no word can be read ({error!r}, the load HTTP {http})"
+    return (word, "") if word in ("consistent", "inconsistent") else (None, f"not answered: {word}")
 
 
 def endpoint_answer(http: int, path: Path) -> tuple[list | None, str]:
@@ -1911,7 +1952,7 @@ def closed(pairs: list) -> list:
             b = todo.pop()
             if b not in seen:
                 seen.add(b)
-                todo.extend(above.get(b, ()))
+                todo.extend(above.get(b, set()) - seen)
         out += [(a, b) for b in seen if b != a]
     return out
 
@@ -2286,9 +2327,10 @@ def case_manifest(catalog: list[dict], root: Path = ROOT) -> dict:
             elif query == "@cache-log":
                 series[name] = ["_"]  # the replay is one timing (samples())
             else:
-                args = case.get("args", [])  # the set, then again after each file of commits
+                # The set (not with --after-only), then again after each file of commits.
+                args = case.get("args", [])
                 after = [Path(file).stem for flag, file in zip(args, args[1:]) if flag == "--then-commits"]
-                series[name] = [p.stem + state for state in ["", *(f"@{s}" for s in after)] for p in paths]
+                series[name] = [p.stem + state for state in [""] * ("--after-only" not in args) + [f"@{s}" for s in after] for p in paths]
         elif case.get("metric") == "cold_ms":
             modes = case.get("page_cache", ["warm"])
             cache_modes[name] = modes
@@ -2836,11 +2878,30 @@ def use_side(side: dict) -> None:
     OPTIONS.update(routes=side["routes"], empty_queries=side["empty_queries"], timing=side["timing"])
 
 
-def clock_grid_ns(readings: int = 10_000) -> int:
-    """What this host's clock moves in: the greatest common divisor of the differences between readings of the clock
-    the tools time with (CLOCK_MONOTONIC, Rust's Instant on Linux). Its unit alone, nanoseconds, doesn't say."""
-    seen = [time.monotonic_ns() for _ in range(readings)]
-    return math.gcd(*(b - a for a, b in zip(seen, seen[1:])))
+def clock_grid_ns(seen: list[int] | None = None) -> int | None:
+    """The step this host's clock moves in (CLOCK_MONOTONIC, the tools' clock; Rust's Instant on Linux), in whole
+    nanoseconds: the largest that 19 in 20 differences between readings (`seen`) are near a multiple of; None for a
+    clock that didn't move. Not their common divisor: a clock of 10.02 ns steps reads 61 after 60, and would pass for
+    one of 1 ns."""
+    if seen is None:
+        seen = []
+        for i in range(10_000):
+            for _ in range(i % 8):  # readings at an even pace would show the pace
+                pass
+            seen.append(time.monotonic_ns())
+    moved = Counter(b - a for a, b in zip(seen, seen[1:]) if b != a)
+    if not moved:
+        return None
+
+    often = max(moved, key=moved.get)
+
+    def near(apart: int, k: int) -> bool:
+        """The step tried is a k-th of the commonest difference, itself a whole nanosecond up to 1 off."""
+        times = round(apart * k / often)
+        return abs(apart - times * often / k) <= min(1 + times / k, often / k / 4)
+
+    return next((round(often / k) for k in range(1, min(often, 1000) + 1)
+                 if sum(n for apart, n in moved.items() if near(apart, k)) >= 0.95 * moved.total()), 1)
 
 
 def settings(args) -> int:
@@ -3035,12 +3096,17 @@ def write_compact(full: Path, target: Path) -> Path:
     private = hosts.private_run(report.get("machine") or {})
     home = Path.home()
     where = f"~/{full.relative_to(home).as_posix()}" if full.is_relative_to(home) else full.as_posix()
-    keep = {k: v for k, v in report.items() if k != "records"}
+    keep = unnamed({k: v for k, v in report.items() if k != "records"})
     keep["full_report"] = {"path": where, "host": (report.get("machine") or {}).get("host"), "bytes": len(data),
                            "sha256": hashlib.sha256(data).hexdigest()}
     keep["records"] = [compact_record(r) for r in report["records"]]
     hosts.evidence_path(target, private, ROOT).write_text(json.dumps(keep, indent=1), encoding="utf-8")
     return hosts.evidence_path(target, private, ROOT)
+
+
+def unnamed(kept: dict) -> dict:
+    """`kept` without the names its watch gives of what else ran: other people's work, never the repository's."""
+    return {**kept, "watch": {k: v for k, v in kept["watch"].items() if k != "disturbers"}} if kept.get("watch") else kept
 
 
 def compact_record(r: dict) -> dict:
@@ -3050,7 +3116,7 @@ def compact_record(r: dict) -> dict:
         if len(json.dumps(got)) > 160:
             got = f"<{type(got).__name__} of {len(got) if hasattr(got, '__len__') else '?'}>"
         return {**c, "got": got}
-    out = {k: v for k, v in r.items() if k not in ("result", "samples", "checks", "routes")}
+    out = unnamed({k: v for k, v in r.items() if k not in ("result", "samples", "checks", "routes")})
     out["checks"] = [short(c) for c in r.get("checks", [])]
     out["routes"] = [short(c) for c in r.get("routes", [])]
     out["samples"] = {k: thin(sorted(v for v in vs if v is not None), KEPT_POINTS)

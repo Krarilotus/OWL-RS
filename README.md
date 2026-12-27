@@ -10,8 +10,8 @@ carries a status that says whether rows may be missing.
   Protocol and RDF4J's protocol over HTTP, and a browser console.
 - It takes one writer at a time, and the data must fit one machine: read replicas follow it,
   but nothing fails over or partitions the data ([limits](docs/limits.md)).
-- These pages describe release 1.5.1, tagged `v1.5.1`. The [quick start](#quick-start) builds
-  release 1.5.0.
+- These pages describe release 1.5.1, tagged `v1.5.1`, which the [quick start](#quick-start)
+  builds.
 
 ## What it does
 
@@ -73,6 +73,7 @@ Neoverse N1 CPUs; on an older CPU, add `--build-arg NRESE_TARGET_CPU=portable` t
 ```bash
 git clone --branch v1.5.0 https://github.com/Krarilotus/OWL-RS.git
 cd OWL-RS
+git checkout v1.5.1
 docker build -t nrese .
 docker run -d --name nrese -p 127.0.0.1:8080:8080 -v nrese-data:/var/lib/nrese/data \
   -e NRESE_REASONING_MODE=owl2-dl -e NRESE_SHACL_GATE=enforce nrese

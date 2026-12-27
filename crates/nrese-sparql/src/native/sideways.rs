@@ -199,18 +199,20 @@ pub(super) fn root(mut pattern: &GraphPattern) -> &GraphPattern {
 }
 
 /// Of a query's whole pattern: whether it calls an endpoint without `SILENT` anywhere, one a
-/// variable names too, and whether an OPTIONAL holds a call that isn't its whole right side. A
-/// query without a call is walked once.
+/// variable names too, and whether a LIMIT leaves its BINDs and UNIONs whole: where it calls an
+/// endpoint, or an OPTIONAL holds a vector search that isn't its whole right side. A query without
+/// a call is walked once.
 /// And whether it draws a value anywhere ([`pushdown::draw`]), in what an endpoint is sent too.
 pub(super) fn calls(pattern: &GraphPattern) -> (bool, bool, bool) {
     if matches!(root(pattern), GraphPattern::Bgp { .. }) {
         return (false, false, false);
     }
-    let (mut any, mut required, mut draws) = (false, false, false);
+    let (mut any, mut called, mut required, mut draws) = (false, false, false, false);
     pattern.find_local(|node| {
         draws |= pushdown::draw(node);
         if let Node::Pattern(service @ GraphPattern::Service { name, silent, .. }) = node {
             any = true;
+            called |= !super::vectors::is_search(name);
             required |= !silent && !super::vectors::is_search(name);
             draws = draws || service.find(&mut pushdown::draw);
         }
@@ -224,7 +226,7 @@ pub(super) fn calls(pattern: &GraphPattern) -> (bool, bool, bool) {
             }
             _ => false,
         });
-    (required, grouped, draws)
+    (required, called || grouped, draws)
 }
 
 /// Whether the seed may go inside a part that reads `read` and whose own pattern
@@ -395,14 +397,7 @@ impl Context<'_> {
             // Joined to no rows, `pattern` adds none, but a call to a named endpoint in it is
             // made, for its error alone: the columns are the ones below.
             if calls_required_service(pattern) {
-                let alone = match pattern {
-                    GraphPattern::Service {
-                        name,
-                        inner,
-                        silent,
-                    } => self.service(name, &super::federation::one_row(inner), *silent)?,
-                    _ => self.eval(pattern)?,
-                };
+                let alone = self.eval(pattern)?;
                 self.consumed(alone);
             }
             let mut vars = seed.vars.clone();
@@ -623,7 +618,7 @@ impl Context<'_> {
 
     /// The distinct rows of `solutions` over the variables of `variables` it has; `None`
     /// if there are none, or one is unbound somewhere.
-    fn keys(&self, solutions: &Solutions, variables: &[Variable]) -> Option<Solutions> {
+    pub(super) fn keys(&self, solutions: &Solutions, variables: &[Variable]) -> Option<Solutions> {
         let columns: Vec<(Variable, usize)> = variables
             .iter()
             .filter_map(|v| solutions.column(v).map(|c| (v.clone(), c)))

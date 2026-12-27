@@ -85,16 +85,18 @@ share can cost far more time than instructions, so only a time beside a row clea
 ratio to the release stands above its lowest in them, and at which commit that was. A row that is above it by more
 than its bound, or above any other of them, both spreads taken off, stands first every night, whatever it says against
 the release, until it is back or somebody accepts it: from then on, the tables before that day are no longer given. That
-accepts everything they hold, the other rows' rises too. A row with a wider bound that is above its best by more than
-0.5 % says so in words, whatever else it says.
+accepts everything they hold, the other rows' rises too. A release's own table is always given, so what stands above that
+stays first until it is back, or until the row gets a wider `bound` in `night.toml`, which then holds against the release and
+every night too. A row with a wider bound that is above its best by more than 0.5 % says so in words, whatever else it says.
 
-- Only the same row counts: its definition, its query's and update's text, for a landing row the runner's source, and
-  the head's own answer. A row that isn't comparable with the release is held against a night when it wasn't either. If the
+- Only the same row counts: its definition, the text of its query, update and rules, for a landing row the runner's source,
+  and the head's own answer. A row that isn't comparable with the release is held against a night when it wasn't either. If the
   perf lab has changed, the row says so: the change may then be the lab's.
 - Only a table whose processes started like today's counts: relative paths, a fixed environment, the same settings of the C
   library. After a change of these the first table says in its first line that the tool has changed; count the heads that
   hold a best once more.
-- Only a head in this head's history counts, so a package isn't held against a line it doesn't hold.
+- Only a head in this head's history counts, so a package isn't held against a line it doesn't hold; and a
+  release's tag (`v1.5.1`), which every head is held against, though a patch release stands on a branch of its own.
 - "Not known" is not "unchanged". Under the table stands how many rows have a best, and which tables were left out.
 
 **A table clears only what its rows run.** A change in code that no row runs shows as no more.
@@ -108,8 +110,8 @@ accepts everything they hold, the other rows' rises too. A row with a wider boun
 | **gain shrank** | the row's bound is below 0, a gain that has to stay, and it no longer does |
 | **unsteady** | the spread leaves open whether the change is beyond the bound |
 | fits, **no longer fits** | the query was answered within the row's memory limit, or no more on the head; it is not counted |
-| not comparable, not compared | the sides answer differently, or one of them doesn't build; both are one program |
-| no count | a run failed or answered wrongly; every row, if the job didn't end well or a file is missing |
+| not comparable, not compared | the sides answer differently, keep a different number of parts of the answer in the cache, or one of them doesn't build; both are one program |
+| no count | a run failed or answered wrongly, or didn't keep the answer of a `kept-` row; every row, if the job didn't end well or a file is missing |
 
 - **Code lines missed, branches mispredicted,** the release to the head, a call: for the smallest rows, simulated in three
   runs beside the five, with a second-level cache (`[code]` in `night.toml`). A query can be slower at the same count because the
@@ -131,7 +133,8 @@ accepts everything they hold, the other rows' rises too. A row with a wider boun
 - **The result cache** keeps a part of a query only if it took 20 microseconds or more. Under the counter all
   takes longer, so the cached rows also count keeping what a server would let go. The row with another subject
   at each call holds the lab's own work for each query file too, about two fifths of it, so a change shows
-  smaller there. An ASK and a LIMIT with changing subjects aren't counted: equal runs lay too far apart.
+  smaller there. The `kept-` rows empty the cache before each call, which is counted too. An ASK and a LIMIT
+  with changing subjects aren't counted: equal runs lay too far apart.
 
 **What reads as no more here and may be slower,** besides time, memory, disk, waiting and HTTP: what a process
 does once (its start, the first execution, the first half of a load); copying more memory, which counts about a tenth of an

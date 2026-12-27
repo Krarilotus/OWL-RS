@@ -102,6 +102,8 @@ def command(name: str, row: dict, side: str, calls: int, files: dict, work: Path
     if "read" in row:
         return ["./lab", row["read"], data, "--runs", str(calls)]
     args = ["./lab", "--load", data, "--threads", "1", "--timeout-s", "800", *row.get("args", [])]
+    if "rules" in row:
+        args += ["--rules", f"../rules/{row['rules']}.n3"]
     if "commits" in row:
         lines = Path(f"{source}{row['commits']}").read_text(encoding="utf-8").splitlines()[:calls]
         if len(lines) != calls:
@@ -119,10 +121,16 @@ def command(name: str, row: dict, side: str, calls: int, files: dict, work: Path
             texts, runs = [texts[0].replace(row["subject"], f"{stem}{n}") for n in range(calls)], ["--warmup", "0"]
         for n, text in enumerate(texts):
             (folder / f"{n:05}.rq").write_text(text, encoding="utf-8")
-        args += ["--queries", folder.name, "--runs", "1", *runs, *(["--cache-bytes", "default"] if "cache" in row else [])]
+        args += ["--queries", folder.name, "--runs", "1", *runs, *(["--cache-bytes", "default"] if "cache" in row else []),
+                 *(["--empty-cache"] if emptied(row) else [])]
         if "after" in row:
             args += ["--then-commits", f"../after-load/{row['after']}.ru", "--after-only"]
     return args
+
+
+def emptied(row: dict) -> bool:
+    """Whether the cache is emptied before each call of ROW: none may hit, and no subject makes each another query."""
+    return row.get("cache") == "no hits" and "subject" not in row
 
 
 def answer(said: dict) -> str:
@@ -136,17 +144,24 @@ def answer(said: dict) -> str:
             timed = [query["cache_hits"] for query in queries if "cache_hits" in query]
             kept, runs = (sum(timed), len(timed)) if timed else (said["cache"]["hits"], said.get("batch", 1))
             hits = "no hits, " if kept == 0 else "all hits, " if kept >= runs else "some hits, "
+        hits += "".join(f"{query['cache_entries']} kept, " for query in queries if "cache_entries" in query)
         return f"{hits}rows {sum(query['rows'] for query in queries)}"
     if commits:
         return f"commits {commits['commits']}" if said.get("closure_after_commits", {}).get("equal", True) else ""
     read = said.get("read") or said.get("parse_turtle")
-    return f"read {read['quads']}" if read else f"loaded {said['loaded']}"
+    if read:
+        return f"read {read['quads']}"
+    return (f"inferred {said['reason']['inferred']}, " if "reason" in said else "") + f"loaded {said['loaded']}"
 
 
 def unexpected(row: dict, said: str) -> str | None:
     """What the row expects in place of the answer SAID, or nothing."""
-    rows, hits = row.get("rows", row["calls"] if "commits" in row else None), row.get("cache", "")
-    return None if (rows is None or said.split()[-1] == str(rows)) and said.startswith(hits) else f"answered {said}, not {f'{hits}, ' if hits else ''}{rows}"
+    rows = row.get("rows", row["calls"] if "commits" in row else None)
+    first = f"inferred {row['inferred']}, " if "inferred" in row else f"{row['cache']}, " if "cache" in row else ""
+    # An answer that is no longer kept takes fewer instructions, and is no gain.
+    kept = not emptied(row) or re.match(r"no hits, [1-9]\d* kept, ", said)
+    first += "some kept, " if emptied(row) and not kept else ""
+    return None if (rows is None or said.split()[-1] == str(rows)) and said.startswith(first) and kept else f"answered {said}, not {first}{rows}"
 
 
 def run(argv: list, log: Path, env: dict, place: Path) -> int:
@@ -209,6 +224,7 @@ def job(crates: str, work: Path, out: Path) -> None:
                   for line in (out / file).read_text(encoding="utf-8").splitlines())
     files = generate(rows, work)
     shutil.copytree(FAST / "updates/after-load", work / "after-load")
+    shutil.copytree(FAST / "rules", work / "rules")
     for side in SIDES:
         (work / side).mkdir()
         (work / side / "lab").hardlink_to(work / f"bin/lab-{side}")
@@ -335,8 +351,8 @@ def git(*args: str) -> str | None:
 
 
 def texts(tool: str) -> dict[str, str]:
-    """What makes a row's work beside its definition, as the commit TOOL has it: the queries, the updates and the runner, each file's blob."""
-    said = git("ls-tree", "-r", tool, "benches/fast/queries", "benches/fast/updates/after-load", "benches/count/src") or ""
+    """What makes a row's work beside its definition, as the commit TOOL has it: the queries, the updates, the rules and the runner, each file's blob."""
+    said = git("ls-tree", "-r", tool, "benches/fast/queries", "benches/fast/updates/after-load", "benches/fast/rules", "benches/count/src") or ""
     return {path: entry.split()[2] for entry, path in (line.split("\t") for line in said.splitlines())}
 
 
@@ -344,6 +360,7 @@ def made_of(row: dict, files: dict[str, str]) -> list[str] | None:
     """The blobs of the row's own texts, or nothing where one isn't known."""
     own = [f"benches/fast/queries/{row['query']}.rq"] if "query" in row else []
     own += [f"benches/fast/updates/after-load/{row['after']}.ru"] if "after" in row else []
+    own += [f"benches/fast/rules/{row['rules']}.n3"] if "rules" in row else []
     own += [path for path in files if path.startswith("benches/count/src/")] if "landing" in row else []
     return [files[path] for path in own] if files and set(own) <= files.keys() else None
 
@@ -367,8 +384,8 @@ def earlier(files: list[str], pair: str, start: str) -> tuple[list[dict], list[s
             raise ValueError(f"{file} isn't a table that --json left: {why!r}") from why
         if then != release or not counted:
             left.append(f"{name} is against another release")
-        elif git("merge-base", "--is-ancestor", counted, head) is None:
-            left.append(f"{name} counted {counted}, which isn't in this head's history")
+        elif git("merge-base", "--is-ancestor", counted, head) is None and not re.search(r"(?m)^v\d+\.\d+\.\d+$", git("tag", "--points-at", counted) or ""):
+            left.append(f"{name} counted {counted}, which isn't in this head's history and has no release's tag here")
         elif table.get("start", "") != start:
             left.append(f"{name} {OTHERWISE}")
         else:

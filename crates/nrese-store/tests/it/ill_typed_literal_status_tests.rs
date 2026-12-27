@@ -1,5 +1,5 @@
-//! A literal of a datatype of the OWL 2 datatype map whose lexical form is outside that
-//! datatype's lexical space is ill-typed (RDF 1.1 Concepts §3.3). OWL 2 doesn't admit one
+//! A literal of a datatype of the OWL 2 datatype map, or of another of XML Schema's such as
+//! `xsd:date`, whose lexical form is outside that datatype's lexical space is ill-typed (RDF 1.1 Concepts §3.3). OWL 2 doesn't admit one
 //! (Structural Specification §5.7), and under D-entailment it is unsatisfiable (RDF 1.1
 //! Semantics §7.2): the store's rules see no clash in it without a range, so under
 //! `owl2-dl` and `owl2-ql`, while the store holds one, no read that rests on reasoning is
@@ -27,9 +27,14 @@ const READ: &str = "SELECT ?x WHERE { ?x a :U }";
 const REASON: &str = "ill-typed";
 
 /// The ill-typed literals, by the lexical form the reason names: an integer outside
-/// `xsd:integer`'s lexical space (the case found), a boolean outside `xsd:boolean`'s, and a
-/// string with a character XML 1.0 doesn't allow (the map's `xsd:string`).
-const ILL_TYPED: [(&str, &str); 3] = [
+/// `xsd:integer`'s lexical space (the case found), a boolean outside `xsd:boolean`'s, a
+/// string with a character XML 1.0 doesn't allow (the map's `xsd:string`), and three of
+/// datatypes outside the map: a day no year has, no duration, and `xsd:error`, whose lexical
+/// space is empty.
+const ILL_TYPED: [(&str, &str); 6] = [
+    ("\"2001-02-29\"^^xsd:date", "\"2001-02-29\""),
+    ("\"1 year\"^^xsd:duration", "\"1 year\""),
+    ("\"x\"^^xsd:error", "\"x\""),
     ("\"abc\"^^xsd:integer", "\"abc\""),
     ("\"yes\"^^xsd:boolean", "\"yes\""),
     ("\"zz\\u0001\"", "\"zz"),
@@ -145,6 +150,102 @@ fn a_store_holding_an_ill_typed_literal_is_told_neither_complete_nor_consistent(
         &unmet,
         "a store holding an ill-typed literal is told otherwise",
     );
+}
+
+/// OWL 2 RL's rules read no literal of a datatype outside the map (OWL 2 Profiles §4.3, table 8),
+/// so an invalid one changes nothing under `owl2-rl`: the consistency, the word and the rows are
+/// those of a store with a valid one.
+#[test]
+fn an_invalid_date_changes_nothing_under_owl2_rl() {
+    let told = |schema: &str, date: &str| {
+        let pipeline = open("owl2-rl", None);
+        let data =
+            format!("INSERT DATA {{ :a :d {date} ; a :V . :V rdfs:subClassOf :U . {schema} }}");
+        update(&pipeline, &data);
+        let store = pipeline.store();
+        let mut request = SparqlQueryRequest::all(format!("{PREFIXES}{READ}"));
+        request.solutions_format = SolutionsResultFormat::Json;
+        let rows = store.execute_query(&request).expect("read").payload;
+        let rows = String::from_utf8(rows).expect("text");
+        assert!(rows.contains("http://example.org/a"), "{rows}");
+        (store.consistency(), read(store), rows)
+    };
+    for schema in ["", ":d rdfs:range xsd:date"] {
+        let valid = told(schema, "\"2000-02-29\"^^xsd:date");
+        assert_eq!(valid.0, ConsistencyStatus::Consistent, "{schema}");
+        assert_eq!(told(schema, "\"2001-02-29\"^^xsd:date"), valid, "{schema}");
+    }
+}
+
+/// A store whose undecided commits are refused (`gates.undecided = "refuse"`) with the OWL 2 QL
+/// check on takes an ill-typed label of either kind alike: the check withholds its verdict for
+/// `"x"^^xsd:integer`, and for an invalid date by the same rule.
+#[test]
+fn a_strict_ql_check_treats_an_invalid_date_as_an_ill_typed_integer() {
+    let outcome = |label: &str| {
+        let config = StoreConfig {
+            gates_undecided: nrese_store::UndecidedPolicy::Refuse,
+            ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
+        };
+        let pipeline = over(
+            &Arc::new(StoreService::new(config).expect("store")),
+            "owl2-ql",
+        );
+        update(&pipeline, "INSERT DATA { :a a :U }");
+        let written = commit(
+            &pipeline,
+            &format!("INSERT DATA {{ :a rdfs:label {label} }}"),
+        );
+        println!("LABEL {label}: {written:?}");
+        written.is_ok()
+    };
+    assert!(outcome("\"2000-02-29\"^^xsd:date"), "a valid label");
+    assert_eq!(
+        outcome("\"2001-02-29\"^^xsd:date"),
+        outcome("\"x\"^^xsd:integer")
+    );
+}
+
+/// An invalid literal of a datatype outside the map refuses no write: an update and a load are
+/// taken in each mode, under the datatype's own range too.
+#[test]
+fn an_invalid_literal_of_a_datatype_outside_the_map_refuses_no_write() {
+    let mut unmet = Vec::new();
+    for ruleset in ["owl2-rl", "owl2-ql", "owl2-dl"] {
+        for (literal, range) in [
+            ("\"2001-02-29\"^^xsd:date", "xsd:date"),
+            ("\"1 year\"^^xsd:duration", "xsd:duration"),
+            ("\"x\"^^xsd:error", "xsd:error"),
+        ] {
+            let data = [
+                format!(":a :d {literal} ."),
+                format!(":d a owl:DatatypeProperty ; rdfs:range {range} . :a :d {literal} ."),
+            ];
+            for data in data {
+                let pipeline = open(ruleset, None);
+                if let Err(why) = commit(&pipeline, &format!("INSERT DATA {{ {data} }}")) {
+                    unmet.push(format!("{ruleset}, an update, {data}: {why}"));
+                }
+                let dir = tempfile::tempdir().expect("dir");
+                let file = dir.path().join("data.ttl");
+                let prefixes = PREFIXES
+                    .replace("PREFIX ", "@prefix ")
+                    .replace("> ", "> . ");
+                std::fs::write(&file, format!("{prefixes}{data}")).expect("the file");
+                let pipeline = open(ruleset, None);
+                let loaded = pipeline.store().bulk_load(&nrese_store::BulkLoadRequest {
+                    files: vec![file],
+                    replace: false,
+                    graph: nrese_store::GraphTarget::DefaultGraph,
+                    invalid: Some(nrese_store::InvalidStatements::Strict),
+                });
+                if let Err(why) = loaded {
+                    unmet.push(format!("{ruleset}, a load, {data}: {why}"));
+                }
+            }
+        }
+    }
+    assert_none(&unmet, "a write is refused");
 }
 
 /// A well-typed literal keeps the profile's normal verdict. Under an integer range, both

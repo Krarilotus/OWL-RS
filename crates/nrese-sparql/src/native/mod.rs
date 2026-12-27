@@ -50,6 +50,8 @@ use reads::{Buffer, List, Reads};
 mod pushdown;
 pub(crate) use pushdown::{certain, per_solution};
 #[cfg(test)]
+mod bind_charge_tests;
+#[cfg(test)]
 mod budget_tests;
 #[cfg(test)]
 mod column_read_tests;
@@ -1399,9 +1401,11 @@ pub(crate) fn supported(pattern: &GraphPattern) -> bool {
         }
         GraphPattern::Values { .. } => true,
         GraphPattern::OrderBy { inner, expression } => {
+            // A key without an `EXISTS` is decided by the first look: nothing is copied for it.
             supported(inner)
-                && expression.iter().all(|e| match e {
-                    OrderExpression::Asc(e) | OrderExpression::Desc(e) => expr::supported(e),
+                && expression.iter().all(|key| {
+                    let e = key.expression();
+                    expr::supported(e) || exists::supported_expression(e, &[])
                 })
         }
         GraphPattern::Project { inner, .. }
@@ -1511,12 +1515,8 @@ fn scans_everywhere(pattern: &GraphPattern, graph: &Variable, spatial: bool) -> 
 
 /// True if `expression` holds an `EXISTS` at any depth.
 fn contains_any_exists(expression: &Expression) -> bool {
-    expression.find(&mut is_exists)
-}
-
-fn is_exists(node: nrese_sparql_syntax::visit::Node<'_>) -> bool {
     use nrese_sparql_syntax::visit::Node;
-    matches!(node, Node::Expression(Expression::Exists(_)))
+    expression.find(&mut |node| matches!(node, Node::Expression(Expression::Exists(_))))
 }
 
 fn supported_term(term: &TermPattern) -> bool {
@@ -1741,13 +1741,11 @@ struct Context<'a> {
     /// where its mode is decided: every fold of a join's inputs then keeps their written order
     /// ([`Context::fold_inputs`]), so that no reordered rows leave such a call unmade.
     calls_required: bool,
-    /// Whether an `EXISTS` pattern is being evaluated ([`Context::exists_eval`]).
-    in_exists: Cell<bool>,
-    /// Whether an OPTIONAL of the query holds a call beside other patterns
-    /// ([`sideways::calls`]): it gets its rows from them only where the rows before may lack
-    /// a variable they share, as a UNION's arms may, so a LIMIT leaves out none in such a query
-    /// ([`Context::few_of`]). Goes once such a call gets them always.
-    grouped_calls: bool,
+    /// Whether a LIMIT leaves the query's BINDs and UNIONs whole ([`sideways::calls`],
+    /// [`Context::few_of`]): where it calls an endpoint, so that each call is made as without the
+    /// LIMIT, or an OPTIONAL holds a vector search beside other patterns, which gets its rows from
+    /// them only where the rows before may lack a variable they share, as a UNION's arms may.
+    reads_whole: bool,
     /// [`QueryOptions::cross_chunk_rows`].
     cross_chunk_rows: usize,
     /// [`QueryOptions::stream_rows`].
@@ -1913,7 +1911,7 @@ impl<'a> Context<'a> {
         dataset: Option<&nrese_sparql_syntax::algebra::QueryDataset>,
         base: Option<&nrese_rdf::Iri<String>>,
         as_written: bool,
-        (calls_required, grouped_calls, draws): (bool, bool, bool),
+        (calls_required, reads_whole, draws): (bool, bool, bool),
     ) -> Self {
         use crate::dataset::{DefaultGraph, ResolvedDataset};
         let resolved = ResolvedDataset::resolve(
@@ -1972,8 +1970,7 @@ impl<'a> Context<'a> {
             asked_as_written: options.as_written,
             draws,
             calls_required,
-            in_exists: Cell::new(false),
-            grouped_calls,
+            reads_whole,
             spatial_rewrite: !options.geosparql_stated_only,
             cross_chunk_rows: options.cross_chunk_rows.unwrap_or(CROSS_CHUNK_ROWS).max(1),
             stream_rows: options.stream_rows,
@@ -2662,9 +2659,12 @@ impl<'a> Context<'a> {
     /// keeps every left row; not of a vector search, which ranks them all), a projection
     /// passes it through, and an expression over one pattern is evaluated for the rows kept, if
     /// they are few ([`Context::few_of`]); then a UNION is read arm by arm, and stops at the one
-    /// that brings enough. Anything else is evaluated whole: so is an OPTIONAL
-    /// with an `EXISTS` that may hold a call, which a row cut off may be the one to need.
+    /// that brings enough. Anything else is evaluated whole. A SERVICE with a written IRI is asked
+    /// in an OPTIONAL after no rows too, on its own: its failure fails the query. So it is where the
+    /// rows have more values than one request takes, or the block may not bind them: once, without
+    /// them.
     fn eval_limited(&self, pattern: &GraphPattern, limit: usize) -> NativeResult<Solutions> {
+        let is_search = |p: &GraphPattern| matches!(p, GraphPattern::Service { name, .. } if vectors::is_search(name));
         match pattern {
             GraphPattern::Project { inner, variables } => {
                 let solutions = self.eval_limited(inner, limit)?;
@@ -2674,12 +2674,9 @@ impl<'a> Context<'a> {
                 left,
                 right,
                 expression,
-            } if !self.as_written
-                && !(self.calls_required
-                    && (expression.as_ref().is_some_and(contains_any_exists)
-                        || right.find(&mut is_exists)))
-                && !matches!(&**right, GraphPattern::Service { name, .. } if vectors::is_search(name)) =>
-            {
+            } if !self.as_written && (self.reads_whole || !is_search(right)) => {
+                // A vector search ranks all rows; the calls before it are as under the LIMIT.
+                let limit = if is_search(right) { usize::MAX } else { limit };
                 let mut left = self.eval_limited(left, limit)?;
                 // A call is given the rows it is asked for, and no more.
                 if let GraphPattern::Service {
@@ -2689,11 +2686,30 @@ impl<'a> Context<'a> {
                 } = &**right
                 {
                     left.table.slice(0, Some(limit));
-                    let attach = federation::Attach::Optional(expression.as_ref());
-                    return self.service_attached(name, inner, *silent, left, attach);
+                    let written =
+                        matches!(name, NamedNodePattern::NamedNode(_)) && !is_search(right);
+                    let many = |keys: Solutions| {
+                        let many = keys.table.len() > crate::service::BIND_CHUNK;
+                        self.consumed(keys);
+                        many
+                    };
+                    // A value the block may leave unbound would join each of its rows.
+                    let certain = pushdown::certain(inner);
+                    let open = |v: &Variable| left.column(v).is_some() && !certain.contains(v);
+                    let more = || {
+                        left.table.len() > crate::service::BIND_CHUNK
+                            && self.keys(&left, &certain).is_some_and(many)
+                    };
+                    let alone =
+                        left.table.is_empty() || sets::in_scope(inner).iter().any(open) || more();
+                    if !written || !alone {
+                        let attach = federation::Attach::Optional(expression.as_ref());
+                        return self.service_attached(name, inner, *silent, left, attach);
+                    }
                 }
                 self.optional(left, right, expression.as_ref())
             }
+            _ if limit == usize::MAX => self.eval(pattern),
             GraphPattern::Bgp { .. }
                 if !self.as_written
                     && self.few_of(limit, pattern)
@@ -2763,12 +2779,13 @@ impl<'a> Context<'a> {
     /// each: up to there, pages of ten evaluate about a twentieth of the pattern's rows between
     /// them (550 of 10,000). That bounds the rows evaluated, not the scan: where a variable
     /// repeats in the pattern, each page reads until it has its rows. What a page of a join
-    /// costs isn't known before.
+    /// costs isn't known before. Never few where a call reads them all ([`Self::reads_whole`]).
     fn few_of(&self, limit: usize, pattern: &GraphPattern) -> bool {
         match pattern {
+            GraphPattern::Extend { .. } | GraphPattern::Union { .. } if self.reads_whole => false,
             GraphPattern::Extend { inner, .. } => self.few_of(limit, inner),
             GraphPattern::Union { inputs } => {
-                !self.grouped_calls && (inputs.first()).is_some_and(|i| self.few_of(limit, i))
+                (inputs.first()).is_some_and(|i| self.few_of(limit, i))
             }
             GraphPattern::Bgp { patterns } if patterns.len() == 1 => {
                 (limit as f64).powi(2) <= self.estimate(pattern)
@@ -2794,12 +2811,7 @@ impl<'a> Context<'a> {
                 Some(column) => solutions.table.column(column).to_vec(),
                 None => vec![UNDEF; solutions.table.len()],
             };
-            let mut solutions = solutions;
-            let mut columns = std::mem::take(&mut solutions.table).into_columns();
-            columns.push(values);
-            solutions.vars.push(variable.clone());
-            solutions.table = IdTable::from_columns(columns);
-            return self.produced(solutions);
+            return self.with_column(solutions, variable, values);
         }
         let (solutions, plain, added) = if contains_any_exists(expression) {
             self.with_exists(solutions, expression)?
@@ -2833,12 +2845,24 @@ impl<'a> Context<'a> {
         for row in 0..solutions.table.len() {
             values.push(value(row)?);
         }
-        let mut solutions = self.drop_added(solutions, added)?;
-        let mut columns = std::mem::take(&mut solutions.table).into_columns();
-        columns.push(values);
-        solutions.vars.push(variable.clone());
-        solutions.table = IdTable::from_columns(columns);
-        self.produced(solutions)
+        let solutions = self.drop_added(solutions, added)?;
+        self.with_column(solutions, variable, values)
+    }
+
+    /// `solutions` (charged) with `values` as `variable`'s column: that alone is charged, the
+    /// others keep their charge ([`Self::reshaped`]).
+    fn with_column(
+        &self,
+        solutions: Solutions,
+        variable: &Variable,
+        values: Vec<u64>,
+    ) -> NativeResult<Solutions> {
+        let growth = values.capacity().saturating_mul(size_of::<u64>());
+        self.reshaped(solutions, growth, |mut solutions| {
+            solutions.table.push_column(values);
+            solutions.vars.push(variable.clone());
+            solutions
+        })
     }
 
     fn eval_operator(&self, pattern: &GraphPattern) -> NativeResult<Solutions> {
@@ -2991,9 +3015,9 @@ impl<'a> Context<'a> {
                     });
                     let rows = match (missing, input) {
                         (None, _) => self.eval(input)?,
-                        // Enough: the arm adds its columns alone, but a call to a named endpoint
-                        // in it is made, for its error.
-                        (Some(0), _) if !sideways::calls_required_service(input) => {
+                        // Enough: the arm adds its columns alone. It holds no call to an endpoint
+                        // ([`Context::reads_whole`]).
+                        (Some(0), _) => {
                             let mut vars = Vec::new();
                             bound_variables(input, &mut vars);
                             let table = IdTable::new(vars.len());
@@ -3002,9 +3026,6 @@ impl<'a> Context<'a> {
                                 table,
                                 ordered: false,
                             }
-                        }
-                        (Some(0), GraphPattern::Service { name, inner, .. }) => {
-                            self.service(name, &federation::one_row(inner), false)?
                         }
                         (Some(missing), _) => self.eval_limited(input, missing)?,
                     };
@@ -3027,7 +3048,7 @@ impl<'a> Context<'a> {
                 self.extend_all(solutions, bindings)
             }
             GraphPattern::Minus { left, right } => {
-                let left = self.eval(left)?;
+                let mut left = self.eval(left)?;
                 let right = match self.looked_up(&left, right)? {
                     Some(found) => found,
                     None => self.eval(right)?,
@@ -3037,22 +3058,20 @@ impl<'a> Context<'a> {
                     self.consumed(right);
                     return Ok(left);
                 }
-                let mut table = left.table;
-                if has_undef(&table, &lk) || has_undef(&right.table, &rk) {
+                // Its rows go in place and its columns keep their room: so does its charge.
+                let table = &mut left.table;
+                if has_undef(table, &lk) || has_undef(&right.table, &rk) {
                     // A row goes if a compatible row shares a variable both bind.
-                    let removed = compatible_mask(&table, &right.table, &lk, &rk, true)
+                    let removed = compatible_mask(table, &right.table, &lk, &rk, true)
                         .map_err(QueryEvaluationError::from)?;
                     table.retain_mask(&removed.iter().map(|r| !r).collect::<Vec<_>>());
                 } else {
-                    anti_join_in_place(&mut table, &right.table, &lk, &rk)
+                    anti_join_in_place(table, &right.table, &lk, &rk)
                         .map_err(QueryEvaluationError::from)?;
                 }
                 self.consumed(right);
-                self.produced(Solutions {
-                    vars: left.vars,
-                    table,
-                    ordered: left.ordered,
-                })
+                self.check()?;
+                Ok(left)
             }
             GraphPattern::Values {
                 variables,
@@ -6748,10 +6767,11 @@ impl<'a> Context<'a> {
     /// reordered table, charged before they are made. Keys that order nothing are left out,
     /// however many the query names: a variable no row binds (unbound in every row, all rows
     /// tie, §15.1), and an expression an earlier key has (it only meets that key's ties,
-    /// which it ties too), unless drawn per row (`RAND()`).
+    /// which it ties too), unless drawn per row (`RAND()`). An `EXISTS` in a key is a column
+    /// while the keys are read ([`Self::with_exists`]).
     fn order_by(
         &self,
-        solutions: Solutions,
+        mut solutions: Solutions,
         keys: &[OrderExpression],
         limit: Option<usize>,
     ) -> NativeResult<Solutions> {
@@ -6767,6 +6787,16 @@ impl<'a> Context<'a> {
                 && deciding.iter().any(|earlier| expression(earlier) == e);
             if !unbound && !repeated {
                 deciding.push(key.clone());
+            }
+        }
+        let mut added = 0;
+        for key in &mut deciding {
+            let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = key;
+            if contains_any_exists(e) {
+                let (with_columns, plain, columns) = self.with_exists(solutions, e)?;
+                solutions = with_columns;
+                *e = plain;
+                added += columns;
             }
         }
         let keys = &deciding[..];
@@ -6834,6 +6864,7 @@ impl<'a> Context<'a> {
         // Only the order is left of the scratch, and charged.
         held.resize(order.capacity().saturating_mul(8))
             .map_err(memory)?;
+        let solutions = self.drop_added(solutions, added)?;
         // The rows in that order: a table made of the charged one.
         let width = solutions.table.width();
         let growth = order.len().saturating_mul(8).saturating_mul(width.max(1));

@@ -345,12 +345,13 @@ pub(crate) fn plan_status(
     store: &StoreService,
     read: Revision<'_>,
     prepared: &PreparedQuery,
+    mode: DlAnswers,
     cancellation: &CancellationToken,
 ) -> StoreResult<crate::Claim> {
     let analysis = analyse(prepared.query());
     let decided = decided(store, read.snapshot(), prepared, cancellation)?;
     let status = match decided.as_ref() {
-        Ok(at) => plan_status_built(store, prepared, &analysis, at, cancellation)?,
+        Ok(at) => plan_status_built(store, (prepared, &analysis, mode), at, cancellation)?,
         Err(why) => fallback(store, prepared, why),
     };
     Ok(composed(
@@ -1563,10 +1564,11 @@ pub(crate) const UNCHECKED: &str = "the data are not yet checked for an ill-type
 /// Whether `id` is an ill-typed literal (RDF 1.1 Concepts §3.3): a datatype of the OWL 2
 /// datatype map, a lexical form outside its lexical space, as the map's owner decides it
 /// (`nrese_xsd::owl::Value::parse`, which the RL datatype rules and the DL reader read too);
-/// or an `rdf:JSON` literal outside its lexical space (`nrese_dl::datatypes::json_lexical_space`).
+/// or one of XML Schema's others, such as `xsd:date` (`is_ill_typed_outside_map`); or an
+/// `rdf:JSON` literal outside its lexical space (`nrese_dl::datatypes::json_lexical_space`).
 /// An inline literal is a canonical form of its datatype, so only the dictionary's are read.
 pub(crate) fn is_ill_typed(id: TermId, decode: &dyn Fn(TermId) -> Option<Term>) -> bool {
-    use nrese_xsd::owl::{Datatype, LiteralError, Value};
+    use nrese_xsd::owl::{Datatype, LiteralError, Value, is_ill_typed_outside_map};
     if !id.kind().is_dictionary_literal() {
         return false;
     }
@@ -1582,6 +1584,7 @@ pub(crate) fn is_ill_typed(id: TermId, decode: &dyn Fn(TermId) -> Option<Term>) 
         None => {
             iri == "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON"
                 && !nrese_dl::datatypes::json_lexical_space(literal.value())
+                || is_ill_typed_outside_map(iri, literal.value())
         }
     }
 }
@@ -1966,8 +1969,7 @@ pub(crate) fn negation_rule(
 
 fn plan_status_built(
     store: &StoreService,
-    prepared: &PreparedQuery,
-    analysis: &Analysis,
+    (prepared, analysis, mode): (&PreparedQuery, &Analysis, DlAnswers),
     (snapshot, view): &(Snapshot, Arc<View>),
     cancellation: &CancellationToken,
 ) -> StoreResult<Status> {
@@ -2028,7 +2030,8 @@ fn plan_status_built(
         status.path("closed-predicates");
         return Ok(status);
     }
-    if view.unavailable.is_some() {
+    if view.unavailable.is_some() && !proves_candidates((prepared, analysis, mode), view, snapshot)
+    {
         return Ok(status);
     }
     status.add(
@@ -2158,6 +2161,24 @@ pub(crate) enum Read {
     Lower(Snapshot),
 }
 
+/// Whether a read goes on past a U1 that bounds no answer, to its candidates: its only gaps data
+/// values it invents or can't read ([`View::invents_only`]); in the default mode; a monotone read, no CONSTRUCT;
+/// and U1 has facts beyond L on what it reads that an answer can name. The plan and the run ask
+/// it alike. Each candidate returned is proved, so the read stays sound; its status keeps U1's
+/// reason (added before every path), never `complete`.
+fn proves_candidates(
+    (prepared, analysis, mode): (&PreparedQuery, &Analysis, DlAnswers),
+    view: &View,
+    snapshot: &Snapshot,
+) -> bool {
+    view.invents_only()
+        && mode == DlAnswers::CertainWhereComplete
+        && analysis.not_monotone.is_none()
+        && !matches!(prepared.query(), Query::Construct { .. })
+        && !no_gap(analysis, view, snapshot)
+        && !no_named_gap(analysis, view, snapshot)
+}
+
 fn decide_answers(
     store: &StoreService,
     prepared: &PreparedQuery,
@@ -2231,7 +2252,8 @@ fn decide_answers(
         #[cfg(not(debug_assertions))]
         return Ok(status.stream(lower_view(view)));
     }
-    if view.unavailable.is_some() {
+    if view.unavailable.is_some() && !proves_candidates((prepared, analysis, mode), view, snapshot)
+    {
         return Ok(status.stream(lower_view(view)));
     }
     if mode == DlAnswers::Sound {
@@ -2466,7 +2488,8 @@ fn decide_answers(
         }
         (lower, _) => (lower, Counts::default(), None),
     };
-    if counts.upper == Some(counts.lower) {
+    // A U1 that bounds no answer ([`proves_candidates`]) claims no equality of bounds.
+    if counts.upper == Some(counts.lower) && view.unavailable.is_none() {
         status.path("bounds-equal");
     }
     if counts.unresolved > 0 {

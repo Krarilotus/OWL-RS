@@ -177,6 +177,8 @@ cap_gb = 6
 systems = ["nemo:owl2-rl", "jena:owl-horst", "graphdb:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 hangs = { "jena:owl-horst" = "6 Oct 2026: Jena's OWL rules gave no answer to the count within 900 s nor to q01 after 27 min in all (lazy reasoning over a 1.3 M-pair clique); stopped, recorded, not run again" }
 pinned = "NRESE 5 Oct 2026, the closure Nemo and owlrl agree with (run record office-b); 21 Nov 2026 +12 (1,399,563 to 1,399,575): the rule table's premise-free statements this data doesn't already hold (prp-ap, cls-nothing1) and owl:Nothing's scm-cls statements, by a diff of both closures"
+# LUBM 10 under OWL 2 RL infers 830,018 statements, Nemo's 829,971 and 47 that its rule file leaves out:
+# ../reasoning/nemo/README.md. The three equality cases build on this count too.
 [[case]]
 name = "rl-single-thread"
 area = "reasoning"
@@ -187,12 +189,16 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl2-rl", "--reason-runs", "6", "--threads", "1"]
 queries = ""
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: the statements without a premise (benches/reasoning/nemo/README.md)" } }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out (benches/reasoning/nemo/README.md)"
 route = {}
 cap_gb = 4
 systems = ["nemo:owl2-rl"]
 home_turf = "glog-vlog"
 
+# LUBM 10 under full RDFS infers 526,325 statements, Nemo's 526,313 and 12 about two more datatypes:
+# ../reasoning/nemo/README.md.
 [[case]]
 name = "rdfs-full-lubm10"
 area = "reasoning"
@@ -203,11 +209,14 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "rdfs-full", "--reason-runs", "25", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 526325 }
+pinned = "Nemo's 526,313 by W3C's patterns and axioms, and six statements for each of two more datatypes (benches/reasoning/nemo/README.md)"
 route = {}
 cap_gb = 4
 systems = ["qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 
+# No answer check: RDFS-Plus is a named selection of rules, not a specification, so no other engine's rules
+# could be written for it but from ours, and they would only repeat us.
 [[case]]
 name = "rdfs-plus-lubm10"
 area = "reasoning"
@@ -223,6 +232,11 @@ route = {}
 cap_gb = 4
 systems = ["graphdb:rdfs-plus", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 
+# No answer check: NRESE leaves out kinds of statement that ter Horst's rules derive, as others print them:
+# every term `sameAs` itself and a `Resource`; classes, properties and lists declared as such; each class and
+# property a subclass, subproperty or equivalent of itself, and each class a subclass of `Resource`; and RDFS's
+# own axioms with what they say of its datatypes. What NRESE infers on LUBM 1 those rules derive too. The
+# paper with his axioms for the OWL words isn't at hand, so whether they would add more isn't known.
 [[case]]
 name = "horst-lubm10"
 area = "reasoning"
@@ -331,6 +345,21 @@ cap_gb = 6
 systems = ["nemo:custom", "jena:custom", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 home_turf = "nemo"
 rewrite = "expressible"
+
+[[case]]
+name = "custom-two-classes"
+area = "reasoning"
+what = "one Notation3 user rule over 20,000 people and 4,000 courses: a person who takes a course is a student. Its two class conditions meet only through the statement between them, so the order in which the rule's conditions are joined is what the case measures: read one after the other, the classes pair every person with every course"
+semantics = "custom"
+data = "takers people=20000 courses=4000"
+args = ["--reason", "custom", "--rules", "/src/benches/fast/rules/students.n3", "--reason-runs", "3"]
+queries = "students"
+metric = "reason.p50_ms"
+check = { "q.students.value" = "expect.students", "reason.inferred" = "expect.students" }
+route = {}
+cap_gb = 4
+systems = []
+
 # --- maintenance: commits, deletions, readers -------------------------------------------------
 
 [[case]]
@@ -1177,7 +1206,7 @@ guards = ["DL: ∃R.D ⊑ C over a non-simple R read as D ⊑ ∀R⁻.C (Horn), 
 name = "dl-transitive-400"
 absent = { main = "OWL 2 DL tableau (tableau_consistency)" }
 area = "dl"
-what = "the same shape with 400 definitions: Konclude decides it in 0.6 s; NRESE gives up (the frontier)"
+what = "the same shape with 400 definitions, asked of the tableau's search alone, without the parts of the server that decide before it: the search's frontier. What a user gets is dl-transitive-400-consistency"
 semantics = "dl"
 data = "dl-transitive definitions=400"
 tool = "tableau"
@@ -1189,9 +1218,68 @@ route = {}
 cap_gb = 4
 outcome = "gave-up"
 frontier = { timeout_s = 300 }
-known = "gives up from 50 definitions on 6 Oct 2026 (25: 27 s); Konclude 0.6 s, Openllet and HermiT time out at 120 s"
-systems = ["konclude:dl", "openllet:dl", "hermit:dl"]
+known = "the search alone gives up on this shape"
+systems = []
+
+[[case]]
+name = "dl-transitive-200-consistency"
+area = "dl"
+what = "dl-transitive's shape with 200 definitions, asked as a user asks: loaded into a fresh server under OWL 2 DL as one write, in which it decides the ontology's consistency; then its word. The time is that write"
+semantics = "dl"
+data = "dl-transitive definitions=200"
+tool = "endpoint-consistency"
+metric = "whole_ms"
+phases = ["request"]
+check = { "answer" = "expect.answer" }
+cap_gb = 6
+systems = ["konclude:dl"]
 home_turf = "konclude"
+
+[[case]]
+name = "dl-transitive-400-consistency"
+area = "dl"
+what = "dl-transitive's shape with 400 definitions, asked as a user asks: loaded into a fresh server under OWL 2 DL as one write, in which it decides the ontology's consistency; then its word. The time is that write"
+semantics = "dl"
+data = "dl-transitive definitions=400"
+tool = "endpoint-consistency"
+metric = "whole_ms"
+phases = ["request"]
+check = { "answer" = "expect.answer" }
+cap_gb = 6
+systems = ["konclude:dl"]
+home_turf = "konclude"
+
+[[case]]
+name = "dl-transitive-200-classify"
+area = "dl"
+what = "dl-transitive's shape with 200 definitions, classified as a user asks for it: loaded into a fresh server, then GET /dataset/classification. The time is that request alone; the memory holds the load"
+semantics = "dl"
+data = "dl-transitive definitions=200"
+tool = "endpoint-classify"
+metric = "whole_ms"
+phases = ["request"]
+check = { "subsumptions" = "expect.subsumptions" }
+cap_gb = 6
+systems = ["konclude:dl"]
+home_turf = "konclude"
+
+[[case]]
+name = "dl-transitive-400-classify"
+area = "dl"
+what = "dl-transitive's shape with 400 definitions, classified as a user asks for it: loaded into a fresh server, then GET /dataset/classification. The time is that request alone; the memory holds the load"
+semantics = "dl"
+data = "dl-transitive definitions=400"
+tool = "endpoint-classify"
+metric = "whole_ms"
+phases = ["request"]
+check = { "subsumptions" = "expect.subsumptions" }
+timeout_s = 60
+outcome = "timeout"
+known = "the classification of 400 such definitions doesn't end within the case's limit"
+cap_gb = 6
+systems = ["konclude:dl"]
+home_turf = "konclude"
+
 [[case]]
 name = "dl-number"
 absent = { main = "OWL 2 DL tableau (tableau_consistency)" }
@@ -1554,7 +1642,9 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl2-rl", "--reason-runs", "30", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: the statements without a premise (benches/reasoning/nemo/README.md)" } }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out (benches/reasoning/nemo/README.md)"
 route = { "peak_mib" = "<= 2048" }
 cap_gb = 2
 systems = []
@@ -2591,7 +2681,9 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl2-rl", "--reason-runs", "30", "--runs", "30", "--count-allocations"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: the statements without a premise (benches/reasoning/nemo/README.md)" } }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out (benches/reasoning/nemo/README.md)"
 route = {}
 cap_gb = 4
 systems = []
@@ -2946,6 +3038,36 @@ systems = []
 est_min = 1
 
 [[case]]
+name = "search-forms-ql"
+area = "query"
+what = "a text search in five forms under OWL 2 QL, over a property that an axiom generates: alone; joined with that property, written as a list with one output and with three; beside a join that shares nothing with it; and with three outputs beside every statement of the property. 2 to 60 rows, and 3,060 for the last"
+semantics = "owl2-ql"
+data = "tiny things=2000 scarce=1"
+args = ["--reason", "owl2-ql", "--runs", "50", "--batch", "20"]
+queries = "search-forms-ql"
+metric = "sum_p50_ms"
+check = { "q.alone.rows" = "expect.hits", "q.beside.rows" = "expect.beside", "q.list.rows" = "expect.scarce", "q.outputs.rows" = "expect.outputs", "q.scores.rows" = "expect.scarce" }
+route = { "q.alone.operators" = "has text search", "q.beside.operators" = "has text search", "q.list.operators" = "has text search", "q.outputs.operators" = "has text search", "q.scores.operators" = "has text search" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "tiny-ql-axioms"
+area = "query"
+what = "tiny-ql's three questions beside 900 more axioms that none of them asks about: whether preparing a tiny one costs by the size of the ontology"
+semantics = "owl2-ql"
+data = "tiny things=2000 axioms=300"
+args = ["--reason", "owl2-ql", "--runs", "50", "--batch", "100"]
+queries = "tiny-ql"
+metric = "sum_p50_ms"
+check = { "q.join.rows" = "expect.few", "q.search.rows" = "expect.rare", "q.search-exists.rows" = "expect.found" }
+route = { "q.join.operators" = "has union", "q.search.operators" = "has text search", "q.search-exists.operators" = "has semi join" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "filter-pattern"
 area = "operator"
 what = "a FILTER with one regular expression, a word in ing and a word in small letters after it, over 65,536 short texts, one thread. Read by time, not by count: what a search costs here lies in memory and shared tables, which instructions don't show"
@@ -3080,7 +3202,9 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl2-rl", "--reason-runs", "30"]
 queries = ""
 metric = "reason.p50_ms"
-check = {}
+check = { "reason.inferred" = 830018 }
+older = { "v1.5.0" = { check = { "reason.inferred" = 830003 }, why = "15 fewer: the statements without a premise (benches/reasoning/nemo/README.md)" } }
+pinned = "Nemo's 829,971 by the W3C rules and the 47 its rule file leaves out (benches/reasoning/nemo/README.md)"
 route = {}
 cap_gb = 4
 systems = []
@@ -3104,10 +3228,8 @@ systems = []
 guards = ["investigation #1, #2, B2"]
 
 # What the three equality cases infer, derived from the OWL 2 RL rules (Profiles, section 4.3), not read
-# from a run. LUBM 10 alone gives 830,018 statements: 829,971 that Nemo derives with the W3C tables
-# (benches/reasoning/nemo/README.md), 32 of dt-type1 (one a datatype), and 15 that need no premise:
-# prp-ap's nine annotation properties, cls-thing and cls-nothing1, and scm-cls for Thing and Nothing
-# (each its own subclass and equivalent). An equality adds, by eq-sym and eq-trans, four sameAs
+# from a run: LUBM 10's 830,018 statements (../reasoning/nemo/README.md) and what the equality
+# adds. An equality adds, by eq-sym and eq-trans, four sameAs
 # statements for a class of two (both directions, and each member to itself), and by eq-rep-s and
 # eq-rep-o every statement of one member to the other.
 # - eq-lubm10-one, GraduateStudent1 and 2 of Department0: 31. sameAs: 3, the fourth is asserted.
@@ -3510,6 +3632,21 @@ cap_gb = 3
 systems = []
 est_min = 2
 pinned = "NRESE's answers, each the same rows as Oxigraph 0.4.11's on the same file"
+
+[[case]]
+name = "kept-answers"
+area = "cache"
+what = "a query that hasn't been asked, computed and its answer kept: 2,000 rows with a computed text in each, the same rows without it, and 10,000 points in time. The cache has the size a store has by default and is emptied before each execution"
+semantics = "none"
+data = "social people=5000"
+queries = "kept-answers"
+args = ["--runs", "50", "--batch", "20", "--cache-bytes", "default", "--cache-hits", "--empty-cache"]
+metric = "sum_p50_ms"
+check = { "q.computed.rows" = 2000, "q.computed.cache_hits" = 0, "q.computed.cache_entries" = ">= 1", "q.plain.rows" = 2000, "q.plain.cache_hits" = 0, "q.plain.cache_entries" = ">= 1", "q.times.rows" = 10000 }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
 
 [[case]]
 name = "cache-replay-cached"
