@@ -54,8 +54,8 @@ pub(super) fn changes_at(node: &GraphPattern) -> bool {
 }
 
 /// What a filter's copies take, charged before they are made: `false` if refused. A copy is
-/// made only for a second input that takes the same conjunct ([`spread`]). A conjunct whose
-/// copies are refused stays above, and the caller refuses the pattern.
+/// made only for a second input that takes the same conjunct. A conjunct whose copies are
+/// refused stays above, and the caller refuses the pattern.
 pub(super) type Charge<'c> = &'c dyn Fn(usize) -> bool;
 
 /// `pattern` with its filters pushed down, in every sub-pattern; their copies charged to
@@ -243,7 +243,8 @@ fn sink(
         |inner: Box<GraphPattern>, conjunct| Box::new(place(conjunct, variables, *inner, charge));
     let entered =
         |inner: Box<GraphPattern>, conjunct| Box::new(enter(conjunct, variables, *inner, charge));
-    // Whether its copies for `inputs` have room: one fewer than it goes into.
+    // Whether its copies for `inputs` have room: one fewer than it goes into, as `repeat_n`
+    // gives the last the conjunct itself.
     let copies = |inputs: usize| {
         inputs <= 1 || charge((inputs - 1).saturating_mul(Node::Expression(&conjunct).held_bytes()))
     };
@@ -255,9 +256,14 @@ fn sink(
             if count == 0 || !copies(count) {
                 return Err(Box::new((conjunct, GraphPattern::Join { inputs })));
             }
-            let put = |conjunct, input| place(conjunct, variables, input, charge);
+            let mut each = std::iter::repeat_n(conjunct, count);
             Ok(GraphPattern::Join {
-                inputs: spread(conjunct, inputs, &into, put),
+                inputs: (inputs.into_iter().zip(into))
+                    .map(|(input, into)| match into.then(|| each.next()).flatten() {
+                        Some(conjunct) => place(conjunct, variables, input, charge),
+                        None => input,
+                    })
+                    .collect(),
             })
         }
         GraphPattern::LeftJoin {
@@ -277,10 +283,11 @@ fn sink(
             Err(Box::new((conjunct, GraphPattern::Union { inputs })))
         }
         GraphPattern::Union { inputs } => {
-            let into = vec![true; inputs.len()];
-            let put = |conjunct, input| enter(conjunct, variables, input, charge);
+            let each = std::iter::repeat_n(conjunct, inputs.len());
             Ok(GraphPattern::Union {
-                inputs: spread(conjunct, inputs, &into, put),
+                inputs: (inputs.into_iter().zip(each))
+                    .map(|(input, conjunct)| enter(conjunct, variables, input, charge))
+                    .collect(),
             })
         }
         // Conjuncts that end at the same place make one filter: the executor reads the
@@ -333,28 +340,6 @@ fn sink(
         }),
         other => Err(Box::new((conjunct, other))),
     }
-}
-
-/// `inputs` with `conjunct` `put` into each that `into` marks: moved into the last of them,
-/// copied for the others.
-fn spread(
-    conjunct: Expression,
-    inputs: Vec<GraphPattern>,
-    into: &[bool],
-    put: impl Fn(Expression, GraphPattern) -> GraphPattern,
-) -> Vec<GraphPattern> {
-    let last = into.iter().rposition(|&into| into);
-    let mut conjunct = Some(conjunct);
-    let mut own = |i: usize| match last == Some(i) {
-        true => conjunct.take(),
-        false => conjunct.clone(),
-    };
-    (inputs.into_iter().zip(into).enumerate())
-        .map(|(i, (input, &into))| match into.then(|| own(i)).flatten() {
-            Some(conjunct) => put(conjunct, input),
-            None => input,
-        })
-        .collect()
 }
 
 /// The conjuncts of `a && b && …`.
@@ -540,24 +525,30 @@ mod tests {
         rewritten(&format!("SELECT * WHERE {{ {group} }}"))
     }
 
-    fn rewritten(query: &str) -> String {
+    /// The WHERE clause of a SELECT.
+    fn parsed(query: &str) -> GraphPattern {
         let prefixed = format!("PREFIX : <http://example.com/> {query}");
-        let Query::Select { pattern, .. } = SparqlParser::new().parse_query(&prefixed).unwrap()
-        else {
-            panic!("not a SELECT");
-        };
-        let text = push_filters(pattern).to_string();
+        match SparqlParser::new().parse_query(&prefixed).unwrap() {
+            Query::Select { pattern, .. } => pattern,
+            _ => panic!("not a SELECT"),
+        }
+    }
+
+    /// The WHERE clause of `SELECT * WHERE { … }`.
+    fn group_of(group: &str) -> GraphPattern {
+        parsed(&format!("SELECT * WHERE {{ {group} }}"))
+    }
+
+    fn rewritten(query: &str) -> String {
+        let text = push_filters(parsed(query)).to_string();
         text.replace("http://example.com/", "")
     }
 
     /// The same, for a group whose filters are already where they belong.
     fn written(group: &str) -> String {
-        let prefixed = format!("PREFIX : <http://example.com/> SELECT * WHERE {{ {group} }}");
-        let Query::Select { pattern, .. } = SparqlParser::new().parse_query(&prefixed).unwrap()
-        else {
-            panic!("not a SELECT");
-        };
-        pattern.to_string().replace("http://example.com/", "")
+        group_of(group)
+            .to_string()
+            .replace("http://example.com/", "")
     }
 
     #[test]
@@ -603,11 +594,7 @@ mod tests {
             // LIMIT: the filter sees only the rows the subquery returns.
             "{ SELECT ?a WHERE { ?a :p ?b } LIMIT 3 } FILTER(?a = :x)",
         ] {
-            let query = format!("PREFIX : <http://example.com/> SELECT * WHERE {{ {group} }}");
-            let Query::Select { pattern, .. } = SparqlParser::new().parse_query(&query).unwrap()
-            else {
-                panic!("not a SELECT");
-            };
+            let pattern = group_of(group);
             assert_eq!(push_filters(pattern.clone()), pattern, "{group}");
         }
         // ?c is bound in one branch of the UNION only: not below the join...
@@ -633,10 +620,7 @@ mod tests {
         let each = [one.as_str(); 10].join(" UNION ");
         let group = format!("{branches} {filter}");
         assert_eq!(pushed(&group), written(&each));
-        let query = format!("PREFIX : <http://example.com/> SELECT * WHERE {{ {group} }}");
-        let Query::Select { pattern, .. } = SparqlParser::new().parse_query(&query).unwrap() else {
-            panic!("not a SELECT");
-        };
+        let pattern = group_of(&group);
         let asked = std::cell::Cell::new(0);
         let refuse = |bytes: usize| {
             asked.set(asked.get() + bytes);
@@ -652,17 +636,12 @@ mod tests {
     #[test]
     fn a_filter_is_copied_only_for_a_second_place() {
         let charged = |group: &str| {
-            let query = format!("PREFIX : <http://example.com/> SELECT * WHERE {{ {group} }}");
-            let Query::Select { pattern, .. } = SparqlParser::new().parse_query(&query).unwrap()
-            else {
-                panic!("not a SELECT");
-            };
             let charged = std::cell::Cell::new(0);
             let charge = |bytes: usize| {
                 charged.set(charged.get() + bytes);
                 true
             };
-            super::push_filters(pattern, &charge);
+            super::push_filters(group_of(group), &charge);
             charged.get()
         };
         let one = charged("?a :p ?b . ?b :q+ ?c FILTER(?b != :x)");
@@ -761,15 +740,7 @@ mod tests {
         ] {
             let depth = |filters: usize| {
                 let filters = "FILTER(?a != :x) ".repeat(filters);
-                let query = format!(
-                    "PREFIX : <http://example.com/> SELECT * WHERE {{ {apart} {filters} }}"
-                );
-                let Query::Select { pattern, .. } =
-                    SparqlParser::new().parse_query(&query).unwrap()
-                else {
-                    panic!("not a SELECT");
-                };
-                push_filters(pattern).depth()
+                push_filters(group_of(&format!("{apart} {filters}"))).depth()
             };
             // Eight levels of `&&` hold 256 conditions.
             assert!(depth(200) <= depth(1) + 8, "{apart}: {}", depth(200));
