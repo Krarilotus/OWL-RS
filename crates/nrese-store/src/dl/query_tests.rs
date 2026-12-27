@@ -79,6 +79,48 @@ fn lower_true_ask_evaluates_once_and_delivers_that_result() {
         .with(|n| assert_eq!(n.get(), 1, "upper was never evaluated"));
 }
 
+/// Beside a data value U1 invents (`C9 ⊑ ∃d.xsd:integer`, its only gap): a read of `B`, which
+/// U1's union puts `:a` in, evaluates L and U1 once each and puts `:a` to the exact engines,
+/// which refute it; a read of `C9`, which U1 adds nothing to, is streamed over L with no bound
+/// evaluated.
+#[test]
+fn beside_an_invented_value_only_a_read_with_candidates_evaluates_the_bounds() {
+    let invented = "<urn:test:C9> <http://www.w3.org/2000/01/rdf-schema#subClassOf> [ \
+        a owl:Restriction ; owl:onProperty :d ; \
+        owl:someValuesFrom <http://www.w3.org/2001/XMLSchema#integer> ] . \
+        :d a owl:DatatypeProperty . :x a :C9 .";
+    let store = lower_true_store_with(crate::StoreConfig::in_memory(), invented);
+    let run = |query: &str| {
+        let request = crate::SparqlQueryRequest::all(query);
+        let prepared = store.prepare_query(&request).unwrap();
+        crate::query_executor::BOUND_EVALUATIONS.with(|n| n.set(0));
+        let outcome = answer(
+            &store,
+            Revision::Committed(&store.engine().snapshot()),
+            &prepared,
+            &CancellationToken::new(),
+            &nrese_exec::Envelope::unlimited(),
+            DlAnswers::CertainWhereComplete,
+            None,
+        )
+        .unwrap();
+        let evaluated = crate::query_executor::BOUND_EVALUATIONS.with(|n| n.get());
+        (outcome, evaluated)
+    };
+    let (outcome, evaluated) = run("SELECT ?x { ?x a <urn:test:B> }");
+    let Outcome::Answers(_, status, detail) = outcome else {
+        panic!("the candidate :a is decided")
+    };
+    assert_eq!((detail.refuted, evaluated), (1, 2), "{:?}", detail.paths);
+    assert!(!status.complete);
+    let (outcome, evaluated) = run("SELECT ?x { ?x a <urn:test:C9> }");
+    let Outcome::Stream(status, _, _) = outcome else {
+        panic!("streamed over L")
+    };
+    assert_eq!(evaluated, 0, "no bound evaluated");
+    assert!(!status.complete);
+}
+
 #[test]
 fn retained_dl_answers_honor_reporting_cancellation_before_writing() {
     let store = lower_true_store();
@@ -3340,4 +3382,103 @@ fn an_exact_verdict_is_not_carried_across_an_insert_that_entails_by_cases() {
         (false, "complete"),
         "the pinned revision's answer"
     );
+}
+
+/// A write that changes nothing records its check on the version it checked unless that
+/// version's status is decided: a check of the same data that decides replaces an undecided
+/// one, and one stopped or out of time never replaces a decided one.
+#[test]
+fn a_decided_check_replaces_an_undecided_one_never_the_other_way() {
+    use crate::dl::{Checked, DlStatus, Verdict};
+    use crate::service::PublicationBasis;
+    let status = |snapshot: &Snapshot, verdict| DlStatus {
+        revision: snapshot.revision(),
+        consistency: Checked {
+            verdict,
+            engine: "rules",
+            elapsed: std::time::Duration::ZERO,
+        },
+        left_out: None,
+    };
+    let stopped = || Verdict::Unknown("the deadline passed".to_owned());
+    for (first, then) in [
+        (Verdict::Consistent, stopped()),
+        (stopped(), Verdict::Consistent),
+    ] {
+        let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let snapshot = store.engine().snapshot();
+        PublicationBasis::record_dl(&snapshot, status(&snapshot, first));
+        PublicationBasis::record_dl(&snapshot, status(&snapshot, then));
+        let kept = PublicationBasis::dl_status(&snapshot).expect("a record");
+        assert_eq!(kept.consistency.verdict, Verdict::Consistent);
+    }
+}
+
+/// Spec (review of the no-op status, its blocking race): a read's check that ends undecided
+/// after a write that changes nothing has recorded `consistent` on the same version leaves
+/// that verdict standing. A reopened store has no record; its engines may hold one byte, so
+/// the read's check (on a view without a proof) gives up, while the rules prove the write's.
+/// The read's undecided result is held at the seam after its engine's verdict until the
+/// write has recorded.
+#[test]
+fn a_read_that_ends_undecided_never_undoes_a_writes_decided_check() {
+    use crate::dl::Verdict;
+    use crate::service::PublicationBasis;
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    let dl = || {
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Dl,
+        )))
+    };
+    let dir = tempfile::tempdir().expect("store directory");
+    let mut config = crate::StoreConfig::on_disk(dir.path());
+    let store = Arc::new(StoreService::new(config.clone()).unwrap());
+    let pipeline = crate::MutationPipeline::new(Arc::clone(&store), dl());
+    commit(
+        &pipeline,
+        "INSERT DATA { :A rdfs:subClassOf :B . :a a :A . :b a :A . }",
+    );
+    drop(pipeline);
+    drop(store);
+    config.dl.memory_bytes = Some(1);
+    let store = Arc::new(StoreService::new(config).expect("reopen store"));
+    store.use_dl(true, false);
+    let pipeline = std::rc::Rc::new(crate::MutationPipeline::new(Arc::clone(&store), dl()));
+    let snapshot = store.engine().snapshot();
+    assert!(
+        PublicationBasis::dl_status(&snapshot).is_none(),
+        "no record after the reopen"
+    );
+    let (writer, version) = (std::rc::Rc::clone(&pipeline), snapshot.clone());
+    crate::dl::consistency::AFTER_ENGINE_VERDICT.set(Some(Box::new(move || {
+        commit(&writer, "INSERT DATA { :a a :A . }");
+        let written = PublicationBasis::dl_status(&version).map(|s| s.consistency.verdict);
+        assert_eq!(
+            written,
+            Some(Verdict::Consistent),
+            "the write recorded its check"
+        );
+    })));
+    let read = consistency_at(
+        &store,
+        &snapshot,
+        &unproved_view(&snapshot),
+        &CancellationToken::new(),
+        Deadline::after(store.config().dl.timeout),
+        &nrese_exec::Envelope::unlimited(),
+    );
+    let held = crate::dl::consistency::AFTER_ENGINE_VERDICT
+        .take()
+        .is_none();
+    assert!(held, "the read's check reached the seam");
+    assert!(
+        matches!(read, Verdict::Unknown(_)),
+        "the read's check gave up: {read:?}"
+    );
+    assert!(
+        store.engine().snapshot().same_version(&snapshot),
+        "the write published nothing"
+    );
+    let kept = PublicationBasis::dl_status(&snapshot).expect("a record");
+    assert_eq!(kept.consistency.verdict, Verdict::Consistent);
 }

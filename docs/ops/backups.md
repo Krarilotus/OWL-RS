@@ -40,7 +40,14 @@ repository's image into `DIR`.
 To restore, stop the server ([a repository that was deleted](#put-back) needs a step first) and run
 `nrese-server restore DIR` with the target's configuration.
 It checks the image against its manifest and places it in the data directory, which must hold no
-store. The server then opens at the image's revision.
+store: no checkpoint file (`*.nck`), nothing in `wal/`, and nothing left of a removed
+store (`reasoning.state`, `store.hold`, `quarantine/converted-*`). The server then opens at the image's revision. Other files in the directory stay,
+except `*.tmp` files, which are deleted. Before you restore into a server's own directory, move an
+old `wal-archive/` out of it: left there, it would come to hold the logs of the old history and the
+new one together, and a later restore from it could fail or bring back old commits.
+
+With `--wal`, `--until-revision` or `--until-time` the directory must be
+[empty](#point-in-time-restore).
 
 An image doesn't say whether it is a repository's or the server's own store's (a replica knows that
 its primary's is a repository's). The restore removes a

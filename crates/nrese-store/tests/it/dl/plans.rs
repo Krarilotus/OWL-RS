@@ -95,10 +95,10 @@ fn on_disk(dir: &std::path::Path) -> MutationPipeline {
 fn a_plan_where_no_check_decided_the_consistency_says_the_run_decides_it() {
     // A revision no commit's check recorded (the store reopened: the record is kept in
     // memory), and U1 can't prove the data consistent (it doesn't check a data at-most
-    // restriction, here the functional property's): before the run checks it, the data's
-    // consistency is unknown, so the plan can't say `complete`.
+    // restriction, here that of a functional property with a value): before the run checks it,
+    // the data's consistency is unknown, so the plan can't say `complete`.
     let dir = tempfile::tempdir().expect("dir");
-    let functional = ":age a owl:DatatypeProperty , owl:FunctionalProperty .";
+    let functional = ":age a owl:DatatypeProperty , owl:FunctionalProperty . :rex :age 5 .";
     insert(&on_disk(dir.path()), &format!("{OFF_RL} {functional}")).expect("data");
     let dl = on_disk(dir.path());
     let store = dl.store();
