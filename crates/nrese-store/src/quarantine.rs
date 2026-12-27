@@ -2618,10 +2618,10 @@ mod tests {
                     let dir = tempfile::tempdir().unwrap();
                     let path = dir.path().join(name);
                     fs::write(&path, document).unwrap();
-                    let (read, change) = (path.clone(), *change);
+                    let (read, old, change) = (path.clone(), document.to_owned(), *change);
                     let before = move |n| {
                         if n == at {
-                            change(&read, document);
+                            change(&read, &old);
                         }
                     };
                     let (loaded, listed) = load_on(1, &path, Box::new(before));
