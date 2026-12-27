@@ -1187,7 +1187,7 @@ fn lowerings(
     if let Some(reason) = constant {
         completeness.incomplete(source, reason.clone());
     }
-    if let Some(reason) = spelling_reason(query, reads, snapshot, canonical) {
+    if let Some(reason) = spelling_reason(query, reads, snapshot, canonical, own) {
         completeness.incomplete(source, reason);
     }
     annotation_rule(completeness, (query, reads), source, snapshot, own);
@@ -1203,6 +1203,7 @@ fn spelling_reason(
     reads: &Reads,
     snapshot: Option<&Snapshot>,
     canonical: bool,
+    own: Option<&ReadableGraphs<'_>>,
 ) -> Option<String> {
     let compared = reads.spelling_comparisons(query);
     let first = compared.first()?;
@@ -1214,13 +1215,12 @@ fn spelling_reason(
     let Some(snapshot) = snapshot else {
         return Some(unchecked(first));
     };
-    if let Some(access) = reads.access.as_deref() {
+    if reads.access.is_some() {
         let asked = compared.iter().find(|(_, by)| !by.is_empty());
         let named = || {
             let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into())?;
-            let stored = snapshot.stored();
-            let own = ReadableGraphs::new(&stored, access, nrese_sparql::Resources::default());
-            holds_literals(&stored, Some(same_as), Some(&own)).then_some(first)
+            let seen = |own| holds_literals(&snapshot.stored(), Some(same_as), Some(own));
+            own.is_none_or(seen).then_some(first)
         };
         return asked.or_else(named).map(unchecked);
     }
