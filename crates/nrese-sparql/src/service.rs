@@ -42,10 +42,11 @@ pub struct ServiceCall<'a> {
 
 /// Runs `SELECT` queries at remote SPARQL endpoints.
 pub trait ServiceClient: Send + Sync {
-    /// Runs `query` at `endpoint` (an IRI) under `call`. The endpoint's failure (refused,
-    /// unreachable, an error status, an answer that doesn't parse) is
-    /// [`QueryEvaluationError::Service`], which `SERVICE SILENT` ignores; a cancellation or
-    /// a refusal of memory is the query's own error, which it doesn't.
+    /// Runs `query` at `endpoint` (an IRI) under `call`. `SERVICE SILENT` ignores the endpoint's
+    /// failure ([`QueryEvaluationError::Service`], or [`QueryEvaluationError::ServiceTimedOut`]
+    /// for no answer in time) and a call the client doesn't make
+    /// ([`QueryEvaluationError::ServiceRefused`]), but not the query's own cancellation or a
+    /// refusal of its memory.
     fn select(
         &self,
         endpoint: &str,

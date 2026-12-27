@@ -26,9 +26,15 @@ pub enum QueryEvaluationError {
     /// queries had left ([`BudgetExceeded::shared`](nrese_exec::BudgetExceeded)).
     #[error(transparent)]
     MemoryLimit(#[from] nrese_exec::BudgetExceeded),
-    /// A `SERVICE` call failed.
+    /// A `SERVICE` call failed at its endpoint: not reached, or no answer that can be used.
     #[error("SERVICE call failed: {0}")]
     Service(Box<dyn Error + Send + Sync>),
+    /// The endpoint of a `SERVICE` call didn't answer in the time a call may take.
+    #[error("SERVICE call failed: {0}")]
+    ServiceTimedOut(Box<dyn Error + Send + Sync>),
+    /// A `SERVICE` call this query can't or may not make, or with more rows than it may take.
+    #[error("SERVICE call failed: {0}")]
+    ServiceRefused(Box<dyn Error + Send + Sync>),
     /// The query uses something the evaluator doesn't implement.
     #[error("not supported: {0}")]
     Unsupported(String),
@@ -62,6 +68,14 @@ pub enum QueryEvaluationError {
     /// answer, nothing of an update applied.
     #[error("the pattern of a REGEX or REPLACE {0}")]
     Pattern(crate::value::PatternLimit),
+}
+
+impl QueryEvaluationError {
+    /// Whether a `SERVICE` call failed, by whosever fault: what `SERVICE SILENT` ignores.
+    pub fn is_service_failure(&self) -> bool {
+        use QueryEvaluationError::{Service, ServiceRefused, ServiceTimedOut};
+        matches!(self, Service(_) | ServiceTimedOut(_) | ServiceRefused(_))
+    }
 }
 
 impl From<nrese_engine::SearchRefused> for QueryEvaluationError {

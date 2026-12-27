@@ -402,11 +402,13 @@ fn service_is_a_privilege_of_its_own() {
         }))
     };
     let query = "SELECT * WHERE { SERVICE <http://elsewhere.example/sparql> { ?s ?p ?o } }";
+    // No endpoint was asked: the request's fault, not another server's.
     let error = |scope: ReadScope| {
-        store
+        let error = store
             .execute_query(&SparqlQueryRequest::new(query, scope))
-            .expect_err("no endpoint is reachable here")
-            .to_string()
+            .expect_err("no endpoint is reachable here");
+        assert!(error.is_request_error(), "{error}");
+        error.to_string()
     };
     let refused = error(restricted(false));
     assert!(

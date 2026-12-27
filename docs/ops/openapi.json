@@ -283,6 +283,26 @@
         },
         "description": "The server's fault; see `detail`"
       },
+      "ServiceFailed": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "A `SERVICE` endpoint failed"
+      },
+      "ServiceLate": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "A `SERVICE` endpoint was late"
+      },
       "Timeout": {
         "content": {
           "application/problem+json": {
@@ -7370,6 +7390,9 @@
             },
             "description": "`inference-scope=dataset` where this server can't serve it: `reasoner.equality = \"compact\"`, `reasoner.unnamed_classes = \"skip\"`, no support sets for the rules in force, a text or vector search, ranked globally or by the reader (`store.search_scope`), or a computed spatial relation"
           },
+          "502": {
+            "$ref": "#/components/responses/ServiceFailed"
+          },
           "503": {
             "content": {
               "application/problem+json": {
@@ -7384,6 +7407,9 @@
                 "$ref": "#/components/headers/Retry-After"
               }
             }
+          },
+          "504": {
+            "$ref": "#/components/responses/ServiceLate"
           }
         },
         "tags": [
@@ -7585,6 +7611,9 @@
             },
             "description": "`inference-scope=dataset` where this server can't serve it: `reasoner.equality = \"compact\"`, `reasoner.unnamed_classes = \"skip\"`, no support sets for the rules in force, a text or vector search, ranked globally or by the reader (`store.search_scope`), or a computed spatial relation"
           },
+          "502": {
+            "$ref": "#/components/responses/ServiceFailed"
+          },
           "503": {
             "content": {
               "application/problem+json": {
@@ -7599,6 +7628,9 @@
                 "$ref": "#/components/headers/Retry-After"
               }
             }
+          },
+          "504": {
+            "$ref": "#/components/responses/ServiceLate"
           }
         },
         "tags": [
@@ -8324,8 +8356,14 @@
           "500": {
             "$ref": "#/components/responses/ServerFault"
           },
+          "502": {
+            "$ref": "#/components/responses/ServiceFailed"
+          },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/ServiceLate"
           }
         },
         "summary": "Commits the session's operations as one transaction, through the same gates as any\nwrite.",
@@ -8737,8 +8775,14 @@
             },
             "description": "`inference-scope=dataset` where this server can't serve it: `reasoner.equality = \"compact\"`, `reasoner.unnamed_classes = \"skip\"`, no support sets for the rules in force, a text or vector search, ranked globally or by the reader (`store.search_scope`), or a computed spatial relation"
           },
+          "502": {
+            "$ref": "#/components/responses/ServiceFailed"
+          },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/ServiceLate"
           }
         },
         "tags": [
@@ -8952,8 +8996,14 @@
             },
             "description": "`inference-scope=dataset` where this server can't serve it: `reasoner.equality = \"compact\"`, `reasoner.unnamed_classes = \"skip\"`, no support sets for the rules in force, a text or vector search, ranked globally or by the reader (`store.search_scope`), or a computed spatial relation"
           },
+          "502": {
+            "$ref": "#/components/responses/ServiceFailed"
+          },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/ServiceLate"
           }
         },
         "tags": [
@@ -9765,6 +9815,9 @@
             },
             "description": "`inference-scope=dataset` where this server can't serve it: `reasoner.equality = \"compact\"`, `reasoner.unnamed_classes = \"skip\"`, no support sets for the rules in force, a text or vector search, ranked globally or by the reader (`store.search_scope`), or a computed spatial relation"
           },
+          "502": {
+            "$ref": "#/components/responses/ServiceFailed"
+          },
           "503": {
             "content": {
               "application/problem+json": {
@@ -9779,6 +9832,9 @@
                 "$ref": "#/components/headers/Retry-After"
               }
             }
+          },
+          "504": {
+            "$ref": "#/components/responses/ServiceLate"
           }
         },
         "tags": [
@@ -10037,6 +10093,9 @@
             },
             "description": "`inference-scope=dataset` where this server can't serve it: `reasoner.equality = \"compact\"`, `reasoner.unnamed_classes = \"skip\"`, no support sets for the rules in force, a text or vector search, ranked globally or by the reader (`store.search_scope`), or a computed spatial relation"
           },
+          "502": {
+            "$ref": "#/components/responses/ServiceFailed"
+          },
           "503": {
             "content": {
               "application/problem+json": {
@@ -10051,6 +10110,9 @@
                 "$ref": "#/components/headers/Retry-After"
               }
             }
+          },
+          "504": {
+            "$ref": "#/components/responses/ServiceLate"
           }
         },
         "tags": [
@@ -10362,6 +10424,9 @@
           "500": {
             "$ref": "#/components/responses/ServerFault"
           },
+          "502": {
+            "$ref": "#/components/responses/ServiceFailed"
+          },
           "503": {
             "content": {
               "application/problem+json": {
@@ -10376,6 +10441,9 @@
                 "$ref": "#/components/headers/Retry-After"
               }
             }
+          },
+          "504": {
+            "$ref": "#/components/responses/ServiceLate"
           }
         },
         "tags": [

@@ -348,8 +348,8 @@ fn server_memory_in_use(error: StoreError) -> ApiError {
 /// its own memory limit, the 413 a query gets. A read the process's memory stopped is
 /// answered as the stop ([`memory_stopped`]), never as `otherwise`.
 pub(crate) fn refused_or(error: StoreError, otherwise: fn(String) -> ApiError) -> ApiError {
-    if let Some(stopped) = memory_stopped(&error) {
-        return stopped;
+    if let Some(answer) = memory_stopped(&error).or_else(|| endpoint_failed(&error)) {
+        return answer;
     }
     match error {
         StoreError::NotRematerialised { replica: false } => ApiError::unavailable(format!(
@@ -377,6 +377,18 @@ pub(crate) fn refused_or(error: StoreError, otherwise: fn(String) -> ApiError) -
         }
         error => otherwise(error.to_string()),
     }
+}
+
+/// The answer where a `SERVICE` failed at its endpoint, in a query or an update's pattern: 502,
+/// or 504 where it didn't answer in time. `None` for any other error.
+pub(crate) fn endpoint_failed(error: &StoreError) -> Option<ApiError> {
+    use nrese_store::QueryEvaluationError::{Service, ServiceTimedOut};
+    let status = match error.evaluation()? {
+        Service(_) => StatusCode::BAD_GATEWAY,
+        ServiceTimedOut(_) => StatusCode::GATEWAY_TIMEOUT,
+        _ => return None,
+    };
+    Some(ApiError::Endpoint(status, error.to_string()))
 }
 
 /// The answer to a request the process's memory stopped, wherever it met the stop (also
