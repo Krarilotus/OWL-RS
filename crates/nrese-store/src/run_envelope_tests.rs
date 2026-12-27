@@ -9,13 +9,13 @@ use crate::{CancellationToken, PreparedQuery, SparqlQueryRequest, StoreConfig};
 
 /// A store without a result cache (every run evaluates), whose queries share a budget under
 /// 256 MiB, where an envelope keeps no credit: the budget holds exactly what runs hold.
-fn store() -> StoreService {
-    StoreService::new(StoreConfig {
+fn store() -> std::sync::Arc<StoreService> {
+    let store = StoreService::new(StoreConfig {
         total_query_memory_bytes: 128 << 20,
         query_cache_bytes: 0,
         ..StoreConfig::in_memory()
-    })
-    .unwrap()
+    });
+    std::sync::Arc::new(store.unwrap())
 }
 
 /// 40,000 rows of two columns, which a run's evaluation holds at once.
