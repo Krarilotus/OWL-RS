@@ -897,15 +897,38 @@ fn by_ontology_within(
     let Some(same_as) = same_as.filter(|_| equal) else {
         return Some(None);
     };
+    let mut poll = Poll::new(stop).ok()?;
+    // Every name, the datatypes' and OWL 2's own too: the rules alone may call
+    // one an individual, and copy what the data or the rules themselves say with it.
+    let names = nrese_owl::profile::signature_within(ontology, &mut poll).ok()?;
+    let own = || {
+        (Vocabulary::IRIS.iter().map(|&(_, iri)| iri))
+            .chain(DATA_IRIS.iter().copied())
+            .chain(BUILTIN_ANNOTATIONS)
+            .chain(["http://www.w3.org/2002/07/owl#versionIRI"])
+    };
+    let datas = &ontology.data.iris;
+    // Asked from the smaller side: of each term an equality has, where these statements are no
+    // more than the names, else of each name.
+    let most = names.names.len() + names.datatypes.len() + datas.len() + own().count();
+    let few = equated_terms(snapshot, same_as, most, &mut poll).ok()?;
     let equated = |t: TermId| {
+        if let Some(terms) = &few {
+            return terms.binary_search(&t.raw()).is_ok();
+        }
         #[cfg(test)]
         equality_names_tests::asked_of_a_term();
         let equal = any_graph(Some(t), Some(same_as), None);
         let mut equal = snapshot.quads_for_pattern_in(ReadModel::Materialised, &equal);
         equal.any(|q| q.object != t)
     };
-    let mut poll = Poll::new(stop).ok()?;
-    for predicate in describing(snapshot) {
+    let blank = |t: &u64| TermId::from_raw(*t).kind() == TermKind::BlankNode;
+    let describes = few.as_ref().is_none_or(|terms| terms.iter().any(blank));
+    for predicate in describes
+        .then(|| describing(snapshot))
+        .into_iter()
+        .flatten()
+    {
         let stated = any_graph(None, Some(predicate), None);
         for quad in snapshot.quads_for_pattern_in(ReadModel::Asserted, &stated) {
             poll.tick(1).ok()?;
@@ -918,33 +941,82 @@ fn by_ontology_within(
             }
         }
     }
-    // Every name, the datatypes' and OWL 2's own too: the rules alone may call
-    // one an individual, and copy what the data or the rules themselves say with it.
-    let names = nrese_owl::profile::signature_within(ontology, &mut poll).ok()?;
-    let own = (Vocabulary::IRIS.iter().map(|&(_, iri)| iri))
-        .chain(DATA_IRIS.iter().copied())
-        .chain(BUILTIN_ANNOTATIONS)
-        .chain(["http://www.w3.org/2002/07/owl#versionIRI"]);
-    let own = own.filter_map(|iri| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into()));
-    let names = (names.names.into_iter().chain(names.datatypes))
-        .chain(ontology.data.iris.keys().copied())
+    // The first by its id, so both sides tell the same name.
+    let mut found = None;
+    if let Some(terms) = &few {
+        let own_name = |t: u64| {
+            matches!(snapshot.decode(TermId::from_raw(t)), Some(Term::NamedNode(n))
+                if nrese_owl::diagnostics::reserved_vocabulary(n.as_str())
+                    && own().any(|iri| iri == n.as_str()))
+        };
+        for &t in terms {
+            poll.tick(1).ok()?;
+            let in_ontology = names.names.contains(&t) || names.datatypes.contains(&t);
+            if in_ontology || datas.contains_key(&t) || own_name(t) {
+                found = Some(t);
+                break;
+            }
+        }
+    } else {
+        let own = own().filter_map(|iri| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into()));
+        let all = (names
+            .names
+            .iter()
+            .chain(&names.datatypes)
+            .chain(datas.keys())
+            .copied())
         .chain(own.map(TermId::raw));
-    let mut names: Vec<u64> = poll.collect(names).ok()?;
-    poll.sort(&mut names).ok()?;
-    names.dedup();
-    for name in names {
-        poll.tick(1).ok()?;
-        if equated(TermId::from_raw(name)) {
-            let term = snapshot.decode(TermId::from_raw(name));
-            let name = term.map_or_else(|| format!("term {name}"), |term| term.to_string());
-            return Some(Some(format!(
-                "{name} is a class, datatype or property name and an individual equal to another, \
-                 which OWL 2 DL equates as individuals only: {ONLY}, or give the individual its \
-                 own IRI"
-            )));
+        let mut all: Vec<u64> = poll.collect(all).ok()?;
+        poll.sort(&mut all).ok()?;
+        all.dedup();
+        for t in all {
+            poll.tick(1).ok()?;
+            if equated(TermId::from_raw(t)) {
+                found = Some(t);
+                break;
+            }
         }
     }
-    Some(None)
+    let Some(name) = found else {
+        return Some(None);
+    };
+    let term = snapshot.decode(TermId::from_raw(name));
+    let name = term.map_or_else(|| format!("term {name}"), |term| term.to_string());
+    Some(Some(format!(
+        "{name} is a class, datatype or property name and an individual equal to another, which \
+         OWL 2 DL equates as individuals only: {ONLY}, or give the individual its own IRI"
+    )))
+}
+
+/// The terms `snapshot` equates with another, in the order of their ids, where the statements
+/// that do are at most `most`; `None` where they are more, `most` of them walked.
+fn equated_terms(
+    snapshot: &Snapshot,
+    same_as: TermId,
+    most: usize,
+    poll: &mut Poll<'_>,
+) -> Result<Option<Vec<u64>>, nrese_exec::Stop> {
+    #[cfg(test)]
+    if equality_names_tests::OF_EVERY_NAME.get() {
+        return Ok(None);
+    }
+    let all = any_graph(None, Some(same_as), None);
+    let mut terms = Vec::new();
+    for (walked, quad) in (snapshot.quads_for_pattern_in(ReadModel::Materialised, &all)).enumerate()
+    {
+        poll.tick(1)?;
+        if walked == most {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        equality_names_tests::walked_an_equality();
+        if quad.subject != quad.object {
+            terms.push(quad.subject.raw());
+        }
+    }
+    poll.sort(&mut terms)?;
+    terms.dedup();
+    Ok(Some(terms))
 }
 
 /// The predicates `snapshot` has that make a blank node describe a class, a data range, an
