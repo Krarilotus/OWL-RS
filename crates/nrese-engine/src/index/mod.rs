@@ -771,20 +771,55 @@ impl<R: RunReference> IndexVersion<R> {
     }
 
     /// The smallest named graph with a visible quad whose id is greater than `after`
-    /// (or the smallest overall). A GSPO seek, O(r log n) per call when the graph is not
-    /// fully deleted, so listing g graphs costs O(g·r log n) instead of a full scan.
+    /// (or the smallest overall): a GSPO seek, O(r log n) a graph, so listing g graphs costs
+    /// O(g·r log n) instead of a full scan. The first key of each run answers it, with no merge,
+    /// which would decode a block of each run's keys for one: a run holds a key once, so the
+    /// least of them is visible where the runs' signs for it add up to more than nothing. Where
+    /// it was deleted, the graph's exact count says whether it holds another
+    /// ([`Self::count_plan`]: two searches a run and a word for each 64 entries of one with
+    /// tombstones), however many were.
     pub(crate) fn next_named_graph(&self, after: Option<TermId>) -> Option<TermId> {
-        let first = match after {
+        let mut first = match after {
             Some(graph) => graph.raw().checked_add(1)?,
             None => TermId::DEFAULT_GRAPH.raw() + 1,
         };
-        let plan = AccessPlan {
-            permutation: Permutation::Gspo,
-            low: [first, 0, 0, 0],
-            high: [u64::MAX; 4],
-            exclude_default_graph: false,
-        };
-        self.scan_plan(&plan).next().map(|quad| quad.graph)
+        loop {
+            let from = |first, last| AccessPlan {
+                permutation: Permutation::Gspo,
+                low: [first, 0, 0, 0],
+                high: [last, u64::MAX, u64::MAX, u64::MAX],
+                exclude_default_graph: false,
+            };
+            let AccessPlan {
+                permutation, low, ..
+            } = self.layout.adapt(&from(first, u64::MAX))?;
+            // No term's id is the largest.
+            let (mut least, mut sign) = ([u64::MAX; 4], 0);
+            for run in self.runs.iter() {
+                #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+                crate::witness::add(crate::witness::Site::RunProbes, 1);
+                let perm = run.permutation(permutation);
+                let at = perm.keys.bound_in(0, perm.keys.len(), &low, false);
+                if at == perm.keys.len() {
+                    continue;
+                }
+                let key = perm.keys.get(at);
+                if key < least {
+                    (least, sign) = (key, 0);
+                }
+                if key == least {
+                    sign += if perm.is_tombstone(at) { -1 } else { 1 };
+                }
+            }
+            if least == [u64::MAX; 4] {
+                return None;
+            }
+            let graph = least[0];
+            if sign > 0 || self.count_plan(&from(graph, graph)) > 0 {
+                return Some(TermId::from_raw(graph));
+            }
+            first = graph + 1;
+        }
     }
 
     /// Exact number of visible quads matching `plan`. By the exact-delta invariant each
