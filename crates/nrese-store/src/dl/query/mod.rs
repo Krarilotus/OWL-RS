@@ -898,6 +898,8 @@ fn by_ontology_within(
         return Some(None);
     };
     let equated = |t: TermId| {
+        #[cfg(test)]
+        equality_names_tests::asked_of_a_term();
         let equal = any_graph(Some(t), Some(same_as), None);
         let mut equal = snapshot.quads_for_pattern_in(ReadModel::Materialised, &equal);
         equal.any(|q| q.object != t)
@@ -2133,6 +2135,10 @@ pub(in crate::dl) mod cancellation_tests;
 #[cfg(test)]
 #[path = "../kept_annotation_tests.rs"]
 mod kept_annotation_tests;
+
+#[cfg(test)]
+#[path = "../equality_names_tests.rs"]
+mod equality_names_tests;
 
 #[cfg(test)]
 #[path = "../envelope_tests.rs"]
