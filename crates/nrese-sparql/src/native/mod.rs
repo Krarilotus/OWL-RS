@@ -56,6 +56,8 @@ mod budget_tests;
 #[cfg(test)]
 mod column_read_tests;
 #[cfg(test)]
+mod give_way_tests;
+#[cfg(test)]
 mod graph_scope_tests;
 #[cfg(test)]
 mod graph_tests;
@@ -86,6 +88,8 @@ pub(crate) mod search;
 mod set_budget_tests;
 mod sets;
 mod sideways;
+#[cfg(test)]
+mod spare_room_tests;
 mod spatial;
 mod stream;
 mod strings;
@@ -2196,12 +2200,45 @@ impl<'a> Context<'a> {
         self.check()?;
         let bytes = solutions.table.memory_bytes();
         if bytes > 0 {
-            self.budget
-                .charge(bytes)
-                .map_err(QueryEvaluationError::MemoryLimit)?;
-            self.returned_table_charge(bytes);
+            let mut held = Reservation::new(&*self.budget);
+            self.charge(&mut held, bytes)?;
+            self.transfer_table_charge(held);
         }
         Ok(solutions)
+    }
+
+    /// Charges `bytes` of the context's own to `held`. Where they have no room, the cache of decoded
+    /// terms lets go and they are charged once more: what is kept for speed doesn't decide whether
+    /// the query is answered. The first try records no refusal.
+    ///
+    /// Beside a join stopped by its row limit ([`Self::more_rows`]) the one place that lets the cache
+    /// go, and not for every charge of a query. It doesn't reach an index scan's, those an index join
+    /// makes as it reads nor CONSTRUCT's triples; and a late equality expansion ([`late`]), the one
+    /// part with a context of its own (an EXISTS and a LATERAL's right side have none), lets go of
+    /// its own cache, not of the outer query's. Those meet the cache as it is.
+    fn charge(
+        &self,
+        held: &mut Reservation<impl std::ops::Deref<Target = Budget>>,
+        bytes: usize,
+    ) -> NativeResult<()> {
+        if held.charge_unrecorded(bytes).is_err() {
+            return self.charge_without_cache(held, bytes);
+        }
+        Ok(())
+    }
+
+    /// [`Self::charge`]'s second try, kept out of the way of a charge that has room.
+    #[cold]
+    #[inline(never)]
+    fn charge_without_cache(
+        &self,
+        held: &mut Reservation<impl std::ops::Deref<Target = Budget>>,
+        bytes: usize,
+    ) -> NativeResult<()> {
+        self.let_cache_go();
+        held.charge(bytes)
+            .map_err(QueryEvaluationError::MemoryLimit)?;
+        Ok(())
     }
 
     /// The most rows a table `width` columns wide may grow to within the remaining budget.
@@ -2215,17 +2252,47 @@ impl<'a> Context<'a> {
         room / (width.max(1) * 8 * 2)
     }
 
+    /// Whether an operator stopped by its row limit of `max_rows` ([`Self::max_rows`]) may make more
+    /// on another try: the cache of decoded terms kept some and has let them go, and the limit is
+    /// larger without them. Never more than twice in a query, and not for one that is cancelled,
+    /// which stops an operator in the same way. The try begins anew: its inputs are whole, and
+    /// nothing of the first is kept or recorded.
+    fn more_rows(&self, width: usize, max_rows: usize) -> bool {
+        self.check().is_ok() && self.let_cache_go() && self.max_rows(width) > max_rows
+    }
+
+    /// `join` within the row limit for a table `width` columns wide ([`Self::row_limit`]), once
+    /// more where [`Self::more_rows`].
+    fn within_rows<T>(
+        &self,
+        width: usize,
+        join: impl Fn(nrese_exec::RowLimit) -> Result<T, JoinStop>,
+    ) -> NativeResult<T> {
+        loop {
+            match join(self.row_limit(width)) {
+                Err(JoinStop::Rows(stop)) if self.more_rows(width, stop.max_rows) => {}
+                done => return done.map_err(|e| self.join_stopped(e, width)),
+            }
+        }
+    }
+
+    /// Has the cache of decoded terms let go of everything, unless it is in use just now. Whether
+    /// it did ([`DecodeCache::give_way`]).
+    fn let_cache_go(&self) -> bool {
+        let decoded = self.decoded.try_borrow_mut();
+        decoded.is_ok_and(|mut decoded| decoded.give_way())
+    }
+
     /// Charges a join's hash table over `rows` build rows (a key, a row number and the
     /// table's slack per row), held while the join runs: released when it drops, on the
     /// join's error path too.
+    #[inline]
     fn charge_hash_table(&self, rows: usize) -> NativeResult<Reservation<&Budget>> {
         let mut held = Reservation::new(&*self.budget);
-        held.charge(rows.saturating_mul(32))
-            .map_err(QueryEvaluationError::MemoryLimit)?;
+        self.charge(&mut held, rows.saturating_mul(32))?;
         Ok(held)
     }
 
-    /// The error for an operator that would outgrow the budget.
     /// The row limit of a join: what the budget leaves for a table `width` columns wide,
     /// and the query's cancellation flag, which stops the join at its next row check.
     fn row_limit(&self, width: usize) -> nrese_exec::RowLimit {
@@ -2235,7 +2302,9 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// The error of a join stopped by its row limit of `max_rows`: the query was cancelled,
+    /// The error for an operator that would outgrow the budget.
+    ///
+    /// Of a join stopped by its row limit of `max_rows`: the query was cancelled,
     /// or the join would outgrow the budget with its `rows` (past `max_rows` where unknown).
     fn too_large(&self, max_rows: usize, rows: Option<usize>, width: usize) -> NativeError {
         if let Err(cancelled) = self.check() {
@@ -2337,9 +2406,9 @@ impl<'a> Context<'a> {
         let bytes = from.charged();
         self.take_table_charge(bytes);
         let mut held = Reservation::adopt(&*self.budget, bytes);
-        if let Err(error) = held.charge(growth) {
+        if let Err(error) = self.charge(&mut held, growth) {
             drop(from);
-            return Err(QueryEvaluationError::MemoryLimit(error).into());
+            return Err(error);
         }
         // Declared after `held`: dropped before it.
         let solutions = reshape(from);
@@ -2358,8 +2427,7 @@ impl<'a> Context<'a> {
         make: impl FnOnce() -> NativeResult<Solutions>,
     ) -> NativeResult<Solutions> {
         let mut held = Reservation::new(&*self.budget);
-        held.charge(bytes)
-            .map_err(QueryEvaluationError::MemoryLimit)?;
+        self.charge(&mut held, bytes)?;
         // Declared after `held`: dropped before it.
         let solutions = make()?;
         self.check()?;
@@ -2411,10 +2479,7 @@ impl<'a> Context<'a> {
         if let Some(&id) = ids.get(term) {
             return Ok(id);
         }
-        self.kept
-            .borrow_mut()
-            .charge(computed_bytes(term))
-            .map_err(QueryEvaluationError::MemoryLimit)?;
+        self.charge(&mut *self.kept.borrow_mut(), computed_bytes(term))?;
         let mut computed = self.computed.borrow_mut();
         let id = computed_id(computed.len() as u64);
         computed.push(term.clone());
@@ -5208,7 +5273,7 @@ impl<'a> Context<'a> {
             .into_iter()
             .filter(|p| p.iter().any(|x| matches!(x, wcoj::Pos::Var(_))))
             .collect();
-        let query = wcoj::Query::new(
+        let mut query = wcoj::Query::new(
             &self.snapshot,
             self.model,
             patterns,
@@ -5217,12 +5282,17 @@ impl<'a> Context<'a> {
         );
         let token = self.cancellation.clone();
         let cancelled = move || token.as_ref().is_some_and(CancellationToken::is_cancelled);
-        let mut stats = wcoj::Stats::default();
-        let rows = match query.run(&cancelled, &mut stats) {
-            Ok(rows) => rows,
-            Err(wcoj::Stop::Cancelled) => return Err(QueryEvaluationError::Cancelled.into()),
-            Err(wcoj::Stop::TooManyRows) => {
-                return Err(self.too_large(query.max_rows, None, width));
+        let (rows, stats) = loop {
+            let mut stats = wcoj::Stats::default();
+            match query.run(&cancelled, &mut stats) {
+                Ok(rows) => break (rows, stats),
+                Err(wcoj::Stop::Cancelled) => return Err(QueryEvaluationError::Cancelled.into()),
+                Err(wcoj::Stop::TooManyRows) if self.more_rows(width, query.max_rows) => {
+                    query.max_rows = self.max_rows(width);
+                }
+                Err(wcoj::Stop::TooManyRows) => {
+                    return Err(self.too_large(query.max_rows, None, width));
+                }
             }
         };
         let mut table = IdTable::new(width);
@@ -5927,9 +5997,7 @@ impl<'a> Context<'a> {
         }
         if !result.ordered && !result.table.is_sorted_on(&key_columns) {
             let mut scratch = Reservation::new(&*self.budget);
-            scratch
-                .charge(sort_scratch_bytes(&result.table))
-                .map_err(QueryEvaluationError::MemoryLimit)?;
+            self.charge(&mut scratch, sort_scratch_bytes(&result.table))?;
             result.table.sort_by(&key_columns);
         }
         let new_vars: Vec<Variable> = scan
@@ -5948,7 +6016,32 @@ impl<'a> Context<'a> {
             .iter()
             .map(|v| (0..4).filter(|&i| scan.slots[i].is_var(v)).collect())
             .collect();
-        let probe = Probe {
+        let rows = result.table.len();
+        // The chunks' lists (their results, then their tables and their charges apart, then the
+        // tables joined) and each chunk's own column list and row buffer, a column header and a
+        // value a column, charged first: the chunks grow with the input's rows. None where the
+        // join runs as one.
+        type Chunk<'r> = Result<(IdTable, Reservation<&'r Budget>), PartStop<ProbeStop>>;
+        let chunks = match rows < 2 * PROBE_CHUNK {
+            true => 0,
+            false => rows.div_ceil(PROBE_CHUNK),
+        };
+        let entry = size_of::<(Chunk<'_>, usize)>();
+        let columns = vars.len() * (size_of::<Vec<u64>>() + size_of::<u64>());
+        let lists = chunks.saturating_mul(4 * entry + columns);
+        // Room for them and for the table it starts with, one chunk's at the least: the cache of
+        // decoded terms lets go where that has none beside it. Asked only where the row limit,
+        // whose rows have room twice, shows that it may be short.
+        let first = if chunks == 0 { rows } else { PROBE_CHUNK };
+        let least = lists.saturating_add(first.saturating_mul(8 * vars.len()));
+        let mut max_rows = self.max_rows(vars.len());
+        if max_rows.saturating_mul(16 * vars.len()) < least {
+            self.charge(&mut Reservation::new(&*self.budget), least)?;
+            // Charged, so the process's limit has been read, if it couldn't be before.
+            self.room_unread.set(false);
+            max_rows = self.max_rows(vars.len());
+        }
+        let mut probe = Probe {
             snapshot: &self.snapshot,
             model: self.model,
             table: &result.table,
@@ -5958,74 +6051,76 @@ impl<'a> Context<'a> {
             positions: &positions,
             graphs: self.merge_set.as_ref().filter(|_| scan.merged()),
             width: vars.len(),
-            max_rows: self.max_rows(vars.len()),
+            max_rows,
             seeks: std::sync::Mutex::default(),
         };
         let token = self.cancellation.clone();
         let cancelled = move || token.as_ref().is_some_and(CancellationToken::is_cancelled);
-        let rows = result.table.len();
-        let out = if rows < 2 * PROBE_CHUNK {
-            let produced = Cell::new(0);
-            let count = |rows: usize| {
-                produced.set(produced.get() + rows);
-                produced.get()
-            };
-            probe.rows(&self.snapshot, &self.budget, 0..rows, &cancelled, &count)
-        } else {
-            // The chunks' lists (their results, then their tables and their charges apart,
-            // then the tables joined) and each chunk's own column list and row buffer, a
-            // column header and a value a column, charged first: the chunks grow with the
-            // input's rows.
-            let chunks = rows.div_ceil(PROBE_CHUNK);
-            type Chunk<'r> = Result<(IdTable, Reservation<&'r Budget>), PartStop<ProbeStop>>;
-            let entry = size_of::<(Chunk<'_>, usize)>();
-            let columns = vars.len() * (size_of::<Vec<u64>>() + size_of::<u64>());
-            let mut lists = Reservation::new(&*self.budget);
-            match lists.charge(chunks.saturating_mul(4 * entry + columns)) {
-                Err(exceeded) => Err(ProbeStop::Memory(exceeded)),
-                Ok(()) => {
-                    // The chunks through [`Parts`]: their rows counted as their own, let go
-                    // with them where they run again one at a time; each reads the index with a
-                    // reader of its own, on the budget its run charges, whose refusal is the
-                    // chunk's ([`Snapshot::reading_within`]); and their join into one table is
-                    // judged with them ([`Parts::run_and`]).
-                    let as_part = |stop| match stop {
-                        ProbeStop::Cancelled => PartStop::Cancelled,
-                        ProbeStop::Memory(exceeded) => PartStop::Refused(exceeded),
-                        ProbeStop::TooManyRows => PartStop::Other(ProbeStop::TooManyRows),
-                    };
-                    let operator = &self.budget;
-                    let parts =
-                        Parts::sharing(chunks, operator, &cancelled).map_err(ProbeStop::Memory);
-                    parts.and_then(|parts| {
-                        let joined = parts.run_and(
-                            |part| {
-                                let i = part.index();
-                                let range = i * PROBE_CHUNK..((i + 1) * PROBE_CHUNK).min(rows);
-                                let count = |rows| part.count_rows(rows);
-                                let budget = part.shared_budget(operator);
-                                let read = probe.snapshot.reading_within(budget)?;
-                                let out =
-                                    probe.rows(&read, part.budget(), range, &cancelled, &count);
-                                // A read its reader refused may have stopped short: that
-                                // refusal is the chunk's stop, before whatever the chunk met
-                                // after it (its row limit) and whatever it made. A refused
-                                // match ends the only read its reader charges (one that
-                                // expands equality classes), so the reader's is earlier.
-                                match read.read_refused() {
-                                    Some(refused) => Err(PartStop::Refused(refused)),
-                                    None => out.map_err(as_part),
-                                }
-                            },
-                            |finish, parts| probe.concat(finish, parts).map_err(as_part),
-                        );
-                        joined.map_err(|stop| match stop {
-                            PartStop::Cancelled => ProbeStop::Cancelled,
-                            PartStop::Refused(exceeded) => ProbeStop::Memory(exceeded),
-                            PartStop::Other(stop) => stop,
+        let probed = |probe: &Probe<'_>| {
+            if chunks == 0 {
+                let produced = Cell::new(0);
+                let count = |rows: usize| {
+                    produced.set(produced.get() + rows);
+                    produced.get()
+                };
+                probe.rows(&self.snapshot, &self.budget, 0..rows, &cancelled, &count)
+            } else {
+                let mut held = Reservation::new(&*self.budget);
+                match held.charge(lists) {
+                    Err(exceeded) => Err(ProbeStop::Memory(exceeded)),
+                    Ok(()) => {
+                        // The chunks through [`Parts`]: their rows counted as their own, let go
+                        // with them where they run again one at a time; each reads the index with a
+                        // reader of its own, on the budget its run charges, whose refusal is the
+                        // chunk's ([`Snapshot::reading_within`]); and their join into one table is
+                        // judged with them ([`Parts::run_and`]).
+                        let as_part = |stop| match stop {
+                            ProbeStop::Cancelled => PartStop::Cancelled,
+                            ProbeStop::Memory(exceeded) => PartStop::Refused(exceeded),
+                            ProbeStop::TooManyRows => PartStop::Other(ProbeStop::TooManyRows),
+                        };
+                        let operator = &self.budget;
+                        let parts =
+                            Parts::sharing(chunks, operator, &cancelled).map_err(ProbeStop::Memory);
+                        parts.and_then(|parts| {
+                            let joined = parts.run_and(
+                                |part| {
+                                    let i = part.index();
+                                    let range = i * PROBE_CHUNK..((i + 1) * PROBE_CHUNK).min(rows);
+                                    let count = |rows| part.count_rows(rows);
+                                    let budget = part.shared_budget(operator);
+                                    let read = probe.snapshot.reading_within(budget)?;
+                                    let out =
+                                        probe.rows(&read, part.budget(), range, &cancelled, &count);
+                                    // A read its reader refused may have stopped short: that
+                                    // refusal is the chunk's stop, before whatever the chunk met
+                                    // after it (its row limit) and whatever it made. A refused
+                                    // match ends the only read its reader charges (one that
+                                    // expands equality classes), so the reader's is earlier.
+                                    match read.read_refused() {
+                                        Some(refused) => Err(PartStop::Refused(refused)),
+                                        None => out.map_err(as_part),
+                                    }
+                                },
+                                |finish, parts| probe.concat(finish, parts).map_err(as_part),
+                            );
+                            joined.map_err(|stop| match stop {
+                                PartStop::Cancelled => ProbeStop::Cancelled,
+                                PartStop::Refused(exceeded) => ProbeStop::Memory(exceeded),
+                                PartStop::Other(stop) => stop,
+                            })
                         })
-                    })
+                    }
                 }
+            }
+        };
+        let out = loop {
+            match probed(&probe) {
+                Err(ProbeStop::TooManyRows) if self.more_rows(vars.len(), probe.max_rows) => {
+                    probe.max_rows = self.max_rows(vars.len());
+                    probe.seeks = std::sync::Mutex::default();
+                }
+                out => break out,
             }
         };
         let (out, held) = match out {
@@ -6077,24 +6172,28 @@ impl<'a> Context<'a> {
         let (lk, rk) = shared_columns(left, right);
         let vars = joined_vars(left, right, &rk);
         let _hash_table = self.charge_hash_table(left.table.len().min(right.table.len()))?;
-        let mut limit = self.row_limit(vars.len());
-        limit.max_rows = limit.max_rows.min(most);
-        let table = if has_undef(&left.table, &lk) || has_undef(&right.table, &rk) {
-            if left.ordered {
+        let undef = has_undef(&left.table, &lk) || has_undef(&right.table, &rk);
+        let joined = |limit: nrese_exec::RowLimit| match (undef, left.ordered) {
+            (true, true) => {
                 outer_join_with_undef(&left.table, &right.table, &lk, &rk, None, false, limit)
-            } else {
-                join_with_undef(&left.table, &right.table, &lk, &rk, limit)
             }
-        } else if left.ordered {
-            join_keeping_left_order(&left.table, &right.table, &lk, &rk, limit)
-        } else {
-            join(&left.table, &right.table, &lk, &rk, limit)
+            (true, false) => join_with_undef(&left.table, &right.table, &lk, &rk, limit),
+            (false, true) => join_keeping_left_order(&left.table, &right.table, &lk, &rk, limit),
+            (false, false) => join(&left.table, &right.table, &lk, &rk, limit),
         };
-        if most < usize::MAX && matches!(table, Err(JoinStop::Rows(_))) {
-            self.check()?;
-            return Ok(None);
-        }
-        let table = table.map_err(|e| self.join_stopped(e, vars.len()))?;
+        let table = if most < usize::MAX {
+            let mut limit = self.row_limit(vars.len());
+            limit.max_rows = limit.max_rows.min(most);
+            match joined(limit) {
+                Err(JoinStop::Rows(_)) => {
+                    self.check()?;
+                    return Ok(None);
+                }
+                table => table.map_err(|e| self.join_stopped(e, vars.len()))?,
+            }
+        } else {
+            self.within_rows(vars.len(), joined)?
+        };
         Ok(Some(Solutions {
             vars,
             table,
@@ -6119,7 +6218,6 @@ impl<'a> Context<'a> {
         let unbound_keys = has_undef(&left.table, &lk) || has_undef(&right.table, &rk);
         let vars = joined_vars(&left, &right, &rk);
         let hash_table = self.charge_hash_table(right.table.len())?;
-        let max_rows = self.row_limit(vars.len());
         let accept = |row: &[u64]| {
             let binding = |v: &Variable| {
                 let column = vars.iter().position(|x| x == v)?;
@@ -6130,12 +6228,10 @@ impl<'a> Context<'a> {
         let accept = expression
             .is_some()
             .then_some(&accept as &dyn Fn(&[u64]) -> bool);
-        let table = if unbound_keys {
-            outer_join_with_undef(&left.table, &right.table, &lk, &rk, accept, true, max_rows)
-        } else {
-            left_join(&left.table, &right.table, &lk, &rk, accept, max_rows)
-        }
-        .map_err(|e| self.join_stopped(e, vars.len()))?;
+        let table = self.within_rows(vars.len(), |limit| match unbound_keys {
+            true => outer_join_with_undef(&left.table, &right.table, &lk, &rk, accept, true, limit),
+            false => left_join(&left.table, &right.table, &lk, &rk, accept, limit),
+        })?;
         drop(hash_table);
         let ordered = left.ordered;
         self.consumed(left);
@@ -6356,6 +6452,7 @@ impl<'a> Context<'a> {
             let detail = format!("{triple} until {limit} rows");
             self.note("limit pushdown", detail, estimate, out.len(), start);
         }
+        fitted(&mut out, &mut out_held, SPARE_KEPT);
         let solutions = Solutions {
             vars: vars_unique,
             table: out,
@@ -6742,7 +6839,7 @@ impl<'a> Context<'a> {
             if let Expression::Variable(v) = e
                 && let Some(column) = solutions.column(v)
             {
-                held.charge(rows.len().saturating_mul(8)).map_err(memory)?;
+                self.charge(held, rows.len().saturating_mul(8))?;
                 let column = solutions.table.column(column);
                 let values: Vec<u64> = rows.iter().map(|&row| column[row]).collect();
                 // With a limit, the first key needs only its first values told apart
@@ -6755,8 +6852,7 @@ impl<'a> Context<'a> {
                 continue;
             }
             let slot = std::mem::size_of::<Option<Term>>();
-            held.charge(rows.len().saturating_mul(slot))
-                .map_err(memory)?;
+            self.charge(held, rows.len().saturating_mul(slot))?;
             let mut terms = Vec::with_capacity(rows.len());
             // A term at a time through a grant (no budget call within its spare), its charge
             // then held with the keys'. One thread.
@@ -6838,7 +6934,7 @@ impl<'a> Context<'a> {
         // other keys are computed for those only. Olympics q4 ranked 28 k athletes' IRIs
         // to break ties among the top 10 medal counts.
         // The rows' positions and their order: a word a row each.
-        held.charge(n.saturating_mul(16)).map_err(memory)?;
+        self.charge(&mut held, n.saturating_mul(16))?;
         let mut rows: Vec<usize> = (0..n).collect();
         if let Some(k) = limit
             && k > 0
@@ -6846,7 +6942,7 @@ impl<'a> Context<'a> {
             && keys.len() > 1
         {
             let before = held.bytes();
-            held.charge(n.saturating_mul(8)).map_err(memory)?;
+            self.charge(&mut held, n.saturating_mul(8))?;
             let first = self.sort_keys(&solutions, &keys[..1], &rows, Some(k), &mut held)?;
             let cmp = |a: &usize, b: &usize| by_keys(&keys[..1], &first, *a, *b);
             let mut positions = rows.clone();
@@ -7353,9 +7449,7 @@ impl<'a> Context<'a> {
         // The keyed rows' order and the sort's buffer: a word a row each, charged before
         // they are made. Declared before `order`: dropped after it.
         let mut scratch = Reservation::new(&*self.budget);
-        scratch
-            .charge(keyed.table.len().saturating_mul(16))
-            .map_err(memory)?;
+        self.charge(&mut scratch, keyed.table.len().saturating_mul(16))?;
         let mut order: Vec<usize> = (0..keyed.table.len()).collect();
         if keyed.table.len() > per_chunk {
             // Stable: rows of a key keep their order, as the groups' members do.
@@ -8180,6 +8274,9 @@ impl Probe<'_> {
                 }
             }
             if out.len() + found > room {
+                // Rows past the limit stop the join before its table grows for them.
+                self.within_rows(produced(out.len() - counted).saturating_add(found))?;
+                counted = out.len();
                 room = grown_room(&mut out, &mut held, found).map_err(ProbeStop::Memory)?;
             }
             for m in 0..found {
@@ -8197,7 +8294,7 @@ impl Probe<'_> {
         }
         finish(&cursor);
         grow(out.len() - counted)?;
-        fitted(&mut out, &mut held);
+        fitted(&mut out, &mut held, SPARE_KEPT);
         Ok((out, held))
     }
 
@@ -8552,17 +8649,45 @@ fn reserve_rows<B: std::ops::Deref<Target = Budget>>(
     grow(doubled).or_else(|_| grow(needed))
 }
 
-/// `table` in no more room than it needs where it fills less than half of it and the budget
-/// has room for both while the columns move; `held` holds exactly its capacity.
-fn fitted<B: std::ops::Deref<Target = Budget>>(table: &mut IdTable, held: &mut Reservation<B>) {
-    let needed = table.bytes_for_rows(table.len());
-    if table.width() == 0 || needed >= held.bytes() / 2 || held.charge_unrecorded(needed).is_err() {
-        return;
+/// The most spare room, in bytes, a finished table keeps ([`fitted`]) where moving the columns
+/// for less costs a small query more than the room is worth.
+const SPARE_KEPT: usize = 1 << 10;
+
+/// The finished `table` without its spare room, where that is more than `kept` bytes, so that
+/// the step after it finds as much room as where the table couldn't double ([`reserve_rows`]).
+/// Column by column, each one's old room released before the next moves, as far as the budget has
+/// room for one column twice; `held` holds exactly the table's capacity throughout.
+#[inline(always)]
+fn fitted<B: std::ops::Deref<Target = Budget>>(
+    table: &mut IdTable,
+    held: &mut Reservation<B>,
+    kept: usize,
+) {
+    let spare = held.bytes() - table.bytes_for_rows(table.len());
+    if spare > kept && table.width() > 0 {
+        moved_to_fit(table, held);
     }
+}
+
+/// [`fitted`]'s move, apart from its question: most tables of a small query have nothing to give
+/// back, and a call for each cost it more than the question.
+#[cold]
+#[inline(never)]
+fn moved_to_fit<B: std::ops::Deref<Target = Budget>>(
+    table: &mut IdTable,
+    held: &mut Reservation<B>,
+) {
     let mut columns = std::mem::take(table).into_columns();
-    columns.iter_mut().for_each(Vec::shrink_to_fit);
+    for column in columns.iter_mut().filter(|c| c.capacity() > c.len()) {
+        if held.charge_unrecorded(size_of_val(&column[..])).is_err() {
+            break;
+        }
+        let old = column.capacity() * size_of::<u64>();
+        // A copy: an allocator may shrink a block in place and keep all of it.
+        *column = column.to_vec();
+        held.release(old);
+    }
     *table = IdTable::from_columns(columns);
-    held.release(held.bytes() - table.memory_bytes());
 }
 
 /// [`reserve_rows`] for `rows` more rows, then the rows `table` has room for: the index

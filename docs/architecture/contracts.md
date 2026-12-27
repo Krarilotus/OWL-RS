@@ -142,8 +142,12 @@ What stays outside a request's envelope in v1.5, by design (users read the short
   request's, and a count stops when its query does. What a characteristic-set build holds isn't charged, a view of
   the data builds sets of its own that no budget limits, and closing the store doesn't stop a rebuild.
 - A join's cap, half the room left at its start, is checked every 1,024 rows, and the capacity of its vectors and
-  the joining of its parts can exceed it.
-- A cached decoding near the limit can refuse while the cache holds memory it could give back.
+  the joining of its parts can exceed it. A join that its cap stops has the cache of decoded terms let go, and is
+  made once more where its cap is larger then.
+- The query's tables, sorts and joins have the cache of decoded terms let go before they are refused. A charge made
+  elsewhere still can be refused while the cache holds memory it could give back: an index scan's, one key's matches
+  and the later chunks' tables in an index join, the texts of an `ORDER BY` key, a `LATERAL`'s results,
+  `CONSTRUCT`'s triples.
 
 DL documents sampled accounting in `crates/nrese-dl/src/memory.rs:1`; it is not exact pre-allocation admission.
 
