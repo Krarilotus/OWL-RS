@@ -51,14 +51,7 @@ fn answered_from_its_least_limit_on(text: &str, expected: &[String]) {
     let snapshot = snapshot();
     let query = query(text);
     let answered = |limit: usize| {
-        let options = QueryOptions {
-            resources: crate::Resources {
-                memory: nrese_exec::Envelope::new(Some(limit), None),
-                ..crate::Resources::default()
-            },
-            ..QueryOptions::default()
-        };
-        let rows = match crate::evaluate_query(&snapshot, &query, &options) {
+        let rows = match crate::evaluate_query(&snapshot, &query, &within(limit)) {
             Ok(QueryResults::Solutions(solutions)) => solutions.collect::<Result<Vec<_>, _>>(),
             Ok(_) => unreachable!("a SELECT"),
             Err(error) => Err(error),
@@ -203,164 +196,184 @@ fn undone_attempts_leave_no_charge_and_one_fresh_start() {
     assert_eq!(fills, 1 + 2);
 }
 
-/// Spec: a join may make the rows that have room without the cache of decoded terms, whatever it
-/// holds. They are charged once they are made, so what the cache keeps meanwhile is past the limit:
-/// no more than a sixteenth of the free room, else it lets go before. A join whose rows all fit
-/// beside the cache, and so can't pass the limit, leaves a larger one alone too.
-#[test]
-fn a_join_lets_a_large_cache_go_only_where_its_rows_may_not_fit_beside_it() {
-    let snapshot = snapshot();
-    let options = within(1 << 20);
-    let ctx = Context::new(&snapshot, &options, None, None);
-    let before = ctx.budget.used();
-    decode(&ctx, 50);
-    let kept = ctx.budget.used() - before;
-    assert!(kept > 0);
-    // Two columns of eight bytes, twice.
-    let fits = 15 * kept / 32;
-    for (free, most, left) in [
-        (17 * kept, usize::MAX, kept),
-        (15 * kept, fits, kept),
-        (15 * kept, fits + 1, 0),
-    ] {
-        let mut others = Reservation::new(&*ctx.budget);
-        others.charge(ctx.budget.remaining() - free).unwrap();
-        assert_eq!(ctx.max_rows(2, || most), (free + kept) / 32);
-        assert_eq!(ctx.budget.used() - before - others.bytes(), left);
-    }
-}
-
-/// A context's cache of decoded terms filled, and all but fifteen times what it holds of the
-/// limit charged to another holder: a join lets it go, unless its rows fit beside it.
-fn filled<'c>(ctx: &'c Context<'_>) -> Reservation<&'c Budget> {
-    decode(ctx, 50);
+/// A context's cache of decoded terms filled, and all of the limit but `free` bytes beside it
+/// charged to another holder.
+fn filled<'c>(ctx: &'c Context<'_>, free: usize) -> Reservation<&'c Budget> {
+    decode(ctx, SUBJECTS);
     let mut others = Reservation::new(&*ctx.budget);
-    let free = 15 * ctx.decoded.borrow().held();
     others.charge(ctx.budget.remaining() - free).unwrap();
     others
 }
 
-/// Whether the cache of `ctx` still holds its terms once `query` is answered beside it, with
-/// `rows` rows.
-fn cache_stays(snapshot: &Snapshot, text: &str, rows: usize) -> bool {
-    let options = within(1 << 20);
-    let ctx = Context::new(snapshot, &options, None, None);
-    let Query::Select { pattern, .. } = query(text) else {
+/// A table of one column, `var`, with `ids`, charged.
+fn column(ctx: &Context<'_>, var: &str, ids: Vec<u64>) -> Solutions {
+    let solutions = Solutions {
+        vars: vec![Variable::new_unchecked(var)],
+        table: IdTable::from_columns(vec![ids]),
+        ordered: false,
+    };
+    ctx.produced(solutions).ok().expect("room")
+}
+
+/// Spec: a join makes the rows that have room without the cache of decoded terms, whatever that
+/// holds. It leaves the cache alone where they have room beside it, however large it is; only a
+/// join stopped for want of room lets it go, and is made once more. Until its rows are charged a
+/// join may pass the limit by a sixteenth of the free room at most, so more of the cache doesn't
+/// count at first.
+///
+/// And nothing of a stopped try is left charged when the join is made: only its table is.
+///
+/// - Input: each kind of join, of about 14,000 rows, with a fifth more room beside the cache than
+///   they take, and a third less; on one thread and on four, where the index join of 14,000 keys
+///   is made and stopped in chunks.
+#[test]
+fn a_join_has_the_cache_go_only_once_its_rows_need_the_room() {
+    let snapshot = with_edges();
+    type Join = fn(&Context<'_>) -> NativeResult<Solutions>;
+    // Its rows and columns, and the bytes of an input as large.
+    let joins: [(&str, usize, usize, usize, Join); 5] = [
+        ("hash", 14_000, 2, 0, |ctx| {
+            let (left, right) = ((0..140).collect(), (0..100).collect());
+            ctx.join(column(ctx, "a", left), column(ctx, "b", right))
+        }),
+        ("left", 14_000, 2, 0, |ctx| {
+            let (left, right) = ((0..140).collect(), (0..100).collect());
+            ctx.left_join(column(ctx, "a", left), column(ctx, "b", right), None)
+        }),
+        ("index", 14_000, 2, 0, |ctx| {
+            let c = NamedNode::new_unchecked("http://e/c0");
+            let c = ctx.snapshot.lookup(c.as_ref().into()).unwrap().raw();
+            let scan = ctx.scan_pattern(&pattern("?s <g> ?c")).unwrap();
+            let shared = [Variable::new_unchecked("c")];
+            ctx.probe_join(column(ctx, "c", vec![c; 28]), &scan, &shared)
+        }),
+        ("index in chunks", 14_000, 2, 14_000 * 8, |ctx| {
+            let scan = ctx.scan_pattern(&pattern("?s <p> ?o")).unwrap();
+            let keys = (0..14_000).map(|i| {
+                let name = format!("http://e/s{:04}", i % SUBJECTS);
+                let name = NamedNode::new_unchecked(name);
+                ctx.snapshot.lookup(name.as_ref().into()).unwrap().raw()
+            });
+            let shared = [Variable::new_unchecked("s")];
+            ctx.probe_join(column(ctx, "s", keys.collect()), &scan, &shared)
+        }),
+        ("cyclic", 24 * 24 * 24, 3, 0, |ctx| {
+            let patterns = ["?a <edge> ?b", "?b <edge> ?c", "?c <edge> ?a"].map(pattern);
+            let patterns = patterns.to_vec();
+            ctx.eval(&nrese_sparql_syntax::algebra::GraphPattern::Bgp { patterns })
+        }),
+    ];
+    let made = |(name, rows, width, input, join): (&str, usize, usize, usize, Join), share: f64| {
+        let taken = rows * width * 16;
+        let free = (taken as f64 * share) as usize + input;
+        let options = within(1 << 22);
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let before = ctx.budget.used();
+        let others = filled(&ctx, free);
+        let held = || ctx.decoded.borrow().held();
+        assert!(held() > taken / 3, "{name}: a large cache");
+        assert_eq!(ctx.max_rows(width), (free + free / 16) / (width * 16));
+        let joined = join(&ctx).unwrap_or_else(|_| panic!("{name}: refused, {free} bytes free"));
+        assert_eq!(joined.table.len(), rows, "{name}");
+        let planned = ctx.distinct_counts.borrow().charged();
+        let kept = before + others.bytes() + held() + planned;
+        assert_eq!(
+            ctx.budget.used() - kept,
+            joined.table.memory_bytes(),
+            "{name}"
+        );
+        held() > 0
+    };
+    for threads in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+        pool.build().unwrap().install(|| {
+            for join in joins {
+                assert!(made(join, 1.2), "{}: the cache stays", join.0);
+                assert!(!made(join, 0.67), "{}: the cache goes", join.0);
+            }
+        });
+    }
+}
+
+/// [`engine`]'s data, and `nI edge nJ` for each `I` and `J` below 24.
+fn with_edges() -> Snapshot {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    let node = |name: String| NamedNode::new_unchecked(format!("http://e/{name}"));
+    for (a, b) in (0..24).flat_map(|a| (0..24).map(move |b| (a, b))) {
+        let (a, b) = (node(format!("n{a}")), node(format!("n{b}")));
+        let quad = Quad::new(a, node("edge".to_owned()), b, GraphName::DefaultGraph);
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    engine.snapshot()
+}
+
+/// Spec: a join made once more reads the rows it was given: what made them doesn't run again. So a
+/// remote endpoint is asked once, and EXPLAIN shows the same steps, whether or not the cache had to
+/// go.
+///
+/// - Input: 576 rows with 12 of an endpoint for each.
+#[test]
+fn what_is_below_a_join_made_once_more_runs_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Twelve(AtomicUsize);
+    impl crate::ServiceClient for Twelve {
+        fn select(
+            &self,
+            _endpoint: &str,
+            _query: &str,
+            _call: crate::ServiceCall<'_>,
+        ) -> Result<crate::ServiceResults, QueryEvaluationError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let name = |i| Term::from(NamedNode::new_unchecked(format!("http://e/s{i:04}")));
+            Ok(crate::ServiceResults {
+                variables: vec![Variable::new_unchecked("x")],
+                rows: (0..12).map(|i| vec![Some(name(i))]).collect(),
+            })
+        }
+    }
+    let snapshot = with_edges();
+    let Query::Select { pattern, .. } =
+        query("SELECT * WHERE { ?a <edge> ?b SERVICE <http://e/remote> { ?x <p> <c0> } }")
+    else {
         panic!("a SELECT")
     };
-    let _others = filled(&ctx);
-    assert_eq!(ctx.eval(&pattern).ok().expect("room").table.len(), rows);
-    ctx.decoded.borrow().held() > 0
+    let taken = 576 * 12 * 3 * 16;
+    let steps = [(taken * 6 / 5, true), (taken * 2 / 3, false)].map(|(free, stays)| {
+        let remote = Arc::new(Twelve(AtomicUsize::new(0)));
+        let options = QueryOptions {
+            services: Some(crate::Services(Arc::clone(&remote) as _)),
+            ..within(1 << 22)
+        };
+        let mut ctx = Context::new(&snapshot, &options, None, None);
+        ctx.trace = Some(RefCell::default());
+        let _others = filled(&ctx, free);
+        assert_eq!(ctx.eval(&pattern).ok().expect("room").table.len(), 576 * 12);
+        assert_eq!(ctx.decoded.borrow().held() > 0, stays);
+        assert_eq!(remote.0.load(Ordering::Relaxed), 1, "one remote call");
+        let steps = ctx.trace.as_ref().expect("kept").borrow();
+        let shown = steps
+            .iter()
+            .map(|step| (step.operator.clone(), step.detail.clone(), step.rows));
+        shown.collect::<Vec<_>>()
+    });
+    assert!(!steps[0].is_empty());
+    assert_eq!(steps[0], steps[1]);
 }
 
-/// Spec: a join leaves a large cache alone where the rows it can make fit beside it, and only
-/// there. An index join makes a row for each equal name of what a statement holds, so names count.
-///
-/// - Input: a key with one statement, of 2,000 of its pattern; an object of another has no other
-///   name, one, or 40,000.
-#[test]
-fn an_index_join_counts_every_equal_name() {
-    for (names, stays) in [(0, true), (1, true), (40_000, false)] {
-        let engine = engine();
-        let mut tx = engine.transaction();
-        let id = |name: &str| {
-            let name = NamedNode::new_unchecked(format!("http://e/{name}"));
-            tx.intern(name.as_ref().into())
-        };
-        let (same_as, object, subject) = (id("same"), id("o0000"), id("s0001"));
-        let others: Vec<_> = (0..names).map(|i| id(&format!("other{i}"))).collect();
-        for other in others {
-            tx.insert_inferred(nrese_engine::EncodedTriple {
-                subject: other,
-                predicate: same_as,
-                object,
-            });
-        }
-        tx.commit().unwrap();
-        engine.transaction().install(Some(same_as), None);
-        let snapshot = engine.snapshot();
-        let options = within(1 << 20);
-        let ctx = Context::new(&snapshot, &options, None, None);
-        let Query::Select { pattern, .. } = query("SELECT * WHERE { ?s <p> ?o }") else {
-            panic!("a SELECT")
-        };
-        let nrese_sparql_syntax::algebra::GraphPattern::Project { inner, .. } = pattern else {
-            panic!("a projection")
-        };
-        let nrese_sparql_syntax::algebra::GraphPattern::Bgp { patterns } = *inner else {
-            panic!("one pattern")
-        };
-        let scan = ctx.scan_pattern(&patterns[0]).unwrap();
-        let _others = filled(&ctx);
-        let shared = [Variable::new_unchecked("s")];
-        let left = Solutions {
-            vars: shared.to_vec(),
-            table: IdTable::from_columns(vec![vec![subject.raw()]]),
-            ordered: false,
-        };
-        let left = ctx.produced(left).ok().expect("room");
-        let joined = ctx.probe_join(left, &scan, &shared).ok();
-        assert_eq!(joined.expect("room").table.len(), 1);
-        assert_eq!(ctx.decoded.borrow().held() > 0, stays, "{names} names");
-    }
-}
-
-/// Spec: see [`an_index_join_counts_every_equal_name`]. A pattern under a filter is read whole by
-/// an index join, and the filter runs on its rows: the statements past the filter's range count.
-///
-/// - Input: a subject with 50 numbers within the range; another with 100 numbers in all, or
-///   40,000, 100 of them within it.
-#[test]
-fn an_index_join_counts_past_a_filters_range() {
-    for (numbers, stays) in [(100, true), (40_000, false)] {
-        let engine = engine();
-        let node = |name: &str| NamedNode::new_unchecked(format!("http://e/{name}"));
-        let mut tx = engine.transaction();
-        let mut add = |s: &str, n: i64| {
-            let number = nrese_rdf::Literal::from(n);
-            let quad = Quad::new(node(s), node("v"), number, GraphName::DefaultGraph);
-            tx.insert(quad.as_ref());
-        };
-        (0..50).for_each(|n| add("hub", 100_000 + n));
-        (0..numbers).for_each(|n| add("other", 100_100 - n));
-        let quad = Quad::new(
-            node("start"),
-            node("to"),
-            node("hub"),
-            GraphName::DefaultGraph,
-        );
-        tx.insert(quad.as_ref());
-        tx.commit().unwrap();
-        let text = "SELECT ?n WHERE { <start> <to> ?h . ?h <v> ?n FILTER(?n >= 100000) }";
-        assert_eq!(
-            cache_stays(&engine.snapshot(), text, 50),
-            stays,
-            "{numbers}"
-        );
-    }
-}
-
-/// Spec: see [`an_index_join_counts_every_equal_name`]. A cyclic pattern makes no more rows than
-/// the product of two of a triangle's three edges, which name every corner.
-///
-/// - Input: triangles without a corner in common, one or 100.
-#[test]
-fn a_cyclic_join_counts_just_enough_patterns_to_name_its_variables() {
-    for (triangles, stays) in [(1, true), (100, false)] {
-        let engine = engine();
-        let node = |i: usize| NamedNode::new_unchecked(format!("http://e/n{i}"));
-        let mut tx = engine.transaction();
-        for i in 0..3 * triangles {
-            let next = i / 3 * 3 + (i + 1) % 3;
-            let edge = NamedNode::new_unchecked("http://e/edge");
-            let quad = Quad::new(node(i), edge, node(next), GraphName::DefaultGraph);
-            tx.insert(quad.as_ref());
-        }
-        tx.commit().unwrap();
-        let text = "SELECT * WHERE { ?a <edge> ?b . ?b <edge> ?c . ?c <edge> ?a }";
-        let stayed = cache_stays(&engine.snapshot(), text, 3 * triangles);
-        assert_eq!(stayed, stays, "{triangles}");
-    }
+/// The one triple pattern of `text`.
+fn pattern(text: &str) -> TriplePattern {
+    let Query::Select { pattern, .. } = query(&format!("SELECT * WHERE {{ {text} }}")) else {
+        panic!("a SELECT")
+    };
+    let nrese_sparql_syntax::algebra::GraphPattern::Project { inner, .. } = pattern else {
+        panic!("a projection")
+    };
+    let nrese_sparql_syntax::algebra::GraphPattern::Bgp { patterns } = *inner else {
+        panic!("one pattern")
+    };
+    patterns.into_iter().next().expect("one pattern")
 }
 
 /// Spec: a join counts the cache of decoded terms as free, since its table has it let go. A cache
@@ -381,7 +394,7 @@ fn a_cache_in_use_is_neither_counted_nor_let_go() {
         ordered: false,
     };
     let in_use = ctx.decoded.borrow();
-    let rows = ctx.max_rows(3, || usize::MAX);
+    let rows = ctx.max_rows(3);
     let Err(error) = ctx.produced(table()) else {
         panic!("no room beside the cache")
     };
@@ -391,25 +404,6 @@ fn a_cache_in_use_is_neither_counted_nor_let_go() {
     assert_eq!(refused.requested, 50_000);
     assert!(options.resources.memory.refused());
     drop(in_use);
-    assert!(
-        ctx.max_rows(3, || usize::MAX) > rows,
-        "counted once it is free"
-    );
+    assert!(ctx.max_rows(3) > rows, "counted once it is free");
     assert!(ctx.produced(table()).is_ok(), "room without it");
-}
-
-/// Spec: a refusal of one query never touches what another keeps, on the same thread too.
-#[test]
-fn another_querys_cache_stays() {
-    let snapshot = snapshot();
-    let (one, other) = (within(64 << 10), within(64 << 10));
-    let [one_ctx, other_ctx] = [&one, &other].map(|o| Context::new(&snapshot, o, None, None));
-    let before = other.resources.memory.used();
-    decode(&one_ctx, 50);
-    decode(&other_ctx, 50);
-    let kept = other.resources.memory.used();
-    assert!(kept > before);
-    assert!(one_ctx.charge_hash_table(1 << 20).is_err());
-    assert_eq!(one.resources.memory.used(), before);
-    assert_eq!(other.resources.memory.used(), kept);
 }

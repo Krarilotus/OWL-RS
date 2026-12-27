@@ -11,8 +11,8 @@
 //!   share: the cache lets go of everything it keeps and starts afresh, and that term is
 //!   decoded again as it is needed.
 //! - A charge of its context's that has no room beside it has it let go of everything
-//!   ([`super::Context::charge`]), and so has a join, where it holds much of the room the rows may
-//!   take ([`super::Context::max_rows`]). It starts afresh, once; the next time it keeps nothing
+//!   ([`super::Context::charge`]), and so has a join its row limit stopped, before it runs once
+//!   more ([`super::Context::more_rows`]). It starts afresh, once; the next time it keeps nothing
 //!   more.
 //! - Residual: a charge made elsewhere, as an index scan's, still meets the cache as it was,
 //!   holding at most what it left free when it last kept a term.
