@@ -285,13 +285,17 @@ impl Context<'_> {
                 )
                 .into());
             }
-            // Beside no rows its answer joins nothing, but its failure fails the query. Not in
-            // an EXISTS, which may stand where its value isn't asked for.
+            // Beside no rows its answer joins nothing, and there are no values to send. One that
+            // would be sent none beside rows either is asked for one row, for its failure. Not in an
+            // EXISTS, which may stand where its value isn't asked for.
             NamedNodePattern::NamedNode(endpoint)
                 if bound.is_some_and(|b| b.table.is_empty())
                     && (silent || !self.in_exists.get()) =>
             {
-                if !silent {
+                let mut read = Vec::new();
+                bound_variables(inner, &mut read);
+                let sends = bound.is_some_and(|b| read.iter().any(|v| b.column(v).is_some()));
+                if !silent && !sends {
                     let found = self.call_service(endpoint.as_str(), &one_row(inner), None)?;
                     self.consumed(found);
                 }

@@ -2662,8 +2662,7 @@ impl<'a> Context<'a> {
     /// keeps every left row; not of a vector search, which ranks them all), a projection
     /// passes it through, and an expression over one pattern is evaluated for the rows kept, if
     /// they are few ([`Context::few_of`]); then a UNION is read arm by arm, and stops at the one
-    /// that brings enough. Anything else is evaluated whole: so is an OPTIONAL
-    /// with an `EXISTS` that may hold a call, which a row cut off may be the one to need.
+    /// that brings enough. Anything else is evaluated whole.
     fn eval_limited(&self, pattern: &GraphPattern, limit: usize) -> NativeResult<Solutions> {
         match pattern {
             GraphPattern::Project { inner, variables } => {
@@ -2675,12 +2674,13 @@ impl<'a> Context<'a> {
                 right,
                 expression,
             } if !self.as_written
-                && !(self.calls_required
-                    && (expression.as_ref().is_some_and(contains_any_exists)
-                        || right.find(&mut is_exists)))
                 && !matches!(&**right, GraphPattern::Service { name, .. } if vectors::is_search(name)) =>
             {
                 let mut left = self.eval_limited(left, limit)?;
+                // Beside none, one without SILENT is asked for one row, for its failure.
+                if left.table.is_empty() {
+                    return self.eval_from(left, right);
+                }
                 // A call is given the rows it is asked for, and no more.
                 if let GraphPattern::Service {
                     name,
