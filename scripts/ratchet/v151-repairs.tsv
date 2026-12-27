@@ -1,0 +1,2 @@
+large-file-lines	+170	the repairs of v1.5.1 stand where the thing they repair is decided: a pattern's limit where it is compiled (native/expr.rs, validate.rs), a report's claim where the claim is made (dl/entailment.rs, dl/query, dl/classification.rs); a split inside a merge would hide what the merge changes
+opt-outs	+1	dl/consistency.rs sets a store's findings aside in one pass over a list a polled read has made; no step of it reads the store
