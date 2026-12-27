@@ -1,6 +1,6 @@
 //! What the server logs at `WARN` and above for an answer that fails: a 500 once, under the
-//! id its answer carries; an expected refusal not at all; an answer that breaks off after its
-//! head, and an AI provider's failure, with their cause.
+//! id its answer carries; an expected refusal not at all, but for one for memory, which has its
+//! cause; an answer that breaks off after its head, and an AI provider's failure, with their cause.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

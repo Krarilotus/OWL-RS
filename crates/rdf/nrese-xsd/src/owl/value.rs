@@ -194,6 +194,55 @@ impl Value {
     }
 }
 
+/// Whether `lexical` is no form of the datatype `iri`, one of XML Schema 1.1 outside the map;
+/// `false` too for a datatype whose forms aren't read here (`xsd:NOTATION`, `rdf:JSON`).
+pub fn is_ill_typed_outside_map(iri: &str, lexical: &str) -> bool {
+    fn bad<T: FromStr>(lexical: &str) -> bool {
+        T::from_str(&shortened(lexical)).is_err()
+    }
+    let digit = |c: char| c.is_ascii_digit();
+    // Digits on one side of the seconds' point are enough (Part 2 §3.3.6.2, production 49).
+    let duration = || match lexical.split_once('.') {
+        Some((a, "S")) if a.ends_with(digit) => format!("{a}.0S"),
+        Some((a, b)) if !a.ends_with(digit) && b.starts_with(digit) => format!("{a}0.{b}"),
+        _ => lexical.to_owned(),
+    };
+    match iri.strip_prefix("http://www.w3.org/2001/XMLSchema#") {
+        Some("error") => true,
+        Some("date") => bad::<crate::Date>(lexical),
+        Some("time") => bad::<crate::Time>(lexical),
+        Some("gYearMonth") => bad::<crate::GYearMonth>(lexical),
+        Some("gYear") => bad::<crate::GYear>(lexical),
+        Some("gMonthDay") => bad::<crate::GMonthDay>(lexical),
+        Some("gDay") => bad::<crate::GDay>(lexical),
+        Some("gMonth") => bad::<crate::GMonth>(lexical),
+        Some("duration") => bad::<crate::Duration>(&duration()),
+        Some("yearMonthDuration") => bad::<crate::YearMonthDuration>(&duration()),
+        Some("dayTimeDuration") => bad::<crate::DayTimeDuration>(&duration()),
+        Some("ID" | "IDREF") => !text::is_ncname(lexical),
+        Some("IDREFS") => !lexical.split(' ').all(text::is_ncname),
+        Some("NMTOKENS") => !lexical.split(' ').all(text::is_nmtoken),
+        Some("QName") => lexical.split(':').count() > 2 || !lexical.split(':').all(text::is_ncname),
+        _ => false,
+    }
+}
+
+/// `form` with each run of more than nine digits cut to one a parser holds and that is as valid
+/// there: still zero or not, with its leading zero or without, a year still a leap year or not.
+fn shortened(form: &str) -> String {
+    let other = |c: char| !c.is_ascii_digit();
+    let pieces = form.split_inclusive(other).map(|piece| {
+        let (run, end) = piece.split_at(piece.trim_end_matches(other).len());
+        match run.trim_start_matches('0').len() {
+            _ if run.len() <= 9 => piece.to_owned(),
+            0 => format!("0{end}"),
+            kept if kept < run.len() => format!("00001{end}"),
+            _ => format!("1{}{end}", &run[run.len() - 4..]),
+        }
+    });
+    pieces.collect()
+}
+
 /// The digits after the point of a date-time's seconds, but trailing zeros.
 fn fraction_digits(lexical: &str) -> usize {
     let Some(t) = lexical.find('T') else {
@@ -271,6 +320,109 @@ mod tests {
 
     fn v(lexical: &str, d: Datatype) -> Value {
         Value::parse(lexical, d, None).unwrap()
+    }
+
+    /// Spec (XML Schema 1.1 Part 2 §3.3–3.4, each datatype's lexical space; Part 1 §3.16.7.3,
+    /// `xsd:error` has none): a form outside it is told so, a valid one never, whatever the size
+    /// of its numbers.
+    #[test]
+    fn a_form_outside_the_lexical_space_of_a_datatype_outside_the_map_is_told_so() {
+        let huge = "9".repeat(60);
+        let midnight = format!("24:00:00.{}", "0".repeat(30));
+        let (year, months) = (format!("{huge}-02-28"), format!("P{huge}M"));
+        let rows: [(&str, &[&str], &[&str]); 15] = [
+            ("error", &[], &["", "x"]),
+            (
+                "date",
+                &[
+                    "2001-01-01",
+                    "2000-02-29",
+                    "2001-01-01+02:00",
+                    &year,
+                    "100000000000-02-29",
+                    "-100000000004-02-29",
+                ],
+                &[
+                    "2001-02-29",
+                    "x",
+                    "2001-1-1",
+                    " 2001-01-01",
+                    "100000000001-13-01",
+                    "100000000001-02-29",
+                    "0100000000001-01-01",
+                    "100000000001-01-01x",
+                    "2001-0000000001-01",
+                ],
+            ),
+            (
+                "time",
+                &[
+                    "24:00:00",
+                    "10:00:00.5Z",
+                    &midnight,
+                    "10:00:00.12345678901234567890",
+                ],
+                &[
+                    "24:00:01",
+                    "10:00",
+                    "24:00:00.00001000000000",
+                    "24:00:00.10000000000000",
+                ],
+            ),
+            (
+                "gYearMonth",
+                &["2001-12", "100000000001-12"],
+                &["2001-13", "100000000001-13"],
+            ),
+            ("gYear", &["2001", &huge], &["01", "02001", "0000000000"]),
+            ("gMonthDay", &["--02-29"], &["--02-30"]),
+            ("gDay", &["---31"], &["---32"]),
+            ("gMonth", &["--12"], &["--13"]),
+            (
+                "duration",
+                &[
+                    "P1Y",
+                    "-PT0.5S",
+                    &months,
+                    "PT.5S",
+                    "PT1.S",
+                    "P1DT.5S",
+                    "P0000000000Y",
+                ],
+                &["P", "P1S", "1Y", "PT.S", "PT.5", "P.5D", "PT.5.S"],
+            ),
+            (
+                "yearMonthDuration",
+                &["P1Y2M", "P9223372036854775808M"],
+                &["P1D"],
+            ),
+            (
+                "dayTimeDuration",
+                &["P1DT2H", "PT.5S", "PT1.S"],
+                &["P1Y", "P9223372036854775808M"],
+            ),
+            ("IDREF", &["a"], &["1a", "a:b", "a b"]),
+            (
+                "IDREFS",
+                &["a", "a b"],
+                &["", "a 1b", " a", "a ", "a  b", "a\u{c}b"],
+            ),
+            ("NMTOKENS", &["1a b"], &["", "a ,", "a\u{c}b"]),
+            ("QName", &["a", "a:b"], &["", ":a", "a:", "a:b:c"]),
+        ];
+        let told = |name: &str, lexical: &str| {
+            is_ill_typed_outside_map(&format!("http://www.w3.org/2001/XMLSchema#{name}"), lexical)
+        };
+        for (name, valid, ill) in rows {
+            for lexical in valid {
+                assert!(!told(name, lexical), "{name}: {lexical:.40} is valid");
+            }
+            for lexical in ill {
+                assert!(told(name, lexical), "{name}: {lexical:.40} is ill-typed");
+            }
+        }
+        // Not read here, or not XML Schema's.
+        assert!(!told("NOTATION", "1") && !is_ill_typed_outside_map("http://example.com/T", ""));
     }
 
     #[test]

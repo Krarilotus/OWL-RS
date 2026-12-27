@@ -194,12 +194,17 @@ pub(super) fn count_integers(line: &Line<i128>, floor: i128, per: impl Fn(i128) 
     total
 }
 
+/// The integers from `lo` to `hi`, not below it; `u64::MAX` for more.
+fn count_between(lo: i128, hi: i128) -> Count {
+    Count::exact(u64::try_from(hi.abs_diff(lo)).map_or(u64::MAX, |n| n.saturating_add(1)))
+}
+
 /// The integer points of a line (floating-point ordinals).
 fn count_ordinals(line: &Line<i128>) -> Count {
     line.segments().iter().fold(Count::ZERO, |n, s| {
         n.plus(match integer_range(s) {
             (Some(lo), Some(hi)) if lo > hi => Count::ZERO,
-            (Some(lo), Some(hi)) => Count::exact(u64::try_from(hi - lo + 1).unwrap_or(u64::MAX)),
+            (Some(lo), Some(hi)) => count_between(lo, hi),
             _ => Count::MANY,
         })
     })
@@ -438,7 +443,7 @@ fn count_class(class: usize, line: &Line<Rational>) -> Count {
         if class == 0 {
             let lo = s.from.map(|c| {
                 if c.after {
-                    c.at.floor() + 1
+                    c.at.floor().saturating_add(1)
                 } else {
                     c.at.ceil()
                 }
@@ -447,15 +452,12 @@ fn count_class(class: usize, line: &Line<Rational>) -> Count {
                 if c.after {
                     c.at.floor()
                 } else {
-                    c.at.ceil() - 1
+                    c.at.ceil().saturating_sub(1)
                 }
             });
             match (lo, hi) {
                 (Some(lo), Some(hi)) if lo > hi => {}
-                (Some(lo), Some(hi)) => {
-                    let n = u64::try_from(hi - lo + 1).unwrap_or(u64::MAX);
-                    total = total.plus(Count::exact(n));
-                }
+                (Some(lo), Some(hi)) => total = total.plus(count_between(lo, hi)),
                 _ => return Count::MANY,
             }
         } else {
@@ -1288,6 +1290,34 @@ mod tests {
             .count(),
             Count::exact(1)
         );
+    }
+
+    /// `xsd:integer`'s values between two ends are as many as they are, or `u64::MAX` for more,
+    /// however far apart the ends are and wherever they lie; past the largest end this crate
+    /// holds there are more without bound.
+    #[test]
+    fn integers_between_ends_far_apart_are_counted() {
+        let int = |lexical: &str| lit(lexical, Datatype::Integer);
+        let far = "100000000000000000000000000000000000000";
+        let largest = i128::MAX.to_string();
+        let between = [
+            (Facet::MinInclusive, int(&format!("-{far}"))),
+            (Facet::MaxInclusive, int(far)),
+        ];
+        assert_eq!(
+            restricted(Datatype::Integer, &between).count(),
+            Count::exact(u64::MAX)
+        );
+        let last = [
+            (Facet::MinInclusive, int(&largest)),
+            (Facet::MaxInclusive, int(&largest)),
+        ];
+        assert_eq!(
+            restricted(Datatype::Integer, &last).count(),
+            Count::exact(1)
+        );
+        let past = [(Facet::MinExclusive, int(&largest))];
+        assert_eq!(restricted(Datatype::Integer, &past).count(), Count::MANY);
     }
 
     #[test]
