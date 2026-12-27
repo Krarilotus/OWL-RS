@@ -51,7 +51,9 @@ come with. What is in is on
   gives the standard merge. Where it matters, read with `GRAPH ?g { … }` and keep `?g` in
   the answer.
 - GeoSPARQL measures in metres only in CRS84 and a listed set of projected systems, and reads
-  no GML arcs or 3D solids: such a measure or literal gives no value. Convert coordinates and
+  no GML arcs or 3D solids, and no literal with more than 128 brackets (WKT), 128 elements
+  (GML) or 127 values (GeoJSON) in each other: such a measure or literal gives no value.
+  Convert coordinates and
   approximate arcs before loading ([GeoSPARQL](ops/http-api.md#sparql)).
 - Full-text query strings drop Lucene's `OR`, `+`, field names and boosts
   ([full-text search](ops/http-api.md#sparql)). Words without `AND` match as any of them, as
