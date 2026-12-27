@@ -7,6 +7,7 @@ An assertion tagged `SPEC <tag>` states the behaviour its test is for.
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -116,6 +117,24 @@ class OverRelease(unittest.TestCase):
                 seen = ["this tree's runner", "this tree's lab", crate.strip(), "this tree's settings",
                         "the release's toolchain", "1", "warnings allow, target over-release/target"]
                 self.assertEqual((code, calls), (0, [RUNNER, *seen, PERF_LAB + form, *seen]), f"SPEC over-release\n{out}")
+
+    def test_where_two_releases_are_named_the_programs_are_checked_over_each(self):
+        # Spec: the last release first, then the first one, each over its own crates and in a place of its own: a file of one
+        # older than what was compiled over the other would else pass for compiled. A failure over one hides none over the other.
+        first = self.commit({**RELEASE, "crates/nrese-sparql/src/lib.rs": "the first release's crate\n"})
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        self.tree_over()
+        listed = self.repo / "benches/count/night.toml"
+        for named, want in ((tree, 0), ("0" * 40, 1)):
+            with self.subTest(tree=named):
+                self.commit({"benches/count/night.toml": re.sub(r"\[first\][^\[]*", "", listed.read_text()).replace(
+                    "[crates]", f'[first]\nname = "v0"\ncommit = "{first}"\ntree = "{named}"\n[crates]')})
+                code, calls, out = self.over()
+                over = [line for line in calls if line.endswith("release's crate")]
+                self.assertEqual((code, over), (want, ["the release's crate"] * 2 + ["the first release's crate"] * (0 if want else 2)), f"SPEC over-each\n{out}")
+        self.commit({"benches/count/night.toml": listed.read_text().replace("0" * 40, tree)})
+        code, calls, out = self.over(FAIL_AT=RUNNER)
+        self.assertEqual((code, sum("--locked" in c for c in calls)), (101, 4), f"SPEC over-each\n{out}")
 
     def test_either_program_that_no_longer_builds_fails_it_and_both_are_tried(self):
         # The guard's 75 is no verdict, and stands over the other's failure (check.sh's header).
