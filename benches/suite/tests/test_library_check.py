@@ -1,10 +1,10 @@
-"""A build made on a host whose C library is newer than the image's is refused before the run (suitekit/clib.py):
-its programs wouldn't start in the image, once for every case.
+"""A build whose programs wouldn't start in the image is refused before the run (suitekit/clib.py): the image's own
+loader is asked, once, about the programs the run starts.
 
     python benches/suite/tests/isolation.py test_library_check
 """
 import os
-import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,137 +21,126 @@ from suitekit import clib, driver, ns  # noqa: E402
 from suitekit.workloads import Plan  # noqa: E402
 
 READS = ("benches/fast/fast.py", "benches/hosts.toml", "benches/suite/suitekit/*", "rust-toolchain.toml")
-SERVER, LAB = "release/nrese-server", "release/examples/perf_lab"
+SERVER, LAB, TABLEAU = "release/nrese-server", "release/examples/perf_lab", "release/examples/tableau_consistency"
 IMAGE = "rust:test-bookworm"
+# As ldd prints it in an image with C library 2.36.
+FITS = "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007ce8a2d3e000)\n"
 
 
-def program(path: Path, versions: list[str], text: bytes = b"", weak: str = "") -> None:
-    """A 64-bit Linux program with a version table (.gnu.version_r) that needs `versions` of the C library, the one
-    named `weak` only weakly, and carries `text`."""
-    names = b"\0libc.so.6\0" + b"".join(v.encode() + b"\0" for v in versions)
-    need = struct.pack("<HHIII", 1, len(versions), 1, 16, 0)
-    for i, version in enumerate(versions):
-        at = names.index(b"\0" + version.encode() + b"\0") + 1
-        need += struct.pack("<IHHII", 0, 2 if version == weak else 0, 2, at, 16 if i + 1 < len(versions) else 0)
-    strings, table = 64, 64 + len(names)
-    sections = table + len(need) + len(text)
-
-    def section(kind: int, at: int, size: int, link: int = 0, info: int = 0) -> bytes:
-        return struct.pack("<IIQQQQIIQQ", 0, kind, 0, 0, at, size, link, info, 1, 0)
-
-    head = b"\x7fELF\x02\x01\x01" + b"\0" * 9 + struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 0, sections, 0, 64, 0, 0, 64, 3, 0)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(head + names + need + text + section(0, 0, 0) + section(3, strings, len(names))
-                     + section(0x6FFFFFFE, table, len(need), 1, 1))
+def too_new(program: str, version: str = "2.38") -> str:
+    return (f"/target/{program}: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_{version}' not found "
+            f"(required by /target/{program})\n")
 
 
-class Build(unittest.TestCase):
+class Asked(unittest.TestCase):
+    """A named build with a server, a perf lab and a tableau, and an image that answers `out` and `err`."""
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.build = Path(folder.name).resolve()
+        for name in (SERVER, LAB, TABLEAU):
+            (self.build / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.build / name).touch()
+        self.out, self.err, self.code, self.asked = "glibc 2.36\n" + FITS, "", 0, []
+        for held in (patch.object(ns, "pin_images"), patch.object(ns, "image_id", side_effect=lambda tag, *_: tag),
+                     patch.object(ns, "docker", side_effect=self.docker), patch.object(fast, "docker", side_effect=self.docker),
+                     patch.dict(os.environ, {"NRESE_TARGET_VOLUME": str(self.build), "RUST_IMAGE": IMAGE})):
+            held.start()
+            self.addCleanup(held.stop)
 
-    def refused(self, said: str = "glibc 2.36\n") -> str:
-        """Why the build is refused for an image that says `said`; empty: it isn't."""
+    def docker(self, argv, timeout=None, **_):
+        self.asked.append((argv, timeout))
+        return SimpleNamespace(returncode=self.code, stdout=self.out, stderr=self.err)
+
+    def refused(self, *programs: str) -> str:
+        """Why the build is refused; empty: it isn't."""
         try:
-            clib.refuse_newer(self.build, IMAGE, lambda: said)
+            clib.refuse_newer(programs or (SERVER, LAB), IMAGE, ROOT, "test")
         except clib.TooNew as error:
             return str(error)
         return ""
 
 
-class Refusal(Build):
-    def test_a_program_that_asks_for_more_than_the_image_has_is_named_with_both_versions(self):
-        program(self.build / SERVER, ["GLIBC_2.2.5", "GLIBC_2.38", "GLIBC_2.34"])
-        program(self.build / LAB, ["GLIBC_2.36"])
+class Refusal(Asked):
+    def test_every_program_that_is_too_new_is_named_with_both_versions(self):
+        self.err = too_new(SERVER) + too_new(LAB, "2.39")
         why = self.refused()
-        for part in (f"{SERVER} asks for C library 2.38", IMAGE, "has 2.36"):
+        for part in (f"{SERVER}: ", "GLIBC_2.38", f"{LAB}: ", "GLIBC_2.39", IMAGE, "glibc 2.36"):
             self.assertIn(part, why)
-        self.assertNotIn(LAB, why)
+        self.assertEqual(len(self.asked), 1)
 
-    def test_every_such_program_is_named_at_once(self):
-        program(self.build / SERVER, ["GLIBC_2.38"])
-        program(self.build / LAB, ["GLIBC_2.39"])
-        why = self.refused()
-        self.assertIn(f"{SERVER} asks for C library 2.38", why)
-        self.assertIn(f"{LAB} asks for C library 2.39", why)
+    def test_a_library_the_image_lacks_is_refused_too(self):
+        self.out += "\tlibssl.so.3 => not found\n"
+        self.assertIn("libssl.so.3 => not found", self.refused())
 
-    def test_the_image_s_own_version_and_older_ones_pass(self):
-        for version in ("GLIBC_2.36", "GLIBC_2.9", "GLIBC_2.2.5"):  # 2.9 is older than 2.36: numbers, not text
-            with self.subTest(version):
-                program(self.build / SERVER, [version])
-                self.assertEqual(self.refused(), "")
-
-    def test_a_version_that_is_only_a_text_in_the_program_isn_t_asked_for(self):
-        program(self.build / SERVER, ["GLIBC_2.34"], text=b"\0needs GLIBC_2.99\0GLIBC_2.99\0")
+    def test_a_build_that_starts_passes(self):
         self.assertEqual(self.refused(), "")
 
-    def test_a_weak_need_stops_no_program(self):
-        # The loader starts a program whose weak need the library lacks (VER_FLG_WEAK).
-        program(self.build / SERVER, ["GLIBC_2.34", "GLIBC_2.39"], weak="GLIBC_2.39")
-        self.assertEqual(self.refused(), "")
+    def test_only_the_programs_named_and_there_are_asked_about(self):
+        self.refused(LAB, "release/examples/classify")
+        self.assertEqual([a for a in self.asked[0][0] if a.startswith("/target/")], [f"/target/{LAB}"])
 
-    def test_an_image_that_doesn_t_say_its_version_is_no_pass(self):
-        program(self.build / SERVER, ["GLIBC_2.34"])
-        self.assertIn(f"image {IMAGE} can't be read", self.refused(said=""))
+    def test_an_image_that_gives_no_answer_is_no_pass_and_its_error_is_told(self):
+        self.out, self.err, self.code = "", "docker: no space left on device", 125
+        self.assertIn("no space left on device", self.refused())
 
-    def test_a_file_that_is_no_such_program_asks_for_nothing(self):
-        (self.build / "release").mkdir()
-        (self.build / SERVER).write_text("#!/bin/sh\nexec true\n")
-        self.assertEqual(self.refused(said=""), "")
+    def test_an_image_that_doesn_t_answer_in_a_minute_is_no_pass(self):
+        with patch.object(ns, "docker", side_effect=subprocess.TimeoutExpired("docker", 60)) as docker:
+            self.assertIn("60 s", self.refused())
+        self.assertEqual(docker.call_args.kwargs["timeout"], 60)
 
 
-class BeforeTheRun(Build):
+class BeforeTheRun(Asked):
     """Both runners ask before they make data, build or start a case."""
 
-    def docker(self, argv, **_):
-        self.asked.append(argv)
-        return SimpleNamespace(returncode=0, stdout="glibc 2.36\n", stderr="")
+    def programs(self) -> set[str]:
+        return {a.removeprefix("/target/") for argv, _ in self.asked for a in argv if a.startswith("/target/")}
 
-    def setUp(self):
-        super().setUp()
-        self.asked = []
-        program(self.build / SERVER, ["GLIBC_2.38"])
-        for held in (patch.object(ns, "pin_images"), patch.object(ns, "image_id", side_effect=lambda tag, *_: tag),
-                     patch.object(ns, "docker", side_effect=self.docker),
-                     patch.dict(os.environ, {"NRESE_TARGET_VOLUME": self.build.as_posix(), "RUST_IMAGE": IMAGE})):
-            held.start()
-            self.addCleanup(held.stop)
-
-    def test_fast_py_stops_where_it_pins_its_images(self):
-        with patch.object(fast, "docker", side_effect=self.docker), self.assertRaisesRegex(SystemExit, "asks for C library 2.38"):
-            fast.pin_images([IMAGE])
-        self.assertEqual([argv[-3:] for argv in self.asked], [[IMAGE, "getconf", "GNU_LIBC_VERSION"]])
-
-    def test_a_build_of_the_checkout_s_own_isn_t_asked_about(self):
-        # Made in the image itself (fast.py build), in the checkout's own volume.
-        with patch.object(fast, "docker", side_effect=self.docker):
-            os.environ.pop("NRESE_TARGET_VOLUME")
-            fast.pin_images([IMAGE])
-        self.assertEqual(self.asked, [])
-
-    def test_the_container_that_is_asked_has_the_job_s_declared_memory(self):
-        # The fleet stops a job at a container of any other size.
-        with patch.dict(os.environ, {"FLEET_JOB": "j", "NRESE_SUITE_MEMORY_GB": "6"}), \
-                patch.object(fast, "docker", side_effect=self.docker), self.assertRaises(SystemExit):
-            fast.pin_images([IMAGE])
-        argv = self.asked[0]
-        self.assertEqual(argv[argv.index("--memory") + 1], f"{6 * 2**30}b")
-
-    def test_the_suite_s_driver_ends_before_builds_and_data(self):
-        with tempfile.TemporaryDirectory() as results:
-            made = driver.Suite(driver.arguments(["--runtime", "docker", "--data", "volume:v", "--results", results,
-                                                  "--systems", "nrese", "--workloads", "w"]),
-                                {"nrese": {"capabilities": ["load"], "publish": "free"}},
+    def suite(self, system: str) -> tuple[int, str, Mock, Mock]:
+        """A Docker run of the suite with `system`: its exit, what it said, its build and its data step. Every step after
+        the question is a stand-in: nothing is built here."""
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"NRESE_BENCH_SCRATCH": folder}):
+            made = driver.Suite(driver.arguments(["--runtime", "docker", "--data", "volume:v", "--results", f"{folder}/results",
+                                                  "--systems", system, "--workloads", "w"]),
+                                {system: {"capabilities": ["load"], "publish": "free"}},
                                 {"w": {"needs": ["load"], "state": "ready", "kit": ""}}, ROOT)
             made.say = Mock()
             with patch.object(driver, "plans", return_value=[Plan("w", "1", inputs=["/data/a.nt"])]), \
                     patch.object(made, "ensure_images", return_value=True), \
-                    patch.object(made, "build_nrese") as build, patch.object(made, "ensure_data") as data:
-                self.assertEqual(made.run(), 1)
-        self.assertIn("asks for C library 2.38", " ".join(str(c.args[0]) for c in made.say.call_args_list))
+                    patch.object(made, "build_nrese", return_value=False) as build, \
+                    patch.object(made, "build_harness", return_value=False), patch.object(made, "ensure_data") as data:
+                code = made.run()
+        return code, " ".join(str(c.args[0]) for c in made.say.call_args_list), build, data
+
+    def test_fast_py_stops_where_it_pins_its_images(self):
+        self.err = too_new(LAB)
+        with self.assertRaisesRegex(SystemExit, "GLIBC_2.38"):
+            fast.pin_images([IMAGE], fast.programs([{"name": "a"}]))
+
+    def test_fast_py_asks_about_the_perf_lab_and_its_cases_tools(self):
+        fast.pin_images([IMAGE], fast.programs([{"name": "a"}, {"name": "b", "tool": "tableau"}]))
+        self.assertEqual(self.programs(), {LAB, TABLEAU})
+
+    def test_a_build_of_the_checkout_s_own_isn_t_asked_about(self):
+        # Made in the image itself (fast.py build), in the checkout's own volume.
+        del os.environ["NRESE_TARGET_VOLUME"]
+        fast.pin_images([IMAGE], [LAB])
+        self.assertEqual(self.asked, [])
+
+    def test_the_suite_ends_before_builds_and_data(self):
+        self.err = too_new(SERVER)
+        code, said, build, data = self.suite("nrese")
+        self.assertEqual((code, self.programs()), (1, {SERVER}))
+        self.assertIn("GLIBC_2.38", said)
         build.assert_not_called()
         data.assert_not_called()
+
+    def test_a_suite_run_that_doesn_t_mount_the_build_isn_t_asked(self):
+        self.err = too_new(SERVER)
+        self.suite("nrese-oxigraph")
+        self.suite("oxigraph")
+        self.assertEqual(self.programs(), set())
 
 
 if __name__ == "__main__":
