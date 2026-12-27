@@ -21,7 +21,7 @@
 #   rows      the number of rows: a LIMIT without an order, or a tie at its end, has more than one right answer
 # A query of some ten thousand instructions runs with the result cache at its default size, as on a server, and
 # `cache` says what every run has to be: "all hits", the same query again and again, or "no hits", each call about
-# another subject, put in the place of `subject`. A larger one runs without the cache: repeated, it would count
+# another subject, put in the place of `subject`, or, without one, the cache emptied before each call. A larger one runs without the cache: repeated, it would count
 # hits. limit-pattern and ask-pattern have no subject to change, so only the first kind. The hits stand for the
 # `route`: with the cache on, EXPLAIN shows what was kept and not the query's plan.
 
@@ -103,6 +103,12 @@ inferred-whole = { case = "inferred-whole", crates = "query", query = "inferred-
 stated-whole = { case = "stated-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", calls = 30, compare = "bag", rows = 1, value = "100000", route = ["scan"] }
 lookup-limit-again = { bound = 0.015, code = true, case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
 lookup-ask-again = { code = true, case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
+# What keeping an answer costs a query that nobody has asked: 2,000 rows with a computed value in each, the same rows without one, and 10.
+# kept-computed less computed, the same query without the cache, is the keeping alone.
+computed = { case = "kept-answers", crates = "query", query = "kept-answers/computed", calls = 200, compare = "bag", rows = 2000, route = ["scan"] }
+kept-computed = { case = "kept-answers", crates = "query", query = "kept-answers/computed", calls = 200, compare = "bag", cache = "no hits", rows = 2000 }
+kept-plain = { case = "kept-answers", crates = "query", query = "kept-answers/plain", calls = 400, compare = "bag", cache = "no hits", rows = 2000 }
+kept-few = { case = "kept-answers", crates = "query", query = "kept-answers/few", calls = 4000, compare = "bag", cache = "no hits", rows = 10 }
 filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000 bare=50", calls = 12, compare = "bag", rows = 1, value = "4950", route = ["key count"] }
 ten-patterns = { case = "ten-patterns", crates = "query", query = "ten-patterns/ten", data = "pages rows=100000 partners=1", calls = 30000, compare = "bag", cache = "all hits", rows = 1 }
 filter-ids = { case = "filter-ids", crates = "query", query = "filter-ids/or", data = "kinds rows=100000 keep=100", calls = 20, compare = "bag", rows = 1, value = "1000", route = ["filter"] }

@@ -121,7 +121,8 @@ def command(name: str, row: dict, side: str, calls: int, files: dict, work: Path
             texts, runs = [texts[0].replace(row["subject"], f"{stem}{n}") for n in range(calls)], ["--warmup", "0"]
         for n, text in enumerate(texts):
             (folder / f"{n:05}.rq").write_text(text, encoding="utf-8")
-        args += ["--queries", folder.name, "--runs", "1", *runs, *(["--cache-bytes", "default"] if "cache" in row else [])]
+        args += ["--queries", folder.name, "--runs", "1", *runs, *(["--cache-bytes", "default"] if "cache" in row else []),
+                 *(["--empty-cache"] if row.get("cache") == "no hits" and "subject" not in row else [])]
         if "after" in row:
             args += ["--then-commits", f"../after-load/{row['after']}.ru", "--after-only"]
     return args

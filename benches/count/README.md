@@ -133,7 +133,7 @@ every night too. A row with a wider bound that is above its best by more than 0.
 - **The result cache** keeps a part of a query only if it took 20 microseconds or more. Under the counter all
   takes longer, so the cached rows also count keeping what a server would let go. The row with another subject
   at each call holds the lab's own work for each query file too, about two fifths of it, so a change shows
-  smaller there. An ASK and a LIMIT with changing subjects aren't counted: equal runs lay too far apart.
+  smaller there. The `kept-` rows empty the cache before each call, which is counted too. An ASK and a LIMIT with changing subjects aren't counted: equal runs lay too far apart.
 
 **What reads as no more here and may be slower,** besides time, memory, disk, waiting and HTTP: what a process
 does once (its start, the first execution, the first half of a load); copying more memory, which counts about a tenth of an

@@ -88,7 +88,8 @@
 //!   `--cache-bytes N` gives the store a result cache (0, the lab's default: none; `default`: the
 //!   one a store has that sets none). `--cache-hits` reports what it answered in each query's
 //!   measured runs (`cache_hits`). The reading walks the whole cache just before them, outside
-//!   the time but not without effect on it, so only a case that needs it asks.
+//!   the time but not without effect on it, so only a case that needs it asks. `--empty-cache`
+//!   empties it before each execution, inside the time: every one computes its answer and keeps it.
 //!   `--shacl-gate off|enforce` sets the store's SHACL commit gate for `--commits` (shapes from
 //!   `--shapes`), and the report's `gate` proves what it did (`modes::gate`): the commits it
 //!   checked; whether it then refused `--gate-probe FILE`, one update that violates a shape, and
@@ -529,6 +530,7 @@ struct Args {
     clients: Vec<usize>,
     cache_bytes: usize,
     cache_hits: bool,
+    empty_cache: bool,
     /// A durable store's automatic checkpoint threshold, in WAL bytes (unset: the default).
     checkpoint_after_wal_bytes: Option<u64>,
     duration: Duration,
@@ -602,6 +604,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         clients: Vec::new(),
         cache_bytes: 0,
         cache_hits: false,
+        empty_cache: false,
         checkpoint_after_wal_bytes: None,
         duration: Duration::from_secs(10),
         threads: None,
@@ -701,6 +704,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                 }
             }
             "--cache-hits" => args.cache_hits = true,
+            "--empty-cache" => args.empty_cache = true,
             "--checkpoint-after-wal-bytes" => {
                 args.checkpoint_after_wal_bytes = Some(
                     value()?
@@ -871,9 +875,10 @@ struct Measured {
 fn run_once(
     store: &StoreService,
     prepared: &PreparedQuery,
-    timeout: Duration,
+    args: &Args,
     executions: usize,
 ) -> Result<(u64, Duration), String> {
+    let timeout = args.timeout;
     let token = CancellationToken::new();
     // The process's watchdog cancels at the timeout: armed before the timed window, disarmed
     // after it, so that no thread starts inside it (benches/PROTOCOL.md §5).
@@ -882,6 +887,9 @@ fn run_once(
     let started = Instant::now();
     let mut result = Ok(());
     for _ in 0..executions {
+        if args.empty_cache {
+            store.clear_query_cache();
+        }
         sink = CountingSink::default();
         result = store.run_query(prepared, &token, &mut sink).map(|_| ());
         if result.is_err() {
@@ -973,7 +981,7 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
             hits = store.query_cache_stats().hits;
         }
         let executions = if i >= args.warmup { batch } else { 1 };
-        match run_once(store, &prepared, args.timeout, executions) {
+        match run_once(store, &prepared, args, executions) {
             Ok((rows, elapsed)) => {
                 match i {
                     0 => after_first = Some(nrese_exec::memory::page_faults()),
