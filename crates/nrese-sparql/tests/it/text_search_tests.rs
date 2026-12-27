@@ -2129,6 +2129,58 @@ fn searches_under_a_graph_variable_meet_over_their_subjects() {
     }
 }
 
+/// Spec: SPARQL 1.1 §18.5, §18.6: beside a pattern with a search, a group that leaves out the solutions the
+/// pattern has gives its others: by the values both bind, and in each graph by itself. The search runs once.
+#[test]
+fn a_group_beside_a_search_leaves_out_what_the_search_s_pattern_has() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let text = format!(
+        "{PREFIXES}INSERT DATA {{ ex:a rdfs:label \"alpha\" ; ex:p ex:m ; ex:q ex:m . ex:b ex:q ex:m .
+        GRAPH ex:g1 {{ ex:a rdfs:label \"alpha\" ; ex:p ex:m . ex:b ex:q ex:m }}
+        GRAPH ex:g2 {{ ex:b rdfs:label \"alpha\" ; ex:p ex:m . ex:a ex:q ex:m }} }}"
+    );
+    let update = SparqlParser::new().parse_update(&text).unwrap();
+    let mut tx = engine.transaction();
+    nrese_sparql::apply_update(&mut tx, &update, &nrese_sparql::UpdateOptions::default()).unwrap();
+    tx.commit().unwrap();
+    let pattern = "?x luc:idx \"alpha\" ; ex:p ?y";
+    let both = |group: &str| {
+        format!("{{ {pattern} }} UNION {{ {group} FILTER NOT EXISTS {{ {pattern} }} }}")
+    };
+    let stated = both("?x ex:q ?y");
+    let unbound = both("VALUES (?x ?y) { (ex:a UNDEF) (ex:b UNDEF) }");
+    let wrong = wrong_answers(
+        &engine,
+        &[
+            (
+                "one graph",
+                &format!("SELECT ?x ?y {{ {stated} }}"),
+                &[&["a", "m"], &["b", "m"]],
+            ),
+            (
+                "each graph",
+                &format!("SELECT ?g ?x {{ GRAPH ?g {{ {stated} }} }}"),
+                &[&["g1", "a"], &["g1", "b"], &["g2", "a"], &["g2", "b"]],
+            ),
+            (
+                "an unbound value",
+                &format!("SELECT ?x ?y {{ {unbound} }}"),
+                &[&["a", "m"], &["b", "-"]],
+            ),
+            (
+                "a limit",
+                &format!("SELECT (COUNT(*) AS ?n) {{ SELECT * {{ {stated} }} LIMIT 1 }}"),
+                &[&["1"]],
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let query = parsed(&format!("SELECT ?x ?y {{ {stated} }}"));
+    let plan = explain_query(&engine.snapshot(), &query, &QueryOptions::default()).unwrap();
+    let searches = plan.steps.iter().filter(|s| s.operator == "text search");
+    assert_eq!(searches.count(), 1, "{:?}", plan.steps);
+}
+
 /// Spec: SPARQL 1.1 §18.5 Join: groups side by side in a part of the query that holds no search
 /// are joined as in any query, and so are those with a relation computed from geometries, which
 /// no statement holds. `ex:a`, labelled "needle", lies in `ex:box` and is a `ex:T` that `ex:p`

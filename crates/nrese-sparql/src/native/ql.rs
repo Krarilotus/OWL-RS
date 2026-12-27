@@ -1406,6 +1406,28 @@ impl Rewriter<'_> {
             let unbound = internal::is_variable(variable);
             individuals.push(search::hold(variable, expression, unbound));
         }
+        // Alternatives that share no name only ask whether there is one: a branch's answers are taken once
+        // each. As written, they would be joined to all that a search finds.
+        if self.searches {
+            let scope = |p: &GraphPattern| super::sets::scope_with_blank_nodes(p);
+            let mut held: HashMap<Variable, usize> = HashMap::new();
+            for v in (unions.iter().flat_map(scope))
+                .chain(triples.iter().flat_map(super::triple_variables))
+                .chain(individuals.iter().flat_map(used))
+                .chain(given.iter().flat_map(|(_, term)| used(term)))
+            {
+                *held.entry(v).or_default() += 1;
+            }
+            // Made by this rewriting, so read nowhere else.
+            let own = |v: &Variable| v.as_str().starts_with("ql ") && held[v] == 1;
+            for part in unions.iter_mut().filter(|part| scope(part).iter().all(own)) {
+                *part = GraphPattern::Slice {
+                    inner: Box::new(std::mem::take(part)),
+                    start: 0,
+                    length: Some(1),
+                };
+            }
+        }
         let mut pattern = super::one_filter(
             GraphPattern::join_all(
                 std::iter::once(GraphPattern::Bgp { patterns: triples })
