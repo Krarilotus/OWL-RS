@@ -176,6 +176,15 @@ class Questions(unittest.TestCase):
             fast.run_case(case, "contract", 1)
         measure.assert_not_called()
 
+    def test_the_release_gate_expects_of_a_server_case_the_one_time_it_records(self):
+        """A row expected and never measured is an error of the gate's round, whatever the answer was."""
+        catalog = rg.cases_registry.load()
+        for case in (c for c in catalog if c.get("tool") in fast.ENDPOINT_TOOLS):
+            with self.subTest(case["name"]):
+                self.assertEqual(case.get("phases"), ["request"])
+                expected = {row.split("|", 2)[2] for row in rg.family_of(catalog, [case["name"]])}
+                self.assertLessEqual({row for row in expected if row.startswith("time/")}, {"time/request"})
+
     def test_a_reference_reasoner_is_asked_the_same_question(self):
         for tool, task in (("endpoint-consistency", "consistency"), ("tableau", "consistency"), ("endpoint-classify", "classify")):
             with self.subTest(tool), patch.object(compete, "nrese_reading", return_value={"status": "ok", "answer": None, "ms": 1.0, "detail": ""}), \

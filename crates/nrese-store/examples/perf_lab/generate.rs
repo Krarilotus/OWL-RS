@@ -1038,6 +1038,12 @@ fn some_p(nt: &mut Nt) -> std::io::Result<()> {
 /// them 20 outer rows, every second with a value, and a named subject for each value: every fourth
 /// is beta, the others alpha. The answers: the `few` with a `p`, the rare with one, and the outer
 /// rows for which an alpha has their value; without a value any alpha is one.
+///
+/// With `scarce=1` three more texts have the word scarce, two of them of subjects with a stated `p`,
+/// the third's has none. Then `hits` are the texts with the word
+/// rare, `beside` each of them with each `few` that has a `p`, `outputs` each with each stated `p`,
+/// and `scarce` those of the scarce with one. `axioms` adds so many classes that have a property
+/// nobody asks about, with a class and a property above them.
 fn tiny(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     some_p(nt)?;
     let (label, few, one) = (ex("label"), ex("few"), typed(1, "integer"));
@@ -1062,6 +1068,20 @@ fn tiny(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
         nt.t(&ex(x), &label, text)?;
     }
     nt.t(&ex("odd"), &few, &one)?;
+    if p.get("scarce", 0) == 1 {
+        for (x, text) in [("x0", "scarce"), ("x4", "scarce too"), ("odd", "scarce")] {
+            nt.t(&ex(x), &label, &format!("\"{text}\""))?;
+        }
+    }
+    for i in 0..p.get("axioms", 0) {
+        let (class, property, some) = (ex(format!("D{i}")), ex(format!("q{i}")), format!("_:q{i}"));
+        nt.t(&class, &rdfs("subClassOf"), &ex(format!("E{i}")))?;
+        nt.t(&some, &rdf("type"), &owl("Restriction"))?;
+        nt.t(&some, &owl("onProperty"), &property)?;
+        nt.t(&some, &owl("someValuesFrom"), &owl("Thing"))?;
+        nt.t(&class, &rdfs("subClassOf"), &some)?;
+        nt.t(&property, &rdfs("subPropertyOf"), &ex(format!("r{i}")))?;
+    }
     for i in 0..20 {
         let (s, m, g) = (
             ex(format!("s{i}")),
@@ -1080,6 +1100,11 @@ fn tiny(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     e.insert("few".into(), json!(kept));
     e.insert("rare".into(), json!(2));
     e.insert("found".into(), json!(15));
+    let stated = (0..p.get("things", 2_000)).filter(|i| i % 4 < 2).count() as u64 + 20;
+    e.insert("hits".into(), json!(3));
+    e.insert("beside".into(), json!(3 * kept));
+    e.insert("outputs".into(), json!(3 * stated));
+    e.insert("scarce".into(), json!(2));
     Ok(e)
 }
 
@@ -2490,6 +2515,52 @@ mod page_text_and_document_tests {
         assert_eq!(
             [&expect["few"], &expect["rare"], &expect["found"]],
             [6, 2, 15]
+        );
+    }
+
+    /// Spec: the texts to search in change no answer to the three questions, and the searches' answers are
+    /// those of their definition: every hit alone, with each `few` that has a `p`, with each statement
+    /// of `p`; and of the scarce, those with a `p`, both stated. The axioms name nothing that is asked.
+    #[test]
+    fn more_texts_and_axioms_leave_the_tiny_questions_as_they_are() {
+        let (plain, few_lines) = answered(super::tiny, &[("things", 600)]);
+        let (expect, lines) = answered(
+            super::tiny,
+            &[("things", 600), ("scarce", 1), ("axioms", 5)],
+        );
+        assert!(few_lines.iter().all(|line| lines.contains(line)));
+        for same in ["few", "rare", "found", "hits", "beside", "outputs"] {
+            assert_eq!(plain[same], expect[same], "{same}");
+        }
+        let of = |p: &str| {
+            let p = super::ex(p);
+            let rows = lines.iter().filter(move |line| line[1] == p);
+            rows.map(|[s, _, o]| (s, o)).collect::<Vec<_>>()
+        };
+        let (labels, stated) = (of("label"), of("p"));
+        let hits = |word: &str| {
+            let found = labels
+                .iter()
+                .filter(|(_, o)| o.split(['"', ' ']).any(|w| w == word));
+            found.map(|(s, _)| *s).collect::<Vec<_>>()
+        };
+        let has_p = |s: &&&String| stated.iter().any(|(x, _)| x == *s);
+        let (rare, scarce) = (hits("rare"), hits("scarce"));
+        assert_eq!((rare.len(), scarce.len()), (3, 3));
+        assert_eq!(expect["hits"], rare.len());
+        assert_eq!(expect["scarce"], scarce.iter().filter(has_p).count());
+        assert_eq!(expect["outputs"], rare.len() * stated.len());
+        // The one `few` that is no `C` has no `p` (the test above).
+        assert_eq!(expect["beside"], rare.len() * (of("few").len() - 1));
+        let asked = ["p", "few", "label", "name", "in", "v", "C"].map(super::ex);
+        let more = lines
+            .iter()
+            .filter(|line| !few_lines.contains(line) && line[1] != super::ex("label"));
+        let more: Vec<_> = more.collect();
+        assert_eq!(more.len(), 30);
+        assert!(
+            more.iter()
+                .all(|line| line.iter().all(|term| !asked.contains(term)))
         );
     }
 

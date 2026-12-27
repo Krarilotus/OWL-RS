@@ -778,11 +778,13 @@ def compete(args) -> int:
               if "run" in c and stopped(c["run"])]
     if broken:
         print(f"suite runs not whole: {', '.join(broken)}")
-    refused = {case: r["detail"] for case, found in report["cases"].items() for c in found["comparisons"].values()
-               for r in c.get("nrese_runs", []) if r["detail"].startswith("missing input")}
-    for case, why in refused.items():
-        print(f"not measured: {case}: {why}")
-    return 1 if broken or refused else 0
+    # So does one that ended otherwise than right (off its route it still is) or as its case declares.
+    outcomes = {c["name"]: c.get("outcome", "ok") for c in cases}
+    failed = {case: f"{r['status']} {r['detail']}" for case, found in report["cases"].items() for c in found["comparisons"].values()
+              for r in c.get("nrese_runs", []) if r["status"] not in ("ok", "off-route", outcomes[case])}
+    for case, why in failed.items():
+        print(f"NRESE's own run failed: {case}: {why}")
+    return 1 if broken or failed else 0
 
 
 def print_case(name: str, result: dict):

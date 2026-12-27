@@ -121,10 +121,11 @@ case $mode in
     reason="the quick check of a package before it is filed (scripts/check.sh quick); it lands nothing" ;;
   nightly)
     # Measured (24 Dec 2026, 8 cores, a warm target): 2,979 s whole, the tests 752 s, the seeds steps 960 s, the
-    # contracts 592 s, and a memory peak of 16.9 GB. est half as much again for a cold build. The step deadline
+    # contracts 592 s. Its memory over 14 runs of 21 to 26 Dec 2026: at most 6.6 GB resident; up to 17.6 GB
+    # with the file cache, which a smaller ask gives back. est half as much again for a cold build. The step deadline
     # leaves room for the wait behind a push gate, whose lock it takes. The start window four hours: an 8-core
     # ask once waited past one. The whole wait a start window and a step deadline.
-    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-16} est=${NRESE_GATE_EST_MIN:-75} deadline=180
+    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-8} est=${NRESE_GATE_EST_MIN:-75} deadline=180
     start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-$((start_s + deadline * 60))}
     reason="the nightly run: every test in its full form (scripts/check.sh nightly); it lands nothing" ;;
   windows | stack)
@@ -394,6 +395,8 @@ if [ -n "$outside_hosts" ]; then
     echo 'priority_reason = "the nightly run'"'"'s outside check (scripts/check.sh nightly-outside); it lands nothing"'
     # Its own ends (scripts/check.sh): 30 minutes for the build, then 45 for both blocks; the deadline leaves 10 more.
     # Measured on 26 Dec 2026 on a full host: 36 minutes in all, the fixed block cut six seeds short.
+    # Its asks hold the references: three workers with two each, up to six containers of at most 2 GB (outside.sh).
+    # They run outside the job's own scope, so the fleet's record of what it used (3.1 GB) leaves them out.
     echo 'est_min = 35'
     echo 'step_deadline_min = 85'
     # Pinned, as the fleet allows nothing else: its containers start inside outside.sh, out of the

@@ -91,6 +91,12 @@ class Job(unittest.TestCase):
             for option in ("--commits", "--queries"):
                 self.assertTrue(all((work / side / before[before.index(option) + 1]).exists() for side in night.SIDES), option)
 
+    def test_the_cache_is_emptied_only_where_the_same_query_may_not_hit(self):
+        for cache, emptied in (({}, False), ({"cache": "all hits"}, False), ({"cache": "no hits"}, True), ({"cache": "no hits", "subject": "u4711"}, False)):
+            with self.subTest(cache), tempfile.TemporaryDirectory() as scratch:
+                args = night.command("row", {"query": "lookups/person", "data": "d", **cache}, "after", 2, {"d": Path(scratch) / "d"}, Path(scratch))
+                self.assertEqual(("--cache-bytes" in args, "--empty-cache" in args), ("cache" in cache, emptied))
+
     def test_the_data_files_names_have_one_length_however_many_there_are(self):
         with mock.patch.object(night.subprocess, "run"):
             files = night.generate(night.listed(), Path("work"))
@@ -158,9 +164,11 @@ class Report(unittest.TestCase):
         self.last = "0\trows 7"
         # What git knows: each text at the tool's commit, and whether an earlier head is in this one's history.
         self.texts, self.history = {"fast/queries/s/q.rq": "1", "fast/queries/s/other.rq": "2", "fast/updates/after-load/hundred.ru": "3", "count/src/main.rs": "4", "fast/rules/tc.n3": "5"}, True
-        patch = mock.patch.object(night, "git", lambda asked, *_: {
+        # The tags on ccccccccc, an earlier head.
+        self.tags = ""
+        patch = mock.patch.object(night, "git", lambda asked, *rest: {
             "ls-tree": "".join(f"100644 blob {blob}\tbenches/{path}\n" for path, blob in self.texts.items()),
-            "grep": "c:one.toml:5\nc:two.toml:4\n", "merge-base": "" if self.history else None}[asked])
+            "grep": "c:one.toml:5\nc:two.toml:4\n", "merge-base": "" if self.history else None, "tag": self.tags if rest == ("--points-at", "ccccccccc") else ""}[asked])
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -427,6 +435,21 @@ class Report(unittest.TestCase):
             self.assertIn(why, night.table(self.said))
             self.assertIn("no row has a best to compare with", night.table(self.said))
 
+    def test_a_release_s_own_table_is_a_best_for_every_head(self):
+        # A patch release stands on a branch of its own: what a row cost there may not come back on any other.
+        self.calls["after", "other"], self.history = 900, False
+        with mock.patch.object(self, "pair", "a" * 40 + " " + "c" * 40):
+            self.report()
+            release = self.kept("release")
+        self.calls["after", "other"] = 1000
+        for self.tags in ("", "v0.1.0-pre.1\n", "v0-prototype\n"):
+            with self.subTest(self.tags):
+                self.assertNotIn("above", self.report(best=[release])["other"])
+                self.assertIn("release counted ccccccccc, which isn't in this head's history and has no release's tag here", self.said["best"])
+        self.tags = "kept\nv0.1.0\n"
+        row = self.report(best=[release])["other"]
+        self.assertEqual((row["says"], row["rose"], row["best"], self.said["rows"][0]["row"]), ("no more", True, "ccccccccc", "other"))
+
     def test_json_is_an_option_anywhere_and_a_best_that_is_no_table_stops_the_report(self):
         self.report()
         kept, other = self.kept("kept"), str(self.out / "none.json")
@@ -507,6 +530,22 @@ class Report(unittest.TestCase):
         for change, why in (({"rows": 8}, "not 8"), ({"cache": "all hits"}, "not all hits, 7")):
             self.rows["other"] = {**self.rows["star"], **change}
             self.assertIn(f"answered rows 7, {why}", self.report()["other"]["why"][0])
+
+    def test_an_answer_that_is_kept_no_longer_is_no_gain(self):
+        for kept in (3, 0):
+            said = {"queries": [{"rows": 7, "cache_entries": kept}], "cache": {"hits": 0}}
+            self.assertEqual(night.answer(said), f"no hits, {kept} kept, rows 7")
+        # The cache is emptied before each call of a row that may not hit and has no subject to change.
+        self.rows["other"] = {**self.rows["other"], "cache": "no hits"}
+        for before, after, says, why in (("3 kept, ", "3 kept, ", "no more", ""), ("3 kept, ", "0 kept, ", "no count", "after answered no hits, 0 kept, rows 7, not no hits, some kept, 7"),
+                                         ("3 kept, ", "", "no count", "after answered no hits, rows 7, not no hits, some kept, 7"), ("3 kept, ", "1 kept, ", "not comparable", "before no hits, 3 kept, rows 7, after no hits, 1 kept, rows 7")):
+            with self.subTest(after):
+                said = {"before": f"no hits, {before}rows 7", "after": f"no hits, {after}rows 7"}
+                self.asked["other"] = {side: {**self.asked["other"][side], "answer": said[side]} for side in night.SIDES}
+                self.said_by = {(side, "other", calls): said[side] for side in night.SIDES for calls in (100, 200)}
+                row = self.report()["other"]
+                self.assertEqual(row["says"], says, row)
+                self.assertIn(why, " ".join(row["why"]))
 
     def test_a_load_under_rules_counts_only_with_the_facts_they_derive(self):
         report = {"loaded": 7, "reason": {"inferred": 30}}
