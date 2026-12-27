@@ -101,18 +101,24 @@ every night too. A row with a wider bound that is above its best by more than 0.
 
 **Two releases.** The word in a table is always against the last release. While `night.toml` also names a `[first]` one, each
 row has a second figure against that: the head's ratio to the last release times the last release's own ratio to the first,
-which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh <last release>`). Give that table with `--best`.
+which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh <last release>`). Give that table with
+`--best` every night.
 
 - A bound below 0, a gain that has to stay, holds against the first release; against the last one the usual 0.5 % does.
 - A row above the first release by more than its bound is **open**. The first line names these rows, and they stand above
-  the quiet ones, but without a cry, except in the first table that shows one: it stands on top, marked "new".
-- The figure carries two spreads, so within half a bound of the limit it says "about level". A direct count of the head against
-  the first release (`COUNT_BEFORE=<first> night.sh`), given with `--best` too, takes its place; do one each week and for each
-  release candidate.
-- **"To be counted again":** the last release counts otherwise tonight than in its tag's table, though it is the same program, or
-  the direct count and the product differ by more than the bound. "Not counted": the row is new or has changed. Count the
-  tag's table again.
-- The best of a row stays its lowest ratio to the first release, so a new release throws no best away.
+  the quiet ones, but without a cry, except in the first table that shows one: it stands on top, marked "new". Once open, by
+  the tag's table or a night's, a row stays so until its figure is within its bound.
+- **"About level"** is no finding: the figure lies within half a bound of the limit, or within the spreads of its two counts,
+  so it can't be told on which side the row is.
+- **What isn't known is named in the first line too.** "To be counted again": the last release counts otherwise tonight than in
+  its tag's table, though it is the same program. "Not counted": the row is new or has changed. Count the tag's table again.
+  "Answers otherwise": one of the releases or the head rightly gives another answer, so there is no figure.
+- What makes only the first release dearer or cheaper, such as a change of the perf lab, isn't seen here. So count the head
+  against it directly once a week and for each release candidate (`COUNT_BEFORE=<first> night.sh`): a table of its own, to be
+  read beside the night's.
+- With a new last release the bests begin anew: the nights against an earlier one are left out.
+- Mispredicted branches and missed code lines are held against the last release alone.
+- A wider `bound` holds in all of these: against both releases, and in the check on the tag's table.
 
 **A table clears only what its rows run.** A change in code that no row runs shows as no more.
 
