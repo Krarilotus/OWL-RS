@@ -671,6 +671,27 @@ fn a_split_keeps_what_schema_facts_alone_derive() {
     }
 }
 
+/// Spec (`nrese_reasoner::delta::policy::Plan`, the plan an update took: `Rebuild` where the
+/// state after the change is materialised in the commit): a commit over representatives that
+/// splits a class is rebuilt, and its run says so, also where it inserts beside the split. A
+/// commit that only inserts is not rebuilt.
+#[test]
+fn a_split_beside_an_insertion_is_reported_as_the_rebuild_it_is() {
+    use nrese_reasoner::delta::policy::Plan;
+    let pipeline = pipeline(Mode::Compact);
+    let plan_of = |text: &str| {
+        update(&pipeline, text);
+        let run = pipeline.last_reasoning_run().expect("recorded");
+        run.work.plan
+    };
+    plan_of("INSERT DATA { ex:a owl:sameAs ex:b . ex:b ex:knows ex:c }");
+    let inserted = plan_of("INSERT DATA { ex:c ex:knows ex:d }");
+    assert_ne!(inserted, Plan::Rebuild);
+    let split = "DELETE DATA { ex:a owl:sameAs ex:b } ; INSERT DATA { ex:d ex:knows ex:a }";
+    assert_eq!(plan_of(split), Plan::Rebuild);
+    assert!(answer(&pipeline, "ASK { ex:a ex:knows ex:c }").contains("false"));
+}
+
 /// A custom program with the equality rules and no axioms.
 const EQUALITY_RULES: &str = "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .

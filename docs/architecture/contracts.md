@@ -164,8 +164,11 @@ State that changes only between commits takes a
 `WriterHeld` proof (the store's reasoning certificate: `StoreService::invalidate_held`, `record_reasoning` under `Rematerialisation::finish_held`).
 
 A write publishes only with the rights it was evaluated with (`RightsCheck::hold`, `crates/nrese-store/src/access/control.rs`): the pipeline holds the access
-state's read lock from before quarantine clears its assessment until `commit()` returns. Order: dataset writer slot, ground cache → access state → engine
-commit locks. `AccessControl::apply` waits for the write lock holding only its `writer` mutex, its system-store commit done; the holder takes nothing of
+state's read lock from before quarantine clears its assessment until `commit()` returns. Order: dataset writer slot, ground cache → the pipeline's
+`installation` (`crates/nrese-store/src/mutation/prepare.rs`), held from the commit's claim until `commit()` returns, so that a repository's removal comes
+before the claim, and refuses the write, or after the publication → access state → engine commit locks. The removal waits for that one
+commit holding the id's reservation, the repository's lifecycle lock and a read guard of its pipeline slot, and a claimed commit waits for none of them.
+`AccessControl::apply` waits for the write lock holding only its `writer` mutex, its system-store commit done; the holder takes nothing of
 access control's and never reads the state again (a read queued behind `apply` would wait for itself), and no Rayon task reads it. One measured wait:
 39 ms behind a commit merging the full inline window (32 Ki entries; in-memory, debug build, `access::tests::publication`); a larger delta, a layout
 conversion and a durable store's WAL sync add to it.
