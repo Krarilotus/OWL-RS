@@ -232,7 +232,6 @@ fn a_pending_state_neither_keeps_nor_takes_its_publications_decision() {
             base: &snapshot,
             snapshot: &pending,
             deletes: false,
-            keeps_record: false,
         };
         let read = |at: Revision<'_>| {
             let told = reads_differently(&store, at);

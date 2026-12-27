@@ -1211,6 +1211,7 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
     let cancel = CancellationToken::new();
     let addition = format!("{PREFIXES}INSERT DATA {{ :tom a :Dog }}");
     let private = store.with_pending(
+        store.engine().snapshot(),
         &StatementsRequest::new(vec![StatementOp::Update(SparqlUpdateRequest::new(
             addition.clone(),
         ))]),
@@ -1239,6 +1240,7 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
         ..nrese_sparql::GraphAccess::default()
     })));
     let private = store.with_pending(
+        store.engine().snapshot(),
         &StatementsRequest::new(vec![StatementOp::Update(SparqlUpdateRequest::new(
             addition.clone(),
         ))]),
@@ -1780,9 +1782,15 @@ fn a_readers_pending_view_scans_a_key_through_an_alias_of_has_key() {
     let memory = store.settings.query_envelope(&prepared);
     let inferred = |view: &nrese_engine::Snapshot| view.len_in(nrese_engine::ReadModel::Inferred);
     let scan = |view: &nrese_engine::Snapshot| Ok((store.lists_left_out(view), inferred(view)));
-    let (pending, seen) =
-        (store.with_pending(&add, &reader, &memory, &CancellationToken::new(), scan))
-            .expect("the reader's pending view");
+    let (pending, seen) = (store.with_pending(
+        store.engine().snapshot(),
+        &add,
+        &reader,
+        &memory,
+        &CancellationToken::new(),
+        scan,
+    ))
+    .expect("the reader's pending view");
     let full = store.engine.snapshot();
     assert!(inferred(&full) > 0, "the setup: no inference in the store");
     let committed = store.lists_left_out(&full);

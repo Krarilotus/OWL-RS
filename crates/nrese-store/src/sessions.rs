@@ -56,9 +56,6 @@ struct View {
     /// rules had been set when its base was published.
     epoch: u64,
     snapshot: Snapshot,
-    /// Whether the operations keep their base's record of what the reader left out
-    /// (`dl::bounds::keeps_record`).
-    keeps_record: bool,
 }
 
 /// The open sessions of one store.
@@ -245,14 +242,14 @@ impl Sessions {
 
     /// The data as `request` (the session's operations so far, scoped for a reader in
     /// `scope`) leaves the committed data `latest` under the rules set `epoch` times, if a
-    /// read computed it before, and whether the operations keep their base's record.
+    /// read computed it before.
     pub(crate) fn view(
         &self,
         latest: &Snapshot,
         scope: &ReadScope,
         request: &StatementsRequest,
         epoch: u64,
-    ) -> Option<(Snapshot, bool)> {
+    ) -> Option<Snapshot> {
         let id = request.session.as_deref()?;
         let open = self.lock();
         let view = open.get(id)?.view.as_ref()?;
@@ -260,19 +257,18 @@ impl Sessions {
             && view.ops == request.ops.len()
             && view.scope == *scope
             && view.epoch == epoch)
-            .then(|| (view.snapshot.clone(), view.keeps_record))
+            .then(|| view.snapshot.clone())
     }
 
     /// Keeps `snapshot`, the data as `request` leaves `base` under the rules set `epoch`
-    /// times when its read began, with whether the operations keep their base's record, for
-    /// the session's next read; only while those are still the rules (`current`): a read
-    /// that outlived a change of them keeps nothing.
+    /// times when its read began, for the session's next read; only while those are still the
+    /// rules (`current`): a read that outlived a change of them keeps nothing.
     pub(crate) fn keep_view(
         &self,
         base: Snapshot,
         scope: &ReadScope,
         request: &StatementsRequest,
-        (snapshot, keeps_record): (Snapshot, bool),
+        snapshot: Snapshot,
         epoch: u64,
         current: u64,
     ) {
@@ -291,7 +287,6 @@ impl Sessions {
                 scope: scope.clone(),
                 epoch,
                 snapshot,
-                keeps_record,
             });
         }
     }
@@ -355,7 +350,7 @@ mod tests {
                 snapshot.clone(),
                 &ReadScope::All,
                 &request,
-                (view, false),
+                view,
                 epoch,
                 current,
             );

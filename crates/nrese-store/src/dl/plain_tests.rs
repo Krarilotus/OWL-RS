@@ -3,6 +3,7 @@
 //! every statement of random stores and of kept ontologies, and over random transactions.
 
 use super::cancellation_tests::Draw;
+use super::pending_reading_tests::alone;
 use super::*;
 use crate::dl::bounds::keeps_record;
 use nrese_owl::{DataRange, RangeId};
@@ -270,19 +271,22 @@ impl Judge<'_> {
         let pending = tx.pending_snapshot().unwrap();
         let after = reading(self.store, &pending)?;
         let altering = self.before.rest != after.rest;
-        let at = |keeps_record| Revision::Pending {
+        if taken {
+            PendingAnswers::changes_are_plain(&pending);
+        }
+        let at = Revision::Pending {
             base: &self.base,
             snapshot: &pending,
             deletes: !deleted.is_empty(),
-            keeps_record,
         };
-        let told = |keeps_record| reads_differently(self.store, at(keeps_record));
+        let told = || reads_differently(self.store, at);
+        let own = || alone(|| reads_differently(self.store, at));
         let stayed = self.before.assertions.difference(&removed);
         let wrong = taken
             && (altering
                 || !stayed.eq(after.assertions.difference(&added))
                 || !added.iter().all(|statement| after.takes(statement))
-                || status && told(true) != told(false));
+                || status && told() != own());
         let only = |a: &[String], b: &[String]| -> Vec<String> {
             (a.iter().filter(|said| !b.contains(said)).take(9).cloned()).collect()
         };
@@ -290,8 +294,8 @@ impl Judge<'_> {
             format!(
                 "+ {inserted:?} - {deleted:?}: told {:?}, its own ontology {:?}\n  said no more: \
                  {:#?}\n  said anew: {:#?}",
-                status.then(|| told(true)),
-                status.then(|| told(false)),
+                status.then(told),
+                status.then(own),
                 only(&self.before.rest, &after.rest),
                 only(&after.rest, &self.before.rest),
             )

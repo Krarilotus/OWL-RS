@@ -44,8 +44,8 @@ fn a_read_stopped_in_its_record_check_keeps_nothing_for_its_session() {
             session: Some(id.to_owned()),
         };
         let latest = store.engine().snapshot();
-        store.with_pending_record(latest, &request, &scope, &memory, cancel, |_, keeps| {
-            Ok(keeps)
+        store.with_pending(latest, &request, &scope, &memory, cancel, |view| {
+            Ok(crate::dl::query::PendingAnswers::plain(view))
         })
     };
     assert!(

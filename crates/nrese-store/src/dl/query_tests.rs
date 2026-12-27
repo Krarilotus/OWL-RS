@@ -1469,7 +1469,6 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
                     base: &snapshot,
                     snapshot: &pending,
                     deletes: false,
-                    keeps_record: false,
                 };
                 let own = reads_differently(&store, at);
                 if !own.as_ref().is_some_and(|why| why.contains("two kinds")) {
@@ -1488,16 +1487,14 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
                 "{case}: setup: the record {record:?} isn't taken alone"
             ));
         }
-        let at = |keeps_record| Revision::Pending {
+        PendingAnswers::changes_are_plain(&pending);
+        let at = Revision::Pending {
             base: &snapshot,
             snapshot: &pending,
             deletes: !deleted.is_empty(),
-            keeps_record,
         };
-        let (told, own) = (
-            reads_differently(&store, at(true)),
-            reads_differently(&store, at(false)),
-        );
+        let told = reads_differently(&store, at);
+        let own = super::pending_reading_tests::alone(|| reads_differently(&store, at));
         if told != own {
             wrong.push(format!("{case}: told {told:?}, its own ontology {own:?}"));
         }
@@ -1939,11 +1936,13 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
             &|| false,
         );
         keeping += usize::from(keeps_record);
+        if keeps_record {
+            PendingAnswers::changes_are_plain(&pending);
+        }
         let at = Revision::Pending {
             base: &snapshot,
             snapshot: &pending,
             deletes: true,
-            keeps_record,
         };
         let reads = [
             ("committed", Revision::Committed(&snapshot), &snapshot),
@@ -2173,14 +2172,16 @@ fn a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
                 &Arc::new(nrese_exec::Budget::unlimited()),
                 &|| false,
             );
-            let at = |keeps_record| Revision::Pending {
+            if keeps_record {
+                PendingAnswers::changes_are_plain(&pending);
+            }
+            let at = Revision::Pending {
                 base: &snapshot,
                 snapshot: &pending,
                 deletes: !removed.is_empty(),
-                keeps_record,
             };
-            let told = reads_differently(&store, at(keeps_record));
-            let own = reads_differently(&store, at(false));
+            let told = reads_differently(&store, at);
+            let own = super::pending_reading_tests::alone(|| reads_differently(&store, at));
             keeping[kind] += usize::from(keeps_record);
             // The base's clean record and the indexes decided it, without the ontology.
             let by_record =

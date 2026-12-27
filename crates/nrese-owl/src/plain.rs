@@ -10,19 +10,49 @@
 //! It is no part of a structure (those are on blank nodes, or use OWL's vocabulary), isn't
 //! about the ontology's node and is no reifier's main triple. So the reader takes it alone, and
 //! what else it reports can change only by a kind the statement gives its class or property, or
-//! takes away ([`crate::typing`]; a property without a declaration is typed by its uses). Two
-//! rules leave the kinds alone:
+//! takes away ([`crate::typing`]; a property without a declaration is typed by its uses). Three
+//! rules leave the kinds of the names the data had as they were:
 //! - **the kind fits:** the name reads as the kind the statement uses it in;
 //! - **the kind stands:** something that stands before and after the change already uses the
 //!   name in that kind, a declaration or another plain statement; or the name is new to the
-//!   data.
+//!   data;
+//! - **an annotation property's uses:** it reads as a data or as an object property too, by its
+//!   uses, where a restriction or a key names it; that reading is the same before and after.
 
 use std::collections::HashMap;
 
 use crate::diagnostics::reserved_vocabulary;
-use crate::mapping::{BUILTIN_ANNOTATIONS, is_shacl_property};
+use crate::mapping::{
+    BUILTIN_ANNOTATIONS, TermKind, UseKindFacts, is_shacl_property, reads_uses, use_kind,
+};
 use crate::model::{EntityKind, Term};
 use crate::vocab::Vocabulary;
+
+/// What a name's `rdf:type` statements before a change say it is. No plain change touches one
+/// of them, so they say it after the change too.
+#[derive(Debug, Clone, Default)]
+pub struct Declared {
+    /// By its declarations ([`crate::DECLARATION_KINDS`]).
+    pub kinds: Vec<EntityKind>,
+    /// Whether a characteristic makes it an object property
+    /// ([`crate::mapping::OBJECT_PROPERTY_CHARACTERISTIC_CLASSES`]).
+    pub characteristic: bool,
+}
+
+/// Whether a property has a statement whose object is on the literal side of the mapping, and
+/// one on the node side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Uses {
+    pub literal: bool,
+    pub node: bool,
+}
+
+/// The two states a change is between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At {
+    Before,
+    After,
+}
 
 /// What [`all_plain`] asks of the statements before a change and after it, of every graph.
 /// `None`: not known, and the change is taken for one that isn't plain.
@@ -31,18 +61,14 @@ pub trait Stated {
     fn iri(&self, term: Term) -> Option<String>;
     /// Whether the term is a literal: no blank node, and no triple term.
     fn is_literal(&self, term: Term) -> bool;
-    /// Whether `name` has a declaration of `kind` ([`crate::DECLARATION_KINDS`]) before the
-    /// change. A change of one isn't plain, so it is there after it too.
-    fn declared(&self, name: Term, kind: EntityKind) -> Option<bool>;
-    /// Whether `property` reads as a data property after the change
-    /// ([`crate::mapping::use_kind`]).
-    fn reads_as_data(&self, property: Term) -> Option<bool>;
+    fn declared(&self, name: Term) -> Option<Declared>;
+    fn uses(&self, property: Term, at: At) -> Option<Uses>;
     /// Whether a statement before the change has `name` as subject, predicate or object.
     fn named(&self, name: Term) -> Option<bool>;
-    /// Whether `node` is typed `owl:Ontology` before the change.
-    fn heads_ontology(&self, node: Term) -> Option<bool>;
-    /// Whether a reifier names `triple` as its main triple before the change.
-    fn reified(&self, triple: [Term; 3]) -> Option<bool>;
+    /// Whether `node` is typed `owl:Ontology` before the change, or may be.
+    fn heads_ontology(&self, node: Term) -> bool;
+    /// Whether a reifier names `triple` as its main triple before the change, or may.
+    fn reified(&self, triple: [Term; 3]) -> bool;
     /// Some statements that stand before and after the change and may use `name` as `kind`: of
     /// the class, or with the property as predicate and an object on the kind's side. Not all
     /// there are: a change is then taken for one that isn't plain.
@@ -67,8 +93,8 @@ fn is_plain(
         || !object
             .as_deref()
             .map_or_else(|| stated.is_literal(o), individual)
-        || stated.heads_ontology(s)?
-        || stated.reified(triple)?
+        || stated.heads_ontology(s)
+        || stated.reified(triple)
     {
         return Some(false);
     }
@@ -79,9 +105,10 @@ fn is_plain(
         (true, None) => return Some(false),
         (false, _) => (p, &predicate),
     };
-    let kind = *kinds
-        .entry((name, typing))
-        .or_insert_with(|| standing_kind(name, text, typing, stated));
+    let kind = *kinds.entry((name, typing)).or_insert_with(|| match typing {
+        true => standing_class(name, text, stated),
+        false => standing_property(name, text, stated),
+    });
     Some(match kind? {
         EntityKind::Class | EntityKind::ObjectProperty => object.is_some(),
         EntityKind::DataProperty => object.is_none(),
@@ -96,35 +123,70 @@ fn individual(iri: &str) -> bool {
     !reserved_vocabulary(iri) && !is_shacl_property(iri)
 }
 
-/// The kind the class (`typing`) or property `name` reads as after the change, where that kind
-/// stands (the module's second rule). A deleted value of the property then had that kind before
-/// the change too: what stands types the property before it as after it. Another kind the name
-/// has beside it, by a declaration or a use, it has before the change and after it.
-fn standing_kind(name: Term, iri: &str, typing: bool, stated: &impl Stated) -> Option<EntityKind> {
-    let builtin = !typing && BUILTIN_ANNOTATIONS.contains(&iri);
+/// [`EntityKind::Class`], where that kind stands for `name` (the module's second rule).
+fn standing_class(name: Term, iri: &str, stated: &impl Stated) -> Option<EntityKind> {
+    let kind = EntityKind::Class;
+    let stands = individual(iri)
+        && (stated.declared(name)?.kinds.contains(&kind)
+            || !stated.named(name)?
+            || used(name, kind, stated)?);
+    stands.then_some(kind)
+}
+
+/// The kind the property `name` reads as after the change, where that kind stands (the module's
+/// second rule). A deleted value of the property then had that kind before the change too: what
+/// stands types the property before it as after it. Another kind the name has beside it, by a
+/// declaration or a use, it has before the change and after it.
+fn standing_property(name: Term, iri: &str, stated: &impl Stated) -> Option<EntityKind> {
+    let builtin = BUILTIN_ANNOTATIONS.contains(&iri);
     if !builtin && !individual(iri) {
         return None;
     }
-    let kind = if typing {
-        EntityKind::Class
-    } else if builtin || stated.declared(name, EntityKind::AnnotationProperty)? {
+    let declared = stated.declared(name)?;
+    let is = |kind| declared.kinds.contains(&kind);
+    let declared_data = is(EntityKind::DataProperty);
+    let declared_object = is(EntityKind::ObjectProperty) || declared.characteristic;
+    // By the mapper's own function, over the uses where it reads them.
+    let reads_as_data = |at| {
+        let by_uses = reads_uses(TermKind::Iri, declared_data, declared_object);
+        let uses = match by_uses {
+            true => stated.uses(name, at)?,
+            false => Uses {
+                literal: false,
+                node: false,
+            },
+        };
+        Some(use_kind(UseKindFacts {
+            predicate: TermKind::Iri,
+            declared_data,
+            declared_object,
+            literal_use: uses.literal,
+            node_use: uses.node,
+        }))
+    };
+    let after = reads_as_data(At::After)?;
+    let kind = if builtin || is(EntityKind::AnnotationProperty) {
+        if reads_as_data(At::Before)? != after && stated.named(name)? {
+            return None;
+        }
         EntityKind::AnnotationProperty
-    } else if stated.reads_as_data(name)? {
+    } else if after {
         EntityKind::DataProperty
     } else {
         EntityKind::ObjectProperty
     };
-    if stated.declared(name, kind)? || !stated.named(name)? {
-        return Some(kind);
-    }
+    (is(kind) || !stated.named(name)? || used(name, kind, stated)?).then_some(kind)
+}
+
+/// Whether a plain statement that stands before and after the change uses `name` as `kind`.
+fn used(name: Term, kind: EntityKind, stated: &impl Stated) -> Option<bool> {
     let uses = |[s, _, o]: [Term; 3]| {
         let fits = match kind {
             EntityKind::DataProperty => stated.is_literal(o),
-            EntityKind::AnnotationProperty => true,
+            EntityKind::AnnotationProperty => stated.is_literal(o) || stated.iri(o).is_some(),
             _ => stated.iri(o).is_some(),
         };
-        fits && stated.iri(s).is_some_and(|s| individual(&s))
-            && stated.heads_ontology(s) == Some(false)
+        fits && stated.iri(s).is_some_and(|s| individual(&s)) && !stated.heads_ontology(s)
     };
-    (stated.standing(name, kind)?.into_iter().any(uses)).then_some(kind)
+    Some(stated.standing(name, kind)?.into_iter().any(uses))
 }

@@ -10,6 +10,17 @@ use std::cell::Cell;
 thread_local! {
     /// How often this thread read a whole ontology ([`read_ontology`]).
     pub(super) static ONTOLOGY_READS: Cell<usize> = const { Cell::new(0) };
+    /// Whether this thread's reads take and keep nothing of a pending state ([`alone`]).
+    pub(super) static ALONE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `read` as a first read of a pending state whose changes nobody asked about: by its own
+/// ontology, with nothing kept for it or by it.
+pub(super) fn alone<T>(read: impl FnOnce() -> T) -> T {
+    ALONE.set(true);
+    let told = read();
+    ALONE.set(false);
+    told
 }
 
 /// A store under `owl2-dl` with [`OFF_ROUTE`] and `data` committed, and a transaction open on it.
@@ -336,7 +347,6 @@ fn an_ontology_a_read_had_no_memory_for_is_asked_again() {
         base: &snapshot,
         snapshot: &pending,
         deletes: false,
-        keeps_record: false,
     };
     let kept = Arc::clone(store.dl().bounds.kept());
     let rest = kept.remaining();
