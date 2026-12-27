@@ -267,6 +267,8 @@ pub struct Omissions {
     causes: Vec<Unsupported>,
     fatal: usize,
     role_regularity: usize,
+    /// Its caller's: why what is found may not hold, names of two kinds read as one.
+    pub joined_kinds: Option<String>,
 }
 
 impl Omissions {
@@ -296,7 +298,8 @@ impl Omissions {
     pub fn only_role_automata_and_regularity(&self) -> bool {
         use Unsupported::{IrregularRoleHierarchy, RoleAutomatonOutsideRegularClass};
         // EL completion needs no regularity.
-        self.fatal == self.role_regularity
+        self.joined_kinds.is_none()
+            && self.fatal == self.role_regularity
             && (self.role_regularity > 0 || !self.causes.is_empty())
             && self
                 .causes
@@ -326,7 +329,8 @@ impl Omissions {
 /// reports unsupported where that leaves answers a lower bound (`leaves_out`), and those
 /// the reader couldn't take as OWL 2 DL, a name of two kinds read as one among them
 /// (`joins_kinds`, whatever its treatment). Known before any test: with one, no test can show
-/// a class satisfiable or a subsumption absent.
+/// a class satisfiable or a subsumption absent. An undefined datatype isn't one
+/// (`denies_model`): a model that needs its values says so itself (`answer_of`).
 pub fn left_out(ontology: &Ontology, normalised: &Normalised) -> Omissions {
     left_out_within(ontology, normalised, &mut Poll::unstopped()).expect("never stops")
 }
@@ -348,7 +352,7 @@ pub fn left_out_within(
     let mut role_regularity = 0;
     for d in &ontology.diagnostics {
         poll.tick(1)?;
-        fatal += usize::from(d.is_fatal() || d.joins_kinds());
+        fatal += usize::from(d.denies_model() || d.joins_kinds());
         role_regularity += usize::from(matches!(
             d,
             nrese_owl::Diagnostic::IrregularPropertyHierarchy { .. }
@@ -358,6 +362,7 @@ pub fn left_out_within(
         causes,
         fatal,
         role_regularity,
+        joined_kinds: None,
     })
 }
 
