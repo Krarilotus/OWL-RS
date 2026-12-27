@@ -1006,6 +1006,35 @@ mod tests {
         }
     }
 
+    /// The same where the test of a fresh element gives up: a class the Horn part proved
+    /// equivalent to `owl:Thing` stays one. No renaming makes the union and the disjointness
+    /// Horn, so the part is never the whole answer.
+    #[test]
+    fn a_probe_of_a_fresh_element_that_gives_up_keeps_the_universal_classes_proved() {
+        use nrese_owl::{Axiom, ClassExpr, ExprId};
+        let mut o = Ontology::default();
+        let [t, b, c, d] = [1, 2, 3, 4].map(|t| ExprId(o.classes.intern(ClassExpr::Class(t))));
+        let thing = ExprId(o.classes.intern(ClassExpr::Thing));
+        let nothing = ExprId(o.classes.intern(ClassExpr::Nothing));
+        let any = ExprId(o.classes.intern(ClassExpr::Or(vec![b, c, d])));
+        let all = ExprId(o.classes.intern(ClassExpr::And(vec![b, c, d])));
+        for (sub, sup) in [(thing, t), (thing, any), (all, nothing)] {
+            o.axioms.push(Axiom::SubClassOf(sub, sup));
+            o.sources.push(Vec::new());
+        }
+        let options = Options {
+            tableau: crate::tableau::Config {
+                max_branch_points: Some(0),
+                ..crate::tableau::Config::default()
+            },
+            ..Options::default()
+        };
+        let taxonomy = crate::classify::classify(&o, &options);
+        let top = &taxonomy.classification.top;
+        assert_eq!(top, &[1], "{:?}", taxonomy.incomplete);
+        assert!(!taxonomy.complete(), "premise: the test gives up");
+    }
+
     /// The same where the program without the individuals is what a stop cuts short: the
     /// classes the Horn part proved equivalent to `owl:Thing` stay.
     #[test]
