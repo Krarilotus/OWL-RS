@@ -36,7 +36,7 @@ struct Held {
     /// Each one's position in the query's computed terms, in the part's order.
     order: Vec<usize>,
     /// Each held id's id in the part.
-    local: HashMap<u64, u64>,
+    local: nrese_exec::IdMap<u64>,
 }
 
 /// The cache and what every key of a context starts with.
