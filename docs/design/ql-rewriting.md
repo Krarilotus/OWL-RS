@@ -156,15 +156,17 @@ search.
 
 **Which triples are one search** is what the query's text says, with the values put in: a call and the options
 written on its subject. A branch that makes two nodes one must not change that. Where the searches of a pattern
-have one subject, or no option, another name changes nothing. Else each call is written in a basic graph
-pattern of its own, since a search reads only the one it stands in, and so is an option on a node without a call,
-which is read as a stored statement there. That holds for calls under two names too: canonical answers may give
-two constants one name after the rewriting. Whether the words are written or come from
-outside makes no difference to that. But where a value from outside may give one of the searches' subjects, a
-term that the branch makes one with another, or a predicate, it may make a subject any node: then each subject
-keeps its name, and a `sameTerm` beside the pattern holds it to the other term. So does what a `bds:search` finds
-where a constant or such a value would stand for it, which would make the search a statement. A name that is kept
-stands for the other term in all that the branch writes, unless that is a constant or kept too.
+have one subject, or no option, another name changes nothing. Else what is written on each subject stands in a
+basic graph pattern of its own, since a search reads only the one it stands in; an option on a node without a call
+is read as a stored statement there. That holds under two names too: canonical answers may give two constants one
+name after the rewriting. A score with a blank node is no search's anywhere, but a stored statement. Whether the
+words are written or come from outside makes no difference to that, nor does a value for one subject alone. But
+where values from outside may make two of the subjects one, two variables or a variable and a constant, the text
+says only then whose option it is: each subject keeps its name, and a `sameTerm` beside the pattern holds it to
+the other term. So does what a `bds:search` finds where a constant or such a value would stand for it, which
+would make the search a statement. A name that is kept stands for the other term in all that the branch writes,
+unless that is a constant or kept too. A list's nodes are the search's alone: no other term stands for them, and
+nothing is held to them.
 
 **Tree witnesses** (Kikot et al.), per basic graph pattern: a connected set `tᵢ` of the
 pattern's existential variables (blank nodes, and variables nothing outside the pattern

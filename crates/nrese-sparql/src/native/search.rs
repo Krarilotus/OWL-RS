@@ -192,6 +192,11 @@ pub(super) fn names_call(iri: &str) -> bool {
     names_search(iri) && !option && iri.strip_prefix(LUC) != Some("score")
 }
 
+/// Whether `triple` is a statement's though it names an option: no search gives its score to a blank node.
+pub(super) fn is_stated(triple: &TriplePattern) -> bool {
+    luc(triple) == Some("score") && matches!(triple.object, TermPattern::BlankNode(_))
+}
+
 /// Whether a pattern with the predicate `iri` finds a literal as its subject: a text search's
 /// `bds:search`, or a vector search's `nrv:near`. (`text:query` and `luc:` find resources.)
 pub fn finds_literal(iri: &str) -> bool {
