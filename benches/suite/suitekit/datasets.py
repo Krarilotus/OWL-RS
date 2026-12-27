@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
-import subprocess
 import tomllib
 from pathlib import Path
 

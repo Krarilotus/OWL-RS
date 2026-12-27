@@ -263,7 +263,7 @@ impl<F: Node, A: Node> ProofGraph<F, A> {
 
     /// The justifications as a lazy iterator, smallest first, processing at most
     /// `budget` clauses.
-    pub fn enumerate(&self, budget: usize) -> Enumeration<'_, F, A> {
+    fn enumerate(&self, budget: usize) -> Enumeration<'_, F, A> {
         let mut e = Enumeration {
             graph: self,
             queue: BinaryHeap::new(),
@@ -305,7 +305,7 @@ impl<F: Node, A: Node> Clause<F, A> {
 }
 
 /// The resolution enumeration of justifications ([`ProofGraph::enumerate`]).
-pub struct Enumeration<'g, F: Node, A: Node> {
+struct Enumeration<'g, F: Node, A: Node> {
     graph: &'g ProofGraph<F, A>,
     /// Smallest first: by axioms, then premises, then age.
     queue: BinaryHeap<Reverse<QueueEntry<F, A>>>,
@@ -360,11 +360,6 @@ impl<F: Node, A: Node> Enumeration<'_, F, A> {
             self.seq,
             Queued(clause),
         )));
-    }
-
-    /// Whether the budget stopped the enumeration.
-    pub fn stopped(&self) -> bool {
-        self.stopped
     }
 
     fn resolve(&mut self, waiting: usize, premise: F, derived: usize) {
