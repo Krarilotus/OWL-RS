@@ -13,10 +13,9 @@
 # generators run in throwaway containers named sparql-prep-*, capped (8 CPUs, 8 GB, lowest
 # priority) so that they never compete with a colleague's work on a shared host.
 set -euo pipefail
-# This job's names (scripts/lib/ns.sh): its containers and volumes; the shared datasets' volume.
+# This job's names (scripts/lib/ns.sh): its containers and volumes.
 NS_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$NS_ROOT/scripts/lib/ns.sh"
-DATA_VOLUME=$(ns_shared data)
 # Shared datasets are prepared one at a time per host (their staging, the .part and .parts
 # files, and their publication): this script runs again under the host's datasets lock.
 ns_serialize datasets "$0" "$@"
@@ -47,12 +46,6 @@ check() {  # FILE ALGORITHM DIGEST
 record() {  # FILE: what datasets.toml needs
   say "$(basename "$1"): $(stat -c %s "$1") bytes, sha256 $(sha256sum "$1" | cut -d' ' -f1), $(wc -l < "$1") lines"
 }
-quiet() {  # waits while another thread's timed measurement holds the host's quiet slot
-  local lock=${NRESE_QUIET_DIR:-$HOME/.nrese-quiet-slot}
-  while [ -d "$lock" ] && kill -0 "$(cat "$lock/pid" 2>/dev/null || echo 0)" 2>/dev/null; do
-    say "quiet slot held by $(cat "$lock/who" 2>/dev/null): waiting"; sleep 60
-  done
-}
 box() {  # NAME IMAGE sh -c SCRIPT: a capped throwaway container with OUT at /out; on a host
           # without Docker the script itself, in a capped scope at the lowest priority, with
           # /out read as OUT (the image's tool, java or g++, then comes from the host's PATH)
@@ -74,7 +67,7 @@ dblp() {
   local f=$SRC/dblp-2025-04-01.nt.gz
   fetch https://drops.dagstuhl.de/storage/artifacts/dblp/rdf/2025/dblp-2025-04-01.nt.gz "$f"
   check "$f" md5 6c5628d88b8e1b27eef918239a7e9802
-  quiet; [ -s "$OUT/dblp-2025-04-01.nt" ] || { gunzip -c "$f" > "$OUT/dblp-2025-04-01.nt.part" && mv "$OUT/dblp-2025-04-01.nt.part" "$OUT/dblp-2025-04-01.nt"; }
+  ns_quiet_wait; [ -s "$OUT/dblp-2025-04-01.nt" ] || { gunzip -c "$f" > "$OUT/dblp-2025-04-01.nt.part" && mv "$OUT/dblp-2025-04-01.nt.part" "$OUT/dblp-2025-04-01.nt"; }
   record "$OUT/dblp-2025-04-01.nt"
 }
 
@@ -92,7 +85,7 @@ dblp_kg() {
   check "$f" sha256 "$(grep "dblp_KG_with_associated_data.tar" "$HERE/sources.sha256" | cut -d' ' -f1)"
   [ -s "$SRC/dblp-kg/dblp.ttl.gz" ] || tar -xf "$f" -C "$SRC/dblp-kg" dblp.ttl.gz
   if [ ! -s "$OUT/dblp-kg-20261011.nt" ]; then
-    quiet
+    ns_quiet_wait
     box dblp-kg-riot nrese-bench/jena:6.3.0 sh -c \
       "{ echo '@base <https://dblp.org/rdf/schema> .'; gunzip -c /out/src/dblp-kg/dblp.ttl.gz; } \
        | riot --syntax=ttl --output=nt > /out/dblp-kg-20261011.nt.part && mv /out/dblp-kg-20261011.nt.part /out/dblp-kg-20261011.nt"
@@ -110,7 +103,7 @@ watdiv() {
   # The archive holds the data (watdiv.SIZE.nt) and, for some sizes, the generator's state
   # (saved.txt), which instantiating the query templates needs (queries.sh); the state stays.
   if [ ! -s "$OUT/watdiv-$lower.nt" ]; then
-    quiet
+    ns_quiet_wait
     mkdir -p "$SRC/watdiv-$lower" && tar -xjf "$f" -C "$SRC/watdiv-$lower"
     mv "$SRC/watdiv-$lower/watdiv.$size.nt" "$OUT/watdiv-$lower.nt"
   fi
@@ -130,7 +123,7 @@ bsbm() {
   check "$f" sha256 4f36056e99d8d2fe7dbc99efc8b80f9629dce63119ccaeffcf90c9cf0e710793
   [ -d "$SRC/bibm/bibm" ] || { mkdir -p "$SRC/bibm" && tar -xf "$f" -C "$SRC/bibm"; }
   if [ ! -s "$OUT/bsbm-$tier.nt" ]; then
-    quiet; box "bsbm-$tier" eclipse-temurin:21-jre sh -c \
+    ns_quiet_wait; box "bsbm-$tier" eclipse-temurin:21-jre sh -c \
       "cd /out/src/bibm/bibm && java -Xmx6g -cp 'bin:lib/*' benchmark.generator.Generator \
        -fc -pareto -pc $products -s nt -fn /out/bsbm-$tier -dir /out/bsbm-$tier.td"
   fi
@@ -150,14 +143,14 @@ sp2bench() {
   # its 2008 sources took for granted, and at -O2: its
   # authors warn that -O3 changes the floating point and with it the documents.
   if [ ! -x "$SRC/sp2b/build/sp2b_gen" ]; then
-    quiet
+    ns_quiet_wait
     box sp2b-build gcc:14 sh -c "rm -rf /out/src/sp2b/build && cp -r /out/src/sp2b/sp2b/src /out/src/sp2b/build \
       && cd /out/src/sp2b/build && make -s CPP='g++ -w -O2 -include cstring -include cstdlib -include cstdio' && ls -la sp2b_gen"
   fi
   # The generator writes Turtle with prefixes; Jena's riot writes it once as N-Triples, so
   # that every system reads the same statements in the simplest syntax.
   if [ ! -s "$OUT/sp2bench-$tier.nt" ]; then
-    quiet
+    ns_quiet_wait
     box "sp2b-$tier" gcc:14 sh -c "cd /out/src/sp2b/build && ./sp2b_gen -t $triples /out/src/sp2b/sp2bench-$tier.ttl"
     box "sp2b-riot-$tier" nrese-bench/jena:6.3.0 sh -c \
       "riot --syntax=ttl --output=nt /out/src/sp2b/sp2bench-$tier.ttl > /out/sp2bench-$tier.nt.part \
@@ -180,7 +173,7 @@ gcare() {
     [ -d "$d/$n" ] || { mkdir -p "$d/$n" && tar -xzf "$d/$n.tar.gz" -C "$d/$n"; }
   done
   # The queries go to OUT/queries/gcare-NAME and stay there (pinned in queries.sha256).
-  quiet; python3 -I "$HERE/gcare/convert.py" "$d" "$OUT" "$OUT/queries"
+  ns_quiet_wait; python3 -I "$HERE/gcare/convert.py" "$d" "$OUT" "$OUT/queries"
   for g in aids human lubm80 yago; do record "$OUT/gcare-$g.nt"; done
 }
 
@@ -192,7 +185,7 @@ wdbench() {
   local f=$SRC/wdbench-truthy-direct.nt.bz2
   fetch "${WDBENCH_URL:?set WDBENCH_URL to the Figshare file of figshare.com/s/50b7544ad6b1f51de060}" "$f"
   check "$f" sha256 "$(grep "wdbench-truthy-direct.nt.bz2" "$HERE/sources.sha256" | cut -d' ' -f1)"
-  quiet; [ -s "$OUT/wdbench.nt" ] || { bunzip2 -c "$f" > "$OUT/wdbench.nt.part" && mv "$OUT/wdbench.nt.part" "$OUT/wdbench.nt"; }
+  ns_quiet_wait; [ -s "$OUT/wdbench.nt" ] || { bunzip2 -c "$f" > "$OUT/wdbench.nt.part" && mv "$OUT/wdbench.nt.part" "$OUT/wdbench.nt"; }
   record "$OUT/wdbench.nt"
 }
 

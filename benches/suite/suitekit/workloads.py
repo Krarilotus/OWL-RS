@@ -12,7 +12,6 @@ Workloads without a definition here are planned: the driver skips them and says 
 """
 from __future__ import annotations
 
-import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -187,31 +186,11 @@ W3C_DATA = ["bash", "scripts/fetch-w3c-tests.sh"]
 SHOW = ["--", "--nocapture"]
 
 
-def w3c_sparql(root: Path, tier: str, settings: dict) -> Plan:
-    return Plan("w3c-sparql11", tier, kind="kit", systems={"nrese"}, prepare=W3C_DATA,
-                command=["bash", "scripts/cargo-guarded.sh", "test", "--locked", "-p", "nrese-sparql",
-                         "--test", "w3c_sparql11", *SHOW],
-                note="the other systems' results are cited from their reports")
-
-
-def w3c_shacl(root: Path, tier: str, settings: dict) -> Plan:
-    return Plan("w3c-shacl", tier, kind="kit", systems={"nrese"}, prepare=W3C_DATA,
-                command=["bash", "scripts/cargo-guarded.sh", "test", "--locked", "-p", "nrese-shacl",
-                         "--test", "w3c_shacl", *SHOW])
-
-
-def w3c_owl2_rl(root: Path, tier: str, settings: dict) -> Plan:
-    return Plan("w3c-owl2-rl", tier, kind="kit", systems={"nrese"}, prepare=W3C_DATA,
-                command=["bash", "scripts/cargo-guarded.sh", "test", "--locked", "-p", "nrese-store",
-                         "--test", "w3c_owl2_rl", *SHOW],
-                note="the test cases come from scripts/fetch-w3c-tests.sh")
-
-
-def geosparql(root: Path, tier: str, settings: dict) -> Plan:
-    return Plan("geosparql", tier, kind="kit", systems={"nrese"}, prepare=W3C_DATA,
-                command=["bash", "scripts/cargo-guarded.sh", "test", "--locked", "-p", "nrese-sparql",
-                         "--test", "geosparql_compliance", *SHOW],
-                note="the compliance benchmark; the data comes from scripts/fetch-w3c-tests.sh")
+def conformance(workload: str, crate: str, test: str, note: str = ""):
+    def plan(root: Path, tier: str, settings: dict) -> Plan:
+        return Plan(workload, tier, kind="kit", systems={"nrese"}, prepare=W3C_DATA, note=note,
+                    command=["bash", "scripts/cargo-guarded.sh", "test", "--locked", "-p", crate, "--test", test, *SHOW])
+    return plan
 
 
 def write_scaling(root: Path, tier: str, settings: dict) -> Plan:
@@ -353,10 +332,13 @@ DEFINITIONS = {
     "basics-mix": (basics, ["olympics"]),
     "starbench": (starbench, ["bkr"]),
     "geographica2": (geographica2, ["real"]),
-    "w3c-sparql11": (w3c_sparql, ["-"]),
-    "w3c-shacl": (w3c_shacl, ["-"]),
-    "w3c-owl2-rl": (w3c_owl2_rl, ["-"]),
-    "geosparql": (geosparql, ["compliance"]),
+    "w3c-sparql11": (conformance("w3c-sparql11", "nrese-sparql", "w3c_sparql11",
+                                 "the other systems' results are cited from their reports"), ["-"]),
+    "w3c-shacl": (conformance("w3c-shacl", "nrese-shacl", "w3c_shacl"), ["-"]),
+    "w3c-owl2-rl": (conformance("w3c-owl2-rl", "nrese-store", "w3c_owl2_rl",
+                                "the test cases come from scripts/fetch-w3c-tests.sh"), ["-"]),
+    "geosparql": (conformance("geosparql", "nrese-sparql", "geosparql_compliance",
+                              "the compliance benchmark; the data comes from scripts/fetch-w3c-tests.sh"), ["compliance"]),
     "write-scaling": (write_scaling, ["1m"]),
     "clients": (clients, ["-"]),
     "fast": (fast, []),
