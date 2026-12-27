@@ -10,15 +10,18 @@
 //! It is no part of a structure (those are on blank nodes, or use OWL's vocabulary), isn't
 //! about the ontology's node and is no reifier's main triple. So the reader takes it alone, and
 //! what else it reports can change only by a kind the statement gives its class or property, or
-//! takes away ([`crate::typing`]; a property without a declaration is typed by its uses). Three
+//! takes away ([`crate::typing`]; a property without a declaration is typed by its uses). Four
 //! rules leave the kinds of the names the data had as they were:
 //! - **the kind fits:** the name reads as the kind the statement uses it in;
 //! - **the kind stands:** something that stands before and after the change already uses the
 //!   name in that kind, a declaration or another plain statement; or the name is new to the
 //!   data;
 //! - **an annotation property's uses:** it reads as a data or as an object property too, by its
-//!   uses, where a restriction or a key names it; that reading is the same before and after.
+//!   uses, where a restriction or a key names it; that reading is the same before and after;
+//! - **`rdf:type`'s uses:** it reads so too, by a typing's class as by any value. A class's standing
+//!   declaration or member is a name among its values; a class new to the data needs one there.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use crate::diagnostics::reserved_vocabulary;
@@ -80,13 +83,15 @@ pub fn all_plain(changed: impl IntoIterator<Item = [Term; 3]>, stated: &impl Sta
     // The class or property of each statement, once for the change.
     let mut kinds =
         HashMap::<(Term, bool), Option<EntityKind>, foldhash::fast::RandomState>::default();
-    (changed.into_iter()).all(|triple| is_plain(triple, stated, &mut kinds) == Some(true))
+    let typed = OnceCell::new();
+    (changed.into_iter()).all(|triple| is_plain(triple, stated, &mut kinds, &typed) == Some(true))
 }
 
 fn is_plain(
     triple @ [s, p, o]: [Term; 3],
     stated: &impl Stated,
     kinds: &mut HashMap<(Term, bool), Option<EntityKind>, foldhash::fast::RandomState>,
+    typed: &OnceCell<bool>,
 ) -> Option<bool> {
     let object = stated.iri(o);
     if !individual(&stated.iri(s)?)
@@ -106,7 +111,10 @@ fn is_plain(
         (false, _) => (p, &predicate),
     };
     let kind = *kinds.entry((name, typing)).or_insert_with(|| match typing {
-        true => standing_class(name, text, stated),
+        true => standing_class(name, text, stated, || {
+            let uses = || stated.uses(p, At::Before);
+            *typed.get_or_init(|| uses().is_some_and(|uses| uses.node))
+        }),
         false => standing_property(name, text, stated),
     });
     Some(match kind? {
@@ -123,13 +131,21 @@ fn individual(iri: &str) -> bool {
     !reserved_vocabulary(iri) && !is_shacl_property(iri)
 }
 
-/// [`EntityKind::Class`], where that kind stands for `name` (the module's second rule).
-fn standing_class(name: Term, iri: &str, stated: &impl Stated) -> Option<EntityKind> {
+/// [`EntityKind::Class`], where that kind stands for `name` (the module's second rule); `typed`:
+/// whether `rdf:type` is known to have a name as a value before the change (its last).
+fn standing_class(
+    name: Term,
+    iri: &str,
+    stated: &impl Stated,
+    typed: impl FnOnce() -> bool,
+) -> Option<EntityKind> {
     let kind = EntityKind::Class;
     let stands = individual(iri)
         && (stated.declared(name)?.kinds.contains(&kind)
-            || !stated.named(name)?
-            || used(name, kind, stated)?);
+            || match stated.named(name)? {
+                true => used(name, kind, stated)?,
+                false => typed(),
+            });
     stands.then_some(kind)
 }
 
