@@ -90,21 +90,27 @@ impl Engine<'_> {
     }
 
     /// Whether `s` has the neighbours the at-least restriction `number` asks for.
-    fn met(&self, s: u32, number: &Number) -> bool {
+    fn met(&self, s: u32, number: &Number, clock: &mut Option<u32>) -> Step<bool> {
         let role = number.role.role;
         if number.role.inverse {
             let edges = self.g.in_edges(s).filter(|(_, e)| e.role == role);
-            self.enough(s, number, edges.map(|(_, e)| e.from))
+            self.enough(s, number, edges.map(|(_, e)| e.from), clock)
         } else {
             let edges = self.g.out_edges(s).filter(|(_, e)| e.role == role);
-            self.enough(s, number, edges.map(|(_, e)| e.to))
+            self.enough(s, number, edges.map(|(_, e)| e.to), clock)
         }
     }
 
     /// Whether as many as `number` asks for of the nodes `along` its role from `s` are live,
     /// in its filler, each a successor of `s` or not blocked, and pairwise unequal. The first
     /// is enough for most restrictions, and none is listed then.
-    fn enough(&self, s: u32, number: &Number, mut along: impl Iterator<Item = u32>) -> bool {
+    fn enough(
+        &self,
+        s: u32,
+        number: &Number,
+        mut along: impl Iterator<Item = u32>,
+        clock: &mut Option<u32>,
+    ) -> Step<bool> {
         let fits = |&n: &u32| {
             let filled = match number.filler {
                 Filler::Top => true,
@@ -115,41 +121,69 @@ impl Engine<'_> {
         };
         let k = number.n as usize;
         if k <= 1 {
-            return k == 0 || along.any(|n| fits(&n));
+            return Ok(k == 0 || along.any(|n| fits(&n)));
         }
         let mut candidates: Vec<u32> = along.filter(fits).collect();
         candidates.sort_unstable();
-        k <= candidates.len() && self.distinct(&candidates, k, &mut Vec::new(), 0)
+        Ok(k <= candidates.len() && self.distinct(&candidates, k, &mut Vec::new(), 0, clock)?)
     }
 
     /// Whether `k` of `candidates` are pairwise unequal.
-    fn distinct(&self, candidates: &[u32], k: usize, chosen: &mut Vec<u32>, from: usize) -> bool {
+    fn distinct(
+        &self,
+        candidates: &[u32],
+        k: usize,
+        chosen: &mut Vec<u32>,
+        from: usize,
+        clock: &mut Option<u32>,
+    ) -> Step<bool> {
         if chosen.len() == k {
-            return true;
+            return Ok(true);
         }
         for i in from..candidates.len() {
+            self.tick(clock)?;
             let c = candidates[i];
             if chosen.iter().all(|&o| self.g.unequal(o, c).is_some()) {
                 chosen.push(c);
-                if self.distinct(candidates, k, chosen, i + 1) {
-                    return true;
+                if self.distinct(candidates, k, chosen, i + 1, clock)? {
+                    return Ok(true);
                 }
                 chosen.pop();
             }
         }
-        false
+        Ok(false)
+    }
+
+    /// One more unit of the look at a run's end, which asks for the time every 1,024. An
+    /// ordinary pass of the ≥-rule has no `clock`.
+    fn tick(&self, clock: &mut Option<u32>) -> Step<()> {
+        let Some(units) = clock else {
+            return Ok(());
+        };
+        *units = units.wrapping_add(1);
+        if units.is_multiple_of(1024) {
+            self.check_time()?;
+        }
+        Ok(())
     }
 
     /// The ≥-rule on every node that isn't blocked, whatever its list says; whether anything
-    /// was added. Where no other rule is left to apply, a graph is a model only if not.
+    /// was added. Where no other rule is left to apply, a graph is a model only if not. It
+    /// asks for the time as it goes: a look that a stop cut short decides nothing. One that
+    /// ran to its end does, whatever the clock says by then.
     pub(super) fn look_at_every_node(&mut self) -> Step<bool> {
         self.blocking.expand_from = 0;
-        self.expand_at_least()
+        self.expand_listed(&mut Some(0))
     }
 
     /// The ≥-rule on every node that isn't blocked; whether anything was added. It looks
-    /// at the nodes that changed since its last pass (the blocking pass collects them).
+    /// at the nodes that changed since its last pass (the blocking pass collects them). Over
+    /// met restrictions it doesn't ask for the time: a rule after it may refute the graph.
     pub fn expand_at_least(&mut self) -> Step<bool> {
+        self.expand_listed(&mut None)
+    }
+
+    fn expand_listed(&mut self, clock: &mut Option<u32>) -> Step<bool> {
         self.update_blocking();
         let len = self.g.nodes.len() as u32;
         let from = std::mem::replace(&mut self.blocking.expand_from, NONE).min(len);
@@ -159,7 +193,7 @@ impl Engine<'_> {
         nodes.dedup();
         nodes.extend(from..len);
         let started = Instant::now();
-        let out = self.expand_at_least_inner(&nodes);
+        let out = self.expand_at_least_inner(&nodes, clock);
         self.stats.expand += started.elapsed();
         if out.is_err() {
             // A stop leaves them unexpanded: they are looked at again after it.
@@ -168,13 +202,11 @@ impl Engine<'_> {
         out
     }
 
-    fn expand_at_least_inner(&mut self, nodes: &[u32]) -> Step<bool> {
+    fn expand_at_least_inner(&mut self, nodes: &[u32], clock: &mut Option<u32>) -> Step<bool> {
         let mut changed = false;
         let len = self.g.nodes.len() as u32;
-        for (i, &s) in nodes.iter().filter(|&&s| s < len).enumerate() {
-            if i % 1024 == 1023 {
-                self.check_time()?;
-            }
+        for &s in nodes.iter().filter(|&&s| s < len) {
+            self.tick(clock)?;
             let node = &self.g.nodes[s as usize];
             if node.numbers == NONE || !node.live() || self.blocked(s) {
                 continue;
@@ -187,7 +219,7 @@ impl Engine<'_> {
                 .collect();
             for (index, dep) in facts {
                 let number = self.p.at_least[index as usize];
-                if self.met(s, &number) {
+                if self.met(s, &number, clock)? {
                     continue;
                 }
                 self.check_time()?;
