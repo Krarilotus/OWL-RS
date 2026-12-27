@@ -82,7 +82,8 @@ outermost node element and JSON-LD the element of the document's array, by their
 offsets. The loader reads the span's bytes back from the file. An RDF/XML or JSON-LD file is
 parsed in its order, so it is read back in that order too, 64 KiB at a time, and a piece gives the
 line of every bad element in it and the text of each that lies whole in it; another is read alone.
-Built on the error path only.
+Built on the error path only. Records of these two formats are made beside the parser, the last of
+them at the file's end: a change of the file until then costs them their text and line.
 
 **A file mustn't be changed while it is loaded.** What is read back is only of the file the parser
 itself opened: its length and the time it was written are the same before and after the reading,

@@ -19,7 +19,6 @@
 //!   XML or JSON, any error in N3 or Binary RDF, a file that ends inside a statement (it may
 //!   be cut off), and a read error. Strict, the first error stops the load.
 
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -35,7 +34,7 @@ use rayon::prelude::*;
 use crate::error::{StoreError, StoreResult};
 use crate::graph_store::GraphTarget;
 use crate::quarantine::{
-    Collector, FileVersion, InvalidStatements, LoadFile, Quarantine, QuarantinedStatement,
+    Aside, Collector, FileVersion, InvalidStatements, LoadFile, Quarantine, QuarantinedStatement,
 };
 use crate::rdf_io::{file_base_iri, file_format};
 use crate::repairs::{Repaired, Repairs};
@@ -47,11 +46,6 @@ const BATCH: usize = 32 * 1024;
 /// Bytes at which a batch is interned, as well as at [`BATCH`] statements; the batches waiting
 /// to be interned hold no more.
 const BATCH_BYTES: usize = 64 << 20;
-/// How many bad statements, and bytes of what they are read under, may wait for their records
-/// ([`Aside`]): enough that the parser seldom waits.
-const WAITING: (usize, usize) = (64, 1 << 20);
-/// How many a task is started for: one for each would cost the parser a thread's waking each.
-const TOGETHER: usize = 16;
 /// Batches a parsing thread adds between releases of the memory it freed ([`memory`]):
 /// about 256 thousand quads. Each release takes well under a millisecond; at one per two
 /// million quads per thread, freed memory reached 3 GB at the end of DBpedia's parse.
@@ -140,92 +134,6 @@ fn skipped(error: RdfParseError) -> StoreResult<RdfSyntaxError> {
         RdfParseError::Syntax(syntax) => Ok(syntax),
         error => Err(error.into()),
     }
-}
-
-/// The bad statements of a file parsed on one thread, quarantined beside it, so that the parser
-/// doesn't wait for their records: in their order, by one task of the pool at a time.
-#[derive(Default)]
-struct Aside(parking_lot::Mutex<Waiting>);
-
-#[derive(Default)]
-struct Waiting {
-    errors: VecDeque<RdfSyntaxError>,
-    /// The bytes of what they are read under.
-    bytes: usize,
-    /// A task is at them, or will be.
-    taken: bool,
-    /// Why one couldn't be recorded: the load ends with it.
-    failed: Option<StoreError>,
-}
-
-impl Aside {
-    /// Hands `error` to the task that records, a new one on `scope` once [`TOGETHER`] wait and there
-    /// is none. Where as many wait as may ([`WAITING`]), the parser works for the pool until fewer do.
-    fn add<'scope>(
-        &'scope self,
-        scope: &rayon::Scope<'scope>,
-        skipping: Skipping<'scope, 'scope>,
-        error: RdfSyntaxError,
-    ) -> StoreResult<()> {
-        let mut waiting = self.0.lock();
-        if let Some(failed) = waiting.failed.take() {
-            return Err(failed);
-        }
-        waiting.bytes += under(&error);
-        waiting.errors.push_back(error);
-        let enough = waiting.errors.len() >= TOGETHER || waiting.bytes >= WAITING.1;
-        let start = enough && !std::mem::replace(&mut waiting.taken, true);
-        drop(waiting);
-        if start {
-            scope.spawn(move |_| self.record(skipping));
-        }
-        while self.full() {
-            // The task may stand in this thread's own queue.
-            if rayon::yield_now() != Some(rayon::Yield::Executed) {
-                std::thread::yield_now();
-            }
-        }
-        Ok(())
-    }
-
-    fn full(&self) -> bool {
-        let waiting = self.0.lock();
-        waiting.errors.len() >= WAITING.0 || waiting.bytes >= WAITING.1
-    }
-
-    /// Records what waits, until nothing does.
-    fn record(&self, skipping: Skipping<'_, '_>) {
-        loop {
-            let mut waiting = self.0.lock();
-            let Some(error) = waiting.errors.pop_front() else {
-                waiting.taken = false;
-                return;
-            };
-            waiting.bytes -= under(&error);
-            drop(waiting);
-            if let Err(failed) = skipping.record(&error) {
-                *self.0.lock() = Waiting {
-                    failed: Some(failed),
-                    ..Waiting::default()
-                };
-                return;
-            }
-        }
-    }
-
-    /// The end of the file, `parsed`, its tasks done: records what still waits. A record that failed
-    /// was of a statement before the end.
-    fn end<T>(&self, skipping: Option<Skipping<'_, '_>>, parsed: StoreResult<T>) -> StoreResult<T> {
-        if let Some(skipping) = skipping {
-            self.record(skipping);
-        }
-        self.0.lock().failed.take().map_or(parsed, Err)
-    }
-}
-
-/// The bytes of what the statement of `error` is read under.
-fn under(error: &RdfSyntaxError) -> usize {
-    error.statement().map_or(0, |s| s.context.len())
 }
 
 /// How far a bulk load is, and a way to stop it: shared with whoever watches it (an import
@@ -573,24 +481,28 @@ impl<'a> Source<'a> {
                 let file = File::open(self.path)?;
                 let version = FileVersion::of(file.metadata());
                 let skipping = skipping.map(|skipping| skipping.reading(version));
-                let quads = set(parser).for_reader(BufReader::new(file));
+                // Open until its last bad statement is recorded: no other file takes its number.
+                let mut quads = set(parser).for_reader(BufReader::new(file));
                 // Parse here, intern on the pool; one chunk, its batches in order.
                 let chunk = *next_chunk;
                 *next_chunk += 1;
                 let in_flight = &AtomicUsize::new(0);
-                let aside = &Aside::default();
+                let aside = skipping.map(|skipping| {
+                    Aside::new(move |error: &RdfSyntaxError| skipping.record(error))
+                });
+                let aside = aside.as_ref();
                 let parsed = rayon::scope(|scope| {
                     let mut batch = Vec::with_capacity(BATCH);
                     let mut terms = TripleTerms::default();
                     let (mut parsed, mut number, mut bytes) = (0, 0, 0);
-                    for quad in quads {
-                        let quad = match (quad, &skipping) {
+                    for quad in quads.by_ref() {
+                        let quad = match (quad, aside) {
                             (Ok(quad), _) => quad,
                             // An earlier statement's refusal stops the load before this one
                             // counts.
-                            (Err(error), Some(skipping)) => {
+                            (Err(error), Some(aside)) => {
                                 terms.check(load, &batch)?;
-                                aside.add(scope, *skipping, skipped(error)?)?;
+                                aside.add(scope, skipped(error)?)?;
                                 continue;
                             }
                             (Err(error), None) => {
@@ -603,6 +515,7 @@ impl<'a> Source<'a> {
                         batch.push(quad);
                         if batch.len() == BATCH || bytes >= BATCH_BYTES {
                             terms.check(load, &batch)?;
+                            aside.map_or(Ok(()), Aside::failed)?;
                             parsed += batch.len() as u64;
                             let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
                             let (at, size) = (number, std::mem::take(&mut bytes));
@@ -625,7 +538,10 @@ impl<'a> Source<'a> {
                     load.add_checked_at(chunk, number, &batch);
                     Ok(parsed)
                 });
-                aside.end(skipping, parsed)
+                match aside {
+                    Some(aside) => aside.end(parsed),
+                    None => parsed,
+                }
             }
         }
         .map_err(|error: StoreError| match error {

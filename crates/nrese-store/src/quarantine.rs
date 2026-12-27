@@ -38,8 +38,10 @@ use crate::mutation::{
 use crate::query::GraphResultFormat;
 use crate::statements::{RdfPayload, StatementOp, StatementsRequest};
 
+mod aside;
 mod version;
 
+pub(crate) use aside::Aside;
 pub(crate) use version::FileVersion;
 
 pub(crate) const DIR: &str = "quarantine";
@@ -2722,6 +2724,78 @@ mod tests {
         }
     }
 
+    /// An RDF/XML document of a good element, `bad` ones and `end`.
+    fn elements(bad: usize, end: &str) -> String {
+        let elements: String = (0..bad)
+            .map(|i| format!("<r:Description r:about=\"urn:a {i}\" e:p=\"bad\"/>"))
+            .collect();
+        format!(
+            "<r:RDF xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"urn:e:\">\
+             <r:Description r:about=\"urn:s\" e:p=\"good\"/>{elements}{end}"
+        )
+    }
+
+    /// Spec: docs/design/quarantine.md section 1: malformed XML stops the load, also behind bad
+    /// elements that wait for their records, and nothing of them is kept.
+    #[test]
+    fn malformed_xml_behind_many_bad_elements_keeps_none_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rdf");
+        fs::write(&path, elements(100, "<r:Description></e:other>")).unwrap();
+        for threads in [1, 4] {
+            let (loaded, listed) = load_on(threads, &path, Box::new(|_| ()));
+            assert!(
+                matches!(loaded, Err(StoreError::FileParse { .. })),
+                "{loaded:?}"
+            );
+            assert!(listed.is_empty(), "{threads} threads: {}", listed.len());
+        }
+    }
+
+    /// Spec: a panic while a record is made reaches the load's caller, wherever the record is made; the
+    /// parser doesn't wait for a task that is gone.
+    #[test]
+    fn a_panic_beside_the_parser_reaches_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rdf");
+        fs::write(&path, elements(200, "</r:RDF>")).unwrap();
+        for threads in [1, 4] {
+            for at in [0, 20, 199] {
+                let before: BeforeReading = Box::new(move |n| assert_ne!(n, at, "as meant"));
+                let load = std::panic::AssertUnwindSafe(|| load_on(threads, &path, before));
+                let loaded = std::panic::catch_unwind(load);
+                assert!(loaded.is_err(), "{threads} threads, at {at}");
+            }
+        }
+    }
+
+    /// Spec: docs/design/quarantine.md section 2: of many bad elements, those read again before their
+    /// file is removed keep their texts and lines, and no later one has any. On Windows a file that is
+    /// open stays readable.
+    #[test]
+    fn a_file_removed_between_many_bad_elements_keeps_the_texts_before() {
+        for threads in [1, 4] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.rdf");
+            fs::write(&path, elements(40, "</r:RDF>")).unwrap();
+            let read = path.clone();
+            let before = move |n| {
+                if n == 20 {
+                    fs::remove_file(&read).unwrap();
+                }
+            };
+            let (loaded, listed) = load_on(threads, &path, Box::new(before));
+            assert_eq!(loaded.unwrap().quarantined_records, 40);
+            let kept: Vec<_> = (listed.iter())
+                .map(|s| (s.text.is_some(), s.line > 0))
+                .collect();
+            let right: Vec<_> = (0..40)
+                .map(|i| (i < 20 || cfg!(windows), i < 20 || cfg!(windows)))
+                .collect();
+            assert_eq!(kept, right, "{threads} threads");
+        }
+    }
+
     /// Spec: docs/design/quarantine.md section 3: a load whose bad statements can't be recorded fails,
     /// and publishes nothing, also where their records are made beside the parser.
     #[test]
@@ -2730,15 +2804,8 @@ mod tests {
             for threads in [1, 4] {
                 let dir = tempfile::tempdir().unwrap();
                 let store_dir = dir.path().join("store");
-                let elements: String = (0..bad)
-                    .map(|i| format!("<r:Description r:about=\"urn:a {i}\" e:p=\"bad\"/>"))
-                    .collect();
-                let document = format!(
-                    "<r:RDF xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"urn:e:\">\
-                     <r:Description r:about=\"urn:s\" e:p=\"good\"/>{elements}</r:RDF>"
-                );
                 let path = dir.path().join("a.rdf");
-                fs::write(&path, document).unwrap();
+                fs::write(&path, elements(bad, "</r:RDF>")).unwrap();
                 let store =
                     crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
                 // A file where the quarantine's directory would be made for the first of them.
