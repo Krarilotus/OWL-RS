@@ -115,3 +115,38 @@ fn a_run_stopped_at_any_stage_gives_up_and_releases_its_charge() {
     assert_stopped("solving", &answer, limit, peak, after);
     assert!(peak > s.clauses + s.program, "solving: {peak}");
 }
+
+/// Spec (reasoning-semantics.md, budgets): a run past its deadline stops, also where it only
+/// looks. 1,500 individuals with `∃p.A` have one `p`-neighbour in `A`: the ≥-rule has
+/// nothing to add for any of them.
+#[test]
+fn a_look_at_met_restrictions_keeps_the_deadline() {
+    use super::engine::{Engine, Stop};
+    use super::search::{End, Seed};
+    let mut o = Ontology::default();
+    let a = ExprId(o.classes.intern(ClassExpr::Class(1)));
+    let some = ExprId(o.classes.intern(ClassExpr::Some(ObjProp::Named(10), a)));
+    o.axioms.push(Axiom::ClassAssertion(a, 1));
+    for i in 1_000..2_500 {
+        o.axioms.push(Axiom::ObjectPropertyAssertion(10, i, 1));
+        o.axioms.push(Axiom::ClassAssertion(some, i));
+    }
+    o.sources.resize_with(o.axioms.len(), Vec::new);
+    let normalised = normalise_with(&o, Options::default());
+    let poll = &mut nrese_owl::Poll::unstopped();
+    let program = Program::compile_within(&o, &normalised, poll).expect("never stops");
+    let mut engine = Engine::new(&program, &Config::default());
+    assert_eq!(engine.run(&Seed::none()), End::Model);
+    let nodes = engine.g.nodes.len();
+    engine.blocking.expand_from = 0;
+    assert_eq!(engine.expand_at_least().ok(), Some(false), "nothing to add");
+    assert_eq!(engine.g.nodes.len(), nodes);
+
+    engine.config.deadline = Some(std::time::Instant::now());
+    engine.blocking.expand_from = 0;
+    let stopped = engine.expand_at_least();
+    assert!(
+        matches!(stopped, Err(Stop::GaveUp(_))),
+        "looked past its deadline"
+    );
+}
