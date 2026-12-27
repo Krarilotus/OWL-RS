@@ -108,11 +108,17 @@ which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh 
 - A row above the first release by more than its bound is **open**. The first line names these rows, and they stand above
   the quiet ones, but without a cry, except in the first table that shows one: it stands on top, marked "new". Once open, by
   the tag's table or a night's, a row stays so until its figure is within its bound.
-- **What isn't known is named in the first line too.** "At its limit": the figure lies above the bound, but by less than half a
-  bound or than the spreads of its two counts, so it isn't shown that the row does. "To be counted again": the last release
-  counts otherwise tonight than in its tag's table, though it is the same program; count that table again. "Not counted": the
-  row is new or has changed since the tag, which asks for the same, or it has no count tonight. "Answers otherwise": the answers
-  of the two releases or of the head differ, so there is no figure, and somebody has to look which is right.
+- A figure within its bound has no word, also where the spreads of its two counts reach over the bound.
+- **What isn't known is named in the first line too:**
+  - "At its limit": the figure lies above the bound, but by less than half of it or than both spreads together, whichever is
+    more, so it isn't shown that the row does. A guarded gain (a bound below 0) isn't named there: its margin is 0.25 points or
+    both spreads, and by so little it is still a gain.
+  - "To be counted again": the last release counts otherwise tonight than in its tag's table, though it is the same program.
+    Count that table again.
+  - "Not counted": the row is new or has changed since the tag, or has no count in that table: count it again. Or it has no
+    count tonight.
+  - "Answers otherwise": the answers of the two releases or of the head differ, or the sides of a `kept-` row keep a different
+    number of parts of the same answer. There is no figure, and somebody has to look.
 - A row with a memory limit (`fits`) isn't held against the first release.
 - What makes only the first release dearer or cheaper, such as a change of the perf lab, isn't seen here. So count the head
   against it directly once a week and for each release candidate (`COUNT_BEFORE=<first> night.sh`): a table of its own, to be
