@@ -4,17 +4,17 @@
 //!
 //! A key is `N` ids compared lexicographically (a quad, a triple, a pair). Ids use few of
 //! their 64 bits: LUBM's take 3–4 bytes each, and a predicate one. The kernel finds, per
-//! component, the kind tags and payload ranges the keys span, packs each key into one or
-//! two words holding only a tag's rank and the payload's offset per component (component
-//! 0 highest, so the packed order is the keys' order), sorts the packed words by radix, and unpacks: one pass over main memory by the
-//! most significant digit (up to 4,096 buckets of about 32 k values), then each bucket
-//! by a least-significant-digit radix sort inside the cache, in parallel. A quad of
-//! LUBM-1000 sorts as one 64-bit word instead of four.
+//! component, the kind tags and payload ranges the keys span, packs each key into one word
+//! holding only a tag's rank and the payload's offset per component (component 0 highest, so
+//! the packed order is the keys' order), sorts the packed words by radix, and unpacks: one
+//! pass over main memory by the most significant digit (up to 4,096 buckets of about 32 k
+//! values), then each bucket by a least-significant-digit radix sort inside the cache, in
+//! parallel. A quad of LUBM-1000 sorts as one 64-bit word instead of four.
 //!
 //! **In place.** The packed words and the radix sort's scratch both fit in the keys' own
-//! buffer: packed keys of `W` words go to its end, the scratch to its start, which is
-//! possible where `N >= 2W`. What packing overwrites before reading, the keys of the last
-//! `W/N` of the buffer, is packed into a side vector first (a 16th of the buffer for
+//! buffer: the packed keys go to its end, the scratch to its start, which is possible where
+//! `N >= 2`. What packing overwrites before reading, the keys of the last `N`th of the
+//! buffer, is packed into a side vector first (a 16th of the buffer for
 //! quads into one word), and unpacking does the same in reverse. So the kernel needs
 //! about as little memory as an in-place comparison sort.
 //!
@@ -54,9 +54,9 @@ pub fn sort_dedup_ids(ids: &mut Vec<u64>) {
     if ids.len() <= SMALL {
         ids.sort_unstable();
     } else {
-        let mut sorted = vec![[0]; ids.len()];
-        bucket_sort(ids.as_chunks_mut::<1>().0, &mut sorted, u64::BITS);
-        ids.copy_from_slice(sorted.as_flattened());
+        let mut sorted = vec![0; ids.len()];
+        bucket_sort(ids, &mut sorted, u64::BITS);
+        ids.copy_from_slice(&sorted);
     }
     ids.dedup();
 }
@@ -76,14 +76,9 @@ pub fn method<const N: usize>(keys: &[[u64; N]]) -> Method {
         return Method::Comparison;
     }
     match Layout::of(keys) {
-        Some(layout) if layout.words() == 1 && fits(N, 1) => Method::Radix { bits: layout.bits },
+        Some(layout) if layout.words() == 1 && N >= 2 => Method::Radix { bits: layout.bits },
         _ => Method::Comparison,
     }
-}
-
-/// Whether keys of `n` words can be packed into `words` words with the scratch in place.
-fn fits(n: usize, words: usize) -> bool {
-    words > 0 && n >= 2 * words
 }
 
 /// Sorts (and with `dedup` deduplicates) `keys`; returns the number of keys kept, which
@@ -100,9 +95,9 @@ fn sort_inner<const N: usize>(keys: &mut [[u64; N]], dedup: bool) -> usize {
             // Every key the same.
             if dedup { keys.len().min(1) } else { keys.len() }
         }
-        // Two-word keys sort faster by comparison (10 M of 116 bits: 99–177 ms against
-        // 71–128); the radix pass for them stays for when that changes.
-        1 if fits(N, 1) => radix::<N, 1>(keys, &layout, dedup),
+        // The scratch fits in place from two ids a key on. Keys that need two words sort
+        // faster by comparison (10 M of 116 bits: 71–128 ms against 99–177 by radix).
+        1 if N >= 2 => radix(keys, &layout, dedup),
         _ => comparison(keys, dedup),
     }
 }
@@ -115,7 +110,7 @@ const SAMPLE: usize = 4096;
 fn likely_one_word<const N: usize>(keys: &[[u64; N]]) -> bool {
     let step = (keys.len() / SAMPLE).max(1);
     let sample: Vec<[u64; N]> = keys.iter().step_by(step).copied().collect();
-    Layout::of(&sample).is_some_and(|layout| layout.words() <= 1 && fits(N, 1))
+    Layout::of(&sample).is_some_and(|layout| layout.words() <= 1 && N >= 2)
 }
 
 fn comparison<const N: usize>(keys: &mut [[u64; N]], dedup: bool) -> usize {
@@ -225,11 +220,11 @@ impl<const N: usize> Layout<N> {
         self.bits.div_ceil(64) as usize
     }
 
-    /// `key` packed into the low [`Self::bits`] bits of `W` words (word 0 the most
-    /// significant), component 0 highest.
+    /// `key` packed into the low [`Self::bits`] bits of a word (they are at most 64), component
+    /// 0 highest.
     #[inline]
-    fn pack<const W: usize>(&self, key: &[u64; N]) -> [u64; W] {
-        let mut packed = [0u64; W];
+    fn pack(&self, key: &[u64; N]) -> u64 {
+        let mut packed = 0;
         let mut above = 0u32; // bits of the components before this one
         for (&value, c) in key.iter().zip(&self.components) {
             if c.width > 0 {
@@ -237,7 +232,7 @@ impl<const N: usize> Layout<N> {
                 let tag = (value >> PAYLOAD_BITS) as usize;
                 let offset = (value & PAYLOAD) - c.min[tag];
                 let packed_value = (u64::from(c.rank[tag]) << c.payload_bits) | offset;
-                put::<W>(&mut packed, self.bits - above, c.width, packed_value);
+                packed |= packed_value << (self.bits - above);
             }
         }
         packed
@@ -245,13 +240,13 @@ impl<const N: usize> Layout<N> {
 
     /// The key `packed` was made from.
     #[inline]
-    fn unpack<const W: usize>(&self, packed: &[u64; W]) -> [u64; N] {
+    fn unpack(&self, packed: u64) -> [u64; N] {
         let mut key = [0u64; N];
         let mut above = 0u32;
         for (value, c) in key.iter_mut().zip(&self.components) {
             let (rank, offset) = if c.width > 0 {
                 above += c.width;
-                let packed_value = get::<W>(packed, self.bits - above, c.width);
+                let packed_value = get(packed, self.bits - above, c.width);
                 (
                     (packed_value >> c.payload_bits) as usize,
                     packed_value & ((1u64 << c.payload_bits) - 1),
@@ -266,27 +261,10 @@ impl<const N: usize> Layout<N> {
     }
 }
 
-/// Writes the `w`-bit `value` with its lowest bit at bit `low` of the `W` words, word 0
-/// the most significant.
+/// The `w`-bit value with its lowest bit at bit `low` of `word`.
 #[inline]
-fn put<const W: usize>(words: &mut [u64; W], low: u32, w: u32, value: u64) {
-    let word = W - 1 - (low / 64) as usize;
-    let shift = low % 64;
-    words[word] |= value << shift;
-    if shift + w > 64 {
-        words[word - 1] |= value >> (64 - shift);
-    }
-}
-
-/// The `w`-bit value with its lowest bit at bit `low` of the `W` words.
-#[inline]
-fn get<const W: usize>(words: &[u64; W], low: u32, w: u32) -> u64 {
-    let word = W - 1 - (low / 64) as usize;
-    let shift = low % 64;
-    let mut value = words[word] >> shift;
-    if shift + w > 64 {
-        value |= words[word - 1] << (64 - shift);
-    }
+fn get(word: u64, low: u32, w: u32) -> u64 {
+    let value = word >> low;
     if w == 64 {
         value
     } else {
@@ -296,57 +274,49 @@ fn get<const W: usize>(words: &[u64; W], low: u32, w: u32) -> u64 {
 
 /// The radix digit of `packed` at bit `shift` (a multiple of [`DIGIT`]).
 #[inline]
-fn digit<const W: usize>(packed: &[u64; W], shift: u32) -> usize {
-    let word = W - 1 - (shift / 64) as usize;
-    ((packed[word] >> (shift % 64)) as usize) & (BUCKETS - 1)
+fn digit(packed: u64, shift: u32) -> usize {
+    (packed >> shift) as usize & (BUCKETS - 1)
 }
 
-/// The radix sort of `keys` over `layout`'s packing into `W` words, in the keys' buffer.
-fn radix<const N: usize, const W: usize>(
-    keys: &mut [[u64; N]],
-    layout: &Layout<N>,
-    dedup: bool,
-) -> usize {
+/// The radix sort of `keys` over `layout`'s packing into a word each, in the keys' buffer.
+fn radix<const N: usize>(keys: &mut [[u64; N]], layout: &Layout<N>, dedup: bool) -> usize {
     let n = keys.len();
     // Keys from `top` on lie where packed words go; they are packed aside first.
-    let top = (N - W) * n / N;
-    let aside: Vec<[u64; W]> = keys[top..].par_iter().map(|k| layout.pack(k)).collect();
+    let top = (N - 1) * n / N;
+    let aside: Vec<u64> = keys[top..].par_iter().map(|k| layout.pack(k)).collect();
     let flat = keys.as_flattened_mut();
-    let (front, back) = flat.split_at_mut((N - W) * n);
-    let (packed_low, _) = back.as_chunks_mut::<W>();
+    let (front, packed) = flat.split_at_mut((N - 1) * n);
     // Keys before `top` end before the packed region: packed in parallel.
     {
         let (source, _) = front.as_chunks::<N>();
-        packed_low[..top]
+        packed[..top]
             .par_iter_mut()
             .zip(source[..top].par_iter())
             .for_each(|(out, key)| *out = layout.pack(key));
     }
-    packed_low[top..].copy_from_slice(&aside);
+    packed[top..].copy_from_slice(&aside);
     drop(aside);
-    // The scratch: the buffer's first `W n` words, free now.
-    let (scratch, _) = front[..W * n].as_chunks_mut::<W>();
-    radix_sort::<W>(packed_low, scratch, layout.bits);
-    let packed = packed_low;
+    // The scratch: the buffer's first `n` words, free now.
+    radix_sort(packed, &mut front[..n], layout.bits);
     let len = if dedup { dedup_sorted(packed) } else { n };
     // Unpack: keys from `top` on are written over packed words, so theirs are kept aside.
-    let aside: Vec<[u64; W]> = packed[top.min(len)..len].to_vec();
+    let aside: Vec<u64> = packed[top.min(len)..len].to_vec();
     let (keys, _) = front.as_chunks_mut::<N>();
     let below = top.min(len);
     keys[..below]
         .par_iter_mut()
         .zip(packed[..below].par_iter())
-        .for_each(|(key, p)| *key = layout.unpack(p));
+        .for_each(|(key, &p)| *key = layout.unpack(p));
     let keys = flat.as_chunks_mut::<N>().0;
     keys[below..len]
         .par_iter_mut()
         .zip(aside.par_iter())
-        .for_each(|(key, p)| *key = layout.unpack(p));
+        .for_each(|(key, &p)| *key = layout.unpack(p));
     len
 }
 
 /// Removes adjacent duplicates from sorted `values`; returns the number kept.
-fn dedup_sorted<const W: usize>(values: &mut [[u64; W]]) -> usize {
+fn dedup_sorted<T: Copy + PartialEq>(values: &mut [T]) -> usize {
     let mut kept = 0;
     for i in 0..values.len() {
         if kept == 0 || values[i] != values[kept - 1] {
@@ -357,8 +327,7 @@ fn dedup_sorted<const W: usize>(values: &mut [[u64; W]]) -> usize {
     kept
 }
 
-/// Values a bucket of the first pass aims at: one bucket's in-cache sort (256 KiB of
-/// one-word values).
+/// Values a bucket of the first pass aims at: one bucket's in-cache sort (256 KiB).
 const BUCKET_TARGET: usize = 1 << 15;
 
 /// The most buckets of the first pass.
@@ -368,13 +337,13 @@ const MSD_BITS: u32 = 12;
 const SMALL: usize = 48;
 
 /// A bucket in the scratch and where it goes in the values.
-type Halves<'a, const W: usize> = (&'a mut [[u64; W]], &'a mut [[u64; W]]);
+type Halves<'a> = (&'a mut [u64], &'a mut [u64]);
 
 /// Sorts `values` by their low `bits` bits, with `scratch` (as long): a pass over the
 /// most significant digit into `scratch`, then each of its buckets, small enough for the
 /// cache, by a least-significant-digit radix sort over the rest, back into `values`.
 /// The first pass is the only one over main memory; buckets are sorted in parallel.
-fn radix_sort<const W: usize>(values: &mut [[u64; W]], scratch: &mut [[u64; W]], bits: u32) {
+fn radix_sort(values: &mut [u64], scratch: &mut [u64], bits: u32) {
     let n = values.len();
     let msd = ((n / BUCKET_TARGET)
         .max(2)
@@ -387,12 +356,12 @@ fn radix_sort<const W: usize>(values: &mut [[u64; W]], scratch: &mut [[u64; W]],
     // Fixed-size chunks (as many pieces as the thread count can use, at most 64): a
     // stable distribution gives the same result for any chunking.
     let chunk = CHUNK.max(n.div_ceil(64));
-    let top = |value: &[u64; W]| get::<W>(value, low, msd) as usize;
+    let top = |value: u64| get(value, low, msd) as usize;
     let counts: Vec<Vec<usize>> = values
         .par_chunks(chunk)
         .map(|part| {
             let mut count = vec![0usize; buckets];
-            for value in part {
+            for &value in part {
                 count[top(value)] += 1;
             }
             count
@@ -400,11 +369,11 @@ fn radix_sort<const W: usize>(values: &mut [[u64; W]], scratch: &mut [[u64; W]],
         .collect();
     // Each (bucket, chunk)'s destination in `scratch`: buckets in order, chunks in order
     // within one. Cut `scratch` into those pieces, then hand each chunk its own.
-    let mut pieces: Vec<Vec<&mut [[u64; W]]>> = (0..counts.len())
+    let mut pieces: Vec<Vec<&mut [u64]>> = (0..counts.len())
         .map(|_| Vec::with_capacity(buckets))
         .collect();
     let mut sizes = vec![0usize; buckets];
-    let mut rest: &mut [[u64; W]] = scratch;
+    let mut rest: &mut [u64] = scratch;
     for (b, size) in sizes.iter_mut().enumerate() {
         for (c, count) in counts.iter().enumerate() {
             let (piece, tail) = std::mem::take(&mut rest).split_at_mut(count[b]);
@@ -418,15 +387,15 @@ fn radix_sort<const W: usize>(values: &mut [[u64; W]], scratch: &mut [[u64; W]],
         .zip(pieces.into_par_iter())
         .for_each(|(part, mut pieces)| {
             let mut at = vec![0usize; buckets];
-            for value in part {
+            for &value in part {
                 let b = top(value);
-                pieces[b][at[b]] = *value;
+                pieces[b][at[b]] = value;
                 at[b] += 1;
             }
         });
     // Each bucket from `scratch` back into `values`, sorted on the low bits.
-    let mut pairs: Vec<Halves<'_, W>> = Vec::with_capacity(buckets);
-    let (mut from, mut to): (&mut [[u64; W]], &mut [[u64; W]]) = (scratch, values);
+    let mut pairs: Vec<Halves<'_>> = Vec::with_capacity(buckets);
+    let (mut from, mut to): (&mut [u64], &mut [u64]) = (scratch, values);
     for &size in &sizes {
         let (a, a_rest) = std::mem::take(&mut from).split_at_mut(size);
         let (b, b_rest) = std::mem::take(&mut to).split_at_mut(size);
@@ -444,7 +413,7 @@ fn radix_sort<const W: usize>(values: &mut [[u64; W]], scratch: &mut [[u64; W]],
 /// Sorts `from` on its low `bits` bits into `to` (as long; `from` is scratch afterwards):
 /// a least-significant-digit radix sort whose histograms come from one read, digits all
 /// values share skipped.
-fn bucket_sort<const W: usize>(from: &mut [[u64; W]], to: &mut [[u64; W]], bits: u32) {
+fn bucket_sort(from: &mut [u64], to: &mut [u64], bits: u32) {
     let n = from.len();
     if n <= SMALL || bits == 0 {
         to.copy_from_slice(from);
@@ -455,7 +424,7 @@ fn bucket_sort<const W: usize>(from: &mut [[u64; W]], to: &mut [[u64; W]], bits:
     }
     let passes = bits.div_ceil(DIGIT) as usize;
     let mut counts = vec![[0usize; BUCKETS]; passes];
-    for value in from.iter() {
+    for &value in from.iter() {
         for (pass, count) in counts.iter_mut().enumerate() {
             count[digit(value, pass as u32 * DIGIT)] += 1;
         }
@@ -472,14 +441,14 @@ fn bucket_sort<const W: usize>(from: &mut [[u64; W]], to: &mut [[u64; W]], bits:
             *o = sum;
             sum += c;
         }
-        let (src, dst): (&[[u64; W]], &mut [[u64; W]]) = if in_to {
+        let (src, dst): (&[u64], &mut [u64]) = if in_to {
             (&*to, &mut *from)
         } else {
             (&*from, &mut *to)
         };
-        for value in src {
+        for &value in src {
             let d = digit(value, shift);
-            dst[offset[d]] = *value;
+            dst[offset[d]] = value;
             offset[d] += 1;
         }
         in_to = !in_to;
