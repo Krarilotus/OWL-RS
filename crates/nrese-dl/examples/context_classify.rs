@@ -144,7 +144,7 @@ fn median(mut times: Vec<Duration>) -> Duration {
 }
 
 fn ms(d: Duration) -> String {
-    format!("{:.1}", d.as_secs_f64() * 1000.0)
+    format!("{:.6}", d.as_secs_f64() * 1000.0)
 }
 
 struct Args {
@@ -153,6 +153,7 @@ struct Args {
     options: Options,
     repeat: usize,
     compare: bool,
+    settings: bool,
     inputs: Vec<String>,
 }
 
@@ -163,6 +164,7 @@ fn args() -> Result<Args, String> {
         options: Options::default(),
         repeat: 1,
         compare: false,
+        settings: false,
         inputs: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
@@ -182,6 +184,7 @@ fn args() -> Result<Args, String> {
                 a.options.budget.task_memory = task_memory(number("--task-memory-mib")? as u64)?;
             }
             "--compare-el" => a.compare = true,
+            "--settings" => a.settings = true,
             "--strategy" => {
                 a.options.strategy = match it.next().as_deref() {
                     Some("cautious") => Strategy::Cautious,
@@ -215,6 +218,12 @@ fn el_view(el: &nrese_reasoner::classify::Classification, ours: &Classification)
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a = args()?;
+    // What the run is configured with, one line of stderr (the fields of `Options`, never data): a comparison
+    // of two builds refuses a pair that differs (benches/suite/suitekit/paired.py). `--settings`: it alone.
+    eprintln!("settings {:?}", format!("{:#?}", a.options));
+    if a.settings {
+        return Ok(());
+    }
     let started = Instant::now();
     let (mut table, mut triples) = (Table::default(), Vec::new());
     for path in &a.inputs {
@@ -328,12 +337,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     profile.saturate = pick(&|(_, p)| p.saturate);
     profile.assemble = pick(&|(_, p)| p.assemble);
     eprintln!(
-        "profile read={} owl={} total={} write={} {}",
+        // The profile's own line prints its phases to 0.1 ms: once more to the nanosecond, as every time here
+        // (`time_digits`); a reader takes a key's last value.
+        "profile read={} owl={} total={} write={} {} normalise={} compile={} saturate={} assemble={} time_digits=6",
         ms(read),
         ms(pick(&|(owl, _)| *owl)),
         ms(total),
         ms(write),
-        profile.line()
+        profile.line(),
+        ms(profile.normalise),
+        ms(profile.compile),
+        ms(profile.saturate),
+        ms(profile.assemble),
     );
     Ok(())
 }

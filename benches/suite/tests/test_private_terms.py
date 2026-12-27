@@ -60,6 +60,7 @@ class PrivateTerms(unittest.TestCase):
         self.overlay = self.root / "overlay"
         self.overlay.mkdir()
         (self.overlay / "hosts.toml").write_text(HOSTS, newline="\n")
+        (self.overlay / "publish-deny-added.txt").write_text("ZKNONE\n", newline="\n")
         gitconfig = self.root / "gitconfig"
         gitconfig.write_text("[user]\n\tname = t\n\temail = t@t\n[core]\n\tautocrlf = false\n", newline="\n")
         self.env = isolation.inherit("NRESE_", git={"GIT_CONFIG_NOSYSTEM": "1",
@@ -213,6 +214,195 @@ class PrivateTerms(unittest.TestCase):
                 self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
                 self.assertIn(expected, done.stdout)
                 self.assertEqual(done.stderr, "")
+
+    # Spec (26 Dec 2026: a branch passed its quick check and its review with the id of an internal record in four public
+    # files): the overlay's list of marks, which older published lines hold, refuses a change that brings more of one than
+    # it takes away, in lines and in file names: at commit what is staged, at push what the commits bring together, and any
+    # message. A mark is no private name: it is printed, with the files that add it.
+    def marked(self, *patterns):
+        """The base with an old mark in it, and the list."""
+        self.write("old.txt", "one\nsee ZK-1 here\n")
+        old = self.commit("an old mark")
+        (self.overlay / "publish-deny-added.txt").write_text("\n".join(patterns or ("QQ[0-9]", "ZK-[0-9]+")) + "\n",
+                                                                encoding="utf-8", newline="\n")
+        return old
+
+    def test_a_mark_may_stay_but_not_be_added(self):
+        old = self.marked()
+        for name, files, want in (
+                ("moved and edited around", {"old.txt": "see zk-1 there\none\n"}, None),
+                ("moved to a new file", {"old.txt": "one\n", "new.txt": "ZK-1\n"}, None),
+                ("one more of an old one", {"old.txt": "ZK-1\nsee ZK-1\n", "z.txt": "none\n"}, "ZK-1, in old.txt\n"),
+                ("another in its place", {"old.txt": "one\nsee ZK-2 here\n"}, "ZK-2, in old.txt\n"),
+                ("in two new files", {"docs/new.txt": "zk-1\n", "docs/x y.txt": "ZK-1"}, "ZK-1, in docs/new.txt, docs/x y.txt\n"),
+                ("in a file's name", {"docs/ZK-7.txt": "ordinary\n"}, "ZK-7, in docs/ZK-7.txt\n"),
+                ("by the list's other line", {"b.txt": "qq5\n"}, "QQ5, in b.txt\n"),
+                ("where a term is in the path", {"zznamezz/b.txt": "ZK-2\n"}, "ZK-2, in a file whose name is not shown\n"),
+                ("in a path git writes otherwise", {"docs/üzznamezz/b.txt": "ZK-2\n"}, "ZK-2, in a file whose name is not shown\n")):
+            with self.subTest(name):
+                self.git("reset", "-q", "--hard", old)
+                self.git("clean", "-qfd")
+                for rel, content in files.items():
+                    self.write(rel, content)
+                self.git("add", "-A")
+                done = self.check("commit")
+                self.assertEqual((done.returncode, "the change adds the mark" in done.stdout), (1, True) if want else (0, False),
+                                 f"SPEC marks\n{done.stdout}{done.stderr}")
+                self.assertIn(want or "none found", done.stdout, "SPEC marks-shown")
+        blob, here = (subprocess.run(["git", "-C", str(self.repo), *args], input=text, check=True, capture_output=True, text=True,
+                                     env=self.env).stdout.strip() for args, text in
+                      ((("hash-object", "-w", "--stdin"), "../ZK-2/x"), (("rev-parse", "HEAD"), "")))
+        for name, index, want in (("nothing changed", None, 0), ("a mode alone", ("--chmod=+x", "old.txt"), 0),
+                                  ("a link's target", ("--add", "--cacheinfo", f"120000,{blob},link"), 1),
+                                  ("a submodule's path", ("--add", "--cacheinfo", f"160000,{here},ZK-2/mod"), 1),
+                                  ("a binary file", "raw.bin", 1)):
+            with self.subTest(name):
+                self.git("reset", "-q", "--hard", old)
+                if index == "raw.bin":
+                    (self.repo / index).write_bytes(b"\x00\xff ZK-2\x00\n")
+                    index = ("--add", "raw.bin")
+                if index:
+                    self.git("update-index", *index)
+                self.assertEqual(self.check("commit").returncode, want, "SPEC marks: whatever kind of change")
+        self.git("reset", "-q", "--hard", old)
+        self.git("clean", "-qfd")
+        self.git("mv", "old.txt", "ZK-3.txt")
+        self.commit("a name with a mark")
+        self.git("mv", "ZK-3.txt", "docs-of-ZK-3.txt")
+        for setting in ("diff.noprefix", "diff.mnemonicPrefix"):
+            with self.subTest("a renamed file", setting=setting):
+                self.git("config", setting, "true")
+                self.assertEqual(self.check("commit").returncode, 0, "SPEC marks: a deleted file's name counts off")
+                self.git("config", "--unset", setting)
+        self.git("reset", "-q", "--hard", old)
+        (self.overlay / "publish-deny-added.txt").unlink()
+        self.assertEqual(self.staged("b.txt", "ZK-9\n").returncode, 0, "SPEC marks: without the list none is asked for")
+
+    def test_a_marks_list_is_read_whole_or_refused(self):
+        self.marked("\ufeff^ZK-[0-9]$")  # as an editor may save it, with a byte order mark
+        self.assertEqual(self.staged("b.txt", "one\nZK-4\ntwo\n").returncode, 1, "SPEC marks: line by line")
+        (self.overlay / "publish-deny.txt").write_text("zzlisted\n", newline="\n")
+        listed = self.overlay / "publish-deny-added.txt"
+        temp = self.root / "temp"
+        temp.mkdir()
+        for name, spoil in (("no expression", lambda: listed.write_text("ok\nzk(\n")), ("a folder", listed.mkdir),
+                            ("a bracket the next line closes", lambda: listed.write_text("ZK-[0-9\nZK-[0-9]+\n")),
+                            ("a link to nothing", lambda: os.symlink(self.root / "gone", listed))):
+            with self.subTest(name):
+                listed.rmdir() if listed.is_dir() else listed.unlink(missing_ok=True)
+                try:
+                    spoil()
+                except OSError:
+                    continue  # a Windows without the right to make links
+                done = self.check("commit", env={**self.env, "TMPDIR": str(temp), "TEMP": str(temp), "TMP": str(temp)})
+                self.assertEqual((done.returncode, "could not check" in done.stdout, list(temp.iterdir())), (2, True, []),
+                                 f"SPEC marks-list: a refusal, and no pattern file left\n{done.stdout}{done.stderr}")
+
+    # Spec (the master, 26 Dec 2026: a gate that passes unchecked looks like one that checked): the output counts the
+    # private terms and the kinds of marks it read. With none of either it says so in a line of its own, never a bare
+    # "none found"; a commit and a quick check go on, a push, which lands, is refused.
+    def test_what_was_not_checked_is_said_and_stops_a_push(self):
+        listed, hosts = self.overlay / "publish-deny-added.txt", self.overlay / "hosts.toml"
+        for name, spoil, lacks in (("no list", listed.unlink, "marks"), ("an empty list", lambda: listed.write_text("\n"), "marks"),
+                                   ("no private term", lambda: hosts.write_text("[fleet]\n"), "private names")):
+            with self.subTest(name):
+                hosts.write_text(HOSTS, newline="\n")
+                listed.write_text("ZK-[0-9]+\nQQ[0-9]\n", newline="\n")
+                self.write("b.txt", name + "\n")
+                self.commit(name)
+                for tier in (("commit",), ("quick", self.base, "HEAD"), ("push", self.base, "HEAD")):
+                    done = self.check(*tier)
+                    self.assertEqual((done.returncode, done.stdout.splitlines()[-1]), (0, "private terms: none found"), "SPEC checked")
+                    self.assertIn("; 2 kinds of marks from publish-deny-added.txt", done.stdout, "SPEC counted")
+                spoil()
+                for tier, want in ((("commit",), 0), (("quick", self.base, "HEAD"), 0), (("push", self.base, "HEAD"), 2)):
+                    done = self.check(*tier)
+                    self.assertEqual((done.returncode, done.stdout.count(f"private terms: NOT CHECKED: {lacks}")), (want, 1),
+                                     f"SPEC unchecked: {tier[0]}\n{done.stdout}{done.stderr}")
+                    self.assertNotIn("private terms: none found\n", done.stdout, "SPEC unchecked: no bare word")
+
+    def test_a_push_reads_the_marks_its_commits_bring_together(self):
+        old = self.marked()
+        line = self.branch("line", old, {"l.txt": "ZK-3\n", "ZK-3/x.txt": "x\n"})
+        self.write("b.txt", "ZK-4\n")
+        first = self.commit("work")
+        self.write("b.txt", "plain words\n")
+        self.commit("in plain words")
+        push = lambda base, *shown: self.check("push", base, "HEAD", "refs/heads/topic", *shown)
+        self.assertEqual(push(old).returncode, 0, "SPEC marks-net: taken out again")
+        self.git("branch", "unknown", line)
+        self.merge(line)
+        # A push to main leaves out what SHOWN, the remote's line, holds; the gate gives it for no other push.
+        for name, base, shown in (("to main, a base before the merge", first, (line,)), ("the line itself", line, ()),
+                                  ("no SHOWN to be had", line, ("unknown",))):
+            with self.subTest(name):
+                done = push(base, *shown)
+                self.assertEqual(done.returncode, 0, f"SPEC marks-merge: the line's own\n{done.stdout}{done.stderr}")
+        self.assertIn("adds the mark ZK-3, in ", push(first).stdout, "SPEC marks: a package's published branch is read whole")
+        for tier in ("quick", "push"):
+            done = self.check(tier, line, "HEAD", "refs/heads/fix/zk-7-again")
+            self.assertEqual((done.returncode, "the branch's name has the mark ZK-7" in done.stdout), (1, True), f"SPEC marks-branch: {tier}")
+        self.git("tag", "clean")
+        told = self.commit_message("the repair of ZK-5")
+        self.assertIn(f"commit {told[:9]}: message has the mark ZK-5\n", push(line).stdout, "SPEC marks-message")
+        self.assertEqual(push(line).returncode, 1, "SPEC marks-message")
+        self.assertEqual(push(line, told).returncode, 0, "SPEC marks: what SHOWN holds, its messages too, is published")
+        self.git("reset", "-q", "--hard", "clean")
+        self.write("c.txt", "ZK-6\n")
+        self.commit("more")
+        self.git("branch", "-f", "unknown")
+        for shown in ((), ("unknown",)):  # no commit's id, though a branch here has the name
+            self.assertIn("adds the mark ZK-6, in c.txt\n", push(line, *shown).stdout, "SPEC marks-push")
+        self.git("reset", "-q", "--hard", "clean")
+        side = self.branch("side", "clean", {"s.txt": "side\n"})
+        self.merge(side, files={"a.txt": "base\nZK-8\n"})
+        self.assertIn("adds the mark ZK-8, in a.txt\n", push(line).stdout, "SPEC marks-merge: a merge's own")
+        self.git("reset", "-q", "--hard", "clean")
+        self.merge(side, files={"ZK-8.txt": "x\n"})
+        self.assertIn("adds the mark ZK-8, in ZK-8.txt\n", push(line).stdout, "SPEC marks-merge: a merge's own file")
+
+    def test_a_push_counts_what_it_changes_once_whatever_its_merges(self):
+        # Spec (the review of 26 Dec 2026): a mark both sides of a merge take away is one mark less, so it hides no two new
+        # ones; and an old line both sides edited, joined in the merge, is no new mark.
+        old = self.marked()
+        sides = [self.branch(name, old, {"old.txt": "one\n", f"{name}.txt": "x\n"}) for name in ("x", "y")]
+        self.merge(*sides)
+        for rel in ("n1.txt", "n2.txt"):
+            self.write(rel, "ZK-1\n")
+        self.commit("two new ones")
+        self.assertIn("adds the mark ZK-1, in n1.txt, n2.txt\n", self.check("push", old, "HEAD").stdout, "SPEC marks-once")
+        self.git("reset", "-q", "--hard", old)
+        line = self.branch("line", old, {"old.txt": "one\nsee ZK-1 here, as told\n"})
+        self.write("old.txt", "one\nplease see ZK-1 here\n")
+        self.commit("work")
+        subprocess.run(["git", "-C", str(self.repo), "merge", "-q", "--no-ff", "--no-commit", line], capture_output=True, env=self.env)
+        self.write("old.txt", "one\nplease see ZK-1 here, as told\n")
+        self.commit("both edits")
+        for base, shown in ((line, ()), (old, ("refs/heads/topic", line))):
+            done = self.check("push", base, "HEAD", *shown)
+            self.assertEqual(done.returncode, 0, f"SPEC marks-once: an old mark, both edits\n{done.stdout}{done.stderr}")
+        swept = self.branch("swept", old, {"old.txt": "one\n"})
+        self.assertEqual(self.check("push", swept, "HEAD").returncode, 0, "SPEC marks-fork: a mark the line has dropped since")
+
+    def test_a_merge_at_commit_brings_only_its_own_marks(self):
+        # Git tells the hook the merged heads by its environment where it commits the merge, else by MERGE_HEAD.
+        old = self.marked()
+        line = self.branch("line", old, {"l.txt": "ZK-3\n"})
+        other = self.branch("other", old, {"o.txt": "other\n"})
+        for heads in ((line,), (other, line)):
+            for told_by in ("MERGE_HEAD", "the environment"):
+                with self.subTest(told_by, heads=len(heads)):
+                    self.git("reset", "-q", "--hard", old)
+                    self.write("c.txt", "topic\n")
+                    self.commit("topic")
+                    self.git("merge", "-q", "--no-ff", "--no-commit", *heads)
+                    env = dict(self.env)
+                    if told_by != "MERGE_HEAD":
+                        (self.repo / ".git/MERGE_HEAD").unlink()
+                        env |= {f"GITHEAD_{head}": "a name" for head in heads}
+                    done = self.check("commit", env=env)
+                    self.assertEqual(done.returncode, 0, f"SPEC marks-merge: the line's own\n{done.stdout}{done.stderr}")
+                    self.assertEqual(self.staged("c.txt", "ZK-6\n", env=env).returncode, 1, "SPEC marks-merge: the merge's own")
 
     # Spec (a patch's own shape): a removed line `-- x` before an added `++ <term>` is content, not a header.
     def test_a_line_that_looks_like_a_header_is_content(self):

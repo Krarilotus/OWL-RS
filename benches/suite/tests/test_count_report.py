@@ -27,6 +27,15 @@ SEVEN = ["commit", "request", "lookup", "lateral", "rebuild", "classify-horn", "
 DONE, FAILED, CANCELLED = {"state": "done"}, {"state": "failed"}, {"state": "cancelled"}
 
 
+class Copies(unittest.TestCase):
+    def test_the_job_is_given_both_thresholds_above_any_block(self):
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(count.main(["copies"]), 0)
+        given = dict(one.split("=") for one in out.getvalue().strip().split(":"))
+        self.assertEqual(set(given), {"glibc.cpu.x86_rep_movsb_threshold", "glibc.cpu.x86_rep_stosb_threshold"})
+        self.assertTrue(all(int(size) >= 2**30 for size in given.values()))
+
+
 class Report(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()

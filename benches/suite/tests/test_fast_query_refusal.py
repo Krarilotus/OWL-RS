@@ -38,7 +38,7 @@ REFUSALS = (
     "of some graphs)",
     "the server's query memory is in use: limit 4608 MiB (what the query held and asked for is not reported to a "
     "reader of some graphs)",
-    "stopped at the process's memory limit (3072 MiB); nothing was applied",
+    "stopped at the process's memory limit (3072 MiB)",
     # A join past its row limit, its rows counted or only past the room; sizes past counting.
     "SPARQL evaluation error: query memory budget exceeded: 3000000 rows of 4 columns asked for, room for 1048576 "
     "rows (0 MiB in use, limit 64 MiB)",
@@ -86,6 +86,12 @@ def measured_with(error: str | None, case: dict = CASE, probe: str = "true", rep
             return fast.measure(case, case["name"], 1, {}, {}, "none")
 
 
+def catalogue() -> list[dict]:
+    """The catalogue with one case declared `wrong`, which no case is."""
+    return [{**c, "outcome": "wrong", "known": "declared here"} if c["name"] == "geo4-relations" else c
+            for c in cases.load()]
+
+
 def side(record: dict) -> dict:
     return rg.evidence([{"n": 1, "report": {"records": [record]}}], record["case"])
 
@@ -110,7 +116,7 @@ class QueryRefusal(unittest.TestCase):
                                 record["notes"])
 
     def test_it_fails_the_run_the_smoke_check_and_the_gate_whatever_the_case_declares(self):
-        catalog = cases.load()
+        catalog = catalogue()
         self.assertNotIn(REFUSED, cases.OUTCOMES)  # no case can declare it
         for name in ("support-ladder-256", "support-ladder-256-capped", "geo4-relations"):
             declared = next(c for c in catalog if c["name"] == name)
@@ -123,8 +129,8 @@ class QueryRefusal(unittest.TestCase):
 
     def test_another_failure_decides_the_status_and_the_refusal_still_fails_the_run(self):
         # The refusal can't hide behind another failure that the case declares
-        # (geo4-relations declares `wrong`; support-ladder-256 a process stopped at its limit).
-        catalog = cases.load()
+        # (geo4-relations declares `wrong` here; support-ladder-256 a process stopped at its limit).
+        catalog = catalogue()
         runs = [(f"another query wrong, {outcome} declared", "wrong",
                  measured_with(REFUSALS[0], {**CASE, "name": name, "outcome": outcome}, probe="false"))
                 for name, outcome in (("support-ladder-256-capped", "ok"), ("support-ladder-256", "memory-limit"),

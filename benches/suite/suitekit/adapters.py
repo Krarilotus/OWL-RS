@@ -707,8 +707,13 @@ class Jena(Adapter):
     def lazy(self, regime):
         return regime != "none"
 
+    def jvm(self, ctx):
+        # Jena follows a path (`+`, `*`) by recursion (PathEngineSPARQL.ALP_1): with the JVM's default stack one through
+        # 300 k nodes ended in a StackOverflowError, with this one it is answered. A stack takes the memory it uses.
+        return {"JVM_ARGS": f"-Xmx{ctx.heap} -Xss1g"}
+
     def load(self, ctx, store, inputs, regime):
-        env = {"JVM_ARGS": f"-Xmx{ctx.heap}"}
+        env = self.jvm(ctx)
         if regime == "none":
             # JENA_LOADER=xloader: tdb2.xloader, Jena's loader for large data (as Sparqloscope
             # loads DBLP); else tdb2.tdbloader's parallel loader.
@@ -787,7 +792,7 @@ class Jena(Adapter):
 """, encoding="utf-8")
             command = ["fuseki-server", "--config=/work/fuseki.ttl", f"--port={port}", timeout]
         spec = Spec(ctx.name("serve"), self.image(ctx), command,
-                    {"JVM_ARGS": f"-Xmx{ctx.heap}"}, ctx.mounts(Mount(store, "/store", readonly=False)),
+                    self.jvm(ctx), ctx.mounts(Mount(store, "/store", readonly=False)),
                     port=port, memory=ctx.memory)
         base = ctx.runtime.url(spec)
         return self.start(ctx, spec, Endpoint(f"{base}/ds/query", f"{base}/ds/update"))

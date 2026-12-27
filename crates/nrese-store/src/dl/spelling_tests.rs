@@ -259,3 +259,108 @@ fn spelling_evidence_seeks_the_compared_predicate() {
         "the spelling check scanned {steps} keys outside its ranges"
     );
 }
+
+/// A store whose publications keep what a read's status asks of them, holding `<urn:s> <urn:p>`
+/// an IRI.
+fn published() -> (Arc<StoreService>, crate::MutationPipeline) {
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+    let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Ql));
+    let pipeline = crate::MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
+    super::cancellation_tests::commit(&pipeline, "INSERT DATA { <urn:s> <urn:p> <urn:o> }");
+    (store, pipeline)
+}
+
+/// Whether `snapshot` is told to hold a literal under `<urn:p>` that may have a second spelling.
+fn told(prepared: &PreparedQuery, snapshot: &Snapshot) -> bool {
+    let (query, reads) = prepared.reads();
+    spelling_reason(query, reads, Some(snapshot), false).is_some()
+}
+
+/// Spec: a status pays per read only for what depends on that read. A
+/// version's evidence is sought once for each question, and the next version's anew.
+#[cfg(debug_assertions)]
+#[test]
+fn spelling_evidence_is_sought_once_a_version() {
+    use nrese_engine::witness::{Site, get};
+    let (store, pipeline) = published();
+    let sought = |prepared: &PreparedQuery, snapshot: &Snapshot| {
+        let before = get(Site::RunProbes);
+        (told(prepared, snapshot), get(Site::RunProbes) > before)
+    };
+    let objects = query(OBJECTS, None);
+    let any = query("SELECT DISTINCT ?o WHERE { <urn:s> ?p ?o }", None);
+    let first = store.engine().snapshot();
+    for prepared in [&objects, &any] {
+        assert_eq!(sought(prepared, &first), (false, true));
+        assert_eq!(sought(prepared, &first), (false, false));
+    }
+    super::cancellation_tests::commit(&pipeline, "INSERT DATA { <urn:t> <urn:p> 7 }");
+    let second = store.engine().snapshot();
+    for prepared in [&objects, &any] {
+        assert_eq!(sought(prepared, &second), (true, true));
+        assert_eq!(sought(prepared, &second), (true, false));
+        assert_eq!(sought(prepared, &first), (false, false));
+    }
+}
+
+/// Spec (`SnapshotIdentity`: a transaction's pending state has one of its own): a pending state
+/// that adds a typed literal is told of it, and its publication isn't, whichever is asked first.
+#[test]
+fn a_pending_state_neither_keeps_nor_takes_its_publications_spelling_evidence() {
+    use nrese_rdf::{GraphName, NamedNode, Quad};
+    let iri = NamedNode::new_unchecked;
+    let seven = Literal::new_typed_literal("7", xsd::INTEGER);
+    let added = Quad::new(iri("urn:t"), iri("urn:p"), seven, GraphName::DefaultGraph);
+    let prepared = query(OBJECTS, None);
+    for published_first in [true, false] {
+        for private in [true, false] {
+            let (store, _pipeline) = published();
+            let version = store.engine().snapshot();
+            if published_first {
+                assert!(!told(&prepared, &version));
+            }
+            let pending = if private {
+                let budget = Arc::new(nrese_exec::Budget::unlimited());
+                let mut tx = store.engine().speculative(budget);
+                tx.try_insert(added.as_ref()).unwrap();
+                tx.pending_snapshot().unwrap()
+            } else {
+                let mut tx = store.engine().transaction();
+                tx.try_insert(added.as_ref()).unwrap();
+                tx.pending_snapshot()
+            };
+            for _ in 0..2 {
+                assert!(told(&prepared, &pending), "private: {private}");
+                assert!(!told(&prepared, &version), "private: {private}");
+            }
+        }
+    }
+}
+
+/// Spec: a question that couldn't be checked is asked again, and so is one past the places a
+/// version has; each other keeps its own first answer, the model and the representative told apart.
+#[test]
+fn only_an_answer_is_kept_and_only_for_its_own_question() {
+    let kept = Spelled::default();
+    let p = |n: u64| Some(TermId::from_raw(n));
+    let one = (ReadModel::Materialised, p(1), p(1));
+    assert_eq!(kept.or_ask(one, || None), None);
+    assert_eq!(kept.or_ask(one, || Some(true)), Some(true));
+    assert_eq!(kept.or_ask(one, || panic!("kept")), Some(true));
+    for other in [
+        (ReadModel::Inferred, p(1), p(1)),
+        (ReadModel::Materialised, p(1), p(2)),
+        (ReadModel::Materialised, None, None),
+    ] {
+        assert_eq!(kept.or_ask(other, || Some(false)), Some(false));
+    }
+    for n in 0..1_000 {
+        let question = (ReadModel::Asserted, p(n), p(n));
+        assert_eq!(kept.or_ask(question, || Some(n % 2 == 0)), Some(n % 2 == 0));
+    }
+    let last = (ReadModel::Asserted, p(999), p(999));
+    assert_eq!(kept.or_ask(last, || Some(true)), Some(true));
+    assert_eq!(kept.or_ask(last, || None), None);
+    assert_eq!(kept.or_ask(one, || panic!("kept")), Some(true));
+}

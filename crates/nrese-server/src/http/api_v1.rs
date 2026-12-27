@@ -1006,7 +1006,7 @@ pub async fn import(
     let progress = std::sync::Arc::new(LoadProgress::default());
     let worker = progress.clone();
     let importing = state.clone();
-    let outcome = super::effect::untracked(move || {
+    let outcome = super::effect::untracked(state.repository_id(), move || {
         Ok(
             import_worker(&importing, &request, &worker, Some(file), || {})
                 .map_err(std::sync::Arc::new),
@@ -1036,12 +1036,21 @@ pub async fn import(
                 ImportIssue::Load(error) if error.is_request_error() => {
                     ApiError::bad_request(error.to_string())
                 }
-                ImportIssue::Load(error) => match after_load(&progress, "send", None) {
-                    Some(told) => ApiError::internal(told),
-                    None if error.is_unsettled() => crate::access::unsettled(&error.to_string()),
-                    // Nothing of it is in: why, as a job says it.
-                    None => ApiError::internal(error.to_string()),
-                },
+                ImportIssue::Load(error) => {
+                    let repository = state.repository_id();
+                    match after_load(&progress, "send", None) {
+                        Some(told) => {
+                            // The answer leaves the cause out: only the log names it.
+                            tracing::error!(%repository, %error, "an import stopped after its load");
+                            ApiError::internal(told)
+                        }
+                        None if error.is_unsettled() => {
+                            crate::access::unsettled(Some(repository), &error.to_string())
+                        }
+                        // Nothing of it is in: why, as a job says it.
+                        None => ApiError::internal(error.to_string()),
+                    }
+                }
                 ImportIssue::Both(failed, reasoning) => ApiError::internal(
                     both_failed(failed, reasoning, "send") + &progress.repaired_note(),
                 ),
@@ -1259,8 +1268,9 @@ fn start_import(
                 Err(JobFailure::Failed(both_failed(&load, &reasoning, retry)))
             }
             Err(ImportIssue::Settle { quarantined, error }) => Err(JobFailure::Failed(
-                rebuild_failed(load, quarantined.as_deref(), &error, retry)
-                    .unwrap_or_else(|| error.to_string()),
+                rebuild_failed(load, quarantined.as_deref(), &error, retry).unwrap_or_else(|| {
+                    format!("the load changed no data. Reasoning failed: {error}")
+                }),
             )),
         };
         job.finish(outcome);
@@ -1627,7 +1637,8 @@ async fn admin_publication<T: IntoResponse + Clone + Send + Sync + 'static>(
 ) -> Response {
     let gate = repository.store().config().shacl_gate;
     let (answer, publication) = Publication::record();
-    let outcome = super::effect::untracked(move || work(&repository, publication)).await;
+    let id = repository.repository_id().to_owned();
+    let outcome = super::effect::untracked(&id, move || work(&repository, publication)).await;
     let effect = answer.effect();
     let headers = super::mutation::publication_headers(gate, true, effect);
     let response = match outcome {

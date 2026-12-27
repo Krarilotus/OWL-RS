@@ -1,12 +1,12 @@
 # Benchmark status
 
-Generated 2026-12-23 by `python benches/suite/suite.py status --write` from [suite/systems.toml](suite/systems.toml), [suite/workloads.toml](suite/workloads.toml) and the run records in [runs/](runs/README.md). Don't edit it by hand: change those and regenerate. How to read and extend it: [README.md](README.md).
+Generated 2026-12-26 by `python benches/suite/suite.py status --write` from [suite/systems.toml](suite/systems.toml), [suite/workloads.toml](suite/workloads.toml) and the run records in [runs/](runs/README.md). Don't edit it by hand: change those and regenerate. How to read and extend it: [README.md](README.md).
 
 ## At a glance
 
 - **Workloads:** 42 (13 partial, 15 planned, 14 ready)
-- **Systems:** 33 (28 free to publish, 5 only with the vendor's permission)
-- **Pairs** (standard tier × system that can run it; build variants apart): 619; run at least once: 0; ok on their newest run: 0; run, outcome kept locally (`ran*`): 0
+- **Systems:** 34 (29 free to publish, 5 only with the vendor's permission)
+- **Pairs** (standard tier × system that can run it; build variants apart): 624; run at least once: 0; ok on their newest run: 0; run, outcome kept locally (`ran*`): 0
 - **NRESE:** 0 of its 108 standard tiers ok on their newest run
 - **Run records:** 0, newest -
 - **Before the reset:** 0 of the 0 records, and 0 of the 0 newest outcomes: history, not the current engine's (marked †; the v1.6 baseline measures the current engine)
@@ -85,50 +85,50 @@ The order the families are measured in ([suite/schedule.toml](suite/schedule.tom
 
 Per workload and system: standard tiers with an `ok` (or `ran*`) newest outcome / standard tiers. A `!` marks a newest outcome that is `FAIL`, `T/O`, `WRONG` or `part` on some tier.
 
-| Workload | State | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | nemo | nemo-schemafirst | nemo-sparq | souffle | vlog | glog | owlrl | hermit | openllet | konclude | elk | graphdb | rdfox | allegrograph | stardog | anzograph | qdrant | milvus | pgvector | lancedb | topbraid | pyshacl | maplib | corese |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| lubm | ready | · | · | · | – | – | – | · | – | – | · | · | · | – | – | – | · | – | – | – | – | · | · | – | n/a | n/a | – | – | – | – | – | – | – | – |
-| lubm-materialised | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| owl2bench | ready | · | · | · | – | – | – | · | – | – | · | · | · | – | – | – | · | – | – | – | – | · | · | – | n/a | n/a | – | – | – | – | – | – | – | – |
-| ldbc-spb | partial | · | n/a | n/a | – | – | – | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – |
-| integration-rg-gs-gnd | partial | · | · | · | – | – | – | · | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | – | n/a | n/a | – | – | – | – | – | – | – | – |
-| real-ontologies | planned | · | · | · | – | – | – | · | – | · | · | · | · | – | – | – | · | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| consistency | planned | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
-| w3c-owl2-rl | ready | · | n/a | n/a | – | – | – | – | – | – | n/a | n/a | n/a | – | – | – | n/a | – | – | – | – | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
-| ore-2015 | partial | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | n/a | – | – | – | – | – | – | – | – | – | – | – |
-| w3c-owl2-dl | ready | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | n/a | – | – | – | – | – | – | – | – | – | – | – |
-| owl2bench-classify | planned | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | n/a | – | – | – | – | – | – | – | – | – | – | – |
-| basics-mix | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| sparqloscope | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| bsbm | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| watdiv | partial | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| sp2bench | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| gcare | planned | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| wdbench | planned | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| write-scaling | ready | · | n/a | n/a | n/a | n/a | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – |
-| w3c-sparql11 | ready | · | n/a | n/a | n/a | n/a | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | n/a | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – |
-| w3c-shacl | ready | · | n/a | n/a | – | – | – | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | n/a | n/a | – | n/a | – | – | – | – | – | n/a | n/a | n/a | n/a |
-| era-shacl | partial | · | · | · | – | – | – | · | – | · | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
-| fulltext-search | planned | · | · | · | · | – | · | · | – | · | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | – | – | – | – | – | – | – | – | – |
-| geosparql | partial | · | n/a | n/a | n/a | – | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – | – |
-| federation | planned | · | · | · | · | · | · | · | – | · | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | · | – | – | – | – | – | – | – | – |
-| starbench | partial | · | · | – | – | · | – | · | – | · | – | – | – | – | – | – | – | – | – | – | – | · | – | – | n/a | – | – | – | – | – | – | – | – | – |
-| geographica2 | planned | · | · | · | · | – | · | · | – | · | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | – | – | – | – | – | – | – | – | – |
-| fedshop | planned | · | · | · | · | · | · | · | – | · | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | · | – | – | – | – | – | – | – | – |
-| vibe | planned | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | – | – | – |
-| vector-dbbench | planned | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | – | – | – |
-| larger-than-memory | planned | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| fast | partial | · | · | · | · | · | · | · | · | · | n/a | n/a | n/a | n/a | n/a | n/a | n/a | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| clients | ready | · | n/a | n/a | n/a | n/a | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | n/a | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – |
-| claros | partial | · | n/a | n/a | – | – | – | n/a | – | – | · | n/a | n/a | · | · | · | n/a | – | – | – | – | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
-| sspe | planned | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
-| datalog-graphs | partial | · | n/a | – | – | – | – | n/a | – | – | · | n/a | n/a | · | · | · | – | – | – | – | – | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
-| commit-latency | partial | · | n/a | n/a | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | – | – | – | – | – | – | – | – | – | – |
-| support-stress | ready | · | n/a | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
-| elk-ontologies | planned | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | n/a | – | – | – | – | – | – | – | – | – | – | – |
-| pagoda-suite | planned | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
-| vector-recall | partial | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
-| ann-benchmarks | partial | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| Workload | State | nrese | nrese-fsst | nrese-oxigraph | qlever | oxigraph | virtuoso | jena | millenniumdb | rdf4j | nemo | nemo-schemafirst | nemo-sparq | souffle | vlog | glog | flowlog | owlrl | hermit | openllet | konclude | elk | graphdb | rdfox | allegrograph | stardog | anzograph | qdrant | milvus | pgvector | lancedb | topbraid | pyshacl | maplib | corese |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| lubm | ready | · | · | · | – | – | – | · | – | – | · | · | · | – | – | – | – | · | – | – | – | – | · | · | – | n/a | n/a | – | – | – | – | – | – | – | – |
+| lubm-materialised | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| owl2bench | ready | · | · | · | – | – | – | · | – | – | · | · | · | – | – | – | – | · | – | – | – | – | · | · | – | n/a | n/a | – | – | – | – | – | – | – | – |
+| ldbc-spb | partial | · | n/a | n/a | – | – | – | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – |
+| integration-rg-gs-gnd | partial | · | · | · | – | – | – | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | – | n/a | n/a | – | – | – | – | – | – | – | – |
+| real-ontologies | planned | · | · | · | – | – | – | · | – | · | · | · | · | – | – | – | – | · | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| consistency | planned | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
+| w3c-owl2-rl | ready | · | n/a | n/a | – | – | – | – | – | – | n/a | n/a | n/a | – | – | – | – | n/a | – | – | – | – | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
+| ore-2015 | partial | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | n/a | – | – | – | – | – | – | – | – | – | – | – |
+| w3c-owl2-dl | ready | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | n/a | – | – | – | – | – | – | – | – | – | – | – |
+| owl2bench-classify | planned | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | n/a | – | – | – | – | – | – | – | – | – | – | – |
+| basics-mix | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| sparqloscope | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| bsbm | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| watdiv | partial | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| sp2bench | ready | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| gcare | planned | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| wdbench | planned | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| write-scaling | ready | · | n/a | n/a | n/a | n/a | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – |
+| w3c-sparql11 | ready | · | n/a | n/a | n/a | n/a | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | – | n/a | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – |
+| w3c-shacl | ready | · | n/a | n/a | – | – | – | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | – | n/a | n/a | – | n/a | – | – | – | – | – | n/a | n/a | n/a | n/a |
+| era-shacl | partial | · | · | · | – | – | – | · | – | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
+| fulltext-search | planned | · | · | · | · | – | · | · | – | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | – | – | – | – | – | – | – | – | – |
+| geosparql | partial | · | n/a | n/a | n/a | – | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | – | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – | – |
+| federation | planned | · | · | · | · | · | · | · | – | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | · | – | – | – | – | – | – | – | – |
+| starbench | partial | · | · | – | – | · | – | · | – | · | – | – | – | – | – | – | – | – | – | – | – | – | · | – | – | n/a | – | – | – | – | – | – | – | – | – |
+| geographica2 | planned | · | · | · | · | – | · | · | – | · | – | – | – | – | – | – | – | – | – | – | – | – | · | · | n/a | n/a | – | – | – | – | – | – | – | – | – |
+| fedshop | planned | · | · | · | · | · | · | · | – | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | · | – | – | – | – | – | – | – | – |
+| vibe | planned | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | – | – | – |
+| vector-dbbench | planned | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | – | – | – |
+| larger-than-memory | planned | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| fast | partial | · | · | · | · | · | · | · | · | · | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | – | – | – | – | · | · | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| clients | ready | · | n/a | n/a | n/a | n/a | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – | – | – | – | n/a | n/a | n/a | n/a | n/a | – | – | – | – | – | – | – | – |
+| claros | partial | · | n/a | n/a | – | – | – | n/a | – | – | · | n/a | n/a | · | · | · | n/a | n/a | – | – | – | – | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
+| sspe | planned | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
+| datalog-graphs | partial | · | n/a | – | – | – | – | n/a | – | – | · | n/a | n/a | · | · | · | · | – | – | – | – | – | n/a | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
+| commit-latency | partial | · | n/a | n/a | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | – | – | – | – | – | – | – | – | – | – |
+| support-stress | ready | · | n/a | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
+| elk-ontologies | planned | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | · | · | · | – | n/a | – | – | – | – | – | – | – | – | – | – | – |
+| pagoda-suite | planned | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | – | n/a | – | – | – | – | – | – | – | – | – |
+| vector-recall | partial | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
+| ann-benchmarks | partial | · | · | · | · | · | · | · | · | · | – | – | – | – | – | – | – | – | – | – | – | – | · | n/a | n/a | n/a | · | – | – | – | – | – | – | – | – |
 
 `ok` every repetition loaded, every step and query execution ok · `part` a load, step or query execution failed or timed out in some repetition · `WRONG` an answer count differs from the expected one · `FAIL`/`T/O` the load failed or timed out · `skip` the suite skipped it (reason in the record) · `≠?` its answers differ from another system's, not yet adjudicated · `hang` a comparator gave no answer in a past run · `ran*` ran; its outcome stays local (a licensed system's, or results kept locally) · `·` can run, never run · `–` lacks a capability · `n/a` no adapter or kit for it · † before the reset of 25 Oct 2026 (engine-v2 re-based on 59e5e24c): history, not the current engine's result (every outcome of the cell)
 
@@ -459,13 +459,13 @@ No system can run it yet.
 
 partial, performance; tasks RT1; kit `benches/reasoning/datalog` (suite driver); checked by: derived facts per relation against Soufflé's published counts (FlowLog's reproduction logs); counts across the engines.
 
-| Tier | nrese | nemo | souffle | vlog | glog |
-|---|---|---|---|---|---|
-| tc-G10K | · | · | · | · | · |
-| sg-G10K | · | · | · | · | · |
-| cspa-httpd | · | · | · | · | · |
-| cspa-linux | · | · | · | · | · |
-| cspa-postgresql | · | · | · | · | · |
+| Tier | nrese | nemo | souffle | vlog | glog | flowlog |
+|---|---|---|---|---|---|---|
+| tc-G10K | · | · | · | · | · | · |
+| sg-G10K | · | · | · | · | · | · |
+| cspa-httpd | · | · | · | · | · | · |
+| cspa-linux | · | · | · | · | · | · |
+| cspa-postgresql | · | · | · | · | · | · |
 
 ### commit-latency: Commit latency under 0, 1, 8 and 64 readers, the closure complete at every commit
 
@@ -573,7 +573,7 @@ partial, performance; tasks vector; kit `benches/breadth/vectors` (outside the d
 - **fast:** nrese (q-cycles~plain, rl-hierarchy~closure, rl-clique); qlever (q-cycles~plain, rl-hierarchy~closure, rl-clique); oxigraph (q-cycles~plain, rl-hierarchy~closure, rl-clique); virtuoso (q-cycles~plain, rl-hierarchy~closure, rl-clique); jena (q-cycles~plain, rl-hierarchy~closure, rl-clique); millenniumdb (q-cycles~plain, rl-hierarchy~closure, rl-clique); rdf4j (q-cycles~plain, rl-hierarchy~closure, rl-clique); graphdb (q-cycles~plain, rl-hierarchy~closure, rl-clique); rdfox (q-cycles~plain, rl-hierarchy~closure, rl-clique); anzograph (q-cycles~plain, rl-hierarchy~closure, rl-clique)
 - **clients:** nrese (-)
 - **claros:** nrese (l, le); nemo (l, le); souffle (l, le); vlog (l, le); glog (l, le)
-- **datalog-graphs:** nrese (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); nemo (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); souffle (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); vlog (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); glog (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql)
+- **datalog-graphs:** nrese (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); nemo (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); souffle (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); vlog (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); glog (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql); flowlog (tc-G10K, sg-G10K, cspa-httpd, cspa-linux, cspa-postgresql)
 - **commit-latency:** nrese (lubm-10); graphdb (lubm-10)
 - **support-stress:** nrese (copies-8, copies-16, copies-17, copies-256, product-64, product-256, product-1024, product-4096, ladder-16, ladder-256, ladder-4096)
 - **elk-ontologies:** nrese (go, chebi, ncit, galen); hermit (go, chebi, ncit, galen); openllet (go, chebi, ncit, galen); konclude (go, chebi, ncit, galen); elk (go, chebi, ncit, galen)
@@ -670,10 +670,11 @@ Each contender's home-turf cases, whether they can run here and its newest verdi
 | souffle | **gap: none defined** | yes (kit) | - |
 | vlog | **gap: none defined** | yes (kit) | - |
 | glog | **gap: none defined** | yes (kit) | - |
+| flowlog | **gap: none defined** | yes (kit) | - |
 | owlrl | **gap: none defined** | yes (docker, apptainer) | - |
 | hermit | **gap: none defined** | yes (kit) | - |
 | openllet | dl-transitive | yes | dl-transitive: not measured |
-| konclude | dl-transitive-400, horn-classify | yes; dl-transitive-400: declared gave-up; horn-classify: no content check (not timed) | dl-transitive-400: not measured; horn-classify: not measured |
+| konclude | dl-transitive-200-consistency, dl-transitive-400-consistency, dl-transitive-200-classify, dl-transitive-400-classify, horn-classify | yes; dl-transitive-400-classify: declared timeout; horn-classify: no content check (not timed) | dl-transitive-200-consistency: not measured; dl-transitive-400-consistency: not measured; dl-transitive-200-classify: not measured; dl-transitive-400-classify: not measured; horn-classify: not measured |
 | elk | el-classify, el-classify-irregular | yes | el-classify: not measured; el-classify-irregular: not measured |
 | graphdb | **gap: none defined** | licensed: runs, its results stay local | - |
 | rdfox | **gap: none defined** | no: refused (no evaluation licence (12 Oct 2026): its published numbers only, as reported) | - |
@@ -689,7 +690,7 @@ Each contender's home-turf cases, whether they can run here and its newest verdi
 | maplib | **gap: none defined** | yes (kit) | - |
 | corese | **gap: none defined** | yes (kit) | - |
 
-Gaps, no home-turf case defined (19 of 28): millenniumdb, souffle, vlog, glog, owlrl, hermit, graphdb, rdfox, allegrograph, stardog, anzograph, qdrant, milvus, pgvector, lancedb, topbraid, pyshacl, maplib, corese.
+Gaps, no home-turf case defined (20 of 29): millenniumdb, souffle, vlog, glog, flowlog, owlrl, hermit, graphdb, rdfox, allegrograph, stardog, anzograph, qdrant, milvus, pgvector, lancedb, topbraid, pyshacl, maplib, corese.
 Home turfs of systems not in suite/systems.toml (no runner here): glog-vlog.
 
 ## Runs

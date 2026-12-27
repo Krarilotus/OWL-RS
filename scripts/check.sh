@@ -616,10 +616,11 @@ w3c_data() {
   fi
 }
 
-# A private bench host's names (the overlay NRESE_BENCH_PRIVATE names, benches/hosts.toml's header) are
-# refused where they would be published: by the commit tier for the staged change, and on the pusher's machine
-# for the commits a push publishes, before the fleet's tier, whose remembered pass knows neither the overlay
-# nor the messages (scripts/lib/private_terms.py). With no overlay there is nothing to check and nothing is read.
+# A private bench host's names (the overlay NRESE_BENCH_PRIVATE names, benches/hosts.toml's header) are refused where
+# they would be published, and so are new marks of internal records: by the commit tier for the staged change, and on
+# the submitting machine for the commits of a quick check and those a push publishes, before the fleet's tier, whose
+# remembered pass knows neither the overlay nor the messages (scripts/lib/private_terms.py). With no overlay there is
+# nothing to check and nothing is read.
 private_terms() {
   if [ -z "${NRESE_BENCH_PRIVATE:-}" ]; then
     echo "private terms: no overlay configured (NRESE_BENCH_PRIVATE), nothing to check"
@@ -928,6 +929,9 @@ if [ "$mode" = quick ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
   [ -n "$push_base" ] || { echo "no base for the branch: no origin/refactor/engine-v2 (fetch it)" >&2; exit 2; }
   git merge-base --is-ancestor refs/remotes/origin/refactor/engine-v2 "$push_commit" 2> /dev/null \
     || echo "=== quick: origin's refactor/engine-v2 isn't merged into $(git rev-parse --short "$push_commit"): not the check to file it with"
+  # What the landing would refuse to publish is told now, before a review and a job.
+  private_terms quick "$push_base" "$push_commit" \
+    "$([ "$push_commit" != "$(git rev-parse HEAD)" ] || git symbolic-ref -q HEAD)" || exit $?
   ratchet || exit $?
   # Its job runs the commit's own gate-job.sh: one from before its quick mode (its entries under the
   # cache's quick/, out of every older sweep) would run push's in its place, or have them swept.

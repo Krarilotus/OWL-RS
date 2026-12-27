@@ -98,6 +98,9 @@ REPORTS = Path(os.environ.get("NRESE_BENCH_REPORTS") or Path.home() / "nrese-ben
 CASE_TIMEOUT_S = 900
 # A tool handed the case's limit stopped itself up to 1.7 s past it (the tableau, October 2026).
 TOOL_GRACE_S = 10
+# A DL tool's process is killed after this at most, however many files it is handed: each within its
+# limit, they could take days. One file's limit is never cut. The catalogue's longest needs minutes.
+TOOL_KILL_S = 3600
 ENV = {**os.environ, "MSYS_NO_PATHCONV": "1"}
 
 
@@ -230,6 +233,10 @@ def queue_label() -> list[str]:
     return ["--label", f"nrese.queue={os.environ['QUEUE_JOB']}"] if os.environ.get("QUEUE_JOB") else []
 
 
+# Where each slot's reading is kept, a line a slot (compete.py: watch.jsonl beside its record); None: with the case's record alone.
+SLOT_LOG: Path | None = None
+
+
 @contextlib.contextmanager
 def quiet_slot(what: str):
     """Holds the machine's quiet slot (scripts/quiet-slot.sh: one timing at a time, no build of
@@ -263,12 +270,15 @@ def quiet_slot(what: str):
         holder.wait(timeout=60)
         reading.update(watch_record(kept, "case", unwatchable(slot=True)))
         kept.unlink(missing_ok=True)
+        if SLOT_LOG:
+            with open(hosts.evidence_path(SLOT_LOG), "a", encoding="utf-8") as log:
+                log.write(json.dumps({"what": what, **reading}) + "\n")
 
 
 def unwatchable(slot: bool = False) -> str | None:
     """Why what this process times can't be watched here, if it can't. The Docker runtime's own
-    containers aren't the measurement's process family, so the watcher would count them as load."""
-    return ("docker runtime" if runtime() != "native"
+    containers aren't the measurement's process family: the watcher knows them by a slot's token alone."""
+    return ("docker runtime" if runtime() != "native" and not slot
             else "GATE_QUIET=0" if not slot and os.environ.get("GATE_QUIET") == "0"
             else None if Path("/proc").is_dir() else "not Linux")
 
@@ -281,7 +291,7 @@ def watch_record(verdict: Path, scope: str, why: str | None = None) -> dict:
     except (OSError, ValueError):
         found = {}
     watch = {"verdict": found.get("verdict", "unwatched"), "watcher": found.get("watcher", 1) if found else 2,
-             "scope": scope, "samples": found.get("samples", 0), "unowned_share": found.get("unowned_share", 0.0)}
+             "scope": scope, "samples": found.get("samples", 0), "unowned_share": found.get("unowned_share", 0.0), **({"disturbers": found["disturbers"]} if found.get("disturbers") else {})}
     if watch["verdict"] == "unwatched":
         watch["why"] = why or found.get("why") or "the watcher wrote no verdict"
     return watch
@@ -398,8 +408,8 @@ def container(kind: str, cap_gb: float, command: list[str], env: dict | None = N
     if runtime() == "native":
         return process(name, cap_gb, command, env, timeout, measured)
     memory, declared = f"{cap_gb}g", ns.declared_memory()
-    if not measured and declared and ns._bytes(memory) <= ns._bytes(declared):
-        memory = declared  # an unmeasured container's cap (a generator's) is a ceiling: a job's larger one is kept
+    if not measured and declared:
+        memory = declared  # an unmeasured container (a generator's) measures nothing: it takes what the job declares
     argv = [*run_args(name, memory, cpus()), "--rm", *queue_label(),
             "-v", f"{target_mount()}:/target:ro", "-v", f"{data_volume()}:/fast",
             "-v", f"{bench_volume()}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
@@ -1083,15 +1093,37 @@ def substitute(values: list[str], data: str, scratch: str) -> list[str]:
     return [v.replace("{data}", data).replace("{scratch}", scratch) for v in values]
 
 
-def parse_tableau(stdout: str) -> list[dict]:
-    """tableau_consistency's lines: file, answer, `key=value` metrics, reason."""
+SETTINGS_LINE = re.compile(r'^settings (".*")\r?\n?', re.M)
+
+
+def settings_line(stderr: str) -> tuple[str, str | None]:
+    """`stderr` without a DL tool's `settings` line, and the settings it says it runs with (None: it says none, as
+    those of v1.5.0). Taken out so that no word of it is read as the run's own."""
+    found = SETTINGS_LINE.search(stderr)
+    return SETTINGS_LINE.sub("", stderr), json.loads(found[1]) if found else None
+
+
+def process_says(settings: str | None, digits: list) -> list[dict]:
+    """What one of a case's pooled processes says of itself (suitekit/paired.py said()): the settings it ran with, and the
+    decimals its times are printed with, an entry each where they differ. None of either: an older tool."""
+    return [{"settings": settings, "time_digits": int(d) if d else None} for d in dict.fromkeys(digits) or [None]]
+
+
+def parse_tableau(stdout: str, stderr: str = "") -> list[dict]:
+    """tableau_consistency's lines: file, answer, `key=value` metrics, reason. Its stderr says each run's times once
+    more, to the nanosecond (`times`, file, metrics); a tool that doesn't has its stdout's three decimals."""
+    finer: dict[str, list[str]] = {}
+    for line in stderr.splitlines():
+        if line.startswith("times\t") and line.count("\t") == 2:
+            finer.setdefault(line.split("\t")[1], []).append(line.split("\t")[2])
     rows = []
     for line in stdout.splitlines():
         parts = line.split("\t")
         if len(parts) < 3:
             continue
         row = {"file": parts[0], "answer": parts[1]}
-        for pair in parts[2].split():
+        times = finer.get(parts[0])
+        for pair in [*parts[2].split(), *(times.pop(0).split() if times and parts[1] != "parse-error" else [])]:
             key, _, value = pair.partition("=")
             try:
                 row[key] = float(value)
@@ -1115,12 +1147,22 @@ def profile_line(stderr: str, stdout: str, prefix: str = "profile ") -> dict:
     return {}
 
 
+class OldAnswers(RuntimeError):
+    """Generated data whose known answers, an older generator's, lack the one a case asks for."""
+
+
 def run_case(case: dict, label: str, rep: int, sweep_order: str | None = None) -> dict:
     """Runs a case once; the record: status, metric, samples, memory, checks, routes. `sweep_order` "reversed":
     its sweep entries in reverse (reversed_plan())."""
     case = measured(case)
     expect = ensure_data(case["data"])
     alt_expect = ensure_data(case["data_alt"]) if case.get("data_alt") else {}
+    for path, want in case.get("check", {}).items():
+        # The file is found by its name; without the answer asked for, a right one would read as wrong.
+        spec, known = (case["data_alt"], alt_expect) if path.startswith("alt.") else (case["data"], expect)
+        if isinstance(want, str) and want.startswith("expect.") and want.removeprefix("expect.") not in known:
+            raise OldAnswers(f"missing input: {data_file(spec)}.expect.json, an older generator's, doesn't hold "
+                             f"{want.removeprefix('expect.')}; without that file the data is made again")
     for extra in case.get("extra", []):
         ensure_data(extra)
     data = data_file(case["data"])
@@ -1267,6 +1309,19 @@ def shacl_report_reading(path: Path) -> tuple[dict[str, int] | None, str]:
     return counts, "" if counts is not None else "its SHACL report isn't N-Triples as written"
 
 
+def perf_lab_settings(name: str, case: dict, command: list[str], timeout_s: int | None) -> str | None:
+    """The settings a perf-lab process prints for a case's arguments (its report's `settings`), before it reads any
+    data; None from one that prints none (an older perf lab refuses the argument)."""
+    path = SCRATCH / f"{case['name']}.json"
+    path.unlink(missing_ok=True)
+    container(name, case["cap_gb"], command, case.get("env"), timeout=timeout_s)
+    if not path.is_file():
+        return None
+    result = json.loads(path.read_text(encoding="utf-8"))
+    path.unlink()
+    return result.get("settings")
+
+
 def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, data: str,
             sweep_order: str | None = None) -> dict:
     """run_case's measurement, its data ready: the record."""
@@ -1280,6 +1335,15 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
     timeout_s = case.get("timeout_s", CASE_TIMEOUT_S) or None
     result: dict = {}
     observations = []
+    if OPTIONS.get("settings") and tool != "perf_lab":
+        # Without its files: a tool that doesn't know --settings takes it for one, and would time the others.
+        asked = {"tableau": ["tableau_consistency", "--timeout", str(case.get("timeout_s", 300)), "--memory-mib",
+                             str(int(case["cap_gb"] * 1024))], "classify-horn": ["context_classify"]}.get(tool)
+        if asked is None:
+            return {**record, "settings": [None]}
+        _, _, err, _ = container(name, case["cap_gb"], [f"/target/release/examples/{asked[0]}", *asked[1:], "--settings"],
+                                 timeout=timeout_s)
+        return {**record, "settings": [settings_line(err)[1]]}
     if tool == "perf_lab":
         base = ["/target/release/examples/perf_lab", "--label", label,
                 *(["--routes"] if OPTIONS["routes"] else []), "--json", out_json]
@@ -1326,6 +1390,9 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
             # its user's, not the host's to remove. Where it can't, the perf lab doesn't run and the case fails.
             # Quoted, as every path of the command: natively it is the checkout's, which can hold a space.
             clear = f"rm -rf '/out/results/{case['name']}' && "
+        if OPTIONS.get("settings"):  # `settings`: each sweep entry's process prints its own and stops
+            return {**record, "settings": [perf_lab_settings(name, case, [*command, *entry, "--settings"], timeout_s)
+                                           for entry in case.get("sweep", [[]])]}
         samples_runs = []
         code = 0
         err = ""
@@ -1435,14 +1502,19 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         command = ["/target/release/examples/tableau_consistency", "--timeout", timeout,
                    "--memory-mib", envelope, *files]
         # The tool stops itself at its limit and says so (`gave-up`); its clock starts after
-        # reading and normalising, each file's anew. The harness's kill is the backstop,
-        # TOOL_GRACE_S after that limit: a tool that ignores it still ends as `timeout`.
-        backstop = timeout_s and max(timeout_s, int(timeout) + TOOL_GRACE_S)
+        # reading and normalising, each file's anew. The harness's kill is the backstop, that limit
+        # and TOOL_GRACE_S for every file, TOOL_KILL_S at most: a tool that ignores it still ends
+        # as `timeout`.
+        one = int(timeout) + TOOL_GRACE_S
+        backstop = timeout_s and max(timeout_s, one, min(one * len(files), TOOL_KILL_S))
         # Fresh processes (`processes`), their rows pooled; a failing one ends the case.
-        rows, wall = [], 0.0
+        rows, says, wall = [], [], 0.0
         for _ in range(int(case.get("processes", 1))):
             code, out, err, w = container(name, case["cap_gb"], command, timeout=backstop)
-            rows += parse_tableau(out)
+            err, said = settings_line(err)
+            ran = parse_tableau(out, err)
+            rows += ran
+            says += process_says(said, [r.get("time_digits") for r in ran if r["answer"] != "parse-error"])
             wall += w
             if code != 0:
                 break
@@ -1468,6 +1540,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         stopped = [r for rs, _ in files for r in rs if r["answer"] in stops]
         timed = [r for rs, p in files for r in rs if r["answer"] not in stops and right(r, p)]
         result = dict(next((r for r in main if r in timed), main[0])) if main else {}
+        result["processes"] = says
         result["samples_ms"] = [r.get("whole_ms", 0.0) for r in timed]
         # The pipeline's phases, one series each (reading, normalising, then the tableau's), and
         # each file's whole run, `wall`: the tool's clock from reading the file to its answer, every
@@ -1495,21 +1568,26 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         command = ["bash", "-c", f"s=$EPOCHREALTIME; /target/release/examples/{binary} --out {out_tsv} --repeat {repeat}"
                                  f" {data}; c=$?; echo \"fast-process-wall $s $EPOCHREALTIME\" >&2; [ $c = 0 ] || exit $c;"
                                  f" sha256sum {out_tsv} | cut -c1-16 && wc -l < {out_tsv}"]
-        # Fresh processes (`processes`): each one's profile, pooled below; the last one's answer.
-        profiles, wall = [], 0.0
+        # Fresh processes (`processes`): each one's profile, pooled below, and its answer; the last one's is the result's.
+        profiles, says, answers, wall = [], [], [], 0.0
         for _ in range(int(case.get("processes", 1))):
             code, out, err, w = container(name, case["cap_gb"], command, timeout=timeout_s)
             err, process_wall = process_wall_ms(err)
+            err, said = settings_line(err)
             profiles.append({**profile_line(err, out), **({"wall": process_wall} if process_wall else {})})
+            says += process_says(said, [profiles[-1].get("time_digits")])
+            lines = out.split()
+            if code == 0 and len(lines) >= 2:
+                answers.append((lines[-2], int(lines[-1])))
             wall += w
             if code == 0 and not process_wall:
                 code, err = 1, f"{err}\nno wall time of the classifier process (fast-process-wall)"
             if code != 0:
                 break
-        result = profiles[-1]
-        lines = out.split()
-        if code == 0 and len(lines) >= 2:
-            result["hash"], result["subsumptions"] = lines[-2], int(lines[-1])
+        result = {**profiles[-1], "processes": says}
+        if code == 0 and answers:
+            result["hash"], result["subsumptions"] = answers[-1]
+            result["taxonomies"] = sorted({f"{n} subsumptions, hash {h}" for h, n in answers})
         # The context core's profile has `total`; the EL classifier's, its phases.
         phases = ("read", "normalise", "prepare", "saturate", "assemble", "write")
         total = result.get("total")
@@ -1534,38 +1612,44 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 record["status"] = "failed"
                 record["notes"].append(f"missing input: reference taxonomy {case['reference']} "
                                        "(fast.py compete writes it; benches/hosts.toml inputs.fast)")
-    elif tool == "endpoint-classify":
+    elif tool in ENDPOINT_TOOLS:
         # Fresh servers (`processes`), each in the case's scope and each its own observation: its
-        # request (curl's time_total; the server's start and the load outside it), its answer judged
-        # against the reference, its scope's peak (the load included). One wrong answer makes the
-        # case wrong; a process without an answer ends it, its checks unchecked.
-        times, wall, judged = [], 0.0, []
+        # request (curl's time_total; the server's start and, for a classification, the load outside
+        # it), its answer as the case checks it, its scope's peak (the load included). One wrong
+        # answer makes the case wrong; a process without an answer ends it, its checks unchecked.
+        times, loads, wall, judged, asked = [], [], 0.0, [], ENDPOINT_TOOLS[tool]
         for i in range(int(case.get("processes", 1))):
-            command = ["bash", "-c", endpoint_script(data, free_port(), f"/out/{name}")]
+            command = ["bash", "-c", endpoint_script(data, free_port(), f"/out/{name}", tool)]
             code, out, err, w = container(name, case["cap_gb"], command, timeout=timeout_s)
             wall += w
             found = ENDPOINT_REQUEST.findall(err)
+            loads += [float(seconds) * 1000 for seconds in ENDPOINT_LOAD.findall(err)]
             one: dict = {}
             if code == 0 and not found:
-                code, err = 1, f"{err}\nno classification request (fast-endpoint-request)"
+                code, err = 1, f"{err}\nno {asked} request (fast-endpoint-request)"
             if code != 0 and (code in (124, 137) or not found):  # the case's limit, or never asked
                 record["status"] = classify_failure(code, err, {})
                 record["notes"].append(err.strip()[-300:])
             elif code != 0:  # the request itself failed (curl's exit): no answer
                 record["status"] = NOT_ANSWERED
                 record["notes"].append(f"not answered: the request failed (curl exit {code}, HTTP {found[-1][0]})")
-            elif (answer := endpoint_answer(int(found[-1][0]), SCRATCH / f"{name}.json"))[0] is None:
+            elif (answer := (endpoint_word if tool == "endpoint-consistency" else endpoint_answer)(
+                    int(found[-1][0]), SCRATCH / f"{name}.json"))[0] is None:
                 record["status"] = NOT_ANSWERED
                 record["notes"].append(answer[1])
-            elif not seed_from_inputs(case["reference"]):
+            elif case.get("reference") and not seed_from_inputs(case["reference"]):
                 record["status"] = "failed"
                 record["notes"].append(f"missing input: reference taxonomy {case['reference']}")
             else:
                 times.append(float(found[-1][1]) * 1000)
-                (SCRATCH / f"{name}.tsv").write_text("".join(f"{a}\t{b}\n" for a, b in closed(answer[0])),
-                                                     encoding="utf-8")
-                one = {"phase_samples": {"request": [times[-1]]}, "taxonomy_equal": same_taxonomy(case)}
-                judged.append(one["taxonomy_equal"])
+                if tool == "endpoint-consistency":
+                    one = {"answer": answer[0]}
+                else:
+                    pairs = closed(answer[0])
+                    (SCRATCH / f"{name}.tsv").write_text("".join(f"{a}\t{b}\n" for a, b in pairs), encoding="utf-8")
+                    one = {"subsumptions": len(pairs), **({"taxonomy_equal": same_taxonomy(case)} if case.get("reference") else {})}
+                judged.append(one)
+                one = {**one, "phase_samples": {"request": [times[-1]]}}
             observations.append({**invocation_observation(case, one, err, {"sweep": 0, "repeat": i, "cache": "warm"}),
                                  "exit": code, "checks": [check(p, want, one, expect, alt_expect)
                                                           for p, want in case.get("check", {}).items()] if one else []})
@@ -1573,9 +1657,11 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 break
         result = {"samples_ms": times, "phase_samples": {"request": times},
                   "whole_ms": statistics.median(times) if times else None,
-                  **({"taxonomy_equal": next((j for j in judged if j != "true"), "true")} if judged else {})}
+                  "load_ms": statistics.median(loads) if loads else None,
+                  **next((one for one in judged if any(check(p, want, one, expect, alt_expect)["ok"] is False
+                                                       for p, want in case.get("check", {}).items())), judged[-1] if judged else {})}
         record["wall_s"] = round(wall, 2)
-    if tool not in ("perf_lab", "endpoint-classify"):
+    if tool != "perf_lab" and tool not in ENDPOINT_TOOLS:
         observations.append({**invocation_observation(case, result, err, invocation_plan(case)[0]), "exit": code})
     record.update(invocation_observation(case, result, err, {}))
     record.pop("identity")
@@ -1586,7 +1672,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
             record["cache_peaks"].setdefault(observation["identity"]["cache"], []).append(observation["peak_mib"])
     record["checks"] = [check(path, want, result, expect, alt_expect) for path, want in case.get("check", {}).items()]
     record["checks"] = refusals_unjudged(record["checks"], observations[-1].get("refused", {}) if observations else {})
-    if record["status"] == NOT_ANSWERED or (tool == "endpoint-classify" and "taxonomy_equal" not in result):
+    if record["status"] == NOT_ANSWERED or (tool in ENDPOINT_TOOLS and not result["samples_ms"]):
         # No answer to judge: its checks are neither right nor wrong (an observation's judged ones stay).
         record["checks"] = [{**c, "ok": None, "note": "not answered"} for c in record["checks"]]
     record["routes"] = [route(path, want, result) for path, want in case.get("route", {}).items()]
@@ -1659,6 +1745,11 @@ def invocation_observation(case: dict, result: dict, stderr: str, identity: dict
             **({"peak_live_requested_bytes": result["peak_live_requested_bytes"]}
                if isinstance(result.get("peak_live_requested_bytes"), int) else {}),
             **({"peak_kind": result["peak_kind"]} if result.get("peak_kind") else {}),
+            # What the tool says of itself (suitekit/paired.py): the settings it ran with, and how many decimals of a
+            # millisecond its times are printed with. A tool that says neither is an older one.
+            **({"settings": result["settings"]} if result.get("settings") else {}),
+            **({"time_digits": int(result["time_digits"])} if result.get("time_digits") else {}),
+            **{k: result[k] for k in ("processes", "taxonomies") if result.get(k)},
             **({"stall_ms": stalls} if (stalls := scope_stalls_ms(stderr)) else {})}
 
 
@@ -1684,11 +1775,10 @@ def timed_metric(case: dict) -> str:
 # "Loaded and ready" (D16-606, decided on 14 Nov 2026): a load case's load plus
 # the planner statistics the load command builds before it returns (perf_lab's `statistics_ms`,
 # timed apart from `load_s`, which stays as it is), where the side reports such a build; a side
-# without one (main's has no such step) is ready when loaded. Compared against main only: base's
-# perf_lab never builds them while base's server does (0dcc8e70f), so its `ready` through perf_lab
-# would leave out a step its product runs (release_gate.py family_of, compare_case).
+# without one (main's has no such step) is ready when loaded. Compared against every build but the one entries
+# call `base` (cases.py ENTRY_BUILDS): its perf_lab never builds them while its server does (0dcc8e70f), so its
+# `ready` through perf_lab would leave out a step its product runs (release_gate.py family_of, compare_case).
 READY = "ready"
-READY_SIDES = ("main",)
 
 
 def ready_timed(case: dict) -> bool:
@@ -1712,9 +1802,10 @@ def ready_series(case: dict, result: dict) -> dict[str, list[float]]:
     return out
 
 
-def ready_not_compared(dimension: str, side: str) -> str | None:
-    """Why a `ready` dimension isn't compared against `side`; None for any other, or a side it is."""
-    if dimension.split(" ")[0] != f"time/{READY}" or side in READY_SIDES:
+def ready_not_compared(dimension: str, side: str, names: frozenset[str]) -> str | None:
+    """Why a `ready` dimension isn't compared against `side` (NAMES: cases.entry_names()); None for any other, or a
+    side it is."""
+    if dimension.split(" ")[0] != f"time/{READY}" or "base" not in names:
         return None
     return (f"not comparable against {side}: its perf lab leaves out the statistics build its server runs at load "
             "(load_s, the case's other series, compares the load proper)")
@@ -1776,7 +1867,11 @@ def same_taxonomy(case: dict) -> str | None:
 ENDPOINT_ENV = {"NRESE_STORE_MODE": "in-memory", "NRESE_REASONING_MODE": "disabled",
                 "NRESE_QUERY_TIMEOUT_MS": "300000", "NRESE_GRAPH_WRITE_TIMEOUT_MS": "300000",
                 "NRESE_MAX_RDF_UPLOAD_BYTES": str(1 << 30)}
+# What each tool asks such a server. `endpoint-consistency` serves under OWL 2 DL: the server decides the
+# ontology's consistency in the load, one write, which is the request timed; then it is asked for its word.
+ENDPOINT_TOOLS = {"endpoint-classify": "classification", "endpoint-consistency": "consistency"}
 ENDPOINT_REQUEST = re.compile(r"^fast-endpoint-request (\d{3}) (\S+)$", re.M)
+ENDPOINT_LOAD = re.compile(r"^fast-endpoint-load \d{3} (\S+)$", re.M)
 # An answer the server didn't give: not 200, or marked refused, undecided or incomplete. No answer
 # to judge, so never a wrong one and never a pass (as QUERY_MEMORY_LIMIT); no case declares it.
 NOT_ANSWERED = "not-answered"
@@ -1788,21 +1883,32 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def endpoint_script(data: str, port: int, out: str) -> str:
-    """The shell that serves `data` on `port` and asks once for its classification: the request's
-    status and seconds on stderr (ENDPOINT_REQUEST), its answer in `out`.json."""
-    base = f"http://127.0.0.1:{port}"
-    env = " ".join(f"{k}={v}" for k, v in {**ENDPOINT_ENV, "NRESE_BIND_ADDR": f"127.0.0.1:{port}"}.items())
+def endpoint_script(data: str, port: int, out: str, tool: str = "endpoint-classify") -> str:
+    """The shell that serves `data` on `port` and asks the tool's question once: the load's and the timed
+    request's status and seconds on stderr (ENDPOINT_LOAD, ENDPOINT_REQUEST), its answer in `out`.json."""
+    base, word = f"http://127.0.0.1:{port}", tool == "endpoint-consistency"
+    said = "-w 'fast-endpoint-request %{http_code} %{time_total}\\n'"
+    env = " ".join(f"{k}={v}" for k, v in {**ENDPOINT_ENV, **({"NRESE_REASONING_MODE": "owl2-dl"} if word else {}), "NRESE_BIND_ADDR": f"127.0.0.1:{port}"}.items())
     return (f"for v in $(compgen -e | grep '^NRESE_' | grep -vx NRESE_LAYOUT_PAD); do unset $v; done; "
             f"env {env} /target/release/nrese-server > {out}-server.log 2>&1 & pid=$!; "
             "trap 'kill $pid 2>/dev/null; wait $pid' EXIT; "
             f"for i in $(seq 600); do curl -sf -o /dev/null --max-time 5 {base}/readyz && break; kill -0 $pid "
             "2>/dev/null || { echo 'endpoint: the server ended before it was ready' >&2; exit 3; }; sleep 0.1; done; "
             f"c=$(curl -sS -o {out}-load.txt --max-time 300 -X PUT -H 'Content-Type: application/n-triples' "
-            f"--data-binary @{data} '{base}/dataset/data?default' -w '%{{http_code}}'); "
-            "case $c in 2??) ;; *) echo \"endpoint: the load answered $c\" >&2; exit 4;; esac; "
-            f"curl -sS -o {out}.json --max-time 310 -w 'fast-endpoint-request %{{http_code}} %{{time_total}}\\n' "
-            f"'{base}/dataset/classification' >&2")
+            f"--data-binary @{data} '{base}/dataset/data?default' -w '%{{http_code}} %{{time_total}}'); "
+            "case ${c%% *} in 2??) ;; *) echo \"endpoint: the load answered $c\" >&2; exit 4;; esac; echo \"fast-endpoint-load $c\" >&2; "
+            + (f"echo \"fast-endpoint-request $c\" >&2; curl -sSf -o {out}.json --max-time 30 {base}/dataset/info" if word else
+               f"curl -sS -o {out}.json --max-time 310 {said} '{base}/dataset/classification' >&2"))
+
+
+def endpoint_word(http: int, path: Path) -> tuple[str | None, str]:
+    """The server's word on its data's consistency (`/dataset/info`), or None and why it has none."""
+    try:
+        word = json.loads(path.read_text(encoding="utf-8"))["consistency"]
+        path.unlink()
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return None, f"not answered: no word can be read ({error!r}, the load HTTP {http})"
+    return (word, "") if word in ("consistent", "inconsistent") else (None, f"not answered: {word}")
 
 
 def endpoint_answer(http: int, path: Path) -> tuple[list | None, str]:
@@ -1845,7 +1951,7 @@ def closed(pairs: list) -> list:
             b = todo.pop()
             if b not in seen:
                 seen.add(b)
-                todo.extend(above.get(b, ()))
+                todo.extend(above.get(b, set()) - seen)
         out += [(a, b) for b in seen if b != a]
     return out
 
@@ -1891,10 +1997,10 @@ def classify_failure(code: int, err: str, result: dict) -> str:
 
 
 def slim(result: dict) -> dict:
-    """The result without per-sample arrays (they are kept in `samples`)."""
+    """The result without per-sample arrays (they are kept in `samples`) and the settings (kept with each process)."""
     out = {}
     for key, value in result.items():
-        if key in ("_repeats", "phase_samples"):
+        if key in ("_repeats", "phase_samples", "processes", "settings", "taxonomies"):
             continue
         if key == "queries":
             out["queries"] = {q["name"]: {k: v for k, v in q.items() if k not in ("samples_ms", "name")}
@@ -2111,7 +2217,7 @@ def ms_scale(metric: str) -> float:
     """The factor from a metric's declared unit to the milliseconds every timed series and metric value
     is in: a field in seconds (its last name ends in `_s`: load_s, open_s, commits.whole_s) times 1000,
     anything else as it is (`commits.whole_s` reached the
-    series in seconds, under the comparison's 2 ms floor)."""
+    series in seconds, under the comparison's 2 ms floor). What such a field moves in: cases.seconds_step_ms()."""
     return 1000.0 if metric.rsplit(".", 1)[-1].endswith("_s") else 1.0
 
 
@@ -2770,6 +2876,37 @@ def use_side(side: dict) -> None:
     OPTIONS.update(routes=side["routes"], empty_queries=side["empty_queries"], timing=side["timing"])
 
 
+def clock_grid_ns(readings: int = 10_000) -> int:
+    """What this host's clock moves in: the greatest common divisor of the differences between readings of the clock
+    the tools time with (CLOCK_MONOTONIC, Rust's Instant on Linux). Its unit alone, nanoseconds, doesn't say."""
+    seen = [time.monotonic_ns() for _ in range(readings)]
+    return math.gcd(*(b - a for a, b in zip(seen, seen[1:])))
+
+
+def settings(args) -> int:
+    """`settings`: what each side's tools say they run with, per case and sweep entry, into --out: a paired look's
+    check before its first block (release-gate.sh paired-ready). Nothing is timed and no data read."""
+    if runtime() != "native":
+        sys.exit("settings is the native runtime's (a release gate's host)")
+    import release_gate
+    if release_gate.paired.block_state(args.out.parent, 1):
+        sys.exit(f"settings: the timing in {args.out.parent} has begun: the settings read before it stay")
+    if "attempt" in (side["name"] for side in map(parse_side, args.side)):
+        sys.exit("--side attempt: --out names the attempt so; another name")
+    cases = select(load_cases(), args)
+    OPTIONS.update(prepared=True, settings=True, cpus=pinned_cpus())
+    attempt, _ = release_gate.newest_attempt(args.out.parent, "timed")
+    out: dict = {"attempt": attempt and attempt["attempt"]}  # whose they are: another attempt's say nothing of this one
+    for side in map(parse_side, args.side):
+        use_side(side)
+        for case in cases:
+            expect = ensure_data(case["data"])
+            found = measure(case, "settings", 1, expect, {}, data_file(case["data"]))
+            out.setdefault(side["name"], {})[case["name"]] = found["settings"]
+    hosts.evidence_path(args.out, True, ROOT).write_text(json.dumps(out, indent=1), encoding="utf-8")
+    return 0
+
+
 @hosts.run_snapshot
 def block(args) -> int:
     """`block`: one block of a release gate: every case run on every side as a palindrome
@@ -2801,16 +2938,17 @@ def block(args) -> int:
         cases = list(cases)
         random.Random(drawn(seed, "cases", args.block)).shuffle(cases)
     with block_copies(sides, args.fresh_copies, args.block) as timed:
-        return timed_block(args, timed, catalog, cases, prepared, order, place, seed, absent_sides(catalog))
+        return timed_block(args, timed, catalog, cases, prepared, order, place, seed, absent_sides(catalog, sides))
 
 
-def absent_sides(catalog: list[dict]) -> dict[tuple[str, str], str]:
+def absent_sides(catalog: list[dict], sides: list[dict]) -> dict[tuple[str, str], str]:
     """Each (case, baseline) the block doesn't run, and why (release_gate.declared_absent): the
     catalogue's product gaps and the owner's absences in this tree's policy file."""
     import release_gate
     path = ROOT / release_gate.POLICY_FILE
     policy = release_gate.load_policy(path.read_text(encoding="utf-8")) if path.is_file() else release_gate.NO_POLICY
-    return release_gate.declared_absent(catalog, policy)
+    return release_gate.declared_absent(catalog, policy, {s["name"]: s["revision"] for s in sides if s["name"] != "cand"},
+                                        release_gate.stated_releases())
 
 
 @hosts.run_snapshot
@@ -2819,8 +2957,9 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                 absent: dict[tuple[str, str], str] | None = None) -> int:
     """The block's runs; a side ABSENT for a case isn't run: its record says so, in its place. A host
     not in its declared state (undeclared_host()) runs none: exit 75, no pass written."""
-    from release_gate import round_inputs
+    from release_gate import round_inputs, stated_releases
 
+    releases = stated_releases()  # never the candidate's: it is held to the case's own `check` alone
     state = host_state()
     if why := undeclared_host(state):
         print(f"block {args.block}: refused, the host is not in its declared state: {why}", file=sys.stderr)
@@ -2838,7 +2977,7 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
               "machine": machine, "timing_inputs": timing_inputs, "runtime": runtime(), "reps": 1, "block": args.block,
               "layout": args.layout, "planned_cases": [c["name"] for c in cases], "seed": seed,
               "orientation": [name for name, run in order if run == 1],
-              "case_manifest": case_manifest(catalog), "host_state": state,
+              "case_manifest": case_manifest(catalog), "host_state": state, "clock_grid_ns": clock_grid_ns(),
               "prepared": {"manifest_sha256": prepared["sha256"], "files": len(prepared["files"])}}
     reports = {}
     for name, run in order:
@@ -2862,7 +3001,10 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                               "verdict": {"verdict": "absent", "whose": "-"}}
                 else:
                     try:
-                        record = run_case(case, f"gate-{args.block}-{name}", 1)
+                        held = cases_registry.held_to(case, releases.get(name))
+                        record = run_case(held, f"gate-{args.block}-{name}", 1)
+                        if held is not case:
+                            record["held_to"] = releases[name]
                     except Exception as error:  # a case that breaks mustn't stop the block
                         record = {"case": case["name"], "rep": 1, "status": "failed", "notes": [str(error)[:300]],
                                   "checks": [], "routes": [], "samples": {}, "metric": None,
@@ -2889,7 +3031,8 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                 else:
                     use_side(by_name[name])
                     try:
-                        record = run_case(case, f"gate-{args.block}-{name}-reversed", 1, sweep_order="reversed")
+                        record = run_case(cases_registry.held_to(case, releases.get(name)),
+                                          f"gate-{args.block}-{name}-reversed", 1, sweep_order="reversed")
                     except Exception as error:  # beside the rows: it mustn't stop the block
                         record = {"case": case["name"], "status": "failed", "notes": [str(error)[:300]]}
                 record.update(order="reversed", started_ns=start_ns, finished_ns=time.time_ns(), side=name)
@@ -2932,12 +3075,17 @@ def write_compact(full: Path, target: Path) -> Path:
     private = hosts.private_run(report.get("machine") or {})
     home = Path.home()
     where = f"~/{full.relative_to(home).as_posix()}" if full.is_relative_to(home) else full.as_posix()
-    keep = {k: v for k, v in report.items() if k != "records"}
+    keep = unnamed({k: v for k, v in report.items() if k != "records"})
     keep["full_report"] = {"path": where, "host": (report.get("machine") or {}).get("host"), "bytes": len(data),
                            "sha256": hashlib.sha256(data).hexdigest()}
     keep["records"] = [compact_record(r) for r in report["records"]]
     hosts.evidence_path(target, private, ROOT).write_text(json.dumps(keep, indent=1), encoding="utf-8")
     return hosts.evidence_path(target, private, ROOT)
+
+
+def unnamed(kept: dict) -> dict:
+    """`kept` without the names its watch gives of what else ran: other people's work, never the repository's."""
+    return {**kept, "watch": {k: v for k, v in kept["watch"].items() if k != "disturbers"}} if kept.get("watch") else kept
 
 
 def compact_record(r: dict) -> dict:
@@ -2947,7 +3095,7 @@ def compact_record(r: dict) -> dict:
         if len(json.dumps(got)) > 160:
             got = f"<{type(got).__name__} of {len(got) if hasattr(got, '__len__') else '?'}>"
         return {**c, "got": got}
-    out = {k: v for k, v in r.items() if k not in ("result", "samples", "checks", "routes")}
+    out = unnamed({k: v for k, v in r.items() if k not in ("result", "samples", "checks", "routes")})
     out["checks"] = [short(c) for c in r.get("checks", [])]
     out["routes"] = [short(c) for c in r.get("routes", [])]
     out["samples"] = {k: thin(sorted(v for v in vs if v is not None), KEPT_POINTS)
@@ -3102,6 +3250,11 @@ def main() -> int:
     s.add_argument("--fresh-copies", type=Path, metavar="DIR",
                    help="time every side from a copy of its binaries made for this block under DIR")
     s.add_argument("--out", type=Path, required=True, help="the directory the side-runs' reports go to")
+    s = sub.add_parser("settings", help="the settings each side's tools run a case with, printed before any data is read")
+    s.add_argument("--cases")
+    s.add_argument("--areas")
+    s.add_argument("--side", action="append", required=True, metavar="NAME:BINDIR:REVISION[:FLAGS]")
+    s.add_argument("--out", type=Path, required=True)
     h = sub.add_parser("host-check", help="the host's state against its declaration, for a timed job's record; "
                                             "exit 75 when the host isn't in its declared state")
     h.add_argument("--out", type=Path, help="the file the state goes to (else printed)")
@@ -3126,7 +3279,7 @@ def main() -> int:
         from compete import compete
         return compete(args)
     return {"list": list_cases, "build": build, "run": run, "compare": compare, "clean": clean,
-            "table": table, "prepare": prepare, "block": block, "host-check": host_check}[args.command](args)
+            "table": table, "prepare": prepare, "block": block, "settings": settings, "host-check": host_check}[args.command](args)
 
 
 if __name__ == "__main__":

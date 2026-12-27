@@ -13,7 +13,7 @@ use nrese_store::{
     StoreService,
 };
 
-use crate::CountingSink;
+use crate::{CountingSink, TIME_DIGITS};
 
 /// `p50`, `p99` and `max` of `times`, in ms (sorted here).
 pub fn percentiles(times: &mut [Duration]) -> (f64, f64, f64) {
@@ -446,10 +446,10 @@ pub fn commits(
         .map(|(name, count)| format!("\"{name}\": {count}"))
         .collect();
     let commits = format!(
-        "{{\"commits\": {}, \"whole_s\": {:.3}, \"p50_ms\": {p50:.4}, \"p95_ms\": {p95:.4}, \"p99_ms\": {p99:.4}, \"max_ms\": {max:.3}, \
+        "{{\"commits\": {}, \"whole_s\": {:.3}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"p95_ms\": {p95:.TIME_DIGITS$}, \"p99_ms\": {p99:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \
          \"inferred_inserted\": {inserted}, \"inferred_deleted\": {deleted}, \"max_rounds\": {rounds}, \
-         \"incremental\": {incremental}, \"readers\": {readers}, \"reads\": {}, \"read_p50_ms\": {r50:.3}, \
-         \"read_p99_ms\": {r99:.3}, \"read_qps\": {read_qps:.1}, \"checkpoints\": {checkpoints}, \
+         \"incremental\": {incremental}, \"readers\": {readers}, \"reads\": {}, \"read_p50_ms\": {r50:.TIME_DIGITS$}, \
+         \"read_p99_ms\": {r99:.TIME_DIGITS$}, \"read_qps\": {read_qps:.1}, \"checkpoints\": {checkpoints}, \
          \"samples_ms\": [{}], \"work\": {{{}}}{}}}",
         times.len(),
         whole.as_secs_f64(),
@@ -457,7 +457,7 @@ pub fn commits(
         samples,
         work.join(", "),
         failure.map_or(String::new(), |(took, why)| format!(
-            ", \"refused_ms\": {:.4}, \"error\": {why:?}",
+            ", \"refused_ms\": {:.TIME_DIGITS$}, \"error\": {why:?}",
             took.as_secs_f64() * 1e3
         ))
     );
@@ -476,9 +476,9 @@ pub fn commits(
             "first_reads",
             format!(
                 "{{\"reads\": {}, \"rows_after_adding\": {adding_rows}, \"rows_after_removing\": {removing_rows}, \
-                 \"p50_ms\": {p50:.4}, \"p99_ms\": {p99:.4}, \"max_ms\": {max:.3}, \
-                 \"again_reads\": {}, \"again_rows\": {again_rows}, \"again_p50_ms\": {a50:.4}, \
-                 \"again_p99_ms\": {a99:.4}, \"samples_ms\": [{samples}]}}",
+                 \"p50_ms\": {p50:.TIME_DIGITS$}, \"p99_ms\": {p99:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \
+                 \"again_reads\": {}, \"again_rows\": {again_rows}, \"again_p50_ms\": {a50:.TIME_DIGITS$}, \
+                 \"again_p99_ms\": {a99:.TIME_DIGITS$}, \"samples_ms\": [{samples}]}}",
                 first_reads.len(),
                 again.len(),
             ),
@@ -491,7 +491,7 @@ pub fn commits(
 fn samples_ms(times: &[Duration]) -> String {
     let samples: Vec<String> = times
         .iter()
-        .map(|t| format!("{:.4}", t.as_secs_f64() * 1e3))
+        .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
         .collect();
     samples.join(", ")
 }
@@ -516,7 +516,7 @@ pub fn clients(
         times.len()
     );
     Ok(format!(
-        "{{\"clients\": {clients}, \"queries\": {}, \"qps\": {qps:.1}, \"p50_ms\": {p50:.3}, \"p99_ms\": {p99:.3}, \"max_ms\": {max:.3}}}",
+        "{{\"clients\": {clients}, \"queries\": {}, \"qps\": {qps:.1}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"p99_ms\": {p99:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}}}",
         times.len()
     ))
 }
@@ -556,7 +556,7 @@ pub fn canonicalize(
         graphs.len()
     );
     Ok(format!(
-        "{{\"graphs\": {}, \"runs\": {runs}, \"p50_ms\": {p50:.3}, \"max_ms\": {max:.3}, \"equal\": {equal}}}",
+        "{{\"graphs\": {}, \"runs\": {runs}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \"equal\": {equal}}}",
         graphs.len()
     ))
 }
@@ -602,7 +602,7 @@ pub fn kernel(name: &str, runs: usize) -> Result<String, Box<dyn std::error::Err
     }
     let samples: Vec<String> = table_times
         .iter()
-        .map(|t| format!("{:.3}", t.as_secs_f64() * 1e3))
+        .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
         .collect();
     let (p50, _, _) = percentiles(&mut table_times);
     let (std50, _, _) = percentiles(&mut std_times);
@@ -612,7 +612,7 @@ pub fn kernel(name: &str, runs: usize) -> Result<String, Box<dyn std::error::Err
         megabytes / (p50 / 1e3)
     );
     Ok(format!(
-        "{{\"name\": {name:?}, \"rows\": {rows}, \"p50_ms\": {p50:.3}, \"mb_per_s\": {:.1}, \"std_p50_ms\": {std50:.3}, \
+        "{{\"name\": {name:?}, \"rows\": {rows}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"mb_per_s\": {:.1}, \"std_p50_ms\": {std50:.TIME_DIGITS$}, \
          \"sorted\": {sorted}, \"samples_ms\": [{}]}}",
         megabytes / (p50 / 1e3),
         samples.join(", ")
@@ -644,7 +644,7 @@ pub fn parse_turtle(file: &Path, runs: usize) -> Result<String, Box<dyn std::err
         bytes.len()
     );
     Ok(format!(
-        "{{\"quads\": {quads}, \"bytes\": {}, \"runs\": {runs}, \"p50_ms\": {p50:.3}, \"max_ms\": {max:.3}}}",
+        "{{\"quads\": {quads}, \"bytes\": {}, \"runs\": {runs}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}}}",
         bytes.len()
     ))
 }
@@ -677,7 +677,7 @@ pub fn read(file: &Path, runs: usize) -> Result<String, Box<dyn std::error::Erro
     let (p50, _, max) = percentiles(&mut times);
     eprintln!("read {quads} quads × {runs}: p50 {p50:.2} ms, max {max:.2} ms");
     Ok(format!(
-        "{{\"quads\": {quads}, \"runs\": {runs}, \"p50_ms\": {p50:.4}, \"max_ms\": {max:.4}, \"samples_ms\": [{samples}]}}"
+        "{{\"quads\": {quads}, \"runs\": {runs}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \"samples_ms\": [{samples}]}}"
     ))
 }
 
@@ -707,7 +707,7 @@ pub fn split_turtle(
         bytes.len()
     );
     Ok(format!(
-        "{{\"chunks\": {chunks}, \"parts\": {parts}, \"bytes\": {}, \"runs\": {runs}, \"p50_ms\": {p50:.3}, \"max_ms\": {max:.3}}}",
+        "{{\"chunks\": {chunks}, \"parts\": {parts}, \"bytes\": {}, \"runs\": {runs}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}}}",
         bytes.len()
     ))
 }
@@ -734,12 +734,12 @@ pub fn parse_and_plan(
     }
     let samples: Vec<String> = times
         .iter()
-        .map(|t| format!("{:.3}", t.as_secs_f64() * 1e3))
+        .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
         .collect();
     let (p50, _, max) = percentiles(&mut times);
     println!("{name:<28} parse and plan p50 {p50:.2} ms, {steps} steps, {rewrites} rewrites");
     let json = format!(
-        "    {{\n      \"name\": \"{name}\",\n      \"p50_ms\": {p50:.3},\n      \"max_ms\": {max:.3},\n      \"steps\": {steps},\n      \"rewrites\": {rewrites},\n      \"samples_ms\": [{}]\n    }}",
+        "    {{\n      \"name\": \"{name}\",\n      \"p50_ms\": {p50:.TIME_DIGITS$},\n      \"max_ms\": {max:.TIME_DIGITS$},\n      \"steps\": {steps},\n      \"rewrites\": {rewrites},\n      \"samples_ms\": [{}]\n    }}",
         samples.join(", ")
     );
     Ok((json, p50))
@@ -762,7 +762,7 @@ pub fn classification(
     let report = last.ok_or("--runs must be > 0")?;
     let samples: Vec<String> = times
         .iter()
-        .map(|t| format!("{:.3}", t.as_secs_f64() * 1e3))
+        .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
         .collect();
     let (p50, _, max) = percentiles(&mut times);
     eprintln!(
@@ -780,7 +780,7 @@ pub fn classification(
     };
     Ok(format!(
         "{{\"engine\": {:?}, \"subsumptions\": {}, \"unsatisfiable\": {}, \"consistency\": {:?}, \
-         \"consistent\": {consistent}, \"incomplete\": {}, \"p50_ms\": {p50:.3}, \"max_ms\": {max:.3}, \
+         \"consistent\": {consistent}, \"incomplete\": {}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \
          \"samples_ms\": [{}]}}",
         report.engine,
         report.subsumptions.len(),
@@ -916,7 +916,7 @@ pub fn replication(
     let ms = |times: &[Duration]| -> Vec<String> {
         times
             .iter()
-            .map(|t| format!("{:.3}", t.as_secs_f64() * 1e3))
+            .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
             .collect()
     };
     let (feed_samples, apply_samples) = (ms(&feed_times), ms(&apply_times));
@@ -932,7 +932,7 @@ pub fn replication(
     );
     Ok(format!(
         "{{\"commits\": {commits}, \"quads_per_commit\": {quads}, \"records\": {records}, \"frames_mib\": {mib:.3}, \
-         \"commit_s\": {commit_s:.3}, \"feed_p50_ms\": {feed_p50:.3}, \"apply_p50_ms\": {apply_p50:.3}, \
+         \"commit_s\": {commit_s:.3}, \"feed_p50_ms\": {feed_p50:.TIME_DIGITS$}, \"apply_p50_ms\": {apply_p50:.TIME_DIGITS$}, \
          \"feed_records_per_s\": {:.1}, \"apply_records_per_s\": {:.1}, \"caught_up\": {caught_up}, \"content_ok\": {content_ok}, \
          \"feed_samples_ms\": [{}], \"apply_samples_ms\": [{}], \"catch_up\": [{}]}}",
         per_s(feed_p50),
@@ -1122,7 +1122,7 @@ pub fn upload(
     let (p50, _, max) = percentiles(&mut times);
     let min = times.first().map_or(0.0, |t| t.as_secs_f64() * 1e3);
     Ok(format!(
-        "{{\"p50_ms\": {p50:.3}, \"min_ms\": {min:.3}, \"max_ms\": {max:.3}, \"runs\": {runs}, \"statements\": {statements}, \"bytes\": {}, \"memory\": {peak}}}",
+        "{{\"p50_ms\": {p50:.TIME_DIGITS$}, \"min_ms\": {min:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \"runs\": {runs}, \"statements\": {statements}, \"bytes\": {}, \"memory\": {peak}}}",
         payload.len()
     ))
 }

@@ -56,7 +56,7 @@ class Survives(fixture.Repo):
         super().setUp()
         self.tip = self.commit("a.txt", "a changed\n")
         (self.fake / "fleet").write_text(fixture.FleetGate.MULTI, newline="\n")
-        (self.root / "empty-policy" / "hosts.toml").write_text(fixture.FLEET_LISTS, newline="\n")
+        (self.root / "empty-policy" / "hosts.toml").write_text("[host.zzkeyzz]\n" + fixture.FLEET_LISTS, newline="\n")
         (self.root / "shim.sh").write_text(SHIM, newline="\n")
         self.env.update(BASH_ENV=(self.root / "shim.sh").as_posix(), NRESE_FLEET_SILENT_S="5")
 

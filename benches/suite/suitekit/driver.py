@@ -317,9 +317,12 @@ class Suite:
             **os.environ, "LD_PRELOAD": str(self.prompt_library), "PROMPT_ACK_COUNT": str(told)}} if prompt else {}))
         if prompt:
             mix = json.loads(Path(command[command.index("--report-json") + 1]).read_text(encoding="utf-8"))
+            # A warm-up that timed out had nothing to receive.
             sent = (sum(len(q.get("latencies_ms") or []) for q in mix["queries"]) + int(command[command.index("--warmup") + 1])
-                    * len(mix["queries"]) + ((mix.get("throughput") or {}).get("completed") or 0))
-            received = int(told.read_text(encoding="utf-8") or 0) if told.exists() else 0
+                    * sum(q.get("first_ms") is not None for q in mix["queries"]) + ((mix.get("throughput") or {}).get("completed") or 0))
+            if not told.exists():  # the library writes it at the client's end, for no receive too
+                raise ValueError("the client left no count of its receives: it didn't run with the library that acknowledges at once")
+            received = int(told.read_text(encoding="utf-8"))
             if received < sent:
                 raise ValueError(f"the client acknowledged {received} receives at once for {sent} queries")
 
@@ -830,12 +833,14 @@ class Suite:
             # than allowing a failed launcher to reuse it as this run's success.
             if not self.args.dry_run and report.exists():
                 raise ValueError(f"report already exists: {report}")
+            if address is None:
+                raise ValueError("the server can't be reached at its own address")
             self.client(command, ctx.logs / f"queries{suffix}.txt", prompt)
             if self.args.dry_run:
                 return
             mix = json.loads(report.read_text(encoding="utf-8"))
             queries = mix["queries"]
-            if sorted(q["id"] for q in queries) != [q.stem for q in selected]:
+            if sorted(q["id"] for q in queries) != sorted(q.stem for q in selected):
                 raise ValueError("query report must contain each selected case exactly once")
             if any(not q.get("error") and (q.get("first_ms") is None or q.get("rows") is None
                    or len(q.get("latencies_ms") or []) != int(runs)) for q in queries):
@@ -852,7 +857,7 @@ class Suite:
         for clients in plan.clients:
             # Concurrent clients, one level at a time: the slowest query's p99 as the time,
             # completed queries as rows, queries per second in the note.
-            level = ctx.logs / f"clients-{clients}{suffix}.json"
+            level, why = ctx.logs / f"clients-{clients}{suffix}.json", ""
             try:
                 self.client([self.harness(), "query-mix", "--endpoint", str(address), "--queries",
                              str(plan.queries), "--label", key, "--warmup", "0", "--runs", "1",
@@ -860,10 +865,10 @@ class Suite:
                              "--duration-s", str(plan.duration_s), "--report-json", str(level)],
                             ctx.logs / f"clients-{clients}{suffix}.txt", prompt)
                 throughput = json.loads(level.read_text(encoding="utf-8")).get("throughput")
-            except (OSError, ValueError):
-                throughput = None
+            except (OSError, ValueError) as error:
+                throughput, why = None, f": {error}"
             if not throughput:
-                self.emit(base, task="query", item=f"clients-{clients}", status="failed", note="no throughput report")
+                self.emit(base, task="query", item=f"clients-{clients}", status="failed", note=f"no throughput report{why}")
                 continue
             p99 = max((q["p99_ms"] for q in throughput["per_query"] if q.get("p99_ms") is not None), default=None)
             self.emit(base, task="query", item=f"clients-{clients}", repeat=1,
@@ -961,7 +966,9 @@ class Suite:
         """A kit's own driver (Plan.driver) for `keys` on one tier: its steps in order, then
         every results.csv they wrote below {results} into the run's results.csv. {results} is
         this run's own (its stamp): kits append, and an earlier run into the same results
-        directory would be imported again."""
+        directory would be imported again. Of a qualifying run ({results}/qualify) only its counts
+        and its failures count: it ran untimed, and the kit may have failed it for two engines'
+        counts, which no single row says."""
         out = self.results / "driver" / slug(f"{self.stamp}-{plan.workload}-{plan.tier}")
         logs = self.results / "logs" / slug(f"{self.stamp}-driver-{plan.workload}-{plan.tier}")
         values = {"results": str(out), "systems": ",".join(keys), "tier": plan.tier, "runs": str(self.args.runs)}
@@ -976,7 +983,10 @@ class Suite:
             return
         imported = 0
         for path in sorted(out.rglob("results.csv")) if out.exists() else []:
+            qualifying = "qualify" in path.relative_to(out).parts
             for row in read(path):
+                if qualifying and (row["task"] == "reason" or row["task"] == "load" and row["status"] == "ok"):
+                    continue
                 result = Result(**{k: row.get(k, "") for k in FIELDS})
                 if problems(result):
                     self.say(f"    {path}: a row the schema refuses ({'; '.join(problems(result))}): left out")

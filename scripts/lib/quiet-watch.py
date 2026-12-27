@@ -23,7 +23,10 @@ overwrite it.
     quiet-watch.py STATE_DIR ROOT_PID TOKEN      until SIGTERM (or ROOT_PID ends), then everything resumes
     quiet-watch.py STATE_DIR --resume            resume what a dead watcher left; exit 1 if any remains
 
-ROOT_PID is the measurement: it, all it runs and its ancestors are never stopped. STATE_DIR/
+ROOT_PID is the measurement: it, all it runs and its ancestors are never stopped. So are the containers
+that carry the slot's token: their processes descend from Docker, and are the measurement's by the
+container's id in their cgroup, by nothing else. `disturbers` names what used the most beside them, in
+core-seconds ("postgres in CONTAINER" for a container's). STATE_DIR/
 watch.log says what happened, its last line the verdict; STATE_DIR/verdict.json the same for
 the measurement's record (fast.py: `watch`), with "watcher": WATCH_VERSION. A watch that took no
 sample (a measurement shorter than PERIOD_S) saw nothing: "unwatched", never quiet. Linux only
@@ -33,10 +36,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 PERIOD_S = 2.0
@@ -175,6 +180,12 @@ class Owner:
         return bool(self.namespace) and ns_label == self.namespace
 
 
+def container_of(pid: int) -> str:
+    """The id of the Docker container the process runs in, from its cgroup's path; "" outside any."""
+    found = re.search(r"\b[0-9a-f]{64}\b", cgroup_of(pid))
+    return found[0] if found else ""
+
+
 def busy(before: dict, now: dict, interval_s: float, keep: set[int], owner: Owner,
          environ_of=environ_of, cgroup_of=cgroup_of) -> tuple[list[int], float, list[int]]:
     """Busy processes outside `keep`: the owned ones (to suspend), the cores the unowned used,
@@ -193,19 +204,19 @@ def busy(before: dict, now: dict, interval_s: float, keep: set[int], owner: Owne
     return owned, unowned_cores, unowned
 
 
-def containers(token: str) -> list[tuple[str, str]]:
-    """Running Docker containers other than the measurement's: (id, their nrese.ns label)."""
+def containers(token: str) -> list[tuple[str, str, bool, str]]:
+    """Running Docker containers: (id, their nrese.ns label, whether they carry the measurement's token, name)."""
     try:
-        done = subprocess.run(["docker", "ps", "--filter", "status=running", "--format",
-                               '{{.ID}}\t{{.Label "nrese.quiet"}}\t{{.Label "nrese.ns"}}'],
+        done = subprocess.run(["docker", "ps", "--no-trunc", "--filter", "status=running", "--format",
+                               '{{.ID}}\t{{.Label "nrese.quiet"}}\t{{.Label "nrese.ns"}}\t{{.Names}}'],
                               capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return []
     found = []
     for line in done.stdout.splitlines():
-        cid, quiet, ns_label = (line.split("\t") + ["", "", ""])[:3]
-        if cid and quiet.strip() != token:
-            found.append((cid, ns_label.strip()))
+        cid, quiet, ns_label, name = (line.split("\t") + [""] * 4)[:4]
+        if cid:
+            found.append((cid, ns_label.strip(), bool(token) and quiet.strip() == token, name.strip()))
     return found
 
 
@@ -370,6 +381,10 @@ def watch(state: Path, root: int, token: str) -> int:
     paused: set[str] = set()
     named: set[int] = set()
     unowned_containers: set[str] = set()
+    own: set[str] = set()  # kept once seen: one that ends, or a Docker that doesn't answer, makes no own work foreign
+    names: dict[str, str] = {}
+    inside: dict[int, str] = {}  # each process's container, kept while it lives: its cgroup can't be read any more once it ends
+    used: Counter = Counter()
     samples = disturbed = 0
     before, last = processes(), time.monotonic()
     say(f"owner: job {owner.job or '-'}, slice {owner.slice or '-'}, namespace {owner.namespace or '-'}")
@@ -382,20 +397,30 @@ def watch(state: Path, root: int, token: str) -> int:
             if root not in now:
                 break
             mine, ancestors = family(now, root)
+            running = containers(token)
+            own |= {cid for cid, _, measured, _ in running if measured}
+            names.update({cid: name for cid, _, _, name in running})
+            inside = {pid: inside.get(pid) or container_of(pid) for pid in now}
+            ours = {pid for pid, cid in inside.items() if cid in own}
             # A stopped process uses no CPU; one another watcher resumed is stopped again.
-            owned, unowned_cores, unowned = busy(before, now, at - last, mine | ancestors | {me} | stopped, owner)
+            owned, unowned_cores, unowned = busy(before, now, at - last, mine | ours | ancestors | {me} | stopped, owner)
             for pid in owned:
                 if not spared(pid) and suspend(pid, frozen, boot, stopped, owner):
                     say(f"stopped {pid} {now[pid][3]} (ours)")
             for pid in unowned:
+                cid = inside[pid]
+                who = now[pid][3] + (f" in {names.get(cid) or cid[:12]}" if cid else "")
+                used[who] += (now[pid][2] - before[pid][2]) / TICKS
                 if pid not in named:
                     named.add(pid)
-                    say(f"busy, not ours (not suspended): {pid} {now[pid][3]}")
-            for cid, ns_label in containers(token):
+                    say(f"busy, not ours (not suspended): {pid} {who}")
+            for cid, ns_label, measured, name in running:
+                if measured:
+                    continue
                 if not owner.owns_container(ns_label):
                     if cid not in unowned_containers:
                         unowned_containers.add(cid)
-                        say(f"a running container that isn't ours (not paused): {cid} {ns_label or 'unlabelled'}")
+                        say(f"a running container that isn't ours (not paused): {cid[:12]} {name} {ns_label or 'unlabelled'}")
                     continue
                 if cid not in paused:
                     try:
@@ -419,11 +444,13 @@ def watch(state: Path, root: int, token: str) -> int:
         (state / "verdict.json").write_text(json.dumps({
             "verdict": verdict, "watcher": WATCH_VERSION, "samples": samples, "unowned_share": round(share, 3),
             **({"why": "no samples"} if not samples else {}),
+            "disturbers": {who: round(seconds) for who, seconds in used.most_common(10)},
             "stopped": len(stopped), "paused": len(paused), "unowned_busy": len(named),
             "unowned_containers": sorted(unowned_containers), "not_resumed": left}), encoding="utf-8")
         say(f"{verdict}: {len(stopped)} of our processes stopped and {len(paused)} of our containers paused; "
             f"unowned work above a core in {share:.0%} of {samples} samples ({len(named)} busy processes and "
             f"{len(unowned_containers)} containers not ours, left running)"
+            + ("; the most: " + ", ".join(f"{who} {seconds:.0f} core-s" for who, seconds in used.most_common(5)) if used else "")
             + (f"; NOT resumed: {left}" if left else ""))
     # Anything left suspended fails the watch, and its callers with it (the record stays).
     return 1 if left else 0

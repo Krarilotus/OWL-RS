@@ -10,7 +10,9 @@ regression or a win shows at once.
 
 Each measured invocation uses the case's `timeout_s` in Docker and native runtimes:
 omitted means 900 seconds, explicit `0` means unlimited. For perf_lab this includes the
-first invocation's setup; repeats and sweep entries each get that limit. Every launched
+first invocation's setup; repeats and sweep entries each get that limit. The tableau tool
+takes it for each file it is handed, 300 seconds where it is omitted, and is killed once all of
+them could have used theirs, after an hour at most. Every launched
 process leaves an observation in the record (its sweep position, repeat and cache mode, exit
 status, samples, counters, peaks and checks), so a failed or partial process is kept as
 evidence and the last process can't hide an earlier one. Natively, a case's scope is ended

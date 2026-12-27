@@ -244,6 +244,8 @@ pub(crate) struct PublicationBasis {
     pub(crate) equal_terms: Kept<bool>,
     pub(crate) triple_terms: Kept<bool>,
     pub(crate) key_without_property: Kept<Option<String>>,
+    /// And under which predicates it holds a literal that may have a second spelling, as reads ask.
+    pub(crate) spelled: Kept<std::sync::Arc<crate::dl::query::Spelled>>,
     shacl_receipt: receipt::PublicationReceipt,
 }
 
@@ -360,9 +362,16 @@ impl PublicationBasis {
         upper
     }
 
+    /// Records `status` where the version has none, or an undecided one and `status` is
+    /// decided; never back, whichever check (a read's, a write's) ends first.
     pub(crate) fn record_dl(snapshot: &Snapshot, status: crate::dl::DlStatus) {
+        let decided = |s: &crate::dl::DlStatus| s.consistency.verdict.decided().is_some();
         if let Some(basis) = Self::of(snapshot) {
-            *basis.dl_status.lock().unwrap_or_else(|p| p.into_inner()) = Some(status);
+            let mut recorded = basis.dl_status.lock().unwrap_or_else(|p| p.into_inner());
+            match &*recorded {
+                Some(old) if decided(old) || !decided(&status) => {}
+                _ => *recorded = Some(status),
+            }
         }
     }
 }
@@ -1409,6 +1418,7 @@ impl StoreService {
             equal_terms: Default::default(),
             triple_terms: Default::default(),
             key_without_property: Default::default(),
+            spelled: Default::default(),
             shacl_receipt: receipt::PublicationReceipt::new(receipt),
         })
     }
@@ -3231,7 +3241,7 @@ impl StoreService {
             plan_prepared(&snapshot, prepared, &self.settings, cancellation, &memory)?;
         self.certify_ql(planned.ql.as_mut(), prepared, &snapshot);
         let claim = match self.dl_mode(prepared, &base) {
-            Some(_) => plan_status(self, at, prepared, cancellation)?,
+            Some(mode) => plan_status(self, at, prepared, mode, cancellation)?,
             None => self.status_outside_dl(prepared, planned.ql.as_ref(), at, None),
         };
         let ql = planned

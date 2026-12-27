@@ -6,6 +6,8 @@ use nrese_sparql::{QueryEvaluationError, UpdateError};
 use nrese_sparql_syntax::SparqlSyntaxError;
 use thiserror::Error;
 
+use crate::shacl::SHAPES_DIAGNOSTIC_BYTES;
+
 pub type StoreResult<T> = Result<T, StoreError>;
 
 /// Exact answers that can't be proven complete ([`StoreError::Incomplete`]): their status,
@@ -82,18 +84,15 @@ pub enum StoreError {
         cause: Box<StoreError>,
     },
     /// A long operation stopped because the process reached its memory limit
-    /// ([`crate::StoreConfig::process_memory_bytes`]); nothing of it was applied.
-    #[error(
-        "stopped at the process's memory limit ({} MiB); nothing was applied",
-        .limit / (1 << 20)
-    )]
+    /// ([`crate::StoreConfig::process_memory_bytes`]); nothing of it was applied. What went
+    /// before it may be ([`Self::Installed`]), so its text names the cause alone.
+    #[error("stopped at the process's memory limit ({} MiB)", .limit / (1 << 20))]
     ProcessMemoryLimit { limit: u64 },
     /// A long operation stopped because the process's memory couldn't be read, so its
     /// memory limit couldn't be enforced (`nrese_exec::memory::Unread`); nothing of it was
-    /// applied.
+    /// applied. Its text as [`Self::ProcessMemoryLimit`]'s.
     #[error(
-        "stopped: the process's memory couldn't be read to hold it to its limit ({} MiB); \
-         nothing was applied",
+        "stopped: the process's memory couldn't be read to hold it to its limit ({} MiB)",
         .limit / (1 << 20)
     )]
     MemoryUnreadable { limit: u64 },
@@ -522,6 +521,39 @@ pub(crate) fn shacl_shapes_message(problems: &[String]) -> impl std::fmt::Displa
     std::fmt::from_fn(move |f| write!(f, "ill-formed SHACL shapes: {}", problems.join("; ")))
 }
 
+/// [`shacl_shapes_message`] for the log: the first ten problems, each [`on_a_log_line`], and
+/// how many more there are. Every write the shapes refuse logs it.
+pub(crate) fn shacl_shapes_logged(problems: &[String]) -> impl std::fmt::Display + '_ {
+    const NAMED: usize = 10;
+    let (named, more) = problems.split_at(problems.len().min(NAMED));
+    let named: Vec<String> = named.iter().map(|problem| on_a_log_line(problem)).collect();
+    std::fmt::from_fn(move |f| {
+        write!(f, "{}", shacl_shapes_message(&named))?;
+        match more.len() {
+            0 => Ok(()),
+            more => write!(f, "; and {more} more"),
+        }
+    })
+}
+
+/// A shape's `problem` as part of a log line: it holds what the shapes' author wrote, so its
+/// control characters (a line break) are escaped, and past [`SHAPES_DIAGNOSTIC_BYTES`] it is
+/// cut and marked with `…`.
+fn on_a_log_line(problem: &str) -> String {
+    let shown = &problem[..problem.floor_char_boundary(SHAPES_DIAGNOSTIC_BYTES)];
+    let mut line = String::with_capacity(shown.len());
+    for c in shown.chars() {
+        match c.is_control() {
+            true => line.extend(c.escape_default()),
+            false => line.push(c),
+        }
+    }
+    if shown.len() < problem.len() {
+        line.push('…');
+    }
+    line
+}
+
 /// What a refusal before rematerialisation says, on a primary and on a read replica.
 fn not_rematerialised(replica: &bool) -> &'static str {
     match replica {
@@ -538,6 +570,22 @@ mod tests {
     use nrese_sparql::UpdateError;
 
     use super::*;
+
+    /// Spec: the error of a write that is in never says that nothing was applied, whichever
+    /// memory stop a later step met.
+    #[test]
+    fn an_installed_writes_error_does_not_say_that_nothing_was_applied() {
+        for stop in [
+            StoreError::ProcessMemoryLimit { limit: 1 << 30 },
+            StoreError::MemoryUnreadable { limit: 1 << 30 },
+        ] {
+            let cause = stop.to_string();
+            let told = StoreError::installed(3, stop).to_string();
+            assert!(told.contains("published at revision 3"), "{told}");
+            assert!(told.contains(&cause), "{told}");
+            assert!(!told.contains("nothing was applied"), "{told}");
+        }
+    }
 
     // Spec R2: a parser's I/O failure is a server error, including for a staged upload.
     #[test]

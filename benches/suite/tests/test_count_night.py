@@ -6,7 +6,9 @@ Spec: benches/count/README.md, "The night plan".
 """
 from __future__ import annotations
 
+import hashlib
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -17,7 +19,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-READS = ("benches/count/", "benches/cases/", "benches/fast/queries/", "benches/fast/updates/after-load/", "crates/**/Cargo.toml",
+READS = ("benches/count/", "benches/cases/", "benches/fast/queries/", "benches/fast/updates/after-load/", "benches/fast/rules/", "crates/**/Cargo.toml",
          "benches/suite/tests/test_job_namespace.py", "scripts/lib/fleet-job.sh")
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -51,6 +53,11 @@ class List(unittest.TestCase):
                     self.assertTrue((ROOT / "benches/fast/updates/after-load" / f"{row['after']}.ru").is_file())
                 if "commits" in row:
                     self.assertIn("{data}" + row["commits"], case["args"])
+                # A path among the args would be sought where the process starts, and its text not be known.
+                self.assertNotIn("--rules", row.get("args", []))
+                if "rules" in row:
+                    self.assertTrue((ROOT / f"benches/fast/rules/{row['rules']}.n3").is_file())
+                    self.assertIn(f"/src/benches/fast/rules/{row['rules']}.n3", case["args"])
 
     def test_crates_take_only_their_rows_and_the_planted_pair(self):
         rows = night.listed("nrese-dl")
@@ -68,15 +75,55 @@ class List(unittest.TestCase):
 
 
 class Job(unittest.TestCase):
-    def test_no_side_reads_a_file_that_is_written_for_the_other(self):
-        # The sides run at the same time, and a command writes its files when it is made.
-        row = {"query": "lookups/person", "subject": "u4711", "commits": ".ru", "data": "d", "sizes": (2, 4)}
+    def test_both_sides_get_the_same_arguments_and_none_names_a_place_of_the_host(self):
+        # The length of a path among the arguments moves the count of a short query (by 0.6 %).
+        row = {"query": "lookups/person", "subject": "u4711", "commits": ".ru", "after": "hundred", "rules": "tc", "data": "d", "sizes": (2, 4)}
         with tempfile.TemporaryDirectory() as scratch:
             work = Path(scratch)
             (work / "d.ru").write_text("one\ntwo\n", encoding="utf-8")
+            for side in night.SIDES:
+                (work / side).mkdir()
             before, after = (night.command("row", row, side, 2, {"d": work / "d"}, work) for side in night.SIDES)
-        for option in ("--commits", "--queries"):
-            self.assertNotEqual(before[before.index(option) + 1], after[after.index(option) + 1])
+            self.assertEqual(before, after)
+            self.assertEqual([], [x for x in before if Path(x).is_absolute() or scratch in x])
+            self.assertEqual(before[before.index("--rules") + 1], "../rules/tc.n3")
+            # The sides run at the same time, so each has its own files, in the directory it is started in.
+            for option in ("--commits", "--queries"):
+                self.assertTrue(all((work / side / before[before.index(option) + 1]).exists() for side in night.SIDES), option)
+
+    def test_the_data_files_names_have_one_length_however_many_there_are(self):
+        with mock.patch.object(night.subprocess, "run"):
+            files = night.generate(night.listed(), Path("work"))
+        self.assertGreater(len(files), 10)
+        self.assertEqual((len({file.stem for file in files.values()}), len({len(file.stem) for file in files.values()})), (len(files), 1))
+
+    def test_a_counted_process_sees_nothing_of_where_its_job_stands(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            work, out, started = Path(scratch) / "work", Path(scratch) / "out", []
+            (out / "logs").mkdir(parents=True)
+
+            def run(argv, log, env, place):
+                started.append((argv, env, place))
+                log.write_text("Collected : 5\n", encoding="utf-8")
+                return 0
+
+            for side, program in itertools.product(night.SIDES, ("lab", "runner")):
+                (work / side).mkdir(parents=True, exist_ok=True)
+                (work / side / program).write_bytes(b"program")
+                hashes = dict.fromkeys((side, f"lab-{side}"), hashlib.sha256(b"program").hexdigest())
+                with mock.patch.object(night, "run", run):
+                    line = night.count((side, "row", 2, 1), [f"./{program}", "2"], [], hashes, work, out)
+                self.assertTrue(line.startswith(f"{side}\trow\t2\t1\t5\t0"), line)
+            self.assertEqual([place for *_, place in started], [work / side for side in night.SIDES for _ in range(2)])
+            for argv, env, _ in started:
+                self.assertEqual(set(env), {"RAYON_NUM_THREADS", "VALGRIND_LIB", "GLIBC_TUNABLES"})
+                # As in a landing's count (job.sh): a block that the library copies by the byte counts ten times as much.
+                self.assertEqual(env["GLIBC_TUNABLES"], report.COPIES)
+                # And a table tells by its START that another setting was there.
+                self.assertIn(report.COPIES, night.START)
+                self.assertEqual([], [x for x in (*argv, *env.values()) if Path(x).is_absolute() or scratch in str(x)])
+            self.assertEqual(started[0][:2], started[2][:2])
+            self.assertEqual(started[1][:2], started[3][:2])
 
 
 class Report(unittest.TestCase):
@@ -99,11 +146,21 @@ class Report(unittest.TestCase):
         self.pair, self.sums = "a" * 40 + " " + "b" * 40, "1" * 64 + "  before\n" + "2" * 64 + "  after"
         self.lab = "d" * 40
         self.lab_sums, self.features, self.crates = "3" * 64 + "  lab-before\n" + "4" * 64 + "  lab-after", ("one\ntwo", "two\nthree"), "all"
+        self.start = "same"
+        # Of a row that asks for it: the branches a call mispredicts on each side, and the code lines it misses.
+        self.wrong, self.missed = (5000, 5000), (112, 112)
+        # The instructions a call of it on the release, as its simulated runs count them.
+        self.work = 1_000_000
+        self.code = {"runs": 3, "more": 0.05, "least": 200, "per_thousand": 3}
+        # How the last of its simulated runs ended, and its answer.
+        self.last = "0\trows 7"
         # What git knows: each text at the tool's commit, and whether an earlier head is in this one's history.
-        self.texts, self.history = {"fast/queries/s/q.rq": "1", "fast/queries/s/other.rq": "2", "fast/updates/after-load/hundred.ru": "3", "count/src/main.rs": "4"}, True
-        patch = mock.patch.object(night, "git", lambda asked, *_: {
+        self.texts, self.history = {"fast/queries/s/q.rq": "1", "fast/queries/s/other.rq": "2", "fast/updates/after-load/hundred.ru": "3", "count/src/main.rs": "4", "fast/rules/tc.n3": "5"}, True
+        # The tags on ccccccccc, an earlier head.
+        self.tags = ""
+        patch = mock.patch.object(night, "git", lambda asked, *rest: {
             "ls-tree": "".join(f"100644 blob {blob}\tbenches/{path}\n" for path, blob in self.texts.items()),
-            "grep": "c:one.toml:5\nc:two.toml:4\n", "merge-base": "" if self.history else None}[asked])
+            "grep": "c:one.toml:5\nc:two.toml:4\n", "merge-base": "" if self.history else None, "tag": self.tags if rest == ("--points-at", "ccccccccc") else ""}[asked])
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -117,9 +174,18 @@ class Report(unittest.TestCase):
         counts = ["\t".join(map(str, (side, name, calls, run, 1_000_000 + calls * each + (self.noise.get((side, name), 0) if calls == 200 and run < 3 else 0), 0, self.said_by.get((side, name, calls), "rows 7"))))
                   for (side, name), each in self.calls.items() for calls in (100, 200) for run in range(1, self.runs + 1)]
         for name, text in {"pair.txt": self.pair, "sha256.txt": self.sums, "host.txt": "host h", "tools-after.txt": "release: 1", "tool.txt": "c" * 40 + "\n" + self.lab,
-                           "plan.json": json.dumps({"runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "crates": self.crates, "of": 9, "rows": self.rows}),
+                           "plan.json": json.dumps({"start": self.start, "code": self.code, "runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "crates": self.crates, "of": 9, "rows": self.rows}),
                            "lab-sha256.txt": self.lab_sums, "lab-features-before.txt": self.features[0], "lab-features-after.txt": self.features[1], "asked.json": json.dumps(self.asked), "counts.tsv": "\n".join(counts), "complete": ""}.items():
             (self.out / name).write_text(text + "\n", encoding="utf-8")
+        (self.out / "logs").mkdir(exist_ok=True)
+        simulated = []
+        for name in (name for name, row in self.rows.items() if "code" in row):
+            for (side, each, wrong), calls, run in itertools.product(zip(night.SIDES, self.missed, self.wrong), (100, 200), (6, 7, 8)):
+                (self.out / f"logs/{side}-{name}-{calls}-{run}.log").write_text(
+                    f"==7== Events    : Ir I1mr ILmr Bcm Bim\n==7== Collected : {calls * self.work} 9 {5000 + round(calls * each)} {calls * (wrong - 20)} {calls * 20}\n", encoding="utf-8")
+                ended = self.last if run == 8 else "0\trows 7"
+                simulated.append(f"{side}\t{name}\t{calls}\t{run}\t9\t{ended}\n")
+        (self.out / "simulated.tsv").write_text("".join(simulated), encoding="utf-8")
 
     def report(self, result=DONE, write=True, best=()) -> dict[str, dict]:
         if write:
@@ -160,6 +226,18 @@ class Report(unittest.TestCase):
         self.calls["after", "other"] = 900
         self.assertFalse(self.report(best=nights[1:3])["other"]["rose"])
 
+    def test_a_row_with_a_wider_bound_says_in_words_that_it_rose_within_it(self):
+        self.calls["after", "other"] = 800
+        # And where it is beyond the bound, but by less than equal runs lie apart, it says that.
+        for bound, after, noise, words in ((0.015, 810, 0, ["+1.25 % above its best, within its own bound of 1.5 %"]), (0.015, 803, 0, []), (0.015, 820, 0, []), (0.005, 803, 0, []),
+                                           (0.015, 820, 1640, ["+2.50 % above its best, beyond its own bound of 1.5 %, but equal runs lie 2.00 % apart"])):
+            with self.subTest(bound=bound, after=after, noise=noise):
+                self.rows["other"], self.calls["after", "other"], self.noise = {**self.rows["other"], "bound": bound}, 800, {}
+                self.report()
+                best, self.calls["after", "other"], self.noise = self.kept("best"), after, {("after", "other"): noise}
+                row = self.report(best=[best])["other"]
+                self.assertEqual((row["says"], row["why"], row["rose"]), ("fewer", words, after == 820 and not noise))
+
     def test_an_unsteady_row_is_held_against_its_best_and_is_none(self):
         self.calls["after", "other"] = 800
         self.report()
@@ -170,6 +248,28 @@ class Report(unittest.TestCase):
         self.assertEqual((row["says"], row.get("rose")), ("unsteady", True))
         self.assertAlmostEqual(row["above"], 0.255)
         self.assertNotIn("above", self.report(best=[self.kept("unsteady")])["other"])
+
+    def test_a_row_that_was_not_comparable_is_no_best(self):
+        self.said_by = {("before", "other", 200): "rows 8"}
+        self.assertEqual(self.report()["other"]["says"], "not comparable")
+        best, self.said_by = self.kept("best"), {}
+        rows = self.report(best=[best])
+        self.assertEqual([name for name in ("star", "other", "after") if "above" in rows[name]], ["star", "after"])
+
+    def test_a_row_that_is_never_comparable_is_held_against_such_a_night(self):
+        # The head rightly infers more than the release, every night: its best is all that shows a rise.
+        self.rows["other"] = {"case": "c", "crates": ["nrese-store"], "landing": "rebuild", "bound": 0.005, "sizes": [100, 200]}
+        self.asked.pop("other")
+        self.said_by = {("before", "other", calls): "rows 6" for calls in (100, 200)}
+        self.assertEqual(self.report()["other"]["says"], "not comparable")
+        best, self.calls["after", "other"] = self.kept("best"), 1100
+        row = self.report(best=[best])["other"]
+        self.assertEqual((row["says"], row.get("rose")), ("not comparable", True))
+        self.assertAlmostEqual(row["above"], 0.1)
+        self.assertEqual(self.said["rows"][0]["row"], "other")
+        # The head answers otherwise than that night.
+        self.said_by |= {("after", "other", calls): "rows 8" for calls in (100, 200)}
+        self.assertNotIn("above", self.report(best=[best])["other"])
 
     def test_a_noisy_best_hides_no_rise_against_another_night(self):
         nights = []
@@ -187,12 +287,14 @@ class Report(unittest.TestCase):
     def test_only_the_same_row_with_the_same_answer_has_a_best(self):
         self.rows["other"] = {**self.rows["other"], "query": "s/other"}
         self.rows["landing"] = {"case": "c", "crates": ["nrese-store"], "landing": "rebuild", "bound": 0.005, "sizes": [100, 200]}
-        self.calls |= {(side, "landing"): 1000 for side in night.SIDES}
+        self.rows["rules"] = {**self.rows["star"], "rules": "tc"}
+        self.asked["rules"] = self.asked["star"]
+        self.calls |= {(side, name): 1000 for side in night.SIDES for name in ("landing", "rules")}
         self.report()
-        best, every = [self.kept("best")], {"star", "other", "after", "landing"}
+        best, every = [self.kept("best")], {"star", "other", "after", "landing", "rules"}
         digest = {side: {**self.asked["other"][side], "digest": "e"} for side in night.SIDES}
         for what, changed, lost in ((self.texts, {}, set()), (self.texts, {"fast/queries/s/other.rq": "9"}, {"other"}), (self.texts, {"fast/updates/after-load/hundred.ru": "9"}, {"after"}),
-                                    (self.texts, {"count/src/main.rs": "9"}, {"landing"}), (self.asked, {"other": digest}, {"other"}),
+                                    (self.texts, {"count/src/main.rs": "9"}, {"landing"}), (self.texts, {"fast/rules/tc.n3": "9"}, {"rules"}), (self.asked, {"other": digest}, {"other"}),
                                     (self.said_by, {(side, "after", 200): "rows 8" for side in night.SIDES}, {"after"}),
                                     (self.rows, {"other": {**self.rows["other"], "args": ["--reason", "rdfs"]}}, {"other"})):
             with self.subTest(changed), mock.patch.dict(what, changed):
@@ -202,6 +304,27 @@ class Report(unittest.TestCase):
         self.assertEqual(self.report(best=best)["star"]["best"], "bbbbbbbbb, another perf lab")
         self.texts.clear()
         self.assertFalse(any("above" in row for row in self.report(best=best).values()), "nobody knows the texts")
+
+    def test_a_table_whose_processes_started_otherwise_is_no_best_and_the_first_one_after_it_says_so(self):
+        # What a process sees at its start, and how it copies large blocks, moves any row, and not alike on both sides: a long one and a
+        # landing row too.
+        self.rows["landing"] = {"case": "c", "crates": ["nrese-store"], "landing": "rebuild", "bound": 0.005, "sizes": [100, 200]}
+        self.calls |= {(side, name): 30_000 for side in night.SIDES for name in ("other", "landing")}
+        changed = "the tool has changed since the earlier tables, so no row has a best to compare with"
+        self.start = ""
+        self.report()
+        before, self.start = self.kept("before"), "same"
+        self.assertEqual([], [name for name, row in self.report(best=[before]).items() if "above" in row])
+        self.assertIn(changed, night.table(self.said).splitlines()[0])
+        self.assertIn("; before started its processes otherwise", self.said["best"])
+        now = self.kept("now")
+        rows = self.report(best=[before, now])
+        self.assertTrue(all("above" in rows[name] for name in ("star", "other", "after", "landing")))
+        self.assertNotIn(changed, night.table(self.said))
+        self.assertIn("; before started its processes otherwise", self.said["best"])
+        # A job without a count has no start of its own to hold against theirs.
+        self.report(result={"state": "failed"}, best=[now])
+        self.assertNotIn(changed, night.table(self.said))
 
     def test_a_table_that_is_no_basis_is_left_out_and_named(self):
         self.report()
@@ -213,6 +336,21 @@ class Report(unittest.TestCase):
             self.assertFalse(any("above" in row for row in self.report(best=[kept]).values()))
             self.assertIn(why, night.table(self.said))
             self.assertIn("no row has a best to compare with", night.table(self.said))
+
+    def test_a_release_s_own_table_is_a_best_for_every_head(self):
+        # A patch release stands on a branch of its own: what a row cost there may not come back on any other.
+        self.calls["after", "other"], self.history = 900, False
+        with mock.patch.object(self, "pair", "a" * 40 + " " + "c" * 40):
+            self.report()
+            release = self.kept("release")
+        self.calls["after", "other"] = 1000
+        for self.tags in ("", "v0.1.0-pre.1\n", "v0-prototype\n"):
+            with self.subTest(self.tags):
+                self.assertNotIn("above", self.report(best=[release])["other"])
+                self.assertIn("release counted ccccccccc, which isn't in this head's history and has no release's tag here", self.said["best"])
+        self.tags = "kept\nv0.1.0\n"
+        row = self.report(best=[release])["other"]
+        self.assertEqual((row["says"], row["rose"], row["best"], self.said["rows"][0]["row"]), ("no more", True, "ccccccccc", "other"))
 
     def test_json_is_an_option_anywhere_and_a_best_that_is_no_table_stops_the_report(self):
         self.report()
@@ -295,6 +433,21 @@ class Report(unittest.TestCase):
             self.rows["other"] = {**self.rows["star"], **change}
             self.assertIn(f"answered rows 7, {why}", self.report()["other"]["why"][0])
 
+    def test_a_load_under_rules_counts_only_with_the_facts_they_derive(self):
+        report = {"loaded": 7, "reason": {"inferred": 30}}
+        self.assertEqual((night.answer({"loaded": 7}), night.answer(report)), ("loaded 7", "inferred 30, loaded 7"))
+        self.rows["other"] = {**self.rows["other"], "inferred": 30}
+        # A rule that derives nothing is no gain.
+        for said, says in (("inferred 30, loaded 7", "no more"), ("inferred 0, loaded 7", "no count"), ("inferred 301, loaded 7", "no count"), ("loaded 7", "no count")):
+            with self.subTest(said):
+                self.asked["other"]["after"] = {**self.asked["other"]["before"], "answer": said}
+                self.asked["other"]["before"] = {**self.asked["other"]["before"], "answer": "inferred 30, loaded 7"}
+                self.said_by = {(side, "other", calls): "inferred 30, loaded 7" for side in night.SIDES for calls in (100, 200)}
+                row = self.report()["other"]
+                self.assertEqual(row["says"], says, row)
+                if says == "no count":
+                    self.assertIn(f"after answered {said}, not inferred 30, 7", row["why"])
+
     def test_sides_whose_counted_runs_answer_differently_are_not_comparable(self):
         # A landing row expects no answer of its own, and no row knows the one of its larger size.
         self.rows["other"] = {"case": "c", "crates": ["nrese-store"], "landing": "rebuild", "bound": 0.005, "sizes": [100, 200]}
@@ -310,6 +463,47 @@ class Report(unittest.TestCase):
     def test_a_read_that_fits_with_other_rows_is_not_comparable(self):
         self.asked["fits"]["after"] = {**self.asked["fits"]["before"], "digest": "e"}
         self.assertEqual(self.report()["fits"]["says"], "not comparable")
+
+    def test_mispredicted_branches_put_a_row_among_those_to_be_timed_and_judge_nothing(self):
+        self.rows["other"] = {**self.rows["other"], "code": True}
+        # By 5 % at least, and by 200 a call or 3 per 1,000 instructions, whichever is less: each limit, and just below it. And none,
+        # though it misses ten times the code lines.
+        for self.work, self.wrong, self.missed, timed in (
+                (1_000_000, (3000, 3200), (112, 112), True), (1_000_000, (3000, 3199), (112, 112), False), (1_000_000, (10000, 10500), (112, 112), True),
+                (1_000_000, (10000, 10499), (112, 112), False), (15_000, (100, 145), (112, 112), True), (15_000, (100, 144), (112, 112), False),
+                (1_000_000, (5000, 5000), (-0.25, 1120), False)):
+            with self.subTest(self.wrong):
+                row = self.report()["other"]
+                self.assertEqual((row["says"], row["lines"], row["branches"], row["time"].startswith("to be timed")), ("no more", list(self.missed), list(self.wrong), timed))
+                self.assertIn(f"| {round(self.missed[0]):,} to {self.missed[1]:,} | {self.wrong[0]:,} to {self.wrong[1]:,} |", night.table(self.said))
+        # A job counted before the second limit was there is judged by the first alone.
+        self.work, self.wrong, self.code = 15_000, (100, 145), {x: y for x, y in self.code.items() if x != "per_thousand"}
+        self.assertEqual(self.report()["other"]["time"], "no time here")
+        # One of its simulated runs failed, answered otherwise or left no log: that is not known, and all else stands.
+        for self.last, log in (("1\trows 7", True), ("0\trows 8", True), ("0\trows 7", False)):
+            with self.subTest(self.last, log=log):
+                self.write()
+                if not log:
+                    (self.out / "logs/after-other-200-8.log").unlink()
+                rows = self.report(write=False)
+                self.assertTrue(all(row["compared"] for row in rows.values()))
+                self.assertEqual((rows["other"]["says"], rows["other"]["lines"], rows["other"]["time"]), ("no more", None, "no time here"))
+                self.assertIn("| not known | not known | no time here |", night.table(self.said))
+
+    def test_a_row_to_be_timed_is_named_in_the_first_line_and_stands_under_those_that_say_more(self):
+        self.rows["other"], self.rows["after"] = {**self.rows["other"], "code": True}, {**self.rows["after"], "code": True}
+        self.wrong, self.calls["after", "star"], self.calls["after", "planted"] = (5000, 5800), 1010, 1030
+        self.asked["fits"]["after"] = {"answer": "", "error": "memory limit"}
+        self.asked["after"]["after"] = {"answer": "", "error": "refused"}
+        self.report()
+        self.assertIn("; 1 of 1 simulated rows to be timed: other, not known: after; ", night.table(self.said).splitlines()[0])
+        self.assertEqual([row["row"] for row in self.said["rows"]], ["star", "fits", "other", "after", "planted"])
+        self.wrong = (5000, 5000)
+        self.report()
+        self.assertIn("; 0 of 1 simulated rows to be timed, not known: after; ", night.table(self.said).splitlines()[0])
+        self.last = "1\trows 7"
+        self.report()
+        self.assertIn("; 0 of 0 simulated rows to be timed, not known: after, other; ", night.table(self.said).splitlines()[0])
 
     def test_another_route_stands_beside_the_figure(self):
         self.asked["other"]["after"]["operators"] = ["merge join"]

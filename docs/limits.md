@@ -305,13 +305,27 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
 - Under `owl2-dl`, a commit whose consistency check isn't decided
   (a budget or the timeout) goes through, and `dl.consistency` reads `unknown`. No answer is then
   complete ([consistency](spec/reasoning-semantics.md#consistency)). Raise `dl.timeout`
-  and the `dl.*` budgets ([configuration](ops/config-reference.md#reasoner)).
+  and the `dl.*` budgets ([configuration](ops/config-reference.md#reasoner)). At the defaults a
+  SPARQL update over HTTP has 60 s (`budgets.update_timeout`), its OWL 2 DL check included,
+  while the check's own limit (`dl.timeout`) is 30 min: an update whose time runs out during
+  the check is answered `408`, and nothing is written. To let such an update finish, raise
+  `budgets.update_timeout` or lower `dl.timeout`, leaving time for the rest of the update;
+  where the check runs out of its own time without a decision, the update can go through, with
+  `dl.consistency` reading `unknown`.
 - Under `owl2-dl`, the datatypes of the standard vocabularies outside the OWL 2 datatype map
   (`xsd:date`, `xsd:gYear`, `xsd:duration` and the like) have no values the checks read.
   Where such a value can decide a clash (under a range, a functional property or a
   cardinality, or compared), the consistency is `unknown` and no read is `complete`; a date
   nothing reads changes nothing. Use `xsd:dateTime`, which is in the map, where you can
   ([`owl2-dl`](spec/reasoning-semantics.md#owl2-dl-owl-2-dl-answers-with-their-completeness)).
+- <a id="outside-datatype-map"></a>Under `owl2-dl`, the exact engines count only the values of the OWL 2
+  datatype map, so where an ontology's data ranges leave out every datatype of the map, neither
+  `complete` nor `sound-only` can be relied on: an answer or a report can hold what doesn't
+  follow, and a write that is consistent can be refused.
+- <a id="unnamed-unions-changed"></a>With `reasoner.unnamed_classes = "skip"`, a write that changes which
+  unnamed unions are left out is judged with the memberships from before it: a write that
+  contradicts the data can be accepted, and the store says so only after the inferences are
+  rebuilt.
 - Under `reasoner.equality = "compact"`, two cases are checked less than under the default
   (`representatives`) and `replicate`. Where they matter, use the default
   ([`reasoner.equality`](ops/config-reference.md#reasoner.equality)).
@@ -506,7 +520,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   the other disjointness axioms: the repeated operand is empty. Under the Direct Semantics the
   operands are a set, so an ontology consistent under that reading can be refused here; the
   reader's report names the repeat. Under `owl2-dl` the operands are read as a set, and a repeat
-  counts once. A list with only one distinct operand is still refused once it has a member
+  counts once, except where the EL classifier answers (the report's `engine` says `el`): it still
+  reads a repeat by position. A list with only one distinct operand is still refused once it has a member
   (`owl:AllDisjointClasses ( :A :A )` with `:x a :A`, or `owl:AllDifferent ( :a :a )`), and
   `owl:disjointUnionOf ( :A :A )` makes its class empty.
 - A negative property assertion through an inverse property, committed after the statement it
@@ -572,7 +587,10 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   ([what a commit does](what-it-covers.md#what-a-commit-does),
   [storage](spec/02-storage-and-transactions.md#bulk-loads)), so neither SHACL nor the OWL 2 DL
   consistency check runs. To have the checks, load over HTTP (Graph Store), or validate after
-  the load with `GET /dataset/shacl`.
+  the load with `GET /dataset/shacl`. When a bulk load publishes a new revision, the store's
+  `consistency` reads `unknown` and reasoned answers are `not-certified` until the next rebuild
+  of the inferences; the rebuild applies the rules, and under `owl2-dl` it records no verdict
+  of the full OWL 2 DL check.
 - Under `owl2-dl`, a large `owl:sameAs` class is proven member by member, which can be slow. At a budget the answer
   is `sound-only` and partial. Proofs per class are planned for v1.6. Raise `dl.timeout` and the `dl.*` budgets.
 - Under `owl2-dl`, a read whose candidates the exact services must each refute (all members of

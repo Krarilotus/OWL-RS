@@ -5,6 +5,7 @@ Spec: benches/PROTOCOL.md (every system of a comparison on the same CPUs and the
 container's) and fleet Spec 9 as tests/test_launch_owner.py reads it (every container of a declared job matches
 one declared container, by memory and CPUs). So a job's one declaration is the memory and CPUs every container of
 it runs under, NRESE's and its comparators' alike."""
+import contextlib
 import os
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "fast"))
 import isolation  # noqa: E402,F401
 import compete_fleet  # noqa: E402
 import fast  # noqa: E402
+from suitekit import adapters  # noqa: E402
 from test_job_namespace import BASH  # noqa: E402  (Git's bash on Windows, not WSL's launcher)
 
 CASE = {"name": "mixed", "cap_gb": 4, "semantics": "none", "data": "gen:x", "tool": "tableau",
@@ -66,7 +68,7 @@ class CompeteJobs(unittest.TestCase):
     def test_each_kind_of_comparator_is_a_job_whose_one_declaration_every_container_runs_under(self):
         jobs, skipped = made()
         by_kind = {job["env"]["COMPETE_KIND"]: job for job in jobs}
-        self.assertEqual(sorted(by_kind), ["dl", "suite"])
+        self.assertEqual(sorted(by_kind), ["dl", "rewritten", "suite"])
         # The suite's stores at the suite's floor of 8 GB, the DL kit's at its JVM's 10 GB (compete.DL_MEMORY_GB).
         for kind, memory in (("suite", 8), ("dl", 10)):
             job = by_kind[kind]
@@ -86,15 +88,30 @@ class CompeteJobs(unittest.TestCase):
             # The suite times through its own client, built before compete runs (compete passes --skip-build).
             self.assertLess(job_argv[2].index("benches/nrese-bench-harness/Cargo.toml"), job_argv[2].index("fast.py compete"))
 
-    def test_a_system_s_pair_no_job_runs_stays_out_of_the_job_of_its_other_pair(self):
-        # A name alone selected both of a store's pairs inside the job: the rewritten one asked for more memory than
+    def test_a_rewritten_pair_has_a_job_of_its_own_whose_declaration_its_printer_asks_for(self):
+        # A name alone selected both of a store's pairs inside one job: the rewritten one asked for more memory than
         # the job declares, and the job ended before any store ran.
-        case = {**CASE, "semantics": "owl2-rl", "queries": "lubm", "systems": ["qlever:closure", "qlever:rewritten"]}
-        (job,), skipped = made(case)
-        self.assertEqual(len(skipped), 1)
-        named = set(step(job)[-3].split(","))
-        self.assertEqual(compete_fleet.compete.comparators(case, named), [("qlever", "closure")])
-        self.assertEqual(compete_fleet.compete.comparators(case, {"qlever"}), [("qlever", "closure"), ("qlever", "rewritten")])
+        for cap, memory in ((4, 8), (6, 12)):
+            case = {**CASE, "cap_gb": cap, "semantics": "owl2-rl", "queries": "lubm", "systems": ["qlever:closure", "qlever:rewritten"]}
+            by_kind = {job["env"]["COMPETE_KIND"]: job for job in made(case)[0]}
+            pairs = {kind: compete_fleet.compete.comparators(case, set(step(job)[-3].split(","))) for kind, job in by_kind.items()}
+            self.assertEqual(pairs, {"suite": [("qlever", "closure")], "rewritten": [("qlever", "rewritten")]})
+            asked, job = [], by_kind["rewritten"]
+            with self.subTest(cap=cap), tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {**job["env"], "FLEET_JOB": job["id"]}), \
+                    patch.object(fast, "RUNTIME", "docker"), patch.object(fast, "SCRATCH", Path(tmp)), patch.object(fast, "pinned", side_effect=str), \
+                    patch.object(fast, "queries_path", return_value="/q"), patch.object(fast, "data_file", return_value="/d"), \
+                    patch.object(fast, "docker", lambda argv, **_: asked.append(argv) or subprocess.CompletedProcess(argv, 0, "", "")):
+                compete_fleet.compete.print_queries(case)
+                self.assertEqual(job["containers"], [{"name": "compete", "memory_gb": memory, "cpus": 8}])
+                self.assertEqual(asked[0][asked[0].index("--memory") + 1], f"{memory * 2**30}b")
+                # Its stores run under the same, and the suite is told so: what it is told is what its record names.
+                with patch.object(fast, "quiet_slot", lambda _: contextlib.nullcontext()), \
+                        patch.object(compete_fleet.compete, "results_home", lambda: Path(tmp).resolve()), \
+                        patch.object(fast.hosts, "launch", return_value=subprocess.CompletedProcess([], 0)) as launched:
+                    compete_fleet.compete.suite_run(case, "plain", ["qlever"], 1, "stamp")
+                told = launched.call_args.kwargs["environ"]
+                store = adapters.Context(None, fast.ROOT, fast.ROOT, fast.ROOT, adapters.Mount("-", "/data"), [], 60, told, "t")
+                self.assertEqual((told["DOCKER_MEMORY"], store.memory), (f"{memory}g", f"{memory * 2**30}b"))
 
     def test_a_dl_job_runs_the_kit_s_image_of_its_own_checkout(self):
         # Under its one tag a host may still have an older image, whose runner starts Konclude without its CPUs. The
@@ -124,9 +141,9 @@ class CompeteJobs(unittest.TestCase):
         self.assertFalse(compete_fleet.held("0" * 40, head))
 
     def test_what_these_jobs_cannot_run_is_listed_not_run(self):
-        # A licensed store needs its licence; a rewritten query set's printer asks its own memory.
+        # A licensed store needs its licence.
         jobs, skipped = made()
-        self.assertEqual([entry.split(" (")[0] for entry in sorted(skipped)], ["mixed graphdb:plain", "mixed qlever:rewritten"])
+        self.assertEqual([entry.split(" (")[0] for entry in sorted(skipped)], ["mixed graphdb:plain"])
         self.assertNotIn("graphdb", " ".join(" ".join(step(job)) for job in jobs))
 
     def test_the_cases_with_small_answers_run_every_store_they_declare(self):
@@ -229,6 +246,24 @@ class UnmeasuredUnderADeclaration(unittest.TestCase):
             self.assertEqual(argv[argv.index("--memory") + 1], f"{10 * 2**30}b")
             with self.assertRaises(ValueError):
                 fast.container("case", 8, ["true"])
+
+    def test_a_data_generator_keeps_to_a_smaller_declaration(self):
+        # custom-tc's job declares the case's 6 GB for its containers; its data is made within them.
+        case = next(c for c in fast.load_cases() if c["name"] == "custom-tc")
+        self.assertEqual(case["cap_gb"], 6)
+        declared = {"FLEET_JOB": "j", "NRESE_SUITE_MEMORY_GB": "6", "NRESE_SUITE_CPUS": "4"}
+        found = [SimpleNamespace(returncode=1, stdout="", stderr="")] * 2
+        made = SimpleNamespace(returncode=0, stdout='{"expect": {"pairs": 1}}', stderr="")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, declared), \
+                patch.object(fast, "RUNTIME", "docker"), patch.object(fast, "SCRATCH", Path(tmp)), \
+                patch.object(fast, "FAST_LOCK", Path(tmp) / "fast.lock"), \
+                patch.object(fast, "seed_from_inputs", return_value=False), \
+                patch.object(fast, "files", side_effect=found), \
+                patch.object(fast, "pinned", side_effect=lambda tag: tag), \
+                patch.object(fast, "docker", return_value=made) as docker:
+            self.assertEqual(fast.ensure_data(case["data"]), {"pairs": 1})
+        argv = docker.call_args.args[0]
+        self.assertEqual(argv[argv.index("--memory") + 1], f"{6 * 2**30}b")
 
 
 if __name__ == "__main__":

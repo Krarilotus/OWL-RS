@@ -8,7 +8,7 @@
 //!     [--conflict-order] [--dynamic-backtracking] [--check-retraction] [--no-merge-filter]
 //!     [--exact-provenance] [--no-lazy-definitions] [--no-complements]
 //!     [--memory-mib N] [--max-memory-mib N] [--max-nodes N] [--max-branch-points N]
-//!     [--max-merges N] FILE...
+//!     [--max-merges N] [--settings] FILE...
 //! ```
 //!
 //! Budgets: none is built in (`nrese_dl::limits`); each option sets one, 0 for none:
@@ -24,6 +24,8 @@
 //! corpora have it) or RDF/XML. Prints one line per file (functional syntax: `parse_ms`
 //! is reading the text, `read_ms` the functional-syntax reader):
 //! `file<TAB>answer<TAB>parse_ms=… read_ms=… normalise_ms=… <telemetry><TAB>reason`.
+//! Standard error has the settings first (`settings "…"`; with `--settings` them alone, no file read)
+//! and each file's times once more to the nanosecond (`times<TAB>file<TAB>parse_ms=… … time_digits=6`).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -177,6 +179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut timeout, mut files) = (0u64, Vec::new());
     let mut envelope_mib = 0u64;
     let mut exact_provenance = false;
+    let mut settings_only = false;
     let mut config = Config::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -216,6 +219,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let n: u64 = args.next().ok_or("--max-merges N")?.parse()?;
                 config.max_merges = (n > 0).then_some(n);
             }
+            "--settings" => settings_only = true,
             _ => files.push(arg),
         }
     }
@@ -223,6 +227,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         timeout: (timeout > 0).then(|| Duration::from_secs(timeout)),
         ..config
     };
+    let options = Options {
+        expand_at_most_up_to: config.expand_at_most_up_to,
+        lazy_definitions: config.lazy_definitions && !config.keep_model,
+        complements: config.complements && !config.keep_model,
+        exact_provenance,
+        max_clause_variables: nrese_dl::tableau::MAX_CLAUSE_VARIABLES,
+    };
+    // What the runs are configured with, one line of stderr (every option above, never data): a comparison of two
+    // builds refuses a pair that differs (benches/suite/suitekit/paired.py). `--settings`: it alone.
+    eprintln!(
+        "settings {:?}",
+        format!("{config:#?}\noptions: {options:#?}\nenvelope_mib: {envelope_mib}")
+    );
+    if settings_only {
+        return Ok(());
+    }
     for path in files {
         // Each file's runs in an envelope of their own.
         let config = Config {
@@ -240,16 +260,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         let at = Instant::now();
-        let normalised = normalise_with(
-            &ontology,
-            Options {
-                expand_at_most_up_to: config.expand_at_most_up_to,
-                lazy_definitions: config.lazy_definitions && !config.keep_model,
-                complements: config.complements && !config.keep_model,
-                exact_provenance,
-                max_clause_variables: nrese_dl::tableau::MAX_CLAUSE_VARIABLES,
-            },
-        );
+        let normalised = normalise_with(&ontology, options);
         let normalise_time = at.elapsed();
         if std::env::var_os("NRESE_CLAUSE_STATS").is_some() {
             clause_stats(&ontology, &normalised);
@@ -267,6 +278,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Answer::Unsupported(why) | Answer::GaveUp(why) => why.clone(),
             _ => String::new(),
         };
+        let whole = started.elapsed();
         println!(
             "{path}\t{}\tparse_ms={:.3} read_ms={:.3} normalise_ms={:.3} {} axioms={} clauses={} whole_ms={:.3}\t{reason}",
             out.answer.class(),
@@ -276,10 +288,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             out.telemetry,
             ontology.axioms.len(),
             normalised.clauses.len(),
-            started.elapsed().as_secs_f64() * 1000.0,
+            whole.as_secs_f64() * 1000.0,
+        );
+        eprintln!(
+            "times\t{path}\t{}",
+            to_the_nanosecond([parsed, read_time, normalise_time], &out.telemetry, whole)
         );
     }
     Ok(())
+}
+
+/// A run's times once more, in milliseconds with six decimals, for stderr: stdout prints three, and a phase of a
+/// few microseconds reads a third slower on one step of that. `time_digits` says how many a reader has.
+fn to_the_nanosecond(
+    [parse, read, normalise]: [Duration; 3],
+    t: &nrese_dl::tableau::Telemetry,
+    whole: Duration,
+) -> String {
+    [
+        ("parse", parse),
+        ("read", read),
+        ("normalise", normalise),
+        ("compile", t.compile),
+        ("saturate", t.saturate),
+        ("blocking", t.blocking),
+        ("expand", t.expand),
+        ("search", t.search),
+        ("datatypes", t.datatypes),
+        ("total", t.total),
+        ("whole", whole),
+    ]
+    .iter()
+    .map(|(name, d)| format!("{name}_ms={:.6} ", d.as_secs_f64() * 1000.0))
+    .chain(["time_digits=6".to_owned()])
+    .collect()
 }
 
 /// Clauses per kind of the axiom they come from (first source), and body and head sizes.

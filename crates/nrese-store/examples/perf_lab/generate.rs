@@ -157,11 +157,13 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "ql-memberships" => ql_memberships(&params, &mut nt, &commits)?,
         "batches" => batches(&params, &mut nt, &commits)?,
         "geo" => geo(&params, &mut rng, &mut nt)?,
+        "tiny" => tiny(&params, &mut nt)?,
         "text" => text(&params, &mut rng, &mut nt, out)?,
         "vectors" => vectors(&params, &mut rng, &mut nt)?,
         "rdf12" => rdf12(&params, &mut rng, &mut nt)?,
         "turtle" => turtle(&params, &mut nt)?,
         "graph" => graph(&params, &mut rng, &mut nt)?,
+        "takers" => takers(&params, &mut rng, &mut nt)?,
         "twins" => twins(&params, &mut rng, &mut nt, out)?,
         "dl-transitive" => dl_transitive(&params, &mut nt)?,
         "dl-number" => dl_number(&params, &mut nt)?,
@@ -1022,6 +1024,90 @@ fn kinds(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     Ok(e)
 }
 
+/// The axiom that generates `p`: every `C` has one, whether it is stated or not.
+fn some_p(nt: &mut Nt) -> std::io::Result<()> {
+    nt.t("_:r", &rdf("type"), &owl("Restriction"))?;
+    nt.t("_:r", &owl("onProperty"), &ex("p"))?;
+    nt.t("_:r", &owl("someValuesFrom"), &owl("Thing"))?;
+    nt.t(&ex("C"), &rdfs("subClassOf"), "_:r")
+}
+
+/// For questions of a few rows under OWL 2 QL. `things` of class `C`, each with a text, every second
+/// pair with a stated `p`, two in two hundred with a `few`; two have the word rare in a text, one of
+/// them with no `p` but the axiom's. One more, of no class, is `few` and rare and has no `p`. Beside
+/// them 20 outer rows, every second with a value, and a named subject for each value: every fourth
+/// is beta, the others alpha. The answers: the `few` with a `p`, the rare with one, and the outer
+/// rows for which an alpha has their value; without a value any alpha is one.
+///
+/// With `scarce=1` three more texts have the word scarce, two of them of subjects with a stated `p`,
+/// the third's has none. Then `hits` are the texts with the word
+/// rare, `beside` each of them with each `few` that has a `p`, `outputs` each with each stated `p`,
+/// and `scarce` those of the scarce with one. `axioms` adds so many classes that have a property
+/// nobody asks about, with a class and a property above them.
+fn tiny(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
+    some_p(nt)?;
+    let (label, few, one) = (ex("label"), ex("few"), typed(1, "integer"));
+    let mut kept = 0;
+    for i in 0..p.get("things", 2_000) {
+        let x = ex(format!("x{i}"));
+        nt.t(&x, &rdf("type"), &ex("C"))?;
+        nt.t(&x, &label, &format!("\"common {i}\""))?;
+        if i % 4 < 2 {
+            nt.t(&x, &ex("p"), &ex(format!("y{i}")))?;
+        }
+        if i % 200 < 2 {
+            nt.t(&x, &few, &one)?;
+            kept += 1;
+        }
+    }
+    for (x, text) in [
+        ("x0", "\"rare\""),
+        ("x2", "\"rare too\""),
+        ("odd", "\"rare\""),
+    ] {
+        nt.t(&ex(x), &label, text)?;
+    }
+    nt.t(&ex("odd"), &few, &one)?;
+    if p.get("scarce", 0) == 1 {
+        for (x, text) in [("x0", "scarce"), ("x4", "scarce too"), ("odd", "scarce")] {
+            nt.t(&ex(x), &label, &format!("\"{text}\""))?;
+        }
+    }
+    for i in 0..p.get("axioms", 0) {
+        let (class, property, some) = (ex(format!("D{i}")), ex(format!("q{i}")), format!("_:q{i}"));
+        nt.t(&class, &rdfs("subClassOf"), &ex(format!("E{i}")))?;
+        nt.t(&some, &rdf("type"), &owl("Restriction"))?;
+        nt.t(&some, &owl("onProperty"), &property)?;
+        nt.t(&some, &owl("someValuesFrom"), &owl("Thing"))?;
+        nt.t(&class, &rdfs("subClassOf"), &some)?;
+        nt.t(&property, &rdfs("subPropertyOf"), &ex(format!("r{i}")))?;
+    }
+    for i in 0..20 {
+        let (s, m, g) = (
+            ex(format!("s{i}")),
+            ex(format!("m{i}")),
+            ex(format!("g{i}")),
+        );
+        let name = if i % 4 == 0 { "beta" } else { "alpha" };
+        nt.t(&m, &ex("name"), &format!("\"{name} {i}\""))?;
+        nt.t(&m, &ex("p"), &g)?;
+        nt.t(&s, &ex("in"), &ex("all"))?;
+        if i % 2 == 0 {
+            nt.t(&s, &ex("v"), &g)?;
+        }
+    }
+    let mut e = Expect::new();
+    e.insert("few".into(), json!(kept));
+    e.insert("rare".into(), json!(2));
+    e.insert("found".into(), json!(15));
+    let stated = (0..p.get("things", 2_000)).filter(|i| i % 4 < 2).count() as u64 + 20;
+    e.insert("hits".into(), json!(3));
+    e.insert("beside".into(), json!(3 * kept));
+    e.insert("outputs".into(), json!(3 * stated));
+    e.insert("scarce".into(), json!(2));
+    Ok(e)
+}
+
 /// For an EXISTS under OWL 2 QL: `rows` outer rows, every fourth with one of `values` values, every
 /// fourth with one that no other statement has, half without; inside, `matches` rows of `p`, over
 /// all those values, and as many of `k`, with the same subjects or, with `apart=1`, other ones but
@@ -1030,10 +1116,7 @@ fn kinds(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
 fn outer(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     let (rows, values) = (p.get("rows", 20), p.get("values", 100).max(1));
     let (matches, apart) = (p.get("matches", 20), p.get("apart", 0) == 1);
-    nt.t("_:r", &rdf("type"), &owl("Restriction"))?;
-    nt.t("_:r", &owl("onProperty"), &ex("p"))?;
-    nt.t("_:r", &owl("someValuesFrom"), &owl("Thing"))?;
-    nt.t(&ex("C"), &rdfs("subClassOf"), "_:r")?;
+    some_p(nt)?;
     nt.t(&ex("a"), &rdf("type"), &ex("C"))?;
     let mut asked = Vec::new();
     for i in 0..rows {
@@ -1502,6 +1585,32 @@ fn graph(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
     Ok(e)
 }
 
+/// People who each take three things in a row of a ring of courses and, after them, a quarter as
+/// many clubs; every twentieth of them is no `Person`. `students`: the people who take a course.
+fn takers(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
+    let (people, courses) = (p.get("people", 20_000), p.get("courses", 4000));
+    let ring = courses + courses / 4;
+    let mut students = 0u64;
+    for c in 0..ring {
+        let class = if c < courses { "Course" } else { "Club" };
+        nt.t(&ex(format!("c{c}")), &rdf("type"), &ex(class))?;
+    }
+    for i in 0..people {
+        let (u, person, start) = (ex(format!("u{i}")), i % 20 != 0, rng.below(ring));
+        let class = if person { "Person" } else { "Guest" };
+        nt.t(&u, &rdf("type"), &ex(class))?;
+        let mut takes = false;
+        for c in (0..3).map(|k| (start + k) % ring) {
+            nt.t(&u, &ex("takesCourse"), &ex(format!("c{c}")))?;
+            takes |= c < courses;
+        }
+        students += u64::from(person && takes);
+    }
+    let mut e = Expect::new();
+    e.insert("students".into(), json!(students));
+    Ok(e)
+}
+
 /// Blank nodes that canonicalisation must not branch on: one node with `twins` equal
 /// children, and `rings` rings of `ring` nodes (automorphisms that aren't twins). Also
 /// writes `OUT.shuffled.nt`, the same graph with other labels in another order: both
@@ -1581,6 +1690,8 @@ fn dl_transitive(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     }
     let mut e = Expect::new();
     e.insert("answer".into(), json!("consistent"));
+    // Every D has a part in every other, so all C are one class and every D is below each of them.
+    e.insert("subsumptions".into(), json!(2 * n * n - n));
     Ok(e)
 }
 
@@ -2365,6 +2476,92 @@ mod page_text_and_document_tests {
             assert_eq!(expect["in_p"], answers.0);
             assert_eq!(expect["not_in_both"], answers.1);
         }
+    }
+
+    /// Spec: the answers are those of the three questions read by their definition, where a `C` has a
+    /// `p` by the axiom. Each question has a row that fails, and one is answered by the axiom alone.
+    #[test]
+    fn tiny_questions_have_the_answers_their_data_says() {
+        let (expect, lines) = answered(super::tiny, &[("things", 600)]);
+        let of = |p: &str| {
+            let p = super::ex(p);
+            let rows = lines.iter().filter(move |line| line[1] == p);
+            rows.map(|[s, _, o]| (s, o)).collect::<Vec<_>>()
+        };
+        let (stated, names, values) = (of("p"), of("name"), of("v"));
+        let has_p = |s: &String| stated.iter().any(|(x, _)| *x == s);
+        let class = [super::rdf("type"), super::ex("C")];
+        let is_c = |s: &String| {
+            lines
+                .iter()
+                .any(|[x, p, o]| x == s && [p, o] == [&class[0], &class[1]])
+        };
+        let few: Vec<_> = of("few").into_iter().map(|(s, _)| s).collect();
+        let rare = of("label").into_iter().filter(|(_, o)| o.contains("rare"));
+        let rare: Vec<_> = rare.map(|(s, _)| s).collect();
+        let with_p = |of: &[&String]| of.iter().filter(|s| has_p(s) || is_c(s)).count();
+        let alpha = |m: &String| names.iter().any(|(x, o)| *x == m && o.contains("alpha"));
+        let outer = of("in");
+        let found = outer.iter().filter(|(s, _)| {
+            let value = values.iter().find(|(x, _)| x == s).map(|(_, o)| *o);
+            let mut inner = stated.iter().filter(|(m, _)| alpha(m));
+            inner.any(|(_, o)| value.is_none_or(|value| value == *o))
+        });
+        let found = found.count();
+        assert_eq!((few.len(), with_p(&few)), (7, 6));
+        assert_eq!((rare.len(), with_p(&rare)), (3, 2));
+        assert_eq!(rare.iter().filter(|s| has_p(s)).count(), 1);
+        assert_eq!((outer.len(), found), (20, 15));
+        assert_eq!(
+            [&expect["few"], &expect["rare"], &expect["found"]],
+            [6, 2, 15]
+        );
+    }
+
+    /// Spec: the texts to search in change no answer to the three questions, and the searches' answers are
+    /// those of their definition: every hit alone, with each `few` that has a `p`, with each statement
+    /// of `p`; and of the scarce, those with a `p`, both stated. The axioms name nothing that is asked.
+    #[test]
+    fn more_texts_and_axioms_leave_the_tiny_questions_as_they_are() {
+        let (plain, few_lines) = answered(super::tiny, &[("things", 600)]);
+        let (expect, lines) = answered(
+            super::tiny,
+            &[("things", 600), ("scarce", 1), ("axioms", 5)],
+        );
+        assert!(few_lines.iter().all(|line| lines.contains(line)));
+        for same in ["few", "rare", "found", "hits", "beside", "outputs"] {
+            assert_eq!(plain[same], expect[same], "{same}");
+        }
+        let of = |p: &str| {
+            let p = super::ex(p);
+            let rows = lines.iter().filter(move |line| line[1] == p);
+            rows.map(|[s, _, o]| (s, o)).collect::<Vec<_>>()
+        };
+        let (labels, stated) = (of("label"), of("p"));
+        let hits = |word: &str| {
+            let found = labels
+                .iter()
+                .filter(|(_, o)| o.split(['"', ' ']).any(|w| w == word));
+            found.map(|(s, _)| *s).collect::<Vec<_>>()
+        };
+        let has_p = |s: &&&String| stated.iter().any(|(x, _)| x == *s);
+        let (rare, scarce) = (hits("rare"), hits("scarce"));
+        assert_eq!((rare.len(), scarce.len()), (3, 3));
+        assert_eq!(expect["hits"], rare.len());
+        assert_eq!(expect["scarce"], scarce.iter().filter(has_p).count());
+        assert_eq!(expect["outputs"], rare.len() * stated.len());
+        // The one `few` that is no `C` has no `p` (the test above).
+        assert_eq!(expect["beside"], rare.len() * (of("few").len() - 1));
+        let asked = ["p", "few", "label", "name", "in", "v", "C"].map(super::ex);
+        let more = lines
+            .iter()
+            .filter(|line| !few_lines.contains(line) && line[1] != super::ex("label"));
+        let more: Vec<_> = more.collect();
+        assert_eq!(more.len(), 30);
+        assert!(
+            more.iter()
+                .all(|line| line.iter().all(|term| !asked.contains(term)))
+        );
     }
 
     /// Spec: `bare` texts have no `@` but a word that ends in `q`, a digit and `z`, every digit in

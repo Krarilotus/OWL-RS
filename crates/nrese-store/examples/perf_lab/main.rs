@@ -30,7 +30,8 @@
 //!   that also has long ones). The result is serialised as the server
 //!   would (TSV for SELECT, JSON for ASK, N-Triples for CONSTRUCT/DESCRIBE) into a
 //!   counting sink, so evaluation, term decoding and serialisation are all included.
-//! - **Report:** rows, p50, min and max per query, peak memory (Linux), and a JSON file
+//! - **Report:** its settings (`settings`; with `--settings` them alone, no data read), rows,
+//!   p50, min and max per query, peak memory (Linux), and a JSON file
 //!   for `benches/baselines/`. `--baseline` adds the ratio against an earlier JSON report.
 //!   `--shapes` loads a SHACL shapes file into the shapes graph and times validating the
 //!   data against it (`--runs` times), before the queries; `--shacl-report FILE` writes
@@ -351,6 +352,28 @@ mod freed_tests {
         assert_eq!(freed, Some(4096));
     }
 
+    /// Spec: the tests of one process share the two switches, and some call `run`. A run without
+    /// the options leaves a count that is on, or a measurement beside it would read nothing.
+    #[test]
+    fn a_run_leaves_a_count_that_is_on() {
+        use std::sync::atomic::Ordering;
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("nrese-switches-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        std::fs::write(dir.join("q.rq"), "SELECT (7 AS ?n) {}").expect("written");
+        let raw = vec!["--queries".to_owned(), dir.display().to_string()];
+        let args = super::parse_args(raw).expect("arguments");
+        let switches = [&super::COUNT_ALLOCATIONS, &super::COUNT_LIVE];
+        let before = switches.map(|switch| switch.swap(true, Ordering::SeqCst));
+        let ended = super::run(&args, &mut super::Report::default()).map_err(|e| e.to_string());
+        let on = switches.map(|switch| switch.load(Ordering::SeqCst));
+        for (switch, was) in switches.into_iter().zip(before) {
+            switch.store(was, Ordering::SeqCst);
+        }
+        std::fs::remove_dir_all(&dir).expect("removed");
+        assert_eq!((ended, on), (Ok(()), [true, true]));
+    }
+
     /// `--count-allocations` alone counts calls and bytes, as base's perf lab does: the live
     /// count (and so its peaks) stays where it was, however much is held. (Holding `ONE`: no
     /// `bytes_freed_by` switches live counting on meanwhile.)
@@ -478,6 +501,8 @@ struct Args {
     json: Option<PathBuf>,
     baseline: Option<PathBuf>,
     explain: bool,
+    /// Report the settings and stop before any data is read.
+    settings: bool,
     faults: bool,
     qerror: bool,
     format: SolutionsResultFormat,
@@ -550,6 +575,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         json: None,
         baseline: None,
         explain: false,
+        settings: false,
         faults: false,
         qerror: false,
         format: SolutionsResultFormat::Tsv,
@@ -627,6 +653,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
             "--json" => args.json = Some(value()?.into()),
             "--baseline" => args.baseline = Some(value()?.into()),
             "--explain" => args.explain = true,
+            "--settings" => args.settings = true,
             "--faults" => args.faults = true,
             "--results" => args.results = Some(value()?.into()),
             "--qerror" => args.qerror = true,
@@ -1346,7 +1373,7 @@ impl Report {
             ));
         }
         format!(
-            "{{\n  \"label\": {label:?},\n  \"open_s\": {:.6},\n  \"load_s\": {:.6},\n  \"peak_mib\": {},\n  \"cgroup_peak_mib\": {},\n  \"sum_p50_ms\": {:.3},{}{}\n  \"queries\": [\n{}\n  ]\n}}\n",
+            "{{\n  \"label\": {label:?},\n  \"open_s\": {:.6},\n  \"load_s\": {:.6},\n  \"peak_mib\": {},\n  \"cgroup_peak_mib\": {},\n  \"sum_p50_ms\": {:.TIME_DIGITS$},{}{}\n  \"queries\": [\n{}\n  ]\n}}\n",
             self.open_s,
             self.load_s,
             memory.map_or("\"unread\"".to_owned(), |(peak, _)| peak.to_string()),
@@ -1363,6 +1390,26 @@ impl Report {
 
 /// Whose reads the queries are (`--read-graphs`); every graph when unset.
 static SCOPE: std::sync::OnceLock<nrese_store::ReadScope> = std::sync::OnceLock::new();
+
+/// The decimals of every millisecond in the report: to the nanosecond the clock is read in (a report to the
+/// microsecond read 3 -> 4 us as a third more). The report says it (`time_digits`), so that a reader
+/// knows a time's precision and needn't guess it from its values.
+pub(crate) const TIME_DIGITS: usize = 6;
+
+/// What the run is configured with, in the report (`settings`): a comparison of two trees refuses a pair that
+/// differs (benches/suite/suitekit/paired.py). Every field of the store's settings, by their own `Debug`, so that
+/// a new one can't be left out; the process's memory limit as resolved, since its default is a share.
+fn settings(args: &Args, config: &StoreConfig) -> String {
+    format!(
+        "{config:#?}\nprocess_memory_limit: {:?}\nquery_memory_limit: {:?}\nthreads: {:?}\nmachine_threads: {:?}",
+        config
+            .process_memory_bytes
+            .bytes_with(nrese_store::memory::capacity),
+        QUERY_MEMORY.get(),
+        args.threads,
+        std::thread::available_parallelism().ok(),
+    )
+}
 
 /// Each query's memory limit in bytes (`NRESE_MAX_QUERY_MEMORY_BYTES`, as the server's request
 /// limit); none when unset or 0, the lab's default.
@@ -1456,7 +1503,9 @@ fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::err
 }
 
 fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(threads) = args.threads {
+    if let Some(threads) = args.threads
+        && !args.settings
+    {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build_global()?;
@@ -1524,8 +1573,18 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             .unwrap_or(config.total_query_memory_bytes),
         ..config
     };
-    COUNT_ALLOCATIONS.store(args.count_allocations, Ordering::Relaxed);
-    COUNT_LIVE.store(args.count_live, Ordering::Relaxed);
+    report
+        .sections
+        .push(("time_digits", TIME_DIGITS.to_string()));
+    report
+        .sections
+        .push(("settings", format!("{:?}", settings(args, &config))));
+    if args.settings {
+        return Ok(());
+    }
+    // Both begin off. Switched on only: a run in one test must not end a count in another.
+    COUNT_ALLOCATIONS.fetch_or(args.count_allocations, Ordering::Relaxed);
+    COUNT_LIVE.fetch_or(args.count_live, Ordering::Relaxed);
     if let Some(kernel) = &args.kernel {
         report
             .sections
@@ -1707,13 +1766,16 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             args.reason_runs,
             ms(done.phases.modules)
         );
-        let samples: Vec<String> = times.iter().map(|t| format!("{:.3}", ms(*t))).collect();
+        let samples: Vec<String> = times
+            .iter()
+            .map(|t| format!("{:.TIME_DIGITS$}", ms(*t)))
+            .collect();
         report.sections.push((
             "reason",
             format!(
                 "{{\"program\": {:?}, \"asserted\": {}, \"inferred\": {}, \"violations\": {}, \"rounds\": {}, \
-                 \"runs\": {}, \"p50_ms\": {p50:.3}, \"max_ms\": {max:.3}, \"samples_ms\": [{}], \"grounding_ms\": {:.3}, \
-                 \"joins_ms\": {:.3}, \"modules_ms\": {:.3}, \"merge_ms\": {:.3}, \"consistency_ms\": {:.3}, \"bindings\": {}, \"probes\": {}, \"new_facts\": {}, \"passes\": {}}}",
+                 \"runs\": {}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \"samples_ms\": [{}], \"grounding_ms\": {:.TIME_DIGITS$}, \
+                 \"joins_ms\": {:.TIME_DIGITS$}, \"modules_ms\": {:.TIME_DIGITS$}, \"merge_ms\": {:.TIME_DIGITS$}, \"consistency_ms\": {:.TIME_DIGITS$}, \"bindings\": {}, \"probes\": {}, \"new_facts\": {}, \"passes\": {}}}",
                 done.ruleset,
                 done.asserted,
                 done.inferred,
@@ -1771,14 +1833,14 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         }
         let samples: Vec<String> = times
             .iter()
-            .map(|t| format!("{:.3}", t.as_secs_f64() * 1e3))
+            .map(|t| format!("{:.TIME_DIGITS$}", t.as_secs_f64() * 1e3))
             .collect();
         let (p50, _, max) = modes::percentiles(&mut times);
         eprintln!("shacl: {results} results, p50 {p50:.2} ms (max {max:.2})");
         report.sections.push((
             "shacl",
             format!(
-                "{{\"results\": {results}, \"runs\": {}, \"p50_ms\": {p50:.3}, \"max_ms\": {max:.3}, \"samples_ms\": [{}]}}",
+                "{{\"results\": {results}, \"runs\": {}, \"p50_ms\": {p50:.TIME_DIGITS$}, \"max_ms\": {max:.TIME_DIGITS$}, \"samples_ms\": [{}]}}",
                 args.runs,
                 samples.join(", ")
             ),
@@ -1990,7 +2052,9 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         store.prepare_statistics();
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         eprintln!("planner statistics prepared in {ms:.1} ms");
-        report.sections.push(("statistics_ms", format!("{ms:.3}")));
+        report
+            .sections
+            .push(("statistics_ms", format!("{ms:.TIME_DIGITS$}")));
     }
     if let Some((dimension, metric)) = args.prepare_vector_graph {
         let phase = Phase::start();
@@ -2110,7 +2174,10 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             extra.push_str(&format!(",\n      \"cache_hits\": {hits}"));
         }
         if let Some(first) = m.first {
-            extra.push_str(&format!(",\n      \"first_ms\": {:.3}", ms(first)));
+            extra.push_str(&format!(
+                ",\n      \"first_ms\": {:.TIME_DIGITS$}",
+                ms(first)
+            ));
         }
         if let Some(first) = m.first_faults {
             let later = m.faults.unwrap_or(0);
@@ -2143,18 +2210,16 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
                 operators(&store, text)
             ));
         }
-        // Batched samples are means of several executions: reported to the nanosecond.
-        let digits = if batch > 1 { 6 } else { 3 };
         if batch > 1 {
             extra.push_str(&format!(",\n      \"batch\": {batch}"));
         }
         let samples: Vec<String> = m
             .times
             .iter()
-            .map(|t| format!("{:.digits$}", ms(*t)))
+            .map(|t| format!("{:.TIME_DIGITS$}", ms(*t)))
             .collect();
         report.queries.push(format!(
-            "    {{\n      \"name\": \"{name}\",\n      \"rows\": {},\n      \"p50_ms\": {p50:.digits$},\n      \"min_ms\": {min:.digits$},\n      \"max_ms\": {max:.digits$},\n      \"samples_ms\": [{}]{extra}\n    }}",
+            "    {{\n      \"name\": \"{name}\",\n      \"rows\": {},\n      \"p50_ms\": {p50:.TIME_DIGITS$},\n      \"min_ms\": {min:.TIME_DIGITS$},\n      \"max_ms\": {max:.TIME_DIGITS$},\n      \"samples_ms\": [{}]{extra}\n    }}",
             m.rows,
             samples.join(", ")
         ));

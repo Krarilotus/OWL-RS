@@ -38,7 +38,7 @@ SEMANTICS = {"none", "rdfs", "rdfs-full", "rdfs-plus", "owl-horst", "owl2-ql", "
 # rewritten queries, or its own reasoner or service under that name.
 COMPARATOR_SEMANTICS = {"plain", "closure", "rewritten", "rdfs", "rdfs-plus", "owl-horst", "owl2-rl", "owl2-ql",
                         "custom", "el", "dl", "shacl", "text", "geosparql", "federation", "vector"}
-TOOLS = {"perf_lab", "tableau", "classify-el", "classify-horn", "endpoint-classify"}
+TOOLS = {"perf_lab", "tableau", "classify-el", "classify-horn", "endpoint-classify", "endpoint-consistency"}
 OUTCOMES = {"ok", "memory-limit", "gave-up", "timeout", "unsupported", "wrong"}
 
 # A run held at its memory cap until its time limit stopped at that cap: with no swap the kernel can
@@ -84,7 +84,7 @@ KEYS = {
     "semantics", "data", "data_alt", "extra", "setup", "queries", "tool", "args", "env", "repeat", "sweep",
     "tool_loads", "fresh_scratch", "page_cache", "timeout_s", "cap_gb", "metric", "counters",
     # what a right answer and the right route are
-    "check", "pinned", "route", "expect", "reference", "outcome", "known", "frontier",
+    "check", "older", "pinned", "route", "expect", "reference", "outcome", "known", "frontier",
     # the comparators
     "systems", "home_turf", "rewrite", "hangs", "not_run", "settings", "tracks", "guards",
     # a release-gate baseline whose product lacks what the case needs (release_gate.py family_of)
@@ -97,9 +97,17 @@ KEYS = {
 # `wall`, the harness's time of the whole process (fast.py PROCESS_WALL), in which it still counts.
 TOOL_PHASES = {"classify-el": ("read", "normalise", "prepare", "saturate", "assemble", "write"),
                "classify-horn": ("read", "owl", "write"),
-               # The server's answer to GET /dataset/classification (fast.py endpoint_script).
-               "endpoint-classify": ("request",)}
+               # The server's one timed request (fast.py ENDPOINT_TOOLS).
+               "endpoint-classify": ("request",), "endpoint-consistency": ("request",)}
 WHOLE_RUN = "wall"
+
+
+def seconds_step_ms(metric: str) -> float:
+    """What a time the perf lab prints in seconds (fast.py ms_scale()) moves in, in ms: six decimals of a second, but
+    three for the commits' whole time."""
+    return 1.0 if metric == "commits.whole_s" else 1e-3
+
+
 REQUIRED = ("name", "area", "what", "semantics", "data", "metric", "cap_gb", "systems")
 
 
@@ -199,7 +207,17 @@ def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
         absent = c.get("absent", {})
         if not (isinstance(absent, dict) and set(absent) <= BASELINES
                 and all(isinstance(v, str) and v.strip() for v in absent.values())):
-            out.append(f"{where}: absent: a baseline (base, main) and the capability its product lacks")
+            out.append(f"{where}: absent: a baseline (base, main) and the capability its product lacks, or a release "
+                       f"({', '.join(RELEASES)}) in the baseline's place")
+        older = c.get("older", {})
+        for release, own in older.items() if isinstance(older, dict) else [("", None)]:
+            pinned = c.get("check") or {}
+            if not (release in RELEASES and isinstance(own, dict) and set(own) == {"check", "why"}
+                    and isinstance(own["why"], str) and own["why"].strip() and isinstance(own["check"], dict) and own["check"]
+                    and all(type(pinned.get(p)) is type(n) is int and n != pinned[p] and not p.endswith(".rows")
+                            for p, n in own["check"].items())):
+                out.append(f"{where}: older: a release ({', '.join(RELEASES)}), `why`, and its other count (`check`) of a "
+                           "number the case's own `check` pins; never a query's rows, whose times would be of other work")
         if "phases" in c:
             printed = TOOL_PHASES.get(c.get("tool", "perf_lab"))
             if printed is None:
@@ -213,8 +231,33 @@ def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
     return out
 
 
-# The release gate's baselines a case may declare absent (`absent`: the product lacks the capability).
-BASELINES = {"base", "main"}
+# The releases a gate's baselines can be, each by its tree (two commits can hold one release's tree). A new release
+# adds its line.
+RELEASES = {"v1.5.0": "c8fee816ad0f78f66e6242a5a367034819983b08",
+            "v1.5.1": "c4c12933f9110258179ee8290f67546498357bbe"}
+# What an entry naming `base` or `main` speaks of (a case's `absent`, the policy file's `side` and `against`): the build
+# it was written for, whatever a later gate calls by that name. A new entry names a release.
+ENTRY_BUILDS = {"base": "21f41249892e0b15635b522e52f284157685b4c7", "main": "e7a479a33f0bc7879b7b647e1d3373edfd61c0a9"}
+BASELINES = {*ENTRY_BUILDS, *RELEASES}
+
+
+def entry_names(revision: str | None, release: str | None = None) -> frozenset[str]:
+    """The names by which an entry speaks of this baseline: the one rule for all of them."""
+    return frozenset({name for name, build in ENTRY_BUILDS.items() if build == revision} | ({release} & set(RELEASES)))
+
+
+def held_to(case: dict, release: str | None) -> dict:
+    """The case as a side of RELEASE is checked: against that release's own counts (`older`) where the case gives them,
+    else as it is. A third count is wrong either way; the candidate has no release here, so only `check` holds for it."""
+    own = (case.get("older") or {}).get(release)
+    return {**case, "check": {**case["check"], **own["check"]}} if own else case
+
+
+def only_tell(releases: dict[str, str]) -> list[str]:
+    """The baselines (name: release) that only tell: those of an earlier release, where the newest, by its version
+    number, is timed beside them. Without the newest every baseline decides."""
+    newest = max(RELEASES, key=lambda release: [int(n) for n in release[1:].split(".")])
+    return sorted(s for s, r in releases.items() if r != newest) if newest in releases.values() else []
 
 
 # Home turfs of systems without a runner here, named for the catalog (fast.py TURF).

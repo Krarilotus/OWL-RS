@@ -602,8 +602,11 @@ fn a_waiting_write_joins_the_replacement_and_drops_its_reading() {
         StoreService::new(config).unwrap(),
         "ex:x owl:sameAs ex:y . ex:y ex:p ex:z .",
     );
+    let returned = returned();
     let writer = MutationPipeline::new(store.clone(), rl()).prepare_from_start();
     ready(&writer);
+    // Still on its way out, the first preparer could build the replacement, without the pause.
+    returned.recv_timeout(WAIT).unwrap();
     let tx = store.engine().transaction();
     let original = ground_key(tx.base());
     assert!(original.1.is_some());

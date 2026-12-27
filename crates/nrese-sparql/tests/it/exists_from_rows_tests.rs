@@ -331,3 +331,97 @@ fn patterns_that_share_another_variable_hold_together() {
     let all = ["apart", "half", "same"];
     assert_eq!(sorted(rows(&snapshot, text, &options)), all);
 }
+
+/// Spec: no row is left to test, so none of the 4,000 statements an `EXISTS` or a `NOT EXISTS`
+/// matches is read for it, whatever its pattern is and however many graphs are read as one; the
+/// answer is the one of the query as it is written. EXPLAIN says that there was nothing to test.
+#[cfg(debug_assertions)]
+#[test]
+fn a_pattern_is_not_read_for_no_rows() {
+    use nrese_engine::witness::{Site, get};
+    let fill = (0..2_000).flat_map(|i| [format!("x{i} p y{i}"), format!("y{i} q z{i}")]);
+    let statements: Vec<String> = ["a r b", "c t d"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(fill)
+        .collect();
+    let engine = engine(statements.iter().cloned());
+    let mut tx = engine.transaction();
+    for statement in &statements {
+        for graph in ["g", "h"] {
+            let Quad {
+                subject,
+                predicate,
+                object,
+                ..
+            } = quad(statement);
+            tx.insert(Quad::new(subject, predicate, object, ex(graph)).as_ref());
+        }
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let options = QueryOptions::default();
+    let read = |text: &str| {
+        // The first run may work out what the engine keeps.
+        rows(&snapshot, text, &options);
+        let sites = [
+            Site::ScanSteps,
+            Site::ColumnRows,
+            Site::RunProbes,
+            Site::MergeWork,
+        ];
+        let before = sites.map(get);
+        let found = rows(&snapshot, text, &options);
+        let after = sites.map(get);
+        (
+            found,
+            after.iter().sum::<u64>() - before.iter().sum::<u64>(),
+        )
+    };
+    let mut wrong = Vec::new();
+    // On one thread, whose reads are the ones counted.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        for graphs in ["", "FROM :g FROM :h"] {
+            // Neither pattern is empty, their join is.
+            let outer = "?x :r ?v . ?x :t ?w";
+            let (_, alone) = read(&format!("SELECT * {graphs} {{ {outer} }}"));
+            for inner in [
+                "?x :p ?y",
+                "?a ?any ?b",
+                "?x ?any ?y . ?y ?other ?z",
+                "?x :p ?y OPTIONAL { ?y :q ?z }",
+                "?x :p/:q ?z",
+                "?x (:p|:q)+ ?z",
+                "{ ?x :p ?y } UNION { ?y :q ?x }",
+            ] {
+                for not in ["", "NOT "] {
+                    let text =
+                        format!("SELECT * {graphs} {{ {outer} FILTER {not}EXISTS {{ {inner} }} }}");
+                    let (found, all) = read(&text);
+                    let written = QueryOptions {
+                        as_written: true,
+                        ..QueryOptions::default()
+                    };
+                    let said = explain_query(&snapshot, &parse(&text), &options)
+                        .unwrap()
+                        .steps;
+                    let said = said.iter().any(|step| {
+                        step.operator.ends_with(" join")
+                            && step.detail.contains("no row is left to test")
+                    });
+                    let equal = found.is_empty() && rows(&snapshot, &text, &written) == found;
+                    if all > alone + 100 || !equal || !said {
+                        wrong.push(format!(
+                            "{text}: {all} read, {alone} without it; {found:?}, said: {said}"
+                        ));
+                    }
+                }
+            }
+        }
+    });
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

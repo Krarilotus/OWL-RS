@@ -1,0 +1,3 @@
+PREFIX e: <http://example.org/fast/>
+PREFIX bds: <http://www.bigdata.com/rdf/search#>
+SELECT * WHERE { ?s e:in e:all OPTIONAL { ?s e:v ?g } FILTER EXISTS { ?m e:p ?g ; e:name ?t . ?t bds:search "alpha" } }

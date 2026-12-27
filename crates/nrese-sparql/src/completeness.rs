@@ -126,7 +126,10 @@ impl fmt::Display for Reason {
     }
 }
 
-/// Answer counts between a lower and an upper bound (the DL bounds).
+/// Answer counts between a lower and an upper bound (the DL bounds): of the answers each
+/// evaluation found and the candidates it left undecided. Where the status isn't `complete` they
+/// bound nothing: an upper bound that doesn't cover every axiom can lack a certain answer, so
+/// `unresolved` 0 then says only that every candidate seen was decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
     pub lower: u64,

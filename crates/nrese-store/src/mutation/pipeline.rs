@@ -410,7 +410,6 @@ impl MutationPipeline {
             // The violations' list draws on the request's envelope: past it, the list stops
             // and the commit is still rejected (the change is inconsistent either way).
             let report_memory = Arc::new(envelope.part());
-            let working_memory = || self.store.operation_memory();
             // A rebuild's own report judges only over a base its record assessed consistent.
             let replica = self.store.config().replica;
             let base_consistent = matches!(
@@ -426,7 +425,6 @@ impl MutationPipeline {
                     &mut tx,
                     &operation,
                     &report_memory,
-                    &working_memory,
                     base_consistent,
                 )
                 .map_err(|interrupted| write_stop.interrupted(&memory, interrupted, store_error))?;
@@ -746,6 +744,11 @@ impl MutationPipeline {
             let supports = self.store.supports();
             let touched = supports.wants_commits().then(|| supports.touched(&tx));
             let before = tx.base().revision();
+            // Nothing pending publishes no version: keep the one the DL gate checked, only then.
+            let unchanged = dl.as_ref().is_some_and(|(gate, _, _)| gate.record_verdict)
+                && tx.pending() == (0, 0)
+                && tx.inferred_pending() == (0, 0);
+            let base = unchanged.then(|| tx.base().clone());
             // Its rights hold from here through the publication (contracts.md, lock order).
             let rights = ticket.hold_rights()?;
             // In quarantine (the base's record holds the rules' hold) the commit checks only its
@@ -805,11 +808,16 @@ impl MutationPipeline {
                     summary.revision,
                 );
                 if gate.record_verdict {
-                    self.store.dl().record(crate::dl::DlStatus {
+                    let status = crate::dl::DlStatus {
                         revision: summary.revision,
                         consistency: gate.checked,
                         left_out,
-                    });
+                    };
+                    // Nothing published: the verdict is the checked version's, not a newer one's.
+                    if let Some(base) = base.as_ref().filter(|_| summary.revision == before) {
+                        PublicationBasis::record_dl(base, status.clone());
+                    }
+                    self.store.dl().record(status);
                 }
             }
             // A no-op keeps its base. A commit that changed the reading cannot keep a program
@@ -834,8 +842,9 @@ impl MutationPipeline {
             #[cfg(test)]
             crate::service::hooks::run(&crate::service::hooks::BEFORE_REVALIDATION);
             // In quarantine the commit checked only its own facts: revalidate everything, so
-            // the store leaves quarantine once the data is repaired. The commit itself stands,
-            // and its caller is told of both.
+            // the store leaves quarantine once the data is repaired. The commit itself stands:
+            // where this fails, its caller got what it asked for, the store says whether it is
+            // still in quarantine, and the log says why.
             if quarantined
                 && let Err(error) = self
                     .store
@@ -843,9 +852,6 @@ impl MutationPipeline {
                 && !(matches!(error, StoreError::MaterialisationCancelled) && self.is_retired())
             {
                 tracing::error!(%error, "revalidation after a commit in quarantine failed");
-                if summary.revision != before {
-                    return Err(store_error(error));
-                }
             }
             return Ok(report);
         }

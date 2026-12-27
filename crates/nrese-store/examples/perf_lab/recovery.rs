@@ -34,6 +34,7 @@ use nrese_store::{
     SparqlUpdateRequest, StoreConfig, StoreService,
 };
 
+use crate::TIME_DIGITS;
 use crate::modes::{BATCH_BYTES, catch_up, contents, digest};
 
 const BASE: &str = "http://example.org/recovery/";
@@ -256,9 +257,9 @@ pub fn measure(
     Ok(format!(
         "{{\"commits\": {commits}, \"quads_per_commit\": {quads}, \"statements\": {}, \"image_revision\": {image_revision}, \
          \"cut\": {cut}, \"latest\": {latest}, \"setup_image_bytes\": {}, \"wal_bytes\": {wal_bytes}, \
-         \"restore_ms\": {restore_ms:.3}, \"restore_memory\": {restore_memory}, \"open_ms\": {open_ms:.3}, \
-         \"first_query_ms\": {first_query_ms:.3}, \"primary_open_ms\": {primary_open_ms:.3}, \
-         \"image_ms\": {image_ms:.3}, \"image_bytes\": {}, \"feed_ms\": {feed_ms:.3}, \"apply_ms\": {apply_ms:.3}, \
+         \"restore_ms\": {restore_ms:.TIME_DIGITS$}, \"restore_memory\": {restore_memory}, \"open_ms\": {open_ms:.TIME_DIGITS$}, \
+         \"first_query_ms\": {first_query_ms:.TIME_DIGITS$}, \"primary_open_ms\": {primary_open_ms:.TIME_DIGITS$}, \
+         \"image_ms\": {image_ms:.TIME_DIGITS$}, \"image_bytes\": {}, \"feed_ms\": {feed_ms:.TIME_DIGITS$}, \"apply_ms\": {apply_ms:.TIME_DIGITS$}, \
          \"records\": {}, \"frames_bytes\": {}, \"catch_up_memory\": {catch_up_memory}, \
          \"catch_up_conditions\": \"in process, no network; batches up to {BATCH_BYTES} bytes; store defaults: durable sync per commit, background maintenance on, not settled in the timed window\", \"primary_ok\": {primary_ok}, \"restored_ok\": {restored_ok}, \"follower_ok\": {follower_ok}, \"image_ok\": {image_ok}, \"answers_ok\": {ok}}}",
         statements,
