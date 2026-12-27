@@ -957,6 +957,74 @@ fn filter_functions_use_the_index() {
     assert!(largest < 50, "{:#?}", plan.steps);
 }
 
+/// Spec (docs/limits.md): a WKT literal is read to 128 brackets in each other, a GML one to 128
+/// elements, a GeoJSON one to 127 values; past that it is no geometry, in a function and in the
+/// index alike. Shapes beside each other are no depth.
+#[test]
+fn geometry_literals_are_read_to_a_fixed_depth() {
+    let nested = |[open, inner, close, datatype]: [&str; 4], times: usize| {
+        let (open, close) = (open.repeat(times), close.repeat(times));
+        format!("'{open}{inner}{close}'^^geo:{datatype}")
+    };
+    let wkt_parts = ["GeometryCollection (", "POINT(1 2)", ")", "wktLiteral"];
+    let gml_parts = [
+        "<MultiGeometry><geometryMember>",
+        "<Point><pos>1 2</pos></Point>",
+        "</geometryMember></MultiGeometry>",
+        "gmlLiteral",
+    ];
+    let geojson_parts = [
+        r#"{"type":"GeometryCollection","geometries":["#,
+        r#"{"type":"Point","coordinates":[1,2]}"#,
+        "]}",
+        "geoJSONLiteral",
+    ];
+    let beside = format!(
+        "GEOMETRYCOLLECTION({}POINT(1 2))",
+        "POINT(1 2),".repeat(200)
+    );
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut wrong = Vec::new();
+    for (shape, read) in [
+        (nested(wkt_parts, 127), true),
+        (nested(wkt_parts, 128), false),
+        (nested(gml_parts, 63), true),
+        (nested(gml_parts, 64), false),
+        (nested(geojson_parts, 62), true),
+        (nested(geojson_parts, 63), false),
+        (wkt(&beside), true),
+    ] {
+        let dimension = number(&engine, &format!("geof:dimension({shape})"));
+        if dimension != read.then_some(0.0) {
+            wrong.push(format!("{dimension:?}: {}", &shape[..40]));
+        }
+    }
+    let mut tx = engine.transaction();
+    let as_wkt = NamedNode::new_unchecked("http://www.opengis.net/ont/geosparql#asWKT");
+    for (name, times) in [("plain", 0), ("deep", 127), ("deeper", 128)] {
+        let subject = NamedNode::new_unchecked(format!("http://example.com/{name}"));
+        let [open, inner, close, _] = wkt_parts;
+        let text = format!("{}{inner}{}", open.repeat(times), close.repeat(times));
+        let literal = Literal::new_typed_literal(text, nrese_rdf::vocab::geosparql::WKT_LITERAL);
+        tx.insert(Quad::new(subject, as_wkt.clone(), literal, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let rows = select(
+        &engine,
+        "SELECT ?x WHERE { ex:plain geo:sfIntersects ?x } ORDER BY ?x",
+    );
+    let related: Vec<String> = rows
+        .iter()
+        .flatten()
+        .flatten()
+        .map(ToString::to_string)
+        .collect();
+    if related != ["<http://example.com/deep>", "<http://example.com/plain>"] {
+        wrong.push(format!("related: {related:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// GeoJSON and GML literals take part like WKT ones: in relations as triple patterns, in
 /// filters (index-seeded), with GML's EPSG:4326 read latitude first.
 #[test]
