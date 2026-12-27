@@ -312,9 +312,9 @@ fn a_range_one_run_alone_holds_is_read_by_column() {
 /// Spec (`IndexVersion::next_named_graph`): the graphs that hold a visible quad, in order, as a
 /// full scan has them, over several runs and once they are merged: with graphs a commit
 /// creates, two it empties, one that loses its first quad, one its first 39 and every one its
-/// last. The skip takes a search in each run and, where a graph's first quad is deleted, asks
-/// whether it holds another; it merges none of the runs' keys (a merge decodes a block of them for the one
-/// it takes), however many are deleted.
+/// last. The skip takes a search in each run and, where a graph's first quad is deleted, two more;
+/// it merges none of the runs' keys (a merge decodes a block of them for the one it takes),
+/// however many are deleted, but where a graph was emptied.
 #[test]
 fn listing_graphs_merges_no_keys() {
     use crate::witness::{Site, get};
@@ -340,56 +340,121 @@ fn listing_graphs_merges_no_keys() {
     // Two in a row, so that a skip past one meets the other.
     let emptied = [50, 51].map(|g| [quad(g, 0), quad(g, 1)]).concat();
     let many: Vec<_> = (0..39).filter(|&s| s != 2).map(|s| quad(100, s)).collect();
-    for (what, inserts, deletes, graphs) in [
-        ("one run", &[][..], &[][..], 200),
-        ("graphs created", &created, &[], 210),
-        ("a later quad of each deleted", &[], &later, 210),
-        ("two graphs deleted whole", &[], &emptied, 208),
-        ("a graph's first quad deleted", &[], &[quad(60, 0)], 208),
-        ("all of a graph's but the last", &[], &many, 208),
-        ("the last too", &[], &[quad(100, 39)], 207),
+    for (what, inserts, deletes, graphs, emptied) in [
+        ("one run", &[][..], &[][..], 200, false),
+        ("graphs created", &created, &[], 210, false),
+        ("a later quad of each deleted", &[], &later, 210, false),
+        (
+            "a graph's first quad deleted",
+            &[],
+            &[quad(60, 0)],
+            210,
+            false,
+        ),
+        ("all of a graph's but the last", &[], &many, 210, false),
+        ("the last too", &[], &[quad(100, 39)], 209, true),
+        ("two graphs deleted whole", &[], &emptied, 207, true),
     ] {
         if !(inserts.is_empty() && deletes.is_empty()) {
             version = version.with_run(Run::from_delta(Layout::Quads, inserts, deletes));
         }
         let (found, merged) = listed(&version);
         assert_eq!(found, scanned(&version), "{what}");
-        assert_eq!((found.len(), merged), (graphs, 0), "{what}");
+        assert_eq!((found.len(), merged > 0), (graphs, emptied), "{what}");
     }
     let quads: Vec<_> = version.scan(&QuadPattern::all()).collect();
     let (found, merged) = listed(&IndexVersion::from_quads(Layout::Quads, quads));
     assert_eq!((found, merged), (scanned(&version), 0), "merged");
 }
 
-/// Spec (`IndexVersion::next_named_graph`): beside a graph of 100,000 quads whose first a commit
-/// deleted, a listing reads no more of that commit's 1,563 or more tombstone words than says that
-/// the graph holds another: none where the commit's length says so, else a few. A graph it
-/// emptied isn't listed.
+/// Spec (`IndexVersion::next_named_graph`): what the next graph takes where a graph of 100,000
+/// quads lost its first: no tombstone word and no merge where the ranges' lengths say that it
+/// holds another, however many commits stand unmerged; else a merge up to the first key left. A
+/// graph emptied isn't listed, and takes no more keys than its tombstones have words, then those.
 #[test]
-fn listing_graphs_reads_few_tombstones_of_a_large_graph() {
+fn listing_graphs_reads_little_of_a_large_graph() {
     use crate::witness::{Site, get};
     const N: u64 = 100_000;
     let quad = |s: u64, p: u64| EncodedQuad::new(term(s), term(p), term(2), graph(1));
-    let base = (0..N).map(|s| quad(s, 1)).collect();
+    let of = |s: std::ops::Range<u64>, p| s.map(|s| quad(s, p)).collect::<Vec<_>>();
+    let elsewhere = EncodedQuad::new(term(0), term(1), term(2), graph(2));
+    let mut base = of(0..N, 1);
+    base.push(elsewhere);
     let base = IndexVersion::from_quads(Layout::Quads, base);
-    for (deleted, inserted, words) in [
-        (1, N, Some(0)),
-        (1_000, N, Some(0)),
-        (N, 1, Some(0)),
-        // As many entries as the graph had: each could be a deletion.
-        (1_000, N - 1_000, Some(33)),
-        (N, 0, None),
+    // Each commit's inserts and deletes; the graph found; the most tombstone words and merge work.
+    let a_word = N / 64 + 2;
+    for (what, commits, found, words, merged) in [
+        ("one deleted", vec![(of(0..N, 3), of(0..1, 1))], 1, 0, 0),
+        (
+            "1,000 deleted",
+            vec![(of(0..N, 3), of(0..1_000, 1))],
+            1,
+            0,
+            0,
+        ),
+        (
+            "all, and one added",
+            vec![(of(0..1, 3), of(0..N, 1))],
+            1,
+            0,
+            0,
+        ),
+        (
+            "as many changed as there were",
+            vec![(of(1_000..N, 3), of(0..1_000, 1))],
+            1,
+            0,
+            20_000,
+        ),
+        (
+            "all but the second, then two added and one deleted elsewhere",
+            vec![
+                (vec![], [of(0..1, 1), of(2..N, 1)].concat()),
+                (of(N..N + 2, 3), vec![elsewhere]),
+            ],
+            1,
+            0,
+            1_000,
+        ),
+        (
+            "two commits longer than the graph together",
+            vec![
+                (of(0..60_000, 3), of(0..1, 1)),
+                (of(0..60_000, 4), of(1..2, 1)),
+            ],
+            1,
+            0,
+            1_000,
+        ),
+        ("all", vec![(vec![], of(0..N, 1))], 2, a_word, 20 * a_word),
     ] {
-        let deletes: Vec<_> = (0..deleted).map(|s| quad(s, 1)).collect();
-        let inserts: Vec<_> = (N - inserted..N).map(|s| quad(s, 3)).collect();
-        let version = base.with_run(Run::from_delta(Layout::Quads, &inserts, &deletes));
-        let before = get(Site::TombstoneWords);
+        let mut version = base.with_runs(&[]);
+        for (inserts, deletes) in &commits {
+            version = version.with_run(Run::from_delta(Layout::Quads, inserts, deletes));
+        }
+        let sites = [Site::TombstoneWords, Site::MergeWork];
+        let before = sites.map(get);
         let listed = version.next_named_graph(None);
-        let read = get(Site::TombstoneWords) - before;
-        let told = format!("{deleted} deleted, {inserted} inserted: {read} words");
-        assert_eq!(listed, words.map(|_| graph(1)), "{told}");
-        assert!(words.is_none_or(|most| read <= most), "{told}");
+        let read = [0, 1].map(|i| get(sites[i]) - before[i]);
+        assert_eq!(listed, Some(graph(found)), "{what}");
+        let within = read[0] <= words && read[1] <= merged;
+        assert!(within, "{what}: {read:?} words and merge work");
     }
+}
+
+/// Spec (`IndexVersion::next_named_graph`): 10,000 graphs of one quad that one commit emptied are
+/// passed by one merge, not each by searches of its own.
+#[test]
+fn listing_graphs_passes_emptied_graphs_together() {
+    use crate::witness::{Site, get};
+    let quad = |g: u64| EncodedQuad::new(term(0), term(1), term(2), graph(g));
+    let base = IndexVersion::from_quads(Layout::Quads, (1..=10_001).map(quad).collect());
+    let deletes: Vec<_> = (1..=10_000).map(quad).collect();
+    let version = base.with_run(Run::from_delta(Layout::Quads, &[], &deletes));
+    let before = get(Site::RunProbes);
+    assert_eq!(version.next_named_graph(None), Some(graph(10_001)));
+    let probes = get(Site::RunProbes) - before;
+    assert!(probes <= 30, "{probes} searches");
 }
 
 /// Spec (`IndexVersion::next_named_graph`): the same graphs as a full scan, while graphs of two

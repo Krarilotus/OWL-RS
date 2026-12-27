@@ -774,9 +774,14 @@ impl<R: RunReference> IndexVersion<R> {
     /// (or the smallest overall): a GSPO seek, O(r log n) a graph, so listing g graphs costs
     /// O(g·r log n) instead of a full scan. The first key of each run answers it, with no merge,
     /// which would decode a block of each run's keys for one: a run holds a key once, so the
-    /// least of them is visible where the runs' signs for it add up to more than nothing. Where
-    /// it was deleted, [`Self::holds`] says whether the graph holds another, however many were.
+    /// least of them is visible where the runs' signs for it add up to more than nothing. Where it
+    /// was deleted, the lengths of the graph's ranges mostly say that it holds another; else the
+    /// runs are merged from there, over emptied graphs too, but for no more keys than there are
+    /// tombstone words to count: then these are ([`Self::count_plan`]).
     pub(crate) fn next_named_graph(&self, after: Option<TermId>) -> Option<TermId> {
+        /// At least so many keys are merged: once opened, a merge passes a key for much less
+        /// than the searches for one more graph cost.
+        const KEYS: usize = 1024;
         let mut first = match after {
             Some(graph) => graph.raw().checked_add(1)?,
             None => TermId::DEFAULT_GRAPH.raw() + 1,
@@ -813,55 +818,41 @@ impl<R: RunReference> IndexVersion<R> {
                 return None;
             }
             let graph = least[0];
-            if sign > 0 || self.holds(&from(graph, graph)) {
+            if sign > 0 {
                 return Some(TermId::from_raw(graph));
             }
-            first = graph + 1;
-        }
-    }
-
-    /// Whether a visible quad matches `plan` (without a default-graph post-filter):
-    /// [`Self::count_plan`]'s sum, read only as far as this takes. A tombstone cancels an insert
-    /// of an older run, so there are at most as many in a run as entries before it: where the
-    /// ranges' lengths leave more than those can cancel, two searches a run decide. Else the
-    /// tombstone words are read until those left couldn't cancel the rest.
-    fn holds(&self, plan: &AccessPlan) -> bool {
-        /// The words read between two looks at the sum.
-        const WORDS: usize = 32;
-        debug_assert!(!plan.exclude_default_graph);
-        let Some(adapted) = self.layout.adapt(plan) else {
-            return false;
-        };
-        let (mut entries, mut most, mut unread) = (0, 0, 0);
-        let mut with_tombstones = Vec::new();
-        for run in self.runs.iter() {
-            let perm = run.permutation(adapted.permutation);
-            let (start, end) = perm.range(&adapted.low, &adapted.high);
-            let len = end - start;
-            if !perm.tombstones.is_empty() && len > 0 {
-                most += len.min(entries);
-                unread += len;
-                with_tombstones.push((perm, start, end));
-            }
-            entries += len;
-        }
-        if entries > 2 * most {
-            return true;
-        }
-        let mut deleted = 0;
-        for (perm, start, end) in with_tombstones {
-            let mut at = start;
-            while at < end {
-                let upto = ((at / 64 + WORDS) * 64).min(end);
-                deleted += perm.tombstones_in(at, upto) as usize;
-                unread -= upto - at;
-                if entries > 2 * (deleted + unread) {
-                    return true;
+            let own = self.layout.adapt(&from(graph, graph))?;
+            // A tombstone cancels an insert of an older run: there are at most as many in a run
+            // as entries before it.
+            let (mut entries, mut most, mut words) = (0, 0, 0);
+            let mut parts = Vec::with_capacity(self.runs.len());
+            for run in self.runs.iter() {
+                let perm = run.permutation(permutation);
+                let (start, end) = perm.range(&own.low, &own.high);
+                let len = end - start;
+                if !perm.tombstones.is_empty() {
+                    most += len.min(entries);
+                    words += len / 64;
                 }
-                at = upto;
+                entries += len;
+                parts.push((perm, start, perm.keys.len()));
             }
+            if entries > 2 * most {
+                return Some(TermId::from_raw(graph));
+            }
+            let mut last = graph;
+            for (key, sum) in SignedMerge::new(parts).take(words.max(KEYS)) {
+                last = key[0];
+                if sum > 0 {
+                    return Some(TermId::from_raw(last));
+                }
+            }
+            if last == graph && self.count_plan(&from(graph, graph)) > 0 {
+                return Some(TermId::from_raw(graph));
+            }
+            // Every graph before `last` is empty.
+            first = last.max(graph + 1);
         }
-        false
     }
 
     /// Exact number of visible quads matching `plan`. By the exact-delta invariant each
