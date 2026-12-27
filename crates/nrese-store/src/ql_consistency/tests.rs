@@ -1684,6 +1684,86 @@ fn a_language_tagged_value_keeps_its_builtin_datatype() {
     assert!(result.omissions.causes.contains(&Cause::GlobalRestriction));
 }
 
+/// `definitions`, and a property whose range is `range`: a string is one of its values, an
+/// integer isn't.
+fn assert_range_is_string(range: &str, definitions: &str) {
+    for (value, expected) in [
+        ("\"text\"", Verdict::Consistent),
+        ("1", Verdict::Inconsistent),
+    ] {
+        let result = assess(&format!(
+            ":p a owl:DatatypeProperty ; rdfs:range {range} . {definitions}
+             :x a owl:NamedIndividual ; :p {value} ."
+        ));
+        let causes = &result.omissions;
+        assert_eq!(result.verdict(), expected, "{value}: {causes:?}");
+    }
+}
+
+fn defined(name: &str, range: &str) -> String {
+    format!("{name} a rdfs:Datatype ; owl:equivalentClass {range} .\n")
+}
+
+/// Spec (OWL 2 Structural Specification, 9.4): a defined datatype stands for the range of its
+/// definition, however many definitions lie between.
+#[test]
+fn a_datatype_stands_for_its_range_through_a_long_chain_of_definitions() {
+    let mut chain: String = (0..20_000)
+        .map(|i| defined(&format!(":a{i}"), &format!(":a{}", i + 1)))
+        .collect();
+    chain += &defined(":a20000", "xsd:string");
+    assert_range_is_string(":a0", &chain);
+}
+
+/// Spec (as above): and however many definitions share one.
+#[test]
+fn a_datatype_stands_for_its_range_where_definitions_share_others() {
+    let both = |i: usize| format!("[ a rdfs:Datatype ; owl:intersectionOf ( :a{i} :b{i} ) ]");
+    let mut shared: String = (0..60)
+        .flat_map(|i| [("a", i), ("b", i)])
+        .map(|(side, i)| defined(&format!(":{side}{i}"), &both(i + 1)))
+        .collect();
+    shared += &defined(":a60", "xsd:string");
+    shared += &defined(":b60", "xsd:string");
+    assert_range_is_string(&both(0), &shared);
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, `omitted-positive`): an axiom outside OWL 2 QL that
+/// states no negation is omitted as such, and a clash beside it is found, however often its
+/// class shares its parts.
+#[test]
+fn an_omitted_class_that_shares_its_parts_leaves_the_assessment_as_it_is() {
+    use std::fmt::Write as _;
+
+    let mut ontology = ":r a owl:ObjectProperty . :s a owl:ObjectProperty . :C a owl:Class .
+        :A a owl:Class ; rdfs:subClassOf
+            [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom _:e0 ] .\n"
+        .to_owned();
+    for i in 0..60 {
+        let some = |property: &str| {
+            format!(
+                "[ a owl:Restriction ; owl:onProperty :{property} ; owl:someValuesFrom _:e{} ]",
+                i + 1
+            )
+        };
+        writeln!(
+            ontology,
+            "_:e{i} a owl:Class ; owl:intersectionOf ( {} {} ) .",
+            some("r"),
+            some("s")
+        )
+        .unwrap();
+    }
+    ontology += "_:e60 a owl:Class ; owl:unionOf ( :A :C ) .\n";
+    let without = assess(&ontology);
+    assert_ne!(without.verdict(), Verdict::Inconsistent);
+    assert!(!without.omissions.causes.contains(&Cause::OmittedNegative));
+    let clash = assess(&format!(
+        "{ontology} :x a owl:NamedIndividual, owl:Nothing ."
+    ));
+    assert_eq!(clash.verdict(), Verdict::Inconsistent);
+}
+
 /// Spec: a ruleset is OWL 2 QL by its base, all that stands before the first `+custom:`, and has
 /// rules of the user's own where one follows.
 #[test]
