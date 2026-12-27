@@ -141,17 +141,12 @@ impl DecodeCache {
         }
     }
 
-    /// The bytes that are free once it lets go: its table, its texts and the spare for more.
-    pub(super) fn held(&self) -> usize {
-        self.kept.as_ref().map_or(0, |kept| {
-            kept.terms.charged() + kept.text.bytes_with_spare()
-        })
-    }
-
-    /// Lets go of everything for a charge of the query's; the second time for good.
-    pub(super) fn give_way(&mut self) {
+    /// Lets go of everything for a charge of the query's; the second time for good. Whether it kept
+    /// a term, so `true` at most twice. An empty cache holds no bytes: where an entry is refused,
+    /// [`Self::keep`] ends it.
+    pub(super) fn give_way(&mut self) -> bool {
         let Some(kept) = self.kept.take_if(|kept| !kept.terms.is_empty()) else {
-            return;
+            return false;
         };
         let (budget, workers) = (Arc::clone(&kept.budget), kept.workers);
         self.retired += kept.terms.len();
@@ -159,12 +154,20 @@ impl DecodeCache {
         if !std::mem::replace(&mut self.gave_way, true) {
             self.kept = Some(Kept::new(&budget, workers));
         }
+        true
     }
 
     /// Whether the cache still keeps terms (no charge of it was refused).
     #[cfg(test)]
     pub(super) fn keeps(&self) -> bool {
         self.kept.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn bytes_for_test(&self) -> usize {
+        self.kept
+            .as_ref()
+            .map_or(0, |kept| kept.terms.charged() + kept.text.bytes())
     }
 }
 

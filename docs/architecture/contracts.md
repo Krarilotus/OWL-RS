@@ -140,13 +140,13 @@ What stays outside a request's envelope in v1.5, by design (users read the short
 - The planner's distinct-value counts live in a table of 16,384 entries charged to the engine's budget, not the
   request's, and a count stops when its query does. What a characteristic-set build holds isn't charged, a view of
   the data builds sets of its own that no budget limits, and closing the store doesn't stop a rebuild.
-- A join's cap is half the room left at its start, the cache of decoded terms counted as free up to a sixteenth
-  of that room: by the cache a join's rows pass the limit by no more, until they are charged. A join that its cap
-  stops has the cache let go and is made once more. The cap is checked every 1,024 rows, and the capacity of its
-  vectors and the joining of its parts can exceed it.
+- A join's cap, half the room left at its start, is checked every 1,024 rows, and the capacity of its vectors and
+  the joining of its parts can exceed it. A join that its cap stops has the cache of decoded terms let go, and is
+  made once more where its cap is larger then.
 - The query's tables, sorts and joins have the cache of decoded terms let go before they are refused. A charge made
-  elsewhere still can be refused while the cache holds memory it could give back: an index scan's, the texts of an
-  `ORDER BY` key, a `LATERAL`'s results, `CONSTRUCT`'s triples.
+  elsewhere still can be refused while the cache holds memory it could give back: an index scan's, one key's matches
+  and the later chunks' tables in an index join, the texts of an `ORDER BY` key, a `LATERAL`'s results,
+  `CONSTRUCT`'s triples.
 
 DL documents sampled accounting in `crates/nrese-dl/src/memory.rs:1`; it is not exact pre-allocation admission.
 

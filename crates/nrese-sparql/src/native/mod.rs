@@ -2196,10 +2196,10 @@ impl<'a> Context<'a> {
     /// the query is answered. The first try records no refusal.
     ///
     /// Beside a join stopped by its row limit ([`Self::more_rows`]) the one place that lets the cache
-    /// go, and not for every charge of a query. It doesn't reach an index scan's, the growing table's of an index
-    /// join nor CONSTRUCT's triples; and a late equality expansion ([`late`]), the one part with a
-    /// context of its own (an EXISTS and a LATERAL's right side have none), lets go of its own cache,
-    /// not of the outer query's. Those meet the cache as it is.
+    /// go, and not for every charge of a query. It doesn't reach an index scan's, those an index join
+    /// makes as it reads nor CONSTRUCT's triples; and a late equality expansion ([`late`]), the one
+    /// part with a context of its own (an EXISTS and a LATERAL's right side have none), lets go of
+    /// its own cache, not of the outer query's. Those meet the cache as it is.
     fn charge(
         &self,
         held: &mut Reservation<impl std::ops::Deref<Target = Budget>>,
@@ -2216,34 +2216,21 @@ impl<'a> Context<'a> {
     /// The most rows a table `width` columns wide may grow to within the remaining budget.
     /// Half of what the bytes would hold: a table that grows reallocates, and a join's
     /// parallel parts are copied into one table, so for a moment the rows exist twice.
-    ///
-    /// The cache of decoded terms counts as free, as it lets go for the table's charge. That comes
-    /// once the rows are made: till then they may pass the limit by what counts, so by no more than
-    /// a sixteenth of the free room. A larger cache lets go once they need it ([`Self::more_rows`]).
     fn max_rows(&self, width: usize) -> usize {
-        self.rows_beside(width, self.kept_for_speed())
-    }
-
-    /// [`Self::max_rows`] where the cache holds `kept` bytes that count.
-    fn rows_beside(&self, width: usize, kept: usize) -> usize {
         let Ok(room) = self.budget.room() else {
             self.room_unread.set(true);
             return 0;
         };
-        room.saturating_add(kept.min(room / 16)) / (width.max(1) * 8 * 2)
+        room / (width.max(1) * 8 * 2)
     }
 
-    /// Whether an operator stopped by its row limit ([`Self::max_rows`]) may make more on another
-    /// try: the cache of decoded terms held room, and has let it go. Never more than twice in a
-    /// query, and not for one that is cancelled, which stops an operator in the same way. The try
-    /// begins anew: its inputs are whole, and nothing of the first is kept or recorded.
-    fn more_rows(&self) -> bool {
-        let held = self.kept_for_speed() > 0;
-        let more = held && self.check().is_ok();
-        if more {
-            self.let_cache_go();
-        }
-        more
+    /// Whether an operator stopped by its row limit of `max_rows` ([`Self::max_rows`]) may make more
+    /// on another try: the cache of decoded terms kept some and has let them go, and the limit is
+    /// larger without them. Never more than twice in a query, and not for one that is cancelled,
+    /// which stops an operator in the same way. The try begins anew: its inputs are whole, and
+    /// nothing of the first is kept or recorded.
+    fn more_rows(&self, width: usize, max_rows: usize) -> bool {
+        self.check().is_ok() && self.let_cache_go() && self.max_rows(width) > max_rows
     }
 
     /// `join` within the row limit for a table `width` columns wide ([`Self::row_limit`]), once
@@ -2255,23 +2242,17 @@ impl<'a> Context<'a> {
     ) -> NativeResult<T> {
         loop {
             match join(self.row_limit(width)) {
-                Err(JoinStop::Rows(_)) if self.more_rows() => {}
+                Err(JoinStop::Rows(stop)) if self.more_rows(width, stop.max_rows) => {}
                 done => return done.map_err(|e| self.join_stopped(e, width)),
             }
         }
     }
 
-    /// Has the cache of decoded terms let go of everything, unless it is in use just now.
-    fn let_cache_go(&self) {
-        if let Ok(mut decoded) = self.decoded.try_borrow_mut() {
-            decoded.give_way();
-        }
-    }
-
-    /// The bytes [`Self::let_cache_go`] would let go of: none of a cache in use just now.
-    fn kept_for_speed(&self) -> usize {
+    /// Has the cache of decoded terms let go of everything, unless it is in use just now. Whether
+    /// it did ([`DecodeCache::give_way`]).
+    fn let_cache_go(&self) -> bool {
         let decoded = self.decoded.try_borrow_mut();
-        decoded.map_or(0, |decoded| decoded.held())
+        decoded.is_ok_and(|mut decoded| decoded.give_way())
     }
 
     /// Charges a join's hash table over `rows` build rows (a key, a row number and the
@@ -2319,7 +2300,7 @@ impl<'a> Context<'a> {
         QueryEvaluationError::MemoryLimit(BudgetExceeded {
             limit: self.budget.used().saturating_add(room),
             requested,
-            used: self.budget.used().saturating_sub(self.kept_for_speed()),
+            used: self.budget.used(),
             shared: self.budget.bounded_by_shared(),
             unread: false,
             for_held: false,
@@ -5241,7 +5222,7 @@ impl<'a> Context<'a> {
             match query.run(&cancelled, &mut stats) {
                 Ok(rows) => break (rows, stats),
                 Err(wcoj::Stop::Cancelled) => return Err(QueryEvaluationError::Cancelled.into()),
-                Err(wcoj::Stop::TooManyRows) if self.more_rows() => {
+                Err(wcoj::Stop::TooManyRows) if self.more_rows(width, query.max_rows) => {
                     query.max_rows = self.max_rows(width);
                 }
                 Err(wcoj::Stop::TooManyRows) => {
@@ -5970,6 +5951,27 @@ impl<'a> Context<'a> {
             .iter()
             .map(|v| (0..4).filter(|&i| scan.slots[i].is_var(v)).collect())
             .collect();
+        let rows = result.table.len();
+        // The chunks' lists (their results, then their tables and their charges apart, then the
+        // tables joined) and each chunk's own column list and row buffer, a column header and a
+        // value a column, charged first: the chunks grow with the input's rows. None where the
+        // join runs as one.
+        type Chunk<'r> = Result<(IdTable, Reservation<&'r Budget>), PartStop<ProbeStop>>;
+        let chunks = match rows < 2 * PROBE_CHUNK {
+            true => 0,
+            false => rows.div_ceil(PROBE_CHUNK),
+        };
+        let entry = size_of::<(Chunk<'_>, usize)>();
+        let columns = vars.len() * (size_of::<Vec<u64>>() + size_of::<u64>());
+        let lists = chunks.saturating_mul(4 * entry + columns);
+        // Room for them and for the table it starts with, one chunk's at the least, before its row
+        // limit is worked out: the cache of decoded terms lets go where that has none beside it.
+        let first = if chunks == 0 { rows } else { PROBE_CHUNK };
+        let first = IdTable::new(vars.len()).bytes_for_rows(first);
+        self.charge(
+            &mut Reservation::new(&*self.budget),
+            lists.saturating_add(first),
+        )?;
         let mut probe = Probe {
             snapshot: &self.snapshot,
             model: self.model,
@@ -5980,16 +5982,13 @@ impl<'a> Context<'a> {
             positions: &positions,
             graphs: self.merge_set.as_ref().filter(|_| scan.merged()),
             width: vars.len(),
-            // The cache doesn't count as free here: this join's table is charged as it grows, beside
-            // what the cache holds, so it can't use that room until the cache has let go.
-            max_rows: self.rows_beside(vars.len(), 0),
+            max_rows: self.max_rows(vars.len()),
             seeks: std::sync::Mutex::default(),
         };
         let token = self.cancellation.clone();
         let cancelled = move || token.as_ref().is_some_and(CancellationToken::is_cancelled);
-        let rows = result.table.len();
         let probed = |probe: &Probe<'_>| {
-            if rows < 2 * PROBE_CHUNK {
+            if chunks == 0 {
                 let produced = Cell::new(0);
                 let count = |rows: usize| {
                     produced.set(produced.get() + rows);
@@ -5997,16 +5996,8 @@ impl<'a> Context<'a> {
                 };
                 probe.rows(&self.snapshot, &self.budget, 0..rows, &cancelled, &count)
             } else {
-                // The chunks' lists (their results, then their tables and their charges apart,
-                // then the tables joined) and each chunk's own column list and row buffer, a
-                // column header and a value a column, charged first: the chunks grow with the
-                // input's rows.
-                let chunks = rows.div_ceil(PROBE_CHUNK);
-                type Chunk<'r> = Result<(IdTable, Reservation<&'r Budget>), PartStop<ProbeStop>>;
-                let entry = size_of::<(Chunk<'_>, usize)>();
-                let columns = vars.len() * (size_of::<Vec<u64>>() + size_of::<u64>());
-                let mut lists = Reservation::new(&*self.budget);
-                match lists.charge(chunks.saturating_mul(4 * entry + columns)) {
+                let mut held = Reservation::new(&*self.budget);
+                match held.charge(lists) {
                     Err(exceeded) => Err(ProbeStop::Memory(exceeded)),
                     Ok(()) => {
                         // The chunks through [`Parts`]: their rows counted as their own, let go
@@ -6055,8 +6046,10 @@ impl<'a> Context<'a> {
             }
         };
         let mut out = probed(&probe);
-        while matches!(out, Err(ProbeStop::TooManyRows)) && self.more_rows() {
-            probe.max_rows = self.rows_beside(vars.len(), 0);
+        while matches!(out, Err(ProbeStop::TooManyRows))
+            && self.more_rows(vars.len(), probe.max_rows)
+        {
+            probe.max_rows = self.max_rows(vars.len());
             probe.seeks = std::sync::Mutex::default();
             out = probed(&probe);
         }

@@ -292,7 +292,7 @@ fn aggregated(
         other => panic!("{other:?}"),
     };
     let charges = || {
-        let decoded_items = ctx.decoded.borrow().held();
+        let decoded_items = ctx.decoded.borrow().bytes_for_test();
         RouteCharges {
             used: ctx.budget.used(),
             kept: ctx.kept.borrow().bytes(),
@@ -929,7 +929,7 @@ fn counters(ctx: &Context<'_>) -> [usize; 5] {
         ctx.computed.borrow().len(),
         remembered,
         ctx.budget.used(),
-        ctx.decoded.borrow().held(),
+        ctx.decoded.borrow().bytes_for_test(),
     ]
 }
 
