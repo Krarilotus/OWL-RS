@@ -913,6 +913,51 @@ fn a_predicate_ql_rewriting_binds_to_a_search_iri_reads_stored_statements() {
     answers_as_written_with(&engine, "written", written, ql_on(), &[&["a"]]);
 }
 
+/// Spec (SPARQL 1.1 §15.4, §16.2.1, §18.5): beside a search, each stated solution counts, under OWL 2 QL too, where the
+/// query asks for a set and something in it counts: an `OFFSET` in an `ASK` or an `EXISTS`, a blank node in a template.
+#[test]
+fn stated_solutions_beside_a_search_are_counted_under_ql() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .
+         ex:C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:p ; owl:someValuesFrom ex:E ] .
+         ex:p a owl:ObjectProperty ; rdfs:domain ex:D .
+         ex:a a ex:D ; rdfs:label \"rare\" . ex:b a ex:D .",
+    );
+    let snapshot = engine.snapshot();
+    let pattern = "?x luc:idx \"rare\" . _:n a ex:D";
+    for (text, right) in [
+        (format!("ASK {{ {pattern} }} OFFSET 1"), 1),
+        (format!("ASK {{ {pattern} }} OFFSET 2"), 0),
+        (
+            format!(
+                "SELECT ?k {{ VALUES ?k {{ 1 }} FILTER EXISTS {{ SELECT ?x {{ {pattern} }} OFFSET 1 }} }}"
+            ),
+            1,
+        ),
+        (
+            format!("CONSTRUCT {{ [] ex:hit ?x }} WHERE {{ {pattern} }}"),
+            2,
+        ),
+        (
+            format!("SELECT DISTINCT ?x {{ SELECT ?x {{ {pattern} }} OFFSET 1 }}"),
+            1,
+        ),
+        (format!("SELECT ?x {{ {pattern} }}"), 2),
+    ] {
+        for options in [QueryOptions::default(), ql_on()] {
+            let ql = options.ql.is_some();
+            let got = match evaluate_query(&snapshot, &parsed(&text), &options).unwrap() {
+                QueryResults::Boolean(found) => usize::from(found),
+                QueryResults::Graph(triples) => triples.count(),
+                QueryResults::Solutions(rows) => rows.count(),
+            };
+            assert_eq!(got, right, "rewriting {ql}: {text}");
+        }
+    }
+}
+
 /// An engine whose `bds:search` and `ex:find`, and `bds:relevance` and `ex:score`, are each
 /// one `owl:sameAs` class, the search vocabulary's IRIs the representatives if
 /// `search_first` (interned first), else the `ex:` ones. `a` and `b` are labelled

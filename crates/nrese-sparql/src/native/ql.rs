@@ -659,7 +659,7 @@ impl Rewriter<'_> {
         };
         let union = |this: &Self, branches: &mut dyn Iterator<Item = &Branch>| {
             let branches: Vec<GraphPattern> = branches
-                .map(|b| this.branch(b, patterns, &names, &cq))
+                .map(|b| this.branch(b, patterns, &names, &cq, !set))
                 .collect();
             (!branches.is_empty()).then(|| GraphPattern::union_all(branches))
         };
@@ -1220,13 +1220,15 @@ impl Rewriter<'_> {
         )
     }
 
-    /// One branch of the rewriting as algebra.
+    /// One branch of the rewriting as algebra, for what it adds under a `DISTINCT` of its own (`added`) or in
+    /// the pattern's place.
     fn branch(
         &self,
         branch: &Branch,
         patterns: &[TriplePattern],
         names: &Names<'_>,
         cq: &Cq,
+        added: bool,
     ) -> GraphPattern {
         let free = names.free;
         // One name for all that this branch makes one: the one it uses, or that of a search, which
@@ -1406,9 +1408,10 @@ impl Rewriter<'_> {
             let unbound = internal::is_variable(variable);
             individuals.push(search::hold(variable, expression, unbound));
         }
-        // Alternatives that share no name only ask whether there is one: a branch's answers are taken once
-        // each. As written, they would be joined to all that a search finds.
-        if self.searches {
+        // Alternatives that share no name only ask whether there is one, where a branch's answers are taken once
+        // each. As written, they would be joined to all that a search finds. In the pattern's place the stated
+        // ones are among them, and an `OFFSET` or a template's blank node counts those.
+        if self.searches && added {
             let scope = |p: &GraphPattern| super::sets::scope_with_blank_nodes(p);
             let mut held: HashMap<Variable, usize> = HashMap::new();
             for v in (unions.iter().flat_map(scope))
