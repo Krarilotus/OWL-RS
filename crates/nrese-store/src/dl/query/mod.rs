@@ -1930,12 +1930,21 @@ fn copied<'a>(
     // about the ontology's node ([`header_properties`]), which the reader reads as annotations
     // where they are declared no object or data property: undeclared, they name no annotation
     // property by a declaration, and an equality copies them.
-    // Found as far as a question needs, and once for the read's several properties.
+    // Found as far as a question needs, and once for the read's several properties. Every
+    // graph's are kept with a publication: an ordinary property's read would else walk every
+    // header to its end, at each query.
     let found = std::cell::RefCell::new((
         Vec::new(),
         std::iter::once_with(|| header_properties(snapshot, own)).flatten(),
     ));
     let headers = |wanted: &dyn Fn(TermId) -> bool| {
+        use crate::service::PublicationBasis;
+        if own.is_none() && PublicationBasis::keeps(snapshot) {
+            let every = |s: &Snapshot| header_properties(s, None).collect();
+            let at = snapshot.asserted_identity();
+            let kept: Arc<[TermId]> = PublicationBasis::kept(snapshot, |b| &b.headers, at, every);
+            return kept.iter().copied().any(wanted);
+        }
         let (found, rest) = &mut *found.borrow_mut();
         found.iter().copied().any(wanted)
             || rest.any(|p| {

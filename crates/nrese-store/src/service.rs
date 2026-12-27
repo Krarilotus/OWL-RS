@@ -246,6 +246,10 @@ pub(crate) struct PublicationBasis {
     pub(crate) key_without_property: Kept<Option<String>>,
     /// And under which predicates it holds a literal that may have a second spelling, as reads ask.
     pub(crate) spelled: Kept<std::sync::Arc<crate::dl::query::Spelled>>,
+    /// The properties of the statements about ontologies' nodes, in every graph
+    /// ([`crate::dl::query`]'s), each once, with the asserted statements they were read from.
+    pub(crate) headers:
+        Kept<std::sync::Arc<[nrese_engine::TermId]>, nrese_engine::AssertedIdentity>,
     shacl_receipt: receipt::PublicationReceipt,
 }
 
@@ -322,10 +326,17 @@ impl PublicationBasis {
             return kept.clone();
         }
         let decided = decide(snapshot);
-        if let Some(slot) = slot.filter(|_| snapshot.shared_state().is_some()) {
+        if let Some(slot) = slot.filter(|_| Self::keeps(snapshot)) {
             let _ = slot.set((identity, decided.clone()));
         }
         decided
+    }
+
+    /// Whether [`Self::kept`] keeps what it decides of `snapshot`.
+    pub(crate) fn keeps(snapshot: &Snapshot) -> bool {
+        Self::of(snapshot).is_some()
+            && snapshot.shared_state().is_some()
+            && !snapshot.has_read_budget()
     }
 
     /// The ontology's actual diagnostic, which can be known before the consistency verdict.
@@ -1419,6 +1430,7 @@ impl StoreService {
             triple_terms: Default::default(),
             key_without_property: Default::default(),
             spelled: Default::default(),
+            headers: Default::default(),
             shacl_receipt: receipt::PublicationReceipt::new(receipt),
         })
     }
