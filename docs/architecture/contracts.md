@@ -120,6 +120,7 @@ Known bypasses:
 - `crates/nrese-engine/src/term/vectors.rs:136`: Vector-space growth parses literals and pushes persistent vectors without a budget parameter; :287 only reports bytes.
 - `crates/nrese-shacl/src/compile.rs`: `compile_with` builds the shapes and uses a walk stack, both linear in the compiled shapes graph and uncharged; their regular expressions are charged.
 - `crates/nrese-shacl/src/validate.rs:143`: Validator precomputes class/subclass lists into a plain map at :159 without reserving this container there.
+- `crates/nrese-sparql/src/native/mod.rs:999`: a query's whole pattern is copied, uncharged, before its filters are pushed down, and every leaf of it for the other two rewritings (`crates/nrese-sparql/src/plan/mod.rs:112`): as long as the query's text, whatever the data.
 - `crates/nrese-sparql/src/native/mod.rs:1173`: `Solutions` owns a plain IdTable without carrying its charge; manual produced/consumed accounting elsewhere must stay synchronized.
 - `crates/nrese-exec/src/graph.rs:118`: Plain closure produces a growing IdTable with no budget argument.
 - `crates/nrese-exec/src/graph.rs:148`: Transitive closure produces a plain Vec of potentially quadratic pairs without reservation; :155 constructs the output.
@@ -163,8 +164,11 @@ State that changes only between commits takes a
 `WriterHeld` proof (the store's reasoning certificate: `StoreService::invalidate_held`, `record_reasoning` under `Rematerialisation::finish_held`).
 
 A write publishes only with the rights it was evaluated with (`RightsCheck::hold`, `crates/nrese-store/src/access/control.rs`): the pipeline holds the access
-state's read lock from before quarantine clears its assessment until `commit()` returns. Order: dataset writer slot, ground cache → access state → engine
-commit locks. `AccessControl::apply` waits for the write lock holding only its `writer` mutex, its system-store commit done; the holder takes nothing of
+state's read lock from before quarantine clears its assessment until `commit()` returns. Order: dataset writer slot, ground cache → the pipeline's
+`installation` (`crates/nrese-store/src/mutation/prepare.rs`), held from the commit's claim until `commit()` returns, so that a repository's removal comes
+before the claim, and refuses the write, or after the publication → access state → engine commit locks. The removal waits for that one
+commit holding the id's reservation, the repository's lifecycle lock and a read guard of its pipeline slot, and a claimed commit waits for none of them.
+`AccessControl::apply` waits for the write lock holding only its `writer` mutex, its system-store commit done; the holder takes nothing of
 access control's and never reads the state again (a read queued behind `apply` would wait for itself), and no Rayon task reads it. One measured wait:
 39 ms behind a commit merging the full inline window (32 Ki entries; in-memory, debug build, `access::tests::publication`); a larger delta, a layout
 conversion and a durable store's WAL sync add to it.

@@ -213,7 +213,9 @@ pub async fn repository_delete(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
-    state.repositories().delete(&id)?;
+    tokio::task::spawn_blocking(move || state.repositories().delete(&id))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))??;
     Ok(StatusCode::NO_CONTENT)
 }
 
