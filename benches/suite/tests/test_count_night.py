@@ -150,11 +150,11 @@ class Report(unittest.TestCase):
         self.last = "0\trows 7"
         # What git knows: each text at the tool's commit, and whether an earlier head is in this one's history.
         self.texts, self.history = {"fast/queries/s/q.rq": "1", "fast/queries/s/other.rq": "2", "fast/updates/after-load/hundred.ru": "3", "count/src/main.rs": "4"}, True
-        # The release tags on an earlier head.
+        # The tags on ccccccccc, an earlier head.
         self.tags = ""
-        patch = mock.patch.object(night, "git", lambda asked, *_: {
+        patch = mock.patch.object(night, "git", lambda asked, *rest: {
             "ls-tree": "".join(f"100644 blob {blob}\tbenches/{path}\n" for path, blob in self.texts.items()),
-            "grep": "c:one.toml:5\nc:two.toml:4\n", "merge-base": "" if self.history else None, "tag": self.tags}[asked])
+            "grep": "c:one.toml:5\nc:two.toml:4\n", "merge-base": "" if self.history else None, "tag": self.tags if rest == ("--points-at", "ccccccccc") else ""}[asked])
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -332,13 +332,17 @@ class Report(unittest.TestCase):
     def test_a_release_s_own_table_is_a_best_for_every_head(self):
         # A patch release stands on a branch of its own: what a row cost there may not come back on any other.
         self.calls["after", "other"], self.history = 900, False
-        self.report()
-        release = self.kept("release")
+        with mock.patch.object(self, "pair", "a" * 40 + " " + "c" * 40):
+            self.report()
+            release = self.kept("release")
         self.calls["after", "other"] = 1000
-        self.assertNotIn("above", self.report(best=[release])["other"])
-        self.tags = "v0.1\n"
+        for self.tags in ("", "v0.1.0-pre.1\n", "v0-prototype\n"):
+            with self.subTest(self.tags):
+                self.assertNotIn("above", self.report(best=[release])["other"])
+                self.assertIn("release counted ccccccccc, which isn't in this head's history and has no release's tag here", self.said["best"])
+        self.tags = "kept\nv0.1.0\n"
         row = self.report(best=[release])["other"]
-        self.assertEqual((row["says"], row["rose"], row["best"], self.said["rows"][0]["row"]), ("no more", True, "bbbbbbbbb", "other"))
+        self.assertEqual((row["says"], row["rose"], row["best"], self.said["rows"][0]["row"]), ("no more", True, "ccccccccc", "other"))
 
     def test_json_is_an_option_anywhere_and_a_best_that_is_no_table_stops_the_report(self):
         self.report()
