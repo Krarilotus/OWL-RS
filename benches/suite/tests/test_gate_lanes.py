@@ -124,24 +124,18 @@ class Lanes(quick.GateHost):
             cargo.replace("#!/bin/sh\n", '#!/bin/sh\ncase $1 in +*) echo "$1"; exit ;; esac\n'))
         check = (self.repo / "scripts/check.sh").read_text()
         for rel, text in {
-                # Its stores in memory; once let go, the nightly and the Node its steps would run.
+                # Its stores in memory; once let go, the Node its steps would run.
                 "scripts/check.sh": check.replace(
                     'if [ -n "${HOLD', 'echo "memory=$NRESE_TEST_MEMORY_ROOT" >> "$s"\nif [ -n "${HOLD').replace(
-                    'echo "deny=', 'echo "nightly=$(cargo +nightly)" >> "$s"\necho "node=$(node 2>&1)" >> "$s"\n'
+                    'echo "deny=', 'echo "node=$(node 2>&1)" >> "$s"\n'
                                    'echo "deny='),
-                "scripts/miri.sh": "cargo +nightly miri test\n",
                 "scripts/lib/gate-node.sh": 'gate_node() {\n  local bin=$1/node-1/bin\n  mkdir -p "$bin"\n'
                                             '  printf "#!/bin/sh\\necho pinned\\n" > "$bin/node"\n'
                                             '  chmod +x "$bin/node"; echo "$bin"\n}\n'}.items():
             (self.repo / rel).write_text(text)
         self.git(self.repo, "add", "-A")
-        self.git(self.repo, "commit", "-q", "-m", "a console and Miri")
+        self.git(self.repo, "commit", "-q", "-m", "a console")
         self.sent = self.tree("HEAD")
-
-    def pin_all(self, nextest, nightly):
-        self.pin(nextest)
-        with (self.repo / "scripts/lib/gate-tools.txt").open("a") as tools:
-            tools.write(f"miri {nightly}\n")
 
     def gate(self, name, mode="push", files=(), hold=False, **env):
         """A gate that keeps what it saw under NAME; HOLD: in its check, until NAME-hold.go is there."""
@@ -286,23 +280,23 @@ class Lanes(quick.GateHost):
     def test_no_gate_changes_what_another_runs_with(self):
         # Spec (hole 1): a push that changes the console runs in the borrowed lane; meanwhile the push lane's
         # own gate, one not told of lanes as an older script isn't, pins other tools, changes no console and
-        # sweeps over budget. The first still runs the nightly, the cargo-nextest and the Node it pinned. While
+        # sweeps over budget. The first still runs the cargo-nextest and the Node it pinned. While
         # it works no other gate gets the borrowed lane's lock; once it has ended, one does.
-        self.pin_all("0.9.1", "nightly-A")
+        self.pin("0.9.1")
         release, _ = self.locked(self.lanes["push"] / "lock")
         first = self.gate("first", files=["apps/nrese-console/a.ts"], hold=True, NRESE_GATE_BORROW="1")
         release()
-        self.pin_all("0.9.2", "nightly-B")
+        self.pin("0.9.2")
         self.assertEqual(self.ended(self.gate("second", NRESE_HOST_CACHE_GB="0")), 0, self.log())
         probe = ["flock", "-n", str(self.lanes["quick"] / "lock"), "true"]
         during = subprocess.run(probe).returncode
         (self.root / "first-hold.go").touch()
         self.assertEqual(self.ended(first), 0)
         self.assertEqual((during, subprocess.run(probe).returncode), (1, 0), "SPEC lane-held")
-        got = {name: (lane, saw["nightly"], saw["nextest"]) for name in ("first", "second")
+        got = {name: (lane, saw["nextest"]) for name in ("first", "second")
                for lane, saw in [self.ran(name, "push")]}
         self.assertEqual((got, self.ran("first", "push")[1]["node"]),
-                         ({"first": ("quick", "+nightly-A", "0.9.1"), "second": ("push", "+nightly-B", "0.9.2")},
+                         ({"first": ("quick", "0.9.1"), "second": ("push", "0.9.2")},
                           "pinned"), "SPEC lane-tools")
 
     def test_after_a_killed_gate_the_lane_checks_the_next_tree_and_only_that(self):

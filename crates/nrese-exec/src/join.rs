@@ -164,12 +164,17 @@ impl Limit {
     fn grow(&self, rows: usize) -> Result<(), TooManyRows> {
         let total = self.rows.fetch_add(rows, AtomicOrdering::Relaxed) + rows;
         if total > self.max_rows || self.stopped() {
-            return Err(TooManyRows {
-                max_rows: self.max_rows,
-                rows: None,
-            });
+            return Err(self.refused());
         }
         Ok(())
+    }
+
+    /// The refusal of a join stopped by its limit or its flag, its rows not counted.
+    fn refused(&self) -> TooManyRows {
+        TooManyRows {
+            max_rows: self.max_rows,
+            rows: None,
+        }
     }
 }
 
@@ -215,14 +220,6 @@ impl<'a> Sink<'a> {
     fn finish(self) -> Result<IdTable, TooManyRows> {
         self.limit.grow(self.pending)?;
         Ok(self.out)
-    }
-
-    /// The refusal of a join stopped by its [`Limit`]'s flag.
-    fn refused(&self) -> TooManyRows {
-        TooManyRows {
-            max_rows: self.limit.max_rows,
-            rows: None,
-        }
     }
 }
 
@@ -342,10 +339,7 @@ fn cross_product(left: &IdTable, right: &IdTable, limit: &Limit) -> Result<IdTab
                 out.push_row(&row);
             }
             if limit.stopped() {
-                return Err(TooManyRows {
-                    max_rows: limit.max_rows,
-                    rows: None,
-                });
+                return Err(limit.refused());
             }
         }
         Ok(out)
@@ -982,7 +976,7 @@ pub fn join_with_undef(
     let payload = right_payload(right.width(), right_keys);
     let mut out = Sink::new(joined.width(), &limit);
     out.out = joined;
-    let mut work = Ticker::new(&limit).map_err(|_| out.refused())?;
+    let mut work = Ticker::new(&limit).map_err(|_| limit.refused())?;
     nested_undef((&left_open, right), keys, &payload, &mut out, &mut work)?;
     nested_undef(
         (&left_bound, &right_open),
@@ -1032,7 +1026,7 @@ fn nested_undef<C: StopCheck>(
                 }
                 out.push(&row)?;
             }
-            work.tick(chunk as u32).map_err(|_| out.refused())?;
+            work.tick(chunk as u32).map_err(|_| out.limit.refused())?;
             start += chunk;
         }
     }

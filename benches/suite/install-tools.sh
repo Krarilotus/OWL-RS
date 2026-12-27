@@ -9,7 +9,7 @@
 #
 # Tools stay between runs: once this script has run, the cleanup after a benchmark
 # removes that run's containers, volumes, datasets and dumps, and leaves the images. The
-# licensed systems (GraphDB, RDFox, Stardog) are installed without their licences and
+# licensed systems (GraphDB, Stardog) are installed without their licences and
 # don't answer without them; see benches/competitors/README.md.
 set -uo pipefail
 
@@ -26,7 +26,6 @@ PULLED=(
   "ghcr.io/oxigraph/oxigraph:0.5.14"
   "openlink/virtuoso-opensource-7:7.2.17"
   "ontotext/graphdb:11.5.2"
-  "oxfordsemantic/rdfox:7.6b"
   "stardog/stardog:latest"
   "eclipse/rdf4j-workbench:6.1.0-tomcat"
   "obolibrary/robot:v1.9.8" # ELK and HermiT: the classification oracle

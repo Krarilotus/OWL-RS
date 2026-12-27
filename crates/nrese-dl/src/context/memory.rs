@@ -1,8 +1,7 @@
 //! The saturation's capacity envelope ([`super::Budget::task_memory`]): what it observes
 //! and how (docs/design/owl2-dl.md §13).
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// One engine's observations: the capacity the engine itself holds (program, arena,
 /// registry, cores, inputs and results) and the latest sum of its contexts' publications,
@@ -61,41 +60,6 @@ impl Observer {
     }
 }
 
-/// Elects one caller per [`nrese_exec::memory::MemoryWatch::INTERVAL_MICROS`] for the
-/// engine's periodic readings (process memory, the capacity sample).
-#[derive(Debug)]
-pub(super) struct Interval {
-    started: Instant,
-    /// Microseconds after `started` of the last election (0: none yet).
-    last: AtomicU64,
-}
-
-impl Interval {
-    pub fn new() -> Self {
-        Self {
-            started: Instant::now(),
-            last: AtomicU64::new(0),
-        }
-    }
-
-    /// The latest election (0: none yet); it changes once per interval at most.
-    pub fn last(&self) -> u64 {
-        self.last.load(Relaxed)
-    }
-
-    pub fn due(&self, now: Instant) -> bool {
-        let now = u64::try_from(now.saturating_duration_since(self.started).as_micros())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let last = self.last.load(Relaxed);
-        (last == 0 || now.saturating_sub(last) >= nrese_exec::memory::MemoryWatch::INTERVAL_MICROS)
-            && self
-                .last
-                .compare_exchange(last, now, Relaxed, Relaxed)
-                .is_ok()
-    }
-}
-
 pub(super) fn vec<T>(v: &Vec<T>) -> usize {
     v.capacity() * size_of::<T>()
 }
@@ -150,19 +114,5 @@ mod tests {
         assert!(observer.own(5, 20));
         assert!(observer.sample(0));
         assert_eq!((observer.used(), observer.peak()), (5, 110));
-    }
-
-    #[test]
-    fn one_caller_is_elected_per_interval() {
-        let interval = Interval::new();
-        let now = Instant::now();
-        assert!(interval.due(now));
-        assert!(!interval.due(now));
-        let later = now
-            + std::time::Duration::from_micros(
-                2 * nrese_exec::memory::MemoryWatch::INTERVAL_MICROS,
-            );
-        assert!(interval.due(later));
-        assert!(!interval.due(later));
     }
 }

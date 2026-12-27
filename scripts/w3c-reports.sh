@@ -36,7 +36,7 @@ pin=$(sed -n 's|^fetch w3c/rdf-tests \([0-9a-f]\{40\}\).*|\1|p' scripts/fetch-w3
 
 # The suites in this checkout's .cache, which the fetch owns, never a folder named from outside
 # (the fetch replaces its targets).
-unset NRESE_W3C_TESTS NRESE_W3C_JSONLD_TESTS
+unset NRESE_W3C_TESTS
 bash scripts/fetch-w3c-tests.sh
 export NRESE_W3C_REQUIRED=1 NRESE_W3C_REPORTS="$out"
 bash scripts/tests-ran.sh cargo test --locked -p nrese-sparql --test w3c_sparql11 -- --nocapture
