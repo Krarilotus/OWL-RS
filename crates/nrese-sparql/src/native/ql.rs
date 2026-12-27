@@ -1454,15 +1454,18 @@ impl Rewriter<'_> {
                 NamedNodePattern::Variable(_) if held => false,
                 _ => continue,
             };
-            // As evaluation reads a list: on blank nodes only.
-            let first = |(t, free): &(&TriplePattern, &bool)| {
-                !**free
-                    && t.subject == triple.subject
-                    && matches!(t.subject, TermPattern::BlankNode(_))
-                    && matches!(&t.predicate, NamedNodePattern::NamedNode(p) if *p == rdf::FIRST)
+            // As evaluation reads a list: on blank nodes only, with an item and a rest.
+            let cell = |property| {
+                let mut cells = patterns.iter().zip(free).filter(|(_, free)| !**free);
+                let (cell, _) = cells.find(|(t, _)| {
+                    t.subject == triple.subject
+                        && matches!(t.subject, TermPattern::BlankNode(_))
+                        && matches!(&t.predicate, NamedNodePattern::NamedNode(p) if *p == property)
+                })?;
+                Some(&cell.object)
             };
-            let listed = patterns.iter().zip(free).find(first);
-            let subject = listed.map_or(&triple.subject, |(t, _)| &t.object);
+            let listed = cell(rdf::REST).and(cell(rdf::FIRST));
+            let subject = listed.unwrap_or(&triple.subject);
             if !free[n] {
                 let variable = matches!(triple.predicate, NamedNodePattern::Variable(_));
                 open |= variable || filled(subject);

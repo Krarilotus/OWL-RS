@@ -1445,10 +1445,16 @@ fn two_searches_of_one_node_read_the_scores_of_their_words() {
         ?y luc:idx \"beta\" ; luc:score ?t ; :p _:m }
         UNION { VALUES ?y { :none } LATERAL { ?q luc:idx \"none\" . ?y luc:score ?r } } }";
     assert_eq!(read(stored, text).0, right, "{text}");
-    // An `rdf:first` of the node itself makes it no list.
-    let text = "SELECT ?r ?t { ?x luc:idx \"alpha\" ; luc:score ?r ; rdf:first ?q ; :p _:m .
-        ?y luc:idx \"beta\" ; luc:score ?t ; :p _:m }";
-    assert_eq!(read(stored, text).0, right, "{text}");
+    // An `rdf:first` of the node itself makes it no list, nor does one without an `rdf:rest` a blank node.
+    for text in [
+        "SELECT ?r ?t { ?x luc:idx \"alpha\" ; luc:score ?r ; rdf:first ?q ; :p _:m .
+            ?y luc:idx \"beta\" ; luc:score ?t ; :p _:m }",
+        "SELECT ?r ?t { VALUES (?w ?v) { (\"alpha\" \"beta\") } LATERAL { :a :p _:m .
+            _:h luc:idx ?w ; luc:score ?r ; rdf:first ?q ; :p _:m .
+            _:i luc:idx ?v ; luc:score ?t ; rdf:first ?q ; :p _:m } }",
+    ] {
+        assert_eq!(read(stored, text).0, right, "{text}");
+    }
 }
 
 /// Spec (the same, and docs/ops/config-reference.md, `reasoner.equality_answers`: canonical answers give equal
