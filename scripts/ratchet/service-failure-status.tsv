@@ -1,0 +1,1 @@
+large-file-lines	+15	which statuses an operation can answer is one table and one rule in http/openapi.rs, where 502 and 504 join it; the failures of a SERVICE call are made in native/federation.rs and classed in error.rs of the store

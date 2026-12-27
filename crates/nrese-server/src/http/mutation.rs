@@ -117,6 +117,8 @@ fn map_error(
                 ApiError::bad_request(format!("{source} (rdf.max_triple_term_depth)"))
             } else if let Some(stopped) = crate::http::memory_stopped(&source) {
                 stopped
+            } else if let Some(failed) = crate::http::sparql::endpoint_failed(&source) {
+                failed
             } else if !source.is_request_error() {
                 ApiError::internal(format!("{} failed: {source}", kind_name(kind)))
             } else if matches!(source, StoreError::SparqlSyntax(_)) {
