@@ -1,1 +1,1 @@
-large-file-lines	+191	how a branch of the QL rewriting is written out stands in native/ql.rs, and only there is known which terms it makes one, so which names stay in a search's triples is asked there; what makes the two names one again has a module of its own, native/search/names.rs
+large-file-lines	+190	how a branch of the QL rewriting is written out stands in native/ql.rs, and only there is known which terms it makes one, so which names stay in a search's triples is asked there; what makes the two names one again has a module of its own, native/search/names.rs

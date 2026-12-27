@@ -69,3 +69,8 @@ two nodes without a name | statements # as written ; without _:x luc:score ?r ; 
 a call's node from outside | inferred # given by BIND ; given by OPTIONAL
 two nodes from outside | inferred # UNDEF for ?z in solution 1 ; given by OPTIONAL
 two nodes from outside | stated # UNDEF for ?z in solution 1 ; given by OPTIONAL
+# Two solutions outside an EXISTS that holds another: the inner one takes both where one has the value it asks for:
+a call's node from outside | inferred # given by two levels out, a BIND ; given by two levels out, a VALUES ; given by two levels out, an OPTIONAL ; given by two levels out, nothing
+a call's node from outside | statements # given by two levels out, a BIND ; given by two levels out, a VALUES ; given by two levels out, an OPTIONAL ; given by two levels out, nothing
+two nodes from outside | inferred # given by two levels out, a BIND ; given by two levels out, a VALUES ; given by two levels out, an OPTIONAL ; given by two levels out, nothing
+two nodes from outside | statements # given by two levels out, a BIND ; given by two levels out, a VALUES ; given by two levels out, an OPTIONAL ; given by two levels out, nothing

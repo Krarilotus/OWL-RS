@@ -1688,6 +1688,34 @@ fn a_node_given_two_levels_out_has_what_every_individual_has() {
     }
 }
 
+/// Spec (OWL 2 RL, `owl:sameAs`; docs/design/ql-rewriting.md §2): `:b` is `:a`, so it has `:a`'s unnamed `:p`, also where
+/// two solutions outside put it in, with a search elsewhere in the query and without one.
+#[test]
+fn a_node_given_two_levels_out_is_the_same_under_its_other_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("data.trig");
+    let data = ":a a :C ; owl:sameAs :b ; :label \"alpha\" .";
+    let trig = format!("{TRIG_PREFIXES}{}{data}", restrictions(AXIOMS));
+    std::fs::write(&file, trig).unwrap();
+    let config = StoreConfig {
+        ql_rewriting: nrese_store::QlRewritingMode::On,
+        ..StoreConfig::in_memory()
+    };
+    let store = loaded(&file, config, Ruleset::Owl2Rl);
+    store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+    for search in ["?l luc:idx \"alpha\" .", ""] {
+        for (exists, right) in [("EXISTS", 1), ("NOT EXISTS", 0)] {
+            let text = format!(
+                "{PREFIXES}SELECT DISTINCT ?z {{ VALUES ?z {{ :b }} {search} FILTER EXISTS {{
+                VALUES ?k {{ 1 }} FILTER {exists} {{ ?z :p _:m . :a :p _:m }} }} }}"
+            );
+            let result = store.execute_query(&SparqlQueryRequest::all(text.clone()));
+            let rows = solutions(&result.unwrap().payload).1.len();
+            assert_eq!(rows, right, "{text}");
+        }
+    }
+}
+
 /// Spec (docs/design/ql-rewriting.md §3): two searches whose nodes the rewriting makes one are joined on it, not hit
 /// by hit: 1,000 hits each are a million pairs, some 40 MB, and the query may hold 8.
 #[test]

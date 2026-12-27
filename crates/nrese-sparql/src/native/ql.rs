@@ -1389,8 +1389,7 @@ impl Rewriter<'_> {
             let Some(TermPattern::Variable(variable)) = names.terms.get(v as usize) else {
                 continue;
             };
-            // A name from further out is one that the rows are joined by there.
-            let read = own || !cq.existential[v as usize] || self.given.contains(variable);
+            let read = own || !cq.existential[v as usize];
             if !read || kept.contains(variable) {
                 continue;
             }
