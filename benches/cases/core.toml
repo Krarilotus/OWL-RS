@@ -2995,9 +2995,9 @@ est_min = 1
 [[case]]
 name = "exists-ql"
 area = "query"
-what = "FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL: what preparing a tiny one costs. Five rows have a value that isn't inside, and fail"
+what = "FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL, beside 200,000 statements that it doesn't touch: what preparing a tiny one costs in a store like a user's. Five rows have a value that isn't inside, and fail"
 semantics = "owl2-ql"
-data = "outer rows=20 values=20 matches=20"
+data = "outer rows=20 values=20 matches=20 foreign=200000"
 args = ["--reason", "owl2-ql", "--runs", "50", "--batch", "100"]
 queries = "exists-ql"
 metric = "sum_p50_ms"
@@ -3632,6 +3632,21 @@ cap_gb = 3
 systems = []
 est_min = 2
 pinned = "NRESE's answers, each the same rows as Oxigraph 0.4.11's on the same file"
+
+[[case]]
+name = "kept-answers"
+area = "cache"
+what = "a query that hasn't been asked, computed and its answer kept: 2,000 rows with a computed text in each, the same rows without it, and 10,000 points in time. The cache has the size a store has by default and is emptied before each execution"
+semantics = "none"
+data = "social people=5000"
+queries = "kept-answers"
+args = ["--runs", "50", "--batch", "20", "--cache-bytes", "default", "--cache-hits", "--empty-cache"]
+metric = "sum_p50_ms"
+check = { "q.computed.rows" = 2000, "q.computed.cache_hits" = 0, "q.computed.cache_entries" = ">= 1", "q.plain.rows" = 2000, "q.plain.cache_hits" = 0, "q.plain.cache_entries" = ">= 1", "q.times.rows" = 10000 }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
 
 [[case]]
 name = "cache-replay-cached"

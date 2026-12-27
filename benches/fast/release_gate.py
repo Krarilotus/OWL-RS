@@ -1659,7 +1659,6 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
         summary["lines"] = {h: landing_dimension(summary, h, len(landing_family)) for h in landing_family}
         summary.update(gatestats.landing_words(landing_family, landing_pvalues(summary)))
         summary["host_provenance_errors"] = host_provenance
-        summary["verified_binary_hashes"] = verified_binaries
         for entry, p in zip(summary["passes"], ordered_passes):
             # The same pass keeps its identity if copied, renamed, or re-encoded as JSON.
             entry["sha256"] = paired.digest(p["report"])
@@ -2696,7 +2695,6 @@ def stop_tree(process) -> str | None:
     """Stops `process` and everything it started, at once (the pre-fleet measurement queue's stop, without its
     grace): on Windows taskkill /T, elsewhere its process group, which it must lead; then the
     process itself, whatever the tree's stop did. What may still run, or None."""
-    import subprocess
     left = None
     if os.name == "nt":
         if process.poll() is not None:  # ended at the deadline: taskkill /T can't find its tree
@@ -2730,7 +2728,6 @@ def published(repo: str, rev: str, remote: str | None, deadline_s: float = 60) -
     the remote's word counts: a refs/remotes/* ref is anyone's to write here (PR #54).
     No remote, a failure or no answer within the deadline (its process tree stopped) is a
     SystemExit; a head this checkout hasn't fetched proves nothing."""
-    import subprocess
     import tempfile
     if not remote:
         raise SystemExit("no remote to ask whether the side is published (.githooks/pre-push names it)")
@@ -2775,7 +2772,6 @@ def measurement_ref(repo: str, ref: str, commit: str, remote: str | None,
     rev = declaring[0]
     if not ref.endswith(f"-{rev[:8]}"):
         raise SystemExit(f"{ref}: its name doesn't name its side {rev[:8]} (refs/measure/<name>-{rev[:8]})")
-    import subprocess
     # The ref's push sends its side's history along, so only a side that is already out may go (T0,
     # 28 Oct 2026: a side whose commit was on no remote would have been published with the ref).
     if published(repo, rev, remote) is None:
@@ -2795,7 +2791,6 @@ def measurement_inputs(checkout: str, rev: str, revs: list[str], sides: dict[str
     """The measurement commits of these sides that a job's checkout of `rev` doesn't reach, as its
     git inputs: the checkout holds only `rev`'s history, and release-gate.sh build needs them in it.
     One that `rev` reaches is staged with it already (and the fleet takes one git input, F150)."""
-    import subprocess
     sides = measurement_sides() if sides is None else sides
     inputs = []
     for side in dict.fromkeys(revs):
@@ -2833,7 +2828,6 @@ def side_inputs(checkout: str, rev: str, revs: list[str]) -> list[dict]:
     """The git inputs a job building `revs` from a checkout of `rev` needs: the sides' measurement
     commits (measurement_inputs()), and each side that `rev`'s history doesn't hold, so that its
     build finds it (a base off the change's history was built unstaged)."""
-    import subprocess
     inputs = measurement_inputs(checkout, rev, revs)
     for side in dict.fromkeys(revs):
         held = subprocess.run(["git", "-C", checkout, "merge-base", "--is-ancestor", side, rev],
@@ -2875,7 +2869,6 @@ def checkout_rev(checkout: str, candidate: str, harness: str) -> str:
     candidate builds failed at the harness's checkout); neither containing the other is no job."""
     if candidate == harness:
         return harness
-    import subprocess
 
     def contains(rev: str, other: str) -> bool:
         done = subprocess.run(["git", "-C", checkout, "merge-base", "--is-ancestor", other, rev],
@@ -3040,7 +3033,6 @@ def harness_tables(checkout: str | Path, harness: str) -> DataTables:
     says, while the harness's code can change it (an alias
     added Docker to LUBM's needs, planned with no container; "remove the legacy
     reader"). Merging engine-v2, which every timing plan does, gives a harness [makers]."""
-    import subprocess
 
     def at(path: str) -> str | None:
         done = subprocess.run(["git", "-C", str(checkout), "show", f"{harness}:{path}"], capture_output=True,
@@ -3194,7 +3186,6 @@ def dataset_source(name: str, entry: dict, dirs: list[Path], rdfc) -> tuple[Path
 def rdfc_hash(binary: str | None):
     """The SHA-256 of a file's RDFC-1.0 canonical N-Quads, by the harness's `nrese-rdf-io` example
     `rdfc` at `binary` (None: none here). A failed run gives a value no pin has."""
-    import subprocess
     if not binary:
         return None
 
@@ -3293,8 +3284,6 @@ def make_dataset(name: str, entry: dict, root: Path, cache: Path, asides: dict[s
     support-stress's maker makes the whole workload at once), checked against its pin
     (pin_problem()), and only then renamed into the cache: its path there, or None (why, in
     `lines`). A file that isn't its pin stays out, and the cache is as it was."""
-    import subprocess
-    import sys
     import tempfile
     import time
     command = entry["made_by"]
@@ -3334,7 +3323,6 @@ def probe_dataset(name: str, entry: dict, found: Path | None, make: bool, cache:
                   lines: list[str]) -> bool:
     """One frozen file as the host holds it (a line in `lines`); with `make`, a missing one
     benches/sparql/prepare.sh makes is made into the cache first. Whether it may stand."""
-    import subprocess
     ok = True
     if found is None and make and SPARQL_PREPARE in entry.get("made_by", ""):
         dataset = entry["made_by"].split(SPARQL_PREPARE, 1)[1].split()
@@ -3393,7 +3381,6 @@ def extract_query_set(qset: str, rev: str, repo: Path, cache: Path, pinned: dict
     as it was."""
     import io
     import shutil
-    import subprocess
     import tarfile
     import tempfile
     done = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", rev, f"queries/{qset}"],
@@ -3429,7 +3416,6 @@ def bench_inputs(cases: list[dict]) -> list[dict]:
     variable overriding), where the cases read a pinned query set that can't be made again (WatDiv's):
     the job fetches it, nothing a host must hold (decided on 2 Nov 2026). None
     where no case needs it, or the repository isn't there: the data probe then says what's missing."""
-    import subprocess
     if not any(str(c.get("queries", "")).startswith("@watdiv") for c in cases):
         return []
     source = hosts_registry.load().get("sources", {}).get("bench-inputs", {})
@@ -3830,7 +3816,7 @@ def paired_command(args) -> int:
     print(f"{job['id']}: {trees['candidate'][:12]} against {trees['reference'][:12]}, look {declared['look']}, {rows} required rows, "
           f"precision {declared['within']:.1%}, link orders {', '.join(map(str, declared['orders']))}, "
           f"{sum(s[2:3] == ['block'] for s in job['steps'])} blocks on {declared['host']}, est {job['est_min']} min\n"
-          f"  its word is {paired.VALIDATION}\n  {path}: not submitted")
+          f"  {path}: not submitted")
     controls = {c["case"] for c in declared["controls"]}
     if unjudged := [c["name"] for c in catalog if c["name"] in controls and not paired.judged(c)]:
         print(f"  a diagnostic, which clears nothing: no check judges the answer of {', '.join(unjudged)}")
@@ -3860,7 +3846,6 @@ def fleet_call(*args: str) -> tuple[int, str]:
     its exit and output; (-1, why) when it gave no answer, which
     a caller treats as "not checked", never as taken."""
     import shutil
-    import subprocess
     binary = os.environ.get("FLEET_BIN") or shutil.which("fleet")
     if not binary:
         return -1, "fleet: not on PATH (set FLEET_BIN)"
@@ -4780,7 +4765,7 @@ def main() -> int:
         word, code = paired.decide(declared, found)
         text = paired.render(declared, found)
         print(text)
-        verdict_ = {"word": word, "exit": code, "standing": paired.VALIDATION, "look": declared["look"], "problems": found["problems"],
+        verdict_ = {"word": word, "exit": code, "look": declared["look"], "problems": found["problems"],
                     "diagnostic": found["diagnostic"], "measured": declared["measured"],
                     "signalled": paired.signalled(found), "rows": {f"{case} {row}": r for (case, row), r in found["rows"].items()}}
         for name, content in (("paired.md", text), ("paired-verdict.json", json.dumps(verdict_, indent=1))):

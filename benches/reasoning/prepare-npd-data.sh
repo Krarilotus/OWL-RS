@@ -14,10 +14,9 @@
 # (query, rows, ms). The containers and their network are removed at the end; the images
 # stay for the next run.
 set -euo pipefail
-# This job's names (scripts/lib/ns.sh): its containers and volumes; the shared datasets' volume.
+# This job's names (scripts/lib/ns.sh): its containers and volumes.
 NS_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$NS_ROOT/scripts/lib/ns.sh"
-DATA_VOLUME=$(ns_shared data)
 REFERENCE=0
 if [ "${1:-}" = --reference ]; then REFERENCE=1; shift; fi
 DIR=${1:-target/npd}
