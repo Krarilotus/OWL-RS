@@ -981,7 +981,8 @@ fn arithmetic(operator: Operator, (x, y): (Value, Value)) -> Option<Term> {
 /// `name(term)` for a cast (XPath §19): the value read from the literal, converted, in
 /// canonical form.
 fn cast(name: &str, term: Term) -> Option<Term> {
-    if name == xsd::STRING.as_str() {
+    // By its last letter first: `xsd:double` is as long, and would be compared to its end.
+    if name.as_bytes().last() == Some(&b'g') && name == xsd::STRING.as_str() {
         return match term {
             Term::NamedNode(node) => Some(Literal::new_simple_literal(node.into_string()).into()),
             Term::BlankNode(_) | Term::Triple(_) => None,
@@ -994,15 +995,18 @@ fn cast(name: &str, term: Term) -> Option<Term> {
     cast_value(name, Value::of(&term)).or_else(|| {
         // Every other type collapses the white space of a string cast to it (XPath §19.2). No
         // lexical form of theirs has any, so a string is trimmed only where it is none as it
-        // stands, and copied only where there is some. (A typed literal's lexical form is never
-        // trimmed.)
+        // stands and one of its ends is white. (A typed literal's lexical form is never trimmed.)
         let Term::Literal(literal) = &term else {
             return None;
         };
         let text = literal.value();
+        let white = |end: Option<&u8>| matches!(end, Some(b'\t' | b'\n' | b'\r' | b' '));
+        let ends = text.as_bytes();
+        if !(white(ends.first()) || white(ends.last())) || literal.datatype() != xsd::STRING {
+            return None;
+        }
         let kept = text.trim_matches(['\t', '\n', '\r', ' ']);
-        (literal.datatype() == xsd::STRING && kept.len() < text.len())
-            .then(|| cast(name, Literal::new_simple_literal(kept).into()))?
+        cast(name, Literal::new_simple_literal(kept).into())
     })
 }
 

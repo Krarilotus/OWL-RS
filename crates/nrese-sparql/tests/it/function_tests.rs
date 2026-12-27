@@ -258,6 +258,8 @@ fn a_cast_from_a_string_collapses_its_white_space() {
             (format!("\"{text}\""), Some(expected)),
             (format!("\" {text} \""), Some(expected)),
             (format!("\"\\t\\r\\n  {text}\\n\""), Some(expected)),
+            (format!("\"\\n{text}\""), Some(expected)),
+            (format!("\"{text}\\r\""), Some(expected)),
             (
                 format!("\"{inside}\""),
                 text[1..].is_empty().then_some(expected),
