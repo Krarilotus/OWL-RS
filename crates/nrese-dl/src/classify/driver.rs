@@ -410,12 +410,7 @@ impl<'a> Driver<'a> {
         let t = Instant::now();
         let top = match self.top_known.take() {
             Some(top) => top,
-            None => {
-                // A test that gave up shows less than the Horn part proved.
-                let mut top = self.top(tests);
-                union_into(&mut top, &lower_top);
-                top
-            }
+            None => self.top(tests, lower_top),
         };
         self.profile.top = t.elapsed();
         // 4. Subsumption tests.
@@ -566,8 +561,8 @@ impl<'a> Driver<'a> {
         })
     }
 
-    /// The classes equivalent to `owl:Thing`.
-    fn top(&mut self, tests: &Tests<'_, '_>) -> Vec<u32> {
+    /// The classes equivalent to `owl:Thing`: `top`, already proved, and what the tests add.
+    fn top(&mut self, tests: &Tests<'_, '_>, mut top: Vec<u32>) -> Vec<u32> {
         let config = self.config();
         let out = tests.probe(
             &Probe {
@@ -579,11 +574,10 @@ impl<'a> Driver<'a> {
             Want::default(),
         );
         self.profile.tests += 1;
-        let mut top: Vec<u32> = Vec::new();
         match (&out.answer, &out.labels) {
             (Answer::Consistent, Some(labels)) => {
                 intersect_opt(&mut self.top_possible, &labels.probe.classes);
-                top = labels.probe.known.clone();
+                union_into(&mut top, &labels.probe.known);
             }
             (Answer::Inconsistent, _) => {
                 // Not reached for a consistent ontology: a fresh element always exists.
