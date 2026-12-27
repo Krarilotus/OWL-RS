@@ -999,15 +999,20 @@ fn cast(name: &str, term: Term) -> Option<Term> {
         let Term::Literal(literal) = &term else {
             return None;
         };
-        let text = literal.value();
-        let white = |end: Option<&u8>| matches!(end, Some(b'\t' | b'\n' | b'\r' | b' '));
-        let ends = text.as_bytes();
-        if !(white(ends.first()) || white(ends.last())) || literal.datatype() != xsd::STRING {
+        let kept = collapsed(literal.value())?;
+        if literal.datatype() != xsd::STRING {
             return None;
         }
-        let kept = text.trim_matches(['\t', '\n', '\r', ' ']);
         cast(name, Literal::new_simple_literal(kept).into())
     })
+}
+
+/// `text` without the white space around it, where one of its ends is white.
+#[inline(always)]
+fn collapsed(text: &str) -> Option<&str> {
+    let white = |end: Option<&u8>| matches!(end, Some(b'\t' | b'\n' | b'\r' | b' '));
+    let ends = text.as_bytes();
+    (white(ends.first()) || white(ends.last())).then(|| text.trim_matches(['\t', '\n', '\r', ' ']))
 }
 
 /// `value` cast to the type `name`, other than `xsd:string`. Inlined in its one caller: a call of its
@@ -1067,7 +1072,8 @@ fn cast_value(name: &str, value: Value) -> Option<Term> {
                 Err(_) => parse_integer(v.to_string().split('.').next()?, None, None)?,
             },
             Value::Boolean(b) => Value::Integer(Boolean::from(b).into()),
-            Value::String(s) => parse_integer(&s, None, None)?,
+            // Trimmed before the first try: a second one would read the term again.
+            Value::String(s) => parse_integer(collapsed(&s).unwrap_or(&s), None, None)?,
             v => v,
         };
         return match v {
