@@ -110,7 +110,7 @@ class OverRelease(unittest.TestCase):
             with self.subTest(form=form or "today's"):
                 self.setUp()
                 self.tree_over(crate)
-                left = self.target / "over-release/release/crates/nrese-sparql/src/left.rs"
+                left = self.target / "over-release/src/crates/nrese-sparql/src/left.rs"
                 left.parent.mkdir(parents=True)
                 left.write_text("pub struct GraphPatterns {}\n")
                 code, calls, out = self.over()
@@ -119,8 +119,8 @@ class OverRelease(unittest.TestCase):
                 self.assertEqual((code, calls), (0, [RUNNER, *seen, PERF_LAB + form, *seen]), f"SPEC over-release\n{out}")
 
     def test_where_two_releases_are_named_the_programs_are_checked_over_each(self):
-        # Spec: the last release first, then the first one, each over its own crates and in a place of its own: a file of one
-        # older than what was compiled over the other would else pass for compiled. A failure over one hides none over the other.
+        # Spec: the last release first, then the first one, each over its own crates. A failure over one hides none over the
+        # other.
         first = self.commit({**RELEASE, "crates/nrese-sparql/src/lib.rs": "the first release's crate\n"})
         tree = self.git("rev-parse", "HEAD^{tree}")
         self.tree_over()

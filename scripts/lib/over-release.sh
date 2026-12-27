@@ -29,8 +29,9 @@ for which in release first; do
   release=$(named "$which" commit) tree=$(named "$which" tree)
   [ -n "$tree" ] && [ "$(git rev-parse -q --verify "${release:-none}^{tree}")" = "$tree" ] \
     || fail "benches/count/night.toml names no $which commit with its tree here: '$release', '$tree'"
-  # A place for each: cargo goes by the files' times, and the older release's would pass for compiled.
-  src=$work/$which
+  # One place for both: their crates have different versions, by which cargo keeps them apart.
+  src=$work/src
+  rm -rf -- "$src"
   mkdir -p "$src"
   git archive "$release" | tar -x -C "$src"
   rm -rf -- "$src/benches/count" "${src:?}/$lab" "$src/.cargo"

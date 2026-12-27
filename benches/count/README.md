@@ -85,9 +85,8 @@ share can cost far more time than instructions, so only a time beside a row clea
 ratio to the release stands above its lowest in them, and at which commit that was. A row that is above it by more
 than its bound, or above any other of them, both spreads taken off, stands first every night, whatever it says against
 the release, until it is back or somebody accepts it: from then on, the tables before that day are no longer given. That
-accepts everything they hold, the other rows' rises too. A release's own table is always given, so what stands above that
-stays first until it is back, or until the row gets a wider `bound` in `night.toml`, which then holds against the release and
-every night too. A row with a wider bound that is above its best by more than 0.5 % says so in words, whatever else it says.
+accepts everything they hold, the other rows' rises too. A wider `bound` in `night.toml` accepts one row's rise, against the
+release and every night. A row with a wider bound that is above its best by more than 0.5 % says so in words, whatever else it says.
 
 - Only the same row counts: its definition, the text of its query, update and rules, for a landing row the runner's source,
   and the head's own answer. A row that isn't comparable with the release is held against a night when it wasn't either. If the
@@ -95,8 +94,8 @@ every night too. A row with a wider bound that is above its best by more than 0.
 - Only a table whose processes started like today's counts: relative paths, a fixed environment, the same settings of the C
   library. After a change of these the first table says in its first line that the tool has changed; count the heads that
   hold a best once more.
-- Only a head in this head's history counts, so a package isn't held against a line it doesn't hold; and a
-  release's tag (`v1.5.1`), which every head is held against, though a patch release stands on a branch of its own.
+- Only a head in this head's history counts, so a package isn't held against a line it doesn't hold. A commit with a
+  release's tag counts for every head, though a patch release stands on a branch of its own.
 - "Not known" is not "unchanged". Under the table stands how many rows have a best, and which tables were left out.
 
 **Two releases.** The word in a table is always against the last release. While `night.toml` also names a `[first]` one, each
@@ -107,7 +106,8 @@ which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh 
 - A bound below 0, a gain that has to stay, holds against the first release; against the last one the usual 0.5 % does.
 - A row above the first release by more than its bound is **open**. The first line names these rows, and they stand above
   the quiet ones, but without a cry, except in the first table that shows one: it stands on top, marked "new". Once open, by
-  the tag's table or a night's, a row stays so until its figure is within its bound.
+  the tag's table or a night's, a row stays so until its figure is within its bound. A guarded gain that the last release
+  didn't have yet is "new" too when a head loses it.
 - A figure within its bound has no word, also where the spreads of its two counts reach over the bound.
 - **What isn't known is named in the first line too:**
   - "At its limit": the figure lies above the bound, but by less than half of it or than both spreads together, whichever is
@@ -135,7 +135,7 @@ which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh 
 | fewer | by more than the spread and more than the bound |
 | more, within its bound | by more than the spread |
 | no more | the rest that was compared |
-| **gain shrank** | the row's bound is below 0, a gain that has to stay, and it no longer does |
+| **gain shrank** | in a count against the first release: the row's bound is below 0, a gain that has to stay, and it no longer does |
 | **unsteady** | the spread leaves open whether the change is beyond the bound |
 | fits, **no longer fits** | the query was answered within the row's memory limit, or no more on the head; it is not counted |
 | not comparable, not compared | the sides answer differently, keep a different number of parts of the answer in the cache, or one of them doesn't build; both are one program |

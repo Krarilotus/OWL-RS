@@ -429,7 +429,7 @@ def against_first(row: dict, tag: dict[str, dict], nights: list[dict]) -> dict:
     if abs(row["before"] / then["after"] - 1) - apart > (width if row["definition"].get("landing", "").startswith("classify") else width / 2):
         return {"says": AGAIN}
     # Once open, there or in one of NIGHTS, a row is open until it is within its bound.
-    was = then["says"] in MORE or any(one["row"] == row["row"] and one.get("first", {}).get("says") == "open" for table in nights for one in table["rows"])
+    was = then["says"] == "more" or any(one["row"] == row["row"] and one.get("first", {}).get("says") == "open" for table in nights for one in table["rows"])
     ratio = row["ratio"] * then["ratio"]
     over = ratio - 1 - row["bound"]
     says = "open" if over > (0 if was else max(width / 2, apart)) else LIMIT if over > 0 and ratio > 1 else "no more"
@@ -510,9 +510,12 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
         said["first"] = None
     tables, left = earlier(best, said["pair"], said["start"], first)
     nights = [table for table in tables if table["pair"].startswith(before)]
-    tag = {row["row"]: row for table in tables if table not in nights for row in table["rows"]}
+    tags = [table for table in tables if table not in nights]
+    tag = {row["row"]: row for table in tags for row in table["rows"]}
     if said["first"] and not tag:
         left.append(f"no table of {first} to {before} was given, so nothing is known against {said['first']['name']}")
+    if len(tags) > 1:
+        left.append(f"{len(tags)} tables of {first} to {before} were given: {', '.join(table['job'] for table in tags)}; the last one with a row counts")
     for name, (compared, row) in found.items():
         if isinstance(row, str):
             says, _, why = row.partition(": ")
