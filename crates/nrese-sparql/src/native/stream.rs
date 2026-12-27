@@ -304,7 +304,7 @@ impl Context<'_> {
         }
         let mut wanted = variables.to_vec();
         wanted.extend(aggregates.iter().map(|(target, _)| target.clone()));
-        // Charged already (each final is `produced`, the merge `reshaped`): the projection
+        // Charged already (the merge and each final are `reshaped`): the projection
         // keeps that charge and charges only the columns it makes.
         self.project(solutions, &wanted)
     }
