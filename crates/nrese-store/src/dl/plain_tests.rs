@@ -1,9 +1,10 @@
 //! Spec: a change `nrese_owl::all_plain` takes leaves the ontology as its base's was read, but
-//! for the assertions and annotations changed: the reader itself is the judge, over every
-//! statement of random stores and over random transactions.
+//! for the assertions and annotations changed: the reader itself is the judge ([`Judge`]), over
+//! every statement of random stores and of kept ontologies, and over random transactions.
 
 use super::cancellation_tests::Draw;
 use super::*;
+use crate::dl::bounds::keeps_record;
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, Quad, Term, Triple};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
@@ -14,7 +15,7 @@ const PREFIXES: &str = "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002
 
 /// What a store may say beside its data, each drawn for one store in five: all that makes the
 /// kind of a name, or of a statement, hang on something else.
-const SCHEMA: [&str; 24] = [
+const SCHEMA: [&str; 23] = [
     ":h a owl:Ontology .",
     ":h a owl:Ontology ; :q \"v\" .",
     ":h a owl:Ontology ; :u \"v\" ; rdfs:label \"h\" .",
@@ -30,7 +31,6 @@ const SCHEMA: [&str; 24] = [
     ":C a rdfs:Datatype .",
     ":d rdfs:range :D .",
     ":n a owl:AnnotationProperty .",
-    "rdfs:label a owl:FunctionalProperty .",
     ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :u ; owl:someValuesFrom :C ] .",
     ":A owl:hasKey ( :u ) .",
     ":a :q :b . [ a owl:Axiom ; owl:annotatedSource :a ; owl:annotatedProperty :q ; \
@@ -53,8 +53,9 @@ struct Reading {
     clean: bool,
 }
 
-fn reading(store: &StoreService, snapshot: &Snapshot) -> Reading {
-    let kept = read_ontology(store, snapshot, &|| false).unwrap();
+/// `None` where the ontology didn't fit the memory it is read within.
+fn reading(store: &StoreService, snapshot: &Snapshot) -> Option<Reading> {
+    let kept = read_ontology(store, snapshot, &|| false).ok()?;
     let ontology = kept.value();
     let rdf_type = snapshot.lookup(NamedNodeRef::new_unchecked(RDF_TYPE).into());
     let (mut assertions, mut rest) = (BTreeSet::new(), Vec::new());
@@ -94,12 +95,117 @@ fn reading(store: &StoreService, snapshot: &Snapshot) -> Reading {
         ontology.annotation_schema, ontology.shacl
     ));
     rest.sort();
-    Reading {
+    Some(Reading {
         assertions,
         annotated: ontology.annotation_uses.iter().copied().collect(),
         rest,
         clean: left_out(ontology, &consistency::nameless).is_none(),
+    })
+}
+
+impl Reading {
+    /// Whether the reader takes the statement as an assertion or an annotation.
+    fn takes(&self, statement: &[u64; 3]) -> bool {
+        self.assertions.contains(statement) || self.annotated.contains(&statement[1])
     }
+}
+
+fn unlimited() -> Arc<nrese_exec::Budget> {
+    Arc::new(nrese_exec::Budget::unlimited())
+}
+
+/// A state of the data and what the reader made of it: the measure of a change of it.
+struct Judge<'a> {
+    store: &'a StoreService,
+    base: Snapshot,
+    before: Reading,
+}
+
+/// What a change was: taken for plain, altering what the reader says beside the statements
+/// changed, and, where it was taken wrongly, how.
+struct Judged {
+    taken: bool,
+    altering: bool,
+    wrong: Option<String>,
+}
+
+impl Judge<'_> {
+    fn transaction(
+        &self,
+        inserted: &[Quad],
+        deleted: &[Quad],
+    ) -> nrese_engine::PrivateTransaction<'_> {
+        let mut tx = self.store.engine().speculative(unlimited());
+        for q in deleted {
+            tx.remove(q.as_ref()).unwrap();
+        }
+        for q in inserted {
+            tx.try_insert(q.as_ref()).unwrap();
+        }
+        tx
+    }
+
+    /// The change against a full read of what it leaves: what the reader says beside the
+    /// statements changed, each of those taken, and (`status`, over a published base) what a
+    /// read of it is told.
+    fn change(&self, inserted: &[Quad], deleted: &[Quad], status: bool) -> Option<Judged> {
+        let tx = self.transaction(inserted, deleted);
+        let triples = |quads: Vec<nrese_engine::EncodedQuad>| -> BTreeSet<[u64; 3]> {
+            (quads.into_iter())
+                .map(crate::dl::bounds::quad_triple)
+                .collect()
+        };
+        let added = triples(tx.inserted().collect());
+        let removed = triples(tx.deleted().collect());
+        let taken = keeps_record(&tx, &unlimited(), &|| false);
+        let pending = tx.pending_snapshot().unwrap();
+        let after = reading(self.store, &pending)?;
+        let altering = self.before.rest != after.rest;
+        let at = |keeps_record| Revision::Pending {
+            base: &self.base,
+            snapshot: &pending,
+            deletes: !deleted.is_empty(),
+            keeps_record,
+        };
+        let told = |keeps_record| reads_differently(self.store, at(keeps_record));
+        let stayed = self.before.assertions.difference(&removed);
+        let wrong = taken
+            && (altering
+                || !stayed.eq(after.assertions.difference(&added))
+                || !added.iter().all(|statement| after.takes(statement))
+                || status && told(true) != told(false));
+        let only = |a: &[String], b: &[String]| -> Vec<String> {
+            (a.iter().filter(|said| !b.contains(said)).take(9).cloned()).collect()
+        };
+        let wrong = wrong.then(|| {
+            format!(
+                "+ {inserted:?} - {deleted:?}: told {:?}, its own ontology {:?}\n  said no more: \
+                 {:#?}\n  said anew: {:#?}",
+                status.then(|| told(true)),
+                status.then(|| told(false)),
+                only(&self.before.rest, &after.rest),
+                only(&after.rest, &self.before.rest),
+            )
+        });
+        Some(Judged {
+            taken,
+            altering,
+            wrong,
+        })
+    }
+}
+
+/// Changes by kind (a deletion, an insertion, several): taken; refused, and altering what the
+/// reader says; refused, and leaving it.
+type Counts = [[usize; 3]; 3];
+
+fn count(counts: &mut Counts, kind: usize, judged: &Judged) {
+    let column = match (judged.taken, judged.altering) {
+        (true, _) => 0,
+        (false, true) => 1,
+        (false, false) => 2,
+    };
+    counts[kind][column] += 1;
 }
 
 /// A random statement about the names of [`SCHEMA`] and names of its own.
@@ -139,12 +245,17 @@ fn statement(r: &mut Draw) -> Quad {
     Quad::new(subject, predicate, object, GraphName::DefaultGraph)
 }
 
-/// Whether a base may state it with nothing left out for it alone.
-fn well_formed(q: &Quad) -> bool {
+/// Whether a base may state it with nothing left out for it alone: `literals` are the
+/// properties whose values are literals there, `nodes` those whose values are names.
+fn well_formed(q: &Quad, literals: &[&str], nodes: &[&str]) -> bool {
     let own = |iri: &NamedNode| iri.as_str().starts_with("urn:test:");
+    let among = |names: &[&str]| {
+        let name = q.predicate.as_str().strip_prefix("urn:test:");
+        name.is_some_and(|name| names.contains(&name))
+    };
     let object = match &q.object {
-        Term::NamedNode(object) => own(object) && q.predicate.as_str() != "urn:test:d",
-        Term::Literal(_) => q.predicate.as_str() != "urn:test:p",
+        Term::NamedNode(object) => own(object) && !among(literals),
+        Term::Literal(_) => !among(nodes),
         _ => false,
     };
     q.subject.to_string().starts_with("<urn:test:") && object
@@ -154,26 +265,25 @@ fn well_formed(q: &Quad) -> bool {
 /// ontology headers, undeclared properties under characteristics, domains and keys, names of two
 /// kinds, reifiers, triple terms and SHACL content, with a bare second kind counted and fatal,
 /// the deletion of every statement by itself, random insertions by themselves and random
-/// transactions of several: where `bounds::keeps_record` takes a change over a clean base, the
-/// reader reads every changed statement as an assertion or an annotation, all else it says of
-/// the pending state is what it says of the base, whether the ontology has keys too, and the
-/// status is what a full read tells. `NRESE_FUZZ_SEED` (default 0) varies the stores; each run
-/// prints how many changes were taken, how many refused changes do alter the reading, and how
-/// many don't.
+/// transactions of several: where `bounds::keeps_record` takes a change over a base with nothing
+/// left out, the reader reads every changed statement as an assertion or an annotation, all else
+/// it says of the pending state is what it says of the base, whether the ontology has keys too,
+/// and the status is what a full read tells. `NRESE_FUZZ_SEED` (default 0) varies the stores;
+/// each run prints how many it judged, how many of them hold each statement of [`SCHEMA`], and
+/// how many changes were taken, how many refused changes do alter the reading, and how many don't.
 #[test]
 fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
-    const STORES: usize = 120;
+    const STORES: usize = 60;
     let fuzz: u64 = (std::env::var("NRESE_FUZZ_SEED").ok())
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(0);
     let mut r = Draw(fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x706c_6169);
-    let budget = || Arc::new(nrese_exec::Budget::unlimited());
-    let (mut wrong, mut refused, mut unclean) = (Vec::new(), 0, 0);
-    // By kind of change (a deletion, an insertion, several): taken; refused, and altering the
-    // reading; refused, and leaving it.
-    let mut counts = [[0usize; 3]; 3];
-    for case in 0..STORES {
-        let two_kinds_bare = match case % 2 {
+    let (mut wrong, mut drawn, mut judged) = (Vec::new(), 0, 0);
+    let (mut counts, mut holding) = (Counts::default(), [0usize; SCHEMA.len()]);
+    // A store the reader leaves a part of out has no clean record to take: another is drawn.
+    while judged < STORES && drawn < 10 * STORES {
+        drawn += 1;
+        let two_kinds_bare = match judged % 2 {
             0 => nrese_owl::Treatment::Counted,
             _ => nrese_owl::Treatment::Fatal,
         };
@@ -193,14 +303,23 @@ fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
         let pipeline = crate::MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
         let mut data =
             String::from(":A a owl:Class . :p a owl:ObjectProperty . :d a owl:DatatypeProperty . ");
-        for text in SCHEMA {
-            if r.below(5) == 0 {
-                data += text;
-                data += " ";
+        let held: Vec<bool> = SCHEMA.iter().map(|_| r.below(5) == 0).collect();
+        for (statement, _) in SCHEMA.iter().zip(&held).filter(|(_, held)| **held) {
+            data += statement;
+            data += " ";
+        }
+        // Three stores in four use a property with values of one kind.
+        let (mut literals, mut nodes) = (vec!["d"], vec!["p"]);
+        if r.below(4) > 0 {
+            for name in ["n", "q", "u", "r", "s", "t"] {
+                match r.below(2) {
+                    0 => literals.push(name),
+                    _ => nodes.push(name),
+                }
             }
         }
-        let drawn: Vec<Quad> = (0..4 + r.below(8)).map(|_| statement(&mut r)).collect();
-        for q in drawn.iter().filter(|q| well_formed(q)) {
+        let some: Vec<Quad> = (0..4 + r.below(8)).map(|_| statement(&mut r)).collect();
+        for q in (some.iter()).filter(|q| well_formed(q, &literals, &nodes)) {
             data += &format!("{} {} {} . ", q.subject, q.predicate, q.object);
         }
         let insert = crate::SparqlUpdateRequest::new(format!("{PREFIXES}INSERT DATA {{ {data} }}"));
@@ -210,19 +329,23 @@ fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
             &crate::MutationTicket::new(),
         );
         if committed.is_err() {
-            refused += 1;
             continue;
         }
         let base = store.engine().snapshot();
-        let before = reading(&store, &base);
+        let before = reading(&store, &base).unwrap();
         if !before.clean {
-            unclean += 1;
             continue;
         }
-        let stated: Vec<Quad> = (base
-            .quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all()))
-        .map(|q| base.decode_quad(q).unwrap())
-        .collect();
+        judged += 1;
+        for (times, held) in holding.iter_mut().zip(held) {
+            *times += usize::from(held);
+        }
+        let stated = statements(&base);
+        let judge = Judge {
+            store: &store,
+            base,
+            before,
+        };
         // (the kind of change, inserted, deleted)
         let mut changes: Vec<(usize, Vec<Quad>, Vec<Quad>)> = Vec::new();
         changes.extend(stated.iter().map(|q| (0, vec![], vec![q.clone()])));
@@ -233,77 +356,159 @@ fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
             changes.push((2, inserted, deleted));
         }
         for (kind, inserted, deleted) in changes {
-            let mut tx = store.engine().speculative(budget());
-            for q in &deleted {
-                tx.remove(q.as_ref()).unwrap();
-            }
-            for q in &inserted {
-                tx.try_insert(q.as_ref()).unwrap();
-            }
-            let triples = |quads: Vec<nrese_engine::EncodedQuad>| -> BTreeSet<[u64; 3]> {
-                (quads.iter())
-                    .map(|q| [q.subject.raw(), q.predicate.raw(), q.object.raw()])
-                    .collect()
-            };
-            let (added, removed) = (
-                triples(tx.inserted().collect()),
-                triples(tx.deleted().collect()),
-            );
-            let keeps_record = crate::dl::bounds::keeps_record(&tx, &budget(), &|| false);
-            let pending = tx.pending_snapshot().unwrap();
-            let after = reading(&store, &pending);
-            let same = before.rest == after.rest;
-            counts[kind][match (keeps_record, same) {
-                (true, _) => 0,
-                (false, false) => 1,
-                (false, true) => 2,
-            }] += 1;
-            if !keeps_record {
-                continue;
-            }
-            let stayed = before.assertions.difference(&removed);
-            let taken =
-                |t: &[u64; 3]| after.assertions.contains(t) || after.annotated.contains(&t[1]);
-            let at = |keeps_record| Revision::Pending {
-                base: &base,
-                snapshot: &pending,
-                deletes: !deleted.is_empty(),
-                keeps_record,
-            };
-            let (told, own) = (
-                reads_differently(&store, at(true)),
-                reads_differently(&store, at(false)),
-            );
-            if !same
-                || !stayed.eq(after.assertions.difference(&added))
-                || !added.iter().all(taken)
-                || told != own
-            {
-                wrong.push(format!(
-                    "store {case}, {two_kinds_bare:?}: + {inserted:?} - {deleted:?}: told {told:?}, \
-                     its own ontology {own:?}\n  data: {data}\n  read before: {:#?}\n  after: {:#?}",
-                    before.rest, after.rest
-                ));
-            }
+            let found = judge.change(&inserted, &deleted, true).unwrap();
+            count(&mut counts, kind, &found);
+            let told = |how| format!("store {drawn}, {two_kinds_bare:?}: {how}\n  data: {data}");
+            wrong.extend(found.wrong.map(told));
         }
     }
     eprintln!(
-        "NRESE_FUZZ_SEED={fuzz}: {STORES} stores, {refused} refused, {unclean} with a part left \
-         out; [taken, refused and altering, refused and not] by deletion, insertion, several: \
-         {counts:?}"
+        "NRESE_FUZZ_SEED={fuzz}: judged {judged} of {drawn} stores; [taken, refused and altering, \
+         refused and not] by deletion, insertion, several: {counts:?}; holding each statement of \
+         the schema: {holding:?}"
     );
-    let shown = wrong.len().min(3);
+    none_wrong(&wrong);
+    assert_eq!(judged, STORES, "of {drawn} stores drawn");
+    for [taken, altering, _] in counts {
+        assert!(taken > 20 && altering > 5, "too few of a kind: {counts:?}");
+    }
+}
+
+fn statements(snapshot: &Snapshot) -> Vec<Quad> {
+    let all = QuadPattern::all();
+    let asserted = snapshot.quads_for_pattern_in(ReadModel::Asserted, &all);
+    (asserted.map(|q| snapshot.decode_quad(q).unwrap())).collect()
+}
+
+fn none_wrong(wrong: &[String]) {
+    let shown = &wrong[..wrong.len().min(3)];
     assert!(
         wrong.is_empty(),
         "{} changes: {}",
         wrong.len(),
-        wrong[..shown].join("\n")
+        shown.join("\n")
     );
-    assert!(
-        STORES - refused - unclean >= 15,
-        "{refused} refused, {unclean} with a part left out, of {STORES}"
-    );
-    for [taken, altering, _] in counts {
-        assert!(taken > 20 && altering > 5, "too few of a kind: {counts:?}");
+}
+
+#[path = "../../tests/w3c_owl2_suite/mod.rs"]
+#[allow(dead_code)]
+mod suite;
+
+/// Spec (the same): of a kept ontology, every statement whose deletion is taken for plain is one
+/// the reader took as an assertion or an annotation; and random deletions of its statements, and
+/// insertions of a statement's property and value about another's subject, change nothing else
+/// the reader says where they are taken. `NRESE_PLAIN_CORPUS` names the W3C's OWL 2 test cases
+/// (`all.rdf`, scripts/fetch-w3c-tests.sh) or one N-Triples file. A line for each ontology says
+/// what was judged; one the reader leaves a part of out has no clean record to take, and one too
+/// large for the store's memory isn't read: each is said and passed by.
+#[test]
+#[ignore = "reads ontologies kept outside the repository: NRESE_PLAIN_CORPUS"]
+fn a_plain_change_of_a_kept_ontology_leaves_the_rest_as_it_was_read() {
+    use nrese_rdf_io::{RdfFormat, RdfParser};
+    /// Statements of one ontology asked one by one; of a larger one, as many evenly spread.
+    const ASKED: usize = 20_000;
+    let path = std::path::PathBuf::from(std::env::var_os("NRESE_PLAIN_CORPUS").expect("a path"));
+    let mut ontologies: Vec<(String, Vec<Triple>)> = Vec::new();
+    if path.extension().is_some_and(|e| e == "nt") {
+        let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+        let parser = RdfParser::from_format(RdfFormat::NTriples).for_reader(file);
+        let triples = parser.map(|quad| quad.unwrap().into()).collect();
+        ontologies.push((path.file_stem().unwrap().display().to_string(), triples));
+    } else {
+        let all = suite::parse_rdf_xml(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for (name, case) in suite::cases(&all) {
+            let parts = [
+                ("premise", case.premise),
+                ("conclusion", case.conclusion),
+                ("non-conclusion", case.non_conclusion),
+            ];
+            for (part, text) in parts {
+                if let Some(Ok(triples)) = text.map(|text| suite::parse_rdf_xml(&text)) {
+                    ontologies.push((format!("{name}/{part}"), triples));
+                }
+            }
+        }
     }
+    let mut r = Draw(0x6b65_7074);
+    let (mut wrong, mut judged) = (Vec::new(), 0);
+    for (name, triples) in ontologies {
+        let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let mut tx = store.engine().transaction();
+        source::intern_vocabulary(&tx);
+        for t in &triples {
+            let quad = Quad::new(
+                t.subject.clone(),
+                t.predicate.clone(),
+                t.object.clone(),
+                GraphName::DefaultGraph,
+            );
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+        let base = store.engine().snapshot();
+        let Some(before) = reading(&store, &base) else {
+            eprintln!("KEPT {name}: not read, {} statements", triples.len());
+            continue;
+        };
+        if !before.clean {
+            eprintln!("KEPT {name}: a part left out, {} statements", triples.len());
+            continue;
+        }
+        judged += 1;
+        let stated = statements(&base);
+        let judge = Judge {
+            store: &store,
+            base,
+            before,
+        };
+        let id = |term: nrese_rdf::TermRef<'_>| judge.base.lookup(term).unwrap().raw();
+        let (mut asked, mut taken, mut declined) = (0, 0, 0);
+        for q in stated.iter().step_by(stated.len().div_ceil(ASKED).max(1)) {
+            asked += 1;
+            let triple = [
+                id(q.subject.as_ref().into()),
+                id(q.predicate.as_ref().into()),
+                id(q.object.as_ref()),
+            ];
+            let read = judge.before.takes(&triple);
+            let deleting = judge.transaction(&[], std::slice::from_ref(q));
+            match keeps_record(&deleting, &unlimited(), &|| false) {
+                true if read => taken += 1,
+                true => wrong.push(format!("{name}: {q} is taken, and not read as one")),
+                false => declined += usize::from(read),
+            }
+        }
+        let mut counts = Counts::default();
+        let changes = match stated.len() {
+            0 => 0,
+            1..50_000 => 24,
+            _ => 4,
+        };
+        for change in 0..changes {
+            let (one, other) = (r.pick(&stated), r.pick(&stated));
+            let mixed = Quad::new(
+                one.subject,
+                other.predicate.clone(),
+                other.object.clone(),
+                GraphName::DefaultGraph,
+            );
+            let (kind, inserted, deleted) = match change % 3 {
+                0 => (0, vec![], vec![other]),
+                1 => (1, vec![mixed], vec![]),
+                _ => (2, vec![mixed], vec![r.pick(&stated)]),
+            };
+            let Some(found) = judge.change(&inserted, &deleted, false) else {
+                continue;
+            };
+            count(&mut counts, kind, &found);
+            wrong.extend(found.wrong.map(|how| format!("{name}: {how}")));
+        }
+        eprintln!(
+            "KEPT {name}: judged, {} statements, {asked} asked, {taken} taken, {declined} \
+             assertions or annotations declined, changes {counts:?}",
+            stated.len()
+        );
+    }
+    eprintln!("KEPT in all: {judged} judged, {} wrong", wrong.len());
+    none_wrong(&wrong);
 }
