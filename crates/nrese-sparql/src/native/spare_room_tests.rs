@@ -1,7 +1,7 @@
 //! A table grows into more room than it needs where the query's memory limit allows it. Spec:
-//! once finished it gives that room back, but for at most [`SPARE_KEPT`] and as far as the
-//! budget has room for one column twice ([`fitted`]). So the step after it isn't refused under a
-//! higher limit for that room, on any number of threads.
+//! once finished it gives that room back, but for at most [`SPARE_KEPT`] (a text search's rows all
+//! of it) and as far as the budget has room for one column twice ([`fitted`]). So the step after
+//! it isn't refused under a higher limit for that room, on any number of threads.
 
 use super::*;
 use nrese_engine::{Engine, EngineConfig};
@@ -157,7 +157,24 @@ fn walked_groups_leave_their_room_to_the_patterns_after_them() {
     answered_within(&engine, text, 163, 16_384, limits);
 }
 
-/// Spec: see the module, for the rows of a text search, in each named graph and in the default
+/// Stores of `rows` literals with the word "alpha", in the default graph and in a named one, each
+/// with the pattern that searches for them there.
+fn searches(rows: usize) -> [(Engine, String); 2] {
+    let search = "?o <http://www.bigdata.com/rdf/search#search> \"alpha\"";
+    [
+        (GraphName::DefaultGraph, search.to_owned()),
+        (node("g").into(), format!("GRAPH ?g {{ {search} }}")),
+    ]
+    .map(|(graph, pattern)| {
+        let quads = (0..rows).map(|i| {
+            let text = Literal::new_simple_literal(format!("alpha w{i}"));
+            Quad::new(node(&format!("s{i}")), node("p"), text, graph.clone())
+        });
+        (engine(quads), pattern)
+    })
+}
+
+/// Spec: see the module, for the rows of a text search, in the default graph and in each named
 /// graph.
 ///
 /// - Input: 1,050 literals with the word searched for, in one graph, sorted. Their rows grow
@@ -166,17 +183,30 @@ fn walked_groups_leave_their_room_to_the_patterns_after_them() {
 /// - Expected: 1,050 rows within every limit from 45,056 bytes, and from 34,816 with one column.
 #[test]
 fn a_text_search_leaves_its_spare_room_to_the_step_after_it() {
-    let search = "?o <http://www.bigdata.com/rdf/search#search> \"alpha\"";
-    for (graph, pattern, least) in [
-        (GraphName::DefaultGraph, search.to_owned(), 34_816),
-        (node("g").into(), format!("GRAPH ?g {{ {search} }}"), 45_056),
-    ] {
-        let engine = engine((0..1_050).map(|i| {
-            let text = Literal::new_simple_literal(format!("alpha w{i}"));
-            Quad::new(node(&format!("s{i}")), node("p"), text, graph.clone())
-        }));
+    for ((engine, pattern), least) in searches(1_050).into_iter().zip([34_816, 45_056]) {
         let text = format!("SELECT * WHERE {{ {pattern} }} ORDER BY ?o");
         let limits = (least..=65_536).step_by(1_024);
         answered_within(&engine, &text, 1_050, 8_192, limits);
+    }
+}
+
+/// Spec: a text search's rows keep no spare room, however little.
+///
+/// - Input: 1,000 literals with the word searched for, whose rows grow into room for 1,024: 192
+///   bytes a column more than they need.
+/// - Expected: rows of 8,000 bytes, and of 16,000 with their graph.
+#[test]
+fn a_text_search_keeps_no_spare_room() {
+    for ((engine, pattern), bytes) in searches(1_000).into_iter().zip([8_000, 16_000]) {
+        let (snapshot, options) = (engine.snapshot(), QueryOptions::default());
+        let query = nrese_sparql_syntax::SparqlParser::new()
+            .parse_query(&format!("SELECT * WHERE {{ {pattern} }}"))
+            .unwrap();
+        let Query::Select { pattern, .. } = &query else {
+            unreachable!("a SELECT")
+        };
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let found = ctx.eval(pattern).ok().expect("no limit").table;
+        assert_eq!((found.len(), found.memory_bytes()), (1_000, bytes));
     }
 }
