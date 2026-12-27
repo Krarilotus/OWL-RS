@@ -1024,6 +1024,26 @@ fn kinds(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     Ok(e)
 }
 
+/// `foreign` statements that no question names, as the rest of a user's store: of so many things a
+/// type, a title, a link and a number, each property a fifth of them, and the last fifth in properties
+/// with a hundred each.
+fn foreign(p: &Params, nt: &mut Nt) -> std::io::Result<()> {
+    for i in 0..p.get("foreign", 0) / 5 {
+        let thing = ex(format!("foreign{i}"));
+        nt.t(&thing, &rdf("type"), &ex(format!("Foreign{}", i % 50)))?;
+        let title = format!("\"title {i} of w{}\"", i % 5_000);
+        nt.t(&thing, &ex("foreignTitle"), &title)?;
+        nt.t(&thing, &ex("foreignLink"), &ex(format!("foreign{}", i / 2)))?;
+        nt.t(&thing, &ex("foreignNumber"), &typed(i, "integer"))?;
+        let (small, other) = (
+            ex(format!("foreign-{}", i / 100)),
+            ex(format!("other{}", i % 7)),
+        );
+        nt.t(&thing, &small, &other)?;
+    }
+    Ok(())
+}
+
 /// The axiom that generates `p`: every `C` has one, whether it is stated or not.
 fn some_p(nt: &mut Nt) -> std::io::Result<()> {
     nt.t("_:r", &rdf("type"), &owl("Restriction"))?;
@@ -1043,7 +1063,8 @@ fn some_p(nt: &mut Nt) -> std::io::Result<()> {
 /// the third's has none. Then `hits` are the texts with the word
 /// rare, `beside` each of them with each `few` that has a `p`, `outputs` each with each stated `p`,
 /// and `scarce` those of the scarce with one. `axioms` adds so many classes that have a property
-/// nobody asks about, with a class and a property above them.
+/// nobody asks about, with a class and a property above them; `foreign` so many other statements
+/// ([`foreign`]).
 fn tiny(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     some_p(nt)?;
     let (label, few, one) = (ex("label"), ex("few"), typed(1, "integer"));
@@ -1105,6 +1126,7 @@ fn tiny(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     e.insert("beside".into(), json!(3 * kept));
     e.insert("outputs".into(), json!(3 * stated));
     e.insert("scarce".into(), json!(2));
+    foreign(p, nt)?;
     Ok(e)
 }
 
@@ -1113,6 +1135,7 @@ fn tiny(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
 /// all those values, and as many of `k`, with the same subjects or, with `apart=1`, other ones but
 /// for three. An axiom generates `p`, as QL rewrites it. The answers: the outer rows that have a
 /// match in `p`, and those that have none in `p` and `k` together; without a value any match is one.
+/// `foreign` adds so many other statements ([`foreign`]).
 fn outer(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     let (rows, values) = (p.get("rows", 20), p.get("values", 100).max(1));
     let (matches, apart) = (p.get("matches", 20), p.get("apart", 0) == 1);
@@ -1154,6 +1177,7 @@ fn outer(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     let mut e = Expect::new();
     e.insert("in_p".into(), json!(matched(&in_p)));
     e.insert("not_in_both".into(), json!(rows - matched(&in_both)));
+    foreign(p, nt)?;
     Ok(e)
 }
 
