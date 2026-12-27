@@ -1966,6 +1966,99 @@ mod tests {
         );
     }
 
+    /// Spec (`OperationStop`: the operation keeps the cause of the moment it fired;
+    /// `Interrupted::memory`: why the process's memory limit stopped it, if that is what did):
+    /// maintenance the memory limit stops at one of its look-ups in the state before says so, so
+    /// that its caller reports a refusal for memory and not a cancellation. A commit that deletes
+    /// more assertions than one poll interval, and a first load that infers as many facts, each
+    /// stopped at every ask that follows a point read on the maintaining thread.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_look_up_the_memory_limit_stops_says_so() {
+        use nrese_engine::witness::{Site, get};
+        use nrese_exec::memory::MemoryStopCause;
+        use std::sync::Mutex;
+        let n = nrese_exec::POLL_UNITS as usize + 1;
+        // The maintenance of one change, its memory limit passed once `at` point reads are made:
+        // its answer, and the reads made at each ask that followed some.
+        let run = |deletes: bool, at: u64| {
+            let engine = Engine::new(EngineConfig {
+                background_maintenance: false,
+                ..EngineConfig::default()
+            })
+            .unwrap();
+            let mut tx = engine.transaction();
+            let program =
+                Program::compile(&crate::rulesets::Ruleset::Owl2Rl.into(), &|t| tx.intern(t));
+            let iri = |s: &str| tx.intern(NamedNodeRef::new_unchecked(s).into()).raw();
+            let rdf_type = iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+            let subclass = iri("http://www.w3.org/2000/01/rdf-schema#subClassOf");
+            let (c0, c1) = (iri("http://example.com/C0"), iri("http://example.com/C1"));
+            let members: Vec<_> = (0..n)
+                .map(|i| [iri(&format!("http://example.com/i{i}")), rdf_type, c1])
+                .map(|fact| encode(fact).in_default_graph())
+                .collect();
+            tx.insert_encoded(encode([c1, subclass, c0]).in_default_graph());
+            for &member in &members {
+                tx.insert_encoded(member);
+            }
+            let mut ground = None;
+            if deletes {
+                let loaded = maintain(&program, None, &mut tx, crate::eval::NEVER).unwrap();
+                ground = loaded.program;
+                tx.commit().unwrap();
+                tx = engine.transaction();
+                for &member in &members {
+                    tx.remove_encoded(member);
+                }
+            }
+            let (thread, before) = (std::thread::current().id(), get(Site::PointReads));
+            let asks: Mutex<Vec<u64>> = Mutex::default();
+            let limit = || {
+                if std::thread::current().id() != thread {
+                    return None;
+                }
+                let reads = get(Site::PointReads) - before;
+                let mut asks = asks.lock().unwrap();
+                if reads > asks.last().copied().unwrap_or(0) {
+                    asks.push(reads);
+                }
+                (reads >= at).then_some(MemoryStopCause::OverLimit)
+            };
+            let operation = OperationStop::with_poll(crate::eval::NEVER, &limit);
+            let memory = crate::violations::unlimited();
+            let done = maintain_with(
+                &program,
+                ground.as_ref(),
+                &mut tx,
+                &operation,
+                &memory,
+                false,
+            );
+            (done.map(|done| done.work.plan), asks.into_inner().unwrap())
+        };
+        let mut wrong = Vec::new();
+        for (what, deletes) in [("deletion", true), ("first load", false)] {
+            let (plan, asks) = run(deletes, u64::MAX);
+            let plan = plan.expect("never stopped");
+            assert!(
+                deletes || plan == delta::policy::Plan::Rebuild,
+                "setup: a first load is materialised"
+            );
+            assert!(
+                !asks.is_empty(),
+                "setup: {what}: the look-ups ask the limit"
+            );
+            for &at in &asks {
+                let cause = run(deletes, at).0.map_err(|stopped| stopped.memory);
+                if cause != Err(Some(MemoryStopCause::OverLimit)) {
+                    wrong.push(format!("{what}, stopped after {at} point reads: {cause:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn writing_a_long_list_does_not_scan_unrelated_program_axioms() {
         use crate::witness::{self, Site};
