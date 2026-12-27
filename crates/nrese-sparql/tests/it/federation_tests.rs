@@ -747,10 +747,10 @@ fn a_limit_over_an_optional_call_that_fails_fails_the_query() {
     }
 }
 
-/// Spec: docs/ops/config-reference.md, Federation: in an OPTIONAL whose rows a LIMIT cuts, up to 200
-/// values go with the request, and beyond that the block goes once, without them. A vector search
-/// in a later OPTIONAL ranks all rows, so there the LIMIT cuts none. The endpoint has a type for
-/// each of the 1,000 items.
+/// Spec: docs/ops/config-reference.md, Federation: for an OPTIONAL call under a LIMIT up to 200 values go
+/// with the request, and beyond that the block goes once, without them. A vector search in a later
+/// OPTIONAL ranks all rows, so there the LIMIT cuts none. So it goes where it may leave a value
+/// unbound, which would join each of its rows. The endpoint has a type for each of the 1,000 items.
 #[test]
 fn a_limit_over_an_optional_call_sends_one_request() {
     let quads = |p: &str, o: &str| -> Vec<Quad> {
@@ -778,6 +778,11 @@ fn a_limit_over_an_optional_call_sends_one_request() {
             (call.clone(), 201, 1_000),
             (call.clone(), 1_000, 1_000),
             (format!("{call} {search}"), 1, 1_000),
+            (
+                call.replace("?x :type ?c", "?s :type ?c OPTIONAL { ?s :none ?x }"),
+                3,
+                1_000,
+            ),
         ] {
             let query = format!("SELECT ?x ?c {{ ?x :in :list {group} }} LIMIT {limit}");
             let (answer, calls) = asked(&local, &endpoints, &query);
