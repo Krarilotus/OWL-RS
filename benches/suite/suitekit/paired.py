@@ -25,9 +25,6 @@ SEEDS = 2 ** 31 - 1          # the linker's seeds drawn from: 2 to this
 STEP_SHARE = 0.1             # of the precision: what the clock's error may add to a bound
 VERSION = 1
 
-# Until the runs that validate the mode have passed, every verdict and every page quoting one says so.
-VALIDATION = "provisional until the paired mode's validation runs A and C (benches/PROTOCOL.md) have passed"
-
 # What a comparison is held to in both looks; the drawn orders and the look are not among it.
 FROZEN = ("version", "reference", "candidate", "harness", "host", "within", "controls", "failing",
           "measured")
@@ -516,10 +513,10 @@ def percent(log: float) -> str:
 
 
 def render(declared: dict, found: dict) -> str:
-    """The look in words: its word (the third line) says that the mode is provisional, as every page quoting it must."""
+    """The look in words, its word on the third line."""
     word, _ = decide(declared, found)
     lines = [f"# Paired comparison, look {declared['look']}: {declared['candidate'][:12]} against {declared['reference'][:12]}", "",
-             f"**{word[0].upper()}{word[1:]}**, {VALIDATION}: {AFTER[word]}."]
+             f"**{word[0].upper()}{word[1:]}**: {AFTER[word]}."]
     if found["diagnostic"]:
         lines.append("A diagnostic, which clears nothing: "
                      + "; ".join(f"{case}: {', '.join(why)}" for case, why in found["diagnostic"].items()) + ".")
