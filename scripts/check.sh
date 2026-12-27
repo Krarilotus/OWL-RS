@@ -665,8 +665,10 @@ side_steps() {
 # tree's build settings, which the count lays over it. Never a crate's or the toolchain's: the release has its own.
 OVER_RELEASE='^(crates/nrese-store/examples/perf_lab/|benches/count/(src/|Cargo\.toml$|night\.toml$)|\.cargo/|scripts/lib/over-release\.sh$)'
 # The suite contracts of the given module names, the crate scan (crate_scan) its own step: every
-# contract when none is given, none for `none` (benches/suite/tests/contracts.py select's answers).
+# contract when none is given, none for `none` (benches/suite/tests/contracts.py select's answers). As many test
+# classes at a time as a gate's job tells its Rust tests; one by one elsewhere.
 suite_contracts() {
+  local -x SUITE_BESIDE=${NEXTEST_TEST_THREADS:-1}
   local name
   local -a rest=()
   if [ $# -eq 0 ]; then
