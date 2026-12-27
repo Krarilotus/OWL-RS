@@ -198,13 +198,10 @@ def git(root: Path) -> dict:
     }
 
 
-# The programs a build's directory can hold (scripts/release-gate.sh build).
-PROGRAMS = (*(f"release/examples/{n}" for n in ("perf_lab", "perf_lab.real", "ql_print_check", "tableau_consistency",
-                                                "context_classify", "classify")), "release/nrese-server")
-
-
 def binaries(target: Path, revision: str = "") -> dict:
     """Hash native executables; release evidence additionally verifies the existing build records."""
+    names = [f"release/examples/{n}" for n in ("perf_lab", "perf_lab.real", "ql_print_check",
+             "tableau_consistency", "context_classify", "classify")] + ["release/nrese-server"]
     out = {"dir": target.as_posix(), "revision": revision, "sha256": {}, "verified": False}
     try:
         if (target / "REVISION").is_file():
@@ -214,7 +211,7 @@ def binaries(target: Path, revision: str = "") -> dict:
         sums = target / "SHA256SUMS"
         expected = dict((line.split(maxsplit=1)[1].lstrip(" *"), line.split(maxsplit=1)[0])
                         for line in sums.read_text().splitlines()) if sums.is_file() else {}
-        for name in sorted(set(PROGRAMS) | set(expected)):
+        for name in sorted(set(names) | set(expected)):
             path = target / name
             if not path.resolve().is_relative_to(target.resolve()):
                 raise ValueError("build hash path outside binary directory")
