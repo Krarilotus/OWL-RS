@@ -100,7 +100,7 @@ pub(crate) fn each_graph_quad(
 /// with its engine when it fails (the startup preload: a store that fails to open drops its
 /// engine).
 pub(crate) fn each_graph_quad_once(
-    format: GraphResultFormat,
+    format: RdfFormat,
     base_iri: Option<&str>,
     payload: impl Read,
     graph: GraphName,
@@ -108,7 +108,7 @@ pub(crate) fn each_graph_quad_once(
     (repairs, file): (&Repairs, &str),
     each: impl FnMut(QuadRef<'_>) -> StoreResult<()>,
 ) -> StoreResult<()> {
-    let parser = parser(format.rdf_format(), base_iri, blank_nodes)?;
+    let parser = parser(format, base_iri, blank_nodes)?;
     let quads = (repairs.of(parser, false, file).without_named_graphs())
         .with_default_graph(graph)
         .for_reader(payload);
@@ -315,6 +315,20 @@ pub(crate) fn write_quads<W: std::io::Write>(
     Ok((written, out))
 }
 
+/// The RDF format of the file `path`, by its extension: the one rule for every file the store
+/// reads or writes by its name (a load's, the configured ontology, `convert`'s two).
+pub(crate) fn file_format(path: &Path) -> StoreResult<RdfFormat> {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .and_then(RdfFormat::from_extension)
+        .ok_or_else(|| {
+            StoreError::Configuration(format!(
+                "cannot infer the RDF format of {} from its extension",
+                path.display()
+            ))
+        })
+}
+
 pub(crate) fn file_base_iri(path: &Path) -> StoreResult<String> {
     let canonical = path.canonicalize()?;
     Url::from_file_path(&canonical)
@@ -332,18 +346,7 @@ pub(crate) fn file_base_iri(path: &Path) -> StoreResult<String> {
 /// Blank node labels are kept; a named graph is an error for a format without graphs. The
 /// output is written to `<output>.tmp` and renamed when complete. Returns the statements.
 pub fn convert_file(input: &Path, output: &Path) -> StoreResult<u64> {
-    let format = |path: &Path| {
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .and_then(RdfFormat::from_extension)
-            .ok_or_else(|| {
-                StoreError::Configuration(format!(
-                    "cannot infer the RDF format of {} from its extension",
-                    path.display()
-                ))
-            })
-    };
-    let (from, to) = (format(input)?, format(output)?);
+    let (from, to) = (file_format(input)?, file_format(output)?);
     let parser = RdfParser::from_format(from)
         .with_base_iri(file_base_iri(input)?)
         .map_err(|error| StoreError::Configuration(error.to_string()))?;

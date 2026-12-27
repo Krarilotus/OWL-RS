@@ -36,7 +36,7 @@ use crate::graph_store::GraphTarget;
 use crate::quarantine::{
     Collector, FileVersion, InvalidStatements, LoadFile, Quarantine, QuarantinedStatement,
 };
-use crate::rdf_io::file_base_iri;
+use crate::rdf_io::{file_base_iri, file_format};
 use crate::repairs::{Repaired, Repairs};
 use crate::{Publication, RecordPublication, WriteEffect};
 
@@ -408,16 +408,7 @@ struct Source<'a> {
 
 impl<'a> Source<'a> {
     fn for_file(path: &'a Path) -> StoreResult<Self> {
-        let format = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .and_then(RdfFormat::from_extension)
-            .ok_or_else(|| {
-                StoreError::Configuration(format!(
-                    "cannot infer the RDF format of {} from its extension",
-                    path.display()
-                ))
-            })?;
+        let format = file_format(path)?;
         Ok(Self { path, format })
     }
 
