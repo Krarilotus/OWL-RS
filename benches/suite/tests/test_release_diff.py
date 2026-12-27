@@ -6,6 +6,8 @@ as a difference and which way it goes, and what the list of known ones may cover
 import gzip
 import json
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -246,6 +248,40 @@ class Entries(unittest.TestCase):
                 self.assertEqual(self.left([found, {**found, "id": "owl2-dl/grid/y#q"}], **group), (2, 1), "one more")
                 self.assertEqual(self.left([found], **group | {"checksum": "another"}), (1, 1), "another answer")
         self.assertNotEqual(judged(TWO, three)["what"], judged(said("sound-only", "<a>"), said("sound-only", "<a>", "<b>"))["what"], "the same words")
+
+
+# Cargo by what matters here: a crate is compiled again only where one of its files is newer than what the target folder
+# holds of it; the program is then made of what it holds.
+CARGO = r"""#!/usr/bin/env bash
+mkdir -p "$CARGO_TARGET_DIR/release"; cd crates || exit 1
+for crate in nrese-*; do
+  held=$CARGO_TARGET_DIR/$crate
+  [ "$held" -nt "$crate/lib.rs" ] || cp "$crate/lib.rs" "$held"
+done
+cat "$CARGO_TARGET_DIR"/nrese-* > "$CARGO_TARGET_DIR/release/nrese-server"
+"""
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "a bash script over git's objects")
+class Builds(unittest.TestCase):
+    def test_each_side_is_built_from_its_own_source(self):
+        """README.md: "One fleet job asks the last release and a candidate". Both sides' files are as old as their commits."""
+        job = (ROOT / "benches/release-diff/job.sh").read_text(encoding="utf-8")
+        parts = [re.search(rf"^{name}\(\) \{{.*?(?:\}}|^\}})$", job, re.M | re.S)[0] for name in ("no_verdict", "build")]
+        with tempfile.TemporaryDirectory() as tmp:
+            script = "\n".join([
+                "set -uo pipefail; cd repo; work=$PWD/../work out=$PWD/../out; mkdir -p $work/bin $out/logs crates/nrese-a crates/nrese-server",
+                "export PATH=$PWD/../bin:$PATH CARGO_TARGET_DIR=$work/target; git init -q; git config user.name t; git config user.email t@t",
+                "commit() { echo $1 | tee crates/nrese-a/lib.rs > crates/nrese-server/lib.rs; git add -A; git commit -q -m $1; }",
+                "commit one; one=$(git rev-parse HEAD); commit two", *parts,
+                'build last "$one"; build candidate "$(git rev-parse HEAD)"; cat $work/bin/last $work/bin/candidate'])
+            Path(tmp, "repo").mkdir()
+            Path(tmp, "bin").mkdir()
+            Path(tmp, "bin/cargo").write_text(CARGO, encoding="utf-8", newline="\n")
+            Path(tmp, "bin/cargo").chmod(0o755)
+            Path(tmp, "job.sh").write_text(script, encoding="utf-8", newline="\n")
+            done = subprocess.run([shutil.which("bash"), "job.sh"], cwd=tmp, capture_output=True, text=True, timeout=60)
+            self.assertEqual((done.returncode, done.stdout.split()), (0, ["one", "one", "two", "two"]), done.stderr)
 
 
 class Ends(unittest.TestCase):

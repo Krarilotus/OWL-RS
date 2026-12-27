@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf::{BlankNode, GraphName, Literal, NamedNode, Quad, Term, Triple, Variable};
 use nrese_sparql::{
-    QueryEvaluationError, QueryOptions, QueryResults, ServiceCall, ServiceClient, ServiceResults,
-    Services, evaluate_query, explain_query,
+    CancellationToken, QueryEvaluationError, QueryOptions, QueryResults, ServiceCall,
+    ServiceClient, ServiceResults, Services, evaluate_query, explain_query,
 };
 use nrese_sparql_syntax::SparqlParser;
 
@@ -548,6 +548,56 @@ fn service_sends_the_same_iris_under_base() {
             reparsed.to_string().contains(want_iri),
             "sent query lost {want_iri}: {sent}"
         );
+    }
+}
+
+/// Spec: `ServiceClient::select`: SILENT ignores a failed call, whosever fault it is. It doesn't
+/// ignore the query's cancellation, and a call that fails once the query is cancelled is that.
+#[test]
+fn every_failed_call_is_silenced_alike_but_none_that_a_cancellation_stopped() {
+    type Kind = fn(Box<dyn std::error::Error + Send + Sync>) -> QueryEvaluationError;
+    /// Fails each call as `.0`, after it cancelled the query if told so.
+    struct Failing(Kind, Option<CancellationToken>);
+    impl ServiceClient for Failing {
+        fn select(
+            &self,
+            _: &str,
+            _: &str,
+            _: ServiceCall<'_>,
+        ) -> Result<ServiceResults, QueryEvaluationError> {
+            self.1.iter().for_each(CancellationToken::cancel);
+            Err(self.0("down".into()))
+        }
+    }
+    let kinds: [Kind; 3] = [
+        QueryEvaluationError::Service,
+        QueryEvaluationError::ServiceTimedOut,
+        QueryEvaluationError::ServiceRefused,
+    ];
+    let local = engine(&[]);
+    for kind in kinds {
+        for cancels in [false, true] {
+            let token = CancellationToken::new();
+            let client = Failing(kind, cancels.then(|| token.clone()));
+            let options = QueryOptions {
+                services: Some(Services(Arc::new(client))),
+                resources: nrese_sparql::Resources {
+                    cancellation: Some(token),
+                    ..Default::default()
+                },
+                ..QueryOptions::default()
+            };
+            let told = |service: &str| {
+                let query = format!("SELECT * WHERE {{ {service} <{REMOTE}> {{ ?s ?p ?o }} }}");
+                rows(&local, &query, &options).map(|rows| rows.len())
+            };
+            let cancelled = Err(QueryEvaluationError::Cancelled.to_string());
+            let failed = Err(kind("down".into()).to_string());
+            // SILENT first: the first call cancels the query for good.
+            let silent = if cancels { cancelled.clone() } else { Ok(1) };
+            assert_eq!(told("SERVICE SILENT"), silent, "{failed:?}, {cancels}");
+            assert_eq!(told("SERVICE"), if cancels { cancelled } else { failed });
+        }
     }
 }
 

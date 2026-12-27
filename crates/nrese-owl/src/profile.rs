@@ -824,7 +824,7 @@ pub fn covered(o: &ReadView, axiom: &Axiom, rl: bool) -> bool {
 /// `≥ 1 R.(≤ 0 R.C) ⊑ ⊥` concludes `R` and `C`, D16-492), the class of a domain or range,
 /// every part of a disjointness (negated), a disjoint union's class and parts, and a
 /// characteristic's (not irreflexivity's or asymmetry's) or chain's property.
-pub fn concluded_terms(o: &ReadView, axiom: &Axiom, rl: bool) -> Vec<Term> {
+pub(crate) fn concluded_terms(o: &ReadView, axiom: &Axiom, rl: bool) -> Vec<Term> {
     let mut out = Vec::new();
     let sub = |e: ExprId| match rl {
         true => rl_sub(o, e),
@@ -1018,7 +1018,7 @@ pub(crate) fn label(o: &ReadView, axiom: &Axiom) -> Option<Term> {
 /// in a key, functional on data; and, closed downward, every property whose edges are
 /// theirs: sub-, equivalent and inverse properties, and a chain's
 /// links.
-pub fn equating_properties(o: &ReadView) -> std::collections::HashSet<Term> {
+pub(crate) fn equating_properties(o: &ReadView) -> std::collections::HashSet<Term> {
     let mut out = std::collections::HashSet::new();
     for axiom in &o.axioms {
         match axiom {
@@ -1076,7 +1076,7 @@ pub fn equating_properties(o: &ReadView) -> std::collections::HashSet<Term> {
 /// concludes nothing.
 ///
 /// Then any fact may follow, and its hazard reaches every term.
-pub fn concludes_equality(
+pub(crate) fn concludes_equality(
     o: &ReadView,
     axiom: &Axiom,
     equating: &std::collections::HashSet<Term>,

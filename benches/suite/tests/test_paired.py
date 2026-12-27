@@ -15,6 +15,7 @@ import contextlib
 import copy
 import importlib.util
 import io
+import itertools
 import json
 import math
 import random
@@ -127,6 +128,16 @@ class Clock(unittest.TestCase):
         self.assertAlmostEqual(step.unit, 0.001)
         self.assertAlmostEqual(step.error, 0.003)
 
+    def test_the_clock_s_step_is_the_one_it_moves_in(self):
+        """Each reading is a whole nanosecond, at uneven moments, on a fast host and on a slow one. The timing hosts'
+        clocks move in steps of a little under and a little over 10 ns."""
+        for step, (soonest, latest) in itertools.product((1, 9.98, 10, 10.02, 16.67, 41.7), ((32, 67), (140, 430))):
+            uneven = random.Random(0)
+            moments = itertools.accumulate(uneven.uniform(soonest, latest) for _ in range(10_000))
+            with self.subTest(step=step, latest=latest):
+                self.assertEqual(fast.clock_grid_ns([int(at // step * step) for at in moments]), round(step))
+        self.assertIsNone(fast.clock_grid_ns([5] * 100), "a clock that stood still has no step")
+
     def test_a_throughput_that_falls_is_the_loss(self):
         blocks = {o: (2 * i + 1, 2 * i + 2) for i, o in enumerate(ORDERS)}
         step = {"ref": paired.Step(0.1, 0.1), "cand": paired.Step(0.1, 0.1)}
@@ -188,13 +199,13 @@ class Looks(unittest.TestCase):
 
     def test_the_first_look(self):
         """Orders 101 to 105. A loss of 1 % on every order is a loss, never "bounded at 3 %". Exit 0 is only for
-        cleared (§8), and every word says that the mode is provisional."""
+        cleared (§8)."""
         for name, ratio_of, want in (("no loss", FLAT, ("cleared", 0)), ("1 % on every order", SLOWER, ("loss signalled", 1)),
                                      ("one order past 3 %", MIXED, ("undecided", 6))):
             with self.subTest(name):
                 declared, found = look(ratio_of)
                 self.assertEqual(paired.decide(declared, found), want)
-                self.assertIn("provisional until", paired.render(declared, found).splitlines()[2])
+                self.assertTrue(paired.render(declared, found).splitlines()[2].lower().startswith(f"**{want[0]}**: "))
 
     def second(self, first_ratio, second_ratio, keep=lambda ps: None):
         declared, found = look(first_ratio)

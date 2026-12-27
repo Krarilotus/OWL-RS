@@ -46,6 +46,7 @@ import time
 import threading
 import tomllib
 import uuid
+from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -2313,9 +2314,10 @@ def case_manifest(catalog: list[dict], root: Path = ROOT) -> dict:
             elif query == "@cache-log":
                 series[name] = ["_"]  # the replay is one timing (samples())
             else:
-                args = case.get("args", [])  # the set, then again after each file of commits
+                # The set (not with --after-only), then again after each file of commits.
+                args = case.get("args", [])
                 after = [Path(file).stem for flag, file in zip(args, args[1:]) if flag == "--then-commits"]
-                series[name] = [p.stem + state for state in ["", *(f"@{s}" for s in after)] for p in paths]
+                series[name] = [p.stem + state for state in [""] * ("--after-only" not in args) + [f"@{s}" for s in after] for p in paths]
         elif case.get("metric") == "cold_ms":
             modes = case.get("page_cache", ["warm"])
             cache_modes[name] = modes
@@ -2858,11 +2860,30 @@ def use_side(side: dict) -> None:
     OPTIONS.update(routes=side["routes"], empty_queries=side["empty_queries"], timing=side["timing"])
 
 
-def clock_grid_ns(readings: int = 10_000) -> int:
-    """What this host's clock moves in: the greatest common divisor of the differences between readings of the clock
-    the tools time with (CLOCK_MONOTONIC, Rust's Instant on Linux). Its unit alone, nanoseconds, doesn't say."""
-    seen = [time.monotonic_ns() for _ in range(readings)]
-    return math.gcd(*(b - a for a, b in zip(seen, seen[1:])))
+def clock_grid_ns(seen: list[int] | None = None) -> int | None:
+    """The step this host's clock moves in (CLOCK_MONOTONIC, the tools' clock; Rust's Instant on Linux), in whole
+    nanoseconds: the largest that 19 in 20 differences between readings (`seen`) are near a multiple of; None for a
+    clock that didn't move. Not their common divisor: a clock of 10.02 ns steps reads 61 after 60, and would pass for
+    one of 1 ns."""
+    if seen is None:
+        seen = []
+        for i in range(10_000):
+            for _ in range(i % 8):  # readings at an even pace would show the pace
+                pass
+            seen.append(time.monotonic_ns())
+    moved = Counter(b - a for a, b in zip(seen, seen[1:]) if b != a)
+    if not moved:
+        return None
+
+    often = max(moved, key=moved.get)
+
+    def near(apart: int, k: int) -> bool:
+        """The step tried is a k-th of the commonest difference, itself a whole nanosecond up to 1 off."""
+        times = round(apart * k / often)
+        return abs(apart - times * often / k) <= min(1 + times / k, often / k / 4)
+
+    return next((round(often / k) for k in range(1, min(often, 1000) + 1)
+                 if sum(n for apart, n in moved.items() if near(apart, k)) >= 0.95 * moved.total()), 1)
 
 
 def settings(args) -> int:

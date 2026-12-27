@@ -758,8 +758,8 @@ pub fn maintain_with(
             return Err(operation.interrupted());
         }
     }
-    // The delta ran (its violations and diagnostics stand), and the closure is a rebuild's.
-    if unkept || relisted {
+    // Also where a delta ran (its violations and diagnostics stand), the closure is a rebuild's.
+    if rebuild {
         update.policy.plan = delta::policy::Plan::Rebuild;
     }
     Ok(Maintenance {
@@ -1624,7 +1624,11 @@ mod tests {
                             maintain(&program, Some(&ground), &mut tx, crate::eval::NEVER).unwrap();
                         assert!(done.violations.consistent(), "no inconsistency is possible");
                         let took = done.work.plan;
-                        taken.insert(took);
+                        // A region recomputed before the rebuild of a split counts too.
+                        taken.insert(match done.work.region_terms {
+                            0 => took,
+                            _ => Plan::Recompute,
+                        });
                         tx.commit().unwrap();
                         let snapshot = engine.snapshot();
                         if let Some(program) = done.program {
