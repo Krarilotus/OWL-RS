@@ -338,6 +338,7 @@ impl StoreService {
                     Some(snapshot),
                     false,
                     self,
+                    None,
                 );
                 if let Some(ql) = ql {
                     ql.mark(basis, &mut status, (query, &reads));

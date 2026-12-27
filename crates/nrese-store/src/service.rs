@@ -2912,6 +2912,7 @@ impl StoreService {
             crate::dl::query::mark(self, prepared, at, &mut status);
         }
         let (reads, decided) = (prepared.reads(), matches!(at, Revision::Decided(_)));
+        let own = self.readable_graphs(prepared, snapshot);
         if matches!(at, Revision::Pending { .. }) {
             crate::dl::query::negation_rule(&mut status, reads, source);
         } else if certificate.dl {
@@ -2926,9 +2927,29 @@ impl StoreService {
         }
         if !reported {
             let rules = if certificate.dl { "dl" } else { "rules" };
-            crate::dl::query::withhold(&mut status, reads, rules, (snapshot, certificate), self);
+            let read = (snapshot, certificate);
+            crate::dl::query::withhold(&mut status, reads, rules, read, self, own.as_ref());
         }
         Some(status)
+    }
+
+    /// The graphs of `snapshot` that `prepared`'s reader may read, where it may not read every
+    /// one, for its status: their list is held in an envelope of its own, under the query's limit.
+    /// No stop is handed on: with one, `hold` may answer `true` of a statement no graph of theirs
+    /// holds, and the status would have to name no literal by it (`conditions`' witness).
+    fn readable_graphs<'a>(
+        &self,
+        prepared: &'a PreparedQuery,
+        snapshot: &'a Snapshot,
+    ) -> Option<nrese_sparql::dataset::ReadableGraphs<'a>> {
+        prepared.access().map(|access| {
+            let memory = self.settings.envelope(prepared.memory_limit());
+            let resources = nrese_sparql::Resources {
+                memory,
+                ..Default::default()
+            };
+            nrese_sparql::dataset::ReadableGraphs::new(snapshot, access, resources)
+        })
     }
 
     /// The status of answers that don't go through the DL bounds, of the committed closure before
@@ -4288,6 +4309,7 @@ impl StoreService {
             Some(snapshot),
             self.canonical_spelling_read(prepared, snapshot),
             self,
+            self.readable_graphs(prepared, snapshot).as_ref(),
         );
     }
 
