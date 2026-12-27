@@ -103,6 +103,7 @@ every night too. A row with a wider bound that is above its best by more than 0.
 row has a second figure against that: the head's ratio to the last release times the last release's own ratio to the first,
 which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh <last release>`). Give that table with `--best`.
 
+- A bound below 0, a gain that has to stay, holds against the first release; against the last one the usual 0.5 % does.
 - A row above the first release by more than its bound is **open**. The first line names these rows, and they stand above
   the quiet ones, but without a cry, except in the first table that shows one: it stands on top, marked "new".
 - The figure carries two spreads, so within half a bound of the limit it says "about level". A direct count of the head against

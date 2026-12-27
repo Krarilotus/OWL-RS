@@ -284,8 +284,9 @@ def off_route(row: dict, asked: dict) -> list[str]:
     return notes
 
 
-def judge(counts: dict, name: str, plan: dict, asked: dict) -> tuple[bool, dict]:
-    """Whether the row was compared, and what the table says of it. Its `ratio` stands wherever both sides were counted."""
+def judge(counts: dict, name: str, plan: dict, asked: dict, last: bool = False) -> tuple[bool, dict]:
+    """Whether the row was compared, and what the table says of it. Its `ratio` stands wherever both sides were counted. Against the LAST
+    of two releases a gain that has to stay is a row like any other: it was made over the first one."""
     row, found = plan["rows"][name], asked.get(name, {})
     refused = {side: once["error"] for side, once in found.items() if "error" in once}
     answered = {side: once for side, once in found.items() if "error" not in once}
@@ -304,7 +305,7 @@ def judge(counts: dict, name: str, plan: dict, asked: dict) -> tuple[bool, dict]
     (old, old_apart, before), (new, new_apart, after) = sides
     apart += dict.fromkeys(f"before {one}, after {other}" for one, other in zip(before, after) if one != other)
     change, spread = new / old - 1, old_apart / old + new_apart / new
-    says, why = verdict(change, spread, row["bound"])
+    says, why = verdict(change, spread, BOUND if last and row["bound"] < 0 else row["bound"])
     whole = [] if row.get("compare", "rows") == "rows" else [found["after"]["digest"]]
     counted = {"ratio": new / old, "spread": spread, "answered": after + whole, "before": old, "after": new}
     if apart:
@@ -420,7 +421,8 @@ def against_first(row: dict, tables: list[dict], pair: str, base: str) -> dict:
     ratio, apart, near = row["ratio"] * then["ratio"], row["spread"] + then["spread"], width / 2
     # The last release is one program, counted at its tag and every night. Where it counts otherwise now, the row's work has
     # changed: other data, or another perf lab. Equal runs of a classification differ by about its whole bound from job to job.
-    moved = abs(row["before"] / then["after"] - 1) - apart
+    # An earlier tool kept no counts of a row that isn't comparable.
+    moved = abs(row["before"] / then["after"] - 1) - apart if "after" in then else 0
     if moved > (width if row["definition"].get("landing", "").startswith("classify") else near):
         return {"first": {"says": AGAIN}, "yard": None}
     if then["says"] == "not comparable":
@@ -430,9 +432,9 @@ def against_first(row: dict, tables: list[dict], pair: str, base: str) -> dict:
             return {"first": {"says": AGAIN}, "yard": None}
         ratio, apart, near = direct[-1]["ratio"], direct[-1]["spread"], 0
     over = ratio - 1 - row["bound"]
-    says = "about level" if abs(over) < near else "slower" if over > 0 else "no slower"
+    says = "about level" if abs(over) < near else "open" if over > 0 else "no more"
     known = [one for table in tables for one in table["rows"] if one["row"] == row["row"] and table["pair"] != f"{base} to {head}"]
-    new = says == "slower" and not any(one["first"]["says"] == "slower" if "first" in one else one["says"] in MORE for one in known)
+    new = says == "open" and not any(one["first"]["says"] == "open" if "first" in one else one["says"] in MORE for one in known)
     return {"first": {"says": says, "change": ratio - 1, "new": new}, "yard": ratio, "apart": apart}
 
 
@@ -486,13 +488,13 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
             (tool, said["lab"]), said["labs"] = ((out / "tool.txt").read_text(encoding="utf-8").split() + [""])[:2], labs(out)
             said["tool"] = tool[:9]
             before, after = (out / "pair.txt").read_text(encoding="utf-8").split()
-            said["itself"] = before == after
+            said["itself"], last = before == after, bool(said["first"]) and before != said["first"]["commit"]
             asked = {} if ended else json.loads((out / "asked.json").read_text(encoding="utf-8"))
             # Both sides are one program where their runners are one and their labs too.
             other_labs = not ended and len({line.split()[0] for line in (out / "lab-sha256.txt").read_text(encoding="utf-8").splitlines()}) > 1
             counted = {name: row["sizes"] for name, row in rows.items() if "fits" not in row}
             said["pair"], found, said["where"] = report.finished(
-                out, counted, plan["runs"], lambda counts, name: judge(counts, name, plan, asked), said["itself"] or other_labs)
+                out, counted, plan["runs"], lambda counts, name: judge(counts, name, plan, asked, last), said["itself"] or other_labs)
             whole = next(iter(found.values()))
             if isinstance(whole[1], str):  # said of the whole job, the rows that aren't counted too
                 found = dict.fromkeys(rows, whole)
@@ -525,7 +527,7 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
     said["best"] = "; ".join([f"{sum('best' in row for row in said['rows'])} of {len(rows)} rows have a best to compare with, from {len(tables)} earlier tables",
                               *(f"{table['job']} has only the rows for {table['crates']}" for table in tables if table["crates"] != "all"), *left])
     said["rows"].sort(key=lambda row: (0 if row["says"] in MORE or row.get("rose") or row.get("first", {}).get("new") else 1 if row["time"] == TIMED else 2 if row["says"] in UNKNOWN
-                                       else 3 if row.get("first", {}).get("says") == "slower" else 5 if row["says"] == "planted" else 4,
+                                       else 3 if row.get("first", {}).get("says") == "open" else 5 if row["says"] == "planted" else 4,
                                        -max(row.get("change", 0), row.get("above", 0))))
     return said
 
@@ -543,8 +545,8 @@ def table(said: dict) -> str:
     known, lost = ([row["row"] for row in rows if "branches" in row and bool(row["branches"]) == there] for there in (True, False))
     waits = f"{len(timed)} of {len(known)} simulated rows to be timed{': ' * bool(timed)}{', '.join(timed)}{', not known: ' * bool(lost)}{', '.join(lost)}; " if known or lost else ""
     if first := said["first"] and said["first"]["name"]:
-        slower, again = ([row["row"] for row in rows if row["first"]["says"] == says] for says in ("slower", AGAIN))
-        waits = (f"{len(slower)} slower than {first} and open{': ' * bool(slower)}{', '.join(slower)}; "
+        still, again = ([row["row"] for row in rows if row["first"]["says"] == says] for says in ("open", AGAIN))
+        waits = (f"{len(still)} open against {first}{': ' * bool(still)}{', '.join(still)}; "
                  + (f"{len(again)} {AGAIN} against {first}: {', '.join(again)}; " if again else "") + waits)
     text = [f"**{'A check of the tool, one commit against itself, no comparison: ' if said['itself'] else ''}{pair or 'No pair'}. "
             f"{part}{len(rows)}{of} rows for {said['cases']}. {more} counted more than their bound against {pair.partition(' to ')[0] or 'the release'}, "
@@ -557,7 +559,7 @@ def table(said: dict) -> str:
         figures = [f"{100 * row['change']:+.2f} %", above, f"{100 * row['spread']:.2f} %", f"{row['before']:,.0f}", f"{row['after']:,.0f}"] if "change" in row else ["-", above, "-", "-", "-"]
         if first:
             one = row["first"]
-            word = {"slower": ", open, new" if one.get("new") else ", open", "about level": ", about level"}.get(one["says"], "")
+            word = {"open": ", open, new" if one.get("new") else ", open", "about level": ", about level"}.get(one["says"], "")
             figure = f"{100 * one['change']:+.2f} %{word}" if "change" in one else one["says"]
             figures.insert(1, f"**{figure}**" if one.get("new") else figure)
         says = f"**{row['says']}**" if row["says"] in MORE + UNKNOWN else row["says"]
