@@ -27,7 +27,8 @@ const STORED: &[(&str, &str)] = &[
         "statements",
         ":a <http://www.ontotext.com/owlim/lucene#score> 7 ; rdf:first :b ; :q :b .
         :c <http://www.ontotext.com/owlim/lucene#score> :c ; rdf:first :a ; rdf:rest rdf:nil ;
-            <http://www.ontotext.com/owlim/lucene#idx> :b . ",
+            <http://www.ontotext.com/owlim/lucene#idx> :b .
+        :a <http://www.bigdata.com/rdf/search#search> \"alpha\" . ",
     ),
 ];
 
@@ -37,6 +38,10 @@ const ALSO: &str = ":also";
 /// How the values outside meet the pattern: put in, or joined.
 const FRAMES: [&str; 4] = ["LATERAL", "FILTER EXISTS", "FILTER NOT EXISTS", ""];
 
+/// What else may give the values outside an `EXISTS`, beside a `VALUES` next to it: the text shows of the first
+/// that they are there, of the second not, and the third stands outside another `EXISTS`.
+const GIVEN: [&str; 3] = ["BIND", "OPTIONAL", "an outer EXISTS"];
+
 type Triple = [String; 3];
 
 /// A pattern, and the solutions outside it.
@@ -45,6 +50,8 @@ struct Shape {
     outside: Vec<String>,
     rows: Vec<Vec<String>>,
     triples: Vec<Triple>,
+    /// Two terms of a `FILTER(sameTerm(…))` of the user's in the pattern.
+    condition: Option<[String; 2]>,
 }
 
 /// Each shape: the variables outside, their solutions, and the pattern's triples.
@@ -146,6 +153,24 @@ const SHAPES: &[(&str, &str, &str, &str)] = &[
         "?x text:query \"alpha\" . ?x :p _:m . ?l bds:search \"beta\" . ?l bds:search ?y . ?y :p _:m",
     ),
     (
+        "an option's name from outside",
+        "?op",
+        "bds:maxRank , bds:rank",
+        "?l bds:search \"alpha\" . ?l ?op ?y . ?y :p _:m . :a :p _:m",
+    ),
+    (
+        "a literal's call from outside",
+        "?op",
+        "bds:search",
+        "?l ?op \"alpha\" . ?l :p _:m . :a :p _:m",
+    ),
+    (
+        "two nodes without a name",
+        "?w",
+        "\"alpha\"",
+        "_:x luc:idx ?w . _:x luc:score ?r . _:x :label ?l . _:x :p _:m . _:y luc:idx \"alpha\" . _:y :p _:m",
+    ),
+    (
         "a score on a constant",
         "?z",
         "UNDEF",
@@ -165,12 +190,14 @@ impl Shape {
             outside: words(outside),
             rows: rows.collect(),
             triples: triples.split(" . ").map(triple).collect(),
+            condition: None,
         }
     }
 
     fn pattern(&self) -> String {
         let triples: Vec<String> = self.triples.iter().map(|t| t.join(" ")).collect();
-        triples.join(" . ")
+        let asked = self.condition.as_ref().map(asked).unwrap_or_default();
+        format!("{}{asked}", triples.join(" . "))
     }
 
     /// The variables a query over `frame` returns: not what a score binds, which the oracle doesn't know.
@@ -204,14 +231,16 @@ impl Shape {
         )
     }
 
-    /// The pattern with the values of `row` in it.
-    fn put_in(&self, row: &[String]) -> Vec<Triple> {
+    /// The pattern, and its condition, with the values of `row` in it.
+    fn put_in(&self, row: &[String]) -> (Vec<Triple>, Option<[String; 2]>) {
         let put = |term: &String| {
             let at = self.outside.iter().position(|v| v == term);
             let value = at.map(|at| &row[at]).filter(|value| *value != "UNDEF");
             value.unwrap_or(term).clone()
         };
-        self.triples.iter().map(|t| t.each_ref().map(put)).collect()
+        let triples = self.triples.iter().map(|t| t.each_ref().map(put));
+        let condition = self.condition.as_ref().map(|c| c.each_ref().map(put));
+        (triples.collect(), condition)
     }
 
     /// The shapes that differ from this one in one place, each with what was changed.
@@ -234,7 +263,13 @@ impl Shape {
                     });
                 }
             }
-            if self.triples.len() > 1 {
+            // Not where nothing is searched for any more.
+            let may = |t: &Triple| ["luc:idx", "text:query", "bds:search"].contains(&&*t[1]);
+            let others = self.triples.iter().enumerate().filter(|(at, _)| *at != n);
+            if others
+                .into_iter()
+                .any(|(_, t)| may(t) || t[1].starts_with('?'))
+            {
                 with(format!("without {}", triple.join(" ")), &|s| {
                     s.triples.remove(n);
                 });
@@ -258,6 +293,15 @@ impl Shape {
         let mut nodes: Vec<&String> = self.triples.iter().filter(called).map(|t| &t[0]).collect();
         nodes.sort();
         nodes.dedup();
+        let named = nodes.iter().filter(|node| node.starts_with('?'));
+        for (n, node) in named.clone().enumerate() {
+            let others = named.clone().skip(n + 1).map(|other| other.as_str());
+            for other in others.chain([":a"]) {
+                with(format!("and FILTER(sameTerm({node}, {other}))"), &|s| {
+                    s.condition = Some([node.to_string(), other.to_owned()]);
+                });
+            }
+        }
         for more in [
             "luc:score ?more",
             "luc:idx \"alpha\"",
@@ -291,6 +335,26 @@ impl Shape {
 
     /// The query over `frame`, with its oracle form.
     fn query(&self, frame: &str) -> Query {
+        self.query_given(frame, "VALUES")
+            .expect("a `VALUES` gives all")
+    }
+
+    /// The same with the values outside given in another way ([`GIVEN`]), if it can give them.
+    fn query_given(&self, frame: &str, given: &str) -> Option<Query> {
+        let outside = match given {
+            "OPTIONAL" => format!("OPTIONAL {{ {} }}", self.values(&self.rows)),
+            "BIND" => {
+                let [row] = &self.rows[..] else { return None };
+                if row.contains(&"UNDEF".to_owned()) {
+                    return None;
+                }
+                let binds = self.outside.iter().zip(row);
+                binds
+                    .map(|(v, value)| format!("BIND({value} AS {v}) "))
+                    .collect()
+            }
+            _ => self.values(&self.rows),
+        };
         let returned = self.returned(frame);
         let head = match returned.is_empty() {
             true => "SELECT DISTINCT (1 AS ?one)".to_owned(),
@@ -300,10 +364,14 @@ impl Shape {
             "" => format!("{values} {pattern}"),
             frame => format!("{values} {frame} {{ {pattern} }}"),
         };
-        let text = format!(
-            "{head} WHERE {{ {} }}",
-            group(&self.values(&self.rows), &self.pattern())
-        );
+        let body = match given {
+            "an outer EXISTS" => {
+                let inner = group("VALUES ?k { 1 }", &self.pattern());
+                format!("{outside} FILTER EXISTS {{ {inner} }}")
+            }
+            _ => group(&outside, &self.pattern()),
+        };
+        let text = format!("{head} WHERE {{ {body} }}");
         let none = [vec!["UNDEF".to_owned(); self.outside.len()]];
         let rows = match self.rows.is_empty() {
             true => &none[..],
@@ -311,13 +379,15 @@ impl Shape {
         };
         let each: Vec<String> = (rows.iter().enumerate())
             .map(|(n, row)| {
-                let put = match frame {
-                    "" => self.triples.clone(),
+                let (put, condition) = match frame {
+                    "" => (self.triples.clone(), self.condition.clone()),
                     _ => self.put_in(row),
                 };
+                let condition = condition.as_ref().map(asked).unwrap_or_default();
                 let values = self.values(std::slice::from_ref(row));
                 // A label stands in one group only.
                 let put = by_hand(&put).replace("_:", &format!("_:of{n}"));
+                let put = format!("{put} {condition}");
                 match frame.contains("EXISTS") {
                     true => format!("{{ {} }}", group(&values, &put)),
                     false => format!("{{ {values} {put} }}"),
@@ -340,15 +410,19 @@ impl Shape {
             true => vec!["one".to_owned()],
             false => names(&kept),
         };
-        Query {
+        Some(Query {
             text,
             oracle,
             header,
             floors,
             one: false,
             grows: false,
-        }
+        })
     }
+}
+
+fn asked([one, other]: &[String; 2]) -> String {
+    format!(" FILTER(sameTerm({one}, {other}))")
 }
 
 /// A pattern with its values in it, each search written as what it finds: a call is a triple whose word is
@@ -531,9 +605,17 @@ fn a_search_is_what_the_text_says_with_its_values() {
                         .push(format!("{change}: {told}"));
                 }
             }
-            for (change, shape) in written.changed() {
-                for frame in FRAMES {
-                    let query = shape.query(frame);
+            let changed = (written.changed().into_iter())
+                .flat_map(|(change, shape)| FRAMES.map(|f| (change.clone(), f, shape.query(f))));
+            let written = &written;
+            let given = GIVEN.iter().flat_map(|given| {
+                (["FILTER EXISTS", "FILTER NOT EXISTS"].into_iter()).filter_map(move |frame| {
+                    let query = written.query_given(frame, given)?;
+                    Some((format!("given by {given}"), frame, query))
+                })
+            });
+            for (change, frame, query) in changed.chain(given) {
+                {
                     let judged_now =
                         std::panic::catch_unwind(AssertUnwindSafe(|| judge(&world, &query)));
                     let now = judged_now.unwrap_or_else(|_| Judged::Told {

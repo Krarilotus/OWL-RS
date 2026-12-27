@@ -1598,14 +1598,28 @@ fn a_lists_node_is_held_to_another_only_where_a_statement_gives_it() {
     }
 }
 
+/// Spec (docs/ops/http-api.md, `text:query`'s and `luc:`'s lists): the fourth item of the first search is the graph,
+/// which stays unbound, and the list goes on in the second search's. Neither finds the constant `:a`, which has the score
+/// written on it, so that is a stored one, and none is stored.
+#[test]
+fn a_list_that_ends_in_another_searchs_list_leaves_its_node_the_name() {
+    let text = "SELECT DISTINCT ?y { _:h rdf:first ?x ; rdf:rest _:i ; luc:idx \"alpha\" .
+        _:i rdf:first ?s ; rdf:rest _:j . _:j rdf:first ?o ; rdf:rest _:l .
+        _:l rdf:first ?y ; rdf:rest rdf:nil ; luc:idx \"alpha\" . ?y :p _:m . :a :p _:m ; luc:score ?r }";
+    assert_eq!(told(":a :label \"alpha\" .", text).0, 0);
+    let scored = ":a :label \"alpha\" ; <http://www.ontotext.com/owlim/lucene#score> 7 .";
+    assert_eq!(told(scored, text).0, 1);
+}
+
 /// Spec (docs/design/ql-rewriting.md §3): two searches whose nodes the rewriting makes one are joined on it, not hit
 /// by hit: 1,000 hits each are a million pairs, some 40 MB, and the query may hold 8.
 #[test]
 fn two_searches_made_one_are_joined_on_their_node() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("data.trig");
-    let hits = (0..1_000)
-        .map(|i| format!(":h{i} a :C ; :label \"alpha {i}\", \"beta {i}\" ; :to :h1 .\n"));
+    let hits = (0..1_000).map(|i| {
+        format!(":h{i} a :C ; :label \"alpha {i}\", \"beta {i}\" ; :to :h1 ; :id {i} .\n")
+    });
     let trig = format!(
         "{TRIG_PREFIXES}{}{}",
         restrictions(AXIOMS),
@@ -1626,6 +1640,8 @@ fn two_searches_made_one_are_joined_on_their_node() {
             "SELECT DISTINCT ?x ?y {{ VALUES (?x ?y) {{ (UNDEF UNDEF) }} LATERAL {{ {two} }} }}"
         ),
         format!("SELECT * {{ {two} ?x :to ?t . ?z :to ?t . :h1 :p _:m }}"),
+        "SELECT DISTINCT ?id { _:x luc:idx \"alpha\" ; :id ?id ; :p _:m . _:y luc:idx \"beta\" ; :p _:m }"
+            .to_owned(),
     ] {
         let result = store.execute_query(&SparqlQueryRequest::all(format!("{PREFIXES}{text}")));
         let result = result.unwrap_or_else(|e| panic!("{text}: {e}"));
@@ -2278,6 +2294,60 @@ const SENT: &[(&str, &str)] = &[
         "SELECT * WHERE { ?x <http://e/p> _:m . _:m (<http://e/q>)* ?y . }",
     ),
 ];
+
+/// Spec (SPARQL 1.1 §18.6): `GRAPH ?g` evaluates its group graph by graph, so `?g` in it is the graph's name, and
+/// a condition the user writes on it is asked of that name. `:g1 :q 1` stands in `:g2` only.
+#[test]
+fn a_condition_on_a_graphs_name_beside_a_search_is_asked_of_it() {
+    let data = ":g1 { :s :label \"alpha\" } :g2 { :s :label \"alpha\" . :g1 :q 1 . :g2 :q 2 }";
+    let world = World::new(&format!("{}{data}", restrictions(AXIOMS)), AXIOMS);
+    for (names, right) in [
+        ("?g, :g1", ""),
+        ("?g, :g2", "(:g2 2)"),
+        ("?x, :s", "(:g2 2)"),
+    ] {
+        let text = format!(
+            "SELECT ?g ?v WHERE {{ GRAPH ?g {{ ?x luc:idx \"alpha\" . ?g :q ?v
+            FILTER(sameTerm({names})) }} }}"
+        );
+        for on in [false, true] {
+            for (route, got) in world.routes(&text, on) {
+                let got = got
+                    .unwrap_or_else(|e| panic!("{route}: {text}: {e}"))
+                    .short();
+                let rows = got.split_once("rows: ").expect("rows").1;
+                assert_eq!(rows, right, "{route}, rewriting {on}: {text}");
+            }
+        }
+    }
+}
+
+/// Spec (Federated Query §2.4, §4): `SERVICE ?ep` is asked at the endpoint the rest of the group gives. A condition
+/// the user writes beside it changes neither that nor what is sent.
+#[test]
+fn a_condition_beside_a_search_and_a_service_changes_no_request() {
+    let data = ":s :label \"alpha\" ; :at <http://r/> .";
+    let world = World::new(&format!("{}{data}", restrictions(AXIOMS)), AXIOMS);
+    for (on, as_written) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut asked = Vec::new();
+        for condition in ["", "FILTER(sameTerm(?x, :s))"] {
+            let endpoint = Arc::new(Endpoint(Mutex::new(Vec::new())));
+            let options = QueryOptions {
+                ql: ql(on),
+                as_written,
+                services: Some(Services(endpoint.clone() as Arc<dyn ServiceClient>)),
+                ..QueryOptions::default()
+            };
+            let text = format!(
+                "SELECT ?x ?v WHERE {{ ?x luc:idx \"alpha\" ; :at ?ep . SERVICE ?ep {{ ?x :q ?v }} {condition} }}"
+            );
+            let got = evaluate(&world.data.snapshot(), &parse(&text).unwrap(), &options);
+            assert!(got.is_ok(), "{text} (rewriting {on}): {got:?}");
+            asked.push(endpoint.0.lock().unwrap().join(" | "));
+        }
+        assert!(!asked[0].is_empty() && asked[0] == asked[1], "{asked:?}");
+    }
+}
 
 /// Spec: a remote endpoint receives the `SERVICE` pattern's text as it does now.
 #[test]

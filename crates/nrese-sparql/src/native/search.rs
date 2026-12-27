@@ -65,12 +65,11 @@
 #[path = "search_tests.rs"]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use nrese_engine::{GraphSelector, QuadPattern, TermId, TextQuery, TextScope};
 use nrese_rdf::{Literal, NamedNode, Term, Variable, vocab::rdf};
 use nrese_sparql_syntax::algebra::Expression;
-use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 
 use nrese_exec::{IdTable, Reservation, UNDEF};
@@ -78,6 +77,10 @@ use nrese_exec::{IdTable, Reservation, UNDEF};
 use crate::dataset::GraphSet;
 
 use super::{Context, GraphScope, NativeResult, Solutions};
+
+mod names;
+
+pub(super) use names::{held_apart, hold, holds};
 
 const BDS: &str = "http://www.bigdata.com/rdf/search#";
 const JENA_QUERY: &str = "http://jena.apache.org/text#query";
@@ -311,101 +314,6 @@ fn luc(triple: &TriplePattern) -> Option<&str> {
 /// search.
 pub(super) fn split(triples: &[TriplePattern]) -> Option<Parts> {
     split_from(triples, 0)
-}
-
-/// The name and the term that `conjunct` holds together: `sameTerm(?x, term)`, or `!BOUND(?x)` or that.
-pub(super) fn held(conjunct: &Expression) -> Option<(&Variable, TermPattern)> {
-    let (same, asked) = match conjunct {
-        Expression::Or(unbound, same) => match &**unbound {
-            Expression::Not(bound) => match &**bound {
-                Expression::Bound(v) => (&**same, Some(v)),
-                _ => return None,
-            },
-            _ => return None,
-        },
-        same => (same, None),
-    };
-    let Expression::SameTerm(x, term) = same else {
-        return None;
-    };
-    let (Expression::Variable(x), term) = (&**x, &**term) else {
-        return None;
-    };
-    let term = match term {
-        Expression::Variable(v) => TermPattern::Variable(v.clone()),
-        Expression::NamedNode(n) if !internal::is_constant(n.as_str()) => n.clone().into(),
-        _ => return None,
-    };
-    asked.is_none_or(|v| v == x).then_some((x, term))
-}
-
-/// Whether a conjunct of `expression` holds two names together ([`held`]).
-pub(super) fn holds(expression: &Expression) -> bool {
-    let mut conjuncts = Vec::new();
-    super::pushdown::conjuncts_of(expression, &mut conjuncts);
-    conjuncts.into_iter().any(|c| held(c).is_some())
-}
-
-/// Writes one name for each two that `filters` hold together, in the lookups of `searches` and in
-/// `triples`, which bind both; those conditions are done. Each name that is gone, with its term. One
-/// that a search itself or `seed` gives, or that stands as a predicate, stays.
-fn one_name(
-    searches: &mut [Search],
-    triples: &mut [TriplePattern],
-    seed: Option<&Solutions>,
-    filters: &mut Vec<(&Expression, Vec<Variable>)>,
-) -> Vec<(Variable, TermPattern)> {
-    if filters.is_empty() {
-        return Vec::new();
-    }
-    let mut stays: HashSet<Variable> = searches.iter().flat_map(Search::vars).collect();
-    stays.extend(seed.into_iter().flat_map(|rows| rows.vars.iter().cloned()));
-    let lookups = searches.iter_mut().filter_map(|s| s.lookup.as_mut());
-    let mut all: Vec<_> = lookups.chain(triples.iter_mut()).collect();
-    let mut bound = HashSet::new();
-    for triple in &all {
-        bound.extend([&triple.subject, &triple.object].into_iter().cloned());
-        if let NamedNodePattern::Variable(v) = &triple.predicate {
-            stays.insert(v.clone());
-        }
-    }
-    let (mut names, mut order) = (HashMap::<TermPattern, TermPattern>::new(), Vec::new());
-    // The term that stands for `term` in the end: a step for each name that went before it.
-    fn last<'a>(
-        names: &'a HashMap<TermPattern, TermPattern>,
-        mut term: &'a TermPattern,
-    ) -> &'a TermPattern {
-        while let Some(next) = names.get(term) {
-            term = next;
-        }
-        term
-    }
-    filters.retain(|(conjunct, _)| {
-        let Some((x, term)) = held(conjunct) else {
-            return true;
-        };
-        let gone = TermPattern::from(x.clone());
-        let known = !matches!(term, TermPattern::Variable(_)) || bound.contains(&term);
-        let term = last(&names, &term).clone();
-        if stays.contains(x)
-            || !known
-            || !bound.contains(&gone)
-            || names.contains_key(&gone)
-            || term == gone
-        {
-            return true;
-        }
-        names.insert(gone, term);
-        order.push(x.clone());
-        false
-    });
-    for end in (all.iter_mut()).flat_map(|t| [&mut t.subject, &mut t.object]) {
-        if names.contains_key(end) {
-            *end = last(&names, end).clone();
-        }
-    }
-    let term = |x: &Variable| last(&names, &TermPattern::from(x.clone())).clone();
-    order.into_iter().map(|x| (x.clone(), term(&x))).collect()
 }
 
 /// What [`split`] gives.
@@ -687,35 +595,32 @@ impl Context<'_> {
     /// patterns are stored statements, a search's lookup too, whatever its property.
     ///
     /// Which triples are one search is decided by now, so two names that a condition of `filters`
-    /// holds together are one here ([`one_name`]).
+    /// holds together are one here ([`names::one_name`]).
     pub(super) fn searched(
         &self,
         (mut searches, mut triples, private): (Vec<Search>, Vec<TriplePattern>, Vec<Variable>),
         seed: Option<Solutions>,
         filters: &mut Vec<(&Expression, Vec<Variable>)>,
     ) -> NativeResult<Solutions> {
-        let named = one_name(&mut searches, &mut triples, seed.as_ref(), filters);
+        let mut given = seed
+            .as_ref()
+            .map_or_else(Vec::new, |rows| rows.vars.clone());
+        if let GraphScope::Variable(graph) = &*self.graph.borrow() {
+            given.push(graph.clone());
+        }
+        let named = names::one_name(&mut searches, &mut triples, given, filters);
         // The other conditions wait for the whole pattern: a search may leave what they read unbound.
         let found = self.found_together((searches, triples, private), seed)?;
         named.into_iter().try_fold(found, |rows, (x, term)| {
-            let id = match &term {
-                TermPattern::NamedNode(n) => Some(self.id(&Term::from(n.clone()))?),
-                _ => None,
+            let column = match term {
+                TermPattern::Variable(v) => {
+                    let at = rows.column(&v).expect("a triple binds it");
+                    rows.table.column(at).to_vec()
+                }
+                TermPattern::NamedNode(n) => vec![self.id(&n.into())?; rows.table.len()],
+                _ => unreachable!("a name is held to a variable or an IRI"),
             };
-            let growth = rows.table.len().saturating_mul(8);
-            self.reshaped(rows, growth, |mut rows| {
-                let column = match (&term, id) {
-                    (_, Some(id)) => vec![id; rows.table.len()],
-                    (TermPattern::Variable(v), _) => {
-                        let at = rows.column(v).expect("a triple binds it");
-                        rows.table.column(at).to_vec()
-                    }
-                    _ => unreachable!("a name is held to a variable or an IRI"),
-                };
-                rows.table.push_column(column);
-                rows.vars.push(x);
-                rows
-            })
+            self.with_column(rows, &x, column)
         })
     }
 

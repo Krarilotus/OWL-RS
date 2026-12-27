@@ -516,11 +516,12 @@ impl Rewriter<'_> {
             .collect();
         self.negated(polarity, "a negated EXISTS", |this| {
             let before = this.report.patterns;
-            let given = correlated
-                .iter()
-                .filter(|v| this.searches && !outer.maybe.contains(*v));
-            let given = given.cloned().collect();
-            let around = std::mem::replace(&mut this.given, given);
+            // Those from further out too: their values are put in here as well.
+            let around = this.given.clone();
+            if this.searches {
+                this.given.extend(correlated.iter().cloned());
+                this.given.retain(|v| !outer.maybe.contains(v));
+            }
             let out = this.walk(pattern, &Needed::Only(correlated.clone()), true);
             this.given = around;
             // Where an outer solution leaves such a variable unbound, it is free inside and
@@ -1095,9 +1096,13 @@ impl Rewriter<'_> {
         }
     }
 
-    /// The pattern as a conjunctive query, the term each of its variables stands for, and its
-    /// triples' [`Places`].
-    fn query(&self, patterns: &[TriplePattern], needed: &Needed) -> (Cq, Vec<TermPattern>, Places) {
+    /// The pattern as a conjunctive query, the term each of its variables stands for, and
+    /// which triples are [`free`].
+    fn query(
+        &self,
+        patterns: &[TriplePattern],
+        needed: &Needed,
+    ) -> (Cq, Vec<TermPattern>, Vec<bool>) {
         // What a search takes, or could, stays as written, its blank nodes too: the rest of the
         // pattern names them as the variables they stand for.
         let stands = |t: &TermPattern| match t {
@@ -1399,13 +1404,8 @@ impl Rewriter<'_> {
                 given.push((variable.clone(), expression));
                 continue;
             }
-            let named = Box::new(Expression::Variable(variable.clone()));
-            let same = Expression::SameTerm(named, Box::new(expression));
-            let unbound = || Expression::Not(Box::new(Expression::Bound(variable.clone())));
-            individuals.push(match internal::is_variable(variable) {
-                true => Expression::Or(Box::new(unbound()), Box::new(same)),
-                false => same,
-            });
+            let unbound = internal::is_variable(variable);
+            individuals.push(search::hold(variable, expression, unbound));
         }
         let mut pattern = super::one_filter(
             GraphPattern::join_all(
@@ -1469,15 +1469,21 @@ fn own_names(patterns: &[TriplePattern], free: &[bool], terms: &[TermPattern]) -
         .filter(|t| !item(t) && !rest(t))
         .map(|t| &t.subject);
     let first = subjects.next();
-    let one =
-        subjects.all(|s| Some(s) == first) && !theirs().any(|t| named(t, &search::finds_literal));
-    // What a search gives beside its node, also in a list after the first item: a slot that it may leave
-    // empty, and then another name fills.
-    let later: HashSet<&TermPattern> = theirs().filter(|t| rest(t)).map(|t| &t.object).collect();
-    let slot = |t: &TriplePattern| {
-        named(t, &search::names_search) || item(t) && later.contains(&t.subject)
-    };
+    // Which one a predicate from outside is isn't known: it may find a literal, or be an option.
+    let any = |t: &TriplePattern| matches!(t.predicate, NamedNodePattern::Variable(_));
+    let one = subjects.all(|s| Some(s) == first)
+        && !theirs().any(|t| any(t) || named(t, &search::finds_literal));
+    // What a search gives beside its node, also in a list after the first item, unless a call begins its
+    // list there: a slot that it may leave empty, and then another name fills.
     let blank = |term: &TermPattern| matches!(term, TermPattern::BlankNode(_));
+    let later: HashSet<&TermPattern> = theirs().filter(|t| rest(t)).map(|t| &t.object).collect();
+    let calls = theirs().filter(|t| !item(t) && !rest(t));
+    let heads: HashSet<&TermPattern> = calls.flat_map(|t| [&t.subject, &t.object]).collect();
+    let slot = |t: &TriplePattern| {
+        named(t, &search::names_search)
+            || any(t) && !blank(&t.subject)
+            || item(t) && later.contains(&t.subject) && !heads.contains(&t.subject)
+    };
     let ends = theirs().flat_map(|t| match one {
         true => [Some(&t.subject).filter(|s| blank(s)), None],
         false => [
@@ -1566,9 +1572,6 @@ fn path_names(
     }
     Some(())
 }
-
-/// Which triples of a pattern are [`free`].
-type Places = Vec<bool>;
 
 /// How the variables of a rewritten pattern are written: the query's own, and made ones
 /// (`ql <pattern>.<n>`, also for the pattern's blank nodes, which the branches share).

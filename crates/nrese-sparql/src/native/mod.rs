@@ -2940,6 +2940,19 @@ impl<'a> Context<'a> {
                 };
                 self.left_join(left, right, expression.as_ref())
             }
+            // Names that the rewriting holds together beside a search go into its pattern ([`search::hold`]).
+            GraphPattern::Filter { expr, inner } if self.as_written && search::holds(expr) => {
+                let (mut held, rest) = search::held_apart(expr);
+                let mut solutions = match &**inner {
+                    GraphPattern::Bgp { patterns } => self.bgp(patterns, &[], &mut held)?,
+                    GraphPattern::Join { inputs } => self.join_inputs(inputs, &mut held)?,
+                    other => self.eval(other)?,
+                };
+                for conjunct in held.into_iter().map(|(c, _)| c).chain(rest) {
+                    solutions = self.filter(solutions, conjunct)?;
+                }
+                Ok(solutions)
+            }
             GraphPattern::Filter { expr, inner } => match &**inner {
                 GraphPattern::Bgp { patterns } => {
                     // Range conjuncts on a variable narrow the scan that binds it (the
@@ -2950,12 +2963,9 @@ impl<'a> Context<'a> {
                     let mut all = Vec::new();
                     pushdown::conjuncts_of(expr, &mut all);
                     let as_written = self.as_written;
-                    let (early, late): (Vec<_>, Vec<_>) =
-                        all.into_iter().partition(|c| match as_written {
-                            // Two names in the searches' triples ([`search::held`]).
-                            true => search::held(c).is_some(),
-                            false => pushdown::movable(c),
-                        });
+                    let (early, late): (Vec<_>, Vec<_>) = all
+                        .into_iter()
+                        .partition(|c| !as_written && pushdown::movable(c));
                     let spatial_seed = self.spatial_seed(&early, patterns)?;
                     let mut early: Vec<(&Expression, Vec<Variable>)> = early
                         .into_iter()
@@ -2973,20 +2983,6 @@ impl<'a> Context<'a> {
                     // What the pattern couldn't place: variables it doesn't bind (the
                     // conjunct is then an error or a BOUND test), EXISTS, draws per row.
                     for conjunct in early.into_iter().map(|(c, _)| c).chain(late) {
-                        solutions = self.filter(solutions, conjunct)?;
-                    }
-                    Ok(solutions)
-                }
-                // The same in a join, where the searches' pattern stands beside others.
-                GraphPattern::Join { inputs } if self.as_written && search::holds(expr) => {
-                    let mut all = Vec::new();
-                    pushdown::conjuncts_of(expr, &mut all);
-                    let (links, rest): (Vec<_>, Vec<_>) =
-                        all.into_iter().partition(|c| search::held(c).is_some());
-                    let links = links.into_iter().map(|c| (c, expression_variables(c)));
-                    let mut links: Vec<_> = links.collect();
-                    let mut solutions = self.join_inputs(inputs, &mut links)?;
-                    for conjunct in links.into_iter().map(|(c, _)| c).chain(rest) {
                         solutions = self.filter(solutions, conjunct)?;
                     }
                     Ok(solutions)
