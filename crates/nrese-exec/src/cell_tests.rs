@@ -175,7 +175,8 @@ fn a_waiter_woken_by_an_end_never_claims_the_ended_build() {
 /// `changed` hears the end by the drop's notice, and the end is recorded by then: a waiter's
 /// own sleeps end by themselves too (`STOP_POLL`), which would hide a notice left out. The
 /// thread holds the build's `state` until it sleeps, so the drop can't come before. The time
-/// is asked as well: a wait that runs out looks for the end once more, and would find it.
+/// is asked as well: a wait that runs out looks for the end once more, and would find it (half
+/// of it, as a timed wait can end a little early).
 #[test]
 fn a_sleeping_waiter_is_woken_by_the_build_s_end() {
     let cell: Arc<BuildCell<u64, u64>> = Arc::default();
@@ -192,7 +193,7 @@ fn a_sleeping_waiter_is_woken_by_the_build_s_end() {
             .changed
             .wait_timeout_while(state, PATIENCE, |_| build.end.get().is_none())
             .unwrap();
-        !slept.timed_out() && asleep_from.elapsed() < PATIENCE
+        !slept.timed_out() && asleep_from.elapsed() < PATIENCE / 2
     });
     asleep.recv_timeout(PATIENCE).expect("the waiter started");
     builder.end(End::Empty);

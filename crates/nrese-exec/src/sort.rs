@@ -70,21 +70,25 @@ fn sort_inner<const N: usize>(keys: &mut [[u64; N]], dedup: bool) -> usize {
             "one id a key leaves no room for the scratch: `sort_dedup_ids`"
         )
     };
-    if keys.len() < RADIX_FROM || !likely_one_word(keys) {
-        return comparison(keys, dedup);
-    }
-    let Some(layout) = Layout::of(keys) else {
+    let Some(layout) = one_word(keys) else {
         return comparison(keys, dedup);
     };
     match layout.bits {
         // Every key the same.
         0 if dedup => 1,
         0 => keys.len(),
-        1..=64 => radix(keys, &layout, dedup),
-        // Keys that need two words sort faster by comparison (10 M of 116 bits: 71–128 ms
-        // against 99–177 by radix).
-        _ => comparison(keys, dedup),
+        _ => radix(keys, &layout, dedup),
     }
+}
+
+/// How `keys` pack into one word each, where they do and are enough for the radix passes to
+/// pay. Keys that need two words sort faster by comparison (10 M of 116 bits: 71–128 ms
+/// against 99–177 by radix).
+fn one_word<const N: usize>(keys: &[[u64; N]]) -> Option<Layout<N>> {
+    if keys.len() < RADIX_FROM || !likely_one_word(keys) {
+        return None;
+    }
+    Layout::of(keys).filter(|layout| layout.bits <= 64)
 }
 
 /// Keys sampled to decide whether the radix sort can pay ([`likely_one_word`]).
@@ -442,25 +446,9 @@ fn bucket_sort(from: &mut [u64], to: &mut [u64], bits: u32) {
 mod tests {
     use super::*;
 
-    /// How a sort goes.
-    #[derive(Debug, PartialEq, Eq)]
-    enum Method {
-        Comparison,
-        /// By radix over packed words of this many significant bits.
-        Radix {
-            bits: u32,
-        },
-    }
-
-    /// How [`sort_keys`] would sort `keys`.
-    fn method<const N: usize>(keys: &[[u64; N]]) -> Method {
-        if keys.len() < RADIX_FROM || !likely_one_word(keys) {
-            return Method::Comparison;
-        }
-        match Layout::of(keys) {
-            Some(layout) if (1..=64).contains(&layout.bits) => Method::Radix { bits: layout.bits },
-            _ => Method::Comparison,
-        }
+    /// The bits a key of `keys` packs into where they sort by radix; `None` by comparison.
+    fn bits<const N: usize>(keys: &[[u64; N]]) -> Option<u32> {
+        one_word(keys).map(|layout| layout.bits)
     }
 
     struct Rng(u64);
@@ -515,7 +503,7 @@ mod tests {
         expected.sort_unstable();
         let mut sorted = keys.clone();
         sort_keys(&mut sorted);
-        assert_eq!(sorted, expected, "{:?}", method(&keys));
+        assert_eq!(sorted, expected, "{:?} bits", bits(&keys));
         expected.dedup();
         let mut deduped = keys;
         let kept = sort_dedup_keys(&mut deduped);
@@ -572,17 +560,17 @@ mod tests {
     fn the_method_follows_the_bits_the_keys_use() {
         let mut rng = Rng(5);
         let lubm = keys(&mut rng, 10_000, [22, 5, 23, 0]);
-        assert_eq!(method(&lubm), Method::Radix { bits: 50 });
+        assert_eq!(bits(&lubm), Some(50));
         let wide = keys(&mut rng, 10_000, [40, 10, 50, 3]);
-        assert_eq!(method(&wide), Method::Comparison, "two words");
+        assert_eq!(bits(&wide), None, "two words");
         let pairs = keys(&mut rng, 10_000, [30, 30]);
-        assert_eq!(method(&pairs), Method::Radix { bits: 60 });
+        assert_eq!(bits(&pairs), Some(60));
         let full = keys(&mut rng, 10_000, [64, 0]);
-        assert_eq!(method(&full), Method::Radix { bits: 64 }, "a whole word");
+        assert_eq!(bits(&full), Some(64), "a whole word");
         // Two kinds of objects: a rank bit above the wider payload range (25 bits), not
         // the 61 bits from the smallest IRI to the largest string.
         let mixed = mixed(&mut rng, 10_000);
-        assert_eq!(method(&mixed), Method::Radix { bits: 25 + 6 + 26 });
+        assert_eq!(bits(&mixed), Some(25 + 6 + 26));
     }
 
     #[test]
@@ -624,8 +612,8 @@ mod tests {
                 let radix = start.elapsed();
                 assert_eq!(a, b);
                 eprintln!(
-                    "{name}: comparison {comparison:?}, radix {radix:?} ({:?})",
-                    method(&input)
+                    "{name}: comparison {comparison:?}, radix {radix:?} ({:?} bits)",
+                    bits(&input)
                 );
             }
         }

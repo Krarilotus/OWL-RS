@@ -419,7 +419,7 @@ impl<K: Eq + Hash + Clone, V> Drop for Builder<'_, K, V> {
     /// the end recorded and the waiters woken, all in one critical section. So a waiter hears the
     /// end only once the key is free, and the end is counted before it. (No test shows that
     /// order: a waiter that reads the end inside this section claims, too, only once the cell's
-    /// lock is free.)
+    /// lock is free. Nor the work let go: [`Scan::run`] has done that by then.)
     fn drop(&mut self) {
         let mut building = lock(&self.cell.building);
         // Before the build's `state` is locked: no key is hashed while a waiter waits for it.
