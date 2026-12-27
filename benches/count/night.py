@@ -367,8 +367,8 @@ def earlier(files: list[str], pair: str, start: str) -> tuple[list[dict], list[s
             raise ValueError(f"{file} isn't a table that --json left: {why!r}") from why
         if then != release or not counted:
             left.append(f"{name} is against another release")
-        elif git("merge-base", "--is-ancestor", counted, head) is None and not git("tag", "--points-at", counted, "v[0-9]*"):
-            left.append(f"{name} counted {counted}, which isn't in this head's history")
+        elif git("merge-base", "--is-ancestor", counted, head) is None and not re.search(r"(?m)^v\d+\.\d+\.\d+$", git("tag", "--points-at", counted) or ""):
+            left.append(f"{name} counted {counted}, which isn't in this head's history and has no release's tag here")
         elif table.get("start", "") != start:
             left.append(f"{name} {OTHERWISE}")
         else:
