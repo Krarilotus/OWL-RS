@@ -229,6 +229,20 @@ struct World {
     _dir: tempfile::TempDir,
 }
 
+/// A store of `file`, reasoned under `rules`.
+fn loaded(file: &std::path::Path, config: StoreConfig, rules: Ruleset) -> StoreService {
+    let store = StoreService::new(config).unwrap();
+    let load = BulkLoadRequest {
+        files: vec![file.to_owned()],
+        replace: false,
+        graph: GraphTarget::DefaultGraph,
+        invalid: None,
+    };
+    store.bulk_load(&load).unwrap();
+    store.rematerialise(rules).unwrap();
+    store
+}
+
 impl World {
     /// `trig` (under [`TRIG_PREFIXES`]), whose QL axioms are `axioms` (`C ⊑ ∃p.⊤`, by IRI).
     fn new(trig: &str, axioms: &[(&str, &str)]) -> Self {
@@ -240,16 +254,7 @@ impl World {
                 ql_rewriting: ql,
                 ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
             };
-            let store = StoreService::new(config).unwrap();
-            let load = BulkLoadRequest {
-                files: vec![file.clone()],
-                replace: false,
-                graph: GraphTarget::DefaultGraph,
-                invalid: None,
-            };
-            store.bulk_load(&load).unwrap();
-            store.rematerialise(Ruleset::Owl2Ql).unwrap();
-            store
+            loaded(&file, config, Ruleset::Owl2Ql)
         };
         let (off, on) = (
             store(nrese_store::QlRewritingMode::Off),
@@ -1446,14 +1451,55 @@ fn two_searches_of_one_node_read_the_scores_of_their_words() {
     assert_eq!(read(stored, text).0, right, "{text}");
 }
 
+/// Spec (the same, and docs/ops/config-reference.md, `reasoner.equality_answers`: canonical answers give equal
+/// nodes one name): `?z` has no search and nothing a stored score, also where the names of two pairs that the
+/// rewriting makes one are equal.
+#[test]
+fn a_score_stays_its_nodes_own_where_two_constants_get_one_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("data.trig");
+    let data = ":b a :C ; owl:sameAs :c ; :label \"alpha\", \"beta\", \"gamma\" . :c a :C .";
+    let trig = format!("{TRIG_PREFIXES}{}{data}", restrictions(AXIOMS));
+    std::fs::write(&file, trig).unwrap();
+    let mut found = Vec::new();
+    for rules in [Ruleset::Owl2Ql, Ruleset::Owl2Rl] {
+        let config = StoreConfig {
+            ql_rewriting: nrese_store::QlRewritingMode::On,
+            equality_compact: true,
+            equality_canonical_answers: true,
+            ..StoreConfig::in_memory()
+        };
+        let store = loaded(&file, config, rules);
+        for score in ["", "; luc:score ?r"] {
+            let text = format!(
+                "{PREFIXES}SELECT * {{ :b luc:idx \"alpha\" ; :p _:m . ?z :p _:m {score} .
+                :c luc:idx \"beta\" ; luc:score ?t ; :p _:n . ?y luc:idx \"gamma\" ; :p _:n }}"
+            );
+            let result = store.execute_query(&SparqlQueryRequest::all(text));
+            found.push(solutions(&result.unwrap().payload).1.len());
+        }
+    }
+    // Only the OWL 2 RL rules make `:b` and `:c` one: `:c` has no label of its own.
+    assert_eq!(found, [0, 0, 1, 0]);
+}
+
 /// Spec (the same: a list is `rdf:first` and `rdf:rest` on blank nodes): a search's node with an `rdf:first` is
-/// itself what the search finds, and what the statement names is another node, also where a value gives it.
+/// itself what the search finds, and what the statement names is another node, also where a value from outside
+/// gives one of the two.
 #[test]
 fn a_node_with_an_item_is_no_list_beside_a_node_given_from_outside() {
     let stored = ":a <http://www.ontotext.com/owlim/lucene#score> 7 . :s rdf:first :a .";
-    let text = "SELECT * { VALUES ?y { :a } LATERAL { ?y :p _:m . ?z :p _:m ; luc:score ?t .
-        ?x luc:idx \"alpha\" ; rdf:first ?q . ?q :p _:m } }";
-    assert_eq!(told(stored, text).0, 1);
+    for node in ["?x", "_:h"] {
+        let text = format!(
+            "SELECT * {{ VALUES ?y {{ :a }} LATERAL {{ ?y :p _:m . ?z :p _:m ; luc:score ?t .
+            {node} luc:idx \"alpha\" ; rdf:first ?q . ?q :p _:m }} }}"
+        );
+        assert_eq!(told(stored, &text).0, 1, "{text}");
+    }
+    // The score is the search's, and each of `:a` and `:s` has one anonymous `:p`.
+    let text = "SELECT * { VALUES ?x { :s } LATERAL { ?x luc:idx \"alpha\" ; rdf:first ?q .
+        :s luc:score ?r . ?a :p _:m . ?b :p _:m } }";
+    assert_eq!(told(":s a :C ; rdf:first :q .", text).0, 2);
 }
 
 /// Spec (the same: a call without its word is no search): a call and a score that no word reaches are

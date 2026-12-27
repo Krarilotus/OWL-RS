@@ -156,9 +156,10 @@ search.
 
 **Which triples are one search** is what the query's text says, with the values put in: a call and the options
 written on its subject. A branch that makes two nodes one must not change that. Where the searches of a pattern
-have one subject, or no option, another name changes nothing. Else two calls that come under one name are
-written in basic graph patterns of their own, since a search reads only the one it stands in, and so is an option
-on a node without a call, which is read as a stored statement there. Whether the words are written or come from
+have one subject, or no option, another name changes nothing. Else each call is written in a basic graph
+pattern of its own, since a search reads only the one it stands in, and so is an option on a node without a call,
+which is read as a stored statement there. That holds for calls under two names too: canonical answers may give
+two constants one name after the rewriting. Whether the words are written or come from
 outside makes no difference to that. But where a value from outside may give one of the searches' subjects, a
 term that the branch makes one with another, or a predicate, it may make a subject any node: then each subject
 keeps its name, and a `sameTerm` beside the pattern holds it to the other term. So does what a `bds:search` finds

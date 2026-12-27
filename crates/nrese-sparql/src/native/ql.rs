@@ -1415,9 +1415,10 @@ impl Rewriter<'_> {
     ///   predicate does, each subject keeps its name (the variables returned), since the value may make it one
     ///   with whatever stands there. So does what a `bds:search` finds where a constant would stand for it, or
     ///   such a value, which would make the search a statement;
-    /// - else two calls that come under one name are written in basic graph patterns of their own,
-    ///   as a search reads only the one it stands in (each triple's returned, 0 the branch's; a list's that
-    ///   several calls read are those of all), and an option without a call apart from them.
+    /// - else each call is written in a basic graph pattern of its own, as a search reads only the one it
+    ///   stands in (each triple's returned, 0 the branch's; a list's that several calls read are those of
+    ///   all), and an option without a call apart from them: not only where two come under one name here,
+    ///   since canonical answers may still give two constants one.
     fn apart(
         &self,
         patterns: &[TriplePattern],
@@ -1469,24 +1470,26 @@ impl Rewriter<'_> {
             }
         }
         let (mut kept, mut parts) = (HashSet::new(), vec![vec![0]; patterns.len()]);
+        let option = found.iter().any(|t| !t.3);
+        let mut own_parts = Vec::new();
         for (n, subject, to, _) in &found {
-            let beside: Vec<_> = found.iter().filter(|t| open || t.2 == *to).collect();
-            let option = beside.iter().any(|t| !t.3);
             let literal = matches!(&patterns[*n].predicate, NamedNodePattern::NamedNode(p)
                 if search::finds_literal(p.as_str()));
-            if open && option && beside.iter().any(|t| t.1 != *subject)
+            if open && option && found.iter().any(|t| t.1 != *subject)
                 || literal && (!matches!(to, TermPattern::Variable(_)) || filled(to))
             {
                 kept.extend([*subject, &patterns[*n].subject].into_iter().filter_map(at));
             } else if !open && option {
-                let mut calls: Vec<&TermPattern> = Vec::new();
-                for call in beside.iter().filter(|t| t.3).map(|t| t.1) {
-                    if !calls.contains(&call) {
-                        calls.push(call);
-                    }
+                let call = found.iter().any(|t| t.3 && t.1 == *subject);
+                let part = (to, call.then_some(*subject));
+                if !own_parts.contains(&part) {
+                    own_parts.push(part);
                 }
-                let part = calls.iter().position(|call| call == subject);
-                parts[*n] = vec![part.unwrap_or(calls.len())];
+                parts[*n] = own_parts
+                    .iter()
+                    .position(|p| *p == part)
+                    .into_iter()
+                    .collect();
             }
         }
         // A call's lists stand with it, with each call that reads them.
