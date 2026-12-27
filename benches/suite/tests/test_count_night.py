@@ -447,6 +447,8 @@ class Report(unittest.TestCase):
                 self.assertNotIn("0 open", night.table(self.said))
         self.report()
         self.assertIn("no table of 999999999 to aaaaaaaaa was given", self.said["best"])
+        self.report(best=[tag, self.two(1000, 1000, "newer")])
+        self.assertIn("2 tables of 999999999 to aaaaaaaaa were given: tag, newer; the last one with a row counts", self.said["best"])
 
     def test_with_a_new_last_release_the_bests_begin_anew(self):
         with mock.patch.multiple(self, pair="9" * 40 + " " + "c" * 40, calls={**self.calls, ("after", "other"): 800}):
@@ -479,6 +481,13 @@ class Report(unittest.TestCase):
             with self.subTest(after):
                 row = self.tonight(400, after, tag)
                 self.assertEqual((row["says"], row["first"]["says"]), (says, first), row)
+        # A gain made since v0: a head that loses it is new above v-1's limit and stands on top, also over a row that isn't known.
+        tag = self.two(1000, 1000)
+        self.assertEqual(self.tonight(1000, 400, tag)["first"]["says"], "no more")
+        self.said_by = {("after", "after", 200): "rows 8"}
+        row = self.tonight(1000, 1000, tag)
+        self.assertEqual((row["says"], row["first"]["says"], row["first"]["new"], self.said["rows"][0]["row"]), ("no more", "open", True, "other"))
+        self.said_by = {}
         # Counted against v-1 itself, the row says so.
         self.two(1000, 510)
         self.assertEqual(next(row for row in self.said["rows"] if row["row"] == "other")["says"], "gain shrank")
