@@ -80,7 +80,7 @@ use super::{Context, GraphScope, NativeResult, Solutions};
 
 mod names;
 
-pub(super) use names::{held_apart, hold, holds, shown};
+pub(super) use names::{held_apart, hold, holds, unmark};
 
 const BDS: &str = "http://www.bigdata.com/rdf/search#";
 const JENA_QUERY: &str = "http://jena.apache.org/text#query";

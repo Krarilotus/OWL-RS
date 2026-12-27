@@ -513,7 +513,7 @@ impl Rewriter<'_> {
     ) -> GraphPattern {
         let correlated: HashSet<Variable> = mentioned(pattern)
             .into_iter()
-            .filter(|v| outer.bound.contains(v) || self.given.contains(v))
+            .filter(|v| outer.bound.contains(v))
             .collect();
         self.negated(polarity, "a negated EXISTS", |this| {
             let before = this.report.patterns;
@@ -1386,13 +1386,12 @@ impl Rewriter<'_> {
         let mut given = Vec::new();
         for &(v, to) in merged.iter() {
             let own = stays(v);
-            if !own && cq.existential.get(v as usize) != Some(&false) {
-                continue;
-            }
             let Some(TermPattern::Variable(variable)) = names.terms.get(v as usize) else {
                 continue;
             };
-            if kept.contains(variable) {
+            // A name from further out is one that the rows are joined by there.
+            let read = own || !cq.existential[v as usize] || self.given.contains(variable);
+            if !read || kept.contains(variable) {
                 continue;
             }
             let expression = match self.term(to, names) {

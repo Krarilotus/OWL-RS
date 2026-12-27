@@ -66,9 +66,9 @@ pub(in crate::native) fn holds(expression: &Expression) -> bool {
     }
 }
 
-/// `expression` as `EXPLAIN` shows it, without the mark.
-pub(in crate::native) fn shown(expression: &Expression) -> String {
-    (expression.to_string()).replace(&format!("{} || ", mark()), "")
+/// Takes the mark out of a step's text, which leaves with the plan.
+pub(in crate::native) fn unmark(text: &mut String) {
+    *text = text.replace(&format!("{} || ", mark()), "");
 }
 
 /// Conditions with the names each reads, and others.

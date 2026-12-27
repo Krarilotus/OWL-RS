@@ -1648,18 +1648,44 @@ fn a_plan_shows_the_names_made_one_as_a_query_writes_it() {
         restrictions(AXIOMS)
     );
     let world = World::new(&data, AXIOMS);
-    let text = "SELECT ?x ?y { ?x luc:idx \"alpha\" ; :p _:m . ?y luc:idx \"beta\" ; luc:score ?r ; :p _:m }";
-    let options = QueryOptions {
-        ql: ql(true),
-        ..QueryOptions::default()
-    };
-    let plan = nrese_sparql::explain_query(&world.data.snapshot(), &parse(text).unwrap(), &options);
-    let plan = format!("{:?}", plan.unwrap());
-    assert!(
-        plan.contains("sameTerm(?y, ?x)") || plan.contains("sameTerm(?x, ?y)"),
-        "{plan}"
-    );
-    assert!(!plan.contains("held"), "{plan}");
+    let two = "?x luc:idx \"alpha\" ; :p _:m . ?y luc:idx \"beta\" ; luc:score ?r ; :p _:m";
+    for text in [
+        format!("SELECT ?x ?y {{ {two} }}"),
+        format!("SELECT ?ok {{ BIND(EXISTS {{ {two} }} AS ?ok) }}"),
+        format!("SELECT ?s {{ ?s :label ?l OPTIONAL {{ ?s :p ?o FILTER EXISTS {{ {two} }} }} }}"),
+        format!("SELECT ?s {{ ?s :label ?l }} ORDER BY (EXISTS {{ {two} }})"),
+    ] {
+        let (query, snapshot) = (parse(&text).unwrap(), world.data.snapshot());
+        let options = QueryOptions {
+            ql: ql(true),
+            ..QueryOptions::default()
+        };
+        let run = nrese_sparql::explain_query(&snapshot, &query, &options).unwrap();
+        let planned = nrese_sparql::plan_query(&snapshot, &query, &options).unwrap();
+        for plan in [format!("{:?}", run.steps), format!("{:?}", planned.steps)] {
+            let named = ["sameTerm(?y, ?x)", "sameTerm(?x, ?y)"]
+                .iter()
+                .any(|names| plan.contains(names));
+            assert!(named && !plan.contains("held"), "{text}: {plan}");
+        }
+    }
+}
+
+/// Spec (SPARQL 1.1 §18.6; OWL 2 QL): every individual has a `:q`, `:a` too, whose value two solutions outside put in. A
+/// search elsewhere in the query changes nothing of it.
+#[test]
+fn a_node_given_two_levels_out_has_what_every_individual_has() {
+    let every = "owl:Thing rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :q ;
+        owl:someValuesFrom owl:Thing ] .";
+    for search in ["?l luc:idx \"alpha\" .", ""] {
+        for (exists, right) in [("EXISTS", 1), ("NOT EXISTS", 0)] {
+            let text = format!(
+                "SELECT ?z {{ VALUES ?z {{ :a }} {search} FILTER EXISTS {{ VALUES ?k {{ 1 }}
+                FILTER {exists} {{ ?z :q _:m }} }} }}"
+            );
+            assert_eq!(told(every, &text).0, right, "{text}");
+        }
+    }
 }
 
 /// Spec (docs/design/ql-rewriting.md §3): two searches whose nodes the rewriting makes one are joined on it, not hit

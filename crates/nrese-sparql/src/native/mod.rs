@@ -412,7 +412,8 @@ pub(crate) fn explain(
     ctx.trace = Some(RefCell::default());
     let solutions = ctx.eval_root(&pattern, options.pin.as_ref())?;
     ctx.check()?;
-    let steps = ctx.trace.take().unwrap_or_default().into_inner();
+    let mut steps = ctx.trace.take().unwrap_or_default().into_inner();
+    (steps.iter_mut()).for_each(|step| search::unmark(&mut step.detail));
     // CONSTRUCT and DESCRIBE count triples, without retaining a constructed graph.
     let rows = match form {
         Form::Select | Form::Ask => solutions.table.len(),
@@ -464,6 +465,7 @@ pub(crate) fn plan(
                 estimated_rows: None,
             }),
     );
+    (steps.iter_mut()).for_each(|step| search::unmark(&mut step.detail));
     Ok((rewrites, steps, ql))
 }
 
@@ -7897,7 +7899,7 @@ fn describe(pattern: &GraphPattern) -> (&'static str, String) {
                 .map(ToString::to_string)
                 .unwrap_or_default(),
         ),
-        GraphPattern::Filter { expr, .. } => ("filter", search::shown(expr)),
+        GraphPattern::Filter { expr, .. } => ("filter", expr.to_string()),
         GraphPattern::Union { .. } => ("union", String::new()),
         GraphPattern::Extend { bindings, .. } => (
             "bind",
