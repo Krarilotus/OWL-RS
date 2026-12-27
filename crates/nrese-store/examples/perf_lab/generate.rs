@@ -1024,6 +1024,25 @@ fn kinds(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     Ok(e)
 }
 
+/// `foreign` statements that no question names, as the rest of a user's store: of so many things a
+/// type, a title, a link and a number, each property a fifth of them, and the last fifth in properties
+/// with a hundred each.
+fn foreign(p: &Params, nt: &mut Nt) -> std::io::Result<()> {
+    for i in 0..p.get("foreign", 0) / 5 {
+        let thing = ex(format!("foreign{i}"));
+        nt.t(&thing, &rdf("type"), &ex(format!("Foreign{}", i % 50)))?;
+        nt.t(&thing, &ex("foreignTitle"), &format!("\"title {i}\""))?;
+        nt.t(&thing, &ex("foreignLink"), &ex(format!("foreign{}", i / 2)))?;
+        nt.t(&thing, &ex("foreignNumber"), &typed(i, "integer"))?;
+        let (small, other) = (
+            ex(format!("foreign-{}", i / 100)),
+            ex(format!("other{}", i % 7)),
+        );
+        nt.t(&thing, &small, &other)?;
+    }
+    Ok(())
+}
+
 /// The axiom that generates `p`: every `C` has one, whether it is stated or not.
 fn some_p(nt: &mut Nt) -> std::io::Result<()> {
     nt.t("_:r", &rdf("type"), &owl("Restriction"))?;
@@ -1113,6 +1132,7 @@ fn tiny(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
 /// all those values, and as many of `k`, with the same subjects or, with `apart=1`, other ones but
 /// for three. An axiom generates `p`, as QL rewrites it. The answers: the outer rows that have a
 /// match in `p`, and those that have none in `p` and `k` together; without a value any match is one.
+/// `foreign` adds so many other statements ([`foreign`]).
 fn outer(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     let (rows, values) = (p.get("rows", 20), p.get("values", 100).max(1));
     let (matches, apart) = (p.get("matches", 20), p.get("apart", 0) == 1);
@@ -1154,6 +1174,7 @@ fn outer(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     let mut e = Expect::new();
     e.insert("in_p".into(), json!(matched(&in_p)));
     e.insert("not_in_both".into(), json!(rows - matched(&in_both)));
+    foreign(p, nt)?;
     Ok(e)
 }
 
@@ -2561,6 +2582,35 @@ mod page_text_and_document_tests {
         assert!(
             more.iter()
                 .all(|line| line.iter().all(|term| !asked.contains(term)))
+        );
+    }
+
+    /// Spec: with `foreign=N` a small question's data stand in a store as a user has it: N statements more, four
+    /// properties with a fifth of them each and many with a hundred. They change no answer: beside the types of
+    /// other classes they have no term that the small data has.
+    #[test]
+    fn foreign_statements_make_the_store_large_and_change_no_answer() {
+        let small = [("rows", 20), ("values", 20)];
+        let (plain, few) = answered(super::outer, &small);
+        let (expect, lines) =
+            answered(super::outer, &[&small[..], &[("foreign", 20_000)]].concat());
+        assert_eq!(plain, expect);
+        assert_eq!(few, lines[..few.len()]);
+        let more = &lines[few.len()..];
+        assert_eq!(more.len(), 20_000);
+        let own: std::collections::BTreeSet<&String> = few.iter().flatten().collect();
+        let mut each = std::collections::BTreeMap::<&String, usize>::new();
+        for [s, p, o] in more {
+            *each.entry(p).or_default() += 1;
+            assert!(!own.contains(s) && !own.contains(o), "{s} {p} {o}");
+            assert!(*p == super::rdf("type") || !own.contains(p), "{p}");
+        }
+        let mut sizes: Vec<usize> = each.into_values().collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(sizes[..4], [4_000; 4]);
+        assert!(
+            sizes.len() == 44 && sizes[4..].iter().all(|&n| n == 100),
+            "{sizes:?}"
         );
     }
 
