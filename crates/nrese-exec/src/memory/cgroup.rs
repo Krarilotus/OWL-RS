@@ -283,9 +283,6 @@ impl<F: Fs> Walk<'_, F> {
         trails.iter().find_map(|trail| {
             let view = &self.views[trail.view];
             let below = up.strip_prefix(view.root.as_slice())?;
-            if below.iter().any(|name| name == "..") {
-                return None;
-            }
             let dir = trail.dirs.get(below.len())?;
             Some(Place {
                 dir: Rc::clone(dir),
