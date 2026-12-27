@@ -250,8 +250,7 @@ impl<'p> Engine<'p> {
         // No rule is left to apply, as far as the changes tell. A model needs more: every
         // node has the neighbours its at-least restrictions ask for (JAIR 2009, Table 5). So
         // the ≥-rule looks at each once more, and the search goes on if it adds one.
-        self.blocking.expand_from = 0;
-        self.expand_at_least()
+        self.look_at_every_node()
     }
 
     /// The first open disjunction: asserted if one disjunct is left, else a branch point.
