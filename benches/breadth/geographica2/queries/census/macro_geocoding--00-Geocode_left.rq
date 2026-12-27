@@ -1,21 +1,39 @@
+PREFIX clc: <http://geo.linkedopendata.gr/corine/ontology#> 
+PREFIX noa: <http://teleios.di.uoa.gr/ontologies/noaOntology.owl#> 
+PREFIX gadm: <http://www.gadm.org/ontology#> 
+PREFIX lgdo: <http://linkedgeodata.org/ontology/> 
+PREFIX geonames: <http://www.geonames.org/ontology#> 
+PREFIX gag: <http://geo.linkedopendata.gr/gag/ontology/> 
+PREFIX lgdp: <http://linkedgeodata.org/property/> 
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> 
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> 
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> 
+PREFIX strdf: <http://strdf.di.uoa.gr/ontology#> 
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/> 
+PREFIX geo: <http://www.opengis.net/ont/geosparql#> 
+PREFIX geo-sf: <http://www.opengis.net/ont/sf#> 
+PREFIX ext: <http://rdf.useekm.com/ext#> 
+PREFIX dbpedia: <http://dbpedia.org/property/> 
+PREFIX ns: <http://geographica.di.uoa.gr/dataset/> 
+PREFIX owl: <http://www.w3.org/2002/07/owl#> 
 PREFIX census: <http://geographica.di.uoa.gr/cencus/ontology#> 
 
+
 SELECT ?lfromhn ?ltohn ?wkt 
-((430-?lfromhn)*((?x1-?x0)/(?ltohn-?lfromhn))+?x1 AS ?x) 
-((430-?lfromhn)*((?y1-?y0)/(?ltohn-?lfromhn))+?y1 AS ?y) 
+((8-?lfromhn)*((?x1-?x0)/(?ltohn-?lfromhn))+?x1 AS ?x) 
+((8-?lfromhn)*((?y1-?y0)/(?ltohn-?lfromhn))+?y1 AS ?y) 
 WHERE { 
 	?f census:lfromhn ?lfromhn. 
 	?f census:ltohn ?ltohn. 
-	?f census:parityl "O". 
-	?f census:fullname "Hickory Bush Rd". 
-	?f census:zipl "12401"^^xsd:integer. 
+	?f census:parityl "E". 
+	?f census:fullname "James St". 
+	?f census:zipl "13607"^^xsd:integer. 
 	?f census:hasGeometry ?geo. 
 	?f census:minx ?x0. 
 	?f census:miny ?y0. 
 	?f census:maxx ?x1. 
 	?f census:maxy ?y1. 
 	?geo census:asWKT ?wkt. 
-	FILTER( (?lfromhn <= "430"^^xsd:integer && "430"^^xsd:integer <= ?ltohn) 
-		 || (?ltohn <= "430"^^xsd:integer && "430"^^xsd:integer <= ?lfromhn) ). 
-}
+	FILTER( (?lfromhn <= "8"^^xsd:integer && "8"^^xsd:integer <= ?ltohn) 
+		 || (?ltohn <= "8"^^xsd:integer && "8"^^xsd:integer <= ?lfromhn) ). 
+} 

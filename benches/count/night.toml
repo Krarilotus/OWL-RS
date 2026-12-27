@@ -13,6 +13,8 @@
 # and `data` (a perf_lab generator; below, people=5000), `rows` of the answer and `value` of a one-row answer,
 # `route` (the operators the plan must have), `args` for the perf lab, `beside` (the ending of the file to
 # take beside the data's own), `bound` (else 0.005: more than that is worse; below 0, a gain that has to stay).
+# A row with `rules`, a file of benches/fast/rules, loads its data under them, and `inferred` is how many facts they derive from it (derive's 1,538: the generator's own count):
+# a head that derives none has no count, where it would else read as fewer.
 # `compare` says what of a query's answer both sides must share:
 #   answers   all of it, in its order: its ORDER BY leaves no tie
 #   bag       all of it, in any order
@@ -95,6 +97,7 @@ read-ttl = { case = "parse-turtle-flat", crates = "read", read = "--parse-turtle
 read-brf = { case = "read-brf", crates = "read", read = "--read", data = "documents literals=20000 nodes=5000", beside = ".brf", calls = 5, rows = 20000 }
 read-rdfxml = { case = "read-rdfxml", crates = "read", read = "--read", data = "documents literals=20000 nodes=5000", beside = ".rdf", calls = 5, rows = 50000 }
 load-brf = { case = "load-brf", crates = "load", load = true, data = "documents literals=75000 nodes=0", twice = "documents literals=150000 nodes=0", beside = ".brf", calls = 1, rows = 75000 }
+derive = { case = "custom-two-classes", crates = "reason", load = true, data = "takers people=2000 courses=400", twice = "takers people=4000 courses=800", args = ["--reason", "custom"], rules = "students", inferred = 1538, calls = 1, rows = 8500 }
 limit-join-deep = { case = "limit-join-deep", crates = "query", query = "limit-join-deep/page", data = "pages rows=100000 partners=3 inferred=2000", calls = 80, compare = "rows", rows = 10, route = ["index join"] }
 inferred-whole = { case = "inferred-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", args = ["--reason", "rdfs"], calls = 30, compare = "bag", rows = 1, value = "102000", route = ["scan"] }
 stated-whole = { case = "stated-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", calls = 30, compare = "bag", rows = 1, value = "100000", route = ["scan"] }

@@ -168,12 +168,12 @@ def geographica2(root: Path, tier: str, settings: dict) -> Plan:
     """Geographica 2: GeoSPARQL on the real-world sets in their named graphs (the micro and
     most macro queries), New York's streets (geocoding), the generated set and a 10 M
     slice of the scalability set (benches/breadth/geographica2)."""
-    files = {"real": "real.nq", "census": "census.nt", "synthetic": "synthetic.nt",
+    files = {"real": "real-nocrs.nq", "census": "census.nt", "synthetic": "synthetic.nt",
              "scalability": "scalability-10m.nt"}
     plan = Plan("geographica2", tier, inputs=[f"/data/geographica2/{files.get(tier, tier)}"],
                 queries=root / "benches/breadth/geographica2/queries" / tier, services=["geosparql"],
                 prepare=["bash", "benches/breadth/geographica2/prepare.sh"],
-                note="answer counts cross-checked between systems; queries as published (Strabon's dialect included)")
+                note="answer counts cross-checked between systems; data and queries in GeoSPARQL's own form (benches/breadth/README.md)")
     if tier not in files:
         plan.unavailable = f"no tier {tier}: {', '.join(files)}"
     return plan
