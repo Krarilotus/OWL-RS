@@ -56,7 +56,8 @@ from suitekit.summary import summarise
 from suitekit.versus import NO_COMPARABLE_TIME, answer_verdicts, reasons_when_asked
 
 TOOLBOX = fast.ROOT / ".cache/bench-toolbox"  # tools installed on this machine: their images stay
-DL_TIMEOUT_S = 120  # per task of a DL comparison, on both sides; a case's own limit where that is longer
+DL_TIMEOUT_S = 120  # per task of a DL comparison, on both sides, until the answer; a case's own limit where that is longer
+BESIDE_S = 300  # and what our own work beside it may take, a reference's (Runner.java, BESIDE_SECONDS) or our tool's writing
 # The reference image starts its JVM with -Xmx8g: its container gets that and room around it,
 # whatever the case's own cap (below it the kernel kills the JVM before it reports).
 DL_MEMORY_GB = 10
@@ -440,7 +441,8 @@ def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dic
 DL_SPAN = ("from reading the file to the reasoner's answer; NRESE's at its endpoint is the load, which decides a consistency, and for "
            "a classification the request after it, its answer in JSON included. Outside every time: a server's and a JVM's start, our "
            "conversion of the file for Konclude and our reading and writing of a reference's result. Inside Konclude's alone: "
-           "the start of its process (`start_ms`: its whole time on an ontology of one axiom) and the writing of its hierarchy")
+           "the start of its process (`start_ms`: its whole time on an ontology of one axiom) and the writing of its hierarchy. "
+           "The limit holds for the same span")
 START = "process-start"  # the id of that ontology's task
 RULES_SPAN = "the rules alone, as each engine reports them: loading and process start left out"
 
@@ -516,9 +518,11 @@ def stated(case: dict, nrese: dict, others: dict[str, dict]) -> str:
 
 
 def nrese_reading(case: dict, run: int) -> dict:
-    """NRESE's own reading of the case, one fresh process of the fast suite's (perf lab or DL tool)."""
+    """NRESE's own reading of the case, one fresh process of the fast suite's (perf lab or DL tool). A classifier writes its
+    result after its answer: it has room for that, and its answer is held against the case's limit."""
+    limit = case.get("timeout_s") if case.get("tool") in ("classify-el", "classify-horn") else None
     try:
-        record = fast.run_case(once(case), "compete", run)
+        record = fast.run_case(once({**case, "timeout_s": limit + BESIDE_S} if limit else case), "compete", run)
     except fast.OldAnswers as error:  # this case's alone: the comparison goes on
         return {"status": "failed", "answer": None, "ms": None, "detail": str(error)}
     result = record.get("result", {})
@@ -530,6 +534,8 @@ def nrese_reading(case: dict, run: int) -> dict:
     apart, sign = {"endpoint-classify": ("load_ms", 1), "classify-horn": ("read", 1), "classify-el": ("write", -1)}.get(case.get("tool"), ("", 0))
     if sign and ms is not None:
         ms += sign * result[apart]
+    if limit and right and ms is not None and ms > limit * 1000:
+        return {"status": "timeout", "answer": None, "ms": None, "detail": f"answered after {ms / 1000:.1f} s, past its {limit} s"}
     return {"status": record["status"], "answer": str(answer) if answer is not None and (right or record["status"] == "wrong") else None,
             "ms": ms if right else None, "detail": "; ".join(record.get("notes", []))}
 
@@ -559,14 +565,14 @@ def dl_reading(case: dict, system: str, task: str, work: str, run: int) -> dict:
     manifest.write_text(f"{case['name']}\t{system}\t{task}\t{file}\n", encoding="utf-8", newline="\n")
     done = comparator(f"compete {case['name']} {system}",
                       ["-v", f"{fast.data_volume()}:/work", fast.pinned(fast.dl_image()), "batch", f"/out/{manifest.name}",
-                       f"/out/{results.name}", f"/work/{work}-tax", str(case["timeout_s"])], 2 * case["timeout_s"] + 300, DL_MEMORY_GB, work)
+                       f"/out/{results.name}", f"/work/{work}-tax", str(case["timeout_s"])], case["timeout_s"] + BESIDE_S + 300, DL_MEMORY_GB, work)
     # Its one row: id, reasoner, task, status, ms, detail, what lies beside its clock (Runner.java); none when it was
     # stopped before it answered.
     row = results.read_text(encoding="utf-8").rstrip("\n").split("\t") if results.exists() else []
     if len(row) >= 5:
         status, ms, detail = row[3], float(row[4]), row[5] if len(row) > 5 else ""
     elif done is None:
-        status, ms, detail = "timeout", None, ""
+        status, ms, detail = "failed", None, "the runner wrote no row past both its limits"
     elif done.returncode == 137:
         status, ms, detail = "memory-limit", None, f"killed at {DL_MEMORY_GB} GB"
     else:

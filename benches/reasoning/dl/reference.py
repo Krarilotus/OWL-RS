@@ -5,10 +5,10 @@
 
 CASES/manifest.tsv is run in one JVM per batch (start-up paid once), results appended to
 CASES/results.tsv, taxonomies under CASES/tax. Resumable: tasks with a result are
-skipped. A reasoner that stops answering (HermiT ignores interrupts in some loops) is
-caught by a watchdog: no new result for twice the timeout (a process's own, and our work
-beside it: Runner.java) plus a grace period stops the
-container, the stalled task is recorded as `timeout`, and the batch resumes after it.
+skipped. The runner keeps the limits itself and leaves a reasoner that ignores interrupts
+to a fresh JVM. Behind it stands a watchdog: no new row for the timeout, the limit on our own
+work beside the reasoner (BESIDE_S) and a grace period stops the container, the task is
+recorded as `error`, since nobody knows whose time it was, and the batch resumes after it.
 The container is always removed.
 """
 
@@ -24,6 +24,7 @@ from suitekit import hosts, ns  # noqa: E402
 ROOT = pathlib.Path(__file__).resolve().parents[3]  # the checkout: the containers' namespace
 
 GRACE = 30
+BESIDE_S = 300  # what the runner may take for its own work on a task (Runner.java, BESIDE_SECONDS)
 MEMORY, CPUS = "12g", "8"
 
 
@@ -86,7 +87,7 @@ def run(cases, timeout, cpus, memory, name=None):
                                    capture_output=True, text=True).stdout.strip()
             if state != "true":
                 break
-            if time.monotonic() - last > 2 * timeout + GRACE:
+            if time.monotonic() - last > timeout + BESIDE_S + GRACE:
                 stalled = True
                 subprocess.run(["docker", "stop", "-t", "2", name], capture_output=True)
                 break
@@ -99,9 +100,8 @@ def run(cases, timeout, cpus, memory, name=None):
             # Exit 3: the runner asks for a fresh JVM after a timeout; nothing is lost.
             if len(finished) < len(rest) and (stalled or code != "3"):
                 f_ = rest[len(finished)].split("\t")
-                status = "timeout" if stalled else "error"
-                detail = "stalled past the timeout" if stalled else "the JVM exited"
-                f.write("\t".join([f_[0], f_[1], f_[2], status, str(timeout * 1000), detail]) + "\n")
+                detail = "the runner wrote no row past both its limits" if stalled else "the JVM exited"
+                f.write("\t".join([f_[0], f_[1], f_[2], "error", str(timeout * 1000), detail]) + "\n")
         print(f"{len(done) + len(finished) + (len(finished) < len(rest))} of {len(manifest)}",
               file=sys.stderr)
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)

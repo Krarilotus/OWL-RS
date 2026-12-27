@@ -91,14 +91,12 @@ public final class Runner {
                 String premise = f[3], conclusion = f.length > 4 ? f[4] : null;
                 AtomicReference<OWLReasoner> running = new AtomicReference<>();
                 Clock clock = new Clock();
-                // A process keeps its limit itself; what lies beside its clock, our work, has the limit once more.
                 boolean process = reasoner.equals("konclude") || reasoner.equals("elk-0.4.3");
-                String[] result;
                 Future<String[]> future = pool.submit(
                     () -> run(id, reasoner, task, premise, conclusion, dir, timeout, running, clock));
-                try {
-                    result = future.get(process ? 2 * timeout : timeout, TimeUnit.SECONDS);
-                } catch (TimeoutException e) {
+                End end = ended(future, clock, process, timeout * 1000, BESIDE_SECONDS * 1000);
+                String[] result = end.result();
+                if (end.abandoned()) {
                     OWLReasoner r = running.get();
                     if (r != null) {
                         try {
@@ -108,25 +106,66 @@ public final class Runner {
                         }
                     }
                     future.cancel(true);
-                    // A process that ran out of time said so itself: here it is our conversion or our reading.
-                    result = process ? new String[] {"error", "our work beside the reasoner took longer than its limit"}
-                        : new String[] {"timeout", ""};
-                } catch (java.util.concurrent.ExecutionException e) {
-                    result = failure(e.getCause());
                 }
                 w.write(String.join("\t", id, reasoner, task, result[0], Long.toString(clock.millis()),
                     clean(result[1]), clock.beside()));
                 w.newLine();
                 w.flush();
-                if (result[0].equals("timeout")) {
-                    // A reasoner that missed its timeout may still be running: a fresh JVM
-                    // for the rest (the driver resumes; exit 3 asks for that).
+                if (end.abandoned() || result[0].equals("timeout")) {
+                    // The task may still be running: a fresh JVM for the rest (the driver
+                    // resumes; exit 3 asks for that).
                     System.exit(3);
                 }
             }
         }
         pool.shutdownNow();
         System.exit(0);
+    }
+
+    /**
+     * The limit on this runner's own work on a task, beside the reasoner: converting its file, reading
+     * its answer. Room enough for any file here; whoever waits for a row waits this much longer
+     * (reference.py, benches/fast/compete.py: BESIDE_S).
+     */
+    static final long BESIDE_SECONDS = 300;
+
+    /** How a task ended: its row's status and detail, and whether its thread was left at work. */
+    record End(String[] result, boolean abandoned) {}
+
+    /**
+     * Waits for a task under two limits, each on its own work. The reasoner's holds until its answer is
+     * there: none within it is a timeout. What this runner does beside the reasoner has {@code beside}:
+     * past that, or failing, it is an error of ours that says so, never a timeout of the reasoner.
+     * A {@code process} is stopped at its limit by whoever started it.
+     */
+    static End ended(Future<String[]> future, Clock clock, boolean process, long limit, long beside)
+            throws InterruptedException {
+        String[] result = null;
+        while (result == null) {
+            try {
+                result = future.get(50, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                if (clock.besideMillis() > beside) {
+                    return new End(ours(clock, "ended at its limit"), true);
+                }
+                if (!process && clock.running() && clock.reasonerMillis() > limit) {
+                    return new End(new String[] {"timeout", ""}, true);
+                }
+            } catch (java.util.concurrent.ExecutionException e) {
+                result = failure(e.getCause());
+                if (clock.answered()) {
+                    result = ours(clock, "failed: " + result[1]);
+                }
+            }
+        }
+        // An answer that came after the limit, before this loop looked.
+        return new End(clock.answered() && clock.reasonerMillis() > limit ? new String[] {"timeout", ""} : result, false);
+    }
+
+    private static String[] ours(Clock clock, String how) {
+        return new String[] {"error", clock.answered()
+            ? String.format(java.util.Locale.ROOT, "answered in %.1f s, our reading of the answer %s", clock.reasonerMillis() / 1000.0, how)
+            : "our conversion of the file " + how};
     }
 
     /**
@@ -140,6 +179,7 @@ public final class Runner {
         private long since = made;
         private long total;
         private boolean runs = true;
+        private boolean answered;
         private final StringBuilder beside = new StringBuilder();
 
         synchronized void stop() {
@@ -147,6 +187,30 @@ public final class Runner {
                 total += System.nanoTime() - since;
                 runs = false;
             }
+        }
+
+        /** The reasoner's answer is there: from here on it is this runner's work. */
+        synchronized void answer() {
+            stop();
+            answered = true;
+        }
+
+        synchronized boolean answered() {
+            return answered;
+        }
+
+        synchronized boolean running() {
+            return runs;
+        }
+
+        /** The reasoner's time so far, all its processes together. */
+        synchronized long reasonerMillis() {
+            return (total + (runs ? System.nanoTime() - since : 0)) / 1_000_000;
+        }
+
+        /** What this runner took beside it so far. */
+        synchronized long besideMillis() {
+            return sinceMade() - reasonerMillis();
         }
 
         /** Forgets what ran so far: the process it is for hasn't started. */
@@ -158,6 +222,7 @@ public final class Runner {
         synchronized void go() {
             since = System.nanoTime();
             runs = true;
+            answered = false;
         }
 
         synchronized long millis() {
@@ -273,8 +338,11 @@ public final class Runner {
         running.set(r);
         try {
             switch (task) {
-                case "consistency":
-                    return new String[] {r.isConsistent() ? "consistent" : "inconsistent", ""};
+                case "consistency": {
+                    boolean consistent = r.isConsistent();
+                    clock.answer();
+                    return new String[] {consistent ? "consistent" : "inconsistent", ""};
+                }
                 case "entailment": {
                     OWLOntology c;
                     try {
@@ -284,6 +352,7 @@ public final class Runner {
                             "conclusion: " + e.getClass().getName() + ": " + e.getMessage()};
                     }
                     if (!r.isConsistent()) {
+                        clock.answer();
                         return new String[] {"entailed", "the premise is inconsistent"};
                     }
                     Set<OWLAxiom> axioms = new java.util.HashSet<>(c.getLogicalAxioms());
@@ -295,22 +364,26 @@ public final class Runner {
                             return new String[] {"unsupported", "entailment of " + a.getAxiomType()};
                         }
                     }
-                    return new String[] {r.isEntailed(axioms) ? "entailed" : "not-entailed", ""};
+                    boolean entailed = r.isEntailed(axioms);
+                    clock.answer();
+                    return new String[] {entailed ? "entailed" : "not-entailed", ""};
                 }
                 case "classify": {
                     if (!r.isConsistent()) {
+                        clock.answer();
                         return new String[] {"inconsistent", ""};
                     }
                     r.precomputeInferences(InferenceType.CLASS_HIERARCHY);
-                    clock.stop();
+                    clock.answer();
                     return written(dir, id, name, taxonomy(o, r));
                 }
                 case "realise": {
                     if (!r.isConsistent()) {
+                        clock.answer();
                         return new String[] {"inconsistent", ""};
                     }
                     r.precomputeInferences(InferenceType.CLASS_HIERARCHY, InferenceType.CLASS_ASSERTIONS);
-                    clock.stop();
+                    clock.answer();
                     return realised(dir, id, name, realisation(o, r));
                 }
                 default:

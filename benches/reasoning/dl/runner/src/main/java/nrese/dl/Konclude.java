@@ -90,12 +90,14 @@ final class Konclude {
             : List.of(BINARY, command, "-w", workers, "-i", input.toString(), "-o", output.toString());
         clock.go();
         Process p = new ProcessBuilder(line).redirectErrorStream(true).redirectOutput(logFile.toFile()).start();
-        boolean ended = p.waitFor(timeout, TimeUnit.SECONDS);
+        // The limit is the task's: a realisation's second process has what the first one left.
+        boolean ended = p.waitFor(timeout * 1000 - clock.reasonerMillis(), TimeUnit.MILLISECONDS);
         clock.stop();
         if (!ended) {
             p.destroyForcibly().waitFor();
             return new Outcome(new String[] {"timeout", ""}, null);
         }
+        clock.answer();
         String log = Files.readString(logFile, StandardCharsets.UTF_8);
         // Konclude reports an ontology it couldn't read (even a missing file) as
         // consistent, with an {error} line: such a run is no answer.

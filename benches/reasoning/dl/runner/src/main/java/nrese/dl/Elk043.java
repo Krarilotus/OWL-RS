@@ -55,12 +55,13 @@ final class Elk043 {
             }
             clock.go();
             Process p = new ProcessBuilder(line).redirectErrorStream(true).redirectOutput(logFile.toFile()).start();
-            boolean ended = p.waitFor(timeout, TimeUnit.SECONDS);
+            boolean ended = p.waitFor(timeout * 1000 - clock.reasonerMillis(), TimeUnit.MILLISECONDS);
             clock.stop();
             if (!ended) {
                 p.destroyForcibly().waitFor();
                 return new String[] {"timeout", ""};
             }
+            clock.answer();
             String log = Files.readString(logFile, StandardCharsets.UTF_8);
             if (p.exitValue() != 0 || !Files.exists(output)) {
                 String t = log.strip();
