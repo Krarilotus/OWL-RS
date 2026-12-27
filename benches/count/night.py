@@ -121,10 +121,16 @@ def command(name: str, row: dict, side: str, calls: int, files: dict, work: Path
             texts, runs = [texts[0].replace(row["subject"], f"{stem}{n}") for n in range(calls)], ["--warmup", "0"]
         for n, text in enumerate(texts):
             (folder / f"{n:05}.rq").write_text(text, encoding="utf-8")
-        args += ["--queries", folder.name, "--runs", "1", *runs, *(["--cache-bytes", "default"] if "cache" in row else [])]
+        args += ["--queries", folder.name, "--runs", "1", *runs, *(["--cache-bytes", "default"] if "cache" in row else []),
+                 *(["--empty-cache"] if emptied(row) else [])]
         if "after" in row:
             args += ["--then-commits", f"../after-load/{row['after']}.ru", "--after-only"]
     return args
+
+
+def emptied(row: dict) -> bool:
+    """Whether the cache is emptied before each call of ROW: none may hit, and no subject makes each another query."""
+    return row.get("cache") == "no hits" and "subject" not in row
 
 
 def answer(said: dict) -> str:
@@ -138,6 +144,7 @@ def answer(said: dict) -> str:
             timed = [query["cache_hits"] for query in queries if "cache_hits" in query]
             kept, runs = (sum(timed), len(timed)) if timed else (said["cache"]["hits"], said.get("batch", 1))
             hits = "no hits, " if kept == 0 else "all hits, " if kept >= runs else "some hits, "
+        hits += "".join(f"{query['cache_entries']} kept, " for query in queries if "cache_entries" in query)
         return f"{hits}rows {sum(query['rows'] for query in queries)}"
     if commits:
         return f"commits {commits['commits']}" if said.get("closure_after_commits", {}).get("equal", True) else ""
@@ -151,7 +158,10 @@ def unexpected(row: dict, said: str) -> str | None:
     """What the row expects in place of the answer SAID, or nothing."""
     rows = row.get("rows", row["calls"] if "commits" in row else None)
     first = f"inferred {row['inferred']}, " if "inferred" in row else f"{row['cache']}, " if "cache" in row else ""
-    return None if (rows is None or said.split()[-1] == str(rows)) and said.startswith(first) else f"answered {said}, not {first}{rows}"
+    # An answer that is no longer kept takes fewer instructions, and is no gain.
+    kept = not emptied(row) or re.match(r"no hits, [1-9]\d* kept, ", said)
+    first += "some kept, " if emptied(row) and not kept else ""
+    return None if (rows is None or said.split()[-1] == str(rows)) and said.startswith(first) and kept else f"answered {said}, not {first}{rows}"
 
 
 def run(argv: list, log: Path, env: dict, place: Path) -> int:

@@ -21,7 +21,8 @@
 #   rows      the number of rows: a LIMIT without an order, or a tie at its end, has more than one right answer
 # A query of some ten thousand instructions runs with the result cache at its default size, as on a server, and
 # `cache` says what every run has to be: "all hits", the same query again and again, or "no hits", each call about
-# another subject, put in the place of `subject`. A larger one runs without the cache: repeated, it would count
+# another subject, put in the place of `subject`, or, without one, the cache emptied before each call: so run the rows that count
+# what keeping an answer costs, whatever their size. Any other larger one runs without the cache: repeated, it would count
 # hits. limit-pattern and ask-pattern have no subject to change, so only the first kind. The hits stand for the
 # `route`: with the cache on, EXPLAIN shows what was kept and not the query's plan.
 
@@ -103,6 +104,18 @@ inferred-whole = { case = "inferred-whole", crates = "query", query = "inferred-
 stated-whole = { case = "stated-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", calls = 30, compare = "bag", rows = 1, value = "100000", route = ["scan"] }
 lookup-limit-again = { bound = 0.015, code = true, case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
 lookup-ask-again = { code = true, case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
+# What keeping its answer costs a query that nobody has asked: 2,000 rows with a computed value in each, and the same
+# rows without one. point-each is such a query with a small answer. A row whose answer isn't in the cache after its last
+# call has no count, and one whose sides keep a different number of parts isn't comparable. Each less its form without the
+# cache, computed and plain, is what the cache costs such a query: the keeping, the emptying before each call, and the longer
+# way of a query of one pattern, which goes without its join planning where there is no cache.
+# plain-times watches the writer's other way: a value that lies in its id, as integers and points in time do, isn't looked up
+# in the dictionary but decoded.
+computed = { case = "kept-answers", crates = "query", query = "kept-answers/computed", calls = 50, compare = "bag", rows = 2000, route = ["scan"] }
+kept-computed = { case = "kept-answers", crates = "query", query = "kept-answers/computed", calls = 50, compare = "bag", cache = "no hits", rows = 2000 }
+plain = { case = "kept-answers", crates = "query", query = "kept-answers/plain", calls = 100, compare = "bag", rows = 2000, route = ["scan"] }
+plain-times = { case = "kept-answers", crates = "query", query = "kept-answers/times", calls = 10, compare = "bag", rows = 10000, route = ["scan"] }
+kept-plain = { case = "kept-answers", crates = "query", query = "kept-answers/plain", calls = 100, compare = "bag", cache = "no hits", rows = 2000 }
 filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000 bare=50", calls = 12, compare = "bag", rows = 1, value = "4950", route = ["key count"] }
 ten-patterns = { case = "ten-patterns", crates = "query", query = "ten-patterns/ten", data = "pages rows=100000 partners=1", calls = 30000, compare = "bag", cache = "all hits", rows = 1 }
 filter-ids = { case = "filter-ids", crates = "query", query = "filter-ids/or", data = "kinds rows=100000 keep=100", calls = 20, compare = "bag", rows = 1, value = "1000", route = ["filter"] }

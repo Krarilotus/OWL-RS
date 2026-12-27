@@ -91,6 +91,12 @@ class Job(unittest.TestCase):
             for option in ("--commits", "--queries"):
                 self.assertTrue(all((work / side / before[before.index(option) + 1]).exists() for side in night.SIDES), option)
 
+    def test_the_cache_is_emptied_only_where_the_same_query_may_not_hit(self):
+        for cache, emptied in (({}, False), ({"cache": "all hits"}, False), ({"cache": "no hits"}, True), ({"cache": "no hits", "subject": "u4711"}, False)):
+            with self.subTest(cache), tempfile.TemporaryDirectory() as scratch:
+                args = night.command("row", {"query": "lookups/person", "data": "d", **cache}, "after", 2, {"d": Path(scratch) / "d"}, Path(scratch))
+                self.assertEqual(("--cache-bytes" in args, "--empty-cache" in args), ("cache" in cache, emptied))
+
     def test_the_data_files_names_have_one_length_however_many_there_are(self):
         with mock.patch.object(night.subprocess, "run"):
             files = night.generate(night.listed(), Path("work"))
@@ -432,6 +438,22 @@ class Report(unittest.TestCase):
         for change, why in (({"rows": 8}, "not 8"), ({"cache": "all hits"}, "not all hits, 7")):
             self.rows["other"] = {**self.rows["star"], **change}
             self.assertIn(f"answered rows 7, {why}", self.report()["other"]["why"][0])
+
+    def test_an_answer_that_is_kept_no_longer_is_no_gain(self):
+        for kept in (3, 0):
+            said = {"queries": [{"rows": 7, "cache_entries": kept}], "cache": {"hits": 0}}
+            self.assertEqual(night.answer(said), f"no hits, {kept} kept, rows 7")
+        # The cache is emptied before each call of a row that may not hit and has no subject to change.
+        self.rows["other"] = {**self.rows["other"], "cache": "no hits"}
+        for before, after, says, why in (("3 kept, ", "3 kept, ", "no more", ""), ("3 kept, ", "0 kept, ", "no count", "after answered no hits, 0 kept, rows 7, not no hits, some kept, 7"),
+                                         ("3 kept, ", "", "no count", "after answered no hits, rows 7, not no hits, some kept, 7"), ("3 kept, ", "1 kept, ", "not comparable", "before no hits, 3 kept, rows 7, after no hits, 1 kept, rows 7")):
+            with self.subTest(after):
+                said = {"before": f"no hits, {before}rows 7", "after": f"no hits, {after}rows 7"}
+                self.asked["other"] = {side: {**self.asked["other"][side], "answer": said[side]} for side in night.SIDES}
+                self.said_by = {(side, "other", calls): said[side] for side in night.SIDES for calls in (100, 200)}
+                row = self.report()["other"]
+                self.assertEqual(row["says"], says, row)
+                self.assertIn(why, " ".join(row["why"]))
 
     def test_a_load_under_rules_counts_only_with_the_facts_they_derive(self):
         report = {"loaded": 7, "reason": {"inferred": 30}}
