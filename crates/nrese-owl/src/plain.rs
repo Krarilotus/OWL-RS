@@ -178,13 +178,18 @@ fn standing_property(name: Term, iri: &str, stated: &impl Stated) -> Option<Enti
     (is(kind) || !stated.named(name)? || used(name, kind, stated)?).then_some(kind)
 }
 
-/// Whether a plain statement that stands before and after the change uses `name` as `kind`.
+/// Whether a statement that stands before and after the change, and that the reader takes, uses
+/// `name` as `kind`. It takes a class's member and a property's value with a subject that is no
+/// reserved name and no ontology's node; a literal where it reads the property as data; and an
+/// IRI that is no reserved name where it reads it as an object property: an assertion with one it
+/// leaves out ([`crate::Diagnostic::Reserved`]), though the mapper counts it as a use. It reads
+/// past an annotation whatever its value.
 fn used(name: Term, kind: EntityKind, stated: &impl Stated) -> Option<bool> {
     let uses = |[s, _, o]: [Term; 3]| {
         let fits = match kind {
             EntityKind::DataProperty => stated.is_literal(o),
             EntityKind::AnnotationProperty => stated.is_literal(o) || stated.iri(o).is_some(),
-            _ => stated.iri(o).is_some(),
+            _ => stated.iri(o).is_some_and(|o| individual(&o)),
         };
         fits && stated.iri(s).is_some_and(|s| individual(&s)) && !stated.heads_ontology(s)
     };
