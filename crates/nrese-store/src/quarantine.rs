@@ -1041,30 +1041,85 @@ fn rdf_end_tag(context: &str) -> String {
     }
 }
 
-/// What [`move_to`] reads of a file at a time.
-const WALK: usize = 8 << 10;
+/// What is read at a time of a file whose bad statements come in its order.
+const WINDOW: usize = 64 << 10;
 
-/// Moves `at`, a position in `file`, to the byte `offset`, counting the lines and characters
-/// between. A file's errors come in its order, so all of a load's read it once.
-fn move_to(file: &mut File, at: &mut TextPosition, offset: u64) -> io::Result<()> {
-    if offset < at.offset {
-        *at = TextPosition::default();
+/// A file of a load, open to be read again for its bad statements. `None` from its methods: it is
+/// no longer the one the parser read.
+struct Reread {
+    file: File,
+    version: FileVersion,
+    /// The bytes read last by [`Self::window`], and where they start.
+    window: (u64, Vec<u8>),
+    /// The last position whose line was counted.
+    counted: TextPosition,
+}
+
+impl Reread {
+    fn open(path: &Path, version: FileVersion) -> Option<Self> {
+        Some(Self {
+            file: version.open(path)?,
+            version,
+            window: (0, Vec::new()),
+            counted: TextPosition::default(),
+        })
     }
-    file.seek(SeekFrom::Start(at.offset))?;
-    let mut text = file.take(offset - at.offset);
-    let mut bytes = Vec::with_capacity(WALK);
-    while text.by_ref().take(WALK as u64).read_to_end(&mut bytes)? > 0 {
-        if let Some(last) = memchr::memrchr(b'\n', &bytes) {
-            at.line += memchr::memchr_iter(b'\n', &bytes).count() as u64;
-            at.column = 0;
-            bytes.drain(..=last);
+
+    /// The bytes from `from` on, at most `length`: fewer at the file's end.
+    fn read(&mut self, from: u64, length: u64) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.file.seek(SeekFrom::Start(from)).ok()?;
+        let read = (&mut self.file).take(length).read_to_end(&mut bytes);
+        // Asked after the reading, so that a change during it counts.
+        (read.is_ok() && self.version.is(&self.file)).then_some(bytes)
+    }
+
+    /// The bytes held from `from` on, one at least but at the file's end.
+    fn window(&mut self, from: u64) -> Option<&[u8]> {
+        let (start, held) = &self.window;
+        if !(*start..start + held.len() as u64).contains(&from) {
+            self.window = (from, self.read(from, WINDOW as u64)?);
         }
-        // A character's first byte.
-        at.column += bytes.iter().filter(|&&byte| byte & 0xC0 != 0x80).count() as u64;
-        bytes.clear();
+        let (start, held) = &self.window;
+        Some(&held[(from - start) as usize..])
     }
-    at.offset = offset;
-    Ok(())
+
+    /// The `length` bytes at `from`, where `in_order` out of a window that serves the statements
+    /// after it too.
+    fn text(&mut self, from: u64, length: u64, in_order: bool) -> Option<Vec<u8>> {
+        if in_order && let Some(text) = self.window(from)?.get(..length as usize) {
+            return Some(text.to_vec());
+        }
+        let text = self.read(from, length)?;
+        (text.len() as u64 == length).then_some(text)
+    }
+
+    /// The position of the byte `offset`: the lines and characters since the last one are counted,
+    /// so that the bad statements of a file read it once.
+    fn place(&mut self, offset: u64) -> Option<TextPosition> {
+        let mut at = match self.counted {
+            at if at.offset <= offset => at,
+            _ => TextPosition::default(),
+        };
+        while at.offset < offset {
+            let held = self.window(at.offset)?;
+            let bytes = &held[..held.len().min((offset - at.offset) as usize)];
+            if bytes.is_empty() {
+                return None;
+            }
+            let line = memchr::memrchr(b'\n', bytes).map_or(0, |last| last + 1);
+            if line > 0 {
+                at.line += memchr::memchr_iter(b'\n', bytes).count() as u64;
+                at.column = 0;
+            }
+            // A character's first byte.
+            let characters = bytes[line..].iter().filter(|&&byte| byte & 0xC0 != 0x80);
+            at.column += characters.count() as u64;
+            at.offset += bytes.len() as u64;
+        }
+        self.counted = at;
+        Some(at)
+    }
 }
 
 /// Where a text of at most `longest` of `bytes` ends: there, or before the character that
@@ -1297,9 +1352,8 @@ struct Collecting {
     out: Option<BufWriter<File>>,
     /// The statements (in memory).
     held: Vec<QuarantinedStatement>,
-    /// The load's files, open for the text of their statements, and the last position whose
-    /// line was counted there.
-    sources: HashMap<usize, (File, TextPosition)>,
+    /// The load's files, open for the text and the line of their statements.
+    sources: HashMap<usize, Reread>,
     /// The bytes of the contexts kept.
     contexts: u64,
     /// The sum of what each skipped statement held ([`nrese_rdf_io::SkippedStatement::lost`]).
@@ -1353,25 +1407,21 @@ impl Collector<'_> {
         // Taken out, and put back only where the file is still the one read.
         let bytes = version.and_then(|version| {
             skipped?;
-            let (mut reader, mut counted) = match inner.sources.remove(&file) {
+            let open = inner.sources.remove(&file);
+            let mut reread = match open.filter(|open| open.version == version) {
                 Some(open) => open,
-                None => (version.open(&source.path)?, TextPosition::default()),
+                None => Reread::open(&source.path, version)?,
             };
-            if count_lines {
-                move_to(&mut reader, &mut counted, start.offset).ok()?;
-            }
+            // A parser that knows no lines reads its file in order, not in parts.
+            let place = match count_lines {
+                true => reread.place(start.offset)?,
+                false => start,
+            };
             // With what a character that starts before the cut can have after it.
             let read = length.min(longest.saturating_add(3));
-            let mut bytes = Vec::new();
-            reader.seek(SeekFrom::Start(start.offset)).ok()?;
-            (&mut reader).take(read).read_to_end(&mut bytes).ok()?;
-            if bytes.len() as u64 != read || !version.is(&reader) {
-                return None;
-            }
-            if count_lines {
-                start = counted;
-            }
-            inner.sources.insert(file, (reader, counted));
+            let bytes = reread.text(start.offset, read, count_lines)?;
+            start = place;
+            inner.sources.insert(file, reread);
             Some(bytes)
         });
         let placed = error.knows_lines() || count_lines && bytes.is_some();
@@ -2298,7 +2348,7 @@ mod tests {
 
     // Spec: docs/design/quarantine.md section 2: an RDF/XML or JSON-LD statement's line and
     // column are counted in the file. Wherever a buffer of it ends and the count starts, they are
-    // those of a plain count of its bytes; an offset past the file's end is taken as it is.
+    // those of a plain count of its bytes.
     #[test]
     fn a_place_is_the_same_wherever_a_buffer_ends() {
         let plain = |bytes: &[u8]| {
@@ -2313,20 +2363,20 @@ mod tests {
         let after = |length: usize, end: &[u8]| [&b"x".repeat(length)[..], end].concat();
         let texts = [
             // A line feed as a buffer's last byte, and as its first; one alone in a buffer.
-            after(WALK - 1, b"\nab\nc"),
-            after(WALK, b"\nab"),
-            after(WALK, &after(WALK, b"\n")),
+            after(WINDOW - 1, b"\nab\nc"),
+            after(WINDOW, b"\nab"),
+            after(WINDOW, &after(WINDOW, b"\n")),
             // A character across two buffers, after each of its bytes; after a line feed, too.
-            after(WALK - 1, "éa\nb".as_bytes()),
-            after(WALK - 1, "😀a".as_bytes()),
-            after(WALK - 2, "😀a".as_bytes()),
-            after(WALK - 3, "😀a".as_bytes()),
-            after(WALK - 2, "\né".as_bytes()),
+            after(WINDOW - 1, "éa\nb".as_bytes()),
+            after(WINDOW - 1, "😀a".as_bytes()),
+            after(WINDOW - 2, "😀a".as_bytes()),
+            after(WINDOW - 3, "😀a".as_bytes()),
+            after(WINDOW - 2, "\né".as_bytes()),
             // A line longer than two buffers, of characters of two bytes.
-            [&b"a\n"[..], "é".repeat(WALK + 3).as_bytes(), b"\nb"].concat(),
+            [&b"a\n"[..], "é".repeat(WINDOW + 3).as_bytes(), b"\nb"].concat(),
             // Bytes that aren't UTF-8.
-            after(WALK - 1, b"\xC3(\xFF\x80\n\x80\xE2\x82"),
-            b"\n".repeat(2 * WALK + 1),
+            after(WINDOW - 1, b"\xC3(\xFF\x80\n\x80\xE2\x82"),
+            b"\n".repeat(2 * WINDOW + 1),
             Vec::new(),
         ];
         let dir = tempfile::tempdir().unwrap();
@@ -2334,24 +2384,16 @@ mod tests {
         let mut wrong = Vec::new();
         for (n, text) in texts.iter().enumerate() {
             fs::write(&path, text).unwrap();
-            let mut file = File::open(&path).unwrap();
-            let edges = [
-                0,
-                1,
-                WALK - 1,
-                WALK,
-                WALK + 1,
-                2 * WALK,
-                text.len(),
-                text.len() + 9,
-            ];
+            let version = FileVersion::of(fs::metadata(&path)).unwrap();
+            let edges = [0, 1, WINDOW - 1, WINDOW, WINDOW + 1, 2 * WINDOW, text.len()];
+            let edges = edges.map(|edge| edge.min(text.len()));
             // From the start, then on from there, or back to an earlier byte.
             for first in edges {
                 for then in edges {
-                    let mut at = TextPosition::default();
+                    let mut file = Reread::open(&path, version).unwrap();
                     for offset in [first, then] {
-                        move_to(&mut file, &mut at, offset as u64).unwrap();
-                        let right = plain(&text[..offset.min(text.len())]);
+                        let at = file.place(offset as u64).unwrap();
+                        let right = plain(&text[..offset]);
                         if ((at.line, at.column), at.offset) != (right, offset as u64) {
                             wrong.push(format!(
                                 "text {n}, {first} then {then}: {at:?} for {right:?}"
@@ -2494,9 +2536,20 @@ mod tests {
     /// Spec: docs/design/quarantine.md sections 1 and 2: what a record has of a file is of the
     /// file the load read. Where that file is changed or gone before a bad statement is read
     /// again, its record is without its text, those before it keep theirs, the load goes on, and
-    /// counts what it lost all the same.
+    /// counts what it lost all the same. A file parsed in its order is read again a window at a
+    /// time: a statement held with the one before it keeps its text too.
     #[test]
     fn a_record_has_nothing_of_a_file_changed_during_the_load() {
+        let elements = |between: &str| {
+            format!(
+                r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:">
+<r:Description r:about="urn:a b" e:p="old" e:q="old"/>{between}
+<r:Description r:about="urn:s" e:p="kept"/>
+<r:Description r:about="urn:c d" e:p="old" e:q="old"/>
+</r:RDF>"#
+            )
+        };
+        let (near, far) = (elements(""), elements(&" ".repeat(WINDOW)));
         // Two bad statements around a good one; how many a bad one holds, and whether that is
         // told exactly.
         let documents = [
@@ -2510,15 +2563,8 @@ mod tests {
                 "<urn:a b> <urn:p> \"old\", \"old2\" .\n<urn:s> <urn:p> \"kept\" .\n<urn:c d> <urn:p> \"old\", \"old2\" .\n",
                 (2, true),
             ),
-            (
-                "a.rdf",
-                r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:">
-<r:Description r:about="urn:a b" e:p="old" e:q="old"/>
-<r:Description r:about="urn:s" e:p="kept"/>
-<r:Description r:about="urn:c d" e:p="old" e:q="old"/>
-</r:RDF>"#,
-                (2, false),
-            ),
+            ("a.rdf", &*near, (2, false)),
+            ("a.rdf", &*far, (2, false)),
             (
                 "a.jsonld",
                 r#"[{"@id": 1, "urn:p": "old"}, {"@id": "urn:s", "urn:p": "kept"}, {"@id": 2, "urn:p": "old"}]"#,
@@ -2595,7 +2641,9 @@ mod tests {
                     };
                     // On Windows a file that is open stays as it was once it is removed: what
                     // is read there is of the file read. Only its path no longer leads to it.
-                    let second = match cfg!(windows) && *what == "removed" && at == 1 {
+                    let open = cfg!(windows) && *what == "removed";
+                    let held = ["a.rdf", "a.jsonld"].contains(&name) && document.len() < WINDOW;
+                    let second = match at == 1 && (open || held) {
                         true => (Some(true), name != "a.nt"),
                         false => gone,
                     };
