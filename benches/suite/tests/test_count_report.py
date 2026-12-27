@@ -61,6 +61,11 @@ class Report(unittest.TestCase):
     def assert_none(self, says: str):
         self.assertEqual(self.report(), dict.fromkeys(count.CASES, (False, says)))
 
+    def test_a_case_s_spread_leaves_out_its_highest_and_its_lowest_run(self):
+        # Hand-worked: the work is 2,000,000 - 1,000,000, and 1,998,000 to 2,002,000 is 0.4 % of it.
+        self.set("before", [1_990_000, 1_998_000, 2_000_000, 2_002_000, 2_050_000])
+        self.assertEqual(self.report()["commit"][0][:2], (1_000_000, 0.004))
+
     def test_a_case_with_a_failed_run_has_no_count_and_the_others_keep_theirs(self):
         key = ("after", "commit", 60, 3)
         good = {k: list(v) for k, v in self.rows.items()}
@@ -87,7 +92,7 @@ class Report(unittest.TestCase):
 
     def test_a_runner_that_fails_its_own_checks_gives_no_count(self):
         self.write("broken.txt", "the runner's tests")
-        self.assert_none("no count: failed on AFTER: the runner's tests")
+        self.assert_none("no count: the runner failed: the runner's tests")
 
     def test_a_result_that_is_not_whole_has_no_figures(self):
         # Spec: no figure from a file that is missing, cut or damaged, however good the rest is. Every file is whole again

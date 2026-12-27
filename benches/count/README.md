@@ -24,12 +24,12 @@ Seven rows run a program of their own (`src/`), not the perf lab:
 | classify-tableau | the classification of number restrictions over a union | tableau, 2 subsumptions |
 
 HTTP and loading are outside all of them. Of a query's answers the first and the last are checked row by row, those
-between by their length.
+between by their length. No row reads under compact equality: a landing that changes those reads gets a count by hand.
 
 **The 1 % of the classifications rests on one set of 15 equal runs** (22 Dec 2026). They differed by up to
 0.8 % (horn) and 1.3 % (tableau), probably by the hash tables' seed, one per process. Of all their splits
 into five and five others, the largest difference of the two medians was 0.94 %, so 1 % leaves little
-room. With a step between 1 and 2 % in a classification, count the pair once more before looking for a cause.
+room. With a change between 1 and 2 % in a classification, count the pair once more before looking for a cause.
 
 ## Changing it
 
@@ -41,7 +41,7 @@ count" in the next count and is repaired then. Each job runs the runner's tests 
 
 ## The night plan
 
-The catalogue's cases on the last release and on one head. `COUNT_BEFORE=<commit>` takes another commit of the head's history in
+`COUNT_BEFORE=<commit>` takes another commit of the head's history in
 the release's place: the line's tip before a landing, for one.
 
     export FLEET_OWNER=t3:<your own thread>
@@ -129,7 +129,8 @@ which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh 
   submit from. So a head without this tool can be counted, if it is in your history.
 - **One commit against itself** (`COUNT_BEFORE=X night.sh X`) checks the tool and shows the spread.
 - **Hosts:** valgrind exactly as `job-parts.sh` pins it has to be in the host's package sources. Shown on Ubuntu
-  24.04, with 6 and with 16 cores; a job takes an hour to an hour and a half.
+  24.04, with 6 and with 16 cores; a job takes an hour to an hour and a half. A table's last line names the host: leave it out
+  of a public text.
 - **The perf labs' features:** the lab is an example, so it is built with its side's dev-dependencies. What they
   turn on and a server doesn't have is counted too; the report names where the sides differ.
 - **The size of the store:** how a query is prepared depends on it, and the step for `exists-ql` lies between 75 statements,

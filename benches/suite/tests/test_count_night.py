@@ -36,11 +36,11 @@ class List(unittest.TestCase):
         cases = {case["name"]: case for file in (ROOT / "benches/cases").glob("*.toml")
                  for case in tomllib.loads(file.read_text(encoding="utf-8"))["case"]}
         crates = {file.parent.name for file in (ROOT / "crates").glob("**/Cargo.toml")}
+        self.assertEqual({row["landing"] for row in night.listed().values() if "landing" in row}, set(report.CASES))
         for name, row in night.listed().items():
             with self.subTest(name):
                 self.assertLessEqual(set(row["crates"]), crates)
                 if "landing" in row:
-                    self.assertIn(row["landing"], report.CASES)
                     continue
                 case = cases[row["case"]]
                 if "query" in row:

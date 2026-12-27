@@ -58,7 +58,7 @@ def finished(out: Path, cases: dict, runs: int, row, itself: bool = False) -> tu
     (out / "complete").read_bytes()
     pair = " to ".join(x[:9] for x in lines("pair.txt", r"[0-9a-f]{40} [0-9a-f]{40}\n")[0].split())
     where = "; ".join(lines("host.txt") + [x for x in lines("tools-after.txt") if x.startswith(("release: ", "Linker: "))])
-    for name, said in (("broken.txt", "no count: failed on AFTER"), ("refused.txt", "not comparable")):
+    for name, said in (("broken.txt", "no count: the runner failed"), ("refused.txt", "not comparable")):
         if (out / name).exists():
             return pair, alike(f"{said}: {'; '.join(lines(name))}", cases), where
     before, after = lines("sha256.txt", r"[0-9a-f]{64}  before\n[0-9a-f]{64}  after\n")
