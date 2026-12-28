@@ -669,6 +669,8 @@ pub fn sync_file(path: &Path) -> std::io::Result<()> {
         super::fault::check(&super::fault::FAIL_FILE_SYNC, "file sync")?;
         super::fault::SYNCED.with_borrow_mut(|synced| synced.push(path.to_path_buf()));
     }
+    #[cfg(feature = "fault-points")]
+    crate::fault_points::file_sync(path);
     OpenOptions::new().write(true).open(path)?.sync_all()
 }
 

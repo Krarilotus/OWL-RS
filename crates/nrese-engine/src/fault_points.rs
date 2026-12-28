@@ -319,6 +319,34 @@ pub(crate) fn counted_dir_sync_fails(dir: &Path) -> bool {
     false
 }
 
+thread_local! {
+    /// The file before whose next sync a test's step runs.
+    static BEFORE_FILE_SYNC: RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> =
+        const { RefCell::new(None) };
+}
+
+/// Runs `step` once on this thread, just before the next sync through [`crate::place`] of the
+/// file `file` (compared by name in its directory's canonical path; it need not exist yet).
+pub fn before_file_sync(file: &Path, step: impl FnOnce() + 'static) {
+    BEFORE_FILE_SYNC.set(Some((file.to_path_buf(), Box::new(step))));
+}
+
+/// The step [`before_file_sync`] set for the sync of `file`, run.
+#[cfg(feature = "fault-points")]
+pub(crate) fn file_sync(file: &Path) {
+    let canonical = |path: &Path| {
+        let dir = path.parent()?.canonicalize().ok()?;
+        Some(dir.join(path.file_name()?))
+    };
+    let step = BEFORE_FILE_SYNC.with_borrow_mut(|armed| {
+        let (armed_file, _) = armed.as_ref()?;
+        (canonical(armed_file)? == canonical(file)?).then(|| armed.take())?
+    });
+    if let Some((_, step)) = step {
+        step();
+    }
+}
+
 /// Makes a recovery's point-in-time cut (`DurabilityConfig::recover_until`) on this thread
 /// stop with an error once `passes` of its steps have passed: step 0 is before anything is
 /// cut, each later one before the removal of a segment after the cut. `None` ends it.
