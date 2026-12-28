@@ -29,24 +29,26 @@ fn on_globe(shape: &Geometry<f64>) -> bool {
 }
 
 pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64> {
+    let points = matches!((a, b), (Geometry::Point(_), Geometry::Point(_)));
+    if !points && a.relate(b).is_intersects() {
+        return Some(0.0);
+    }
     if !(on_globe(a) && on_globe(b)) {
         return None;
     }
     if let (Geometry::Point(a), Geometry::Point(b)) = (a, b) {
         return Some(Geodesic.distance(*a, *b));
     }
-    // They meet if they do so after a whole turn that brings their boxes together.
+    // They also meet if they do so after a whole turn that brings their boxes together.
     let (a_box, b_box) = (a.bounding_rect()?, b.bounding_rect()?);
     let first = ((a_box.min().x - b_box.max().x) / 360.0).ceil() as i32;
     let last = ((a_box.max().x - b_box.min().x) / 360.0).floor() as i32;
-    for turn in first..=last {
-        let meet = if turn == 0 {
-            a.relate(b)
-        } else {
-            let by = 360.0 * f64::from(turn);
-            a.relate(&b.map_coords(|c| geo::coord! { x: c.x + by, y: c.y }))
-        };
-        if meet.is_intersects() {
+    for by in (first..=last)
+        .filter(|turn| *turn != 0)
+        .map(|turn| 360.0 * f64::from(turn))
+    {
+        let there = b.map_coords(|c| geo::coord! { x: c.x + by, y: c.y });
+        if a.relate(&there).is_intersects() {
             return Some(0.0);
         }
     }
@@ -106,6 +108,18 @@ fn per_degree(latitude: f64) -> [f64; 2] {
         (RADIUS * cos / w.sqrt()).to_radians(),
         (RADIUS * (1.0 - ECCENTRICITY_SQUARED) / (w * w.sqrt())).to_radians(),
     ]
+}
+
+/// How much more than its slope says the distance to a point this many metres away can shrink along a
+/// piece of a side, for each square metre of the piece's length squared. With E the metres to a radian
+/// of longitude: a side straight in degrees bends by at most 1.4 sin / E, its metres to a degree
+/// change by at most sin / E, and within a quarter of the globe and a bit (2 radians) the globe adds
+/// less than half a radius; half of each counts. Nearer to a pole or farther away nothing is said.
+fn bends(north: f64, metres: f64) -> f64 {
+    if north > 80.0 || metres > 2.0 * RADIUS {
+        return f64::INFINITY;
+    }
+    1.4 / per_degree(north)[0].to_degrees() + 1.0 / RADIUS
 }
 
 /// Where the line from `a` to `b` is nearest to the origin, from 0 to 1, and the square of that
@@ -205,18 +219,24 @@ impl Corner {
         if self.beyond(a, b) {
             return;
         }
+        let north = (self.at.y + a.y).abs().max((self.at.y + b.y).abs());
         let (mut t, _) = foot(a, b, per_degree(self.at.y));
         let mut last: Option<[f64; 2]> = None;
         for _ in 0..4 {
             let place = Point(self.at + a + (b - a) * t);
             let (bearing, metres) = place.geodesic_bearing_distance(Point(self.at));
             self.found(metres);
-            let ([x, y], (east, north)) = (per_degree(place.y()), bearing.to_radians().sin_cos());
+            let ([x, y], (east, toward_north)) =
+                (per_degree(place.y()), bearing.to_radians().sin_cos());
             let [x, y] = [(b.x - a.x) * x, (b.y - a.y) * y];
             let long = x * x + y * y;
             // How fast the distance shrinks along the side, and how fast that changes: as in a
             // plane, then as the last two places tell it (from far away the globe bends it much).
-            let slope = east * x + north * y;
+            let slope = east * x + toward_north * y;
+            let rest = if slope > 0.0 { 1.0 - t } else { t };
+            if metres - slope.abs() * rest - long * bends(north, metres) > self.least {
+                return; // Nowhere on this piece is it less.
+            }
             let bend = last
                 .map(|[before, was]| (was - slope) / (t - before))
                 .filter(|bend| *bend > 0.0)
