@@ -12,7 +12,7 @@
 //!
 //! The targets run in two ways:
 //! - on stable Rust, from corpora and mutations of them (`tests/it`, also in
-//!   `scripts/fuzz-campaign.sh`);
+//!   `scripts/check.sh seeds`);
 //! - coverage-guided with `cargo fuzz` on nightly (`fuzz/` in the repository's root).
 
 use std::collections::BTreeSet;

@@ -235,12 +235,9 @@ impl Random {
 }
 
 #[test]
-fn replayed_schedules_match_atomic_commits_and_private_pending_writes() {
+fn seeded_replayed_schedules_match_atomic_commits_and_private_pending_writes() {
     // Spec: RDF4J READ_COMMITTED and documented replayed writes say pending operations -> private; commit -> atomic; rollback -> no trace.
-    let first: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .map(|s| s.parse().expect("numeric NRESE_FUZZ_SEED"))
-        .unwrap_or(0);
+    let first = nrese_seed::seed().unwrap_or(0);
     for union in [false, true] {
         for offset in 0..200 {
             let seed = first.wrapping_add(offset);
