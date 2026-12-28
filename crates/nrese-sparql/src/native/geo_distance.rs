@@ -3,9 +3,14 @@
 //!
 //! A side is straight in degrees, as the relations read it, and longitudes may go on past 180: a
 //! shape is where it is after any whole turn. Two shapes that don't meet are nearest at a corner of
-//! one of them, but for sides of many degrees, which the flattened globe bends towards each other
-//! between their ends. So each corner, and each place ten degrees further along a side of more than
-//! 30, is held against the other's sides.
+//! one of them, but for slanted sides of many degrees, which the flattened globe bends towards each
+//! other between their ends. So each corner is held against the other's sides, and each place ten
+//! degrees further along a slanted side of more than 30 against the other's slanted ones.
+//!
+//! Along a parallel the way to a corner grows with the difference in longitude, on every globe that is
+//! the same all round: the place nearest in longitude is the nearest. Along a meridian there is one
+//! nearest place. So the sides of a box take one search each, however wide it is; a slanted side
+//! takes one every ten degrees.
 //!
 //! A geodesic costs as much as a dozen looks by a formula that is off by less than [`OFF`]. So the
 //! shapes are searched by the formula, and only the places that can still be the nearest are
@@ -14,7 +19,7 @@
 
 use geo::{
     BoundingRect, Coord, CoordsIter, Distance, Geodesic, GeodesicBearing, Geometry,
-    HaversineMeasure, Line, LinesIter, MapCoords, Point, Relate,
+    HaversineMeasure, Line, LineString, LinesIter, MapCoords, Point, Polygon, Relate,
 };
 
 const RADIUS: f64 = 6_378_137.0;
@@ -69,16 +74,16 @@ fn search(a: &Geometry<f64>, b: &Geometry<f64>) -> f64 {
         let ahead = if from.coords_count() > 64 { 1.125 } else { 1.0 };
         // The place looked from last, and what the other shape is away from it at least.
         let mut last: Option<(Coord<f64>, f64)> = None;
-        let mut hold = |at| {
+        let mut hold = |at, slanted_only: bool| {
             // From here it is nearer than that by no more than the way between the two.
             let bound = finalists.bound();
             if last.is_some_and(|(there, away)| away - at_most(at - there) >= bound) {
                 return;
             }
             let mut corner = Corner::new(at, bound, ahead);
+            // The side that looks nearest goes first: most others then lie out of reach.
+            let mut first = (f64::INFINITY, None);
             if bound.is_infinite() {
-                // The side that looks nearest goes first: most others then lie out of reach.
-                let mut first = (f64::INFINITY, None);
                 each_side(to, &mut |side| {
                     let (_, square) = foot(side.start - at, side.end - at, corner.scale);
                     if square < first.0 {
@@ -89,18 +94,23 @@ fn search(a: &Geometry<f64>, b: &Geometry<f64>) -> f64 {
                     corner.side(side, &mut finalists);
                 }
             }
-            each_side(to, &mut |side| corner.side(side, &mut finalists));
-            last = Some((at, corner.away.min(corner.least)));
+            each_side(to, &mut |side| {
+                if first.1 != Some(side) && (slanted(side) || !slanted_only) {
+                    corner.side(side, &mut finalists);
+                }
+            });
+            if !slanted_only {
+                last = Some((at, corner.away.min(corner.least)));
+            }
         };
-        from.coords_iter().for_each(&mut hold);
+        each_corner(from, &mut |at| hold(at, false));
         each_side(from, &mut |side| {
             let long = degrees(side.start, side.end);
-            let n = if long > 30.0 {
-                (long / 10.0).ceil() as i32
-            } else {
-                1
-            };
-            (1..n).for_each(|i| hold(along(side.start, side.end, f64::from(i) / f64::from(n))));
+            if long > 30.0 && slanted(side) {
+                let n = (long / 10.0).ceil() as i32;
+                let at = |i| along(side.start, side.end, f64::from(i) / f64::from(n));
+                (1..n).for_each(|i| hold(at(i), true));
+            }
         });
     }
     finalists.measure();
@@ -123,8 +133,8 @@ struct Finalist {
 struct Finalists {
     about: f64,
     metres: f64,
-    /// The two places measured nearest.
-    nearest: Option<[Coord<f64>; 2]>,
+    /// Of the two places measured nearest, what makes their distance ([`Place::apart`]).
+    nearest: Option<[f64; 3]>,
     held: Vec<Finalist>,
 }
 
@@ -163,22 +173,22 @@ impl Finalists {
             off,
         } in self.held.drain(..)
         {
-            let ends = [corner.at, corner.plus(along(a, b, share))];
-            // Not what can't be the nearest any more, nor the nearest pair again. A place on a side but
-            // for rounding is 0 away by the formula, and is measured.
-            let again = |pair: [Coord<f64>; 2]| pair == ends || pair == [ends[1], ends[0]];
+            let there = along(a, b, share);
+            let apart = Some(corner.apart(there));
+            // Not what can't be the nearest any more, nor the nearest pair again or its mirror image. A
+            // place on a side but for rounding is 0 away by the formula, and is measured.
             if about * (1.0 - OFF) > self.metres.min(self.about * (1.0 + 2.0 * OFF))
-                || (off && self.nearest.is_some_and(again))
+                || (off && self.nearest == apart)
             {
                 continue;
             }
             let metres = if off {
-                Geodesic.distance(Point(ends[0]), Point(ends[1]))
+                Geodesic.distance(Point(corner.at), Point(corner.plus(there)))
             } else {
-                corner.walk(a, b, share, 1e-6, Place::geodesic).0
+                corner.walk(a, b, share, 1e-10, Place::geodesic).0
             };
             if metres < self.metres {
-                (self.metres, self.nearest) = (metres, Some(ends));
+                (self.metres, self.nearest) = (metres, apart);
             }
         }
     }
@@ -198,6 +208,31 @@ fn each_side(shape: &Geometry<f64>, each: &mut dyn FnMut(Line<f64>)) {
         Geometry::Triangle(t) => t.lines_iter().for_each(each),
         Geometry::GeometryCollection(c) => c.iter().for_each(|g| each_side(g, each)),
     }
+}
+
+/// Every corner of the shape, that which closes a ring once.
+fn each_corner(shape: &Geometry<f64>, each: &mut dyn FnMut(Coord<f64>)) {
+    let mut line = |l: &LineString<f64>| {
+        let closing = usize::from(l.0.len() > 1 && l.is_closed());
+        l.0[closing..].iter().for_each(|c| each(*c));
+    };
+    match shape {
+        Geometry::LineString(l) => line(l),
+        Geometry::MultiLineString(m) => m.iter().for_each(line),
+        Geometry::Polygon(p) => rings(p).for_each(line),
+        Geometry::MultiPolygon(m) => m.iter().flat_map(rings).for_each(line),
+        Geometry::GeometryCollection(c) => c.iter().for_each(|g| each_corner(g, each)),
+        _ => shape.coords_iter().for_each(each),
+    }
+}
+
+fn rings(polygon: &Polygon<f64>) -> impl Iterator<Item = &LineString<f64>> {
+    std::iter::once(polygon.exterior()).chain(polygon.interiors())
+}
+
+/// Whether the side runs neither along a parallel nor along a meridian.
+fn slanted(side: Line<f64>) -> bool {
+    side.start.x != side.end.x && side.start.y != side.end.y
 }
 
 /// How many degrees it is from one to the other, along or up.
@@ -284,9 +319,9 @@ impl Place {
         (metres, [east, north])
     }
 
-    /// From that share of the piece on along it, until a look says that the way to the corner stands
-    /// square to it, or leads off its end, but for so small a share of the distance. Tells the metres
-    /// and the share of the nearest place looked from, and the cosine between the piece and the way.
+    /// From that share of the piece on along it, until a look says that no more than so small a share of
+    /// the distance is still to be gained. Tells the metres and the share of the nearest place looked
+    /// from, and the cosine between the piece and the way to the corner.
     fn walk(
         &self,
         a: Coord<f64>,
@@ -308,19 +343,29 @@ impl Place {
                 nearest = (metres, t, slope / long);
             }
             // How fast the distance shrinks along the piece, and how fast that changes: as in a plane,
-            // then as the last two places tell it (from far away the globe bends it much).
+            // less the farther it is and not at all from a quarter of the globe on; then as the last
+            // two places tell it.
+            let plane = (1.0 - (metres / 1e7).powi(2)).max(1e-3);
             let bend = last
                 .map(|[before, was]| (was - slope) / (t - before))
                 .filter(|bend| *bend > 0.0)
-                .unwrap_or(long * long / metres);
+                .unwrap_or(plane * long * long / metres);
             let next = (t + slope / bend).clamp(0.0, 1.0);
-            let far = (next - t).abs() * long > fine * metres;
-            if !far {
+            let gains = ((next - t) * slope).abs() > fine * metres;
+            if !gains {
                 break;
             }
             (last, t) = (Some([t, slope]), next);
         }
         nearest
+    }
+
+    /// What makes the distance to that place, on a globe that is the same all round: the two latitudes,
+    /// whichever is whose, and the difference in longitude, which is none at a pole.
+    fn apart(&self, there: Coord<f64>) -> [f64; 3] {
+        let (a, b) = (self.at.y, self.plus(there).y);
+        let pole = a.abs() == 90.0 || b.abs() == 90.0;
+        [a.min(b), a.max(b), if pole { 0.0 } else { there.x.abs() }]
     }
 
     /// Where that is on the globe. The sum can round to past a pole.
@@ -425,11 +470,11 @@ impl Corner {
             return;
         }
         let long = degrees(a, b);
-        if long <= 5.0 {
+        if long <= 10.0 || !slanted(Line::new(a, b)) {
             return self.piece(a, b, finalists);
         }
         // From far away a longer piece can have more than one nearest place.
-        let pieces = (long / 5.0).ceil();
+        let pieces = (long / 10.0).ceil();
         for n in 0..pieces as i32 {
             let [a, b] = [n, n + 1].map(|n| along(a, b, f64::from(n) / pieces));
             if !self.beyond(a, b) {
@@ -439,8 +484,9 @@ impl Corner {
     }
 
     fn piece(&mut self, a: Coord<f64>, b: Coord<f64>, finalists: &mut Finalists) {
-        let (t, _) = foot(a, b, self.scale);
-        if self.least > 1e7 {
+        let parallel = a.y == b.y;
+        let (t, _) = foot(a, b, if parallel { [1.0, 0.0] } else { self.scale });
+        if self.least > 1.5e7 {
             // Farther than the formula goes a sphere can still rule the piece out.
             let there = along(a, b, t);
             let away = INNER_SPHERE.distance(Point(self.place.at), Point(self.place.at + there));
@@ -449,11 +495,16 @@ impl Corner {
                 return;
             }
         }
-        let (mut about, mut share, mut slope) = self.place.walk(a, b, t, 1e-3, Place::about);
-        if about > 1.9e7 {
-            // Nearly opposite it can be least at an end that the walk leads away from.
+        let look = |there| self.place.about(there, self.place.latitude(there)).0;
+        let (mut about, mut share, mut slope) = if parallel {
+            (look(along(a, b, t)), t, 0.0)
+        } else {
+            self.place.walk(a, b, t, 1e-6, Place::about)
+        };
+        if about > 1e7 && !parallel {
+            // From a quarter of the globe on it can be least at an end that the walk leads away from.
             for (end, there, out) in [(0.0, a, -1.0), (1.0, b, 1.0)] {
-                let (metres, _) = self.place.about(there, self.place.latitude(there));
+                let metres = if share == end { about } else { look(there) };
                 if metres < about {
                     (about, share, slope) = (metres, end, out);
                 }
@@ -465,7 +516,7 @@ impl Corner {
         if away >= self.least {
             return;
         }
-        let off = a == b || (share == 0.0 && slope < -0.02) || (share == 1.0 && slope > 0.02);
+        let off = parallel || (share == 0.0 && slope < -0.02) || (share == 1.0 && slope > 0.02);
         let corner = self.place;
         finalists.take(Finalist {
             corner,
@@ -490,20 +541,50 @@ fn farther_end(a: Coord<f64>, b: Coord<f64>, there: Coord<f64>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use geo::LineString;
+
+    /// Numbers up to so much either way, the same at each run.
+    fn randoms() -> impl FnMut(f64) -> f64 {
+        let mut state = 1u64;
+        move |most| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((state >> 33) as f64 / f64::from(1u32 << 31) * 2.0 - 1.0) * most
+        }
+    }
+
+    /// The distance of two lines, which is no more than that between any two of the points spread over
+    /// them, and no less than the gaps between those points allow.
+    fn nearest_of_their_points(a: &LineString<f64>, b: &LineString<f64>, case: usize) -> f64 {
+        let spread = |l: &LineString<f64>| -> Vec<Point<f64>> {
+            let on = |s: Line<f64>| {
+                (0..=24).map(move |i| Point(s.start + s.delta() * (f64::from(i) / 24.0)))
+            };
+            l.lines().flat_map(on).collect()
+        };
+        let (p, q) = (spread(a), spread(b));
+        let metres = metres_between(&a.clone().into(), &b.clone().into()).unwrap();
+        let pairs = p
+            .iter()
+            .flat_map(|p| q.iter().map(|q| Geodesic.distance(*p, *q)));
+        let nearest = pairs.fold(f64::INFINITY, f64::min);
+        let gap = |spread: &[Point<f64>]| {
+            let gaps = spread.windows(2).map(|w| Geodesic.distance(w[0], w[1]));
+            gaps.fold(0.0, f64::max)
+        };
+        assert!(
+            metres >= nearest - gap(&p) - gap(&q) && metres <= nearest * (1.0 + 1e-9),
+            "case {case}: {metres}, not {nearest}"
+        );
+        metres
+    }
 
     /// Spec (OGC 22-047r1, 10.9.15): no two points of the shapes are nearer to each other than the
     /// distance. Lines of three points, from streets to continents, up to the poles and across the
     /// 180th meridian, against pairs of points spread over them.
     #[test]
     fn no_two_points_are_nearer_than_the_distance() {
-        let mut state = 1u64;
-        let mut random = |most: f64| {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            ((state >> 33) as f64 / f64::from(1u32 << 31) * 2.0 - 1.0) * most
-        };
+        let mut random = randoms();
         let mut apart = 0;
         for case in 0..240 {
             let size = [0.01, 1.0, 12.0, 60.0][case % 4];
@@ -518,34 +599,34 @@ mod tests {
                 LineString::from(points.collect::<Vec<_>>())
             };
             let [a, b] = [line(middle), line(middle - turn)];
-            let spread = |l: &LineString<f64>| -> Vec<Point<f64>> {
-                let on = |s: Line<f64>| {
-                    (0..=24).map(move |i| Point(s.start + s.delta() * (f64::from(i) / 24.0)))
-                };
-                l.lines().flat_map(on).collect()
-            };
-            let (p, q) = (spread(&a), spread(&b));
-            let metres = metres_between(&a.into(), &b.into()).unwrap();
-            let pairs = p
-                .iter()
-                .flat_map(|p| q.iter().map(|q| Geodesic.distance(*p, *q)));
-            let nearest = pairs.fold(f64::INFINITY, f64::min);
-            // Nor is it nearer than the gaps between those points allow.
-            let gap = |spread: &[Point<f64>]| {
-                let gaps = spread.windows(2).map(|w| Geodesic.distance(w[0], w[1]));
-                gaps.fold(0.0, f64::max)
-            };
-            assert!(
-                metres >= nearest - gap(&p) - gap(&q),
-                "case {case}: {metres}, not {nearest}"
-            );
-            assert!(
-                metres <= nearest * (1.0 + 1e-9),
-                "case {case}: {metres}, not {nearest}"
-            );
+            let metres = nearest_of_their_points(&a, &b, case);
             apart += u32::from(metres > 0.0);
         }
         assert!(apart > 50, "{apart} pairs lie apart");
+    }
+
+    /// Spec (OGC 22-047r1, 10.9.15), for boxes from a street to a continent, some of them up to a pole,
+    /// others flat or thin enough to be one line: their sides are not cut in pieces.
+    #[test]
+    fn no_two_points_of_wide_boxes_are_nearer_than_the_distance() {
+        let mut random = randoms();
+        let mut apart = 0;
+        for case in 0..240 {
+            let mut outline = || {
+                let [x, y] = [random(180.0), random(90.0)];
+                let [wide, high] = [350.0, 120.0].map(|most| most * (random(0.5) + 0.5).powi(4));
+                let up = if case % 5 == 0 {
+                    90.0
+                } else {
+                    (y + high).min(90.0)
+                };
+                let around = [[x, y], [x + wide, y], [x + wide, up], [x, up], [x, y]];
+                LineString::from(around[..[5, 2, 3][case % 3]].to_vec())
+            };
+            let [a, b] = [outline(), outline()];
+            apart += u32::from(nearest_of_their_points(&a, &b, case) > 0.0);
+        }
+        assert!(apart > 100, "{apart} pairs lie apart");
     }
 
     /// What the first search rests on: up to 15,000 km the formula is off by less than `OFF`, from a
