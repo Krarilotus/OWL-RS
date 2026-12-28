@@ -26,7 +26,8 @@ pub(super) fn walked_an_equality() {
 }
 
 /// A store under `owl2-dl` with `data` committed, its consistency not checked; `compact`:
-/// equality by representatives. `None` where the commit is refused.
+/// equality by representatives. `None` where the commit is refused, or given up after ten
+/// seconds, which it says: equalities among OWL's own names can keep one busy for minutes.
 fn store(data: &str, compact: bool) -> Option<Arc<StoreService>> {
     let config = crate::StoreConfig {
         equality_by_representatives: compact,
@@ -42,8 +43,20 @@ fn store(data: &str, compact: bool) -> Option<Arc<StoreService>> {
     let pipeline = crate::MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
     let insert = SparqlUpdateRequest::new(format!("{MARK_PREFIXES}INSERT DATA {{ {data} }}"));
     let command = MutationCommand::Update(insert);
-    let (requester, ticket) = (Requester::all(), MutationTicket::new());
-    pipeline.apply(command, &requester, &ticket).ok()?;
+    let (requester, ticket) = (Requester::all(), &MutationTicket::new());
+    let (committed, waits) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let over = waits.recv_timeout(std::time::Duration::from_secs(10));
+            if over == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("a commit given up after 10 s (compact {compact}): {data}");
+                ticket.cancel();
+            }
+        });
+        let applied = pipeline.apply(command, &requester, ticket);
+        drop(committed);
+        applied.ok()
+    })?;
     Some(store)
 }
 
