@@ -1174,6 +1174,7 @@ dependencies = [
  "nrese-exec",
  "nrese-rdf",
  "nrese-rdf-io",
+ "nrese-seed",
  "nrese-vector",
  "parking_lot",
  "rayon",
@@ -1264,6 +1265,10 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "nrese-seed"
+version = "1.5.1"
 
 [[package]]
 name = "nrese-server"
