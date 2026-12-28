@@ -4046,7 +4046,7 @@ impl StoreService {
         ));
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);
-        // A quarantine error can follow a publication. Count the shapes that are served.
+        // An error can follow a publication. Count the shapes that are served.
         self.refresh_kept_shapes(&self.engine.snapshot(), &progress.stop());
         #[cfg(feature = "fault-points")]
         if loaded.is_ok() {
@@ -5048,6 +5048,14 @@ pub(crate) mod hooks {
         pub(crate) static BEFORE_LOAD_READS: Hook = const { RefCell::new(None) };
         /// A bulk load has cleared the reasoning certificate and is about to publish.
         pub(crate) static AFTER_INVALIDATION: Hook = const { RefCell::new(None) };
+        /// The next bulk load's publication is refused, as the engine refuses one: its prepared
+        /// load is dropped, and the writer's place is free.
+        pub(crate) static REFUSE_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// A bulk load's publication has answered, and the load is about to release its memory.
+        pub(crate) static BEFORE_MEMORY_RELEASE: Hook = const { RefCell::new(None) };
+        /// A bulk load's publication has answered, and the records of what it left out, waiting
+        /// for its revision, are about to follow it.
+        pub(crate) static BEFORE_QUARANTINE_COMMIT: Hook = const { RefCell::new(None) };
         /// A rematerialisation has dropped the old certificate and computed its inferences, and
         /// is about to publish them.
         pub(crate) static BEFORE_PUBLICATION: Hook = const { RefCell::new(None) };

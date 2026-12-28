@@ -1143,10 +1143,13 @@ fn import_with_quarantine_failure() -> (Router, std::sync::Arc<StoreService>) {
     (crate::support::build_app(state), store)
 }
 
+/// Spec (docs/design/quarantine.md, section 3): a load whose quarantine record can't be made
+/// durable before it publishes publishes nothing, also where its valid statements would have
+/// changed the store; the upload is answered 500, saying that sending it again is safe.
 #[tokio::test]
-async fn quarantine_commit_failure_sync_import_names_published_revision() {
+async fn quarantine_commit_failure_sync_import_publishes_nothing() {
     let (app, store) = import_with_quarantine_failure();
-    let revision = store.current_revision() + 1;
+    let revision = store.current_revision();
     let (status, body) = send(
         &app,
         Method::POST,
@@ -1155,54 +1158,30 @@ async fn quarantine_commit_failure_sync_import_names_published_revision() {
         MIXED_UPLOAD,
     )
     .await;
-    assert!(
-        status == StatusCode::INTERNAL_SERVER_ERROR
-            && body.contains(&format!(
-                "the load completed at published revision {revision}. Its quarantine record couldn't be kept: simulated failure. Don't send it again."
-            )),
-        "{status}: {body}"
-    );
-    let (status, body) = send(
+    let (asked, answer) = send(
         &app,
         Method::POST,
         "/api/v1/repositories/nrese/query",
         Some("application/sparql-query"),
-        "ASK { <urn:a> <urn:p> \"one\" . ?b <urn:p> \"two\" . FILTER(isBlank(?b)) }",
+        "ASK { <urn:a> <urn:p> \"one\" }",
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(asked, StatusCode::OK, "{answer}");
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&body).unwrap()["boolean"],
-        true
+        serde_json::from_str::<serde_json::Value>(&answer).unwrap()["boolean"],
+        false,
+        "the valid statement is not in the store"
     );
-}
-
-#[tokio::test]
-async fn quarantine_commit_failure_async_import_completes_with_warning() {
-    let (app, store) = import_with_quarantine_failure();
-    let revision = store.current_revision() + 1;
-    let (_, body) = send(
-        &app,
-        Method::POST,
-        "/api/v1/repositories/nrese/import?async=true",
-        Some("application/n-triples"),
-        MIXED_UPLOAD,
-    )
-    .await;
-    let started: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let job = finished(&app, started["path"].as_str().expect(&body)).await;
-    assert_eq!(job["state"], "done", "{job}");
-    assert_eq!(
-        job["report"]["warning"],
-        "the quarantine record couldn't be kept: simulated failure. Don't send it again.",
-        "{job}"
-    );
-    assert_eq!(job["report"]["revision"], revision, "{job}");
+    assert_eq!(store.current_revision(), revision);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let problem: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(problem["detail"], UNPUBLISHED_QUARANTINE_FAILURE, "{body}");
 }
 
 #[tokio::test]
 async fn published_answer_followup_only_reports_actual_publications() {
-    let (app, store) = import_with_quarantine_failure();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, store) = import_on_disk(dir.path(), |store| store.quarantine().fail_next_commit());
     let initial_revision = store.current_revision();
     let upload = INVALID_UPLOAD;
     let path = "/api/v1/repositories/nrese/import";
@@ -1233,7 +1212,7 @@ async fn published_answer_followup_only_reports_actual_publications() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let revision = store.current_revision() + 1;
-    store.quarantine().fail_next_commit();
+    let fault = nrese_engine::fault_points::BulkInstallFailure::arm(dir.path());
     let path = "/api/v1/repositories/nrese/import?replace=true";
     eprintln!("POST {path}\nContent-Type: application/n-triples\n\n{upload}");
     let (status, body) = send(
@@ -1244,12 +1223,11 @@ async fn published_answer_followup_only_reports_actual_publications() {
         upload,
     )
     .await;
+    drop(fault);
     eprintln!("{status}: {body}");
     assert!(
         status == StatusCode::INTERNAL_SERVER_ERROR
-            && body.contains(&format!(
-                "the load completed at published revision {revision}."
-            )),
+            && body.contains(&format!("published at revision {revision}")),
         "{status}: {body}"
     );
     assert_eq!(store.current_revision(), revision);
@@ -1323,46 +1301,6 @@ fn import_on_disk(
     let store = state.store();
     fail(&store);
     (crate::support::build_app(state), store)
-}
-
-/// The load of the one record the store's quarantine lists.
-fn listed_load(store: &StoreService) -> String {
-    let listed = store
-        .quarantine()
-        .list(&nrese_store::QuarantineFilter::default())
-        .unwrap();
-    assert_eq!(listed.len(), 1, "{listed:#?}");
-    listed[0].statement.load.clone()
-}
-
-/// An upload that published nothing, whose quarantine file was placed but couldn't be made
-/// durable or taken back: 500, naming the load whose record is listed, and saying when
-/// sending the document again is safe.
-#[tokio::test]
-async fn kept_quarantine_without_publication_says_when_to_send_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, store) = import_on_disk(dir.path(), |store| {
-        store.quarantine().fail_next_placement_sync();
-        store.quarantine().fail_next_record_removal();
-    });
-    let (status, body) = send(
-        &app,
-        Method::POST,
-        "/api/v1/repositories/nrese/import",
-        Some("application/n-triples"),
-        INVALID_UPLOAD,
-    )
-    .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    let problem: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let detail = problem["detail"].as_str().expect(&body);
-    let load = listed_load(&store);
-    assert_eq!(
-        detail,
-        format!(
-            "the load published nothing. The quarantine record couldn't be kept: the quarantine's directory sync failed (a test's). This load's quarantine may have been kept as quarantine/load-{load}.jsonl in the server's data directory. If that file is there, don't send it again. If it isn't, sending it again is safe. If the server restarts before you send it again, check again."
-        )
-    );
 }
 
 /// What `work` returns, and what it logged, its blocking tasks included. Each thread that runs
@@ -1530,142 +1468,15 @@ fn a_write_that_fails_in_its_commit_logs_its_cause() {
     }
 }
 
-/// An import job that published nothing, whose quarantine file was placed but couldn't be
-/// made durable or taken back: failed, saying when sending (an upload) or loading (the
-/// import directory's files) it again is safe, and to check again after a restart.
-#[tokio::test]
-async fn kept_quarantine_without_publication_fails_import_jobs_saying_when_to_retry() {
-    let jobs = [
-        (
-            "/api/v1/repositories/nrese/import?async=true",
-            "application/n-triples",
-            INVALID_UPLOAD,
-            "send",
-        ),
-        (
-            "/api/v1/repositories/nrese/import/files",
-            "application/json",
-            r#"{"files":["invalid.nt"]}"#,
-            "load",
-        ),
-    ];
-    for (uri, content_type, body, retry) in jobs {
-        let dir = tempfile::tempdir().unwrap();
-        let files = tempfile::tempdir().unwrap();
-        std::fs::write(files.path().join("invalid.nt"), INVALID_UPLOAD).unwrap();
-        let state = crate::support::test_state_with_store_config(
-            StoreConfig::on_disk(dir.path()),
-            PolicyConfig {
-                import_directory: Some(files.path().to_path_buf()),
-                ..PolicyConfig::default()
-            },
-            ReasonerConfig::default(),
-        )
-        .unwrap();
-        let store = state.store();
-        store.quarantine().fail_next_placement_sync();
-        store.quarantine().fail_next_record_removal();
-        let app = crate::support::build_app(state);
-        let (status, text) = send(&app, Method::POST, uri, Some(content_type), body).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{uri}: {text}");
-        let started: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let job = finished(&app, started["path"].as_str().expect(&text)).await;
-        assert_eq!(job["state"], "failed", "{uri}: {job}");
-        let load = listed_load(&store);
-        assert_eq!(
-            job["error"],
-            format!(
-                "the load published nothing. The quarantine record couldn't be kept: the quarantine's directory sync failed (a test's). This load's quarantine may have been kept as quarantine/load-{load}.jsonl in the server's data directory. If that file is there, don't {retry} it again. If it isn't, {retry}ing it again is safe. If the server restarts before you {retry} it again, check again."
-            ),
-            "{uri}"
-        );
-    }
-}
-
-/// An upload that published nothing, whose quarantine file may have been kept: the answer
-/// names that file relative to the server's data directory, and it is where the store kept
-/// the load's records, for the default repository and for another one.
-#[tokio::test]
-async fn kept_quarantine_answer_names_the_file_the_store_kept() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = crate::support::test_state_with_store_config(
-        StoreConfig::on_disk(dir.path()),
-        PolicyConfig::default(),
-        ReasonerConfig::default(),
-    )
-    .unwrap();
-    let app = crate::support::build_app(state.clone());
-    let json = Some("application/json");
-    let (status, text) = send(&app, Method::PUT, "/api/v1/repositories/r2", json, "{}").await;
-    assert_eq!(status, StatusCode::CREATED, "{text}");
-    for id in ["nrese", "r2"] {
-        let repository = state.repositories().get(id).expect(id);
-        let store = std::sync::Arc::clone(repository.observe().1.store());
-        store.quarantine().fail_next_placement_sync();
-        store.quarantine().fail_next_record_removal();
-        let (status, body) = send(
-            &app,
-            Method::POST,
-            &format!("/api/v1/repositories/{id}/import"),
-            Some("application/n-triples"),
-            INVALID_UPLOAD,
-        )
-        .await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{id}: {body}");
-        let problem: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let detail = problem["detail"].as_str().expect(&body);
-        let named = detail
-            .split_once("kept as ")
-            .and_then(|(_, rest)| rest.split_once(" in the server's data directory"))
-            .map(|(file, _)| std::path::Path::new(file))
-            .expect(detail);
-        let kept = std::fs::read_to_string(dir.path().join(named)).unwrap_or_default();
-        let record: serde_json::Value =
-            serde_json::from_str(kept.lines().next().unwrap_or("null")).unwrap();
-        assert!(
-            named.is_relative() && record["load"] == listed_load(&store),
-            "{id}: {detail}"
-        );
-    }
-}
-
-/// An import job that published, whose quarantine file was placed but not made durable:
-/// done, its warning naming the load whose record stays listed.
-#[tokio::test]
-async fn published_import_job_warning_names_the_kept_quarantine() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, store) = import_on_disk(dir.path(), |store| {
-        store.quarantine().fail_next_placement_sync();
-    });
-    let (_, body) = send(
-        &app,
-        Method::POST,
-        "/api/v1/repositories/nrese/import?async=true",
-        Some("application/n-triples"),
-        MIXED_UPLOAD,
-    )
-    .await;
-    let started: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let job = finished(&app, started["path"].as_str().expect(&body)).await;
-    assert_eq!(job["state"], "done", "{job}");
-    let warning = job["report"]["warning"].as_str().expect("a warning");
-    let load = listed_load(&store);
-    assert_eq!(
-        warning,
-        format!(
-            "the quarantine record couldn't be kept: the quarantine's directory sync failed (a test's). This load's records are listed under load ID {load}, but a power loss may lose them. Don't send it again."
-        )
-    );
-}
-
-/// An import job of the server's import directory that published, whose quarantine record
-/// couldn't be kept: done, its warning saying not to load the files again.
+/// An import job of the server's import directory that published, then failed: failed,
+/// saying not to load the files again.
 #[tokio::test]
 async fn published_server_file_import_job_says_not_to_load_again() {
+    let dir = tempfile::tempdir().unwrap();
     let files = tempfile::tempdir().unwrap();
     std::fs::write(files.path().join("mixed.nt"), MIXED_UPLOAD).unwrap();
     let state = crate::support::test_state_with_store_config(
-        StoreConfig::in_memory(),
+        StoreConfig::on_disk(dir.path()),
         PolicyConfig {
             import_directory: Some(files.path().to_path_buf()),
             ..PolicyConfig::default()
@@ -1673,7 +1484,7 @@ async fn published_server_file_import_job_says_not_to_load_again() {
         ReasonerConfig::default(),
     )
     .unwrap();
-    state.store().quarantine().fail_next_commit();
+    let _fault = nrese_engine::fault_points::BulkInstallFailure::arm(dir.path());
     let app = crate::support::build_app(state);
     let (status, body) = send(
         &app,
@@ -1686,10 +1497,10 @@ async fn published_server_file_import_job_says_not_to_load_again() {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let started: serde_json::Value = serde_json::from_str(&body).unwrap();
     let job = finished(&app, started["path"].as_str().expect(&body)).await;
-    assert_eq!(job["state"], "done", "{job}");
-    assert_eq!(
-        job["report"]["warning"],
-        "the quarantine record couldn't be kept: simulated failure. Don't load it again.",
+    assert_eq!(job["state"], "failed", "{job}");
+    let error = job["error"].as_str().expect("an error");
+    assert!(
+        error.contains("published at revision") && error.ends_with("Don't load it again."),
         "{job}"
     );
 }
