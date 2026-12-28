@@ -56,16 +56,9 @@ pub fn explain_violation(
     explain_violation_until(program, violation, tx, readable, None, NEVER)
 }
 
-mod sealed {
-    /// Only a write transaction and a snapshot.
-    pub trait Sealed {}
-    impl Sealed for super::Transaction<'_> {}
-    impl Sealed for super::Snapshot {}
-}
-
 /// The state a violation is explained in ([`explain_violation_until`]): a refused write's
-/// pending state, or a published snapshot.
-pub trait ViolationState: sealed::Sealed {
+/// pending state, or a published snapshot. Not re-exported: only this module implements it.
+pub trait ViolationState {
     /// The term `id` names.
     fn decode(&self, id: TermId) -> Option<nrese_rdf::Term>;
     /// Whether a statement matching `bound` holds in `model`, in any graph.

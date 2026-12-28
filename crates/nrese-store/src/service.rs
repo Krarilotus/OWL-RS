@@ -4701,32 +4701,33 @@ impl StoreService {
         let by_ql = PublicationBasis::ql_at(&published).map(|ql| self.ql_quarantines(ql.status()));
         let by_rules = violations > 0 && (by_ql.is_none() || rules.user().is_some());
         if self.role == crate::StoreRole::Repository && (by_rules || by_ql == Some(true)) {
-            // The first contradiction of what decided the quarantine, the rules' first. Its
-            // explanation gets a stop that has fired, so that it never derives a list premise,
-            // a search over the whole store; the clash and its premises remain.
+            // The first contradiction of what decided the quarantine: the rules' where they
+            // do, else the OWL 2 QL assessment's. The rules' explanation gets a stop that has
+            // fired, so that it never derives a list premise, a search over the whole store;
+            // the clash and its premises remain.
             let rules_clash = by_rules.then(|| closure.violations.first()).flatten();
-            let rules_clash = rules_clash.map(|violation| {
+            let first = rules_clash.map(|violation| {
                 let fired = &|| true;
                 nrese_reasoner::engine::explain_violation_until(
                     &program, &violation, &published, None, None, fired,
                 )
                 .summary
             });
-            let ql_clash = (by_ql == Some(true))
-                .then(|| PublicationBasis::ql_at(&published))
-                .flatten()
-                .and_then(|ql| ql.explanation(&|id| published.decode(id)))
-                .map(|ql| {
-                    let facts = ql.evidence.iter().map(|e| {
-                        let (s, p, o) = (&e.subject, &e.predicate, &e.object);
-                        format!("{s} {p} {o} ({})", e.origin)
-                    });
-                    format!("{}: {}", ql.summary, facts.collect::<Vec<_>>().join("; "))
+            let first = first.or_else(|| {
+                let ql = PublicationBasis::ql_at(&published).filter(|_| by_ql == Some(true))?;
+                let clash = ql.explanation(&|id| published.decode(id))?;
+                let facts = clash.evidence.iter().map(|e| {
+                    let (s, p, o) = (&e.subject, &e.predicate, &e.object);
+                    format!("{s} {p} {o} ({})", e.origin)
                 });
-            let first = (rules_clash.into_iter().chain(ql_clash))
-                .map(|clash| crate::error::on_a_log_line(&clash, LOGGED_CONTRADICTION_BYTES))
-                .collect::<Vec<_>>();
-            let first = (!first.is_empty()).then(|| first.join(" | "));
+                Some(format!(
+                    "{}: {}",
+                    clash.summary,
+                    facts.collect::<Vec<_>>().join("; ")
+                ))
+            });
+            let first =
+                first.map(|clash| crate::error::on_a_log_line(&clash, LOGGED_CONTRADICTION_BYTES));
             self.tell_quarantine(
                 &published,
                 None,

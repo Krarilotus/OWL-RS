@@ -95,11 +95,12 @@ The image's entrypoint is `nrese-server`, so a [command](#commands) runs as
 A start that has to derive a repository's inferences (there is no record of them, or the
 recorded ones don't fit its rules or their settings) says so first, once, in the log at `INFO`:
 the data directory, the number of stated statements, the rules and the reason. The store serves
-nothing until that is done, and the port opens only after the default repository is ready, so
-give the liveness probe a start-up time longer than that derivation. A start whose inferences
-are current says nothing of it. Where the derivation ends in quarantine, the log line that says
-so names the first contradiction: the rule, or the OWL 2 QL clash, and the statements it rests
-on, at most 2,000 bytes of it. No answer names it, since its reader may not read every graph.
+nothing until that is done, and the port opens only after every repository is open, one after
+another, so give the liveness probe a start-up time longer than all their derivations together.
+A start whose inferences are current says nothing of it. Where the derivation ends in
+quarantine, the log line that says so names the first contradiction: the rule's, where the rules
+decide, else the OWL 2 QL clash, with the statements it rests on, at most 2,000 bytes of it. No
+answer names it, since its reader may not read every graph.
 
 ## Under systemd
 
