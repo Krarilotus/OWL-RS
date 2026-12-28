@@ -1320,17 +1320,19 @@ fn hex(text: &str) -> String {
     text.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A Binary RDF document of one statement about the node `label`, whatever the label (ASCII).
-fn binary_about(label: &str) -> String {
+/// A Binary RDF document of a statement about each node of `labels`, whatever they are (ASCII).
+fn binary_about(labels: &[&str]) -> String {
     let mut writer =
         nrese_rdf_io::RdfSerializer::from_format(RdfFormat::BinaryRdf).for_writer(Vec::new());
-    let quad = Quad::new(
-        nrese_rdf::BlankNode::new_unchecked(label),
-        NamedNode::new_unchecked("http://e/p"),
-        Literal::new_simple_literal("1"),
-        GraphName::DefaultGraph,
-    );
-    writer.serialize_quad(&quad).unwrap();
+    for label in labels {
+        let quad = Quad::new(
+            nrese_rdf::BlankNode::new_unchecked(*label),
+            NamedNode::new_unchecked("http://e/p"),
+            Literal::new_simple_literal("1"),
+            GraphName::DefaultGraph,
+        );
+        writer.serialize_quad(&quad).unwrap();
+    }
     String::from_utf8(writer.finish().unwrap()).unwrap()
 }
 
@@ -1389,7 +1391,7 @@ fn a_given_key_names_unlabelled_nodes_the_same_way_for_good() {
         ),
         (
             RdfFormat::BinaryRdf,
-            binary_about("a."),
+            binary_about(&["a."]),
             format!("d{key}n612e"),
             None,
         ),
@@ -1501,4 +1503,37 @@ fn a_written_label_meets_no_name_a_given_key_makes() {
         }
     }
     assert!(wrong.is_empty(), "one node: {wrong:#?}");
+}
+
+/// Two labels are two nodes and one label is one (RDF 1.1 Concepts §3.4), whatever strings they
+/// are, as RDF4J's Binary RDF allows: with the labels fresh and as written, each a label N-Triples
+/// can write.
+#[test]
+fn binary_labels_stay_apart_whatever_they_are() {
+    let labels = ["a.", "a", "", "a b", "a.", "612e", "a"];
+    let document = binary_about(&labels);
+    let as_written = RdfParser::from_format(RdfFormat::BinaryRdf);
+    for (mode, parser) in [
+        ("fresh", as_written.clone().rename_blank_nodes()),
+        ("as written", as_written),
+    ] {
+        let quads: Result<Vec<Quad>, _> = parser.for_slice(document.as_bytes()).collect();
+        let quads = quads.unwrap();
+        let names: Vec<String> = quads.iter().map(|q| q.subject.to_string()).collect();
+        assert_eq!(names.len(), labels.len(), "{mode}: {names:?}");
+        for (i, name) in names.iter().enumerate() {
+            let label = name.trim_start_matches("_:");
+            assert!(nrese_rdf::BlankNode::new(label).is_ok(), "{mode}: {name}");
+            for (j, other) in names.iter().enumerate() {
+                let same = labels[i] == labels[j];
+                assert_eq!(
+                    name == other,
+                    same,
+                    "{mode}: {:?}, {:?}",
+                    labels[i],
+                    labels[j]
+                );
+            }
+        }
+    }
 }

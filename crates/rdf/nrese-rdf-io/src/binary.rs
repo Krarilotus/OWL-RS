@@ -414,10 +414,16 @@ impl<R: Read> BinaryParser<R> {
             }
             BNODE_VALUE => {
                 let label = self.string()?;
-                let mut out = String::new();
-                // RDF4J's labels are any string, and the preload keeps every one.
-                let writable = self.unnamed.preload || nrese_rdf::BlankNodeRef::new(&label).is_ok();
-                let name = (self.unnamed).label(&label, writable, &self.blank_nodes, &mut out);
+                let (names, unnamed) = (&self.blank_nodes, &self.unnamed);
+                let mut name = String::new();
+                if let BlankNodes::Fresh(_) = names {
+                    // Every label is hashed as it is, and no node here is without one.
+                    names.name(&label, &mut name);
+                } else if unnamed.stays(&label, unnamed.preload || valid_label(&label)) {
+                    name = label;
+                } else {
+                    unnamed.label(&label, false, names, &mut name);
+                }
                 BlankNode::new_unchecked(name).into()
             }
             PLAIN_LITERAL_VALUE => Literal::new_simple_literal(self.string()?).into(),
@@ -522,6 +528,11 @@ impl<R: Read> BinaryParser<R> {
             }
         }
     }
+}
+
+/// Whether N-Triples can write `label`: RDF4J's labels are any string.
+fn valid_label(label: &str) -> bool {
+    nrese_rdf::BlankNodeRef::new(label).is_ok()
 }
 
 /// Values the writer refers to by id: the most it keeps at once.

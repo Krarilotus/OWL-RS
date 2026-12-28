@@ -84,10 +84,15 @@ impl Unnamed {
         let _ = write!(out, "{}x{}", self.prefix, self.count);
     }
 
-    /// The name of the node the document labels `label`, as `labels` says. The label stays where
-    /// N-Triples can write it (`writable`) and it doesn't begin as the names made here do; any
-    /// other is the prefix and its bytes in hexadecimal, so no two labels, and no label and
-    /// [`Self::name`], meet.
+    /// Whether `label` stays as written: N-Triples can write it (`writable`), and it doesn't begin
+    /// as the names made here do.
+    pub(crate) fn stays(&self, label: &str, writable: bool) -> bool {
+        writable && (self.preload || !label.starts_with(&self.prefix))
+    }
+
+    /// The name of the node the document labels `label`, as `labels` says: the label where it
+    /// [`Self::stays`]; any other is the prefix and its bytes in hexadecimal, so no two labels,
+    /// and no label and [`Self::name`], meet.
     pub(crate) fn label<'a>(
         &self,
         label: &'a str,
@@ -95,7 +100,7 @@ impl Unnamed {
         labels: &BlankNodes,
         out: &'a mut String,
     ) -> &'a str {
-        if writable && (self.preload || !label.starts_with(&self.prefix)) {
+        if self.stays(label, writable) {
             return labels.name(label, out);
         }
         let mut name = format!("{}n", self.prefix);
