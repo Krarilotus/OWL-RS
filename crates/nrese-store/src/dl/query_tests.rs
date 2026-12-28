@@ -1601,10 +1601,10 @@ fn a_punned_name_equal_to_another_is_marked_by_one_pass_over_the_ontology() {
 }
 
 /// A small deterministic generator (the tests need no randomness crate).
-struct Draw(u64);
+pub(super) struct Draw(pub(super) u64);
 
 impl Draw {
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -1612,7 +1612,7 @@ impl Draw {
         ((self.0 >> 33) % n as u64) as usize
     }
 
-    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+    pub(super) fn pick<T: Clone>(&mut self, from: &[T]) -> T {
         from[self.below(from.len())].clone()
     }
 }
