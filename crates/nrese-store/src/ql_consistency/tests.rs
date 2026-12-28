@@ -208,6 +208,53 @@ fn maintenance_keeps_the_last_asserted_support() {
     }
 }
 
+/// OWL 2 Structural Specification §11.2: unnamed individuals form a forest, and none is equated. The
+/// one write that breaks this is reported as by a read of the whole store: a cycle, which has a model,
+/// so no clash finds it, and an equality. An equality of two named individuals isn't.
+#[test]
+fn a_single_write_outside_the_rule_on_anonymous_individuals_is_reported() {
+    let cases = [
+        ("_:x :r _:y . _:y :r _:z . _:z :r _:x .", true),
+        ("_:x :r :b . _:x owl:sameAs :a .", true),
+        ("_:x :r :b . :a owl:sameAs :b .", false),
+    ];
+    for (facts, reported) in cases {
+        // The last statement is the write; one document, so its labels are the base's.
+        let mut quads = raw_quads(&format!(
+            ":r a owl:ObjectProperty . :a a owl:NamedIndividual . :b a owl:NamedIndividual . {facts}"
+        ));
+        let write = quads.pop().expect("a statement");
+        let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+        let mut tx = store.engine().transaction();
+        for quad in &quads {
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+        let (budget, unresolved) = (Budget::unlimited(), BTreeSet::new());
+        let binding = || Binding {
+            budget: &budget,
+            unresolved: &unresolved,
+            custom_rules: false,
+        };
+        let outside = |a: &QlAssessment| a.omissions.causes.contains(&Cause::GlobalRestriction);
+        let before = decide(&store.engine().snapshot(), binding(), &|| false).unwrap();
+        assert!(!outside(&before), "premise: {facts}");
+        let mut tx = store.engine().transaction();
+        assert!(tx.insert(write.as_ref()));
+        let fresh = decide(&tx.pending_snapshot(), binding(), &|| false).unwrap();
+        assert_eq!(outside(&fresh), reported, "read whole: {facts}");
+        // As a commit asks: unchanged, maintained, or else the whole read.
+        assert!(!before.unchanged(&tx, &|| false, None).unwrap(), "{facts}");
+        if let Some(after) = before
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
+            .unwrap()
+        {
+            assert_eq!(outside(&after), reported, "after the write: {facts}");
+            after.assert_fresh(&fresh);
+        }
+    }
+}
+
 /// AB-1 retains the abstraction's assertion and bridge when a named class
 /// assertion is added in a later, fixed-schema write.
 #[test]

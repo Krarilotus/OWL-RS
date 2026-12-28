@@ -14,11 +14,11 @@
 use std::collections::{HashMap, HashSet};
 
 use nrese_exec::Stop;
+use nrese_xsd::owl::Datatype;
 
 use crate::model::{Axiom, Characteristic, ClassExpr, DataRange, ExprId, ObjProp, RangeId};
 use crate::poll::Poll;
-use crate::vocab::{OWL, RDF, RDFS, XSD};
-use crate::{ReadView, Term};
+use crate::{ReadView, Term, vocab};
 
 /// The profiles an axiom (or an ontology: each of its axioms) is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,84 +59,67 @@ impl Profiles {
     }
 }
 
-/// EL's and QL's datatypes (§2.2.1, §3.2.1).
-const EL_QL_DATATYPES: &[&str] = &[
-    "rdf:PlainLiteral",
-    "rdf:XMLLiteral",
-    "rdfs:Literal",
-    "owl:real",
-    "owl:rational",
-    "xsd:decimal",
-    "xsd:integer",
-    "xsd:nonNegativeInteger",
-    "xsd:string",
-    "xsd:normalizedString",
-    "xsd:token",
-    "xsd:Name",
-    "xsd:NCName",
-    "xsd:NMTOKEN",
-    "xsd:hexBinary",
-    "xsd:base64Binary",
-    "xsd:anyURI",
-    "xsd:dateTime",
-    "xsd:dateTimeStamp",
-];
+/// Whether `d` is one of EL's and QL's datatypes (EL §2.2.1, QL §3.2.1). RL's are the
+/// datatype map's but `owl:real` and `owl:rational` (§4.2.1), with `rdf:langString`, which the
+/// rules judge as the language-tagged part of `rdf:PlainLiteral`.
+pub fn el_ql_datatype(d: Datatype) -> bool {
+    use Datatype::*;
+    matches!(
+        d,
+        PlainLiteral
+            | XmlLiteral
+            | Literal
+            | Real
+            | Rational
+            | Decimal
+            | Integer
+            | NonNegativeInteger
+            | String
+            | NormalizedString
+            | Token
+            | Name
+            | NcName
+            | NmToken
+            | HexBinary
+            | Base64Binary
+            | AnyUri
+            | DateTime
+            | DateTimeStamp
+    )
+}
 
-/// RL's beyond EL's and QL's: those §2.2.1 bars from EL, and `rdf:langString` (the rules
-/// judge it as the language-tagged part of `rdf:PlainLiteral`). With EL's and QL's but
-/// `owl:real` and `owl:rational`, RL's are the OWL 2 datatype map (§4.2.1), and no other.
-const RL_BEYOND_EL_QL: &[&str] = &[
-    "xsd:double",
-    "xsd:float",
-    "xsd:nonPositiveInteger",
-    "xsd:positiveInteger",
-    "xsd:negativeInteger",
-    "xsd:long",
-    "xsd:int",
-    "xsd:short",
-    "xsd:byte",
-    "xsd:unsignedLong",
-    "xsd:unsignedInt",
-    "xsd:unsignedShort",
-    "xsd:unsignedByte",
-    "xsd:language",
-    "xsd:boolean",
-    "rdf:langString",
-];
-
-fn rl_name(name: &str) -> bool {
-    !matches!(name, "owl:real" | "owl:rational")
-        && (EL_QL_DATATYPES.contains(&name) || RL_BEYOND_EL_QL.contains(&name))
+/// Which profiles' datatypes include the datatype `iri`: by the map for its datatypes, none
+/// for another name in the standard vocabularies, every one for a datatype the ontology
+/// defines itself outside them (whose values nothing fixes).
+fn profiles_of(iri: &str) -> Profiles {
+    let Some(d) = Datatype::from_iri(iri) else {
+        let reserved = [vocab::XSD, vocab::RDF, vocab::RDFS, vocab::OWL];
+        let outside = !reserved.iter().any(|ns| iri.starts_with(ns));
+        return Profiles {
+            el: outside,
+            ql: outside,
+            rl: outside,
+        };
+    };
+    Profiles {
+        el: el_ql_datatype(d),
+        ql: el_ql_datatype(d),
+        rl: !matches!(d, Datatype::Real | Datatype::Rational),
+    }
 }
 
 /// Whether OWL 2 RL admits the datatype `iri`: one of its datatypes, or one outside the
 /// standard vocabularies (the ontology's own, whose values nothing fixes).
 pub fn rl_datatype(iri: &str) -> bool {
-    short(iri).is_none_or(|name| rl_name(&name))
+    profiles_of(iri).rl
 }
 
-/// The short name of a datatype in one of the standard vocabularies, if it is in one.
-fn short(iri: &str) -> Option<String> {
-    for (ns, prefix) in [(XSD, "xsd"), (RDF, "rdf"), (RDFS, "rdfs"), (OWL, "owl")] {
-        if let Some(local) = iri.strip_prefix(ns) {
-            return Some(format!("{prefix}:{local}"));
-        }
-    }
-    None
-}
-
-/// Which profiles' datatypes include `datatype` (a datatype the ontology defines itself,
-/// outside the standard vocabularies, counts as in every profile's).
+/// Which profiles' datatypes include `datatype`.
 fn datatype(o: &ReadView, datatype: Term) -> Profiles {
-    let Some(name) = o.data.iris.get(&datatype).and_then(|iri| short(iri)) else {
-        return Profiles::ALL;
-    };
-    let el_ql = EL_QL_DATATYPES.contains(&name.as_str());
-    Profiles {
-        el: el_ql,
-        ql: el_ql,
-        rl: rl_name(&name),
-    }
+    o.data
+        .iris
+        .get(&datatype)
+        .map_or(Profiles::ALL, |iri| profiles_of(iri))
 }
 
 /// Which profiles admit a data range by itself, its operands aside.
@@ -1509,4 +1492,34 @@ fn rl_data_assertion(o: &ReadView, literal: Term) -> bool {
         .literals
         .get(&literal)
         .is_some_and(|l| l.datatype.as_deref().is_none_or(rl_datatype))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rl_datatype;
+
+    /// OWL 2 RL's datatypes are the datatype map's but `owl:real` and `owl:rational`
+    /// (Profiles §4.2.1); a datatype the ontology names outside the reserved namespaces fixes
+    /// no values, and one inside them that isn't the map's isn't RL's.
+    #[test]
+    fn rl_takes_the_map_and_names_outside_the_reserved_namespaces() {
+        let xsd = |local: &str| format!("http://www.w3.org/2001/XMLSchema#{local}");
+        for (iri, rl) in [
+            (xsd("integer"), true),
+            (xsd("unsignedByte"), true),
+            (xsd("language"), true),
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString".into(),
+                true,
+            ),
+            ("http://www.w3.org/2000/01/rdf-schema#Literal".into(), true),
+            ("http://www.w3.org/2002/07/owl#real".into(), false),
+            ("http://www.w3.org/2002/07/owl#rational".into(), false),
+            (xsd("date"), false),
+            ("http://www.w3.org/2002/07/owl#Thing".into(), false),
+            ("http://example.com/T".into(), true),
+        ] {
+            assert_eq!(rl_datatype(&iri), rl, "{iri}");
+        }
+    }
 }

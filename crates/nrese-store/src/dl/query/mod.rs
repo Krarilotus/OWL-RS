@@ -1293,19 +1293,19 @@ impl Spelled {
         question: SpellingQuestion,
         ask: impl FnOnce() -> Option<bool>,
     ) -> Option<bool> {
-        let known = |place: &&std::sync::OnceLock<(SpellingQuestion, bool)>| {
-            place.get().is_none_or(|(of, _)| *of == question)
-        };
-        let place = self.0.iter().find(known);
-        if let Some((_, answer)) = place.and_then(|place| place.get()) {
-            return Some(*answer);
+        for place in &self.0 {
+            match place.get() {
+                Some((of, answer)) if *of == question => return Some(*answer),
+                Some(_) => {}
+                None => {
+                    let answer = ask()?;
+                    // Another read may have taken the place meanwhile: then it isn't kept.
+                    let _ = place.set((question, answer));
+                    return Some(answer);
+                }
+            }
         }
-        let answer = ask()?;
-        if let Some(place) = place {
-            // Another read may have taken the place meanwhile: then this answer isn't kept.
-            let _ = place.set((question, answer));
-        }
-        Some(answer)
+        ask()
     }
 }
 

@@ -122,10 +122,19 @@ fn sh_pattern_matches_under_its_flags() {
 /// language-tagged literal against rdf:langString. xsd:string takes XML 1.0's characters, as
 /// the map does (XSD 1.1 leaves XML 1.0 or 1.1 to the implementation): a string holding
 /// U+0001 is ill-typed; a plain string is the control.
+///
+/// Dates, times and durations by XML Schema 1.1 Part 2's productions, whatever the size of
+/// their numbers: a year has any number of digits, but no leading zero past four (`yearFrag`,
+/// 56), 29 February needs a leap year (the day-of-month constraint, §3.3.7.2), 24:00:00 takes
+/// only zeros after its point (`endOfDayFrag`, 62), an offset ends at 14:00 (`timezoneFrag`,
+/// 63); a duration's numbers are any digits (6 to 11), its seconds need one (11), they stand
+/// after a `T` (13), and a yearMonthDuration has no days (42). The seconds' digits may stand on
+/// one side of the point only (49): where the productions and the regular expressions printed
+/// beside them differ, the productions decide. The year 10^11 is the largest represented.
 #[test]
 fn sh_datatype_rejects_what_the_datatype_map_calls_ill_typed() {
     let huge = "9".repeat(200);
-    let rows: [(&str, String, &str, bool); 12] = [
+    let mut rows: Vec<(&str, String, &str, bool)> = vec![
         (
             "string holding U+0001",
             "\"a\\u0001b\"^^xsd:string".into(),
@@ -201,6 +210,64 @@ fn sh_datatype_rejects_what_the_datatype_map_calls_ill_typed() {
             false,
         ),
     ];
+    for (datatype, lexical, result) in [
+        ("xsd:dateTime", "100000000001-01-01T00:00:00Z", false),
+        ("xsd:dateTime", "100000000001-01-01T00:00:00", false),
+        ("xsd:date", "100000000001-01-01", false),
+        ("xsd:gYear", "100000000001", false),
+        ("xsd:gYearMonth", "100000000001-01", false),
+        ("xsd:dateTimeStamp", "100000000001-01-01T00:00:00Z", false),
+        ("xsd:dateTime", "100000000000-01-01T00:00:00Z", false),
+        ("xsd:date", "100000000000-01-01", false),
+        ("xsd:gYear", "100000000000", false),
+        ("xsd:gYearMonth", "100000000000-01", false),
+        ("xsd:dateTime", "100000000001-13-01T00:00:00Z", true),
+        ("xsd:date", "100000000001-13-01", true),
+        ("xsd:gYearMonth", "100000000001-13", true),
+        ("xsd:gYear", "0100000000001", true),
+        ("xsd:dateTime", "-100000000001-01-01T00:00:00Z", false),
+        ("xsd:date", "-100000000001-01-01", false),
+        ("xsd:gYear", "-100000000001", false),
+        ("xsd:gYearMonth", "-100000000001-01", false),
+        ("xsd:dateTime", "100000000400-02-29T00:00:00Z", false),
+        ("xsd:date", "100000000400-02-29", false),
+        ("xsd:date", "-100000000400-02-29+14:00", false),
+        ("xsd:dateTime", "100000000100-02-29T00:00:00Z", true),
+        ("xsd:dateTime", "2001-02-29T00:00:00", true),
+        ("xsd:date", "100000000100-02-29", true),
+        ("xsd:dateTime", "100000000000-12-31T24:00:00Z", false),
+        ("xsd:dateTime", "2026-01-01T24:00:00", false),
+        ("xsd:dateTime", "2026-01-01T24:00:00.000", false),
+        (
+            "xsd:dateTime",
+            "2026-01-01T24:00:00.0000000000000000001",
+            true,
+        ),
+        ("xsd:time", "24:00:00", false),
+        ("xsd:time", "24:00:00.000", false),
+        ("xsd:time", "24:00:00.0000000000000000001", true),
+        ("xsd:dateTime", "2026-01-01T00:00:00+14:01", true),
+        ("xsd:date", "2026-01-01+14:01", true),
+        ("xsd:gDay", "---31+14:01", true),
+        ("xsd:duration", "P9223372036854775808M", false),
+        ("xsd:yearMonthDuration", "P9223372036854775808M", false),
+        ("xsd:duration", "PT200000000000000000000S", false),
+        ("xsd:dayTimeDuration", "PT200000000000000000000S", false),
+        ("xsd:duration", "PT.5S", false),
+        ("xsd:duration", "PT1.S", false),
+        ("xsd:duration", "PT.S", true),
+        ("xsd:duration", "P1S", true),
+        ("xsd:yearMonthDuration", "P1M1D", true),
+        ("xsd:yearMonthDuration", "P9223372036854775808M1D", true),
+    ] {
+        rows.push((
+            lexical,
+            format!("\"{lexical}\"^^{datatype}"),
+            datatype,
+            result,
+        ));
+    }
+    let mut wrong = Vec::new();
     for (row, value, datatype, result) in rows {
         let engine = engine(
             &format!("ex:a ex:v {value} ."),
@@ -212,13 +279,11 @@ fn sh_datatype_rejects_what_the_datatype_map_calls_ill_typed() {
         let snapshot = engine.snapshot();
         let report = validate(&snapshot, &compiled(&snapshot), DEFAULT);
         assert!(report.failures.is_empty(), "{row}: {:?}", report.failures);
-        assert_eq!(
-            report.results.len(),
-            usize::from(result),
-            "{row}: {:?}",
-            report.results
-        );
+        if report.results.len() != usize::from(result) {
+            wrong.push(format!("{row} ({datatype}): {:?}", report.results));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The selection decides what is validated: one graph or all, with or without the shapes
