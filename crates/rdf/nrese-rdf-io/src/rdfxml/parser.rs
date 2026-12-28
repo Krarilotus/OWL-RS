@@ -36,6 +36,7 @@ use quick_xml::Reader;
 use quick_xml::events::attributes::Attribute as RawAttribute;
 use quick_xml::events::{BytesStart, Event};
 
+use super::writer::is_nc_name;
 use crate::blank::BlankNodes;
 use crate::error::{RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition};
 use crate::repair::LanguageStrings;
@@ -1807,24 +1808,6 @@ const INCLUSION_COST: u64 = 20;
 /// A character an XML 1.0 document may hold (`Char`, §2.2).
 fn is_xml_char(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..)
-}
-
-/// An XML `NCName` (as `rdf:ID` and `rdf:nodeID` must be).
-fn is_nc_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    let start = |c: char| {
-        c.is_alphabetic()
-            || c == '_'
-            || matches!(c, '\u{C0}'..='\u{2FF}' | '\u{370}'..='\u{1FFF}' | '\u{3001}'..='\u{D7FF}' | '\u{F900}'..='\u{FFFD}')
-    };
-    start(first) && chars.all(|c| {
-        start(c)
-            || c.is_ascii_digit()
-            || matches!(c, '-' | '.' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
-    })
 }
 
 /// Text escaped as canonical XML has it.

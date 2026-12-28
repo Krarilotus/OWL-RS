@@ -277,7 +277,8 @@ fn name_char(c: char) -> bool {
         || matches!(c, '-' | '.' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
 }
 
-fn is_nc_name(name: &str) -> bool {
+/// An XML `NCName` (as `rdf:ID` and `rdf:nodeID` must be; the reader's check too).
+pub(super) fn is_nc_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(name_start) && chars.all(name_char)
 }

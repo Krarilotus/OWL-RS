@@ -1919,15 +1919,21 @@ fn an_update_s_search_keeps_its_argument_list_beside_a_path() {
     assert!(left.contains(&found), "{left:?}");
 }
 
-/// Spec: SPARQL 1.1 §4.1.4 and §18.2.2.5: the triples of an object's `[ … ]` stand with the
-/// triple that holds it. A path among them that stays a path ends the search's basic graph
-/// pattern there, so a score asked for after it is a statement no data has; without one the
-/// score is the search's.
+/// Spec (docs/ops/http-api.md, Full-text search: an option stands next to its search, and a path that
+/// repeats parts them; SPARQL 1.1 §18.2.2.5): the triples written one after another are one basic
+/// graph pattern. The standard doesn't say where among them the triples of a `[ … ]` stand (§4.1.4);
+/// here a path in one parts no statement, so a score asked for after it is the search's. It does
+/// part its statement from the one before, so that a search of the same node in each has its own
+/// score. A path of the subject's own ends the pattern, and so does a group: a score on its other
+/// side is a statement no data has.
 #[test]
-fn a_path_in_an_object_s_own_properties_ends_a_search_s_pattern() {
+fn a_search_keeps_its_score_after_an_object_with_a_path_in_its_own_properties() {
     let engine = engine_of(
         "@prefix ex: <http://example.com/> .
-         ex:a ex:l \"alpha\" ; ex:in ex:x . ex:x ex:p ex:b . ex:u ex:p ex:a .",
+         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+         ex:a ex:l \"alpha\", \"beta\" ; ex:in ex:x . ex:x ex:p ex:b . ex:b ex:q ex:c .
+         ex:u ex:p ex:a .
+         ex:a rdf:reifies <<( ex:u ex:p ex:a )>> .",
     );
     let wrong = wrong_answers(
         &engine,
@@ -1940,6 +1946,38 @@ fn a_path_in_an_object_s_own_properties_ends_a_search_s_pattern() {
             (
                 "a repeated step",
                 "SELECT ?s ?r { ?s luc:idx \"alpha\" ; ex:in [ ex:p+ ex:b ] ; luc:score ?r }",
+                &[&["a", "1"]],
+            ),
+            (
+                "repeated steps in two objects, one in the other's own object",
+                "SELECT ?s ?r { ?s luc:idx \"alpha\" ; ex:in [ ex:p+ ex:b ] , \
+                 [ ex:p+ [ ex:q+ ex:c ] ] ; luc:score ?r }",
+                &[&["a", "1"]],
+            ),
+            (
+                "a repeated step, in an annotation (SPARQL 1.2)",
+                "SELECT ?r ?t { ex:u ex:p ex:a ~ ?r \
+                 {| luc:idx \"alpha\" ; ex:in [ ex:p+ ex:b ] ; luc:score ?t |} }",
+                &[&["a", "1"]],
+            ),
+            (
+                "a repeated step in the second of two annotations of one reifier (SPARQL 1.2)",
+                "SELECT ?r ?t { ex:u ex:p ex:a ~ ?r {| luc:idx \"alpha\" |} ~ ?r {| luc:score ?t ; ex:in [ ex:p+ ex:b ] |} }",
+                &[&["a", "1"]],
+            ),
+            (
+                "two searches of one node, a repeated step in the second one's statement",
+                "SELECT ?s ?r ?t { ?s luc:idx \"alpha\" ; luc:score ?r . ?s ex:in [ ex:p+ ex:b ] ; luc:idx \"beta\" ; luc:score ?t }",
+                &[&["a", "1", "1"]],
+            ),
+            (
+                "a repeated step of the subject's own",
+                "SELECT ?s ?r { ?s luc:idx \"alpha\" ; ex:in+ ex:x ; luc:score ?r }",
+                &[],
+            ),
+            (
+                "a repeated step, the score in another group",
+                "SELECT ?s ?r { { ?s luc:idx \"alpha\" ; ex:in [ ex:p+ ex:b ] } { ?s luc:score ?r } }",
                 &[],
             ),
             (
@@ -1961,6 +1999,40 @@ fn a_path_in_an_object_s_own_properties_ends_a_search_s_pattern() {
                 "a list at one end, a repeated step in the other",
                 "SELECT ?o { (ex:l \"alpha\") ^text:query [ ex:in ?o ; ex:in+ ex:x ] }",
                 &[&["x"]],
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §4.1.4 and §18.2.2.5: the triples of a `[ … ]` may be written behind their
+/// statement's own, so nothing stands between that and the one before: one basic graph pattern, in
+/// which a search has its option. The guide names it as a limit (docs/ops/http-api.md, Full-text
+/// search).
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_search_takes_its_score_from_the_next_statement_before_a_path_in_brackets() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> .
+         ex:a ex:l \"alpha\" ; ex:in ex:x . ex:x ex:p ex:b .",
+    );
+    let wrong = wrong_answers(
+        &engine,
+        &[
+            (
+                "side by side",
+                "SELECT ?s ?r { ?s luc:idx \"alpha\" . ?s luc:score ?r ; ex:in [ ex:p+ ex:b ] }",
+                &[&["a", "1"]],
+            ),
+            (
+                "a FILTER between",
+                "SELECT ?s ?r { ?s luc:idx \"alpha\" FILTER(?s != ex:b) ?s luc:score ?r ; ex:in [ ex:p+ ex:b ] }",
+                &[&["a", "1"]],
+            ),
+            (
+                "the search's list written out before",
+                "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> SELECT ?s { _:k rdf:first \"alpha\" ; rdf:rest rdf:nil . ?s text:query _:k ; ex:in [ ex:p+ ex:b ] }",
+                &[&["a"]],
             ),
         ],
     );
