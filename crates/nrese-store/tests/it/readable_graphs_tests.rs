@@ -340,6 +340,50 @@ fn a_status_under_owl2_dl_is_bounded_beside_a_hidden_ill_typed_literal() {
     assert!(bounded(0) && bounded(1), "by prefix and by list: {work:?}");
 }
 
+/// Spec (docs/spec/reasoning-semantics.md, a reader of some graphs is told of `owl:hasKey rdf:nil`
+/// stated in a graph they read): over the plain `owl2-rl` closure, a status is told of a key of
+/// theirs and of none they can't read, and takes no more of the index beside 1,000 of those than
+/// beside 20.
+#[cfg(debug_assertions)]
+#[test]
+fn a_key_without_a_property_is_sought_in_its_readers_graphs() {
+    const KEY: &str = "the data holds a key without a property: ";
+    let work = [20, 1_000].map(|hidden| {
+        let mut data = "@prefix : <http://e/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                        <http://e/mine/g> { :x :p :y . } <http://e/theirs/g> {"
+            .to_owned();
+        for i in 0..hidden {
+            data += &format!(" :C{i} owl:hasKey () .");
+        }
+        let own = "} <http://e/mine/keys> { :Mine owl:hasKey () . }";
+        ["}", own].map(|more| {
+            let store = StoreService::new(StoreConfig {
+                ql_rewriting: QlRewritingMode::Off,
+                ..StoreConfig::in_memory()
+            })
+            .unwrap();
+            crate::support::load_past_the_pipeline(&store, &format!("{data}{more}"));
+            store.rematerialise(Ruleset::Owl2Rl).unwrap();
+            store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+            // By prefix: the list doesn't name the graph of the reader's own key.
+            let [(_, scope), _] = readers(1);
+            answer(&store, LINKS, &scope);
+            store.clear_query_cache();
+            let before = index_work();
+            let (rows, label, reasons) = answer(&store, LINKS, &scope);
+            let after = index_work();
+            assert_eq!((rows, label.as_str()), (1, "sound-only"), "{reasons:?}");
+            let told: Vec<_> = reasons.iter().filter(|r| r.starts_with(KEY)).collect();
+            let mine = told.iter().all(|r| r.contains("<http://e/Mine>"));
+            assert!(mine && told.len() == usize::from(more == own), "{told:?}");
+            std::array::from_fn::<_, 3, _>(|i| after[i] - before[i])
+        })
+    });
+    let [few, many] = &work;
+    let bounded = |i: usize| (0..3).all(|w| many[i][w] <= few[i][w] + [20, 20, 400][w]);
+    assert!(bounded(0) && bounded(1), "beside 20 and 1,000: {work:?}");
+}
+
 const UNTOLD: &str = "the rules may equate two literals as one value";
 const UNCHECKED: &str = "literal evidence could not be checked over the data read";
 const GRANT: &str = "the reader can't read every graph";

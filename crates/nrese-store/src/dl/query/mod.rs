@@ -1750,19 +1750,22 @@ const BUILT_IN_ONTOLOGIES: [&str; 4] = [
 /// doesn't have (Structural Specification §9.5): of several, the class whose name sorts first,
 /// so that the order the store met them in, which a graph the reader can't read may decide,
 /// doesn't show. A reader of every graph is told of `owl:hasKey rdf:nil` and of a list equal to
-/// `rdf:nil`; one of some graphs (`access`) only of the first, stated in a graph it reads: the
+/// `rdf:nil`; one of some graphs (`own`) only of the first, stated in a graph it reads: the
 /// equality may stand in one it can't.
 pub(crate) fn key_without_property(
     snapshot: &Snapshot,
-    access: Option<&nrese_sparql::GraphAccess>,
+    own: Option<&ReadableGraphs<'_>>,
 ) -> Option<String> {
     let told = |snapshot: &Snapshot| {
         let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
         let nil = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#nil")?;
         let key = id("http://www.w3.org/2002/07/owl#hasKey")?;
-        let model = access.map_or(ReadModel::Materialised, |_| ReadModel::Asserted);
-        let class = (snapshot.quads_for_pattern_in(model, &any_graph(None, Some(key), Some(nil))))
-            .filter(|q| access.is_none_or(|a| a.patterns.allows_id(snapshot, q.graph)))
+        let keys = any_graph(None, Some(key), Some(nil));
+        let keys: Box<dyn Iterator<Item = _>> = match own {
+            None => Box::new(snapshot.quads_for_pattern_in(ReadModel::Materialised, &keys)),
+            Some(own) => Box::new(own.stated(keys)),
+        };
+        let class = keys
             .map(|q| match snapshot.decode(q.subject) {
                 Some(class @ Term::NamedNode(_)) => class.to_string(),
                 // A label would differ from load to load; it sorts after every `<iri>`.
@@ -1773,6 +1776,7 @@ pub(crate) fn key_without_property(
             "the data holds a key without a property: {class}; OWL 2 has no such key"
         ))
     };
+    let access = own.map(|own| own.access);
     of_the_version(snapshot, access, |kept| &kept.key_without_property, told)
 }
 

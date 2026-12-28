@@ -3041,9 +3041,9 @@ impl StoreService {
             ),
         };
         status.incomplete("rules", reason);
-        let access = prepared.access().map(|a| &**a);
+        let own = self.readable_graphs(prepared, at.snapshot());
         if status.regime == Some(nrese_sparql::Regime::Owl2Rl)
-            && let Some(key) = crate::dl::query::key_without_property(at.snapshot(), access)
+            && let Some(key) = crate::dl::query::key_without_property(at.snapshot(), own.as_ref())
         {
             status.incomplete("rules", key);
         }
@@ -3053,7 +3053,7 @@ impl StoreService {
             "rules",
             Some(at.snapshot()),
             self.canonical_spelling_read(prepared, at.snapshot()),
-            self.readable_graphs(prepared, at.snapshot()).as_ref(),
+            own.as_ref(),
         );
         Some(status)
     }
