@@ -18,8 +18,7 @@
 //! cargo run --release -p nrese-store --example perf_lab -- generate KIND OUT [key=value]...
 //! ```
 //!
-//! - **Data:** `--load` bulk-loads files (a statement it can't read ends the run, but for the
-//!   `--quarantined N` or more that a file is known to have), into memory or, with `--store`, into an on-disk
+//! - **Data:** `--load` bulk-loads files, into memory or, with `--store`, into an on-disk
 //!   store. `--store` alone reopens a store loaded earlier, which skips the load on reruns.
 //!   After a load (and its reasoning) the planner's statistics are prepared before the
 //!   queries, as the server's load command does, timed apart (`statistics_ms`).
@@ -533,7 +532,6 @@ struct Args {
     cache_bytes: usize,
     cache_hits: bool,
     empty_cache: bool,
-    quarantined: u64,
     /// A durable store's automatic checkpoint threshold, in WAL bytes (unset: the default).
     checkpoint_after_wal_bytes: Option<u64>,
     duration: Duration,
@@ -608,7 +606,6 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         cache_bytes: 0,
         cache_hits: false,
         empty_cache: false,
-        quarantined: 0,
         checkpoint_after_wal_bytes: None,
         duration: Duration::from_secs(10),
         threads: None,
@@ -709,11 +706,6 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
             }
             "--cache-hits" => args.cache_hits = true,
             "--empty-cache" => args.empty_cache = true,
-            "--quarantined" => {
-                args.quarantined = value()?
-                    .parse()
-                    .map_err(|e| format!("--quarantined: {e}"))?;
-            }
             "--checkpoint-after-wal-bytes" => {
                 args.checkpoint_after_wal_bytes = Some(
                     value()?
@@ -1508,14 +1500,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// An error if `loaded` quarantined statements it couldn't read: a measurement over input
 /// that wasn't read is none. The lab loads as the store does by default (quarantine), and
 /// stops after such a load (D16-546: N-Quads named `.nt` "loaded 0 quads", no error).
-/// The lab is also built over older releases: only fields that v1.5.0 has. `bad` is how many the file is
-/// known to have at the least (`--quarantined`): releases count the statements of one bad element
-/// differently, so who asks checks how many were loaded.
-fn all_read(
-    loaded: &nrese_store::BulkLoadReport,
-    bad: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if loaded.quarantined == bad || (bad > 0 && loaded.quarantined > bad) {
+/// The lab is also built over older releases: only fields that v1.5.0 has.
+fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::error::Error>> {
+    if loaded.quarantined == 0 {
         return Ok(());
     }
     let first: String = loaded
@@ -1524,7 +1511,7 @@ fn all_read(
         .map(|example| format!("\n  {}:{}: {}", example.file, example.line, example.reason))
         .collect();
     Err(format!(
-        "the load could not read {} statements or more, not {bad} (load {}), the first:{first}",
+        "the load could not read {} statements or more (load {}), the first:{first}",
         loaded.quarantined,
         loaded.load.as_deref().unwrap_or_default()
     )
@@ -1705,7 +1692,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         report
             .sections
             .push(("quarantined", loaded.quarantined.to_string()));
-        all_read(&loaded, args.quarantined)?;
+        all_read(&loaded)?;
         if let Some(peak) = nrese_exec::memory::window_peak_bytes() {
             report
                 .sections
@@ -1832,13 +1819,12 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
     }
     let mut validated = None;
     if let Some(shapes) = &args.shapes {
-        let loaded = store.bulk_load(&BulkLoadRequest {
+        all_read(&store.bulk_load(&BulkLoadRequest {
             files: vec![shapes.clone()],
             replace: false,
             graph: GraphTarget::NamedGraph(nrese_store::DEFAULT_SHAPES_GRAPH.to_owned()),
             invalid: None,
-        })?;
-        all_read(&loaded, 0)?;
+        })?)?;
         let mut times = Vec::new();
         let mut results = 0;
         let mut last = None;
