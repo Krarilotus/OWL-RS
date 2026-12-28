@@ -1,0 +1,1 @@
+large-file-lines	+61	the join of a group with its calls and searches is made in native/federation.rs, and native/mod.rs hands it the filter around the group and gives it a step in EXPLAIN: these ask whether a row passes; the question itself has a module of its own, native/passing.rs

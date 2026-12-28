@@ -39,6 +39,7 @@ pub fn geometry_literal(term: &nrese_rdf::Term) -> Option<(String, ::geo::Geomet
     geo::parse(term).map(|shape| (shape.crs, shape.geometry))
 }
 mod output;
+mod passing;
 mod path_joins;
 mod paths;
 pub(crate) mod pattern;
@@ -2624,8 +2625,17 @@ impl<'a> Context<'a> {
     }
 
     fn eval(&self, pattern: &GraphPattern) -> NativeResult<Solutions> {
+        self.eval_by(pattern, |step| self.eval_cached(pattern, step))
+    }
+
+    /// `run`, which evaluates `pattern`, given its step in EXPLAIN's trace, if there is one.
+    fn eval_by(
+        &self,
+        pattern: &GraphPattern,
+        run: impl FnOnce(Option<usize>) -> NativeResult<Solutions>,
+    ) -> NativeResult<Solutions> {
         let Some(trace) = &self.trace else {
-            return (self.eval_cached(pattern, None)).map_err(|error| self.cause(error));
+            return run(None).map_err(|error| self.cause(error));
         };
         let depth = self.depth.get();
         // The plan's estimate of what this operator gives (`estimate`), as `plan_query`
@@ -2655,7 +2665,7 @@ impl<'a> Context<'a> {
         }
         self.depth.set(depth + 1);
         let start = Instant::now();
-        let result = (self.eval_cached(pattern, Some(index))).map_err(|error| self.cause(error));
+        let result = run(Some(index)).map_err(|error| self.cause(error));
         self.bgp_line.set(None);
         self.depth.set(depth);
         if let Ok(solutions) = &result {
@@ -2970,7 +2980,7 @@ impl<'a> Context<'a> {
                     .iter()
                     .any(|input| matches!(input, GraphPattern::Service { .. })) =>
             {
-                self.service_join(inputs)
+                self.service_join(inputs, None)
             }
             GraphPattern::LeftJoin {
                 left,
@@ -3080,7 +3090,13 @@ impl<'a> Context<'a> {
                     self.filter(solutions, expr)
                 }
                 other => {
-                    let solutions = self.eval(other)?;
+                    let call = |p: &GraphPattern| matches!(p, GraphPattern::Service { .. });
+                    let solutions = match other {
+                        GraphPattern::Join { inputs } if inputs.iter().any(call) => {
+                            self.eval_by(other, |_| self.service_join(inputs, Some(expr)))?
+                        }
+                        _ => self.eval(other)?,
+                    };
                     self.filter(solutions, expr)
                 }
             },

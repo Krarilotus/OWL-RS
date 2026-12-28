@@ -110,7 +110,7 @@ pub(super) fn probing(
 }
 
 /// The search `inner` (the block of `SERVICE nrv:search`) states.
-fn parse(inner: &GraphPattern) -> Result<Search, QueryEvaluationError> {
+pub(super) fn parse(inner: &GraphPattern) -> Result<Search, QueryEvaluationError> {
     let GraphPattern::Bgp { patterns } = inner else {
         return Err(argument("the block is triple patterns on one variable"));
     };

@@ -7,8 +7,9 @@ use nrese_engine::vector::{DATATYPE, lexical};
 use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, Quad, Term};
 use nrese_sparql::{
-    QueryEvaluationError, QueryOptions, QueryResults, ResultCache, ServiceCall, ServiceClient,
-    ServiceResults, Services, UpdateOptions, apply_update, evaluate_query,
+    GraphAccess, QueryEvaluationError, QueryOptions, QueryResults, ResultCache, ServiceCall,
+    ServiceClient, ServiceResults, Services, UpdateOptions, apply_update, evaluate_query,
+    explain_query,
 };
 use nrese_sparql_syntax::SparqlParser;
 
@@ -234,21 +235,356 @@ fn an_endpoint_after_the_last_search_is_sent_only_the_rows_a_filter_around_the_g
     }
 }
 
-/// Spec: the same for an endpoint written before the search: where no row passes, its answer adds
-/// none, so one that is down fails no query.
+/// Where a call may stand in a group with a search: each with the group's text, and whether `?ep` is
+/// bound where the FILTER stands.
+fn placed(call: &str) -> [(&'static str, String, bool); 9] {
+    let items = "?a :emb ?v ; :ep ?ep .";
+    let apart = format!("?a :is ?k ; :ep ?ep . {call}");
+    [
+        ("after", format!("{items} {SEARCH} {call}"), true),
+        ("before", format!("{items} {call} {SEARCH}"), true),
+        (
+            "OPTIONAL after",
+            format!("{items} {SEARCH} OPTIONAL {{ {call} }}"),
+            true,
+        ),
+        (
+            "OPTIONAL before",
+            format!("{items} OPTIONAL {{ {call} }} {SEARCH}"),
+            true,
+        ),
+        (
+            "GRAPH after",
+            format!("?a :emb ?v . {SEARCH} GRAPH :g {{ {apart} }}"),
+            true,
+        ),
+        (
+            "GRAPH before",
+            format!("?a :emb ?v . GRAPH :g {{ {apart} }} {SEARCH}"),
+            true,
+        ),
+        (
+            "subquery after",
+            format!("?a :emb ?v . {SEARCH} {{ SELECT ?a ?c {{ {apart} }} }}"),
+            false,
+        ),
+        (
+            "subquery before",
+            format!("?a :emb ?v . {{ SELECT ?a ?c {{ {apart} }} }} {SEARCH}"),
+            false,
+        ),
+        (
+            "UNION beside",
+            format!("?a :emb ?v . {SEARCH} {{ {apart} }} UNION {{ ?a :no ?c }}"),
+            false,
+        ),
+    ]
+}
+
+/// Groups of two items, of twenty and of seventy, the search first from fifty on.
+const SIZES: [usize; 3] = [0, 20, 70];
+
+/// Spec: SPARQL 1.1 §18.5: where no row of a group passes the FILTER around it, no answer of an
+/// endpoint adds one, wherever its call stands: it isn't asked, so one that is down fails no query.
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
-fn an_endpoint_before_a_search_is_not_asked_if_no_row_passes_a_filter_around_the_group() {
-    let query = format!(
-        "SELECT ?a ?c {{ {{ SELECT * {{ ?a :emb ?v ; :ep ?ep . SERVICE ?ep {{ ?a :q ?c }} {SEARCH} }} }}
-         FILTER(?a = :none) }}"
+fn no_endpoint_is_asked_where_no_row_of_the_group_passes() {
+    let mut wrong = Vec::new();
+    for more in SIZES {
+        let world = World::new(DOWN, None, more);
+        for name in ["?ep".to_owned(), format!("<{DOWN}>")] {
+            for (place, group, bound) in placed(&format!("SERVICE {name} {{ ?a :q ?c }}")) {
+                let filters = [
+                    "?a = :none",
+                    "?a = :none && ?a != :f",
+                    "!isIRI(?a)",
+                    "?ep = :none",
+                ];
+                for filter in &filters[..if bound { 4 } else { 3 }] {
+                    for around in [
+                        format!("{{ SELECT * {{ {group} }} }}"),
+                        format!("GRAPH :g {{ {group} }}"),
+                    ] {
+                        for select in ["SELECT", "SELECT DISTINCT"] {
+                            let query = format!("{select} ?a ?c {{ {around} FILTER({filter}) }}");
+                            let got = world.answer(&query, None);
+                            if got != (Ok(String::new()), 0) {
+                                wrong.push(format!("{more} {place}: {query}: {got:?}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong: {:#?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
     );
-    let world = World::new(DOWN, None, 0);
-    assert_eq!(
-        world.answer(&query, None),
-        (Ok(String::new()), 0),
-        "{query}"
+}
+
+/// Spec: SPARQL 1.1 §18.5: the FILTER chooses among the rows of the group, whose search ranks all of
+/// them: `:n` with its answer where the FILTER lets it pass, whether the FILTER picks few rows, many or
+/// none, and however many there are.
+#[test]
+fn a_filter_around_a_group_gives_the_rows_of_the_group_that_pass() {
+    let mut wrong = Vec::new();
+    for more in SIZES {
+        let world = World::new(UP, None, more);
+        for (place, group, _) in placed(&format!("SERVICE <{UP}> {{ ?a :q ?c }}")) {
+            for (filter, passes) in [
+                ("?a = :none", false),
+                ("?a = :f", false),
+                ("?a = :n", true),
+                (":n = ?a", true),
+                ("sameTerm(?a, :n)", true),
+                ("?a IN (:n, :f)", true),
+                ("?a != :none", true),
+                ("?a != :n", false),
+                ("?a = :n && RAND() < 2", true),
+                ("?a = :n || ?a = :f", true),
+                ("STRENDS(STR(?a), \"n\")", true),
+                ("STRENDS(STR(?a), \"none\")", false),
+                ("?a = :n && EXISTS { ?a :is ?k2 }", true),
+                ("?a = :n && NOT EXISTS { ?a :is ?k2 }", false),
+            ] {
+                let query =
+                    format!("SELECT ?a ?c {{ {{ SELECT * {{ {group} }} }} FILTER({filter}) }}");
+                let (got, _) = world.answer(&query, None);
+                if got.as_deref() != Ok(if passes { "n on" } else { "" }) {
+                    wrong.push(format!("{more} {place}: {query}: {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong: {:#?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
     );
+}
+
+/// Spec: SPARQL 1.1 §17.4.1.4 and §18.6: an `EXISTS` is tested for the rows of the group, and a call
+/// in it made for them: once for the one row the search leaves, not once more to see whether any row
+/// passes. A part of the FILTER that draws a value is evaluated for the group's rows alone as well,
+/// beside a part that lets none pass too; `NOW()` is one value in the whole query.
+#[test]
+fn a_filter_that_calls_or_draws_is_evaluated_for_the_rows_of_the_group_alone() {
+    let mut wrong = Vec::new();
+    for more in SIZES {
+        let world = World::new(UP, None, more);
+        let own = format!("?a :emb ?v ; :ep ?ep . {SEARCH}");
+        let called = format!("{own} SERVICE <{UP}> {{ ?a :q ?c }}");
+        let before =
+            format!("?a :emb ?v ; :ep ?ep . SERVICE SILENT <{UP}> {{ ?a :q ?c }} {SEARCH}");
+        let calls = format!("EXISTS {{ SERVICE <{UP}> {{ ?a :q ?o }} }}");
+        let searches = format!(
+            "EXISTS {{ ?a :emb ?v2 . {} }}",
+            SEARCH.replace("?v ", "?v2 ")
+        );
+        let kinds = [
+            (calls.as_str(), 1),
+            (searches.as_str(), 0),
+            ("RAND() < 2", 0),
+            ("STRLEN(STR(UUID())) > 9", 0),
+            ("STRLEN(STRUUID()) > 9", 0),
+            ("ISBLANK(BNODE())", 0),
+            ("NOW() = NOW()", 0),
+        ];
+        for (part, requests) in kinds {
+            for (group, asked) in [(&own, 0), (&called, 1), (&before, usize::MAX)] {
+                for (filter, rows) in [
+                    (part.to_owned(), "n"),
+                    (format!("?a = :n && {part}"), "n"),
+                    (format!("?a = :none && {part}"), ""),
+                    (format!("?a = IF({part}, :n, :none)"), "n"),
+                ] {
+                    // Before a search that goes first a call is made for the hits it tries.
+                    let most = match (rows, asked) {
+                        ("", _) => 0,
+                        (_, usize::MAX) => usize::MAX,
+                        _ => asked + requests,
+                    };
+                    for query in [
+                        format!("SELECT ?a {{ {{ SELECT * {{ {group} }} }} FILTER({filter}) }}"),
+                        format!("SELECT ?a {{ {group} FILTER({filter}) }}"),
+                    ] {
+                        let (got, sent) = world.answer(&query, None);
+                        if got.as_deref() != Ok(rows) || sent > most {
+                            wrong.push(format!("{more}: {query}: {got:?}, {sent} requests"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong: {:#?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+}
+
+/// Spec: docs/ops/http-api.md, Vector similarity search: options are taken as given or refused. A
+/// search that refuses its own is an error, whether or not a row passes the FILTER around its group.
+#[test]
+fn a_search_that_is_refused_is_an_error_where_no_row_passes_too() {
+    for more in SIZES {
+        let world = World::new(UP, None, more);
+        for (option, why) in [
+            ("nrv:k 0", "nrv:k"),
+            ("nrv:nosuch 1", "nosuch"),
+            ("nrv:metric \"no\"", "nrv:metric"),
+        ] {
+            let search = SEARCH.replace("nrv:k 1", option);
+            // The group's own search, and one in a part that isn't evaluated where none passes.
+            for own in [search.clone(), format!("OPTIONAL {{ {search} }} {SEARCH}")] {
+                let query = format!(
+                    "SELECT ?a {{ {{ SELECT * {{ ?a :emb ?v . {own} }} }} FILTER(?a = :none) }}"
+                );
+                let (got, _) = world.answer(&query, None);
+                assert!(
+                    got.as_ref().is_err_and(|e| e.contains(why)),
+                    "{more}: {query}: {got:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Spec: SPARQL 1.1 §18.5: a group of which no row passes the FILTER around it is empty, whatever
+/// joins its parts: a search needs no value for the vector a call would have brought it, and a call
+/// that shares no name with the rows isn't made.
+#[test]
+fn a_group_of_which_no_row_passes_is_not_gone_through() {
+    for more in SIZES {
+        let world = World::new(UP, None, more);
+        let near = SEARCH.replace("\"[1.0, 0.0]\"^^<urn:nrese:vector:vector>", "?c");
+        assert_ne!(near, SEARCH);
+        for name in ["?ep".to_owned(), format!("<{UP}>")] {
+            for (item, search) in [("?a", near.as_str()), ("?other", SEARCH)] {
+                let call = format!("SERVICE {name} {{ {item} :q ?c }}");
+                for filter in ["?a = :none", "!isIRI(?a)"] {
+                    let query = format!(
+                        "SELECT ?a {{ {{ SELECT * {{ ?a :emb ?v ; :ep ?ep . {call} {search} }} }} \
+                         FILTER({filter}) }}"
+                    );
+                    let answer = world.answer(&query, None);
+                    assert_eq!(answer, (Ok(String::new()), 0), "{more}: {query}");
+                }
+            }
+        }
+    }
+}
+
+/// Spec: docs/ops/config-reference.md, federation: a call is an error where the server makes none, and
+/// for a requester who may make none. A query that names its endpoint is refused though no row passes
+/// the FILTER around it; where the rows name it, there is an endpoint to refuse only if one passes.
+#[test]
+fn a_call_nobody_may_make_is_refused_where_an_endpoint_is_named() {
+    for more in SIZES {
+        let world = World::new(UP, None, more);
+        let mut reader = GraphAccess::default();
+        reader.patterns.default_graph = true;
+        reader.patterns.graphs = vec!["http://example.com/g".into()];
+        for (services, access, why) in [
+            (None, None, "federation is not enabled"),
+            (
+                Some(Services(world.far.clone())),
+                Some(Arc::new(reader)),
+                "may not call other endpoints",
+            ),
+        ] {
+            for (name, filter, refused) in [
+                (format!("<{UP}>"), "?a = :none", true),
+                ("?ep".into(), "?a = :none", false),
+                (format!("<{UP}>"), "?a = :n", true),
+                ("?ep".into(), "?a = :n", true),
+            ] {
+                let call = format!("SERVICE {name} {{ ?a :q ?c }}");
+                for (place, group, _) in &placed(&call) {
+                    let query = format!(
+                        "{PREFIXES}SELECT ?a ?c {{ {{ SELECT * {{ {group} }} }} FILTER({filter}) }}"
+                    );
+                    let parsed = SparqlParser::new().parse_query(&query).unwrap();
+                    let options = QueryOptions {
+                        services: services.clone(),
+                        access: access.clone(),
+                        ..QueryOptions::default()
+                    };
+                    let snapshot = world.local.snapshot();
+                    let got = match evaluate_query(&snapshot, &parsed, &options) {
+                        Ok(QueryResults::Solutions(rows)) => {
+                            rows.collect::<Result<Vec<_>, _>>().map(|rows| rows.len())
+                        }
+                        Ok(_) => panic!("a SELECT"),
+                        Err(error) => Err(error),
+                    };
+                    let got = got.map_err(|error| error.to_string());
+                    // `?ep` may have no value yet where its call stands: an error as well.
+                    let right = match refused {
+                        true => got
+                            .as_ref()
+                            .is_err_and(|e| e.contains(why) || name == "?ep"),
+                        false => got == Ok(0),
+                    };
+                    assert!(right, "{more} {place} {why}: {query}: {got:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Spec: docs/ops/http-api.md, `explain=true`: a step for each operator that ran, and for each call
+/// whether it was made, with its requests, or not, and why.
+#[test]
+fn explain_tells_the_calls_made_and_those_no_row_needed() {
+    let world = World::new(UP, None, 20);
+    let steps = |name: &str, filter: &str| {
+        let group = format!("?a :emb ?v ; :ep ?ep . {SEARCH} SERVICE {name} {{ ?a :q ?c }}");
+        let query =
+            format!("{PREFIXES}SELECT ?a ?c {{ {{ SELECT * {{ {group} }} }} FILTER({filter}) }}");
+        let query = SparqlParser::new().parse_query(&query).unwrap();
+        let options = QueryOptions {
+            services: Some(Services(world.far.clone())),
+            ..QueryOptions::default()
+        };
+        let ran = explain_query(&world.local.snapshot(), &query, &options).unwrap();
+        let steps = ran
+            .steps
+            .into_iter()
+            .map(|step| (step.operator, step.detail));
+        steps.collect::<Vec<(String, String)>>()
+    };
+    for name in ["?ep".to_owned(), format!("<{UP}>")] {
+        for (filter, call, detail) in [
+            ("?a = :n", "called", format!("<{UP}>")),
+            (
+                "?a = :none",
+                "not called",
+                format!("{name}: no row needed it"),
+            ),
+        ] {
+            let steps = steps(&name, filter);
+            let told: Vec<_> = steps
+                .iter()
+                .filter(|(step, _)| step.ends_with("called"))
+                .collect();
+            assert_eq!(
+                told,
+                [&(call.to_owned(), detail)],
+                "{name} {filter}: {steps:?}"
+            );
+            // The group's own join and the one with the call.
+            let joins = steps
+                .iter()
+                .filter(|(step, detail)| step == "join" && detail.is_empty());
+            assert_eq!(joins.count(), 2, "{name} {filter}: {steps:?}");
+        }
+    }
 }
 
 /// Whether a FILTER lets an item pass.
