@@ -829,6 +829,13 @@ fn equal_terms(snapshot: &Snapshot) -> bool {
     })
 }
 
+/// Whether `snapshot` holds `same_as` from `t` to another term.
+fn equated(snapshot: &Snapshot, same_as: TermId, t: TermId) -> bool {
+    let equal = any_graph(Some(t), Some(same_as), None);
+    let mut equal = snapshot.quads_for_pattern_in(ReadModel::Materialised, &equal);
+    equal.any(|q| q.object != t)
+}
+
 /// The statements of any graph with these terms.
 fn any_graph(s: Option<TermId>, p: Option<TermId>, o: Option<TermId>) -> QuadPattern {
     let mut pattern = QuadPattern::all();
@@ -897,17 +904,14 @@ fn by_ontology_within(
     let Some(same_as) = same_as.filter(|_| equal) else {
         return Some(None);
     };
-    let equated = |t: TermId| {
-        let equal = any_graph(Some(t), Some(same_as), None);
-        let mut equal = snapshot.quads_for_pattern_in(ReadModel::Materialised, &equal);
-        equal.any(|q| q.object != t)
-    };
     let mut poll = Poll::new(stop).ok()?;
     for predicate in describing(snapshot) {
         let stated = any_graph(None, Some(predicate), None);
         for quad in snapshot.quads_for_pattern_in(ReadModel::Asserted, &stated) {
             poll.tick(1).ok()?;
-            if quad.subject.kind() == TermKind::BlankNode && equated(quad.subject) {
+            if quad.subject.kind() == TermKind::BlankNode
+                && equated(snapshot, same_as, quad.subject)
+            {
                 return Some(Some(format!(
                     "a blank node that describes a class, a property or a data range, or is a \
                      list's cell, is also an individual equal to another, which OWL 2 DL equates \
@@ -932,7 +936,7 @@ fn by_ontology_within(
     names.dedup();
     for name in names {
         poll.tick(1).ok()?;
-        if equated(TermId::from_raw(name)) {
+        if equated(snapshot, same_as, TermId::from_raw(name)) {
             let term = snapshot.decode(TermId::from_raw(name));
             let name = term.map_or_else(|| format!("term {name}"), |term| term.to_string());
             return Some(Some(format!(
@@ -976,6 +980,11 @@ const SPELLING: &str = "a stored value written another way doesn't match it, tho
 /// Why a value [`compared_values`] names may give wrong rows.
 const COMPARED: &str = "two spellings of one value are two terms to the store, which compares \
                         terms, though OWL 2 compares values";
+
+/// Why a path that can match no step may miss rows ([`equal_at_no_step`]).
+const NO_STEP: &str = "the query has a path that can match no step, and the data read holds \
+                       `owl:sameAs` between two names: with no step the store pairs a name only \
+                       with itself, OWL 2 with every name equal to it";
 
 /// The one rule of every path's status under an OWL 2 regime, composed last onto it (by
 /// both DL entry points, [`plan_status`] and [`answer`], after the bounds; over a ruleset's
@@ -1060,7 +1069,7 @@ pub(crate) struct Reads {
     /// [`typed_constant`]'s.
     constant: std::sync::OnceLock<Option<String>>,
     /// [`compared_values`]'.
-    compared: std::sync::OnceLock<analysis::SpellingComparisons>,
+    compared: std::sync::OnceLock<(analysis::SpellingComparisons, analysis::NoStepEnds)>,
     /// [`predicates`]', for [`annotation_rule`].
     predicates: std::sync::OnceLock<Vec<Option<String>>>,
     /// [`closure_reach`]'s, asked only under `owl2-dl`: one for the prepared query and its copies
@@ -1085,7 +1094,11 @@ impl Reads {
     }
 
     fn spelling_comparisons(&self, query: &Query) -> &SpellingComparisons {
-        self.compared.get_or_init(|| compared_values(query))
+        &self.compared.get_or_init(|| compared_values(query)).0
+    }
+
+    fn no_step_ends(&self, query: &Query) -> &analysis::NoStepEnds {
+        &self.compared.get_or_init(|| compared_values(query)).1
     }
 
     pub(crate) fn compares_objects(&self, query: &Query) -> bool {
@@ -1170,8 +1183,27 @@ fn lowerings(
     if let Some(reason) = spelling_reason(query, reads, snapshot, canonical) {
         completeness.incomplete(source, reason);
     }
+    if !canonical && snapshot.is_some_and(|s| equal_at_no_step(query, reads, s)) {
+        completeness.incomplete(source, NO_STEP.to_owned());
+    }
     annotation_rule(completeness, (query, reads), source, snapshot);
     true
+}
+
+/// Whether an equality of `snapshot` can matter to one of `query`'s paths that can match no
+/// step: one of a term that the path names at an end, or any where it names none. A reader of some
+/// graphs isn't asked for: such a path is a comparison, which [`spelling_reason`] marks for them.
+fn equal_at_no_step(query: &Query, reads: &Reads, snapshot: &Snapshot) -> bool {
+    let id = |t: &Term| snapshot.lookup(t.as_ref());
+    let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into());
+    let (None, Some(same_as)) = (&reads.access, same_as) else {
+        return false;
+    };
+    let mut ends = reads.no_step_ends(query).iter();
+    ends.any(|named| match &named[..] {
+        [] => of_the_version(snapshot, None, |kept| &kept.equal_terms, equal_terms),
+        named => (named.iter().filter_map(id)).any(|t| equated(snapshot, same_as, t)),
+    })
 }
 
 /// A comparison is checked against its read's equality before seeking stored literals.
