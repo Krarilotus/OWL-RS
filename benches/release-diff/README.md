@@ -29,7 +29,7 @@ ends with 0, which then means "nothing to compare" and not "nothing lost".
 job's `differences.tsv` and a count's JSON (`night.sh report JOB --json`). The page says which commit each is of; one against another
 release excuses nothing. The command ends with 1 for a loss in the first list, with `--cut`, for a release, for one in either; else
 with 75 where a part has no verdict or an entry of `known.toml` no longer holds, else with 0. A counted row that the line has lost too
-is the head's own again where it stands above the line's figure by more than its bound.
+is the head's own again where it stands above the line's figure by more than its bound, both spreads taken off.
 
 ## The answers alone
 

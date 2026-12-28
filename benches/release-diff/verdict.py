@@ -152,8 +152,9 @@ def told(file):
                                          "accepted by its bound in night.toml" if row["says"] != "planted" and row.get("change", 0) > table.get("bound", 0) else
                                          "not known" if row.get("doubt") else "")
         sees = "; ".join(dict.fromkeys([*([f"{100 * row['change']:+.2f} % instructions"] if "change" in row else [row["says"], *row["why"]]), *row.get("doubt", [])]))
-        if word:
-            found.append((word, row["row"], word if word == "SLOWER" else f"{sees}, {row.get('answered')}", sees, row))
+        if word:  # how it stands: by what the head answered, as the figures in the sentence differ from job to job
+            stands = "; ".join([word, *(why for why in row["why"] if why.startswith("after answered") and word != "SLOWER"), f"{row.get('answered')}" * (row["says"] == "not comparable")])
+            found.append((word, row["row"], stands, sees, row))
     return table["pair"].split(" to ") if table["pair"] else ["", ""], found
 
 
@@ -172,7 +173,8 @@ def page(report, count, *line):
     for file in (file for file in line if file != "--cut"):
         (release, head), some = told(file)
         same = release != "" and release in (of[0], pair[0])
-        others.append(f"The line's {'count' if str(file).endswith('.json') else 'answers'}: {head or 'not told'} against {release or 'not told'}{'' if same else ', another release: it excuses nothing'}")
+        of_what = f"{head} against {release}{'' if same else ', another release: it excuses nothing'}" if release else "the file doesn't tell what it is of: it excuses nothing"
+        others.append(f"The line's {'count' if str(file).endswith('.json') else 'answers'}: {of_what}")
         has |= {(name, new): row for _, name, new, _, row in some} if same else {}
     for word, name, new, sees, row in asked + counted:
         old = word in LOSSES and (name, new) in has and not (word == "SLOWER" and rose(row, has[name, new], table["bound"]))

@@ -32,7 +32,7 @@ read -r release _ < <(python benches/count/night.py release)
 head=$(git rev-parse -q --verify "${1:-HEAD}^{commit}") && release=$(git rev-parse -q --verify "${2:-$release}^{commit}") \
   && line=$(git merge-base "$head" refs/remotes/origin/refactor/engine-v2) || { fleet_say "no such commit, or no line to compare with"; exit 2; }
 for input in ${3:+${3//,/ }}; do
-  [ "$input" = all ] || grep -q "^\"$input\" = " benches/release-diff/known.toml || { fleet_say "no such input: $input (known.toml has them)"; exit 2; }
+  [ "$input" = all ] || grep -qF "\"$input\" = " benches/release-diff/known.toml || { fleet_say "no such input: $input (known.toml has them)"; exit 2; }
 done
 made() { { git show "$1:rust-toolchain.toml"; git show "$1:Cargo.toml" | awk '/^\[/ { on = /^\[profile\.release/ } on && !/^(#|$)/'; } 2> /dev/null; }
 [ "$(made "$release")" = "$(made "$head")" ] || fleet_say "another compiler or release profile than the release's: the count refuses such a pair, so there will be no verdict on it"
