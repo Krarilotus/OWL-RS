@@ -47,7 +47,8 @@ pub(crate) struct Gate {
     pub memory_stop: Option<crate::StoreError>,
 }
 
-/// Runs `check` with a [`Cancel`] that fires when `cancelled` does (a cancelled commit).
+/// Runs `check` with a [`Cancel`] that fires when `cancelled` does (a cancelled commit): a
+/// thread beside it looks every 10 ms, until the check has ended and wakes it.
 pub(crate) fn cancellable<T>(
     cancelled: &(dyn Fn() -> bool + Sync),
     check: impl FnOnce(Cancel) -> T,
@@ -68,18 +69,19 @@ pub(crate) fn cancellable<T>(
                         cancel.cancel();
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::park_timeout(Duration::from_millis(10));
                 }
             })
         };
         // Also release the watcher if the operation unwinds.
-        struct Done<'a>(&'a AtomicBool);
+        struct Done<'a>(&'a AtomicBool, std::thread::Thread);
         impl Drop for Done<'_> {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Release);
+                self.1.unpark();
             }
         }
-        let finished = Done(&done);
+        let finished = Done(&done, watcher.thread().clone());
         let checked = check(cancel);
         drop(finished);
         #[cfg(test)]
