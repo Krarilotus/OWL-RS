@@ -371,7 +371,7 @@ impl<'a> Query<'a> {
                         values.push(value);
                     }
                 }
-                work.read(values.len());
+                work.read(values.len().max(smallest as usize));
                 values.sort_unstable();
                 values.dedup();
                 values
@@ -425,10 +425,12 @@ impl<'a> Query<'a> {
             .iter()
             .all(|&p| matches!(p, Pos::Const(_)) || p == Pos::Var(var));
         if only_var {
-            return self.lists[index]
+            let values = self.lists[index]
                 .get_or_init(|| self.read_values(index, var, &work.bindings))
-                .as_deref()
-                .map(Cow::Borrowed);
+                .as_deref()?;
+            // Read once, but copied for each binding ([`Self::weights`]).
+            work.read(values.len());
+            return Some(Cow::Borrowed(values));
         }
         let position = self.free_position(index, var, &work.bindings)?;
         let quad = self.quad_pattern(pattern, &work.bindings);
@@ -995,6 +997,9 @@ impl<'a> Query<'a> {
         let sinks = self.drive(&order, depths, token, stats, || Sink::Rows(Vec::new()))?;
         let mut rows = Vec::new();
         for sink in sinks {
+            if token() {
+                return Err(Stop::Cancelled);
+            }
             if let Sink::Rows(chunk) = sink {
                 rows.extend(chunk);
             }
@@ -1105,7 +1110,8 @@ impl<'a> Query<'a> {
     /// them where the matches are no bound ([`Self::counts_bound_reads`]). What the gather
     /// has left is shown by `next`, `sent[at]`'s matches where known, and the matches of the
     /// values after it, counted one by one where counts bound reads, at most
-    /// [`COUNT_AHEAD`] per parent value. `None` where it isn't shown (the gather goes on).
+    /// [`COUNT_AHEAD`] per parent value. `None` where it isn't shown (the gather goes on), or the
+    /// join is stopped (the gather's next question ends it).
     /// With the entries read before, the message then takes fewer than the gather.
     #[allow(clippy::too_many_arguments)]
     fn per_parent(
@@ -1127,6 +1133,7 @@ impl<'a> Query<'a> {
         let mut matches = Vec::with_capacity(parents.len());
         let mut reads = 0usize;
         for &(value, _) in parents {
+            work.ask().ok()?;
             work.bindings[var] = Some(value);
             let quad = self.quad_pattern(&self.patterns[index], &work.bindings);
             let n = work.cursor(slot, index, Use::Count, self).count(&quad);
@@ -1148,6 +1155,7 @@ impl<'a> Query<'a> {
             let Some(&(value, _)) = sent.get(rest) else {
                 break;
             };
+            work.ask().ok()?;
             work.bindings[child] = Some(value);
             let quad = self.quad_pattern(&self.patterns[index], &work.bindings);
             let n = work.cursor(slot, index, Use::Count, self).count(&quad);
@@ -1264,13 +1272,13 @@ impl<'a, 's> Work<'a, 's> {
     }
 
     /// Before a value is looked at, four units for its lookups: asks the stop each
-    /// [`POLL_UNITS`].
+    /// [`POLL_UNITS`], and at every question once it has said yes.
     #[inline]
     fn ask(&mut self) -> Result<(), Stop> {
         self.read(4);
         if self.left == 0 {
-            self.left = POLL_UNITS as usize;
             self.shared.check()?;
+            self.left = POLL_UNITS as usize;
         }
         Ok(())
     }
@@ -1756,66 +1764,70 @@ mod tests {
         assert_eq!(intersect(&[0, u64::MAX], &[0, 1, u64::MAX]), [0, u64::MAX]);
     }
 
-    /// Spec: a join asks its stop at least once in 1,024 candidates of all its levels together,
-    /// and ends at the first yes, whether it gives rows or counts them. Over the complete graph of
-    /// 40 nodes no level has more than 40 candidates.
-    #[test]
-    fn a_join_asks_its_stop_on_one_count_for_all_its_levels() {
+    const NODES: usize = 40;
+
+    /// The triangles of the complete graph of [`NODES`] nodes, as rows or as a count, on one thread
+    /// with a stop that says yes from question `yes` on: whether it stopped the join, the questions,
+    /// and the candidates and entries read. Each node has a type that 5,000 others have, `typed`
+    /// asks for it at each corner.
+    fn asked(counts: bool, typed: bool, yes: usize) -> (bool, usize, usize) {
         use super::{Pos, Query, Stats, Stop};
         use nrese_engine::ReadModel;
         use nrese_rdf::{GraphName, NamedNode, Quad};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        const NODES: usize = 40;
         let node = |i: usize| NamedNode::new_unchecked(format!("http://e/n{i}"));
-        let edge = NamedNode::new_unchecked("http://e/p");
+        let [edge, kind, class] =
+            ["p", "kind", "T"].map(|name| NamedNode::new_unchecked(format!("http://e/{name}")));
         let engine = nrese_engine::Engine::new(Default::default()).unwrap();
         let mut tx = engine.transaction();
-        for (i, j) in (0..NODES * NODES).map(|n| (n / NODES, n % NODES)) {
-            if i != j {
-                let quad = Quad::new(node(i), edge.clone(), node(j), GraphName::DefaultGraph);
-                tx.insert(quad.as_ref());
-            }
+        let edges = (0..NODES * NODES).map(|n| (n / NODES, n % NODES));
+        let edges = edges
+            .filter(|(i, j)| i != j)
+            .map(|(i, j)| (node(i), &edge, node(j)));
+        let kinds = (0..NODES + 5_000).map(|i| (node(i), &kind, class.clone()));
+        for (s, p, o) in edges.chain(kinds) {
+            tx.insert(Quad::new(s, p.clone(), o, GraphName::DefaultGraph).as_ref());
         }
         tx.commit().unwrap();
         let snapshot = engine.snapshot();
-        let p = Pos::Const(snapshot.lookup(edge.as_ref().into()).unwrap().raw());
-        let (a, b, c) = (Pos::Var(0), Pos::Var(1), Pos::Var(2));
-        let query = Query::new(
-            &snapshot,
-            ReadModel::Asserted,
-            vec![[a, p, b], [b, p, c], [c, p, a]],
-            3,
-            usize::MAX,
-        );
-        // Whether it was stopped, how often it asked and the candidates it had: the stop says yes
-        // from question `yes` on. One thread, so the questions come in one order.
+        let id = |n: &NamedNode| Pos::Const(snapshot.lookup(n.as_ref().into()).unwrap().raw());
+        let (p, corners) = (id(&edge), [Pos::Var(0), Pos::Var(1), Pos::Var(2)]);
+        let mut patterns: Vec<_> = (0..3)
+            .map(|i| [corners[i], p, corners[(i + 1) % 3]])
+            .collect();
+        if typed {
+            patterns.extend(corners.map(|corner| [corner, id(&kind), id(&class)]));
+        }
+        let query = Query::new(&snapshot, ReadModel::Asserted, patterns, 3, usize::MAX);
+        let (questions, mut stats) = (AtomicUsize::new(0), Stats::default());
+        let stop = || questions.fetch_add(1, Ordering::Relaxed) + 1 >= yes;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
             .unwrap();
-        let asked = |counts: bool, yes: usize| {
-            let (questions, mut stats) = (AtomicUsize::new(0), Stats::default());
-            let stop = || questions.fetch_add(1, Ordering::Relaxed) + 1 >= yes;
-            let ended = pool.install(|| match counts {
-                true => query.count_solutions(&stop, &mut stats).map(|_| ()),
-                false => query.run(&stop, &mut stats).map(|_| ()),
-            });
-            let candidates = stats.candidates.iter().map(|n| n.load(Ordering::Relaxed));
-            let read = stats.messages.load(Ordering::Relaxed) + candidates.sum::<usize>();
-            (
-                matches!(ended, Err(Stop::Cancelled)),
-                questions.into_inner(),
-                read,
-            )
-        };
+        let ended = pool.install(|| match counts {
+            true => query.count_solutions(&stop, &mut stats).map(|_| ()),
+            false => query.run(&stop, &mut stats).map(|_| ()),
+        });
+        let candidates = stats.candidates.iter().map(|n| n.load(Ordering::Relaxed));
+        let read = stats.messages.load(Ordering::Relaxed) + candidates.sum::<usize>();
+        let stopped = matches!(ended, Err(Stop::Cancelled));
+        (stopped, questions.into_inner(), read)
+    }
+
+    /// Spec: a join asks its stop at least once in 1,024 candidates of all its levels together,
+    /// and ends at the first yes, whether it gives rows or counts them. No level has more than 40
+    /// candidates.
+    #[test]
+    fn a_join_asks_its_stop_on_one_count_for_all_its_levels() {
         for counts in [false, true] {
-            let (stopped, questions, whole) = asked(counts, usize::MAX);
+            let (stopped, questions, whole) = asked(counts, false, usize::MAX);
             assert!(!stopped && whole >= NODES * NODES * (NODES - 2), "{whole}");
             // A message's entries are a quarter of a candidate each.
             let interval = if counts { 4096 } else { 1024 };
             assert!(questions >= whole / interval, "{questions} for {whole}");
             for yes in [1, questions / 2] {
-                let (stopped, questions, read) = asked(counts, yes);
+                let (stopped, questions, read) = asked(counts, false, yes);
                 assert!(
                     stopped && questions == yes,
                     "asked {questions}, yes at {yes}"
@@ -1823,5 +1835,13 @@ mod tests {
                 assert!(read < whole, "{read} of {whole}");
             }
         }
+    }
+
+    /// Spec: a list that is read once and copied for each binding counts each time. Every first
+    /// node copies the 5,040 nodes with the type twice, more than there is between two questions.
+    #[test]
+    fn a_list_copied_for_each_binding_counts_each_time() {
+        let (stopped, questions, _) = asked(true, true, usize::MAX);
+        assert!(!stopped && questions >= NODES, "{questions} questions");
     }
 }
