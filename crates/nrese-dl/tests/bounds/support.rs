@@ -264,6 +264,27 @@ pub fn upper(table: &mut Table, program: &Program, input: &[Triple]) -> Closure 
     upper_within(table, program, input, None).expect("no budget, so never given up")
 }
 
+/// The work of U1's closure of `input`: how often the reasoner asks whether to stop, which it
+/// does once a fixed number of steps.
+pub fn upper_work(table: &mut Table, program: &Program, input: &[Triple]) -> usize {
+    let schema = Schema::owl(table);
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let count = || {
+        asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        false
+    };
+    batch::materialise_representatives_until(
+        batch::Input::Facts(upper_input(program, input)),
+        &reasoner_rules(program),
+        None,
+        &schema,
+        batch::Listing::Representatives,
+        &count,
+    )
+    .expect("never stopped");
+    asked.into_inner()
+}
+
 /// U1's closure of `input`, with equality by representatives, within a time budget:
 /// `None` if it gave up. The budget bounds the time, not the memory (the reasoner polls
 /// it between rule jobs); U1's construction bounds that (`Options::max_skolems`).

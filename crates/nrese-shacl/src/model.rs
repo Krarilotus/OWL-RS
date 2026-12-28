@@ -146,8 +146,8 @@ pub(crate) enum Logical {
 #[derive(Debug)]
 pub(crate) enum Constraint {
     Class(TermId),
-    /// The datatype's IRI.
-    Datatype(String),
+    /// The datatype's IRI, and which of the datatype map's it is, looked up once for the shape.
+    Datatype(String, Option<nrese_xsd::owl::Datatype>),
     NodeKind(NodeKind),
     MinCount(u64),
     MaxCount(u64),
