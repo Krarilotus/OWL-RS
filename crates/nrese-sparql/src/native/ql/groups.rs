@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use nrese_rdf::{BlankNode, Variable, vocab::rdf};
 use nrese_sparql_syntax::algebra::{AggregateExpression, Expression, GraphPattern};
@@ -13,19 +14,22 @@ use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::{Node, NodeMut};
 
 use super::{mentioned, used};
+use crate::CancellationToken;
+use crate::native::stopped;
 
 /// `pattern` as the rewriting reads it where patterns of one group share a blank node (`None` if
 /// none do): a label on both sides of a path, a `VALUES` or a `BIND` is one existential (SPARQL
 /// 1.1 Query's erratum query-17: a label may be reused across property paths), so the triples
 /// connected with it are brought into one basic graph pattern, one conjunctive query. The query
-/// returns `returned`, or what `pattern` binds.
+/// returns `returned`, or what `pattern` binds. `stop` is the request's, asked at each step.
 pub(crate) fn gathered(
     pattern: &GraphPattern,
     returned: Option<&[Variable]>,
+    stop: Option<&CancellationToken>,
 ) -> Option<GraphPattern> {
     let (_, outside, blanks) = holds(pattern);
     (blanks > 1).then_some(())?;
-    let open = outside.then(|| opened(pattern));
+    let open = outside.then(|| opened(pattern, stop));
     let open = &open.unwrap_or_default();
     let labels: HashSet<Variable> = (shared_blanks(pattern, open).0.iter())
         .map(internal::blank_variable)
@@ -45,6 +49,9 @@ pub(crate) fn gathered(
     // Each with whether it is asked for a set, in which nothing tells copies apart.
     let mut stack = vec![(NodeMut::Pattern(&mut copy), false)];
     while let Some((node, set)) = stack.pop() {
+        if stopped(stop) {
+            return None;
+        }
         match node {
             NodeMut::Pattern(p) if !entered(p) => {}
             // An aggregate's `EXISTS` isn't read.
@@ -53,11 +60,11 @@ pub(crate) fn gathered(
             }
             NodeMut::Pattern(p) => {
                 if let GraphPattern::Join { inputs } = p {
-                    drop_paths(inputs, &labels, &read, open, set);
+                    drop_paths(inputs, &labels, &read, open, set, stop);
                     if !calls {
-                        across_bind(inputs, &labels, &read, open);
+                        across_bind(inputs, &labels, &read, open, stop);
                     }
-                    gather(inputs, &labels, open);
+                    gather(inputs, &labels, open, stop);
                     *p = GraphPattern::join_all(std::mem::take(inputs));
                 }
                 let set = set && !matches!(p, GraphPattern::Slice { .. });
@@ -127,6 +134,7 @@ fn drop_paths(
     read: &HashSet<Variable>,
     open: &HashSet<TriplePattern>,
     set: bool,
+    stop: Option<&CancellationToken>,
 ) {
     use nrese_sparql_syntax::algebra::PropertyPathExpression as Path;
     let mut held: Vec<TermPattern> = Vec::new();
@@ -159,7 +167,7 @@ fn drop_paths(
     let draws = |e: &Expression| e.find(&mut super::pushdown::draw);
     let each = |(v, e): &(Variable, Expression)| read.contains(v) && draws(e);
     let mut stack: Vec<&mut GraphPattern> = inputs.iter_mut().collect();
-    while let Some(p) = stack.pop() {
+    while let Some(p) = stack.pop().filter(|_| !stopped(stop)) {
         match p {
             GraphPattern::Extend { bindings, .. } if bindings.iter().any(each) => {}
             GraphPattern::Extend { inner, .. } => stack.push(inner),
@@ -185,6 +193,7 @@ fn across_bind(
     labels: &HashSet<Variable>,
     read: &HashSet<Variable>,
     open: &HashSet<TriplePattern>,
+    stop: Option<&CancellationToken>,
 ) {
     let [GraphPattern::Extend { inner, bindings }, after @ ..] = &mut inputs[..] else {
         return;
@@ -214,30 +223,32 @@ fn across_bind(
     let mut late: HashSet<Variable> = binds().map(|(v, _)| v.clone()).collect();
     late.extend(binds().flat_map(|(_, e)| used(e)));
     late.retain(|v| !certain.contains(v));
-    let after = after.iter_mut().map(|p| (p, late.clone())).collect();
-    if let Some(mut up) = taken(after, &both, open) {
+    let late = Rc::new(late);
+    let after = after.iter_mut().map(|p| (p, Rc::clone(&late))).collect();
+    if let Some(mut up) = taken(after, &both, open, stop) {
         up.insert(0, std::mem::take(&mut **inner));
         **inner = GraphPattern::join_all(up);
         return;
     }
     // The patterns inside, each with what the `BIND`s around it read.
-    let (mut inside, mut stack) = (Vec::new(), vec![(&mut inputs[0], HashSet::new())]);
+    let read: Rc<HashSet<Variable>> = Rc::default();
+    let (mut inside, mut stack) = (Vec::new(), vec![(&mut inputs[0], read)]);
     while let Some((p, mut read)) = stack.pop() {
         match p {
             GraphPattern::Join { inputs } => {
-                stack.extend(inputs.iter_mut().map(|p| (p, read.clone())));
+                stack.extend(inputs.iter_mut().map(|p| (p, Rc::clone(&read))));
             }
             GraphPattern::Extend { inner, bindings } => {
                 if !bindings.iter().filter(is_read).any(|(_, e)| draws(e)) {
                     let binds = bindings.iter().filter(is_read);
-                    read.extend(binds.flat_map(|(_, e)| used(e)));
+                    Rc::make_mut(&mut read).extend(binds.flat_map(|(_, e)| used(e)));
                     stack.push((&mut **inner, read));
                 }
             }
             p => inside.push((p, read)),
         }
     }
-    let down = taken(inside, &both, open);
+    let down = taken(inside, &both, open, stop);
     inputs.extend(down.into_iter().flatten());
 }
 
@@ -245,9 +256,10 @@ fn across_bind(
 /// out as patterns of their own; `None`, and nothing taken, if one names a variable its pattern
 /// comes with.
 fn taken(
-    mut inputs: Vec<(&mut GraphPattern, HashSet<Variable>)>,
+    mut inputs: Vec<(&mut GraphPattern, Rc<HashSet<Variable>>)>,
     labels: &HashSet<Variable>,
     open: &HashSet<TriplePattern>,
+    stop: Option<&CancellationToken>,
 ) -> Option<Vec<GraphPattern>> {
     let mut parts = Vec::new();
     for (i, (input, not)) in inputs.iter().enumerate() {
@@ -257,6 +269,9 @@ fn taken(
         let (mut stay, mut left) = parted(patterns.clone(), open);
         let (mut reached, mut out) = (labels.clone(), Vec::new());
         loop {
+            if stopped(stop) {
+                return None;
+            }
             let near = |t: &TriplePattern| touched(t).iter().any(|v| reached.contains(v));
             let (now, far): (Vec<_>, Vec<_>) = left.into_iter().partition(near);
             left = far;
@@ -288,9 +303,13 @@ fn gather(
     inputs: &mut Vec<GraphPattern>,
     labels: &HashSet<Variable>,
     open: &HashSet<TriplePattern>,
+    stop: Option<&CancellationToken>,
 ) {
     let (mut seen, mut twice) = (HashSet::new(), HashSet::new());
     for input in inputs.iter() {
+        if stopped(stop) {
+            return;
+        }
         let mentions: HashSet<Variable> = mentioned(input).into_iter().collect();
         twice.extend(mentions.into_iter().filter(|v| !seen.insert(v.clone())));
     }
@@ -320,12 +339,17 @@ fn gather(
             _ => one.entry(root).or_default().push(t),
         }
     }
-    if !one.is_empty() {
-        inputs.push(written(twice));
+    let more = (!one.is_empty()).then(|| written(twice));
+    let mut after: HashMap<usize, Vec<GraphPattern>> = HashMap::new();
+    for (root, patterns) in one {
+        let patterns = GraphPattern::Bgp { patterns };
+        after.entry(homes[root]).or_default().push(patterns);
     }
-    for (root, patterns) in one.into_iter().rev() {
-        inputs.insert(homes[root] + 1, GraphPattern::Bgp { patterns });
+    for (i, input) in std::mem::take(inputs).into_iter().enumerate() {
+        inputs.push(input);
+        inputs.extend(after.remove(&i).into_iter().flatten());
     }
+    inputs.extend(more);
 }
 
 /// One solution that binds nothing and mentions `variables`: a join's identity, which
@@ -385,10 +409,16 @@ pub(super) fn holds(pattern: &GraphPattern) -> (bool, bool, usize) {
 /// pattern where one of them names such a variable. An `EXISTS` that evaluation joins gets none.
 ///
 /// Known by its text, a triple is open wherever the query writes it.
-pub(super) fn opened(pattern: &GraphPattern) -> HashSet<TriplePattern> {
+///
+/// The parts of a group share its names: a copy for each would be the square of a long query.
+pub(super) fn opened(
+    pattern: &GraphPattern,
+    stop: Option<&CancellationToken>,
+) -> HashSet<TriplePattern> {
     let mut open = HashSet::new();
-    let mut stack = vec![(Node::Pattern(pattern), HashSet::new(), Vec::new())];
-    while let Some((node, mut given, around)) = stack.pop() {
+    let given: Rc<HashSet<Variable>> = Rc::default();
+    let mut stack = vec![(Node::Pattern(pattern), given, Rc::default())];
+    while let Some((node, mut given, around)) = stack.pop().filter(|_| !stopped(stop)) {
         match node {
             Node::Pattern(GraphPattern::Bgp { patterns }) => {
                 let search = |t: &TriplePattern| match &t.predicate {
@@ -406,24 +436,25 @@ pub(super) fn opened(pattern: &GraphPattern) -> HashSet<TriplePattern> {
                 }
             }
             Node::Pattern(GraphPattern::Lateral { left, right }) => {
-                stack.push((Node::Pattern(left), given.clone(), Vec::new()));
-                given.extend(mentioned(left));
-                stack.push((Node::Pattern(right), given, Vec::new()));
+                stack.push((Node::Pattern(left), Rc::clone(&given), Rc::default()));
+                Rc::make_mut(&mut given).extend(mentioned(left));
+                stack.push((Node::Pattern(right), given, Rc::default()));
             }
             Node::Pattern(p) => {
                 let mut around = Vec::new();
                 p.on_in_scope_variable(|v| around.push(v.clone()));
-                p.each_child(|child| stack.push((child, given.clone(), around.clone())));
+                let around: Rc<Vec<Variable>> = Rc::new(around);
+                p.each_child(|child| stack.push((child, Rc::clone(&given), Rc::clone(&around))));
             }
             Node::Expression(Expression::Exists(p)) => {
                 // With its filters: an `EXISTS` in one can get what the filter reads from outside.
                 if super::exists::puts_in(p, p.find(&mut super::pushdown::draw), &around) {
-                    given.extend(around);
+                    Rc::make_mut(&mut given).extend(around.iter().cloned());
                 }
-                stack.push((Node::Pattern(p), given, Vec::new()));
+                stack.push((Node::Pattern(p), given, Rc::default()));
             }
             Node::Expression(e) => {
-                e.each_child(|child| stack.push((child, given.clone(), around.clone())));
+                e.each_child(|child| stack.push((child, Rc::clone(&given), Rc::clone(&around))));
             }
         }
     }

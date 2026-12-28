@@ -153,6 +153,29 @@ class CommitTier(unittest.TestCase):
                 self.assertRegex(done.stdout, rf"(?m)^=== {re.escape(step)}: exit [1-9]",
                                  f"SPEC commit-tier-keeps: the refusal is {step}'s")
 
+    def test_it_formats_the_crates_a_commit_changes(self):
+        """Spec: every commit formatted all crates, some 12 s, though most change one crate or none (28 Dec 2026). A
+        changed crate is formatted, wherever in it the file lies; all of them where a workspace-wide file changed;
+        push and quick format every crate."""
+        self.write("crates/rdf/bar/Cargo.toml", CRATE.replace("foo", "bar"))
+        self.write("crates/rdf/bar/src/lib.rs", "pub fn b() {}\n")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-q", "--no-verify", "-m", "a second crate")
+        for files, formatted in ((["README.md", "scripts/a.py"], []),
+                                 (["crates/foo/src/deep/er/x.rs"], ["cargo fmt --package=foo --check"]),
+                                 (["crates/rdf/bar/tests/t.rs", "crates/foo/src/lib.rs"],
+                                  ["cargo fmt --package=foo --package=bar --check"]),
+                                 (["rust-toolchain.toml", "crates/foo/src/lib.rs"], ["cargo fmt --all --check"])):
+            with self.subTest(files):
+                self.git(self.repo, "reset", "-q", "--hard")
+                self.git(self.repo, "clean", "-q", "-fd")
+                (self.fake / "calls").unlink(missing_ok=True)
+                for file in files:
+                    self.write(file, "// changed\n")
+                done = self.hook()
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual([c for c in self.calls() if c.startswith("cargo fmt")], formatted, "SPEC commit-tier-fmt")
+
     def test_a_private_host_name_refuses_the_commit(self):
         # The private-terms rule (scripts/check.sh private_terms; its own contract test_private_terms.py), read
         # by the commit tier: with an overlay, a staged host name refuses the commit, and no later step runs (its

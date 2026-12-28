@@ -53,6 +53,11 @@ impl FileVersion {
         self.at(path).then(|| File::open(path).ok()).flatten()
     }
 
+    /// How many bytes it has from `offset` on.
+    pub(super) fn after(self, offset: u64) -> u64 {
+        self.length.saturating_sub(offset)
+    }
+
     /// Whether `file` is still this one: asked after a reading, so that a change during it counts.
     pub(super) fn is(self, file: &File) -> bool {
         Self::of(file.metadata()) == Some(self)

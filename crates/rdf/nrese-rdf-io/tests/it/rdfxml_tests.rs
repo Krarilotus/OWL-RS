@@ -176,25 +176,29 @@ fn what_rdf_xml_cant_hold_is_an_error() {
 }
 
 /// An element with a refused term is read on under the same rules: an `rdf:ID` twice in it ends
-/// its count, and one that it shares with a later element takes nothing from that one.
+/// its count, and one that it shares with a later element takes nothing from that one. Under
+/// another base the same name is another `rdf:ID`.
 #[test]
 fn an_element_read_on_for_its_count_keeps_its_ids_to_itself() {
     let document = r#"<r:RDF xml:base="urn:x:" xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:">
 <e:C r:about="bad iri"><e:p r:ID="a">1</e:p><e:q r:ID="a">2</e:q></e:C>
 <e:C r:about="urn:s"><e:p r:ID="a">1</e:p></e:C></r:RDF>"#;
-    let results: Vec<_> = RdfParser::from_format(RdfFormat::RdfXml)
-        .recovering()
-        .for_slice(document.as_bytes())
-        .collect();
-    let lost: Vec<_> = (results.iter())
-        .filter_map(|result| match result {
-            Err(nrese_rdf_io::RdfParseError::Syntax(error)) => Some(error.statement()?.lost),
-            _ => None,
-        })
-        .collect();
-    // Its class, the first property, and the four statements its `rdf:ID` makes.
-    assert_eq!(lost, [(6, true)]);
-    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 6);
+    let rebased = document.replace("<e:q ", "<e:q xml:base=\"urn:y:\" ");
+    // Its class, the first property, and the four statements its `rdf:ID` makes; then the second's.
+    for (document, held) in [(document, (6, true)), (&rebased, (11, false))] {
+        let results: Vec<_> = RdfParser::from_format(RdfFormat::RdfXml)
+            .recovering()
+            .for_slice(document.as_bytes())
+            .collect();
+        let lost: Vec<_> = (results.iter())
+            .filter_map(|result| match result {
+                Err(nrese_rdf_io::RdfParseError::Syntax(error)) => Some(error.statement()?.lost),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lost, [held]);
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 6);
+    }
 }
 
 /// A recovering RDF/XML parser skips the rest of the outermost node element an error is
