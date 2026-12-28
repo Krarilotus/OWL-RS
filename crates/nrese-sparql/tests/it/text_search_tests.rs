@@ -1183,6 +1183,19 @@ fn a_query_without_a_search_keeps_its_plan_beside_a_joined_exists() {
     assert!(fired.contains(&"join-groups"), "planned: {fired:?}");
 }
 
+/// Spec: docs/ops/http-api.md, Full-text search: a `text:query` is a search with a word for its
+/// object or in its list. One whose variable gets none is an ordinary triple, beside a search too.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_text_query_without_a_word_leaves_the_search_beside_it_one() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> . @prefix text: <http://jena.apache.org/text#> .
+         ex:a ex:p ex:m ; ex:label \"beta\" ; text:query \"z\" .",
+    );
+    let query = "SELECT ?x ?w ?y { ?x text:query ?w ; ex:p ?m . ?y luc:idx \"beta\" ; luc:score ?r ; ex:p ?m }";
+    answers_as_written(&engine, "both", query, &[&["a", "z", "a"]]);
+}
+
 /// Spec: SPARQL 1.1 §18.5: MINUS drops no row of a side that shares no variable with it, and
 /// OPTIONAL extends a row by every compatible one, as any two without a shared variable are.
 /// Two `text:query` calls whose queries name no common variable share none: what a call makes

@@ -492,6 +492,39 @@ fn round_trip(query: &Query) -> Query {
         .unwrap_or_else(|e| panic!("{text}: {e}"))
 }
 
+/// Spec: SPARQL 1.1 §19.8: `UnaryExpression ::= '!' PrimaryExpression | '+' PrimaryExpression |
+/// '-' PrimaryExpression | PrimaryExpression`, so a sign after a sign needs brackets. A query of
+/// SPARQL 1.1 is written as one, with the same algebra.
+#[test]
+fn a_sign_after_a_sign_is_written_as_sparql_1_1_has_it() {
+    let sparql_11 = SparqlParser::new().with_sparql_12(false);
+    for condition in [
+        "!(!true)",
+        "!(!BOUND(?o))",
+        "!(!(!?o))",
+        "!(!(?o = 1))",
+        "!(!(?o != 1))",
+        "!(!(?o IN (1, 2)))",
+        "!(?o NOT IN (1, 2))",
+        "!(!EXISTS { ?o ?q ?r })",
+        "!NOT EXISTS { ?o ?q ?r }",
+        "!(-(-?o))",
+        "!(+(!?o))",
+        "-(!(!?o)) < -1",
+        "(!(!?o)) = (!?s)",
+    ] {
+        for text in [
+            format!("SELECT * {{ ?s ?p ?o FILTER({condition}) }}"),
+            format!("SELECT (({condition}) AS ?x) {{ ?s ?p ?o }}"),
+        ] {
+            let query = sparql_11.parse_query(&text).unwrap();
+            let written = query.to_string();
+            let again = sparql_11.parse_query(&written);
+            assert_eq!(again.as_ref(), Ok(&query), "{text}\nwritten: {written}");
+        }
+    }
+}
+
 /// Spec: written and parsed again, a query keeps its basic graph patterns apart, whatever
 /// element ends the text before one (a path, a filter, an optional part, a group).
 #[test]

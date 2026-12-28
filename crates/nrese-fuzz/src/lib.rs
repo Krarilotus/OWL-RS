@@ -186,9 +186,10 @@ fn sparql(data: &[u8], update: bool) {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
     };
-    // The printed form may need a few nesting levels more than the text it came from (a
-    // FILTER's brackets, a binary expression's): the limit guards resources, so reading it
-    // back allows a margin.
+    // The printed form may need more nesting levels than the text it came from: a few for a
+    // FILTER's brackets or a binary expression's, and one more for each `!` (one before another
+    // takes brackets in SPARQL 1.1). The limit guards resources, so reading it back allows
+    // that margin.
     let print = |text: &str, margin: usize| -> Option<String> {
         let parser = SparqlParser::new().with_max_nesting(DEFAULT_MAX_NESTING + margin);
         if update {
@@ -200,7 +201,7 @@ fn sparql(data: &[u8], update: bool) {
     let Some(printed) = print(text, 0) else {
         return;
     };
-    let again = print(&printed, 8)
+    let again = print(&printed, 8 + text.matches('!').count())
         .unwrap_or_else(|| panic!("printed form doesn't parse:\n{printed}\nfrom:\n{text}"));
     assert_eq!(again, printed, "printing isn't stable; from:\n{text}");
 }
