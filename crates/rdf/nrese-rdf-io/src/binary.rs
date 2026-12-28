@@ -156,8 +156,6 @@ pub(crate) struct BinaryParser<R: Read> {
     declared: Declared,
     blank_nodes: BlankNodes,
     unnamed: Unnamed,
-    /// Every label stays ([`crate::RdfParser::with_preload_names`]).
-    keeps_labels: bool,
     unchecked: bool,
     language_strings: LanguageStrings,
     pub(crate) current: Option<Quad>,
@@ -180,7 +178,6 @@ impl<R: Read> BinaryParser<R> {
             declared: Declared::default(),
             blank_nodes,
             unnamed: Unnamed::new('d', unnamed_key),
-            keeps_labels: unnamed_key == NameKey::Preload,
             unchecked,
             language_strings,
             current: None,
@@ -418,8 +415,8 @@ impl<R: Read> BinaryParser<R> {
             BNODE_VALUE => {
                 let label = self.string()?;
                 let mut out = String::new();
-                // RDF4J's labels are any string.
-                let writable = self.keeps_labels || nrese_rdf::BlankNodeRef::new(&label).is_ok();
+                // RDF4J's labels are any string, and the preload keeps every one.
+                let writable = self.unnamed.preload || nrese_rdf::BlankNodeRef::new(&label).is_ok();
                 let name = (self.unnamed).label(&label, writable, &self.blank_nodes, &mut out);
                 BlankNode::new_unchecked(name).into()
             }

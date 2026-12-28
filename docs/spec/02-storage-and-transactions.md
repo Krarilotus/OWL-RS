@@ -17,7 +17,7 @@ This is the contract the storage engine (`nrese-engine`, layer L1) and the mutat
   - The two are disjoint: a statement that is both asserted and derivable counts as asserted.
   - An N-Quads export holds the asserted statements only; an image backup holds the inferred
     ones too ([backups](../ops/backups.md)).
-- Blank nodes are scoped to one payload by default. Every write request (update, Graph Store write, `TELL`, restore) gets fresh blank nodes. Within one payload, labels stay consistent. RDF4J statement writes with `preserveNodeId=true` keep the payload's labels instead, where N-Triples can write them, so a label names the store's node with that label. The startup ontology preload keeps the file's labels, so loading the file again at the next start adds nothing where every blank node has a label N-Triples can write.
+- Blank nodes are scoped to one payload by default. Every write request (update, Graph Store write, `TELL`, restore) gets fresh blank nodes. Within one payload, labels stay consistent. RDF4J statement writes with `preserveNodeId=true` keep the payload's labels instead, where N-Triples can write them, so a label names the store's node with that label. The startup ontology preload gives a blank node whose label N-Triples can write the same stored name at each start, so loading the file again adds nothing where every blank node has such a label.
 
 ## Reads
 

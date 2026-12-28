@@ -59,6 +59,8 @@ pub(crate) struct Unnamed {
     /// share a name, or the caller's (32, [`crate::RdfParser::with_unnamed_key`]).
     prefix: String,
     count: u64,
+    /// A label N-Triples can write stays, whatever it begins with ([`NameKey::Preload`]).
+    pub(crate) preload: bool,
 }
 
 impl Unnamed {
@@ -69,7 +71,11 @@ impl Unnamed {
                 format!("{letter}{:016x}", RandomState::new().hash_one(0_u8))
             }
         };
-        Self { prefix, count: 0 }
+        Self {
+            prefix,
+            count: 0,
+            preload: key == NameKey::Preload,
+        }
     }
 
     /// The name of the next node without a label, appended to `out`.
@@ -89,7 +95,7 @@ impl Unnamed {
         labels: &BlankNodes,
         out: &'a mut String,
     ) -> &'a str {
-        if writable && !label.starts_with(&self.prefix) {
+        if writable && (self.preload || !label.starts_with(&self.prefix)) {
             return labels.name(label, out);
         }
         let mut name = format!("{}n", self.prefix);
@@ -118,5 +124,22 @@ mod tests {
         assert_ne!(other.name("x", &mut c), first);
         assert_ne!(one.name("y", &mut a), first);
         assert_eq!(BlankNodes::AsWritten.name("x", &mut a), "x");
+    }
+
+    /// Spec (`RdfParser::with_preload_names`): the preload renames no label N-Triples can write at
+    /// any start, not one that begins as this start's names do either; every other reading does.
+    #[test]
+    fn only_the_preload_keeps_a_label_that_begins_as_its_names_do() {
+        for (key, stays) in [
+            (NameKey::Preload, true),
+            (NameKey::Random, false),
+            (NameKey::Given(7), false),
+        ] {
+            let unnamed = Unnamed::new('g', key);
+            let label = format!("{}x1", unnamed.prefix);
+            let mut out = String::new();
+            let name = unnamed.label(&label, true, &BlankNodes::AsWritten, &mut out);
+            assert_eq!(name == label, stays, "{key:?}: {label} is named {name}");
+        }
     }
 }
