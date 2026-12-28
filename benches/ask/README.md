@@ -47,7 +47,14 @@ Over a head, build it in the head's own job:
 query's text to its last row (at the store's level, to its last byte as TSV), after as many rounds that aren't counted. One thread; split a long file.
 It takes one exact valgrind, as `benches/count` does, and refuses on a host whose Ubuntu doesn't offer it (24.04 does).
 
-**Compare counts of `ask` with counts of `ask` only.** It holds more callers of the engine than a program with one query in it, so
-the compiler folds functions into each other otherwise. Over v1.5.1 small queries counted 0.3 to 0.7 % more than in such a program at
-the engine's level, and 17 queries 0.1 to 1.0 % fewer at the store's. Two runs lay within 0.1 % of each other, but for one of 34
-pairs at 0.5 %: where a small difference decides, run it more than once.
+**Compare counts of `ask` with counts of `ask` only.** They lie a little off those of a program with one query in it, over v1.5.1 up
+to 0.7 % above on small queries at the engine's level and 0.1 to 1.0 % below at the store's. Both do the same work, by function:
+`ask` holds more callers of the engine, so the compiler folds fewer functions into each other, and at the store's level its
+memory allocator takes its longer way less often. Two runs lay within 0.1 % of each other, but for one of 34 pairs at 0.5 %:
+where a small difference decides, run it more than once.
+
+## What it can't ask
+
+The consistency assessment (`reasoner.ql_consistency`, which v1.5.0 doesn't have), peak memory, canonical answers under compact
+equality, a question inside a transaction, and the engine's inner calls: for these, a program of your own through
+[benches/kept](../kept/README.md).
