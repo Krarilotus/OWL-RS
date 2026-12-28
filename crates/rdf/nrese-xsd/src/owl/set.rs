@@ -1632,4 +1632,37 @@ mod tests {
             assert_eq!(listed, expected);
         }
     }
+
+    /// `[v, v]` over the numbers of `d`.
+    fn only(d: Datatype, v: &Value) -> ValueSet {
+        let ends = [Facet::MinInclusive, Facet::MaxInclusive];
+        restricted(d, &ends.map(|end| (end, v.clone())))
+    }
+
+    /// Spec (OWL 2 Structural Specification §4.1: an integer is a decimal too): the decimals from
+    /// 0 to 0 without the integers hold no value, so none is listed or sampled.
+    #[test]
+    fn a_decimal_range_holding_only_zero_without_the_integers_lists_no_value() {
+        let zero = lit("0.0", Datatype::Decimal);
+        let set = only(Datatype::Decimal, &zero)
+            .intersection(&ValueSet::of(Datatype::Integer).complement());
+        assert_eq!(set.count(), Count::exact(0));
+        assert_eq!(set.values(10), Some(Vec::new()));
+        assert!(set.sample(3).is_empty());
+    }
+
+    /// A number in a range of a wider datatype (0, an integer, and 0.5, a decimal, among the
+    /// decimals, rationals and reals) is listed once, and only where the set holds it.
+    #[test]
+    fn a_number_in_a_range_of_a_wider_datatype_is_listed_once_where_the_set_holds_it() {
+        let zero = lit("0.0", Datatype::Decimal);
+        let half = lit("0.5", Datatype::Decimal);
+        for d in [Datatype::Decimal, Datatype::Rational, Datatype::Real] {
+            assert_eq!(only(d, &zero).values(1), Some(vec![zero.clone()]), "{d:?}");
+            assert_eq!(only(d, &half).values(1), Some(vec![half.clone()]), "{d:?}");
+        }
+        let not_decimal = ValueSet::of(Datatype::Decimal).complement();
+        let set = only(Datatype::Rational, &half).intersection(&not_decimal);
+        assert_eq!(set.values(10), Some(Vec::new()));
+    }
 }

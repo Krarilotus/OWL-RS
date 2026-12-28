@@ -439,3 +439,39 @@ fn unequal_values_past_the_patterns_of_one_set_are_searched() {
         assert_eq!(verdict, *want, "{of:?}");
     }
 }
+
+/// Spec (OWL 2 Structural Specification §4.1): a variable takes only values its range holds. `x`
+/// in {1, 2}, unequal to `y` in {1} or (the decimals from 0.0 to 0.0 without the integers, which
+/// are none) and to `z` in {2}, has no value.
+#[test]
+fn variables_take_only_values_their_ranges_hold() {
+    let mut f = Fixture::new();
+    f.data.iris.insert(6, format!("{XSD}decimal"));
+    f.data.iris.insert(7, format!("{XSD}maxInclusive"));
+    let (zero, one, two) = (
+        f.literal("0.0", "decimal"),
+        f.literal("1", "integer"),
+        f.literal("2", "integer"),
+    );
+    let integer = f.r(DataRange::Datatype(f.integer));
+    let not_integer = f.r(DataRange::Not(integer));
+    let decimal_zero = f.r(DataRange::Restriction(6, vec![(f.min, zero), (7, zero)]));
+    let none = f.r(DataRange::And(sorted(vec![decimal_zero, not_integer])));
+    let only_one = f.r(DataRange::OneOf(vec![one]));
+    let y = f.r(DataRange::Or(sorted(vec![only_one, none])));
+    let x = f.r(DataRange::OneOf(vec![one, two]));
+    let z = f.r(DataRange::OneOf(vec![two]));
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+    ranges.finish();
+    let (mut deps, mut theory) = (DepSets::default(), DatatypeTheory::default());
+    let vars = [x, y, z].map(|range| {
+        let v = theory.var();
+        theory.add_range(v, range, true, DepSetId::EMPTY);
+        v
+    });
+    for other in &vars[1..] {
+        theory.add_not_equal(vars[0], *other, DepSetId::EMPTY);
+    }
+    let verdict = theory.check_until(&vars, &ranges, &mut deps, &|| false);
+    assert_eq!(verdict, Verdict::Clash(DepSetId::EMPTY));
+}
