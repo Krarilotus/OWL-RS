@@ -154,7 +154,7 @@ which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh 
 - **What both sides share:** the perf lab, the runner and `.cargo/config.toml` come from the commit you
   submit from. So a head without this tool can be counted, if it is in your history.
 - **One commit against itself** (`COUNT_BEFORE=X night.sh X`) checks the tool and shows the spread.
-- **Hosts:** valgrind exactly as `job-parts.sh` pins it has to be in the host's package sources. Shown on Ubuntu
+- **Hosts:** any Linux host on x86-64; the job brings valgrind exactly as `job-parts.sh` pins it. Shown on Ubuntu
   24.04, with 6 and with 16 cores; a job takes an hour to an hour and a half.
 - **The perf labs' features:** the lab is an example, so it is built with its side's dev-dependencies. What they
   turn on and a server doesn't have is counted too; the report names where the sides differ.

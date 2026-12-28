@@ -12,9 +12,9 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER RUST
 finish() { touch "$out/complete"; exit 0; }
 refuse() { echo "$*" >> "$out/refused.txt"; }
 
-# One exact package, unpacked here; no other version stands in for it.
+# One exact package, unpacked here; no other version stands in for it. By its address: a host's own list has its release's only.
 VALGRIND=1:3.22.0-0ubuntu3 VALGRIND_SHA256=744e081e5cf3d5c598b499dbb7d2250ea3f2869dde4a4d7b231fe6114f347d7d
-(cd "$work/deb" && timeout -k 10 120 apt-get download "valgrind=$VALGRIND") > "$out/logs/valgrind.log" 2>&1
+(cd "$work/deb" && curl -sSfL --max-time 120 -O "http://archive.ubuntu.com/ubuntu/pool/main/v/valgrind/valgrind_${VALGRIND#*:}_amd64.deb") > "$out/logs/valgrind.log" 2>&1
 echo "$VALGRIND_SHA256  $(echo "$work"/deb/*.deb)" | sha256sum -c - >> "$out/logs/valgrind.log"
 dpkg -x "$work"/deb/*.deb "$work/valgrind"
 { echo "host ${FLEET_HOST:-$(hostname)}"
