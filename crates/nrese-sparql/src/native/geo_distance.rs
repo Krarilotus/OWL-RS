@@ -20,6 +20,19 @@ pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64
         return Some(0.0);
     }
     let mut least = f64::INFINITY;
+    if let Some(at) = a.coords_iter().next() {
+        // The side that looks nearest to one corner goes first: most others then lie out of reach.
+        let (scale, mut nearest) = (per_degree(at.y), (f64::INFINITY, None));
+        each_side(b, &mut |side| {
+            let (_, square) = foot(side.start - at, side.end - at, scale);
+            if square < nearest.0 {
+                nearest = (square, Some(side));
+            }
+        });
+        let mut corner = Corner::new(at, least);
+        nearest.1.into_iter().for_each(|side| corner.side(side));
+        least = corner.least;
+    }
     for (from, to) in [(a, b), (b, a)] {
         for at in from.coords_iter() {
             let mut corner = Corner::new(at, least);
@@ -46,10 +59,11 @@ fn each_side(shape: &Geometry<f64>, each: &mut dyn FnMut(Line<f64>)) {
     }
 }
 
+const RADIUS: f64 = 6_378_137.0;
+const ECCENTRICITY_SQUARED: f64 = 0.006_694_379_990_141_317;
+
 /// Metres to a degree of longitude and to one of latitude, at this latitude.
 fn per_degree(latitude: f64) -> [f64; 2] {
-    const RADIUS: f64 = 6_378_137.0;
-    const ECCENTRICITY_SQUARED: f64 = 0.006_694_379_990_141_317;
     let (sin, cos) = latitude.to_radians().sin_cos();
     let w = 1.0 - ECCENTRICITY_SQUARED * sin * sin;
     [
@@ -79,28 +93,46 @@ struct Corner {
     /// No way shorter than `least` has fewer metres to a degree than these: it doesn't reach a
     /// latitude where a degree of longitude is shorter.
     floor: [f64; 2],
+    /// `least` in degrees of longitude and of latitude, by `floor`.
+    reach: [f64; 2],
 }
 
 impl Corner {
     fn new(at: Coord<f64>, least: f64) -> Self {
+        let none = [0.0; 2];
         let mut corner = Corner {
             at,
             least,
-            floor: [0.0; 2],
+            floor: none,
+            reach: none,
         };
         corner.set(least);
         corner
     }
 
     fn set(&mut self, least: f64) {
-        let [_, latitude] = per_degree(0.0);
+        // A degree of latitude is shortest at the equator.
+        let latitude = (RADIUS * (1.0 - ECCENTRICITY_SQUARED)).to_radians();
         let farthest = self.at.y.abs() + least / latitude;
         let longitude = if farthest < 90.0 {
             per_degree(farthest)[0]
         } else {
             0.0
         };
-        (self.least, self.floor) = (least, [longitude, latitude]);
+        self.least = least;
+        self.floor = [longitude, latitude];
+        self.reach = [least / longitude, least / latitude];
+    }
+
+    /// Whether the line between the two, given from this corner on, stays out of the box that `reach`
+    /// spans, on every way round the globe.
+    fn out_of_reach(&self, a: Coord<f64>, b: Coord<f64>) -> bool {
+        let [x, y] = self.reach;
+        let (west, east) = (a.x.min(b.x), a.x.max(b.x));
+        a.y.min(b.y) > y
+            || a.y.max(b.y) < -y
+            || (west > x && east < 360.0 - x)
+            || (east < -x && west > x - 360.0)
     }
 
     /// Whether every point between the two, given from this corner on, is at least `least` away.
@@ -111,6 +143,9 @@ impl Corner {
     /// Takes the side in, each way round the globe on which it comes within 180 degrees.
     fn side(&mut self, side: Line<f64>) {
         let (a, b) = (side.start - self.at, side.end - self.at);
+        if self.out_of_reach(a, b) {
+            return;
+        }
         let first = ((-180.0 - a.x.max(b.x)) / 360.0).ceil().max(-3.0);
         let last = ((180.0 - a.x.min(b.x)) / 360.0).floor().min(3.0);
         for turn in first as i32..=last as i32 {
