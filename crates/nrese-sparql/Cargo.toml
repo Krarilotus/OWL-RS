@@ -44,6 +44,7 @@ thiserror.workspace = true
 witness = []
 
 [dev-dependencies]
+nrese-seed = { path = "../nrese-seed" }
 # Work counters inside the engine for test assertions (never in product builds).
 nrese-engine = { path = "../nrese-engine", features = ["witness"] }
 # The unit tests' counting allocator (src/lib.rs): measured operations hold no more than
