@@ -7,19 +7,19 @@ use std::sync::Arc;
 use nrese_rdf::{Literal, Term, Variable};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+use nrese_sparql::Completeness;
 use nrese_sparql_results::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
 use nrese_store::{
-    BulkLoadRequest, GraphTarget, InvalidStatements, MutationPipeline, StoreConfig, StoreService,
-};
-use nrese_store::{
-    QlRewritingMode, QueryResultKind, ReadScope, SolutionsResultFormat, SparqlQueryRequest,
-    StoreError,
+    BulkLoadRequest, GraphTarget, InvalidStatements, MutationPipeline, QlRewritingMode,
+    QueryResultKind, ReadScope, SolutionsResultFormat, SparqlQueryRequest, StoreConfig, StoreError,
+    StoreService,
 };
 use serde_json::Value;
 
-use crate::answer::{Level, status};
+use crate::answer::{Level, TRIPLE, named, status, triple};
 use crate::engine::{self, Failed};
 use crate::question::{Mode, Question};
+use crate::service::StandIn;
 
 pub struct Store(Arc<StoreService>);
 
@@ -37,6 +37,7 @@ impl Store {
             config.ql_rewriting = QlRewritingMode::On;
         }
         let store = Arc::new(StoreService::new(config)?);
+        store.set_service_client(Arc::new(StandIn));
         if let Some(file) = file {
             store.bulk_load(&BulkLoadRequest {
                 files: vec![file.to_owned()],
@@ -73,41 +74,30 @@ impl Level for Store {
         &self,
         question: &Question,
         row: &mut dyn FnMut(&[Option<Term>]),
-    ) -> Result<(Vec<String>, Value), String> {
+    ) -> Result<(Vec<Variable>, Value), String> {
         self.0.clear_query_cache();
         let result = self
             .0
             .execute_query(&Self::request(question, SolutionsResultFormat::Json))
             .map_err(failure)?;
         let unread = |e: &dyn std::fmt::Display| format!("failed: the result doesn't parse: {e}");
-        let mut variables = ["subject", "predicate", "object"]
-            .map(str::to_owned)
-            .to_vec();
+        let mut variables = named(&TRIPLE);
         if matches!(result.kind, QueryResultKind::Graph) {
-            for triple in
+            for t in
                 RdfParser::from_format(RdfFormat::NTriples).for_reader(result.payload.as_slice())
             {
-                let t = triple.map_err(|e| unread(&e))?;
-                row(&[
-                    Some(t.subject.into()),
-                    Some(t.predicate.into()),
-                    Some(t.object),
-                ]);
+                let t = t.map_err(|e| unread(&e))?;
+                row(&triple(t.subject, t.predicate, t.object));
             }
         } else {
             let parser = QueryResultsParser::from_format(QueryResultsFormat::Json);
             match parser.for_slice(&result.payload).map_err(|e| unread(&e))? {
                 SliceQueryResultsParserOutput::Boolean(holds) => {
-                    variables = vec!["ask".to_owned()];
+                    variables = named(&["ask"]);
                     row(&[Some(Literal::from(holds).into())]);
                 }
                 SliceQueryResultsParserOutput::Solutions(solutions) => {
-                    variables = solutions
-                        .variables()
-                        .iter()
-                        .map(Variable::as_str)
-                        .map(str::to_owned)
-                        .collect();
+                    variables = solutions.variables().to_vec();
                     for solution in solutions {
                         row(solution.map_err(|e| unread(&e))?.values());
                     }
@@ -115,11 +105,11 @@ impl Level for Store {
             }
         }
         // From v1.5.1 on the store's own type, which reads as the engine's.
-        let said = match &result.completeness {
-            Some(said) => status(Some(said)),
-            None => status(None),
-        };
-        Ok((variables, said))
+        let said = result.completeness.as_ref();
+        Ok((
+            variables,
+            status(said.map(|said| -> &Completeness { said })),
+        ))
     }
 
     fn round(&self, question: &Question) -> Result<(), String> {

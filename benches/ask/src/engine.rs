@@ -7,15 +7,17 @@ use std::sync::Arc;
 
 use nrese_engine::{Engine, EngineConfig, Snapshot};
 use nrese_exec::Envelope;
-use nrese_rdf::{Literal, Term};
+use nrese_rdf::{Literal, Term, Variable};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_sparql::ql::{Closure, QlRewriting};
-use nrese_sparql::{QueryEvaluationError, QueryOptions, QueryResults, UpdateOptions};
+use nrese_sparql::{
+    QueryEvaluationError, QueryOptions, QueryResults, ServiceResults, UpdateOptions,
+};
 use nrese_sparql::{apply_update, evaluate_query, ql_report};
 use nrese_sparql_syntax::{Query, SparqlParser};
 use serde_json::Value;
 
-use crate::answer::{Level, status};
+use crate::answer::{Level, TRIPLE, named, status, triple};
 use crate::question::{Mode, Question};
 
 pub struct Data {
@@ -82,20 +84,26 @@ impl Data {
         Ok((query, options))
     }
 
-    /// The query, from its text to its last row; the variables.
-    fn run(
+    /// The answer to an endpoint's request.
+    pub fn table(&self, query: &str) -> Result<ServiceResults, Failed> {
+        let query = SparqlParser::new().parse_query(query)?;
+        let mut rows = Vec::new();
+        let variables = self.rows(&query, &QueryOptions::default(), |row| {
+            rows.push(row.to_vec())
+        })?;
+        Ok(ServiceResults { variables, rows })
+    }
+
+    /// Each row of the answer to `row`; the variables.
+    fn rows(
         &self,
-        question: &Question,
+        query: &Query,
+        options: &QueryOptions,
         mut row: impl FnMut(&[Option<Term>]),
-    ) -> Result<Vec<String>, String> {
-        let (query, options) = self.prepared(question)?;
-        match evaluate_query(&self.snapshot, &query, &options).map_err(failure)? {
+    ) -> Result<Vec<Variable>, String> {
+        match evaluate_query(&self.snapshot, query, options).map_err(failure)? {
             QueryResults::Solutions(solutions) => {
-                let variables = solutions
-                    .variables()
-                    .iter()
-                    .map(|v| v.as_str().to_owned())
-                    .collect();
+                let variables = solutions.variables().to_vec();
                 for solution in solutions {
                     row(solution.map_err(failure)?.values());
                 }
@@ -103,20 +111,14 @@ impl Data {
             }
             QueryResults::Boolean(holds) => {
                 row(&[Some(Literal::from(holds).into())]);
-                Ok(vec!["ask".to_owned()])
+                Ok(named(&["ask"]))
             }
             QueryResults::Graph(triples) => {
-                for triple in triples {
-                    let t = triple.map_err(failure)?;
-                    row(&[
-                        Some(t.subject.into()),
-                        Some(t.predicate.into()),
-                        Some(t.object),
-                    ]);
+                for t in triples {
+                    let t = t.map_err(failure)?;
+                    row(&triple(t.subject, t.predicate, t.object));
                 }
-                Ok(["subject", "predicate", "object"]
-                    .map(str::to_owned)
-                    .to_vec())
+                Ok(named(&TRIPLE))
             }
         }
     }
@@ -127,12 +129,9 @@ impl Level for Data {
         &self,
         question: &Question,
         row: &mut dyn FnMut(&[Option<Term>]),
-    ) -> Result<(Vec<String>, Value), String> {
-        let variables = self.run(question, row)?;
-        if question.mode == Mode::None {
-            return Ok((variables, status(None)));
-        }
+    ) -> Result<(Vec<Variable>, Value), String> {
         let (query, options) = self.prepared(question)?;
+        let variables = self.rows(&query, &options, row)?;
         let report = ql_report(&self.snapshot, &query, &options).map_err(failure)?;
         Ok((
             variables,
@@ -142,7 +141,8 @@ impl Level for Data {
 
     fn round(&self, question: &Question) -> Result<(), String> {
         let mut rows = 0usize;
-        self.run(question, |_| rows += 1)?;
+        let (query, options) = self.prepared(question)?;
+        self.rows(&query, &options, |_| rows += 1)?;
         std::hint::black_box(rows);
         Ok(())
     }

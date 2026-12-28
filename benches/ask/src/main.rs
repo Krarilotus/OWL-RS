@@ -8,6 +8,7 @@ mod answer;
 mod callgrind;
 mod engine;
 mod question;
+mod service;
 mod store;
 
 use std::collections::{BTreeMap, HashMap};
@@ -45,18 +46,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut questions = Vec::new();
     for (at, line) in std::fs::read_to_string(&file)?.lines().enumerate() {
         let (id, asked) = question::read(at + 1, line);
-        questions.push((
-            id,
-            asked.map(|q| {
-                (
-                    loaded
-                        .entry((q.data.clone(), q.then.clone(), q.level, q.mode))
-                        .or_default()
-                        .clone(),
-                    q,
-                )
-            }),
-        ));
+        let asked = asked.map(|q| {
+            let alike = (q.data.clone(), q.then.clone(), q.level, q.mode);
+            (loaded.entry(alike).or_default().clone(), q)
+        });
+        questions.push((id, asked));
     }
     drop(loaded);
     let beside = file.parent().unwrap_or(Path::new(""));
@@ -116,6 +110,7 @@ fn answer(
             question::Level::Store => Box::new(store::Store::load(file.as_deref(), q)?),
         })
     };
+    service::expect(beside, &q.endpoints);
     let data = data.get_or_init(|| load().map_err(|e| format!("data: {e}")));
     answer::answer(&**data.as_ref().map_err(String::clone)?, q, counter)
 }

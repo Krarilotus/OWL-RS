@@ -21,6 +21,7 @@ Over a head, build it in the head's own job:
 | `then` | a list of updates after the data, each a commit of its own |
 | `mode` | `none` (the default), `owl2-ql`, `owl2-rl`, `owl2-dl`, and `owl2-ql+lists`: OWL 2 QL's rewriting over a closure under OWL 2 RL, with its list rules and equality |
 | `reader` | who asks, at the store's level: a role as an access policy has it, `{"read": ["urn:g:1", "urn:h:*"], "deny": [], "default_graph": "read", "inferred": "supported"}`. What it leaves out is the policy's default: no graph, not the default graph, `inferred` `hidden`. Without a reader everything is read |
+| `endpoints` | who answers `SERVICE`, at the store's level: `{"http://a/sparql": "other.ttl", "http://b/sparql": "down"}`. Each answers the request it gets from its file, which it reads each time; the requests come back as `requests`. A reader calls them only with `"service": true` in its role |
 | `settings` | `{"memory": BYTES}`: the query's memory limit |
 | `want` | `rows`: the answer itself; `count`: instructions, through `count.sh` |
 | `rounds` | how often a count runs the query (5) |
@@ -44,8 +45,9 @@ Over a head, build it in the head's own job:
 
 `bash benches/ask/count.sh "$ask" questions.jsonl` runs the file under callgrind. `count` is the instructions of one round, from the
 query's text to its last row (at the store's level, to its last byte as TSV), after as many rounds that aren't counted. One thread; split a long file.
+It takes one exact valgrind, as `benches/count` does, and refuses on a host whose Ubuntu doesn't offer it (24.04 does).
 
 **Compare counts of `ask` with counts of `ask` only.** It holds more callers of the engine than a program with one query in it, so
-the compiler folds fewer functions into each other: over v1.5.1 small queries counted some 1,350 to 2,030 instructions more than in
-such a program (0.3 to 0.7 %), and each row 21 more. Two runs of 17 queries lay within 0.07 % of each other, but for one at
-0.5 %: where a small difference decides, run it more than once.
+the compiler folds functions into each other otherwise. Over v1.5.1 small queries counted 0.3 to 0.7 % more than in such a program at
+the engine's level, and 17 queries 0.1 to 1.0 % fewer at the store's. Two runs lay within 0.1 % of each other, but for one of 34
+pairs at 0.5 %: where a small difference decides, run it more than once.

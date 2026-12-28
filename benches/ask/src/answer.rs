@@ -1,6 +1,6 @@
 //! A question's line, whatever level it is asked at.
 
-use nrese_rdf::Term;
+use nrese_rdf::{Term, Variable};
 use nrese_sparql::Completeness;
 use nrese_sparql::completeness::Regime;
 use serde_json::{Value, json};
@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::callgrind::Counter;
 use crate::question::{Question, Want};
+use crate::service;
 
 /// Data held at one level, under the mode of its questions.
 pub trait Level: Send + Sync {
@@ -16,11 +17,29 @@ pub trait Level: Send + Sync {
         &self,
         question: &Question,
         row: &mut dyn FnMut(&[Option<Term>]),
-    ) -> Result<(Vec<String>, Value), String>;
+    ) -> Result<(Vec<Variable>, Value), String>;
 
     /// The work of one round of a count.
     fn round(&self, question: &Question) -> Result<(), String>;
 }
+
+/// The variables of an answer that has none.
+pub fn named(names: &[&str]) -> Vec<Variable> {
+    names
+        .iter()
+        .map(|name| Variable::new_unchecked(*name))
+        .collect()
+}
+
+/// A row of a graph, whose variables are `named(&TRIPLE)`.
+pub fn triple(
+    subject: impl Into<Term>,
+    predicate: impl Into<Term>,
+    object: Term,
+) -> [Option<Term>; 3] {
+    [Some(subject.into()), Some(predicate.into()), Some(object)]
+}
+pub const TRIPLE: [&str; 3] = ["subject", "predicate", "object"];
 
 pub fn status(said: Option<&Completeness>) -> Value {
     said.map_or(json!({ "status": null }), |said| {
@@ -50,6 +69,7 @@ pub fn answer(
             rows.push(written.collect::<Vec<_>>());
         }
     })?;
+    let variables: Vec<&str> = variables.iter().map(Variable::as_str).collect();
     line["rows"] = hashed.len().into();
     hashed.sort_unstable();
     hashed.push(variables.join("\u{1f}"));
@@ -63,6 +83,9 @@ pub fn answer(
     if wanted {
         line["variables"] = json!(variables);
         line["answer"] = json!(rows);
+    }
+    if !question.endpoints.is_empty() {
+        line["requests"] = service::requests();
     }
     if question.want.contains(&Want::Count) {
         let counter = counter.ok_or("count: only through benches/ask/count.sh")?;

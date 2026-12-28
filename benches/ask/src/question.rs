@@ -1,11 +1,15 @@
 //! A line of the questions file. What it asks for and this program can't do is an error of that line, never left out.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use nrese_store::ReadScope;
 use nrese_store::access::{AccessPolicy, AccessState, Change, Principal};
 use serde::{Deserialize, Deserializer, de::Error};
 use serde_json::{Map, Value, json};
+
+/// The data file each IRI answers from, or `down`.
+pub type Endpoints = BTreeMap<String, String>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +26,8 @@ pub struct Question {
     /// Who asks: a role of an access policy, in the policy's words, with the policy's `inferred`. Without one, everything is read.
     #[serde(default, deserialize_with = "reader")]
     pub reader: Option<ReadScope>,
+    #[serde(default)]
+    pub endpoints: Endpoints,
     #[serde(default)]
     pub settings: Settings,
     #[serde(default)]
@@ -88,15 +94,15 @@ fn reader<'de, D: Deserializer<'de>>(given: D) -> Result<Option<ReadScope>, D::E
 }
 
 fn at_its_level(question: Question) -> Result<Question, String> {
-    match (question.level, question.mode) {
-        (Level::Engine, _) if question.reader.is_some() => {
-            Err("question: a reader needs the level `store`".to_owned())
-        }
-        (Level::Engine, Mode::Rl | Mode::Dl) => {
-            Err("question: this mode needs the level `store`".to_owned())
-        }
-        _ => Ok(question),
+    let stores = matches!(question.mode, Mode::Rl | Mode::Dl)
+        || question.reader.is_some()
+        || !question.endpoints.is_empty();
+    if question.level == Level::Engine && stores {
+        return Err(
+            "question: this mode, a reader and endpoints need the level `store`".to_owned(),
+        );
     }
+    Ok(question)
 }
 
 /// The id of the line numbered `at`, and its question.

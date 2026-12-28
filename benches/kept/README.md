@@ -6,7 +6,8 @@ A released version never changes, so a program over it is compiled once on each 
     "$program" ...
 
 It runs in a fleet job, from the job's checkout, and prints the program's path; what it did stands on stderr. The first job
-on a host builds the program with its own cores and memory: ask for a release build's. **Never for a timed job.**
+on a host builds the program with its own cores and memory. For `ask` that took two to five minutes, and 694 s on a busy host:
+give the job 4 GB and a time limit that allows for 12 minutes. **Never for a timed job.**
 
 - **The version** is a release that [night.toml](../count/night.toml) names, by its name or by a commit with its tree. Any
   other commit is refused: a head under test is built in its own job.

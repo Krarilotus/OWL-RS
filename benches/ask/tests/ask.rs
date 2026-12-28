@@ -20,6 +20,11 @@ fn ask(test: &str, questions: &str, more: &[&str]) -> Vec<Value> {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("data.ttl"), DATA).unwrap();
     std::fs::write(folder.join("graphs.trig"), GRAPHS).unwrap();
+    std::fs::write(
+        folder.join("names.ttl"),
+        "<urn:e:x> <urn:e:name> 'ex' . <urn:e:7> <urn:e:name> 'seven' .",
+    )
+    .unwrap();
     let named = r#""data": "data.ttl", "query": "PREFIX : <urn:e:> SELECT ?x ?n { ?x :n ?n }"#;
     let lines: Vec<String> = (questions.replace("NAMED", named).lines().enumerate())
         .map(|(at, line)| {
@@ -115,7 +120,7 @@ fn a_question_that_fails_says_why_and_the_others_are_answered() {
             r#"{NAMED", "level": "shelf"}"#,
         ),
         (
-            "question: this mode needs the level `store`",
+            "question: this mode, a reader and endpoints need the level `store`",
             r#"{NAMED", "mode": "owl2-rl"}"#,
         ),
         (
@@ -313,5 +318,90 @@ fn a_reader_sees_the_graphs_of_its_role_and_the_inferences_the_policy_lets_it_se
         refused[0].starts_with("question: unknown field `reads`"),
         "{refused:?}"
     );
-    assert_eq!(refused[1], "question: a reader needs the level `store`");
+    assert_eq!(
+        refused[1],
+        "question: this mode, a reader and endpoints need the level `store`"
+    );
+}
+
+#[test]
+fn an_endpoint_answers_the_request_it_gets_from_its_own_file_or_is_down() {
+    let line = |query: &str, more: &str| {
+        let endpoints = r#"{"http://a/": "names.ttl", "http://b/": "down"}"#;
+        format!(
+            r#"{{"data": "data.ttl", "level": "store", "endpoints": {endpoints}, "query": "PREFIX : <urn:e:> {query}"{more}}}"#
+        )
+    };
+    let served = |form: &str| format!("SELECT * {{ ?x :n ?n . {form} {{ ?x :name ?name }} }}");
+    // More bound values than one request takes: each part is asked for its own.
+    let many: String = (0..450).map(|i| format!("<urn:e:{i}> ")).collect();
+    let questions = [
+        line(&served("SERVICE <http://a/>"), r#", "want": ["rows"]"#),
+        line(&served("SERVICE <http://b/>"), ""),
+        line(&served("SERVICE SILENT <http://b/>"), ""),
+        line(&served("SERVICE <http://c/>"), ""),
+        line(
+            &format!(
+                "SELECT * {{ VALUES ?x {{ {many}}} SERVICE <http://a/> {{ ?x :name ?name }} }}"
+            ),
+            "",
+        ),
+        line(
+            &served("SERVICE <http://a/>"),
+            r#", "reader": {"default_graph": "read"}"#,
+        ),
+        line(
+            &served("SERVICE <http://a/>"),
+            r#", "reader": {"default_graph": "read", "service": true}"#,
+        ),
+    ];
+    let got = ask("endpoints", &questions.join("\n"), &[]);
+    let row = |answer: &Value| {
+        ["n", "name", "x"].map(|v| {
+            let at = answer["variables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|name| name == v)
+                .unwrap();
+            answer["answer"][0][at].clone()
+        })
+    };
+    assert_eq!(
+        (&got[0]["rows"], row(&got[0])),
+        (
+            &json!(1),
+            [json!("\"1\""), json!("\"ex\""), json!("<urn:e:x>")]
+        )
+    );
+    let requests = got[0]["requests"].as_array().unwrap();
+    assert!(
+        requests.len() == 1
+            && requests[0][0] == "http://a/"
+            && requests[0][1].as_str().unwrap().contains("SELECT"),
+        "{requests:?}"
+    );
+    let error = |at: usize| got[at]["error"].as_str().unwrap_or("none");
+    assert!(
+        error(1).starts_with("failed: ") && error(1).ends_with("<http://b/>: down"),
+        "{}",
+        error(1)
+    );
+    assert_eq!(
+        (&got[2]["rows"], got[2]["requests"].as_array().map(Vec::len)),
+        (&json!(3), Some(1)),
+        "SILENT"
+    );
+    assert!(
+        error(3).ends_with("<http://c/>: not an endpoint of the question"),
+        "{}",
+        error(3)
+    );
+    assert_eq!(
+        (&got[4]["rows"], got[4]["requests"].as_array().map(Vec::len)),
+        (&json!(1), Some(3)),
+        "in parts of 200"
+    );
+    assert!(error(5).contains("may not call"), "{}", error(5));
+    assert_eq!(got[6]["rows"], 1, "a role with the right to call");
 }
