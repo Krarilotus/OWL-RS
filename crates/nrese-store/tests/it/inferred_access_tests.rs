@@ -1257,6 +1257,46 @@ fn a_status_before_a_read_withholds_only_a_supported_readers_and_does_no_support
     );
 }
 
+/// Spec: crates/nrese-store/src/service.rs (`status_without_dl`): before a read, a reader by
+/// support "is told `not-certified` whatever its read tells", which "says nothing of the data".
+/// So it is told the same where `ex:secret`, which it can't read, holds a triple term and a
+/// subproperty axiom that copies it into the inferences. The reader of every graph is told of
+/// the triple term, and only in that store.
+#[test]
+fn a_status_before_a_read_says_nothing_of_a_hidden_triple_term_the_rules_copy() {
+    let open = "GRAPH ex:open { ex:a ex:p ex:b }";
+    let hidden = "GRAPH ex:secret { ex:z ex:says <<( ex:a ex:p ex:b )>> . \
+                  ex:says <http://www.w3.org/2000/01/rdf-schema#subPropertyOf> ex:claims }";
+    let [alone, beside] = ["", hidden].map(|more| {
+        let store = reasoned_store(false, &format!("{open} {more}"));
+        let copied = StatementPattern {
+            predicate: Some(nrese_rdf::NamedNode::new_unchecked(format!("{EX}claims"))),
+            ..StatementPattern::default()
+        };
+        let copies = (store.statements(&ReadContext::new(ReadScope::All), &copied))
+            .unwrap()
+            .len();
+        let told = |scope| {
+            let ask = format!("PREFIX ex: <{EX}> ASK {{ ex:a ex:p ex:b }}");
+            let prepared = store
+                .prepare_query(&SparqlQueryRequest::new(ask, scope))
+                .unwrap();
+            store.status_without_dl(&prepared).map(|c| c.header())
+        };
+        let every = told(ReadScope::All).is_some_and(|s| s.contains("triple term"));
+        (copies, every, told(reader(true)))
+    });
+    println!("SEEN triple term: alone {alone:?}, beside {beside:?}");
+    let setup = |(copies, every, _): &(usize, bool, Option<String>)| (*copies, *every);
+    assert_eq!(
+        (setup(&alone), setup(&beside)),
+        ((0, false), (1, true)),
+        "the setup: the copies, and whether the reader of every graph is told of them"
+    );
+    let withheld = Some("not-certified".to_owned());
+    assert_eq!((alone.2, beside.2), (withheld.clone(), withheld));
+}
+
 /// Spec: crates/nrese-store/src/service.rs (`pin_query`): under compact equality [`reader`]
 /// reads the publication, which admits into the store's result cache, so its SELECT of the
 /// one fact in `ex:open` is pinned; read again, it keeps its row, told `not-certified`.
