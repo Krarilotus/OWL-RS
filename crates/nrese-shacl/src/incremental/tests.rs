@@ -165,6 +165,35 @@ fn shared_sparql_finding_with_bound_and_fallback_message_is_reported_once() {
     assert!(report.failures.is_empty());
 }
 
+/// A root that comes to target a node another root targets already, both with one property
+/// shape, introduces no finding: the other route had it. That is asked of the pair alone, whose
+/// query is a task of its thread as any other (`validate::tests::Query`).
+#[test]
+fn a_finding_another_root_had_before_is_not_reported() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    insert(
+        &mut tx,
+        ":A sh:targetSubjectsOf :enterA ; sh:property :Q .
+         :B sh:targetSubjectsOf :enterB ; sh:property :Q .
+         :Q sh:path :p ; sh:message \"same\" ; sh:sparql :check .
+         :check sh:select 'SELECT $this WHERE {}' .
+         :t :enterB :o .",
+    );
+    tx.commit().unwrap();
+    let mut tx = engine.transaction();
+    insert(&mut tx, ":t :enterA :o .");
+    let (before, after) = (tx.base(), tx.pending_snapshot());
+    let shapes = compile(before, DEFAULT).unwrap();
+    let resources = Resources::default();
+    let changed: Vec<_> = tx.inserted().collect();
+    let had = crate::validate(before, &shapes, DEFAULT, &resources).unwrap();
+    assert_eq!(had.results.len(), 1, "{had:?}");
+    let report =
+        crate::validate_changes(before, &after, &shapes, DEFAULT, &changed, &resources).unwrap();
+    assert!(report.results.is_empty(), "{report:?}");
+}
+
 fn equality_write(reading: bool, inferred: bool) -> (Snapshot, Snapshot) {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();

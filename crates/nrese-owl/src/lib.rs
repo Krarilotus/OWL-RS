@@ -20,6 +20,7 @@ mod membership;
 pub mod model;
 pub mod normalise;
 pub mod ofn;
+pub mod plain;
 pub mod poll;
 pub mod profile;
 pub mod proof;
@@ -55,6 +56,7 @@ pub use model::{
 };
 pub use normalise::{Options, normalise, normalise_with, normalise_within};
 pub use ofn::{Document, FunctionalReader, Intern, read_functional};
+pub use plain::{Stated, all_plain};
 pub use poll::Poll;
 pub use profile::Profiles;
 pub use proof::{Inference, Justifications, Proof, ProofError, ProofGraph};

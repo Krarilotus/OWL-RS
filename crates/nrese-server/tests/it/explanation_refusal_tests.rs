@@ -342,7 +342,8 @@ async fn explanation_refusal_precedes_parameters_and_work() -> TestResult {
     assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
     let body: Value = serde_json::from_slice(&answer.2)?;
     assert_eq!(body["owl2_dl"]["minimal"], true, "{body}");
-    assert_work(&store, before, [2, 2, 1, 1, 2, 1]);
+    // The rules and the engines are asked of one version of the store.
+    assert_work(&store, before, [1, 2, 1, 1, 2, 1]);
     Ok(())
 }
 

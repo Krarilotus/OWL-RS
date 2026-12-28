@@ -139,33 +139,32 @@ text is a whole document.
 `quarantine/` of the repository's data directory, beside `namespaces.json`:
 
 - `load-<id>.jsonl`: one file per load that quarantined something, written as the load
-  goes (`load-<id>.partial`) and renamed once the load committed. A load that fails or is
-  cancelled removes its file, and `quarantine/` if that leaves it empty; a `.partial`
-  found at a start is from a load that didn't
-  commit (a crash between the engine's commit and the rename loses that load's
-  quarantine, not its data) and is removed.
-  The rename is made durable by syncing the directory. If the rename or that sync fails
-  with the file under its name (a failed rename may still have moved it), the name isn't
-  durable. A load that published nothing then takes its file back: it removes the file
-  and syncs the directory again, so that sending it again doesn't quarantine its
-  statements twice. Only when both hold does its error call sending it again safe;
-  otherwise the error names the file the load's quarantine may have been kept as: if
-  that file is there, the load isn't sent again; if it isn't, sending it again is safe,
-  and a restart before it is sent again calls for a second check. A file removed whose
-  removal wasn't made durable can come back after a power loss, which restarts the
-  server; a check after the restart sees what the disk kept, and the load sent again
-  syncs the directory, which makes the removal durable.
-  A load that published keeps its file, listed and counted, so that its statements can
-  still be reviewed; its error names the load, and a power loss may lose the file.
-
-  If a rename reports an error and looking for the file under its name then fails too,
-  the file was never seen there: its records are not counted, and the error says they
-  may be listed. Counting them would over-count whenever the rename didn't move the
-  file. The limit: if the rename did move it, the listing shows the records while the
-  open count leaves them out, until the next start counts the files again; resolving one
-  of them meanwhile lowers no count. The same can
-  happen to a load that published nothing when that check fails and taking the file
-  back then fails with an error other than the file not being there.
+  goes (`load-<id>.partial`). Before the load publishes (or, changing nothing, is done),
+  the file is synced and renamed to `load-<id>.<revision>.waiting`, with the revision the
+  load will have, and the directory synced: the two syncs a load with invalid statements
+  pays, and one without pays none. Once the load is in the store, the file is renamed to
+  its listed name; if that rename reports an error and the file isn't under that name, it
+  stays waiting and is listed from the next start on (the log says so). A load that fails
+  or is cancelled before that removes its file, and
+  `quarantine/` if that leaves it empty; a `.partial` found at a start is from such a load
+  and is removed. If the file can't be made durable under its waiting name, the load is
+  refused and publishes nothing.
+  A refused load takes its waiting file away at once: the next commit takes the revision
+  it waited for. It empties the file and syncs it, then removes it (an empty `quarantine/`
+  may stay); an empty waiting file is a withdrawn one. If neither works, the refusal is
+  told as it is and the log names the file at error level: after a restart, its statements
+  may be listed although the load never was. The same holds for a crash in the moment
+  between a refusal by the engine and the withdrawal, where another commit took the
+  writer's place first.
+  Where the load's outcome is unknown, the file waits, and so does the store, which takes
+  no commit until it opens again. Each start decides about every waiting file before
+  anything commits: where the store holds its revision the file is renamed to its listed
+  name, otherwise, or where it is empty, it is removed; then the directory is synced,
+  whether anything waited or not, so that a decision whose sync failed is made durable by
+  the next start. A rename or removal that fails there fails the start; the next one
+  decides.
+  Decided once: a file under its listed name is never decided again. Under `OsBuffered`, a
+  load acknowledged and lost in a power loss can leave its file listed.
 - `resolutions.jsonl`: append-only, one record per resolved statement (`outcome`
   `readmitted` with the commit's revision, or `discarded`; when; the repairs; the text
   admitted where it isn't the quarantined one; a note). On open, an incomplete final
@@ -226,9 +225,9 @@ Repairs (`Repair`), on request only:
 Blank nodes: the load gave its labels a prefix (`blank_nodes`), so the statement's
 `_:b1` is the store's `_:<prefix>b1`. The pipeline's payloads get fresh blank nodes
 (`RdfPayload`, like `INSERT DATA`); a statement with blank nodes is refused unless the
-request accepts fresh ones (`fresh_blank_nodes`). To keep them the load's, the pipeline's
-statements payload would need RDF4J's `preserveNodeId` for adds (the v2.0 core thread's
-gated write path; proposed, not done).
+request accepts fresh ones (`fresh_blank_nodes`). An add can keep its payload's labels
+(`StatementOp::add`, RDF4J's `preserveNodeId`), but a re-admission doesn't use it: to name
+the load's nodes, its labels would need the load's prefix first.
 
 ## 5. The API proposed
 

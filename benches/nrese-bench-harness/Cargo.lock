@@ -1056,6 +1056,7 @@ version = "1.5.1"
 dependencies = [
  "foldhash 0.2.0",
  "nrese-exec",
+ "nrese-xsd",
 ]
 
 [[package]]
