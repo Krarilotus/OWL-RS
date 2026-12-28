@@ -113,9 +113,13 @@ impl<'s> Equalities<'s> {
         if beside {
             // Counted by the keys the scan passes, not by the statements it gives.
             let (counted, keys) = (self.snapshot.counted(), std::cell::RefCell::new(&mut *poll));
+            // Once stopped, stopped: the scan asks again at its end, and a poll that has told its
+            // stop starts a new count.
+            let goes_on = std::cell::Cell::new(true);
             let visit = |units: u64| {
                 let units = usize::try_from(units).unwrap_or(usize::MAX);
-                keys.borrow_mut().tick(units).is_ok()
+                goes_on.set(goes_on.get() && keys.borrow_mut().tick(units).is_ok());
+                goes_on.get()
             };
             for quad in counted.quads(ReadModel::Materialised, &self.stated(None), &visit) {
                 let quad = quad.map_err(|_| nrese_exec::Stop::Cancelled)?;
