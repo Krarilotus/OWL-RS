@@ -23,6 +23,7 @@
 //! reads changed statements through their existing equality classes.
 
 use std::borrow::Borrow;
+use std::cell::LazyCell;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -160,6 +161,9 @@ fn validate_data_incrementally<V: ReadView + Sync>(
     let (before, after) = (before.reader, after.reader);
     let classes = classes.as_deref();
     let default_copies = in_selection(data, TermId::DEFAULT_GRAPH);
+    // A SPARQL constraint can read any graph by its name ([`Selection::query_dataset`]): beside
+    // one, no change is left out for its graph.
+    let any_graph = LazyCell::new(|| shapes.uses_sparql());
     let mut selected = Vec::new();
     for chunk in changed.chunks(CHECK_EVERY) {
         resources.check()?;
@@ -167,7 +171,7 @@ fn validate_data_incrementally<V: ReadView + Sync>(
             chunk
                 .iter()
                 .copied()
-                .filter(|quad| row_selected(data, *quad, classes, default_copies)),
+                .filter(|quad| row_selected(data, *quad, classes, default_copies) || *any_graph),
         );
     }
     let changed = selected;
