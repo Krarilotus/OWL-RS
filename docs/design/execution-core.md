@@ -60,6 +60,10 @@ This section owns the execution policy; there is no setting for it besides `dl.t
   forks into Rayon's global pool and joins before it returns. There is no dedicated query
   pool and no catalog-wide CPU cap. Writers and liveness callbacks run on the caller, and
   `SERVICE` callbacks run inside evaluation, on whichever thread evaluates.
+- **One task at a time on a thread, where tasks hold parallel work of their own.** A pool
+  thread that waits takes on other jobs of its pool. SHACL validates focus nodes whose
+  shapes ask SPARQL through `nrese_exec::aside`: a task that comes to a thread on which one
+  stands is put aside and run once the others are over.
 - **The store's `Runtime` owns the catalog's budget.** A catalog and its system store
   share one (`budgets.total_query_memory`).
 - **One envelope per request.** Each request (a query, an update, a DL entailment check or

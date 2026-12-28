@@ -426,12 +426,13 @@ pub(crate) struct Validator<'a, V: ReadView> {
     /// Whether each shape nests none: as a `sh:property` it is checked in place, without a
     /// frame of the walk ([`nesting`]).
     leaves: Vec<bool>,
+    /// Whether a shape has a SHACL-SPARQL constraint ([`Shapes::uses_sparql`]).
+    queries: bool,
 }
 
 /// The focus nodes of a task, at least.
 const TASK_NODES: usize = 32;
 
-#[cfg(test)]
 thread_local! {
     /// Whether focus nodes whose shapes ask queries are being validated on this thread
     /// ([`Validator::validate_all`]).
@@ -524,6 +525,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                         .any(|c| matches!(c, Constraint::Nested(_)))
                 })
                 .collect(),
+            queries: shapes.uses_sparql(),
         };
         let sub_class_of = graph.iri(RDFS_SUB_CLASS_OF);
         for shape in &shapes.shapes {
@@ -793,11 +795,35 @@ impl<'a, V: ReadView> Validator<'a, V> {
     /// to its own reservation, taken over by the validation's when it ends
     /// ([`Validator::adopt`]). The fold hands its value on at every node: boxed, that is a
     /// pointer, not the walk's few hundred bytes.
+    ///
+    /// Where shapes ask queries, one task at a time stands on a thread ([`nrese_exec::aside`]):
+    /// a query waits for parallel loops of its own, and its thread would start other nodes'
+    /// queries on top of it.
     pub(crate) fn validate_all(&self, work: &[(ShapeRef, TermId)]) -> Vec<RawResult>
     where
         V: Sync,
     {
         use rayon::prelude::*;
+        if self.queries {
+            // Halved as long as each half keeps its least, as the loop below is.
+            let tasks = 1_usize << (work.len() / TASK_NODES).max(1).ilog2();
+            let at = |i: usize| i * work.len() / tasks;
+            let parts = nrese_exec::aside::run(tasks, &VALIDATES, &self.results_budget, |i| {
+                let mut results = TaskResults::new(&self.results_budget);
+                let mut walk = nesting::Walk::new(&self.results_budget);
+                for &(shape, focus) in &work[at(i)..at(i + 1)] {
+                    self.validate_node(shape, focus, &mut results, &mut walk);
+                }
+                self.adopt(results)
+            });
+            return parts.map_or_else(
+                |refused| {
+                    let _ = self.stop.set(QueryEvaluationError::MemoryLimit(refused));
+                    Vec::new()
+                },
+                |parts| parts.into_iter().flatten().collect(),
+            );
+        }
         work.par_iter()
             .with_min_len(TASK_NODES)
             .fold(
