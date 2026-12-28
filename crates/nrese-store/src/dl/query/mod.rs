@@ -986,6 +986,11 @@ const NO_STEP: &str = "the query has a path that can match no step, and the data
                        `owl:sameAs` between two names: with no step the store pairs a name only \
                        with itself, OWL 2 with every name equal to it";
 
+/// The same where only the upper bound has the equality ([`equal_above_at_no_step`]).
+const NO_STEP_ABOVE: &str = "the query has a path that can match no step, and an equality \
+                             between two names may hold that the rules don't derive: such a path \
+                             would pair them";
+
 /// The one rule of every path's status under an OWL 2 regime, composed last onto it (by
 /// both DL entry points, [`plan_status`] and [`answer`], after the bounds; over a ruleset's
 /// closure, with or without the QL rewriting): each step only lowers what the status
@@ -1183,7 +1188,12 @@ fn lowerings(
     if let Some(reason) = spelling_reason(query, reads, snapshot, canonical) {
         completeness.incomplete(source, reason);
     }
-    if !canonical && snapshot.is_some_and(|s| equal_at_no_step(query, reads, s)) {
+    // Canonical answers miss none where the read has collapsed the equal names itself.
+    let collapsed = |s: &Snapshot| {
+        let classes = canonical.then(|| s.equality_classes()).flatten();
+        classes.is_some_and(|classes| !classes.is_empty())
+    };
+    if snapshot.is_some_and(|s| equal_at_no_step(query, reads, s) && !collapsed(s)) {
         completeness.incomplete(source, NO_STEP.to_owned());
     }
     annotation_rule(completeness, (query, reads), source, snapshot);
@@ -1204,6 +1214,19 @@ fn equal_at_no_step(query: &Query, reads: &Reads, snapshot: &Snapshot) -> bool {
         [] => of_the_version(snapshot, None, |kept| &kept.equal_terms, equal_terms),
         named => (named.iter().filter_map(id)).any(|t| equated(snapshot, same_as, t)),
     })
+}
+
+/// [`equal_at_no_step`] of the equalities that `view`'s upper bound has and the closure doesn't:
+/// they may hold.
+fn equal_above_at_no_step(prepared: &PreparedQuery, view: &View) -> bool {
+    let (query, reads) = prepared.reads();
+    let id = |t: &Term| view.lower.lookup(t.as_ref());
+    let mut ends = reads.no_step_ends(query).iter();
+    reads.access.is_none()
+        && ends.any(|named| match &named[..] {
+            [] => view.equates_beyond_lower(None),
+            named => (named.iter().filter_map(id)).any(|t| view.equates_beyond_lower(Some(t))),
+        })
 }
 
 /// A comparison is checked against its read's equality before seeking stored literals.
@@ -2043,6 +2066,10 @@ fn plan_status_built(
             return Ok(status);
         }
     }
+    if equal_above_at_no_step(prepared, view) {
+        status.add(NO_STEP_ABOVE.to_owned());
+        return Ok(status);
+    }
     // Answered over L alone; [`certify_closure`] says what that misses.
     if analysis.reflexive_same_as {
         return Ok(status);
@@ -2260,6 +2287,10 @@ fn decide_answers(
             status.add(why.to_owned());
             return Ok(status.stream(lower_view(view)));
         }
+    }
+    if equal_above_at_no_step(prepared, view) {
+        status.add(NO_STEP_ABOVE.to_owned());
+        return Ok(status.stream(lower_view(view)));
     }
     // Answered over L alone; [`certify_closure`] says what that misses.
     if analysis.reflexive_same_as {

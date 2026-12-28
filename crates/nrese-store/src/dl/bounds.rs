@@ -1094,6 +1094,8 @@ struct LazyUpper {
     kept: Arc<nrese_exec::Budget>,
     builds: BuildCell<(), Snapshot>,
     built: OnceLock<Arc<Snapshot>>,
+    /// [`View::equates_beyond_lower`] of any name.
+    equates: OnceLock<bool>,
     /// The store's bounds, for the lock tests' seam ([`seam::Point::UpperSnapshot`]).
     #[cfg(test)]
     bounds: usize,
@@ -1305,6 +1307,45 @@ impl View {
         self.upper.as_ref().map(|upper| {
             upper.exists_until(&self.lower, subject, predicate, object, deadline, stop)
         })
+    }
+
+    /// Whether U1 equates `name` (any, for `None`: found once) with another name that L doesn't
+    /// equate with it, U1's own terms aside. Its classes hold every equality of two terms it has
+    /// ([`UpperVersion::classes`]), so no snapshot is built. A name's class is looked at only where
+    /// some name is equated so.
+    pub(crate) fn equates_beyond_lower(&self, name: Option<TermId>) -> bool {
+        let Some(LazyUpper { upper, equates, .. }) = &self.upper else {
+            return false;
+        };
+        let (classes, id) = (upper.classes(), TermId::from_raw);
+        let known = self.lower.equality_classes();
+        let held = |a: u64, b: u64| match &known {
+            Some(known) => known.representative(id(a)) == known.representative(id(b)),
+            None => {
+                let (s, p, o) = (Some(id(a)), Some(id(upper.same_as())), Some(id(b)));
+                let same = QuadPattern {
+                    subject: s,
+                    predicate: p,
+                    object: o,
+                    ..QuadPattern::all()
+                };
+                self.lower.exists_in(ReadModel::Materialised, &same)
+            }
+        };
+        let own = |t: &u64| !upper.is_internal(*t);
+        let apart = |name: u64, class: &[u64]| {
+            (class.iter()).any(|&other| other != name && own(&other) && !held(name, other))
+        };
+        match name.map(TermId::raw) {
+            Some(name) => {
+                self.equates_beyond_lower(None)
+                    && (classes.class_of(name)).is_some_and(|class| apart(name, class))
+            }
+            None => *equates.get_or_init(|| {
+                let named = |class: &[u64]| class.iter().copied().find(own);
+                (classes.classes()).any(|(_, c)| named(c).is_some_and(|name| apart(name, c)))
+            }),
+        }
     }
 
     /// L ∪ U1 as a derived [`Snapshot`], built on first use through an opaque [`BuildCell`]
@@ -2564,6 +2605,7 @@ fn parts(
         kept: Arc::clone(kept),
         builds: BuildCell::default(),
         built: OnceLock::new(),
+        equates: OnceLock::new(),
         #[cfg(test)]
         bounds,
     });
