@@ -206,6 +206,61 @@ fn a_class_of_equal_terms_is_never_written_out_in_pairs() {
     }
 }
 
+/// Spec (the same; the second look of 28 December): once a store holds any named graph, an
+/// index scan for a named graph's equalities passes every equality of the default graph. So the
+/// index is asked for their number first. One equality beside 20,000 reflexive statements and
+/// one other statement in a named graph: either side passes few keys. With an equality in the
+/// named graph the scan is needed, and it asks the stop by the keys it passes: a stop that fires
+/// inside it ends it within two polls, and nothing is told as known.
+#[test]
+fn equalities_beside_a_named_graph_are_counted_before_they_are_looked_for() {
+    let passed = || nrese_engine::witness::get(nrese_engine::witness::Site::ScanSteps);
+    let store = store(
+        ":C a owl:Class . :a owl:sameAs :b . GRAPH :g { :x a :C . }",
+        true,
+    )
+    .expect("committed");
+    let names: Vec<String> = (0..20_000).map(|i| format!("r{i}")).collect();
+    let reflexive: Vec<_> = names
+        .iter()
+        .map(|r| (r.as_str(), r.as_str(), None))
+        .collect();
+    let told_by =
+        |equalities: &[(&str, &str, Option<&str>)], every_name, stop: &dyn Fn(u64) -> bool| {
+            let snapshot = pending(&store, equalities);
+            let ontology = read_ontology(&store, &snapshot, &|| false).unwrap();
+            // The classes are built here, before the keys are counted.
+            assert!(equal_terms(&snapshot));
+            OF_EVERY_NAME.set(every_name);
+            let before = passed();
+            let ends = || stop(passed() - before);
+            let why = by_ontology_within(&snapshot, ontology.value(), true, &ends);
+            OF_EVERY_NAME.set(false);
+            (why, passed() - before)
+        };
+    for every_name in [false, true] {
+        let (why, keys) = told_by(&reflexive, every_name, &|_| false);
+        assert_eq!(why, Some(None), "every name {every_name}");
+        assert!(keys < 1000, "every name {every_name}: {keys} keys passed");
+    }
+    let mut named = reflexive.clone();
+    named.push(("C", "b", Some("g")));
+    let (why, keys) = told_by(&named, false, &|_| false);
+    let why = why
+        .expect("never stopped")
+        .expect("a class is equal to an individual");
+    assert!(
+        why.starts_with("<urn:test:C>") && keys > 20_000,
+        "{why}, {keys} keys"
+    );
+    let (why, keys) = told_by(&named, false, &|passed| passed > 5000);
+    assert_eq!(why, None, "a stopped search tells nothing");
+    assert!(
+        keys < 5000 + 3 * 4096,
+        "{keys} keys passed, the stop fired after 5,000"
+    );
+}
+
 /// Spec (the same): an equality is asked of wherever it stands: in the default graph or in a
 /// named one, committed or pending, under both kinds of equality. A class's name equal to an
 /// individual is told in each; two individuals are told nothing.
