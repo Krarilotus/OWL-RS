@@ -170,6 +170,11 @@ pub fn normalise_within<A: AssertionEvidence + Default>(
     }
     n.bottom_properties();
     n.drain();
+    // No clause is made any more. What made each once, a copy of every clause with it, goes
+    // before the shared sources take their room.
+    n.queue = Vec::new();
+    n.split = HashSet::new();
+    n.clause_index = HashMap::default();
     if n.stopped.is_none() {
         n.shared_sources();
     }
