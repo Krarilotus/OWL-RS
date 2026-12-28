@@ -9,7 +9,6 @@ the verdict. A licensed system shows only that it ran: its results stay local.
 from __future__ import annotations
 
 import argparse
-import tomllib
 from collections import defaultdict
 from pathlib import Path
 

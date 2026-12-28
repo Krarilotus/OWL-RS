@@ -163,6 +163,7 @@ CARGO = '#!/bin/sh\necho "cargo $*" >> "$FAKE/calls"\n[ "$1" != metadata ] || ec
 STUBS = {
     "scripts/fetch-w3c-tests.sh": "#!/bin/sh\nexit 0\n",
     "scripts/check-names.sh": "#!/bin/sh\nexit 0\n",
+    "scripts/check-doc-paths.py": "",  # every path the documents name exists (check.sh guards)
     "scripts/lib/source-scans.txt": "",  # no test reads a file outside its crate (check.sh source_scans)
     f"{TESTS}/isolation.py": 'import os, sys\nopen(os.environ["FAKE"] + "/calls", "a")'
                              '.write("suite " + " ".join(sys.argv[1:]) + "\\n")\n',

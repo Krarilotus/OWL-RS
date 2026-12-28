@@ -16,7 +16,7 @@ use nrese_rdf::{
 };
 
 use crate::blank::BlankNodes;
-use crate::error::{RdfSyntaxError, SkippedStatement, TextPosition};
+use crate::error::{MAX_STATEMENT_TEXT, RdfSyntaxError, SkippedStatement, TextPosition};
 use crate::repair::{LanguageStrings, UNTAGGED, read_datatype};
 use crate::text::{NOT_IN_IRI, unicode_escape};
 
@@ -76,6 +76,9 @@ pub(crate) struct LineParser {
     pub(crate) quads: bool,
     /// Accept IRIs without checking they are absolute and well formed.
     pub(crate) unchecked: bool,
+    /// A refused line is read once more for what it holds ([`lost`]): each IRI up to its
+    /// `>`, whatever stands in it but a `<`.
+    lenient: bool,
     pub(crate) blank_nodes: BlankNodes,
     language_strings: LanguageStrings,
     scratch: [String; 7],
@@ -93,6 +96,7 @@ impl LineParser {
         Self {
             quads,
             unchecked,
+            lenient: false,
             blank_nodes,
             language_strings,
             scratch: Default::default(),
@@ -108,6 +112,7 @@ impl LineParser {
         line_number: u64,
         offset: u64,
     ) -> Result<Option<QuadRef<'a>>, RdfSyntaxError> {
+        let quads = self.quads;
         self.parse_line(bytes, line_number, offset)
             .map_err(|error| {
                 let end = TextPosition {
@@ -120,8 +125,10 @@ impl LineParser {
                     column: 0,
                     offset,
                 };
+                let lost = lost(bytes, quads);
                 error.with_statement(SkippedStatement {
                     span: start..end,
+                    lost,
                     ..SkippedStatement::default()
                 })
             })
@@ -341,7 +348,7 @@ impl LineParser {
                         let start = *i;
                         let datatype = self.iri(line, i, DATATYPE)?;
                         let iri = self.text(line, &datatype);
-                        if self.language_strings.check(iri).is_err() {
+                        if !self.lenient && self.language_strings.check(iri).is_err() {
                             return Err((start..*i, UNTAGGED));
                         }
                         LiteralKind::Typed(datatype)
@@ -426,7 +433,11 @@ impl LineParser {
             return Ok(Text::Line(start..end));
         }
         let content = &bytes[start..end];
-        let text = if let Some(bad) = content.iter().position(|&b| NOT_IN_IRI[b as usize]) {
+        let bad = match self.lenient && !content.contains(&b'<') {
+            true => None,
+            false => content.iter().position(|&b| NOT_IN_IRI[b as usize]),
+        };
+        let text = if let Some(bad) = bad {
             if content[bad] != b'\\' {
                 return Err((start + bad..start + bad + 1, "a character IRIs can't hold"));
             }
@@ -594,6 +605,34 @@ struct LangDir {
     tag: Range<usize>,
     direction: Option<BaseDirection>,
     end: usize,
+}
+
+/// What a refused line held: none where it doesn't start as a statement does, a byte order
+/// mark aside, else one. The one is exact where the line reads as a single statement but for what
+/// its IRIs can't hold and its language tags. Any other may hold a second one, as where files are
+/// joined without a line end, or be the first line of one that was broken; so may one whose IRI
+/// holds a `<`: the first has no end.
+#[cold]
+#[inline(never)]
+fn lost(line: &[u8], quads: bool) -> (u64, bool) {
+    let start = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
+    let start = &start[..start.len().min(MAX_STATEMENT_TEXT)];
+    if !matches!(start.trim_ascii_start().first(), Some(b'<' | b'_')) {
+        return (0, true);
+    }
+    if line.len() > MAX_STATEMENT_TEXT {
+        return (1, true);
+    }
+    let mut parser = LineParser::new(
+        quads,
+        true,
+        BlankNodes::AsWritten,
+        LanguageStrings::default(),
+    );
+    parser.lenient = true;
+    let text = String::from_utf8_lossy(line);
+    let one = matches!(parser.parse_line(text.as_bytes(), 0, 0), Ok(Some(_)));
+    (1, !one)
 }
 
 /// `LANG_DIR` at `at` (on '@'): the tag, and the base direction of a `--ltr` or `--rtl`

@@ -981,11 +981,8 @@ fn arithmetic(operator: Operator, (x, y): (Value, Value)) -> Option<Term> {
 /// `name(term)` for a cast (XPath §19): the value read from the literal, converted, in
 /// canonical form.
 fn cast(name: &str, term: Term) -> Option<Term> {
-    use nrese_xsd::{Boolean, Date, DateTime};
-    let typed = |value: String, datatype: DatatypeRef<'_>| -> Option<Term> {
-        Some(Literal::new_typed_literal(value, datatype).into())
-    };
-    if name == xsd::STRING.as_str() {
+    // By its last letter first: `xsd:double` is as long, and would be compared to its end.
+    if name.as_bytes().last() == Some(&b'g') && name == xsd::STRING.as_str() {
         return match term {
             Term::NamedNode(node) => Some(Literal::new_simple_literal(node.into_string()).into()),
             Term::BlankNode(_) | Term::Triple(_) => None,
@@ -995,7 +992,37 @@ fn cast(name: &str, term: Term) -> Option<Term> {
             },
         };
     }
-    let value = Value::of(&term);
+    cast_value(name, Value::of(&term)).or_else(|| {
+        // Every other type collapses the white space of a string cast to it (XPath §19.2). No
+        // lexical form of theirs has any, so a string is trimmed only where it is none as it
+        // stands and one of its ends is white. (A typed literal's lexical form is never trimmed.)
+        let Term::Literal(literal) = &term else {
+            return None;
+        };
+        let kept = collapsed(literal.value())?;
+        if literal.datatype() != xsd::STRING {
+            return None;
+        }
+        cast(name, Literal::new_simple_literal(kept).into())
+    })
+}
+
+/// `text` without the white space around it, where one of its ends is white.
+#[inline(always)]
+fn collapsed(text: &str) -> Option<&str> {
+    let white = |end: Option<&u8>| matches!(end, Some(b'\t' | b'\n' | b'\r' | b' '));
+    let ends = text.as_bytes();
+    (white(ends.first()) || white(ends.last())).then(|| text.trim_matches(['\t', '\n', '\r', ' ']))
+}
+
+/// `value` cast to the type `name`, other than `xsd:string`. Inlined in its one caller: a call of its
+/// own is 30 instructions for each row a filter casts.
+#[inline(always)]
+fn cast_value(name: &str, value: Value) -> Option<Term> {
+    use nrese_xsd::{Boolean, Date, DateTime};
+    let typed = |value: String, datatype: DatatypeRef<'_>| -> Option<Term> {
+        Some(Literal::new_typed_literal(value, datatype).into())
+    };
     if name == xsd::BOOLEAN.as_str() {
         let b: bool = match value {
             Value::Boolean(b) => b,
@@ -1045,9 +1072,8 @@ fn cast(name: &str, term: Term) -> Option<Term> {
                 Err(_) => parse_integer(v.to_string().split('.').next()?, None, None)?,
             },
             Value::Boolean(b) => Value::Integer(Boolean::from(b).into()),
-            // A cast collapses the string's whitespace first (XPath F&O §17.1.1); an RDF
-            // literal's lexical form is never trimmed.
-            Value::String(s) => parse_integer(s.trim_matches(['\t', '\n', '\r', ' ']), None, None)?,
+            // Trimmed before the first try: a second one would read the term again.
+            Value::String(s) => parse_integer(collapsed(&s).unwrap_or(&s), None, None)?,
             v => v,
         };
         return match v {

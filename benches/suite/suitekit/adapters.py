@@ -22,8 +22,8 @@ Systems without SPARQL (Nemo, the owlrl oracle) have their closure answered by O
 
 The start commands are those of the kits (benches/competitors/scorecard.sh,
 benches/reasoning/reasoning-scorecard.sh, benches/integration/run.sh). What no kit has run
-yet is marked UNVERIFIED: the first run with a licence confirms it (RDFox; GraphDB with a
-ruleset; AnzoGraph through the suite).
+yet is marked UNVERIFIED: the first run with a licence confirms it (GraphDB with a ruleset;
+AnzoGraph through the suite).
 """
 from __future__ import annotations
 
@@ -31,18 +31,17 @@ import hashlib
 import json
 import os
 import re
-import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import hosts, ns
 from .manifest import docker_memory_bytes
-from .runtime import DockerRuntime, Measured, Mount, Runtime, Server, Spec, memory_now, slice_limit_mib
+from .runtime import ROOT, DockerRuntime, Measured, Mount, Runtime, Server, Spec, memory_now, slice_limit_mib
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -69,18 +68,6 @@ def images_for(adapter, root: Path) -> list[str]:
     (DockerRuntime.pin). An adapter's containers take their image from the same declarations."""
     ctx = Context(None, root, root, root, Mount("-", "/data"), [], 0, dict(os.environ), "images")
     return [*adapter.images(ctx), *(image for image, _ in adapter.builds())]
-
-
-def target_mount(kind: str) -> str:
-    """A build's /target: a directory of prebuilt binaries the job names (NRESE_TARGET_VOLUME,
-    an absolute path), else this checkout's own volume. A volume name from outside is refused:
-    another job's name would be its build to time and its volume to remove."""
-    given = os.environ.get("NRESE_TARGET_VOLUME", "")
-    if given and kind == "target":
-        if not os.path.isabs(given):
-            raise SystemExit(f"NRESE_TARGET_VOLUME={given}: a directory of binaries (absolute), not a volume name")
-        return given
-    return ns.name(kind, Path(__file__).resolve().parents[3])
 
 
 @dataclass
@@ -444,7 +431,7 @@ class Nrese(Adapter):
     runtimes = {"docker", "apptainer", "rootfs", "process"}
     # The Docker build's output, mounted at /target: this checkout's own volume (ns.py), or a
     # directory of prebuilt binaries a job names (NRESE_TARGET_VOLUME, an absolute path).
-    target_volume = target_mount("target")
+    target_volume = ns.target_mount(ns.name("target", ROOT))
     bin_setting = "NRESE_BIN"
 
     def source(self, ctx: Context) -> Path:
@@ -568,7 +555,7 @@ class NreseOxigraph(Nrese):
     baseline/pre-oxigraph-migration`) or wherever NRESE_OXIGRAPH_SRC points."""
 
     key = "nrese-oxigraph"
-    target_volume = target_mount("oxigraph-target")
+    target_volume = ns.name("oxigraph-target", ROOT)
     bin_setting = "NRESE_OXIGRAPH_BIN"
 
     def source(self, ctx):
@@ -1200,43 +1187,6 @@ class Graphdb(Adapter):
             return "-"
 
 
-class Rdfox(Adapter):
-    """UNVERIFIED until a licensed run: an in-memory sandbox that imports the inputs (and,
-    for OWL 2 RL, their OWL axioms as rules: importaxioms), then serves its endpoint."""
-
-    key = "rdfox"
-    regimes = {"none": "", "owl2-rl": "importaxioms"}
-    serves_from_load = True
-    persistent = False
-
-    def images(self, ctx):
-        return [ctx.setting("RDFOX_IMAGE", "oxfordsemantic/rdfox:7.6b")]
-
-    def supports(self, ctx, inputs, regime):
-        if not ctx.licence("RDFOX_LICENSE", "RDFox.lic"):
-            return "needs RDFox.lic in the licences directory, or RDFOX_LICENSE=/path"
-        return super().supports(ctx, inputs, regime)
-
-    def load(self, ctx, store, inputs, regime):
-        port = ctx.listen(12110)
-        script = ["dstore create bench", "active bench", *(f"import {i}" for i in inputs)]
-        if regime == "owl2-rl":
-            script.append("importaxioms")
-        script += [f"set endpoint.port {port}", "endpoint start"]
-        (ctx.work / "load.rdfox").write_text("\n".join(script) + "\n", encoding="utf-8")
-        spec = Spec(ctx.name("serve"), self.images(ctx)[0],
-                    ["-license-file", "/license/RDFox.lic", "sandbox", "/work", "exec /work/load.rdfox"],
-                    mounts=ctx.mounts(Mount(ctx.licence("RDFOX_LICENSE", "RDFox.lic"), "/license/RDFox.lic")),
-                    port=port, entrypoint=True, keep_stdin=True, memory=ctx.memory)
-        base = ctx.runtime.url(spec) + "/datastores/bench/sparql"
-        self.endpoint = self.start(ctx, spec, Endpoint(base, base), timeout_s=ctx.timeout_s)
-        return Step(Measured(self.endpoint.restart_ms or 0.0, None, 0),
-                    note="in memory; start-up included; UNVERIFIED")
-
-    def serve(self, ctx, store, regime):
-        return self.endpoint
-
-
 class Anzograph(Adapter):
     """In memory (at most 8 GB unregistered); loads with SPARQL LOAD into the running
     server, start-up excluded. Docker only."""
@@ -1410,13 +1360,9 @@ class Owlrl(ClosureAdapter):
 
 
 ADAPTERS = {a.key: a for a in (Nrese, NreseOxigraph, NreseFsst, Qlever, Oxigraph, Jena, Virtuoso, MillenniumDB, Rdf4j,
-                                 Graphdb, Rdfox, Anzograph, Nemo, NemoSchemaFirst, NemoSparq, Owlrl)}
+                                 Graphdb, Anzograph, Nemo, NemoSchemaFirst, NemoSparq, Owlrl)}
 
 
 def adapter(key: str) -> Adapter | None:
     cls = ADAPTERS.get(key)
     return cls() if cls else None
-
-
-def warn(text: str):
-    print(text, file=sys.stderr)
