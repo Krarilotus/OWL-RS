@@ -336,14 +336,14 @@ def generate_now(args):
     (out / "generated").mkdir(parents=True, exist_ok=True)
     (out / "spb-build.txt").write_text(install_home(), encoding="utf-8")
     runtime = DockerRuntime(Path(setting("SPB_SCRATCH", str(Path.home() / "nrese-reasoning-suite/scratch"))), args.port)
-    runtime.pin([driver_spec("pin", Path("."), Path("."), None).image])
+    nrese = SpbNrese(same_as=False)
+    runtime.pin([driver_spec("pin", Path("."), Path("."), None).image, *images_for(nrese, ROOT)])
     run_id = f"spb-generate-{tier(args.size)}"
     work = Path(runtime.scratch) / run_id
     work.mkdir(parents=True, exist_ok=True)
     logs = out / "logs"
     logs.mkdir(exist_ok=True)
     ctx = context(runtime, work, logs, out, run_id, 24 * 3600)
-    nrese = SpbNrese(same_as=False)
     store = runtime.new_store(ctx.name("store"))
     try:
         # The ontologies and reference datasets by the bulk loader (files up to 472 MB, past
