@@ -9,6 +9,88 @@ use crate::compile;
 use fixture::{DEFAULT, compiled, engine, failing_component, id, shapes_selection};
 use nrese_rdf::NamedNode;
 
+thread_local! {
+    static STANDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The constraints' queries asked on this thread.
+    static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A constraint's query on its thread, from before it starts until it is dropped: none stands
+/// there yet, in any test of this crate.
+pub(super) struct Query;
+
+impl Query {
+    pub(super) fn starts() -> Self {
+        assert!(!STANDS.replace(true), "a query on top of another");
+        ASKED.set(ASKED.get() + 1);
+        Self
+    }
+}
+
+impl Drop for Query {
+    fn drop(&mut self) {
+        STANDS.set(false);
+    }
+}
+
+/// Spec: tasks put aside, because nodes are being validated on their thread already, are run
+/// later: the report and its order are the same. Four tasks for each thread of the pool, each
+/// node asked for the last three of 4,200 values (ranked in parallel, from 4,096), beside
+/// another validation; then in a pool whose every thread is taken, and in a pool of one; and a
+/// stop is a stop there too.
+#[test]
+fn nodes_put_aside_are_validated_later() {
+    let nodes = 16 * super::TASK_NODES;
+    let mut data: String = (0..4_200)
+        .map(|n| format!("ex:v{n} ex:value \"{n:05}\" .\n"))
+        .collect();
+    data.extend((0..nodes).map(|n| format!("ex:m{n} a ex:C .\n")));
+    let store = engine(
+        &data,
+        r#"ex:S sh:targetClass ex:C ; sh:sparql [ sh:select
+        "SELECT $this ?value WHERE { $this a <http://example.com/C> . ?x <http://example.com/value> ?value } ORDER BY DESC(?value) LIMIT 3" ] ."#,
+    );
+    let snapshot = store.snapshot();
+    let shapes = compiled(&snapshot);
+    let shape = shapes.targeted().next().expect("the shape");
+    let run = |resources: &Resources, nodes: usize| {
+        let validator = super::Validator::new(&snapshot, &shapes, DEFAULT, resources);
+        let focus = validator.focus_nodes(&shapes.shapes[shape]);
+        let work: Vec<_> = focus.into_iter().map(|node| (shape, node)).collect();
+        let found = validator.validate_all(&work[..nodes]);
+        validator.into_failures().map(|_| found)
+    };
+    let open = Resources::default();
+    let pool = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
+        pool.expect("a pool")
+    };
+    let four = pool(4);
+    let (all, few) = std::thread::scope(|scope| {
+        let few = scope.spawn(|| four.install(|| run(&open, 100)).unwrap());
+        let all = four.install(|| run(&open, nodes)).unwrap();
+        (all, few.join().unwrap())
+    });
+    assert_eq!(all.len(), nodes * 3);
+    assert_eq!(few, all[..300]);
+    assert_eq!(pool(1).install(|| run(&open, 100)).unwrap(), few);
+    let taken = pool(3);
+    taken.broadcast(|_| super::VALIDATES.set(true));
+    assert_eq!(taken.install(|| run(&open, 100)).unwrap(), few);
+    // None ran where nodes are being validated already: the caller did them all.
+    let mut asked = taken.broadcast(|_| ASKED.get());
+    asked.sort_unstable();
+    assert_eq!(asked, [0, 0, 100]);
+    let token = CancellationToken::new();
+    token.cancel();
+    let stopped = Resources {
+        cancellation: Some(token),
+        ..Resources::default()
+    };
+    let outcome = taken.install(|| run(&stopped, 100));
+    assert!(matches!(outcome, Err(QueryEvaluationError::Cancelled)));
+}
+
 /// Concurrent SPARQL reads of a large private transaction finish:
 /// every focus node's check asks the one view for its evaluation snapshot, the first on a
 /// cold memo builds it, and a pending state of 16,384 or more changes is built in parallel

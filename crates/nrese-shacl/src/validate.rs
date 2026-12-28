@@ -428,6 +428,16 @@ pub(crate) struct Validator<'a, V: ReadView> {
     leaves: Vec<bool>,
 }
 
+/// The focus nodes of a task, at least.
+const TASK_NODES: usize = 32;
+
+#[cfg(test)]
+thread_local! {
+    /// Whether focus nodes whose shapes ask queries are being validated on this thread
+    /// ([`Validator::validate_all`]).
+    static VALIDATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A frontier view's lookup ([`ResultTerm`]): the id of a term it knows.
 pub(crate) type Frontier<'a> = dyn Fn(&Term) -> Option<TermId> + Sync + 'a;
 
@@ -789,7 +799,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
     {
         use rayon::prelude::*;
         work.par_iter()
-            .with_min_len(32)
+            .with_min_len(TASK_NODES)
             .fold(
                 || {
                     Box::new((
@@ -1163,6 +1173,8 @@ impl<'a, V: ReadView> Validator<'a, V> {
             if self.stopped() {
                 return ControlFlow::Break(());
             }
+            #[cfg(test)]
+            let _query = tests::Query::starts();
             let outcome = sparql::run(
                 view,
                 data,
