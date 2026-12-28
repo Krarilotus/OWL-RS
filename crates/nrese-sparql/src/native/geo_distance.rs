@@ -498,7 +498,7 @@ mod tests {
     }
 
     /// What the first search rests on: up to 15,000 km the formula is off by less than `OFF`, from a
-    /// step to half the globe, at every latitude.
+    /// step to half the globe, at every latitude, but for a nanometre of rounding.
     #[test]
     fn the_formula_is_off_by_less_than_it_is_trusted() {
         let mut apart = 0;
@@ -514,7 +514,7 @@ mod tests {
             let mut corner = Corner::new(at, f64::INFINITY, false, None);
             let (about, _) = corner.about(there, corner.latitude(there));
             assert!(
-                (about - metres).abs() <= OFF / 2.0 * metres,
+                (about - metres).abs() <= OFF / 2.0 * metres + 1e-9,
                 "{at:?} {there:?}: {about}, not {metres}"
             );
             apart += u32::from(metres > 1e6 && metres < 1.4e7);
