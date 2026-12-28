@@ -15,7 +15,8 @@
 
 mod groups;
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use nrese_engine::{GraphSelector, QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_owl::ObjProp;
@@ -23,7 +24,7 @@ use nrese_owl::diagnostics::reserved_vocabulary;
 use nrese_owl::ql::{
     Atom, Basic, Branch, Budget, Cq, Limits, Outcome, Part, Probe, QTerm, Tbox, rewrite_with,
 };
-use nrese_rdf::{Literal, NamedNode, Term, Variable};
+use nrese_rdf::{Literal, NamedNode, Term, Variable, vocab::rdf};
 use nrese_sparql_syntax::algebra::{Expression, Function, GraphPattern};
 use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
@@ -160,6 +161,7 @@ pub(crate) fn rewrite_query(
         named: HashSet::new(),
         searches: search || !open.is_empty(),
         open,
+        given: HashSet::new(),
         report: QlReport::default(),
     };
     let needed = match needed {
@@ -208,6 +210,8 @@ struct Rewriter<'a> {
     searches: bool,
     /// What values from outside can make a search's, or no search's ([`opened`]).
     open: HashSet<TriplePattern>,
+    /// In an `EXISTS`, the variables every solution outside binds: names for their values.
+    given: HashSet<Variable>,
     report: QlReport,
 }
 
@@ -381,8 +385,13 @@ impl Rewriter<'_> {
                     .filter(|v| needed.contains(v))
                     .cloned()
                     .collect();
+                let around = self.given.clone();
+                let out: HashSet<&Variable> = variables.iter().collect();
+                self.given.retain(|v| out.contains(v));
+                let inner = boxed(self.walk(inner, &Needed::Only(kept), set));
+                self.given = around;
                 P::Project {
-                    inner: boxed(self.walk(inner, &Needed::Only(kept), set)),
+                    inner,
                     variables: variables.clone(),
                 }
             }
@@ -508,7 +517,14 @@ impl Rewriter<'_> {
             .collect();
         self.negated(polarity, "a negated EXISTS", |this| {
             let before = this.report.patterns;
+            // Those from further out too: their values are put in here as well.
+            let around = this.given.clone();
+            if this.searches {
+                this.given.extend(correlated.iter().cloned());
+                this.given.retain(|v| !outer.maybe.contains(v));
+            }
             let out = this.walk(pattern, &Needed::Only(correlated.clone()), true);
+            this.given = around;
             // Where an outer solution leaves such a variable unbound, it is free inside and
             // could be an anonymous individual, which an answer variable can't.
             let unsure = correlated.iter().find(|v| outer.maybe.contains(*v));
@@ -634,7 +650,11 @@ impl Rewriter<'_> {
         // Names the new variables of each rewritten pattern apart.
         let names = Names {
             terms: &terms,
-            places: &places,
+            free: &places,
+            own: match self.searches && rewriting.branches.iter().any(|b| !b.merged.is_empty()) {
+                true => own_names(patterns, &places, &terms),
+                false => HashSet::new(),
+            },
             pattern: self.report.patterns,
         };
         let union = |this: &Self, branches: &mut dyn Iterator<Item = &Branch>| {
@@ -1077,9 +1097,13 @@ impl Rewriter<'_> {
         }
     }
 
-    /// The pattern as a conjunctive query, the term each of its variables stands for, and its
-    /// triples' [`Places`].
-    fn query(&self, patterns: &[TriplePattern], needed: &Needed) -> (Cq, Vec<TermPattern>, Places) {
+    /// The pattern as a conjunctive query, the term each of its variables stands for, and
+    /// which triples are [`free`].
+    fn query(
+        &self,
+        patterns: &[TriplePattern],
+        needed: &Needed,
+    ) -> (Cq, Vec<TermPattern>, Vec<bool>) {
         // What a search takes, or could, stays as written, its blank nodes too: the rest of the
         // pattern names them as the variables they stand for.
         let stands = |t: &TermPattern| match t {
@@ -1192,7 +1216,7 @@ impl Rewriter<'_> {
                 existential,
             },
             terms,
-            (free, taken.0),
+            free,
         )
     }
 
@@ -1204,8 +1228,40 @@ impl Rewriter<'_> {
         names: &Names<'_>,
         cq: &Cq,
     ) -> GraphPattern {
-        let merged = |v: u32| branch.merged.iter().find(|(m, _)| *m == v).map(|(_, t)| *t);
-        let (free, own) = names.places;
+        let free = names.free;
+        // One name for all that this branch makes one: the one it uses, or that of a search, which
+        // keeps its own ([`own_names`]). Another search's is held to it below.
+        // One that stands for a value from outside is that value's name, as a constant is.
+        let given = |v: u32| match names.terms.get(v as usize) {
+            Some(TermPattern::Variable(v)) => self.given.contains(v),
+            _ => false,
+        };
+        let rank = |v: u32| {
+            let own = names.own.contains(&v);
+            u32::from(own) + 2 * u32::from(own && given(v))
+        };
+        let mut merged = Cow::Borrowed(&branch.merged[..]);
+        for n in 0..merged.len() {
+            if let (v, QTerm::Var(w)) = merged[n]
+                && rank(v) > rank(w)
+            {
+                let merged = merged.to_mut();
+                for (_, to) in merged.iter_mut().filter(|(_, to)| *to == QTerm::Var(w)) {
+                    *to = QTerm::Var(v);
+                }
+                merged[n].0 = w;
+            }
+        }
+        let to = |v: u32| merged.iter().find(|(m, _)| *m == v).map(|(_, t)| *t);
+        let stays = |v: u32| match to(v) {
+            Some(QTerm::Const(_)) => rank(v) == 1,
+            Some(QTerm::Var(w)) => rank(v) > 0 && !(given(v) && given(w)),
+            None => rank(v) > 0,
+        };
+        let named = |t: QTerm| match t {
+            QTerm::Var(v) => to(v).unwrap_or(t),
+            QTerm::Const(_) => t,
+        };
         let mut triples = Vec::new();
         let (mut beside, mut unions) = (Vec::new(), Vec::new());
         // Terms that must be individuals: no literal (`Part::Top`); and the predicates kept
@@ -1222,7 +1278,7 @@ impl Rewriter<'_> {
         };
         for part in &branch.parts {
             match part {
-                Part::Top(t) => match self.term(*t, names) {
+                Part::Top(t) => match self.term(named(*t), names) {
                     TermPattern::Variable(v) => {
                         individuals.push(Expression::Not(Box::new(Expression::FunctionCall(
                             Function::IsLiteral,
@@ -1235,7 +1291,9 @@ impl Rewriter<'_> {
                     _ => {}
                 },
                 Part::Atom(Atom::Other(n, _)) => {
-                    // Kept as written, with the variables this branch made one replaced.
+                    // Kept as written, with the variables this branch made one replaced, but for a
+                    // search's own.
+                    let to = |v: u32| to(v).filter(|_| free[*n] || !stays(v));
                     let replace = |t: &TermPattern| -> TermPattern {
                         let stands = |x: &TermPattern| {
                             matches!((t, x),
@@ -1243,7 +1301,7 @@ impl Rewriter<'_> {
                                 if *v == internal::blank_variable(b))
                         };
                         let at = names.terms.iter().position(|x| x == t || stands(x));
-                        match at.map(|v| (v as u32, merged(v as u32))) {
+                        match at.map(|v| (v as u32, to(v as u32))) {
                             Some((_, Some(to))) => self.term(to, names),
                             Some((v, None)) if free[*n] => names.term(v),
                             _ => t.clone(),
@@ -1266,30 +1324,30 @@ impl Rewriter<'_> {
                         object: replace(&triple.object),
                     };
                     // Only a predicate the rewriting put in: one the query writes stays.
-                    match written {
+                    let triple = match written {
                         NamedNodePattern::Variable(v) => match stored(triple, || v.clone()) {
                             (triple, Some(bound)) => {
                                 // The query's own variable, kept: bound here, not after.
                                 individuals.push(bound);
                                 kept.push(v);
-                                triples.push(triple);
+                                triple
                             }
-                            (triple, None) => triples.push(triple),
+                            (triple, None) => triple,
                         },
-                        // An option no search takes stays a statement's, beside whatever search.
-                        NamedNodePattern::NamedNode(p)
-                            if !(free[*n] || own[*n] || search::names_call(p.as_str()))
-                                && !self.open.contains(&patterns[*n]) =>
+                        // An option that no search could take stays a statement's.
+                        NamedNodePattern::NamedNode(_)
+                            if !free[*n] && search::is_stated(&patterns[*n]) =>
                         {
                             let (triple, bound) = stored(triple, made);
                             individuals.extend(bound);
-                            triples.push(triple);
+                            triple
                         }
-                        _ => triples.push(triple),
-                    }
+                        _ => triple,
+                    };
+                    triples.push(triple);
                 }
                 Part::Atom(atom) => {
-                    let (triple, bound) = stored(self.triple(atom, names), made);
+                    let (triple, bound) = stored(self.triple(&atom.map(&named), names), made);
                     individuals.extend(bound);
                     triples.push(triple);
                 }
@@ -1298,7 +1356,8 @@ impl Rewriter<'_> {
                         alternatives
                             .iter()
                             .map(|a| {
-                                let (triple, bound) = stored(self.triple(a, names), made);
+                                let atom = a.map(&named);
+                                let (triple, bound) = stored(self.triple(&atom, names), made);
                                 let bgp = GraphPattern::Bgp {
                                     patterns: vec![triple],
                                 };
@@ -1322,23 +1381,16 @@ impl Rewriter<'_> {
             }
         }
         triples.extend(beside);
-        let mut pattern = super::one_filter(
-            GraphPattern::join_all(
-                std::iter::once(GraphPattern::Bgp { patterns: triples })
-                    .chain(unions)
-                    .collect(),
-            ),
-            individuals,
-        );
-        // The variables the context reads that this branch made one with another term.
-        for &(v, to) in &branch.merged {
-            if cq.existential[v as usize] {
-                continue;
-            }
-            let TermPattern::Variable(variable) = &names.terms[v as usize] else {
+        // The variables this branch made one with another term: a search's own is held to it where it is
+        // bound, which a list's node that the search reads isn't, and one that the context reads gets it.
+        let mut given = Vec::new();
+        for &(v, to) in merged.iter() {
+            let own = stays(v);
+            let Some(TermPattern::Variable(variable)) = names.terms.get(v as usize) else {
                 continue;
             };
-            if kept.contains(variable) {
+            let read = own || !cq.existential[v as usize];
+            if !read || kept.contains(variable) {
                 continue;
             }
             let expression = match self.term(to, names) {
@@ -1347,7 +1399,23 @@ impl Rewriter<'_> {
                 TermPattern::Literal(l) => Expression::Literal(l),
                 _ => continue,
             };
-            pattern = pattern.extend(variable.clone(), expression);
+            if !own {
+                given.push((variable.clone(), expression));
+                continue;
+            }
+            let unbound = internal::is_variable(variable);
+            individuals.push(search::hold(variable, expression, unbound));
+        }
+        let mut pattern = super::one_filter(
+            GraphPattern::join_all(
+                std::iter::once(GraphPattern::Bgp { patterns: triples })
+                    .chain(unions)
+                    .collect(),
+            ),
+            individuals,
+        );
+        for (variable, expression) in given {
+            pattern = pattern.extend(variable, expression);
         }
         pattern
     }
@@ -1382,6 +1450,59 @@ impl Rewriter<'_> {
             },
         }
     }
+}
+
+/// The variables of a pattern that stay as they are written in every branch, by their places in `terms`: evaluation
+/// says which triples are one search, by the names in them with the values put in. Where the searches name one
+/// subject only, any name will do, but for a blank node's, which may be a list, and a literal's that is found.
+fn own_names(patterns: &[TriplePattern], free: &[bool], terms: &[TermPattern]) -> HashSet<u32> {
+    let theirs = || (patterns.iter().zip(free)).filter_map(|(t, free)| (!free).then_some(t));
+    let named = |t: &TriplePattern, which: &dyn Fn(&str) -> bool| match &t.predicate {
+        NamedNodePattern::NamedNode(p) => which(p.as_str()),
+        NamedNodePattern::Variable(_) => false,
+    };
+    let item = |t: &TriplePattern| named(t, &|p| p == rdf::FIRST.as_str());
+    let rest = |t: &TriplePattern| named(t, &|p| p == rdf::REST.as_str());
+    let mut subjects = theirs()
+        .filter(|t| !item(t) && !rest(t))
+        .map(|t| &t.subject);
+    let first = subjects.next();
+    // Which one a predicate from outside is isn't known: it may find a literal, or be an option.
+    let any = |t: &TriplePattern| matches!(t.predicate, NamedNodePattern::Variable(_));
+    let one = subjects.all(|s| Some(s) == first)
+        && !theirs().any(|t| any(t) || named(t, &search::finds_literal));
+    // What a search gives beside its node, also in a list after the first item, unless a call begins its
+    // list there: a slot that it may leave empty, and then another name fills.
+    let blank = |term: &TermPattern| matches!(term, TermPattern::BlankNode(_));
+    let cells = theirs().filter(|t| item(t) || rest(t)).map(|t| &t.subject);
+    let cells: HashSet<&TermPattern> = cells.collect();
+    let later: HashSet<&TermPattern> = theirs().filter(|t| rest(t)).map(|t| &t.object).collect();
+    let calls = theirs().filter(|t| any(t) || named(t, &search::names_call));
+    let heads: HashSet<&TermPattern> = calls.flat_map(|t| [&t.subject, &t.object]).collect();
+    let slot = |t: &TriplePattern| {
+        named(t, &search::names_search)
+            || any(t) && !(blank(&t.subject) && cells.contains(&t.subject))
+            || item(t) && later.contains(&t.subject) && !heads.contains(&t.subject)
+    };
+    let ends = theirs().flat_map(|t| match one {
+        true => [Some(&t.subject).filter(|s| blank(s)), None],
+        false => [
+            Some(&t.subject),
+            Some(&t.object).filter(|o| blank(o) || !slot(t)),
+        ],
+    });
+    let places: HashMap<&TermPattern, u32> = terms.iter().zip(0..).collect();
+    // A blank node stands there as itself or, where a search joins on it, as its variable.
+    let at = |term: &TermPattern| {
+        let variable = || match term {
+            TermPattern::BlankNode(b) => {
+                places.get(&TermPattern::from(internal::blank_variable(b)))
+            }
+            _ => None,
+        };
+        places.get(term).or_else(variable).copied()
+    };
+    ends.flatten().filter_map(at).collect()
 }
 
 /// `triple` as a read of stored statements where the rewriting put a search vocabulary's
@@ -1452,14 +1573,14 @@ fn path_names(
     Some(())
 }
 
-/// Which triples of a pattern are [`free`], and which its searches take ([`search::taken`]).
-type Places = (Vec<bool>, Vec<bool>);
-
 /// How the variables of a rewritten pattern are written: the query's own, and made ones
 /// (`ql <pattern>.<n>`, also for the pattern's blank nodes, which the branches share).
 struct Names<'a> {
     terms: &'a [TermPattern],
-    places: &'a Places,
+    /// Which triples of the pattern are [`free`].
+    free: &'a [bool],
+    /// The terms that stay as they are written ([`own_names`]).
+    own: HashSet<u32>,
     pattern: usize,
 }
 
