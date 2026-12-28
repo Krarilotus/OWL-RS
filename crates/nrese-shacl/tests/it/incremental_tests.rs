@@ -10,7 +10,9 @@ use nrese_shacl::{Selection, Shapes, ValidationReport, compile, validate, valida
 use nrese_sparql::{QueryEvaluationError, Resources};
 
 use super::change_differential::case::{in_reverse, name};
-use super::change_differential::observe::{Deviation, Observation, Observer, compare, difference};
+use super::change_differential::observe::{
+    Deviation, Observation, Observer, ResultTerm, compare, difference,
+};
 
 const EX: &str = "http://example.com/";
 const SHAPES_GRAPH: &str = "http://example.com/shapes";
@@ -131,6 +133,93 @@ fn a_deactivated_parent_does_not_hide_a_new_result() {
     assert_eq!(
         result.component.as_str(),
         nrese_shacl::Component::MinCount.iri()
+    );
+}
+
+/// Spec (SHACL section 2.3.1: a path selects what the SPARQL path does, and `*` and `?` match the
+/// zero-length path): a node is its own value node under a path that may be empty, so a change
+/// that alters whether it conforms to a nested shape gives it a result, however far from it the
+/// changed statement is. The change's report holds it, as full validation does.
+#[test]
+fn a_change_reaches_the_node_a_path_of_length_zero_starts_from() {
+    // Paths, and whether `ex:n` is its own value node. Else its value node is `ex:v`.
+    const PATHS: [(&str, Option<&str>); 6] = [
+        ("[ sh:zeroOrMorePath ex:p ]", None),
+        ("[ sh:zeroOrOnePath ex:p ]", None),
+        (
+            "( [ sh:zeroOrMorePath ex:p ] [ sh:zeroOrOnePath ex:s ] )",
+            None,
+        ),
+        (
+            "[ sh:alternativePath ( ex:s [ sh:zeroOrOnePath ex:p ] ) ]",
+            None,
+        ),
+        ("[ sh:oneOrMorePath ex:p ]", Some("p")),
+        ("( ex:s [ sh:zeroOrMorePath ex:p ] )", Some("s")),
+    ];
+    // How `ex:S` refers to `ex:N`; what `ex:N` asks of the values of `ex:q`, which the deleted
+    // type decides, and of those of `( ex:q ex:r )`, which the deleted statement does; and the
+    // component of the result that either deletion introduces at `ex:n`.
+    const NESTINGS: [(&str, &str, &str, &str); 3] = [
+        (
+            "sh:node ex:N",
+            "sh:class ex:C",
+            "sh:minCount 1",
+            "NodeConstraintComponent",
+        ),
+        (
+            "sh:not ex:N",
+            "sh:not [ sh:class ex:C ]",
+            "sh:maxCount 0",
+            "NotConstraintComponent",
+        ),
+        (
+            "sh:qualifiedValueShape ex:N ; sh:qualifiedMinCount 1",
+            "sh:class ex:C",
+            "sh:minCount 1",
+            "QualifiedMinCountConstraintComponent",
+        ),
+    ];
+    let link = |s, p, o| Quad::new(ex(s), ex(p), ex(o), GraphName::DefaultGraph);
+    let mut wrong = Vec::new();
+    for (path, step) in PATHS {
+        for (nesting, of_type, of_statement, component) in NESTINGS {
+            for (inner, asks, deleted) in [
+                ("ex:q", of_type, type_quad(ex("o"), ex("C"))),
+                ("( ex:q ex:r )", of_statement, link("o", "r", "x")),
+            ] {
+                let mut start = shape_quads(&format!(
+                    "@prefix ex: <{EX}> . @prefix sh: <http://www.w3.org/ns/shacl#> .
+                     ex:S sh:targetNode ex:n ; sh:path {path} ; {nesting} .
+                     ex:N sh:property [ sh:path {inner} ; {asks} ] ."
+                ));
+                start.extend([type_quad(ex("o"), ex("C")), link("o", "r", "x")]);
+                start.extend(step.map(|step| link("n", step, "v")));
+                start.push(link(if step.is_some() { "v" } else { "n" }, "q", "o"));
+                let reports = reports(&start, &[Change::Remove(deleted)], &[]);
+                let row = format!("{path}, {nesting}, {inner}");
+                let new: Vec<_> = (reports.after.results.keys())
+                    .filter(|key| !reports.before.results.contains_key(key))
+                    .map(|key| (key.focus.clone(), key.component.as_str()))
+                    .collect();
+                let component = format!("http://www.w3.org/ns/shacl#{component}");
+                assert_eq!(
+                    new,
+                    [(ResultTerm::Rdf(ex("n").into()), component.as_str())],
+                    "{row}: full validation"
+                );
+                let deviation = compare(&reports.before, &reports.after, &reports.change);
+                if deviation != Deviation::default() {
+                    wrong.push(format!("{row}: {deviation:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} rows deviate:\n{}",
+        wrong.len(),
+        wrong.join("\n")
     );
 }
 
