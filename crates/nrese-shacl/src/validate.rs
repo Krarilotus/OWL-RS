@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 use nrese_engine::{TermId, TermKind};
-use nrese_exec::{Budget, Reservation};
+use nrese_exec::{Budget, POLL_UNITS, Reservation};
 use nrese_rdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Triple};
 use nrese_sparql::value::{Value, compare, lang_matches};
 use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
@@ -1099,9 +1099,14 @@ impl<'a, V: ReadView> Validator<'a, V> {
                     .into_iter()
                     .map(|other| self.value(other))
                     .collect();
+                let mut pairs = 0_u64;
                 for &value in values {
                     let left = self.value(value);
                     for right in &others {
+                        if pairs.is_multiple_of(u64::from(POLL_UNITS)) && self.stopped() {
+                            return;
+                        }
+                        pairs += 1;
                         let order = left
                             .as_ref()
                             .zip(right.as_ref())
@@ -1201,18 +1206,25 @@ impl<'a, V: ReadView> Validator<'a, V> {
             messages,
         };
         let failure = |problem: &str, parameters: &[(nrese_rdf::Variable, TermId)]| {
-            // A stop while its parameters are sorted is the validation's.
-            let key = || match check.constraint(parameters, self.resources) {
-                Ok(parameters) => Some(FailureKey {
-                    shape: shape.node,
-                    focus,
-                    source: check.source,
-                    component: check.component,
-                    parameters,
-                }),
-                Err(stop) => {
-                    let _ = self.stop.set(stop);
-                    None
+            // Charged before its parameters are collected. A stop while they are sorted is the
+            // validation's.
+            let key = || {
+                let bytes = key_bytes(parameters.len());
+                if !charge_to(&self.held_failures, &self.stop, bytes) {
+                    return None;
+                }
+                match check.constraint(parameters, self.resources) {
+                    Ok(parameters) => Some(FailureKey {
+                        shape: shape.node,
+                        focus,
+                        source: check.source,
+                        component: check.component,
+                        parameters,
+                    }),
+                    Err(stop) => {
+                        let _ = self.stop.set(stop);
+                        None
+                    }
                 }
             };
             let key = match self.keep_failures {
@@ -1220,8 +1232,12 @@ impl<'a, V: ReadView> Validator<'a, V> {
                 KeptFailures::None => return,
                 // The state before's is matched by its key, its text never made.
                 KeptFailures::Matching(matches) => {
-                    if let Some(key) = key() {
+                    if matches.indexed()
+                        && let Some(key) = key()
+                    {
                         matches.matched(&key);
+                        drop(key);
+                        lock(&self.held_failures).release(key_bytes(parameters.len()));
                     }
                     return;
                 }
@@ -1238,8 +1254,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
             let failure = format!("a SPARQL constraint at focus node {at}: {problem}");
             // Charged first, to the failures' own charge, which the report takes over with
             // them.
-            let bytes = failure_bytes(&failure) + key.as_ref().map_or(0, key_bytes);
-            if charge_to(&self.held_failures, &self.stop, bytes) {
+            if charge_to(&self.held_failures, &self.stop, failure_bytes(&failure)) {
                 let mut failures = lock(&self.failures);
                 failures.0.push(failure);
                 failures.1.extend(key);

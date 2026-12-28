@@ -43,11 +43,11 @@ pub(super) fn failure_bytes(failure: &str) -> usize {
     2 * std::mem::size_of::<String>() + failure.len()
 }
 
-/// The size a failure's key is charged at, where one is kept for a comparison
-/// ([`KeptFailures::Keyed`]), and released at when it is freed ([`subtract`]): its slot
+/// The size the key of a failure with so many `parameters` is charged at before it is made, and
+/// released at when it is freed ([`subtract`], or once an earlier failure is matched): its slot
 /// twice, and its parameters.
-pub(super) fn key_bytes(key: &FailureKey) -> usize {
-    2 * std::mem::size_of::<FailureKey>() + std::mem::size_of_val(&*key.parameters)
+pub(super) fn key_bytes(parameters: usize) -> usize {
+    2 * std::mem::size_of::<FailureKey>() + parameters * std::mem::size_of::<(TermId, TermId)>()
 }
 
 /// How many entries the indexing and the subtraction of failures take between checks of
@@ -56,11 +56,9 @@ const CHECK_EVERY: usize = 1024;
 
 /// A later validation's focus-node failures by key, each taken by at most one earlier
 /// failure with its key, so what the earlier side matches doesn't depend on the order its
-/// evaluations run in. Indexed once every later failure is made ([`Matches::index`]); the
-/// earlier side's evaluations match only while it is open ([`Matches::open`]).
+/// evaluations run in.
 pub(crate) struct Matches {
     index: OnceLock<Index>,
-    open: std::sync::atomic::AtomicBool,
     held: std::sync::Mutex<Reservation>,
 }
 
@@ -76,13 +74,15 @@ impl Matches {
     pub(crate) fn new(resources: &Resources) -> Self {
         Self {
             index: OnceLock::new(),
-            open: std::sync::atomic::AtomicBool::new(true),
             held: std::sync::Mutex::new(Reservation::new(Arc::new(resources.memory.part()))),
         }
     }
 
     /// Takes `keys`, the later side's, and sorts their positions by key, each position
     /// charged first; checks `resources` as it goes and around the sort.
+    ///
+    /// The order it relies on: every later failure is made before, and an earlier evaluation
+    /// whose failures count runs after. One that runs before is asked for its results only.
     pub(crate) fn index(
         &self,
         keys: Vec<FailureKey>,
@@ -109,18 +109,15 @@ impl Matches {
         Ok(())
     }
 
-    /// Whether the earlier side's evaluations match: only those whose failures count.
-    pub(crate) fn open(&self, open: bool) {
-        self.open.store(open, std::sync::atomic::Ordering::Release);
+    /// Whether an earlier failure is matched yet ([`Self::index`]).
+    pub(super) fn indexed(&self) -> bool {
+        self.index.get().is_some()
     }
 
     /// An earlier failure with `key`: it takes a later one with the same key not yet taken,
     /// the run of equal keys found by two binary searches and counted at its first position.
     pub(super) fn matched(&self, key: &FailureKey) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
-        if !self.open.load(Acquire) {
-            return;
-        }
         let Some(index) = self.index.get() else {
             return;
         };
@@ -179,7 +176,7 @@ pub(crate) fn subtract(
         if at % CHECK_EVERY == 0 {
             resources.check()?;
         }
-        released += keys.get(at - wide).map_or(0, key_bytes);
+        released += (keys.get(at - wide)).map_or(0, |key| key_bytes(key.parameters.len()));
         if taken.get(at - wide).copied().unwrap_or(false) {
             released += failure_bytes(&failures.list[at]);
             continue;

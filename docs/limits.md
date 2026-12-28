@@ -705,11 +705,14 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   update that removes the shapes and adds data is checked against none. It needs the right to
   write the shapes graph.
 - When a target reaches a recursive shape (one that refers to itself through `sh:node` or
-  `sh:property`, inside `sh:or` too), every data commit under the gate validates the whole
-  store, after the commit and, if that finds results, before it too. The cost grows with the
-  store. With LUBM 10's asserted data (1.27 million statements) and one recursive shape, a commit
-  of one new node took 87 ms and peaked at 12 MB on 4 cores. Without the recursive shape, it
-  took 5 ms and 1.7 MB.
+  `sh:property`, inside `sh:or` too), every data commit under the gate validates the whole store,
+  after the commit and, if that finds results or failures at focus nodes, before it too. The cost
+  grows with the store. With LUBM 10's asserted data (1.27 million statements) and one recursive
+  shape, a commit of one new node took 87 ms and peaked at 12 MB on 4 cores. Without the recursive
+  shape, it took 5 ms and 1.7 MB.
+- While a SPARQL constraint fails at a focus node, every data commit under the gate validates the
+  targets that reach a SPARQL constraint whole, after the commit and before it, to tell a new
+  failure from one that was there.
 - With the gate set to `report` or `enforce`, a write that leaves an uncompilable shapes graph
   unchanged is refused (a bulk load can store such shapes; the info's `shacl` then says why
   they aren't counted). Repair or replace the shapes graph to restore writes. A validation

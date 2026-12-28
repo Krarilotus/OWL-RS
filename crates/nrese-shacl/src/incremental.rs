@@ -22,9 +22,9 @@
 //! Changes to equality expansion compare both full reports. Otherwise the walk
 //! reads changed statements through their existing equality classes.
 
-use std::borrow::Borrow;
-use std::cell::LazyCell;
+use std::borrow::{Borrow, Cow};
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 
 use nrese_engine::{EncodedQuad, EqualityClasses, GraphSelector, Snapshot, TermId};
 use nrese_exec::{Budget, ChargedMap, ChargedVec, POLL_UNITS};
@@ -161,20 +161,27 @@ fn validate_data_incrementally<V: ReadView + Sync>(
     let (before, after) = (before.reader, after.reader);
     let classes = classes.as_deref();
     let default_copies = in_selection(data, TermId::DEFAULT_GRAPH);
-    // A SPARQL constraint can read any graph by its name ([`Selection::query_dataset`]): beside
-    // one, no change is left out for its graph.
-    let any_graph = LazyCell::new(|| shapes.uses_sparql());
-    let mut selected = Vec::new();
+    let selected = |quad: &EncodedQuad| row_selected(data, *quad, classes, default_copies);
+    let mut whole = true;
     for chunk in changed.chunks(CHECK_EVERY) {
         resources.check()?;
-        selected.extend(
-            chunk
-                .iter()
-                .copied()
-                .filter(|quad| row_selected(data, *quad, classes, default_copies) || *any_graph),
-        );
+        whole = chunk.iter().all(selected);
+        if !whole {
+            break;
+        }
     }
-    let changed = selected;
+    // A SPARQL constraint can read any graph by its name ([`Selection::query_dataset`]): beside
+    // one, no change is left out for its graph. Copied only where some are.
+    let changed = if whole || shapes.uses_sparql() {
+        Cow::Borrowed(changed)
+    } else {
+        let mut kept = Vec::new();
+        for chunk in changed.chunks(CHECK_EVERY) {
+            resources.check()?;
+            kept.extend(chunk.iter().copied().filter(selected));
+        }
+        Cow::Owned(kept)
+    };
     if shapes.has_cycles && !changed.is_empty() {
         // A cycle can carry a change arbitrarily far. A finding can also be reached from
         // several targets, so a finding reached by a new route may already be in the report.
@@ -203,11 +210,9 @@ fn validate_data_incrementally<V: ReadView + Sync>(
     // Both states tell a query's terms stored or computed by the state after's dictionary:
     // one term, one form in both ([`ResultTerm`]).
     let frontier = |term: &Term| graph_after.lookup(term);
-    // The state before's focus-node failures are matched against the state after's by key,
-    // where its own evaluation of a shape's nodes (not a route probe) makes them; none is
-    // kept. Declared before the validators, so dropped after them.
+    // The state before's focus-node failures are matched against the state after's by key, once
+    // these are indexed; none is kept. Declared before the validators, so dropped after them.
     let matches = validate::Matches::new(resources);
-    matches.open(false);
     let validator_before = Validator::matching(before, shapes, data, resources, &matches)
         .with_frontier(&frontier)
         .comparing();
@@ -301,11 +306,10 @@ fn validate_data_incrementally<V: ReadView + Sync>(
             validator_before.release(before_bytes);
             Ok(())
         };
-        // Each root's results are compared as it is taken, one root at a time, with no
-        // earlier failure matched. The failures are matched once every root's later ones are
-        // indexed, against every earlier failure whatever route made it: where the later side
-        // failed at a focus node, the earlier side runs once more for each root that can
-        // fail there, its results freed root by root, so neither the order of the roots nor
+        // Each root's results are compared as it is taken, one root at a time. The failures are
+        // matched after them, against every earlier failure whatever route made it: where the
+        // later side failed at a focus node, the earlier side runs once more for each root that
+        // can fail there, its results freed root by root, so neither the order of the roots nor
         // a route the change removed decides which failures remain.
         for shape in shapes.targeted() {
             // After a stop in either state the difference means nothing: it is the outcome.
@@ -344,11 +348,10 @@ fn validate_data_incrementally<V: ReadView + Sync>(
                 }
             };
             resources.check()?;
-            let made = validator_after.focus_failures();
             let after_results =
                 validator_after.validate_all(&work(shape, focus(&affected, after_focus)));
             resources.check()?;
-            if after_results.is_empty() && validator_after.focus_failures() == made {
+            if after_results.is_empty() {
                 continue;
             }
             compare(shape, &affected, after_results)?;
@@ -360,15 +363,12 @@ fn validate_data_incrementally<V: ReadView + Sync>(
                 if stopped() {
                     break;
                 }
-                // Only a root whose active references reach a SPARQL check can fail at a
-                // focus node (the traversal tells a closed shape alike): each such root's
-                // earlier side whole, whatever its later side found.
-                if predicates(shapes, shape, &mut BTreeSet::new(), resources, &walk_budget)? {
+                // Only a SPARQL check can fail at a focus node: the earlier side of each root
+                // that reaches one is taken whole, whatever its later side found.
+                if !reaches_sparql(shapes, shape, resources, &walk_budget)? {
                     continue;
                 }
-                matches.open(true);
                 let results = earlier(shape, &None);
-                matches.open(false);
                 let mut bytes = 0;
                 for (i, result) in results.iter().enumerate() {
                     if i % CHECK_EVERY == 0 {
@@ -713,12 +713,7 @@ fn predicates(
     resources: &Resources,
     budget: &Budget,
 ) -> Result<bool, QueryEvaluationError> {
-    let mut seen = ChargedMap::new(budget);
-    let mut pending = ChargedVec::new(budget);
-    let mut current = root;
-    loop {
-        resources.check()?;
-        let shape = &shapes.shapes[current];
+    each_reached(shapes, root, resources, budget, |shape| {
         if let Some(path) = &shape.path {
             path_predicates(path, read);
         }
@@ -729,24 +724,66 @@ fn predicates(
         }
         for constraint in &shape.constraints {
             match constraint {
-                Constraint::Closed(_) | Constraint::Sparql(_) => return Ok(false),
+                Constraint::Closed(_) | Constraint::Sparql(_) => return ControlFlow::Break(()),
                 Constraint::Equals(p)
                 | Constraint::Disjoint(p)
                 | Constraint::LessThan(p)
                 | Constraint::LessThanOrEquals(p) => {
                     read.insert(*p);
                 }
-                Constraint::Nested(nested) => {
-                    for child in nested.references() {
-                        if child != root
-                            && !shapes.shapes[child].deactivated
-                            && seen.get_or_insert_with(child, || ())?.1
-                        {
-                            pending.push(child)?;
-                        }
-                    }
-                }
                 _ => {}
+            }
+        }
+        ControlFlow::Continue(())
+    })
+}
+
+/// Whether `root` or a shape its active references reach has a SPARQL check.
+fn reaches_sparql(
+    shapes: &Shapes,
+    root: ShapeRef,
+    resources: &Resources,
+    budget: &Budget,
+) -> Result<bool, QueryEvaluationError> {
+    let sparql = |constraint: &Constraint| matches!(constraint, Constraint::Sparql(_));
+    let none = each_reached(shapes, root, resources, budget, |shape| {
+        match shape.constraints.iter().any(sparql) {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        }
+    })?;
+    Ok(!none)
+}
+
+/// Gives `visit` the shape `root` and those its active references reach, each once, until it
+/// breaks: whether it saw them all.
+fn each_reached(
+    shapes: &Shapes,
+    root: ShapeRef,
+    resources: &Resources,
+    budget: &Budget,
+    mut visit: impl FnMut(&Shape) -> ControlFlow<()>,
+) -> Result<bool, QueryEvaluationError> {
+    let mut seen = ChargedMap::new(budget);
+    let mut pending = ChargedVec::new(budget);
+    let mut current = root;
+    loop {
+        resources.check()?;
+        let shape = &shapes.shapes[current];
+        if visit(shape).is_break() {
+            return Ok(false);
+        }
+        for constraint in &shape.constraints {
+            let Constraint::Nested(nested) = constraint else {
+                continue;
+            };
+            for child in nested.references() {
+                if child != root
+                    && !shapes.shapes[child].deactivated
+                    && seen.get_or_insert_with(child, || ())?.1
+                {
+                    pending.push(child)?;
+                }
             }
         }
         let Some(next) = pending.last().copied() else {
