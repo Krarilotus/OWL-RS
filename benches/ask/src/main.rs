@@ -1,0 +1,105 @@
+//! Answers the questions of a file, a line for each (README.md):
+//!
+//!     ask QUESTIONS.jsonl [--threads N] > ANSWERS.jsonl
+
+mod engine;
+mod question;
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufWriter, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+
+use engine::Data;
+use question::Question;
+use serde_json::{Value, json};
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Data that several questions name alike: loaded by the first that comes to it, freed with the last.
+type Shared = Arc<OnceLock<Result<Data, String>>>;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut file, mut threads) = (None, 4);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--threads" => threads = args.next().ok_or("--threads N")?.parse::<usize>()?.max(1),
+            _ => file = Some(PathBuf::from(arg)),
+        }
+    }
+    let file = file.ok_or("ask QUESTIONS.jsonl [--threads N]")?;
+    let mut loaded: HashMap<_, Shared> = HashMap::new();
+    let mut questions = Vec::new();
+    for (at, line) in std::fs::read_to_string(&file)?.lines().enumerate() {
+        let (id, asked) = question::read(at + 1, line);
+        questions.push((
+            id,
+            asked.map(|q| {
+                (
+                    loaded
+                        .entry((q.data.clone(), q.then.clone()))
+                        .or_default()
+                        .clone(),
+                    q,
+                )
+            }),
+        ));
+    }
+    drop(loaded);
+    let beside = file.parent().unwrap_or(Path::new(""));
+
+    let waiting = Mutex::new(questions.into_iter().enumerate());
+    let next = || waiting.lock().unwrap().next();
+    let (send, received) = mpsc::channel();
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let (send, next) = (send.clone(), &next);
+            scope.spawn(move || {
+                // Each question on one thread, so that its answer doesn't depend on how many there are.
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .expect("a pool of one thread");
+                while let Some((at, (id, asked))) = next() {
+                    let answered = asked.and_then(|(data, q)| {
+                        let asked = AssertUnwindSafe(|| pool.install(|| answer(beside, &data, &q)));
+                        catch_unwind(asked)
+                            .unwrap_or_else(|panic| Err(format!("panicked: {}", said(&*panic))))
+                    });
+                    let mut line = answered.unwrap_or_else(|error| json!({ "error": error }));
+                    line["id"] = id.into();
+                    let _ = send.send((at, line));
+                }
+            });
+        }
+        drop(send);
+        // In the questions' order, each as soon as those before it are out.
+        let (mut ready, mut at) = (BTreeMap::new(), 0);
+        for (place, line) in received {
+            ready.insert(place, line);
+            while let Some(line) = ready.remove(&at) {
+                writeln!(out, "{line}")?;
+                at += 1;
+            }
+        }
+        out.flush()
+    })?;
+    Ok(())
+}
+
+fn answer(beside: &Path, data: &Shared, q: &Question) -> Result<Value, String> {
+    let file = q.data.as_ref().map(|file| beside.join(file));
+    let data =
+        data.get_or_init(|| Data::load(file.as_deref(), &q.then).map_err(|e| format!("data: {e}")));
+    data.as_ref().map_err(String::clone)?.answer(q)
+}
+
+fn said(panic: &(dyn std::any::Any + Send)) -> &str {
+    let text = panic.downcast_ref::<String>().map(String::as_str);
+    text.or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no message")
+}

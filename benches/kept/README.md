@@ -11,13 +11,15 @@ on a host builds the program with its own cores and memory: ask for a release bu
 - **The version** is a release that [night.toml](../count/night.toml) names, by its name or by a commit with its tree. Any
   other commit is refused: a head under test is built in its own job.
 - **The program** is one of the version's own, by its name (`nrese-server`, `perf_lab`, `dl_classify`,
-  `tableau_consistency`, `context_classify`, any other example), or a folder.
+  `tableau_consistency`, `context_classify`, any other example), or a folder: [`ask`](../ask/README.md), which answers
+  questions from a file, or one of your own.
 - **The profile** is `release` unless a third argument names another.
 
 ## A folder
 
-A folder with a `Cargo.toml`, its `[workspace]` line and one program is laid beside the version's `crates/`, so it names them as
-`../crates/nrese-store`. It is built with its own profile settings.
+A folder with a `Cargo.toml` and one program is laid beside the version's `crates/`, so it names them as
+`../crates/nrese-store`. It is a workspace of its own, by a line `[workspace]` that it has or gets, and is built with its
+own profile settings.
 
 - Without a `Cargo.lock` it takes the version's, and is refused where that doesn't pin all it needs.
 - A `prepare.sh` in it runs first, in the version's source: for a program that needs a crate changed.

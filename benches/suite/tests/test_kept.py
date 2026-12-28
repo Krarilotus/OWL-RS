@@ -30,6 +30,8 @@ import json, os, pathlib, sys
 here, args = pathlib.Path.cwd(), sys.argv[1:]
 folder = (here / "src/main.rs").exists()
 name = "a-kit" if folder else "nrese-store"
+if folder and (here / "Cargo.toml").read_text().split().count("[workspace]") != 1:
+    sys.exit("error: current package believes it's in a workspace when it's not")
 if args[0] == "metadata":
     if "--no-deps" not in args and os.environ.get("RESOLVES"):
         with open("Cargo.lock", "a") as lock:
@@ -141,7 +143,9 @@ class KeptOnce(Keeper):
     def test_a_folder_is_laid_beside_the_release_s_crates(self):
         code, path, log = self.ask("v1", self.kit.as_posix())
         self.assertEqual((code, self.says(path)), (0, "the release's crate, the kit"), f"SPEC kept-folder\n{log}")
-        # Its prepare.sh may change the crates first, in the release's source and nowhere else.
+        # One with a [workspace] line of its own, too. Its prepare.sh may change the crates first, in the release's
+        # source and nowhere else.
+        (self.kit / "Cargo.toml").write_text("[package]\n\n[workspace]\n")
         (self.kit / "prepare.sh").write_text("echo 'a changed crate' > crates/lib.rs\n", newline="\n")
         code, path, log = self.ask("v1", self.kit.as_posix())
         self.assertEqual((code, self.says(path)), (0, "a changed crate, the kit"), f"SPEC kept-prepare\n{log}")

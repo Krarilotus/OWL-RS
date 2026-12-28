@@ -4,8 +4,8 @@
 #   kept.sh VERSION PROGRAM [PROFILE]     prints the program's path; what it did goes to stderr
 #
 # VERSION: a release that benches/count/night.toml names, by its name or by a commit with its tree.
-# PROGRAM: one of the version's own programs or examples, by its name, or a folder with a Cargo.toml, laid beside the
-# version's crates. PROFILE: `release`, or another profile of the version's, or of the folder's, Cargo.toml.
+# PROGRAM: `ask` (benches/ask), one of the version's own programs or examples, by its name, or a folder with a
+# Cargo.toml, laid beside the version's crates. PROFILE: `release`, or another profile of the version's, or of the folder's, Cargo.toml.
 # In a fleet job, from its checkout. Never for a timed job.
 set -uo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
@@ -16,6 +16,7 @@ done
 fail() { echo "kept: $*" >&2; exit 1; }
 [ $# -eq 2 ] || [ $# -eq 3 ] || { sed -n '4,9p' "$0" >&2; exit 2; }
 version=$1 program=$2 profile=${3:-release} folder=
+[ "$program" != ask ] || program=$root/benches/ask
 if [ -f "$program/Cargo.toml" ]; then
   folder=$(cd "$program" && pwd) || exit 1
   program=${folder##*/}
@@ -79,6 +80,8 @@ kept_build() (
   if [ -n "$folder" ]; then
     [ ! -e "$program" ] || { echo "error: the version has a $program of its own" >&2; exit 1; }
     cp -r -- "$folder" "$program" || exit 1
+    # A workspace of its own, not a member of the version's.
+    grep -q '^\[workspace\]' "$program/Cargo.toml" || printf '\n[workspace]\n' >> "$program/Cargo.toml"
     [ ! -f "$program/prepare.sh" ] || bash -e "$program/prepare.sh" || exit 1
     cd "$program" || exit 1
     if [ ! -f Cargo.lock ]; then
