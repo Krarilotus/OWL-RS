@@ -137,10 +137,29 @@ fn removals(
     body: &Bytes,
 ) -> Result<Vec<StatementOp>, ApiError> {
     let data = payload(headers, body)?;
-    let preserve = param(pairs, "preserveNodeId").is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let op = StatementOp::remove_patterns(data, contexts(pairs)?, preserve)
+    let op = StatementOp::remove_patterns(data, contexts(pairs)?, preserve_node_id(pairs))
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     Ok(vec![op])
+}
+
+/// An add of the body into the `context` parameters' graphs, its blank-node labels kept
+/// with `preserveNodeId=true` (RDF4J's server reads it on adds and deletes alike).
+fn add(
+    pairs: &[(String, String)],
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<StatementOp, ApiError> {
+    let data = payload(headers, body)?;
+    Ok(StatementOp::add(
+        data,
+        contexts(pairs)?,
+        preserve_node_id(pairs),
+    ))
+}
+
+/// Whether `preserveNodeId=true`: the payload's blank-node labels name the store's nodes.
+fn preserve_node_id(pairs: &[(String, String)]) -> bool {
+    param(pairs, "preserveNodeId").is_some_and(|v| v.eq_ignore_ascii_case("true"))
 }
 
 /// Whether the body is a SPARQL update (a form with `update`, or `sparql-update`).
@@ -473,10 +492,7 @@ pub async fn statements_post(
         StatementOp::Update(update(&state.policy(), &raw, &headers, &body)?)
     } else {
         state.policy().enforce_rdf_upload_bytes(body.len())?;
-        StatementOp::Add {
-            data: payload(&headers, &body)?,
-            contexts: contexts(&pairs(&raw)?)?,
-        }
+        add(&pairs(&raw)?, &headers, &body)?
     };
     let headers = apply(&state, vec![op], &access).await?;
     Ok((StatusCode::NO_CONTENT, headers))
@@ -495,16 +511,13 @@ pub async fn statements_put(
     let state = state.for_repository(&id)?;
     let access = guard::view(&state, &identity);
     state.policy().enforce_rdf_upload_bytes(body.len())?;
-    let contexts = contexts(&pairs(&raw)?)?;
+    let pairs = pairs(&raw)?;
     let ops = vec![
         StatementOp::RemoveMatching(StatementPattern {
-            contexts: contexts.clone(),
+            contexts: contexts(&pairs)?,
             ..StatementPattern::default()
         }),
-        StatementOp::Add {
-            data: payload(&headers, &body)?,
-            contexts,
-        },
+        add(&pairs, &headers, &body)?,
     ];
     let headers = apply(&state, ops, &access).await?;
     Ok((StatusCode::NO_CONTENT, headers))
@@ -850,10 +863,7 @@ pub async fn transaction_action(
         state.policy().enforce_rdf_upload_bytes(body.len())?;
     }
     let ops = match action.as_str() {
-        "ADD" => Some(vec![StatementOp::Add {
-            data: payload(&headers, &body)?,
-            contexts: contexts(&pairs)?,
-        }]),
+        "ADD" => Some(vec![add(&pairs, &headers, &body)?]),
         "DELETE" => Some(removals(&pairs, &headers, &body)?),
         "UPDATE" => Some(vec![StatementOp::Update(update(
             &state.policy(),

@@ -106,7 +106,8 @@ come with. What is in is on
   ([configuration](ops/config-reference.md#reasoner)).
 - Blank nodes are scoped to one write, so every request gets fresh ones
   ([storage](spec/02-storage-and-transactions.md#data-model)). Give a node an IRI where a
-  later write must name it.
+  later write must name it, or send RDF4J statement writes with `preserveNodeId=true`
+  ([RDF4J protocol](ops/http-api.md#rdf4j-protocol)).
 - <a id="triple-term-nesting"></a>A triple term nests at most 128 levels deep, and this limit
   has no unlimited value: the server walks a term by recursion, so
   [`rdf.max_triple_term_depth`](ops/config-reference.md#rdf.max_triple_term_depth) can only
