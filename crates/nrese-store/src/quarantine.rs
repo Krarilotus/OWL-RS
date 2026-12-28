@@ -1282,7 +1282,7 @@ pub(crate) struct LoadFile {
 }
 
 /// An I/O failure making one load's quarantine records durable before it publishes: the load
-/// is refused, and none of its records is listed ([`Collector::stage`]).
+/// is refused, and none of its records is listed.
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub struct QuarantineCommitError(#[from] io::Error);
@@ -3463,7 +3463,8 @@ mod tests {
 
     /// Spec (docs/design/quarantine.md, section 3): a load's file whose rename into its listed
     /// name moved it and reported an error is under that name: listed and counted as any, at
-    /// once and after a restart, and a resolution of its statement lowers the count.
+    /// once and after a restart, and a resolution of its statement lowers the count and stays
+    /// with it.
     #[test]
     fn a_file_whose_last_rename_moved_it_and_failed_is_listed_and_counted() {
         let run = FailedCommit::run(MIXED_LOAD, |quarantine, _| {
@@ -3472,11 +3473,12 @@ mod tests {
         let report = run.result.as_ref().expect("the load");
         let load = report.load.clone().expect("its load");
         let (before, open) = (run.before.len(), run.open);
-        let new = run.store.quarantine().list(&QuarantineFilter {
+        let of_the_load = QuarantineFilter {
             load: Some(load),
+            state: EntryState::All,
             ..QuarantineFilter::default()
-        });
-        let new = new.unwrap();
+        };
+        let new = run.store.quarantine().list(&of_the_load).unwrap();
         assert_eq!(
             (run.listed().len(), run.store.quarantine().open_count()),
             (before + 1, open + 1),
@@ -3491,12 +3493,26 @@ mod tests {
             open,
             "after the discard"
         );
-        let (listed, count) = run.reopened();
-        assert_eq!(
-            (listed.len(), count),
-            (before + 1, open),
-            "after a restart: {listed:#?}"
+        // All of its statements, resolved or not: one lost, or kept without its resolution,
+        // shows here.
+        drop(run.store);
+        let store_dir = run.dir.path().join("store");
+        let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+        let kept = store.quarantine().list(&of_the_load).unwrap();
+        let discarded = |item: &QuarantineItem| {
+            matches!(
+                &item.resolution,
+                Some(Resolution {
+                    outcome: Outcome::Discarded,
+                    ..
+                })
+            )
+        };
+        assert!(
+            kept.len() == 1 && discarded(&kept[0]),
+            "after a restart, the load's statement, discarded: {kept:#?}"
         );
+        assert_eq!(store.quarantine().open_count(), open, "after a restart");
     }
 
     /// Spec (docs/design/quarantine.md, section 3: the start decides "before anything
