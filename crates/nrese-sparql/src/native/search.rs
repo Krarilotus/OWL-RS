@@ -65,12 +65,14 @@
 #[path = "search_tests.rs"]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use nrese_engine::{GraphSelector, QuadPattern, TermId, TextQuery, TextScope};
 use nrese_rdf::{Literal, NamedNode, Term, Variable, vocab::rdf};
-use nrese_sparql_syntax::algebra::Expression;
+use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
+use nrese_sparql_syntax::visit::{Node, NodeMut};
 
 use nrese_exec::{IdTable, Reservation, UNDEF};
 
@@ -218,11 +220,7 @@ pub fn finds_literal(iri: &str) -> bool {
 /// QL rewriting on, which reshapes an `EXISTS` after this is decided, any `EXISTS`).
 /// Elsewhere a variable predicate is joined, never put in, so it reads stored statements
 /// however the query is planned.
-pub(super) fn as_written(
-    pattern: &nrese_sparql_syntax::algebra::GraphPattern,
-    options: &crate::QueryOptions,
-) -> bool {
-    use nrese_sparql_syntax::{algebra::GraphPattern, visit::Node};
+pub(super) fn as_written(pattern: &GraphPattern, options: &crate::QueryOptions) -> bool {
     let pre_bound = options.pre_bound.as_deref();
     let may_search = |patterns: &[TriplePattern], substituted: bool| {
         patterns.iter().any(|t| match &t.predicate {
@@ -250,7 +248,7 @@ pub(super) fn as_written(
 
 /// Whether `pattern`, as evaluation reads it (what the request puts in is in it), may hold a
 /// search ([`as_written`]'s "may").
-pub(crate) fn may_hold(pattern: &nrese_sparql_syntax::algebra::GraphPattern) -> bool {
+pub(crate) fn may_hold(pattern: &GraphPattern) -> bool {
     as_written(pattern, &crate::QueryOptions::default())
 }
 
@@ -260,8 +258,7 @@ pub(crate) fn may_hold(pattern: &nrese_sparql_syntax::algebra::GraphPattern) -> 
 /// rewrites keep so. Not one that draws, which is evaluated for each row; nor a triple term
 /// with variables, which preparation takes apart into a `BIND` and a `FILTER` after this is
 /// decided.
-fn joined(pattern: &nrese_sparql_syntax::algebra::GraphPattern) -> bool {
-    use nrese_sparql_syntax::algebra::GraphPattern;
+fn joined(pattern: &GraphPattern) -> bool {
     if super::triple_terms::has_open(pattern) || pattern.find(&mut super::pushdown::draw) {
         return false;
     }
@@ -336,6 +333,84 @@ pub(super) fn split_each(patterns: &[&[TriplePattern]]) -> Parts {
     all
 }
 
+/// The node `triple` is about: its subject, or the first item of the list there.
+fn node(triple: &TriplePattern, triples: &[TriplePattern]) -> TermPattern {
+    let items = list(&triple.subject, triples).map_or(Vec::new(), |(items, _)| items);
+    let node = items.first().unwrap_or(&triple.subject);
+    subject_variable(node).map_or(node.clone(), Into::into)
+}
+
+/// Which call each option among `triples` belongs to, by their places: the one written last before it on its node.
+/// Where several stand in a row, the options of one kind that follow together are the last ones', in the same
+/// order; more than there are searches go to the last. One before every search is the first's, one on a list no one's.
+fn owned(triples: &[TriplePattern]) -> HashMap<usize, usize> {
+    let (mut places, mut owned) = (HashMap::<_, Vec<usize>>::new(), HashMap::new());
+    for (at, triple) in triples.iter().enumerate() {
+        let kind = match (bds(triple), luc(triple)) {
+            _ if bds_search(triple).is_some() => "",
+            (_, Some(_)) if is_jena(triple) => "",
+            (Some(name), _) => name,
+            (_, Some("score")) if output(&triple.object).is_some() => "score",
+            _ => continue,
+        };
+        let node = node(triple, if kind.is_empty() { triples } else { &[] });
+        places.entry((node, kind)).or_default().push(at);
+    }
+    for ((node, _), options) in places.iter().filter(|((_, kind), _)| !kind.is_empty()) {
+        let Some(calls) = places.get(&(node.clone(), "")) else {
+            continue;
+        };
+        let before = |at: &usize| calls.partition_point(|call| call < at);
+        let mut start = 0;
+        for together in options.chunk_by(|a, b| before(a) == before(b)) {
+            let end = before(&together[0]);
+            let first = end.saturating_sub(together.len()).max(start);
+            for (n, option) in (first..).zip(together) {
+                owned.insert(*option, calls[n.min(end.saturating_sub(1))]);
+            }
+            start = end;
+        }
+    }
+    owned
+}
+
+/// `pattern` with all triples of a searched node behind its first search, if it is evaluated as `written`: a value
+/// put in may give two nodes one name, and then the order alone says which option is whose ([`owned`]).
+pub(super) fn in_place(mut pattern: Cow<'_, GraphPattern>, written: bool) -> Cow<'_, GraphPattern> {
+    // A search's call, or a triple that a value put in may make one.
+    fn call(triple: &TriplePattern) -> bool {
+        !matches!(&triple.predicate, NamedNodePattern::NamedNode(n) if !names_call(n.as_str()))
+    }
+    fn place(part: NodeMut<'_>) {
+        let children = match part {
+            NodeMut::Pattern(GraphPattern::Bgp { patterns }) => {
+                let calls = (patterns.iter().enumerate().rev()).filter(|(_, t)| call(t));
+                let first: HashMap<_, _> = calls.map(|(at, t)| (node(t, patterns), at)).collect();
+                let key = |(at, t): (usize, &TriplePattern)| {
+                    let call = *first.get(&node(t, patterns)).unwrap_or(&at);
+                    ((call, at != call), t.clone())
+                };
+                let mut keyed: Vec<_> = patterns.iter().enumerate().map(key).collect();
+                keyed.sort_by_key(|(key, _)| *key);
+                *patterns = keyed.into_iter().map(|(_, triple)| triple).collect();
+                return;
+            }
+            NodeMut::Pattern(pattern) => pattern.children_mut(),
+            NodeMut::Expression(expression) => expression.children_mut(),
+        };
+        children.into_iter().for_each(place);
+    }
+    let several = |patterns: &[TriplePattern]| patterns.iter().filter(|t| call(t)).count() > 1;
+    if written
+        && pattern.find(&mut |node| {
+            matches!(node, Node::Pattern(GraphPattern::Bgp { patterns }) if several(patterns))
+        })
+    {
+        place(NodeMut::Pattern(pattern.to_mut()));
+    }
+    pattern
+}
+
 /// [`split`] after `before` other searches, whose made variables these don't share.
 fn split_from(triples: &[TriplePattern], before: usize) -> Option<Parts> {
     if !triples
@@ -345,12 +420,13 @@ fn split_from(triples: &[TriplePattern], before: usize) -> Option<Parts> {
         return None;
     }
     let (mut searches, triples, private) = match jena(triples, before) {
-        Some((searches, rest, private)) => (searches, std::borrow::Cow::Owned(rest), private),
-        None => (Vec::new(), std::borrow::Cow::Borrowed(triples), Vec::new()),
+        Some((searches, rest, private)) => (searches, Cow::Owned(rest), private),
+        None => (Vec::new(), Cow::Borrowed(triples), Vec::new()),
     };
-    let jena_searches = searches.len();
-    for triple in triples.iter() {
+    let mut called = HashMap::new();
+    for (at, triple) in triples.iter().enumerate() {
         if let Some((matched, text)) = bds_search(triple) {
+            called.insert(at, searches.len());
             let matched = TermPattern::Variable(matched);
             searches.push(Search::new(matched, text.value().to_owned()));
         }
@@ -358,24 +434,30 @@ fn split_from(triples: &[TriplePattern], before: usize) -> Option<Parts> {
     if searches.is_empty() {
         return None;
     }
+    let owned = std::cell::LazyCell::new(|| owned(&triples));
     let mut rest = Vec::new();
-    for triple in triples.iter() {
-        let search = subject_variable(&triple.subject).and_then(|v| {
-            searches[jena_searches..]
-                .iter_mut()
-                .find(|s| s.matched == TermPattern::Variable(v.clone()))
-        });
-        let (Some(name), Some(search)) = (bds(triple), search) else {
+    for (at, triple) in triples.iter().enumerate() {
+        if called.contains_key(&at) {
+            continue;
+        }
+        let node = bds(triple).map(|_| node(triple, &[]));
+        let on_node = |s: &&usize| Some(&searches[**s].matched) == node.as_ref();
+        let mut calls = called.values().filter(on_node);
+        let search = match (calls.next(), calls.next()) {
+            (_, Some(_)) => owned.get(&at).and_then(|call| called.get(call)),
+            (call, None) => call,
+        };
+        let (Some(name), Some(&search)) = (bds(triple), search) else {
             rest.push(triple.clone());
             continue;
         };
+        let search = &mut searches[search];
         let literal = match &triple.object {
             TermPattern::Literal(l) => Some(l.value()),
             _ => None,
         };
         let yes = literal.is_some_and(|l| l.eq_ignore_ascii_case("true"));
         match name {
-            "search" => {}
             "relevance" => search.relevance = output(&triple.object),
             "rank" => search.rank = output(&triple.object),
             "matchAllTerms" => search.query.all_words = yes,
@@ -485,6 +567,7 @@ fn lucene(text: &str) -> (String, bool) {
 fn jena(triples: &[TriplePattern], before: usize) -> Option<Parts> {
     let (mut searches, mut consumed) = (Vec::new(), Vec::new());
     let mut private = Vec::new();
+    let owned = std::cell::LazyCell::new(|| owned(triples));
     for (index, triple) in triples.iter().enumerate().filter(|(_, t)| is_jena(t)) {
         let n = before + searches.len();
         let mut fresh = |what: &str| {
@@ -518,10 +601,16 @@ fn jena(triples: &[TriplePattern], before: usize) -> Option<Parts> {
         search.query.all_words = all_words;
         search.relevance = outputs.get(1).and_then(output);
         search.property = property.clone();
-        // GraphDB: the score is a statement on the subject.
+        // GraphDB: the score is a statement on the subject; [`owned`] if others may search that node.
+        let list = |t: &TriplePattern| matches!(t.subject, TermPattern::BlankNode(_));
+        let near = |t: &&TriplePattern| {
+            is_jena(t) && (list(t) || list(triple) || t.subject == triple.subject)
+        };
+        let alone = || triples.iter().filter(near).count() == 1;
         if luc(triple).is_some()
-            && let Some(score) = triples.iter().position(|t| {
-                luc(t) == Some("score") && t.subject == subject && output(&t.object).is_some()
+            && let Some(score) = triples.iter().enumerate().position(|(at, t)| {
+                let score = luc(t) == Some("score") && output(&t.object).is_some();
+                score && t.subject == subject && (alone() || owned.get(&at) == Some(&index))
             })
         {
             search.relevance = output(&triples[score].object);

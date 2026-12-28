@@ -678,7 +678,7 @@ pub(crate) fn delete_insert<'w>(
     let found = sideways::calls(&pattern);
     let ctx = Context::in_mode(snapshot, options, using, base, as_written, found);
     let pattern = match as_written {
-        true => pattern,
+        true => search::in_place(pattern, true),
         false => optimised(pattern, &mut Vec::new(), &ctx)?,
     };
     ctx.check_scoped_operators(&pattern)?;
@@ -881,6 +881,7 @@ fn native_pattern<'q>(
             unsupported_part(&pattern).unwrap_or_else(|| "a construct of the query".to_owned()),
         ));
     }
+    let pattern = search::in_place(pattern, ctx.as_written);
     // The query's own pattern is copied only where a step below changes it: a copy and its
     // drop were about 0.8k of a one-row lookup's instructions (11 November 2026). Canonical
     // answers rewrite every constant, or refuse ([`Context::canonical_query`]).

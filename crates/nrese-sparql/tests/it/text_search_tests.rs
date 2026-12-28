@@ -2052,6 +2052,154 @@ fn a_search_takes_its_score_from_the_next_statement_before_a_path_in_brackets() 
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec: several searches of one node each have their own options. An option belongs to the search written last
+/// before it; where several stand in a row and their options follow together, these are given out in the same
+/// order, the last searches first of all. One before every search is the first's. Two searches whose nodes have a
+/// name each keep their options where a value makes the nodes one.
+#[test]
+fn each_of_two_searches_of_one_node_has_its_own_options() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> .
+         ex:a ex:l \"alpha\", \"beta gamma delta\", \"one two three\" .
+         ex:b ex:l \"alpha\", \"beta\", \"one\" .",
+    );
+    let score = |word: &str| {
+        let text = format!("SELECT ?r {{ ex:a luc:idx \"{word}\" ; luc:score ?r }}");
+        rows(&engine, &text, &QueryOptions::default())
+            .concat()
+            .concat()
+    };
+    let (alpha, beta) = (score("alpha"), score("beta"));
+    assert_ne!(alpha, beta);
+    let both = [alpha.as_str(), beta.as_str()];
+    let relevance = |word: &str| {
+        let text = format!(
+            "SELECT ?r {{ ?l bds:search \"{word}\" ; bds:relevance ?r FILTER(?l = \"one two three\") }}"
+        );
+        rows(&engine, &text, &QueryOptions::default())
+            .concat()
+            .concat()
+    };
+    let (one, two) = (relevance("one"), relevance("two"));
+    assert_ne!(one, two);
+    let literal = [one.as_str(), two.as_str()];
+    let wrong = wrong_answers(
+        &engine,
+        &[
+            (
+                "luc, each score behind its search",
+                "SELECT ?r ?t { ex:a luc:idx \"alpha\" ; luc:score ?r . ex:a luc:idx \"beta\" ; luc:score ?t }",
+                &[&both],
+            ),
+            (
+                "luc, in one statement",
+                "SELECT ?s ?r ?t { ?s luc:idx \"alpha\" ; luc:score ?r ; luc:idx \"beta\" ; luc:score ?t }",
+                &[&["a", both[0], both[1]], &["b", "1", "1"]],
+            ),
+            (
+                "luc, both scores behind both searches",
+                "SELECT ?r ?t { ex:a luc:idx \"alpha\", \"beta\" ; luc:score ?r, ?t }",
+                &[&both],
+            ),
+            (
+                "luc, a value makes the two nodes one",
+                "SELECT ?r ?t { VALUES (?x ?y) { (ex:a ex:a) } LATERAL {
+                 ?x luc:idx \"alpha\" ; luc:score ?r . ?y luc:idx \"beta\" ; luc:score ?t } }",
+                &[&both],
+            ),
+            (
+                "luc, a value makes the two nodes one, the scores crossed",
+                "SELECT ?r ?t { VALUES (?x ?y) { (ex:a ex:a) } LATERAL {
+                 ?x luc:idx \"alpha\" . ?y luc:idx \"beta\" . ?y luc:score ?t . ?x luc:score ?r } }",
+                &[&both],
+            ),
+            (
+                "luc, the same, one word from outside",
+                "SELECT ?r ?t { VALUES (?x ?y ?w) { (ex:a ex:a \"alpha\") } LATERAL {
+                 ?x luc:idx ?w . ?y luc:idx \"beta\" . ?y luc:score ?t . ?x luc:score ?r } }",
+                &[&both],
+            ),
+            (
+                "luc, the same, the searches' predicate from outside",
+                "SELECT ?r ?t { VALUES (?x ?y ?op) { (ex:a ex:a luc:idx) } LATERAL {
+                 ?x ?op \"alpha\" . ?y ?op \"beta\" . ?y luc:score ?t . ?x luc:score ?r } }",
+                &[&both],
+            ),
+            (
+                "luc, the same, only the first's score, in an EXISTS of a subquery's",
+                "SELECT ?x { VALUES (?x ?y) { (ex:a ex:a) } FILTER EXISTS { SELECT ?x ?y {
+                 ?x luc:idx \"alpha\" . ?y luc:idx \"beta\" . ?x luc:score ?r FILTER(?r = 1) } LIMIT 1 } }",
+                &[&["a"]],
+            ),
+            (
+                "luc, a score on the list itself, which is a statement",
+                "SELECT ?x ?r { (?x ?s) luc:idx \"alpha\" ; luc:score ?r }",
+                &[],
+            ),
+            (
+                "luc, a search without a score between two",
+                "SELECT ?r ?t { ex:a luc:idx \"alpha\" ; luc:score ?r . ex:a luc:idx \"one\" .
+                 ex:a luc:idx \"beta\" ; luc:score ?t }",
+                &[&both],
+            ),
+            (
+                "luc, only the last of two searches with a score",
+                "SELECT ?r { ex:a luc:idx \"alpha\" . ex:a luc:idx \"beta\" ; luc:score ?r }",
+                &[&[both[1]]],
+            ),
+            (
+                "luc, only the first of two searches with a score",
+                "SELECT ?r { ex:a luc:idx \"beta\" ; luc:score ?r . ex:a luc:idx \"alpha\" }",
+                &[&[both[1]]],
+            ),
+            (
+                "bds, each option behind its search",
+                "SELECT ?r ?t { ?l bds:search \"one\" ; bds:relevance ?r . ?l bds:search \"two\" ; bds:relevance ?t }",
+                &[&literal],
+            ),
+            (
+                "bds, the options behind both searches",
+                "SELECT ?r ?t { ?l bds:search \"one\", \"two\" ; bds:relevance ?r, ?t }",
+                &[&literal],
+            ),
+            (
+                "bds, only the last of two searches with a relevance",
+                "SELECT ?r { ?l bds:search \"one\" . ?l bds:search \"two\" ; bds:relevance ?r }",
+                &[&[literal[1]]],
+            ),
+            (
+                "bds, every word needed of the second search only",
+                "SELECT ?r { ?l bds:search \"one nowhere\" ; bds:rank ?r .
+                 ?l bds:search \"one two\" ; bds:matchAllTerms \"true\" }",
+                &[&["2"]],
+            ),
+            (
+                "bds, an option written twice is the last's of its own search",
+                "SELECT ?n ?r ?q { ?l bds:search \"one\" ; bds:rank ?n . ?l bds:search \"two\" ; bds:rank ?r, ?q }",
+                &[&["2", "-", "1"]],
+            ),
+            (
+                "bds, one option before both searches",
+                "SELECT ?r { ?l bds:relevance ?r ; bds:search \"one\", \"two\" }",
+                &[&[literal[0]]],
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: the same in an update's WHERE (SPARQL 1.1 Update §3.1.3): the first search's score, written behind both.
+#[test]
+fn an_update_s_searches_keep_their_own_scores_where_a_value_makes_their_nodes_one() {
+    let left = left_by(
+        "ex:a ex:l \"alpha\", \"beta gamma delta\" . ex:b ex:l \"beta\"",
+        "INSERT { ex:a ex:got ?r } WHERE { VALUES (?x ?y) { (ex:a ex:a) } LATERAL {
+         ?x luc:idx \"alpha\" . ?y luc:idx \"beta\" . ?x luc:score ?r } }",
+    );
+    let score = ["-", "a", "got", "1"].map(str::to_owned).to_vec();
+    assert!(left.contains(&score), "{left:?}");
+}
+
 /// Spec: SPARQL 1.1 §5.1 and §18.2.2.5: a VALUES ends a basic graph pattern and a FILTER
 /// doesn't: a search after the one keeps its option across the other, and an option on the
 /// VALUES' other side is a statement no data has.
