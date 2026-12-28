@@ -97,45 +97,38 @@ fn drawn_case(rng: &mut Rng, equality: bool) -> Case {
 /// Spec (docs/design/shacl.md, commit gate): a change that only a nested shape reads shows at
 /// the focus nodes its parent's path leads from. A free draw all but never holds one: its shapes
 /// mostly refer back, which compares both full reports, and its few statements seldom lie on both
-/// paths. Here the one reference leads on, and the statements join four nodes.
+/// paths. Here the nested shape reads a link that starts at the focus node, under any path of the
+/// parent's, and the statement at the link's end goes and comes back.
 fn nested_case(rng: &mut Rng) -> Case {
-    let statement = |rng: &mut Rng| {
-        let subject = rng.below(4);
-        let text = if rng.below(3) == 0 {
-            format!("ex:n{subject} a ex:C{} .", rng.below(2))
-        } else {
-            format!("ex:n{subject} ex:p{} ex:n{} .", rng.below(4), rng.below(4))
-        };
-        quads(&text).pop().expect("one statement")
+    let (first, second) = (rng.below(4), rng.below(4));
+    let (nested, end) = if rng.below(2) == 0 {
+        (
+            format!("sh:path ex:p{first} ; sh:class ex:C0"),
+            "ex:n1 a ex:C0 .".to_owned(),
+        )
+    } else {
+        (
+            format!("sh:path ( ex:p{first} ex:p{second} ) ; sh:minCount 1"),
+            format!("ex:n1 ex:p{second} ex:n2 ."),
+        )
     };
-    let (nested, own) = (7 + rng.below(7) as usize, rng.below(3) as usize);
+    let kind = 7 + rng.below(7) as usize;
     let shapes = format!(
-        "ex:S0 sh:targetNode ex:n0 ; sh:path {} ; {} .\nex:S1 sh:path {} ; {} .",
+        "ex:S0 sh:targetNode ex:n0 ; sh:path {} ; {} .\nex:S1 {nested} .",
         path(rng, 2),
-        constraint(rng, &["ex:S1".to_owned()], nested),
-        path(rng, 1),
-        constraint(rng, &[], own),
+        constraint(rng, &["ex:S1".to_owned()], kind),
     );
-    let mut data = Vec::new();
-    for _ in 0..4 + rng.below(8) {
-        add(&mut data, statement(rng));
-    }
-    let mut case = Case::new(shapes, "", Step::default());
-    case.asserted = data.clone();
-    case.steps.clear();
-    for _ in 0..4 {
-        let old = data.clone();
-        if rng.below(2) == 0 {
-            add(&mut data, statement(rng));
-        } else {
-            remove(&mut data, rng);
+    let mut data = format!("ex:n0 ex:p{first} ex:n1 . {end}");
+    for _ in 0..rng.below(7) {
+        let (subject, object) = (rng.below(4), rng.below(4));
+        match rng.below(3) {
+            0 => write!(data, " ex:n{subject} a ex:C{} .", rng.below(2)),
+            _ => write!(data, " ex:n{subject} ex:p{} ex:n{object} .", rng.below(4)),
         }
-        case.steps.push(Step {
-            add: difference(&data, &old),
-            remove: difference(&old, &data),
-            ..Step::default()
-        });
+        .unwrap();
     }
+    let mut case = Case::new(shapes, &data, Step::delete(&end));
+    case.steps.push(Step::insert(&end));
     case
 }
 
