@@ -251,7 +251,8 @@ fn a_state_first_read_without_a_status_answers_the_next_read_and_no_later_state(
 }
 
 /// Spec (what a read keeps with a pending state is charged): the statements the operations change
-/// are charged while the state's answer is due, and let go once it is known.
+/// are charged while the state's answer is due, and let go once it is known. A request that has
+/// ended is given no answer, and leaves it due.
 #[test]
 fn the_changed_statements_are_charged_until_the_answer_is_known() {
     let open = Open::on(":tib :likes :ann . ");
@@ -276,17 +277,26 @@ fn the_changed_statements_are_charged_until_the_answer_is_known() {
     let before = budget.used();
     PendingAnswers::keep_changes(&pending, &tx, &budget);
     let due = budget.used() - before;
-    let cancel = CancellationToken::new();
-    let at = Revision::Pending {
-        base: &base,
-        snapshot: &pending,
-        deletes: false,
-        cancel: &cancel,
+    let plain_for = |cancel: &CancellationToken| {
+        let at = Revision::Pending {
+            base: &base,
+            snapshot: &pending,
+            deletes: false,
+            cancel,
+        };
+        (
+            PendingAnswers::plain(&open.store, at),
+            budget.used() - before,
+        )
     };
-    assert!(PendingAnswers::plain(&open.store, at), "setup: plain links");
     let quads = 100 * std::mem::size_of::<nrese_engine::EncodedQuad>();
-    assert_eq!((due, budget.used() - before), (quads, 0), "due, known");
-    assert!(PendingAnswers::plain(&open.store, at), "asked again");
+    assert_eq!(due, quads, "charged");
+    let ended = CancellationToken::new();
+    ended.cancel();
+    assert_eq!(plain_for(&ended), (false, quads), "an ended request");
+    let open_request = CancellationToken::new();
+    assert_eq!(plain_for(&open_request), (true, 0), "plain links");
+    assert_eq!(plain_for(&open_request), (true, 0), "asked again");
 }
 
 /// Spec (a query that names an individual the data doesn't is told where the ontology has a key;
