@@ -65,7 +65,7 @@ impl std::fmt::Debug for GraphAccess {
 
 /// The graphs of a snapshot in a user's `access`, and what they hold of the statements of a
 /// scan over every graph. Such a scan is read for a few statements of other graphs and some more
-/// for each of these ([`Self::past`]); then each of these is sought in. So what the other graphs
+/// for each of these; then each of these is sought in. So what the other graphs
 /// hold decides no more of the cost than that. Graphs given by a prefix are found among every
 /// stored graph's name: they are listed once, where a question first needs them.
 pub struct ReadableGraphs<'a> {
