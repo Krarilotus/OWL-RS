@@ -54,6 +54,9 @@ pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64
     }
     let mut least = f64::INFINITY;
     for (from, to) in [(a, b), (b, a)] {
+        // Looking a little beyond the least tells how far the next places can be passed over: that
+        // pays on a walk of many.
+        let ahead = if from.coords_count() > 32 { 1.125 } else { 1.0 };
         // The place looked from last, and what the other shape is away from it at least.
         let mut last: Option<(Coord<f64>, f64)> = None;
         let mut hold = |at| {
@@ -61,8 +64,7 @@ pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64
             if last.is_some_and(|(there, away)| away - at_most(at - there) >= least) {
                 return;
             }
-            // Looking a little beyond the least tells how far the next places can be passed over.
-            let away = nearest(at, to, least * 1.125);
+            let away = nearest(at, to, least * ahead);
             least = least.min(away);
             last = Some((at, away));
         };
@@ -81,7 +83,7 @@ fn nearest(at: Coord<f64>, to: &Geometry<f64>, bound: f64) -> f64 {
     let mut corner = Corner::new(at, bound);
     if bound.is_infinite() {
         // The side that looks nearest goes first: most others then lie out of reach.
-        let (scale, mut first) = (per_degree(at.y), (f64::INFINITY, None));
+        let (scale, mut first) = (corner.scale, (f64::INFINITY, None));
         each_side(to, &mut |side| {
             let (_, square) = foot(side.start - at, side.end - at, scale);
             if square < first.0 {
@@ -151,6 +153,8 @@ fn foot(a: Coord<f64>, b: Coord<f64>, [x, y]: [f64; 2]) -> (f64, f64) {
 /// A corner of one shape, and the least distance found so far.
 struct Corner {
     at: Coord<f64>,
+    /// Metres to a degree here.
+    scale: [f64; 2],
     least: f64,
     /// No way shorter than `least` has fewer metres to a degree than these: it doesn't reach a
     /// latitude where a degree of longitude is shorter.
@@ -167,6 +171,7 @@ impl Corner {
         let none = [0.0; 2];
         let mut corner = Corner {
             at,
+            scale: per_degree(at.y),
             least,
             floor: none,
             reach: none,
@@ -214,9 +219,13 @@ impl Corner {
         if self.out_of_reach(a, b) {
             return;
         }
-        let first = ((-180.0 - a.x.max(b.x)) / 360.0).ceil();
-        let last = ((180.0 - a.x.min(b.x)) / 360.0).floor();
-        for turn in first as i32..=last as i32 {
+        let (west, east) = (a.x.min(b.x), a.x.max(b.x));
+        let turns = if west >= -180.0 && east <= 180.0 {
+            0..=0
+        } else {
+            ((-180.0 - east) / 360.0).ceil() as i32..=((180.0 - west) / 360.0).floor() as i32
+        };
+        for turn in turns {
             let turn = geo::coord! { x: 360.0 * f64::from(turn), y: 0.0 };
             let (a, b) = (a + turn, b + turn);
             if side.start == side.end {
@@ -240,7 +249,7 @@ impl Corner {
         if self.beyond(a, b) {
             return;
         }
-        let (mut t, _) = foot(a, b, per_degree(self.at.y));
+        let (mut t, _) = foot(a, b, self.scale);
         let mut last: Option<[f64; 2]> = None;
         for _ in 0..4 {
             let there = along(a, b, t);
