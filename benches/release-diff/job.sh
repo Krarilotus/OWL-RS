@@ -8,7 +8,12 @@ work=$(mktemp -d "$here/../release-diff.XXXXXX") && work=$(cd "$work" && pwd) &&
 trap 'rm -rf -- "${work:?}"' EXIT
 no_verdict() { echo "NO VERDICT: $*" | tee -a "$out/report.txt"; exit 75; }
 export PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=$work/target CARGO_BUILD_JOBS=4 PYTHONDONTWRITEBYTECODE=1 LC_ALL=C.UTF-8
-unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS NRESE_FUZZ_SEED NRESE_FUZZ_CASES
+# Empty and not unset, as the keeper has it: unset, cargo would take the host's own flags.
+export RUSTFLAGS=
+unset CARGO_ENCODED_RUSTFLAGS NRESE_FUZZ_SEED NRESE_FUZZ_CASES
+
+# SIDE COMMIT [WORD]: what bin/SIDE is, for the record.
+built() { echo "$1 $2 tree $(git rev-parse "$2^{tree}") sha256 $(sha256sum < "$work/bin/$1" | cut -c1-16)${3:-}" >> "$out/builds.txt"; }
 
 # From an empty target folder: `git archive` dates files by their commit, older than the other side's build, so cargo could
 # keep that side's crates for this one.
@@ -16,9 +21,17 @@ build() { # SIDE COMMIT: that commit's release build, as bin/SIDE
   rm -rf -- "${CARGO_TARGET_DIR:?}" && mkdir "$work/$1" && git archive "$2" | tar -x -C "$work/$1" || no_verdict "$1: no source of $2"
   (cd "$work/$1" && timeout -k 15 2700 cargo build --release --locked -p nrese-server) > "$out/logs/build-$1.log" 2>&1 \
     && mv "$CARGO_TARGET_DIR/release/nrese-server" "$work/bin/$1" || no_verdict "$1 doesn't build"
-  echo "$1 $2 tree $(git rev-parse "$2^{tree}") sha256 $(sha256sum < "$work/bin/$1" | cut -c1-16)" >> "$out/builds.txt"
+  built "$1" "$2"
 }
-build last "$release" && build candidate "$candidate"
+# The release's program: the one this host keeps where night.toml names the release (benches/kept), any other is built here.
+last() {
+  local kept
+  [ -n "$(python3 benches/count/night.py released "$release")" ] || { build last "$release"; return; }
+  kept=$(timeout -k 15 2700 bash benches/kept/kept.sh "$release" nrese-server 2> "$out/logs/build-last.log") && cp "$kept" "$work/bin/last" \
+    || no_verdict "no kept program of $release (logs/build-last.log)"
+  built last "$release" " kept"
+}
+last && build candidate "$candidate"
 
 tests=native_differential_tests all=$work/all.rdf drawn='dump|service|replayed|shipped'
 asked() { [ "$inputs" = all ] || [[ $inputs =~ /($1) ]]; } # SOURCE|SOURCE...: only what is asked is written
