@@ -364,13 +364,6 @@ impl Saturated {
         self.engine.program.role_ids.get(&property).copied()
     }
 
-    /// Saturation coupling (docs/design/owl2-dl.md §7): per named concept of the program
-    /// ([`Program::names`](super::program::Program::names)), and for `owl:Thing` last, whether no context its query
-    /// context reaches (through successor links) has a clause with a head `B(x)` for a
-    /// `B` in `triggers` (about any term: `B(f(x))` is about a successor), or a head over
-    /// a role in `roles`. The model the calculus builds for the concept then has no
-    /// element in a trigger, so clauses left out of the program whose bodies need one
-    /// hold in it: what was derived for the concept is all that holds.
     /// Whether the saturation is a complete answer: every merge the Eq rule had to make
     /// was made and no join was left (else what it derived still holds, but may not be
     /// all).
@@ -388,17 +381,29 @@ impl Saturated {
             .map_or(0, |&a| a as usize)
     }
 
+    /// Saturation coupling (docs/design/owl2-dl.md §7): per named concept of the program
+    /// ([`Program::names`](super::program::Program::names)), and for `owl:Thing` last, whether no context its query
+    /// context reaches (through successor links) has a clause with a head `B(x)` for a
+    /// `B` in `triggers` (about any term: `B(f(x))` is about a successor), or a head over
+    /// a role in `roles`. The model the calculus builds for the concept then has no
+    /// element in a trigger, so clauses left out of the program whose bodies need one
+    /// hold in it: what was derived for the concept is all that holds.
+    /// `stopped` is asked at each context: once it holds, no concept.
     pub fn untouched(
         &self,
         triggers: &[ConceptId],
         roles: &[super::atoms::RoleId],
         local: &[Local],
+        stopped: &dyn Fn() -> bool,
     ) -> Vec<bool> {
         let triggers: std::collections::HashSet<ConceptId> = triggers.iter().copied().collect();
         let n = self.engine.count();
         let mut tainted = vec![false; n];
         let mut stack = Vec::new();
         for (id, state) in self.engine.states() {
+            if stopped() {
+                return vec![false; self.query.len() + 1];
+            }
             let c = &state.clauses;
             let role = roles
                 .iter()
@@ -570,5 +575,39 @@ impl Local {
             .head
             .iter()
             .any(|&d| c.unconditional(at_x(d)).is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nrese_owl::ExprId;
+
+    /// Spec ([`Saturated::untouched`]): it asks the run's stop alone. With the saturation's own
+    /// budget spent (here cancelled), a share of the run's, its classes are still found; once the
+    /// run is stopped, none is, and what the saturation derived stands. `1 ⊑ 2`, `2 ⊑ 3`, with
+    /// nothing left out.
+    #[test]
+    fn untouched_classes_are_found_until_the_run_is_stopped() {
+        let mut o = Ontology::default();
+        for (sub, sup) in [(1, 2), (2, 3)] {
+            let class = |o: &mut Ontology, t| ExprId(o.classes.intern(ClassExpr::Class(t)));
+            let axiom = Axiom::SubClassOf(class(&mut o, sub), class(&mut o, sup));
+            o.axioms.push(axiom);
+            o.sources.push(Vec::new());
+        }
+        let cancel = crate::Cancel::default();
+        let workers = nrese_exec::workers::Workers::serial();
+        let saturated =
+            saturate_with_workers(&o, &Options::default(), Some(cancel.clone()), &workers)
+                .unwrap_or_else(|_| panic!("a Horn ontology"));
+        let derived = saturated.classification();
+        assert!(derived.subsumptions.contains(&(1, 3)), "{derived:?}");
+        cancel.cancel();
+        assert!(saturated.engine.out_of_budget(), "premise");
+        // Three classes and `owl:Thing`.
+        assert_eq!(saturated.untouched(&[], &[], &[], &|| false), [true; 4]);
+        assert_eq!(saturated.untouched(&[], &[], &[], &|| true), [false; 4]);
+        assert_eq!(saturated.classification(), derived);
     }
 }

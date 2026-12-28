@@ -426,6 +426,25 @@ pub(crate) struct Validator<'a, V: ReadView> {
     /// Whether each shape nests none: as a `sh:property` it is checked in place, without a
     /// frame of the walk ([`nesting`]).
     leaves: Vec<bool>,
+    /// Whether a shape has a SHACL-SPARQL constraint ([`Shapes::uses_sparql`]).
+    queries: bool,
+}
+
+/// The focus nodes of a task, at least.
+const TASK_NODES: usize = 32;
+
+/// How `len` focus nodes are cut into tasks, and task `i`'s part: halved as long as each half
+/// keeps its least ([`TASK_NODES`]), as a parallel iterator halves them.
+fn cut(len: usize) -> (usize, impl Fn(usize) -> std::ops::Range<usize>) {
+    let tasks = 1_usize << (len / TASK_NODES).max(1).ilog2();
+    let begin = move |i: usize| i * (len / tasks) + i.min(len % tasks);
+    (tasks, move |i| begin(i)..begin(i + 1))
+}
+
+thread_local! {
+    /// Whether focus nodes whose shapes ask queries are being validated on this thread
+    /// ([`Validator::validate_all`]).
+    static VALIDATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A frontier view's lookup ([`ResultTerm`]): the id of a term it knows.
@@ -514,6 +533,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                         .any(|c| matches!(c, Constraint::Nested(_)))
                 })
                 .collect(),
+            queries: shapes.uses_sparql(),
         };
         let sub_class_of = graph.iri(RDFS_SUB_CLASS_OF);
         for shape in &shapes.shapes {
@@ -783,13 +803,31 @@ impl<'a, V: ReadView> Validator<'a, V> {
     /// to its own reservation, taken over by the validation's when it ends
     /// ([`Validator::adopt`]). The fold hands its value on at every node: boxed, that is a
     /// pointer, not the walk's few hundred bytes.
+    ///
+    /// Where shapes ask queries, one task at a time stands on a thread ([`nrese_exec::aside`]):
+    /// a query waits for parallel loops of its own, and its thread would start other nodes'
+    /// queries on top of it. A validation that an embedding program starts as a job of its own
+    /// pool can come to such a thread whole; it runs there, on top.
     pub(crate) fn validate_all(&self, work: &[(ShapeRef, TermId)]) -> Vec<RawResult>
     where
         V: Sync,
     {
         use rayon::prelude::*;
+        if self.queries {
+            let (tasks, part) = cut(work.len());
+            let stopped = || self.stopped();
+            let parts = nrese_exec::aside::run(tasks, &VALIDATES, stopped, |i| {
+                let mut results = TaskResults::new(&self.results_budget);
+                let mut walk = nesting::Walk::new(&self.results_budget);
+                for &(shape, focus) in &work[part(i)] {
+                    self.validate_node(shape, focus, &mut results, &mut walk);
+                }
+                self.adopt(results)
+            });
+            return parts.into_iter().flatten().collect();
+        }
         work.par_iter()
-            .with_min_len(32)
+            .with_min_len(TASK_NODES)
             .fold(
                 || {
                     Box::new((
@@ -848,11 +886,14 @@ impl<'a, V: ReadView> Validator<'a, V> {
     }
 
     /// Results at a source shape and focus, sorted for membership checks. In acyclic
-    /// shapes the validation at this pair is independent of its callers.
+    /// shapes the validation at this pair is independent of its callers. One task alone on its
+    /// thread, as [`Self::validate_all`]'s are.
     pub(crate) fn results_at(&self, shape: ShapeRef, focus: TermId) -> TaskResults {
         let mut task = TaskResults::new(&self.results_budget);
         let mut walk = nesting::Walk::new(&self.results_budget);
-        self.validate_node(shape, focus, &mut task, &mut walk);
+        nrese_exec::aside::alone(&VALIDATES, || {
+            self.validate_node(shape, focus, &mut task, &mut walk);
+        });
         task.list.sort_unstable();
         task
     }
@@ -896,7 +937,12 @@ impl<'a, V: ReadView> Validator<'a, V> {
         }
     }
 
-    fn has_datatype(&self, node: TermId, datatype: &str) -> bool {
+    fn has_datatype(
+        &self,
+        node: TermId,
+        datatype: &str,
+        of_the_map: Option<nrese_xsd::owl::Datatype>,
+    ) -> bool {
         if !node.kind().is_literal() {
             return false;
         }
@@ -907,7 +953,8 @@ impl<'a, V: ReadView> Validator<'a, V> {
                 } else {
                     literal.datatype().as_str()
                 };
-                actual == datatype && well_formed(datatype, literal.value(), literal.language())
+                actual == datatype
+                    && well_formed(datatype, of_the_map, literal.value(), literal.language())
             }
             _ => false,
         }
@@ -935,8 +982,10 @@ impl<'a, V: ReadView> Validator<'a, V> {
             Constraint::Class(class) => {
                 each(Component::Class, &mut |v| self.is_instance(v, *class));
             }
-            Constraint::Datatype(datatype) => {
-                each(Component::Datatype, &mut |v| self.has_datatype(v, datatype));
+            Constraint::Datatype(datatype, of_the_map) => {
+                each(Component::Datatype, &mut |v| {
+                    self.has_datatype(v, datatype, *of_the_map)
+                });
             }
             Constraint::NodeKind(kind) => each(Component::NodeKind, &mut |v| {
                 let (iri, blank) = (v.kind() == TermKind::Iri, v.kind() == TermKind::BlankNode);
@@ -1163,6 +1212,8 @@ impl<'a, V: ReadView> Validator<'a, V> {
             if self.stopped() {
                 return ControlFlow::Break(());
             }
+            #[cfg(test)]
+            let _query = tests::Query::starts();
             let outcome = sparql::run(
                 view,
                 data,

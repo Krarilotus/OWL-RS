@@ -21,6 +21,7 @@
 //!   ancestor in the literal hasn't declared them, attributes sorted, text and attribute
 //!   values escaped as canonicalisation says.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead};
@@ -32,9 +33,11 @@ use nrese_rdf::{
     Term, Triple,
 };
 use quick_xml::Reader;
+use quick_xml::events::attributes::Attribute as RawAttribute;
 use quick_xml::events::{BytesStart, Event};
 
-use crate::blank::BlankNodes;
+use super::writer::is_nc_name;
+use crate::blank::{BlankNodes, NameKey, Unnamed};
 use crate::error::{RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition};
 use crate::repair::LanguageStrings;
 
@@ -51,6 +54,7 @@ const CUT: &str = "the document ends inside an element";
 pub(crate) struct RdfXmlSettings {
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
+    pub(crate) unnamed_key: NameKey,
     pub(crate) unchecked: bool,
     pub(crate) language_strings: LanguageStrings,
     /// After a syntax error, go on after the outermost node element it is in
@@ -164,7 +168,7 @@ pub(crate) struct RdfXmlParser<R: BufRead> {
     /// entities expanded: `xmlns:rdf="&rdf;"` is common in OWL files.
     namespaces: Vec<Vec<(String, Arc<str>)>>,
     /// The IRIs of element and attribute names, checked once per document.
-    iri_cache: RefCell<HashMap<String, NamedNode>>,
+    iri_cache: RefCell<HashMap<String, NamedNode, foldhash::fast::RandomState>>,
     key: RefCell<String>,
     no_namespace: Arc<str>,
     xml_namespace: Arc<str>,
@@ -174,8 +178,7 @@ pub(crate) struct RdfXmlParser<R: BufRead> {
     entities: HashMap<String, String>,
     /// IRIs `rdf:ID` has made (each only once in a document).
     ids: HashSet<String>,
-    generated_key: u64,
-    generated: u64,
+    unnamed: Unnamed,
     queue: VecDeque<Quad>,
     /// `rdf:parseType="Triple"` elements open: their statements go to their frames.
     capturing: usize,
@@ -210,21 +213,22 @@ pub(crate) struct RdfXmlParser<R: BufRead> {
 
 type Step<T> = Result<T, RdfParseError>;
 
-/// The parts of an element: its IRI and its attributes (resolved, values unescaped).
-struct Element {
+/// The parts of an element, borrowed from its tag: its IRI and its attributes (resolved, values
+/// unescaped).
+struct Element<'t> {
     /// The namespace and local name.
     namespace: Arc<str>,
-    local: String,
-    attributes: Vec<Attribute>,
+    local: &'t str,
+    attributes: Vec<Attribute<'t>>,
 }
 
-struct Attribute {
+struct Attribute<'t> {
     namespace: Arc<str>,
-    local: String,
-    value: String,
+    local: &'t str,
+    value: Cow<'t, str>,
 }
 
-impl Element {
+impl Element<'_> {
     fn is_rdf(&self, local: &str) -> bool {
         &*self.namespace == RDF && self.local == local
     }
@@ -236,23 +240,20 @@ impl<R: BufRead> RdfXmlParser<R> {
         let config = reader.config_mut();
         config.expand_empty_elements = true;
         config.check_end_names = true;
+        let unnamed = Unnamed::new('r', settings.unnamed_key);
         Self {
             reader,
             buffer: Vec::new(),
             settings,
             stack: Vec::new(),
             namespaces: Vec::new(),
-            iri_cache: RefCell::new(HashMap::new()),
+            iri_cache: RefCell::default(),
             key: RefCell::new(String::new()),
             no_namespace: Arc::from(""),
             xml_namespace: Arc::from(XML),
             entities: HashMap::new(),
             ids: HashSet::new(),
-            generated_key: {
-                use std::hash::BuildHasher;
-                std::collections::hash_map::RandomState::new().hash_one(0_u8)
-            },
-            generated: 0,
+            unnamed,
             queue: VecDeque::new(),
             capturing: 0,
             current: None,
@@ -523,19 +524,19 @@ impl<R: BufRead> RdfXmlParser<R> {
 
     /// An attribute's value, normalised as XML 1.0 §3.3.3 says: a character reference adds
     /// its character, an entity reference its replacement text (normalised in turn), and a
-    /// whitespace character a space. One allocation when there is neither to do.
-    fn attribute_value(&self, raw: &str) -> Step<String> {
+    /// whitespace character a space. No allocation when there is neither to do.
+    fn attribute_value<'t>(&self, raw: Cow<'t, str>) -> Step<Cow<'t, str>> {
         if !raw.contains(['&', '\t', '\n', '\r']) {
-            return Ok(raw.to_owned());
+            return Ok(raw);
         }
         let mut out = String::with_capacity(raw.len());
         self.include(
-            raw,
+            &raw,
             Inclusion::Attribute { raw: true },
             &mut out,
             &mut Vec::new(),
         )?;
-        Ok(out)
+        Ok(out.into())
     }
 
     /// `text` into `out` with its references replaced (XML 1.0 §4.4): in an attribute
@@ -666,8 +667,16 @@ impl<R: BufRead> RdfXmlParser<R> {
             .ok_or_else(|| self.error(format!("an invalid character reference &#{code};")))
     }
 
-    /// [`Self::resolve_checked`]; a reference it refuses stays as it is ([`Self::refuse`]).
+    /// The IRI of a term. In an element that isn't given it only counts: nothing asks for it.
     fn resolve(&self, reference: &str) -> Step<NamedNode> {
+        match self.refused.get() {
+            None => self.resolve_anyway(reference),
+            Some(_) => Ok(NamedNode::new_unchecked(reference)),
+        }
+    }
+
+    /// [`Self::resolve_checked`]; a reference it refuses stays as it is ([`Self::refuse`]).
+    fn resolve_anyway(&self, reference: &str) -> Step<NamedNode> {
         match self.resolve_checked(reference) {
             Ok(iri) => Ok(iri),
             Err(error) => {
@@ -702,9 +711,18 @@ impl<R: BufRead> RdfXmlParser<R> {
         }
     }
 
+    /// A literal of `value` in the language of the innermost scope.
+    fn literal(&self, value: &str) -> Literal {
+        match self.stack.last() {
+            Some(scope) => scope.inherited.literal(value),
+            None => Literal::new_simple_literal(value),
+        }
+    }
+
     fn fresh(&mut self) -> BlankNode {
-        self.generated += 1;
-        BlankNode::new_unchecked(format!("r{:016x}x{}", self.generated_key, self.generated))
+        let mut name = String::new();
+        self.unnamed.name(&mut name);
+        BlankNode::new_unchecked(name)
     }
 
     fn labelled(&self, label: &str) -> Step<BlankNode> {
@@ -712,19 +730,12 @@ impl<R: BufRead> RdfXmlParser<R> {
             return Err(self.error(format!("rdf:nodeID {label:?} is not an XML name")));
         }
         let mut out = String::new();
-        let name = self.settings.blank_nodes.name(label, &mut out);
-        if BlankNode::new(name).is_ok() {
-            return Ok(BlankNode::new_unchecked(name));
-        }
-        // An XML name that isn't a blank node label (`object.`: N-Triples labels can't end
-        // with a dot): named from the document's key and the name, in hex, so that every
-        // writer can write it and the same name stays the same node (found by fuzzing,
-        // `nrese-fuzz`).
-        let hex: String = label.bytes().map(|b| format!("{b:02x}")).collect();
-        Ok(BlankNode::new_unchecked(format!(
-            "r{:016x}n{hex}",
-            self.generated_key
-        )))
+        // An XML name needn't be a blank node label (`object.`: N-Triples labels can't end
+        // with a dot; found by fuzzing, `nrese-fuzz`).
+        let writable = nrese_rdf::BlankNodeRef::new(label).is_ok();
+        let labels = &self.settings.blank_nodes;
+        let name = self.unnamed.label(label, writable, labels, &mut out);
+        Ok(BlankNode::new_unchecked(name))
     }
 
     /// The IRI `rdf:ID` makes: the base with the fragment `id`, once per document.
@@ -732,7 +743,7 @@ impl<R: BufRead> RdfXmlParser<R> {
         if !is_nc_name(id) {
             return Err(self.error(format!("rdf:ID {id:?} is not an XML name")));
         }
-        let iri = self.resolve(&format!("#{id}"))?;
+        let iri = self.resolve_anyway(&format!("#{id}"))?;
         // An element that isn't given takes no name from the others.
         let new = match self.refused.get() {
             None => self.ids.insert(iri.as_str().to_owned()),
@@ -831,7 +842,7 @@ impl<R: BufRead> RdfXmlParser<R> {
         };
         match event {
             Event::Start(start) => {
-                self.open_namespaces(&start)?;
+                let attributes = self.open_namespaces(&start)?;
                 if let Some(Scope {
                     frame: Frame::Ignored { depth },
                     ..
@@ -846,9 +857,9 @@ impl<R: BufRead> RdfXmlParser<R> {
                     ..
                 }) = self.stack.last()
                 {
-                    return self.literal_start(&start);
+                    return self.literal_start(&start, attributes);
                 }
-                let element = self.element(&start)?;
+                let element = self.element(&start, attributes)?;
                 self.start(element, &start)
             }
             Event::End(_) => {
@@ -969,26 +980,25 @@ impl<R: BufRead> RdfXmlParser<R> {
     }
 
     /// The namespace declarations of a start tag, their values normalised as attribute
-    /// values. The tag's entry is pushed even when one fails: every open element has one
-    /// (see [`RdfXmlParser::resync`]).
-    fn open_namespaces(&mut self, start: &BytesStart<'_>) -> Step<()> {
-        let mut declared = Vec::new();
+    /// values; returns its other attributes, as they are written. The tag's entry is pushed even
+    /// when one fails: every open element has one (see [`RdfXmlParser::resync`]).
+    fn open_namespaces<'t>(&mut self, start: &'t BytesStart<'_>) -> Step<Vec<RawAttribute<'t>>> {
+        let (mut declared, mut others) = (Vec::new(), Vec::new());
         let mut failed = None;
         for attribute in start.attributes().with_checks(true) {
             let value = attribute
                 .map_err(|e| self.error(format!("a malformed attribute: {e}")))
                 .and_then(|attribute| {
-                    let key: &str = attribute.key.as_ref();
-                    let prefix = match key.strip_prefix("xmlns") {
+                    let prefix = match attribute.key.into_inner().strip_prefix("xmlns") {
                         Some("") => "",
-                        Some(rest) => match rest.strip_prefix(':') {
-                            Some(prefix) => prefix,
-                            None => return Ok(None),
-                        },
-                        None => return Ok(None),
+                        Some(rest) if rest.starts_with(':') => &rest[1..],
+                        _ => {
+                            others.push(attribute);
+                            return Ok(None);
+                        }
                     };
-                    let value = self.attribute_value(&attribute.value)?;
-                    Ok(Some((prefix.to_owned(), Arc::from(value))))
+                    let value = self.attribute_value(attribute.value)?;
+                    Ok(Some((prefix.to_owned(), Arc::from(&*value))))
                 });
             match value {
                 Ok(Some(declaration)) => declared.push(declaration),
@@ -1000,7 +1010,7 @@ impl<R: BufRead> RdfXmlParser<R> {
             }
         }
         self.namespaces.push(declared);
-        failed.map_or(Ok(()), Err)
+        failed.map_or(Ok(others), Err)
     }
 
     /// The IRI bound to `prefix` ("" for the default namespace), if any.
@@ -1019,37 +1029,34 @@ impl<R: BufRead> RdfXmlParser<R> {
 
     /// A qualified name: its namespace and local name. An element without a prefix is in
     /// the default namespace; an attribute without one is in none.
-    fn resolve_name(&self, name: &str, attribute: bool) -> Step<(Arc<str>, String)> {
+    fn resolve_name<'t>(&self, name: &'t str, attribute: bool) -> Step<(Arc<str>, &'t str)> {
         match name.split_once(':') {
             Some((prefix, local)) => match self.namespace_of(prefix) {
-                Some(ns) => Ok((ns.clone(), local.to_owned())),
+                Some(ns) => Ok((ns.clone(), local)),
                 None => Err(self.error(format!("the namespace prefix {prefix:?} isn't declared"))),
             },
-            None if attribute => Ok((self.no_namespace.clone(), name.to_owned())),
+            None if attribute => Ok((self.no_namespace.clone(), name)),
             None => Ok((
                 self.namespace_of("").unwrap_or(&self.no_namespace).clone(),
-                name.to_owned(),
+                name,
             )),
         }
     }
 
-    /// The element's name and attributes, resolved against the namespaces in scope.
-    fn element(&self, start: &BytesStart<'_>) -> Step<Element> {
-        let (namespace, local) = self.resolve_name(start.name().as_ref(), false)?;
-        let mut attributes = Vec::new();
-        for attribute in start.attributes().with_checks(true) {
-            let attribute =
-                attribute.map_err(|e| self.error(format!("a malformed attribute: {e}")))?;
-            let key = attribute.key;
-            let key_text: &str = key.as_ref();
-            if key_text == "xmlns" || key_text.starts_with("xmlns:") {
-                continue;
-            }
-            let (namespace, local) = self.resolve_name(key_text, true)?;
+    /// The element's name and its attributes (`raw`), resolved against the namespaces in scope.
+    fn element<'t>(
+        &self,
+        start: &'t BytesStart<'_>,
+        raw: Vec<RawAttribute<'t>>,
+    ) -> Step<Element<'t>> {
+        let (namespace, local) = self.resolve_name(start.name().into_inner(), false)?;
+        let mut attributes = Vec::with_capacity(raw.len());
+        for attribute in raw {
+            let (namespace, local) = self.resolve_name(attribute.key.into_inner(), true)?;
             attributes.push(Attribute {
                 namespace,
                 local,
-                value: self.attribute_value(&attribute.value)?,
+                value: self.attribute_value(attribute.value)?,
             });
         }
         Ok(Element {
@@ -1061,7 +1068,7 @@ impl<R: BufRead> RdfXmlParser<R> {
 
     /// The scope a new element opens: its `xml:base`, `xml:lang`, `rdf:version` and (with
     /// RDF 1.2 in scope) `its:dir`, or those around it.
-    fn scope(&self, element: &Element) -> Step<Inherited> {
+    fn scope(&self, element: &Element<'_>) -> Step<Inherited> {
         let mut inherited = match self.stack.last() {
             Some(scope) => scope.inherited.clone(),
             None => Inherited {
@@ -1070,11 +1077,11 @@ impl<R: BufRead> RdfXmlParser<R> {
             },
         };
         for attribute in &element.attributes {
-            match (&*attribute.namespace, attribute.local.as_str()) {
+            match (&*attribute.namespace, attribute.local) {
                 (XML, "base") => {
                     // The base without its fragment.
                     let reference = attribute.value.split('#').next().unwrap_or("");
-                    let resolved = self.resolve(reference)?;
+                    let resolved = self.resolve_anyway(reference)?;
                     match Iri::parse(resolved.into_string()) {
                         Ok(base) => inherited.base = Some(Arc::new(base)),
                         Err(e) => {
@@ -1096,7 +1103,7 @@ impl<R: BufRead> RdfXmlParser<R> {
                     }
                     inherited.language = (!tag.is_empty()).then(|| Arc::from(tag));
                 }
-                (RDF, "version") => inherited.version = Some(Arc::from(attribute.value.as_str())),
+                (RDF, "version") => inherited.version = Some(Arc::from(&*attribute.value)),
                 _ => {}
             }
         }
@@ -1105,7 +1112,7 @@ impl<R: BufRead> RdfXmlParser<R> {
         if inherited.rdf_12() {
             for attribute in &element.attributes {
                 if &*attribute.namespace == ITS && attribute.local == "dir" {
-                    inherited.direction = match attribute.value.as_str() {
+                    inherited.direction = match &*attribute.value {
                         "" => None,
                         value => Some(value.parse().map_err(|_| {
                             self.error(format!("its:dir {value:?} is not ltr, rtl or empty"))
@@ -1119,14 +1126,14 @@ impl<R: BufRead> RdfXmlParser<R> {
 
     /// Whether `attribute` is consumed by the scope rather than a property attribute:
     /// `rdf:version`, and `its:dir` and `its:version` under RDF 1.2.
-    fn scoped(attribute: &Attribute, inherited: &Inherited) -> bool {
+    fn scoped(attribute: &Attribute<'_>, rdf_12: bool) -> bool {
         (&*attribute.namespace == RDF && attribute.local == "version")
             || (&*attribute.namespace == ITS
-                && matches!(attribute.local.as_str(), "dir" | "version")
-                && inherited.rdf_12())
+                && matches!(attribute.local, "dir" | "version")
+                && rdf_12)
     }
 
-    fn start(&mut self, element: Element, tag: &str) -> Step<()> {
+    fn start(&mut self, element: Element<'_>, tag: &str) -> Step<()> {
         let inherited = self.scope(&element)?;
         let expects_node = match self.stack.last().map(|s| &s.frame) {
             None | Some(Frame::Rdf) => {
@@ -1160,10 +1167,10 @@ impl<R: BufRead> RdfXmlParser<R> {
     }
 
     /// A node element (§7.2.11).
-    fn node_element(&mut self, element: Element, inherited: Inherited) -> Step<()> {
+    fn node_element(&mut self, element: Element<'_>, inherited: Inherited) -> Step<()> {
         if &*element.namespace == RDF
             && matches!(
-                element.local.as_str(),
+                element.local,
                 "RDF"
                     | "ID"
                     | "about"
@@ -1219,7 +1226,7 @@ impl<R: BufRead> RdfXmlParser<R> {
             self.statement(s, p, subject.clone().into(), r, a);
         }
         if !element.is_rdf("Description") {
-            let class = self.name_iri(&element.namespace, &element.local)?;
+            let class = self.name_iri(&element.namespace, element.local)?;
             self.emit(subject.clone(), rdf::TYPE.into_owned(), class.into());
         }
         for (predicate, object) in properties {
@@ -1235,17 +1242,13 @@ impl<R: BufRead> RdfXmlParser<R> {
     /// A node element's subject, and the statements of its property attributes.
     fn node_subject(
         &mut self,
-        element: &Element,
+        element: &Element<'_>,
     ) -> Step<(NamedOrBlankNode, Vec<(NamedNode, Term)>)> {
         let mut subject: Option<NamedOrBlankNode> = None;
         let mut properties = Vec::new();
-        let inherited = self
-            .stack
-            .last()
-            .map(|s| s.inherited.clone())
-            .unwrap_or_default();
+        let rdf_12 = self.stack.last().is_some_and(|s| s.inherited.rdf_12());
         for attribute in &element.attributes {
-            if Self::scoped(attribute, &inherited) {
+            if Self::scoped(attribute, rdf_12) {
                 continue;
             }
             let rdf_name = rdf_attribute(attribute);
@@ -1276,7 +1279,7 @@ impl<R: BufRead> RdfXmlParser<R> {
                 }
                 _ => {
                     if let Some(predicate) = self.property_attribute(attribute)? {
-                        properties.push((predicate, inherited.literal(&*attribute.value).into()));
+                        properties.push((predicate, self.literal(&attribute.value).into()));
                     }
                 }
             }
@@ -1289,7 +1292,7 @@ impl<R: BufRead> RdfXmlParser<R> {
     }
 
     /// A property attribute's predicate; `None` for attributes RDF ignores (`xml:…`).
-    fn property_attribute(&self, attribute: &Attribute) -> Step<Option<NamedNode>> {
+    fn property_attribute(&self, attribute: &Attribute<'_>) -> Step<Option<NamedNode>> {
         if &*attribute.namespace == XML
             || attribute.local.starts_with("xml") && attribute.namespace.is_empty()
         {
@@ -1303,7 +1306,7 @@ impl<R: BufRead> RdfXmlParser<R> {
         }
         if &*attribute.namespace == RDF
             && matches!(
-                attribute.local.as_str(),
+                attribute.local,
                 "RDF"
                     | "Description"
                     | "li"
@@ -1326,11 +1329,11 @@ impl<R: BufRead> RdfXmlParser<R> {
                 attribute.local
             )));
         }
-        Ok(Some(self.name_iri(&attribute.namespace, &attribute.local)?))
+        Ok(Some(self.name_iri(&attribute.namespace, attribute.local)?))
     }
 
     /// A property element (§7.2.14–7.2.21).
-    fn property_element(&mut self, element: Element, inherited: Inherited) -> Step<()> {
+    fn property_element(&mut self, element: Element<'_>, inherited: Inherited) -> Step<()> {
         let Some(Scope {
             frame: Frame::Node { subject, li },
             ..
@@ -1345,7 +1348,7 @@ impl<R: BufRead> RdfXmlParser<R> {
         } else {
             if &*element.namespace == RDF
                 && matches!(
-                    element.local.as_str(),
+                    element.local,
                     "Description"
                         | "RDF"
                         | "ID"
@@ -1366,7 +1369,7 @@ impl<R: BufRead> RdfXmlParser<R> {
             if element.namespace.is_empty() {
                 return Err(self.error(format!("the element {:?} has no namespace", element.local)));
             }
-            self.name_iri(&element.namespace, &element.local)?
+            self.name_iri(&element.namespace, element.local)?
         };
         self.stack.push(Scope {
             frame: Frame::Rdf,
@@ -1396,21 +1399,17 @@ impl<R: BufRead> RdfXmlParser<R> {
     /// The frame a property element's attributes make.
     fn property_attributes(
         &mut self,
-        element: &Element,
+        element: &Element<'_>,
         subject: NamedOrBlankNode,
         predicate: NamedNode,
     ) -> Step<Frame> {
-        let inherited = self
-            .stack
-            .last()
-            .map(|s| s.inherited.clone())
-            .unwrap_or_default();
+        let rdf_12 = self.stack.last().is_some_and(|s| s.inherited.rdf_12());
         let (mut reified, mut parse_type, mut resource, mut node_id, mut datatype) =
             (None, None, None, None, None);
         let mut annotation: Option<NamedOrBlankNode> = None;
         let mut properties = Vec::new();
         for attribute in &element.attributes {
-            if Self::scoped(attribute, &inherited) {
+            if Self::scoped(attribute, rdf_12) {
                 continue;
             }
             match rdf_attribute(attribute) {
@@ -1427,7 +1426,7 @@ impl<R: BufRead> RdfXmlParser<R> {
                     });
                 }
                 Some("ID") => reified = Some(self.id(&attribute.value)?),
-                Some("parseType") => parse_type = Some(attribute.value.clone()),
+                Some("parseType") => parse_type = Some(&*attribute.value),
                 Some("resource") => resource = Some(self.resolve(&attribute.value)?),
                 Some("nodeID") => node_id = Some(self.labelled(&attribute.value)?),
                 Some("datatype") => {
@@ -1452,7 +1451,7 @@ impl<R: BufRead> RdfXmlParser<R> {
                 }
                 _ => {
                     if let Some(p) = self.property_attribute(attribute)? {
-                        properties.push((p, inherited.literal(&*attribute.value).into()));
+                        properties.push((p, self.literal(&attribute.value).into()));
                     }
                 }
             }
@@ -1468,7 +1467,7 @@ impl<R: BufRead> RdfXmlParser<R> {
             {
                 return Err(self.error("rdf:parseType with other RDF attributes"));
             }
-            return Ok(match parse_type.as_str() {
+            return Ok(match parse_type {
                 "Resource" => {
                     // The object is a new node, whose properties the content gives.
                     let node = self.fresh();
@@ -1486,7 +1485,7 @@ impl<R: BufRead> RdfXmlParser<R> {
                     members: Vec::new(),
                 },
                 // A triple term (RDF 1.2), ignored altogether before it.
-                "Triple" if !inherited.rdf_12() => Frame::Ignored { depth: 0 },
+                "Triple" if !rdf_12 => Frame::Ignored { depth: 0 },
                 "Triple" => {
                     if reified.is_some() || annotation.is_some() {
                         return Err(
@@ -1543,7 +1542,7 @@ impl<R: BufRead> RdfXmlParser<R> {
     /// A start tag inside an XML literal, written in exclusive canonical form: the
     /// namespaces its name and attributes use, unless an enclosing element of the literal
     /// already declared them alike; then the attributes, sorted by namespace and name.
-    fn literal_start(&mut self, start: &BytesStart<'_>) -> Step<()> {
+    fn literal_start(&mut self, start: &BytesStart<'_>, raw: Vec<RawAttribute<'_>>) -> Step<()> {
         let name = start.name().as_ref().to_owned();
         // The prefixes the element uses ("" for the default namespace), with their IRIs.
         let mut used: Vec<(String, String)> = Vec::new();
@@ -1556,15 +1555,10 @@ impl<R: BufRead> RdfXmlParser<R> {
         let element_namespace = namespace_of(&prefix).unwrap_or_default();
         used.push((prefix, element_namespace));
         let mut attributes: Vec<(String, String, String, String)> = Vec::new();
-        for attribute in start.attributes().with_checks(true) {
-            let attribute =
-                attribute.map_err(|e| self.error(format!("a malformed attribute: {e}")))?;
+        for attribute in raw {
             let key = attribute.key;
             let key_text: &str = key.as_ref();
-            if key_text == "xmlns" || key_text.starts_with("xmlns:") {
-                continue;
-            }
-            let value = self.attribute_value(&attribute.value)?;
+            let value = self.attribute_value(attribute.value)?.into_owned();
             let (namespace, local) = match key.prefix() {
                 Some(p) => {
                     let ns = namespace_of(p.as_ref()).unwrap_or_default();
@@ -1753,17 +1747,17 @@ impl<R: BufRead> RdfXmlParser<R> {
 
 /// The RDF name of an attribute: `rdf:x`, or one of the unqualified names RDF/XML still
 /// takes for compatibility (§6.1.4).
-fn rdf_attribute(attribute: &Attribute) -> Option<&str> {
+fn rdf_attribute<'t>(attribute: &Attribute<'t>) -> Option<&'t str> {
     if &*attribute.namespace == RDF {
-        return Some(attribute.local.as_str());
+        return Some(attribute.local);
     }
     if attribute.namespace.is_empty()
         && matches!(
-            attribute.local.as_str(),
+            attribute.local,
             "about" | "ID" | "resource" | "parseType" | "type"
         )
     {
-        return Some(attribute.local.as_str());
+        return Some(attribute.local);
     }
     None
 }
@@ -1805,24 +1799,6 @@ const INCLUSION_COST: u64 = 20;
 /// A character an XML 1.0 document may hold (`Char`, §2.2).
 fn is_xml_char(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..)
-}
-
-/// An XML `NCName` (as `rdf:ID` and `rdf:nodeID` must be).
-fn is_nc_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    let start = |c: char| {
-        c.is_alphabetic()
-            || c == '_'
-            || matches!(c, '\u{C0}'..='\u{2FF}' | '\u{370}'..='\u{1FFF}' | '\u{3001}'..='\u{D7FF}' | '\u{F900}'..='\u{FFFD}')
-    };
-    start(first) && chars.all(|c| {
-        start(c)
-            || c.is_ascii_digit()
-            || matches!(c, '-' | '.' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
-    })
 }
 
 /// Text escaped as canonical XML has it.

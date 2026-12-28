@@ -62,21 +62,56 @@ fn sha256(path: &Path) -> StoreResult<(String, u64)> {
 }
 
 /// Writes an image of `store`'s latest snapshot and its manifest into `dir`, which must
-/// not hold a backup yet. `for_replica`: refused, the image removed, where the version
-/// written is stored over representatives ([`StoreError::CompactPrimary`]).
+/// not hold a backup yet, nor one being written: the folder is claimed first, by the
+/// manifest's temporary file made new, until the manifest is placed through it (removed on
+/// an error). `for_replica`: refused, the image removed, where the version written is stored
+/// over representatives ([`StoreError::CompactPrimary`]).
 pub(crate) fn backup_image(
     store: &crate::StoreService,
     dir: &Path,
     for_replica: bool,
 ) -> StoreResult<ImageManifest> {
-    if dir.join(MANIFEST).exists() {
+    store.make_dir(dir).map_err(|e| io(e, dir))?;
+    let claim = dir.join(MANIFEST).with_extension("tmp");
+    #[cfg(test)]
+    tests::before_claim();
+    fs::File::create_new(&claim).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => StoreError::Configuration(format!(
+            "{}: another backup is being written into this folder, or one was cut off; once no backup into it runs, delete that file and back up again",
+            claim.display()
+        )),
+        _ => io(error, &claim),
+    })?;
+    let (manifest, json) = match write_backup(store, dir, for_replica) {
+        Ok(written) => written,
+        Err(error) => {
+            let _ = fs::remove_file(&claim);
+            return Err(error);
+        }
+    };
+    // The claim, written, synced, then placed and its directory synced (removed on an error):
+    // a restore reads it, and a backup reported done must not lose it to a power loss.
+    place_bytes(dir, MANIFEST, &json)?;
+    Ok(manifest)
+}
+
+/// [`backup_image`] once the folder is claimed: the image, and its manifest with the bytes
+/// to place.
+fn write_backup(
+    store: &crate::StoreService,
+    dir: &Path,
+    for_replica: bool,
+) -> StoreResult<(ImageManifest, Vec<u8>)> {
+    let manifest_path = dir.join(MANIFEST);
+    if removal::present(&manifest_path).map_err(|e| io(e, &manifest_path))? {
         return Err(StoreError::Configuration(format!(
             "{} already holds a backup",
             dir.display()
         )));
     }
-    store.make_dir(dir).map_err(|e| io(e, dir))?;
     let image = store.engine().write_image(dir)?;
+    #[cfg(test)]
+    tests::between_image_and_manifest();
     if for_replica && image.equality.is_some() {
         let _ = fs::remove_file(&image.path);
         return Err(StoreError::CompactPrimary);
@@ -102,10 +137,7 @@ pub(crate) fn backup_image(
     };
     let json = serde_json::to_vec_pretty(&manifest)
         .map_err(|error| StoreError::Configuration(error.to_string()))?;
-    // Written under a temporary name, synced, then placed and its directory synced:
-    // a restore reads it, and a backup reported done must not lose it to a power loss.
-    place_bytes(dir, MANIFEST, &json)?;
-    Ok(manifest)
+    Ok((manifest, json))
 }
 
 fn place_bytes(dir: &Path, name: &str, bytes: &[u8]) -> StoreResult<()> {
@@ -116,14 +148,14 @@ fn place_bytes(dir: &Path, name: &str, bytes: &[u8]) -> StoreResult<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        place::rename(&temporary, &path)?;
-        place::sync_dir(dir)
+        place::rename(&temporary, &path)
     })();
     if let Err(error) = placed {
         let _ = fs::remove_file(&temporary);
         return Err(io(error, &path));
     }
-    Ok(())
+    // Once renamed, the temporary name may be another backup's claim: not removed any more.
+    place::sync_dir(dir).map_err(|error| io(error, &path))
 }
 
 impl ImageManifest {
@@ -497,6 +529,194 @@ pub fn prune_wal_archive(archive: &Path, revision: u64) -> StoreResult<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Runs once a backup's image is written, before its manifest is.
+        static BETWEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// Runs once a backup's folder is made, before the backup claims it.
+        static BEFORE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The hook [`BETWEEN`] holds, if a test set one.
+    pub(super) fn between_image_and_manifest() {
+        if let Some(hook) = BETWEEN.with_borrow_mut(Option::take) {
+            hook();
+        }
+    }
+
+    /// The hook [`BEFORE`] holds, if a test set one.
+    pub(super) fn before_claim() {
+        if let Some(hook) = BEFORE.with_borrow_mut(Option::take) {
+            hook();
+        }
+    }
+
+    /// The claim's path in backup folder `dir`.
+    fn claim(dir: &Path) -> PathBuf {
+        dir.join("manifest.tmp")
+    }
+
+    /// The store restored from `backup` into `target`.
+    fn restored(backup: &Path, target: &Path) -> Result<crate::StoreService, String> {
+        restore_image(backup, target).map_err(|error| error.to_string())?;
+        crate::StoreService::new(crate::StoreConfig::on_disk(target)).map_err(|e| e.to_string())
+    }
+
+    /// Whether `store` holds `<urn:{name}> <urn:p> <urn:o>`.
+    fn holds(store: &crate::StoreService, name: &str) -> bool {
+        let ask = format!("ASK {{ <urn:{name}> <urn:p> <urn:o> }}");
+        let answer = store.execute_query_str(&ask).unwrap();
+        String::from_utf8_lossy(&answer.payload).contains("true")
+    }
+
+    /// A store on disk in `dir` with the statements `<urn:{name}> <urn:p> <urn:o>`, one commit
+    /// each.
+    fn store_of(dir: &Path, names: &[&str]) -> crate::StoreService {
+        let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir)).unwrap();
+        for name in names {
+            let mut tx = store.engine().transaction();
+            let node = |name: &str| nrese_rdf::NamedNode::new_unchecked(format!("urn:{name}"));
+            let quad = nrese_rdf::Quad::new(
+                node(name),
+                node("p"),
+                node("o"),
+                nrese_rdf::GraphName::DefaultGraph,
+            );
+            tx.insert(quad.as_ref());
+            tx.commit().unwrap();
+        }
+        store
+    }
+
+    /// Spec (`docs/ops/backups.md`, image backups: a backup's image and manifest, which a
+    /// restore checks against each other): a second backup into a folder while the first is
+    /// written there is refused, and the first, reported done, restores its own store's
+    /// statements. The second runs where the first's image is written and its manifest isn't
+    /// (a test's hook). Rows: the two stores at one revision, and at two.
+    #[test]
+    fn a_second_backup_into_a_folder_being_written_is_refused() {
+        let mut wrong = Vec::new();
+        for (row, theirs) in [
+            ("one revision", &["theirs"][..]),
+            ("two revisions", &["theirs", "more"][..]),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let backup = root.path().join("backup");
+            let ours = store_of(&root.path().join("ours"), &["ours"]);
+            let other = store_of(&root.path().join("theirs"), theirs);
+            let second = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let (record, folder) = (std::rc::Rc::clone(&second), backup.clone());
+            BETWEEN.set(Some(Box::new(move || {
+                let refused = other.backup_image(&folder);
+                *record.borrow_mut() = Some((refused, claim(&folder).exists()));
+            })));
+            let first = ours.backup_image(&backup);
+            BETWEEN.set(None);
+            let Some((second, claimed)) = second.borrow_mut().take() else {
+                panic!("{row}: the set-up: the second backup ran");
+            };
+            if second.is_ok() {
+                wrong.push(format!("{row}: the second backup reported done"));
+            }
+            if !claimed {
+                wrong.push(format!(
+                    "{row}: the refused backup removed the first's claim"
+                ));
+            }
+            if let Err(error) = first {
+                wrong.push(format!("{row}: the first backup: {error}"));
+                continue;
+            }
+            match restored(&backup, &root.path().join("restored")) {
+                Ok(store) if holds(&store, "ours") && !holds(&store, "theirs") => {}
+                Ok(store) => wrong.push(format!(
+                    "{row}: the first backup restores ours {}, theirs {}",
+                    holds(&store, "ours"),
+                    holds(&store, "theirs")
+                )),
+                Err(error) => wrong.push(format!("{row}: the first backup's restore: {error}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec (`docs/ops/backups.md`, image backups): a backup claims its folder before it looks
+    /// for a backup there, so one that another completes into the folder just before the claim
+    /// (a test's hook) refuses it, leaves no claim of its own, and the finished one restores
+    /// its own store's statements.
+    #[test]
+    fn a_backup_into_a_folder_another_has_just_filled_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join("backup");
+        let ours = store_of(&root.path().join("ours"), &["ours"]);
+        let other = store_of(&root.path().join("theirs"), &["theirs"]);
+        let done = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (record, folder) = (std::rc::Rc::clone(&done), backup.clone());
+        BEFORE.set(Some(Box::new(move || {
+            *record.borrow_mut() = Some(other.backup_image(&folder).map(|_| ()));
+        })));
+        let refused = ours.backup_image(&backup);
+        BEFORE.set(None);
+        let done = done.borrow_mut().take();
+        assert!(matches!(done, Some(Ok(()))), "the set-up: {done:?}");
+        assert!(refused.is_err(), "the later backup reported done");
+        assert!(
+            !claim(&backup).exists(),
+            "the refused backup left its claim"
+        );
+        let store = restored(&backup, &root.path().join("restored")).unwrap();
+        assert!(holds(&store, "theirs") && !holds(&store, "ours"));
+    }
+
+    /// Spec (`docs/ops/backups.md`, image backups): a folder whose manifest's name holds a link
+    /// that leads nowhere is not "no backup there": the backup is refused and leaves no claim
+    /// (on Unix).
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_manifests_name_refuses_the_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join("backup");
+        fs::create_dir(&backup).unwrap();
+        std::os::unix::fs::symlink(root.path().join("nowhere"), backup.join(MANIFEST)).unwrap();
+        let ours = store_of(&root.path().join("ours"), &["ours"]);
+        assert!(
+            ours.backup_image(&backup).is_err(),
+            "the backup reported done"
+        );
+        assert!(
+            !claim(&backup).exists(),
+            "the refused backup left its claim"
+        );
+    }
+
+    /// Spec (`docs/ops/backups.md`, image backups): a backup that fails once it claimed its
+    /// folder (its image gone before it is read, a test's hook) leaves no claim, so the next
+    /// backup into the folder isn't refused for it.
+    #[test]
+    fn a_failed_backup_leaves_no_claim() {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join("backup");
+        let ours = store_of(&root.path().join("ours"), &["ours"]);
+        let folder = backup.clone();
+        BETWEEN.set(Some(Box::new(move || {
+            for entry in fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "nck") {
+                    fs::remove_file(path).unwrap();
+                }
+            }
+        })));
+        let failed = ours.backup_image(&backup);
+        BETWEEN.set(None);
+        assert!(failed.is_err(), "the set-up: the backup failed");
+        assert!(!claim(&backup).exists(), "the failed backup left its claim");
+        ours.backup_image(&backup).unwrap();
+    }
 
     /// A manifest naming its image by a path out of the backup (a tampered archive or
     /// primary) is refused before the name is used: nothing outside is read or written.

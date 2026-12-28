@@ -315,10 +315,8 @@ fn rematerialise_installs_the_closure_of_existing_data() {
 /// NRESE_FUZZ_SEED (a number) varies the loads past the pipeline; without it, seeds 15 and 0
 /// run, 15 first: of 0 to 15, the one whose commits reach a loaded statement soonest.
 #[test]
-fn owl2_rl_commits_keep_the_inferred_stack_exact() {
-    let fuzz: Option<u64> = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok());
+fn seeded_owl2_rl_commits_keep_the_inferred_stack_exact() {
+    let fuzz = nrese_seed::seed();
     for fuzz in fuzz.map_or(vec![15, 0], |fuzz| vec![fuzz]) {
         commits_keep_the_inferred_stack_exact(fuzz);
     }

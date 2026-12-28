@@ -43,7 +43,17 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
   before it changes the default repository or, as a replica, asks for an image: if one of the two is
   refused, it doesn't start, and what was refused is as it was. (Its own store may have its
   `store.role` by then.) Another repository that is refused is listed as unavailable with the
-  message, or left out where its file says `role system`, and the server runs on.
+  message, or left out where its file says `role system`, and the server runs on. A folder
+  `repositories/` that is there but can't be listed, whole or one of its entries, stops the start
+  with the folder's path and the reason: a repository that can't be seen would be neither served
+  nor listed. A link at that path whose target is missing (a share not mounted) stops it too; only
+  where nothing is at the path are there no other repositories. An entry with a repository's name
+  of which it can't be told whether it is a folder (a link whose target is missing, or every entry
+  of a folder the server's user may list but not search) is listed as unavailable, with its path
+  and the reason. So is a repository's folder that holds nothing at all, a volume not mounted there
+  for instance: nothing is written into it; mount the volume and start again, or delete the
+  repository. An empty `repositories/` can't be told from "no repositories": where that folder
+  itself is a mount point, make the server's start depend on the mount.
 - The same process serves the SPARQL endpoints, the console at `/console` (`/` redirects there)
   and the operator page at `/ops` (also at `/ui`).
 - For more queries, [read replicas](replication.md) follow a primary's log. Nothing partitions
@@ -305,7 +315,7 @@ A read replica's store gets neither the ontology nor the new format.
 
 | Command | Arguments and options (defaults) | What it does | Fails when |
 |---|---|---|---|
-| (none) | | *store*. Opens the store, brings the inferred statements up to date, then serves HTTP on `server.bind_address` until SIGTERM or SIGINT ([stopping](#stopping)) | the configuration is invalid; the directory is locked; the address can't be bound ([`failed to bind`](#err-failed-to-bind)); reasoning at start fails |
+| (none) | | *store*. Opens the store, brings the inferred statements up to date, then serves HTTP on `server.bind_address` until SIGTERM or SIGINT ([stopping](#stopping)) | the configuration is invalid; the directory is locked; the address can't be bound ([`failed to bind`](#err-failed-to-bind)); reasoning at start fails; the folder `repositories/` is there but can't be listed, a link there whose target is missing too ([what runs](#what-runs)) |
 | `load` | `FILE...` (format by extension); `--replace` (default: add); `--graph IRI` (triple formats; default: the default graph); `--strict` or `--quarantine` (older `--skip-errors`; default: `store.invalid_statements`) | *store*. Commits the files' statements, then, with reasoning on, derives the inferences again, and prepares the planner's statistics ([loading data](#loading-data)) | no file; a file can't be read or parsed (with `--strict`: any bad statement); the data is inconsistent under the ruleset (exit `1`, the data stays loaded, and the server starts in quarantine); the record of the statements it couldn't read can't be kept (exit `1`; where the message names a published revision, the data stays loaded and the inferences are derived) |
 | `query` | `QUERY` or `--file FILE`; `--format` `json`, `xml`, `csv`, `tsv`, or for CONSTRUCT and DESCRIBE `nt`, `ttl`, `nq`, `trig`, `rdf`, `jsonld` (default JSON, N-Triples) | *store*. Answers one query over every graph, to standard output. The first one on a store of an earlier version [upgrades](#upgrading) it, with no way back | both or neither of `QUERY` and `--file`; an unknown format; the query doesn't parse or fails |
 | `print-query` | `QUERY` or `--file FILE`; `--form paths\|values` (default `paths`); `--schema FILE` (repeatable; default: the configured store) | *store* without `--schema`. Prints the query as plain SPARQL 1.1. Upgrades no store, but [opening it can write](#what-an-open-writes) | exit `2`: it can't be written exactly, with the reasons on standard error. Exit `1`: both or neither of `QUERY` and `--file`; another `--form`; the query doesn't parse; without `--schema`, the directory is locked |
@@ -313,7 +323,7 @@ A read replica's store gets neither the ontology nor the new format.
 | `check-config` | | Validates the configuration and prints the main settings in effect, a `cpu:` line and `configuration is valid` ([what it prints](config-reference.md#validation)) | the configuration is invalid: it names the setting and the reason |
 | `config-schema` | | Prints the JSON Schema of the configuration file | |
 | `--version` | (alone, first) | Prints `nrese-server VERSION`, and the source revision the build was given (`NRESE_BUILD_REVISION`) after it, then exits | |
-| `backup` | `DIR` | *store*. Writes an [image](backups.md#image-backups) of the default repository's store into `DIR` | the directory is locked; `DIR` already holds a backup; writing fails |
+| `backup` | `DIR` | *store*. Writes an [image](backups.md#image-backups) of the default repository's store into `DIR` | the directory is locked; `DIR` already holds a backup; another backup is being written into `DIR`, or one was cut off there: its `manifest.tmp` is in `DIR` ([image backups](backups.md#image-backups)); writing fails |
 | `restore` | `DIR`; `--wal LOGDIR` (repeatable; default: no replay); `--until-revision N`, `--until-time T`, or both | Places the image in `DIR` in the configured data directory, then replays the log ([point-in-time restore](backups.md#point-in-time-restore)) | the data directory holds a store, or something of a removed one (`reasoning.state`, `store.hold`, `quarantine/converted-*`), or, with `--wal`, `--until-revision` or `--until-time`, anything but `LOCK`, `store.role` and an empty `wal/`; its `store.role` says that it is the server's own store; the directory is locked, or holds an unfinished point-in-time restore; the image fails its manifest check; the image is newer than `N`, or the log ends before `N`; `T` comes before the image's last commit, or the image has no commit times |
 | `prune-archive` | `REVISION` | Removes the segments in `wal-archive/` whose records all come before `REVISION`. Safe while the server runs | no revision, or not a number |
 

@@ -36,11 +36,11 @@ class List(unittest.TestCase):
         cases = {case["name"]: case for file in (ROOT / "benches/cases").glob("*.toml")
                  for case in tomllib.loads(file.read_text(encoding="utf-8"))["case"]}
         crates = {file.parent.name for file in (ROOT / "crates").glob("**/Cargo.toml")}
+        self.assertEqual({row["landing"] for row in night.listed().values() if "landing" in row}, set(report.CASES))
         for name, row in night.listed().items():
             with self.subTest(name):
                 self.assertLessEqual(set(row["crates"]), crates)
                 if "landing" in row:
-                    self.assertIn(row["landing"], report.CASES)
                     continue
                 case = cases[row["case"]]
                 if "query" in row:
@@ -56,6 +56,7 @@ class List(unittest.TestCase):
                 # A path among the args would be sought where the process starts, and its text not be known.
                 self.assertNotIn("--rules", row.get("args", []))
                 if "rules" in row:
+                    self.assertIn("inferred", row, "a head that derives nothing would pass")
                     self.assertTrue((ROOT / f"benches/fast/rules/{row['rules']}.n3").is_file())
                     self.assertIn(f"/src/benches/fast/rules/{row['rules']}.n3", case["args"])
 
@@ -63,6 +64,9 @@ class List(unittest.TestCase):
         rows = night.listed("nrese-dl")
         self.assertEqual({name for name, row in rows.items() if "nrese-dl" not in row["crates"]}, {"star", "planted"})
         self.assertIn("classify-horn", rows)
+        self.assertEqual(night.listed("nrese-dl,nrese-shacl"), rows)
+        self.assertEqual(night.plan("nrese-dl,nrese-shacl")["without"], ["nrese-shacl"], "a crate that no row runs is named")
+        self.assertEqual((night.plan("nrese-dl")["without"], night.plan("all")["without"]), ([], []))
         with self.assertRaisesRegex(ValueError, "nrese-none"):
             night.listed("nrese-dl,nrese-none")
         with self.assertRaisesRegex(ValueError, "the name is nrese-dl"):
@@ -143,7 +147,7 @@ class Job(unittest.TestCase):
             self.assertEqual([place for *_, place in started], [work / side for side in night.SIDES for _ in range(2)])
             for argv, env, _ in started:
                 self.assertEqual(set(env), {"RAYON_NUM_THREADS", "VALGRIND_LIB", "GLIBC_TUNABLES"})
-                # As in a landing's count (job.sh): a block that the library copies by the byte counts ten times as much.
+                # A block that the library copies by the byte counts ten times as much.
                 self.assertEqual(env["GLIBC_TUNABLES"], report.COPIES)
                 # And a table tells by its START that another setting was there.
                 self.assertIn(report.COPIES, night.START)
@@ -590,7 +594,7 @@ class Report(unittest.TestCase):
             with self.subTest(why):
                 self.asked["other"]["after"] = {**self.asked["other"]["before"], **change}
                 row = self.report()["other"]
-                self.assertEqual((row["compared"], row["says"]), (False, says))
+                self.assertEqual((row["compared"], row["says"], row.get("failed", [])), (False, says, ["after"] if says == "no count" else []))
                 self.assertIn(why, row["why"][0])
         self.asked["other"]["after"] = {**self.asked["other"]["before"], "digest": "e"}
         self.rows["other"] = {**self.rows["other"], "compare": "rows"}
@@ -598,6 +602,13 @@ class Report(unittest.TestCase):
         for change, why in (({"rows": 8}, "not 8"), ({"cache": "all hits"}, "not all hits, 7")):
             self.rows["other"] = {**self.rows["star"], **change}
             self.assertIn(f"answered rows 7, {why}", self.report()["other"]["why"][0])
+
+    def test_a_counted_run_that_fails_names_the_side_it_failed_on(self):
+        for sides in (("before",), ("after",), night.SIDES):
+            with self.subTest(sides):
+                self.said_by = {(side, "other", 200): "" for side in sides}  # as a run that timed out leaves it
+                row = self.report()["other"]
+                self.assertEqual((row["says"], row["failed"], len(row["why"])), ("no count", list(sides), len(sides)))
 
     def test_an_answer_that_is_kept_no_longer_is_no_gain(self):
         for kept in (3, 0):
@@ -692,8 +703,10 @@ class Report(unittest.TestCase):
         self.asked["after"]["before"]["runs"] = 1
         rows = self.report()
         self.assertTrue(rows["other"]["compared"] and rows["after"]["compared"])
-        self.assertIn("after took another route: no index scan in merge join", rows["other"]["why"])
-        self.assertIn("before merged the commits into the load", rows["after"]["why"])
+        for name, note in (("other", "after took another route: no index scan in merge join"), ("after", "before merged the commits into the load")):
+            self.assertIn(note, rows[name]["why"])
+            self.assertIn(note, rows[name]["doubt"])
+        self.assertEqual(rows["star"]["doubt"], [])
 
     def test_a_read_that_no_longer_fits_its_limit_says_so(self):
         self.assertEqual(self.report()["fits"]["says"], "fits")
@@ -701,6 +714,18 @@ class Report(unittest.TestCase):
         self.assertEqual(self.report()["fits"]["says"], "no longer fits")
         self.asked["fits"]["before"] = {"answer": "", "error": "memory limit"}
         self.assertEqual(self.report()["fits"]["says"], "no count")
+
+    def test_a_row_that_a_side_was_not_asked_has_no_count(self):
+        # A missing answer is no answer, for a read under a limit and for a counted row alike.
+        for name in ("fits", "other", "after"):
+            for sides in (("before",), ("after",), night.SIDES):
+                with self.subTest(name, sides=sides), mock.patch.dict(self.asked, {name: {side: x for side, x in self.asked[name].items() if side not in sides}}):
+                    row = self.report()[name]
+                    self.assertEqual((row["compared"], row["says"], row["why"]), (False, "no count", [f"{side} wasn't asked" for side in sides]))
+        with mock.patch.dict(self.asked):
+            del self.asked["fits"]
+            self.assertEqual(self.report()["fits"]["says"], "no count")
+        self.assertEqual(self.report()["fits"]["says"], "fits")
 
     def test_one_program_is_compared_only_where_one_commit_was_asked_for_twice(self):
         self.sums = "1" * 64 + "  before\n" + "1" * 64 + "  after"

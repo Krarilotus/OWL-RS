@@ -169,16 +169,6 @@ const CLASSES: usize = 4;
 const PROPERTIES: usize = 3;
 const INDIVIDUALS: usize = 4;
 
-/// `seed` varied by `NRESE_FUZZ_SEED` (a number) for sweeps over many seeds; without it, the
-/// same cases on every run.
-fn fuzz(seed: u64) -> u64 {
-    let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-}
-
 /// A small deterministic generator (the tests need no randomness crate).
 struct Lcg(u64);
 
@@ -312,10 +302,10 @@ fn everything(store: &StoreService) -> String {
 /// report. Eight cases a seed; `NRESE_FUZZ_SEED` varies them. A differing case is reported with
 /// its first differing line and the data of both orders.
 #[test]
-fn a_ql_store_tells_the_same_in_every_load_order() {
+fn seeded_a_ql_store_tells_the_same_in_every_load_order() {
     let mut differ = Vec::new();
     for case in 1..=8u64 {
-        let mut random = Lcg(fuzz(case));
+        let mut random = Lcg(nrese_seed::varied(case));
         let count = 4 + random.below(6);
         let drawn: Vec<String> = (0..count).map(|_| statement(&mut random)).collect();
         let reversed: Vec<String> = drawn.iter().rev().cloned().collect();
