@@ -404,7 +404,8 @@ fn a_start_says_that_it_derives_before_it_derives() -> TestResult {
             (1, Some(said)) => {
                 let line = &lines[said];
                 let common = [&*directory, "stated=1", "serves nothing until this is done"];
-                at("inferred stack rematerialised").is_some_and(|derived| said < derived)
+                !told.is_empty()
+                    && at("inferred stack rematerialised").is_some_and(|derived| said < derived)
                     && common.iter().chain(told).all(|text| line.contains(text))
             }
             _ => false,
@@ -453,6 +454,12 @@ const LIST_CLASH_IN_G2: &str = "PREFIX ex: <http://example.org/>
             ex:z a ex:E , ex:F }
         GRAPH ex:g1 { ex:c ex:p ex:d } }";
 
+/// A clash of the schema alone, at no individual: nothing can exist.
+const THING_EMPTY_IN_G2: &str = "PREFIX ex: <http://example.org/>
+    PREFIX owl: <http://www.w3.org/2002/07/owl#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    INSERT DATA { GRAPH ex:g2 { owl:Thing rdfs:subClassOf owl:Nothing } }";
+
 /// [`CLASH_IN_G2`]'s clash beside a schema of thirty axioms, and thirty more facts of its
 /// individual.
 fn clash_in_a_schema() -> String {
@@ -474,9 +481,10 @@ fn clash_in_a_schema() -> String {
 
 /// Spec (docs/ops/server-setup.md, the start): where a start's derivation ends in quarantine,
 /// the one line that says so names the first contradiction: the rule's where the rules
-/// decide, else the OWL 2 QL clash, and the statements or terms it is about. A rule's are its
-/// premises, a list rule's its terms; the OWL 2 QL clash's its denial and individuals, and
-/// none of the schema or the individual's other facts.
+/// decide, else the OWL 2 QL clash, and the statements or terms it is about, where the rule
+/// keeps them. A rule's are its premises, a list rule's its terms; the OWL 2 QL clash's its
+/// denial and individuals (none for a clash of the schema alone), and none of the schema or
+/// the individual's other facts.
 ///
 /// The answers to a reader of `g1` alone are a guard, not a test that the old code fails: no
 /// answer named a contradiction before, and none may now.
@@ -516,7 +524,12 @@ async fn a_start_that_ends_in_quarantine_names_its_first_contradiction() -> Test
             "an OWL 2 QL clash in a schema",
             Owl2Ql,
             clash_in_a_schema(),
-            &["OWL 2 QL clash", "http://example.org/x"][..],
+            &[
+                "OWL 2 QL clash: disjoint classes <http://example.org/",
+                "http://example.org/A",
+                "http://example.org/B",
+                ", at {<http://example.org/x>}",
+            ][..],
             &[
                 "cax-dw",
                 "example.org/S",
@@ -524,6 +537,13 @@ async fn a_start_that_ends_in_quarantine_names_its_first_contradiction() -> Test
                 "example.org/r",
                 "example.org/o",
             ][..],
+        ),
+        (
+            "an OWL 2 QL clash of the schema alone",
+            Owl2Ql,
+            THING_EMPTY_IN_G2.to_owned(),
+            &["OWL 2 QL clash: "][..],
+            &["cax-", ", at"][..],
         ),
     ] {
         let dir = tempfile::tempdir()?;
