@@ -21,9 +21,10 @@ pub struct ReadyResponse {
     pub status: &'static str,
     /// `consistent`, `inconsistent`, `undecided` or `unknown` (no current assessment).
     pub consistency: &'static str,
-    /// Violations found by the materialisation rules, when reported.
+    /// Violations found by the materialisation rules, when reported: 0 where only OWL 2 DL finds
+    /// the data inconsistent.
     pub violations: Option<usize>,
-    /// When undecided: why, and the ways out.
+    /// When inconsistent: by which reasoning. When undecided: why, and the ways out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consistency_reason: Option<String>,
     /// The causes of an undecided OWL 2 QL assessment.

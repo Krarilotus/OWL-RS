@@ -348,6 +348,16 @@ impl StoreService {
                     None,
                 )
             }
+            // OWL 2 DL's known clash, with the rules' own number of violations.
+            Evidence::Publication(verdict) if self.dl_holds(verdict.as_ref()) => {
+                let record = super::Certificate::record(snapshot);
+                let violations = record.map_or(0, |record| record.state.violations);
+                (
+                    None,
+                    ConsistencyStatus::Inconsistent { violations },
+                    verdict,
+                )
+            }
             Evidence::Publication(verdict) => (None, self.consistency_at(snapshot, None), verdict),
             Evidence::RulesEntailment(evidence) => {
                 let consistency = ql.map_or_else(
