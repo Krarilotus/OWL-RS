@@ -1498,7 +1498,7 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
                 "{case}: setup: the record {record:?} isn't taken alone"
             ));
         }
-        PendingAnswers::keep_changes(&pending, &tx, &Arc::new(nrese_exec::Budget::unlimited()));
+        PendingAnswers::keep_changes(&pending, &tx, &nrese_exec::Envelope::unlimited());
         let at = Revision::Pending {
             base: &snapshot,
             snapshot: &pending,
@@ -1944,7 +1944,7 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
         let pending = tx.pending_snapshot().unwrap();
         let keeps_record = crate::dl::bounds::transaction_keeps_record(&tx);
         keeping += usize::from(keeps_record);
-        PendingAnswers::keep_changes(&pending, &tx, &Arc::new(nrese_exec::Budget::unlimited()));
+        PendingAnswers::keep_changes(&pending, &tx, &nrese_exec::Envelope::unlimited());
         let at = Revision::Pending {
             base: &snapshot,
             snapshot: &pending,
@@ -2175,7 +2175,7 @@ fn a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
             }
             let pending = tx.pending_snapshot().unwrap();
             let keeps_record = crate::dl::bounds::transaction_keeps_record(&tx);
-            PendingAnswers::keep_changes(&pending, &tx, &Arc::new(nrese_exec::Budget::unlimited()));
+            PendingAnswers::keep_changes(&pending, &tx, &nrese_exec::Envelope::unlimited());
             let at = Revision::Pending {
                 base: &snapshot,
                 snapshot: &pending,

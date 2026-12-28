@@ -278,7 +278,7 @@ impl Judge<'_> {
         let pending = tx.pending_snapshot().unwrap();
         let after = reading(self.store, &pending)?;
         let altering = self.before.rest != after.rest;
-        PendingAnswers::keep_changes(&pending, &tx, &unlimited());
+        PendingAnswers::keep_changes(&pending, &tx, &nrese_exec::Envelope::unlimited());
         let at = Revision::Pending {
             base: &self.base,
             snapshot: &pending,

@@ -175,17 +175,18 @@ impl PendingAnswers {
         }
     }
 
-    /// Keeps what `tx` changes, charged to `budget`, with `pending`, the state it leaves.
+    /// Keeps what `tx` changes with `pending`, the state it leaves, charged to `memory`, the
+    /// reading request's: an optional part, as a read without the statements reads the ontology.
     pub(crate) fn keep_changes(
         pending: &Snapshot,
         tx: &impl nrese_engine::PendingView,
-        budget: &Arc<nrese_exec::Budget>,
+        memory: &nrese_exec::Envelope,
     ) {
+        let memory = Arc::new(memory.optional_part());
         let (inserted, deleted) = tx.pending();
         let changed = tx.inserted().chain(tx.deleted());
         if let Some(kept) = Self::of(pending)
-            && let Ok(changed) =
-                ChangedStatements::collect(Arc::clone(budget), inserted + deleted, changed)
+            && let Ok(changed) = ChangedStatements::collect(memory, inserted + deleted, changed)
         {
             *kept.changed() = Some(Arc::new(changed));
         }

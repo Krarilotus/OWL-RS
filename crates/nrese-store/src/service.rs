@@ -3448,7 +3448,7 @@ impl StoreService {
         };
         // For a status under `owl2-dl` (`dl::query::mark`): a reader of some graphs is told none.
         if scope.access().is_none() && Certificate::route(&base, &self.dl).0 {
-            crate::dl::query::PendingAnswers::keep_changes(&view, &tx, &budget);
+            crate::dl::query::PendingAnswers::keep_changes(&view, &tx, memory);
         }
         self.sessions.keep_view(
             tx.base().clone(),

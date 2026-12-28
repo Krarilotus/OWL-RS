@@ -252,19 +252,20 @@ fn a_state_first_read_without_a_status_answers_the_next_read_and_no_later_state(
 
 /// Spec (what a read keeps with a pending state is charged): the statements the operations change
 /// are charged while the state's answer is due, and let go once it is known. A request that has
-/// ended is given no answer, and leaves it due.
+/// ended is given no answer, and leaves it due. Without room for them the changes aren't taken for
+/// plain, which is kept nowhere, and the request isn't marked as refused.
 #[test]
 fn the_changed_statements_are_charged_until_the_answer_is_known() {
+    const STATEMENTS: usize = 10_000;
+    let quads = STATEMENTS * std::mem::size_of::<nrese_engine::EncodedQuad>();
     let open = Open::on(":tib :likes :ann . ");
-    let budget = Arc::new(nrese_exec::Budget::unlimited());
+    let memory = nrese_exec::Envelope::new(Some(1 << 28), None);
+    let budget = Arc::new(memory.part());
     let base = open.store.engine().snapshot();
-    let mut tx = (open
-        .store
-        .engine()
-        .speculative_over(&base, Arc::clone(&budget)))
-    .unwrap();
+    let engine = open.store.engine();
+    let mut tx = engine.speculative_over(&base, Arc::clone(&budget)).unwrap();
     let node = |name: &str| nrese_rdf::NamedNode::new_unchecked(format!("urn:test:{name}"));
-    for i in 0..100 {
+    for i in 0..STATEMENTS {
         let quad = nrese_rdf::Quad::new(
             node(&format!("m{i}")),
             node("likes"),
@@ -274,9 +275,10 @@ fn the_changed_statements_are_charged_until_the_answer_is_known() {
         assert!(tx.try_insert(quad.as_ref()).unwrap());
     }
     let pending = tx.pending_snapshot_within(&budget).unwrap();
-    let before = budget.used();
-    PendingAnswers::keep_changes(&pending, &tx, &budget);
-    let due = budget.used() - before;
+    let before = memory.used();
+    eprintln!(
+        "CHARGED: {before} bytes for {STATEMENTS} pending statements, {quads} for their list"
+    );
     let plain_for = |cancel: &CancellationToken| {
         let at = Revision::Pending {
             base: &base,
@@ -284,19 +286,27 @@ fn the_changed_statements_are_charged_until_the_answer_is_known() {
             deletes: false,
             cancel,
         };
-        (
-            PendingAnswers::plain(&open.store, at),
-            budget.used() - before,
-        )
+        PendingAnswers::plain(&open.store, at)
     };
-    let quads = 100 * std::mem::size_of::<nrese_engine::EncodedQuad>();
-    assert_eq!(due, quads, "charged");
+    let request = CancellationToken::new();
+    let mut others = nrese_exec::Reservation::new(Arc::new(memory.part()));
+    others.charge(memory.remaining() - quads + 1).unwrap();
+    PendingAnswers::keep_changes(&pending, &tx, &memory);
+    assert_eq!(
+        (plain_for(&request), memory.refused()),
+        (false, false),
+        "no room"
+    );
+    drop(others);
+    PendingAnswers::keep_changes(&pending, &tx, &memory);
+    assert_eq!(memory.used() - before, quads, "charged");
     let ended = CancellationToken::new();
     ended.cancel();
-    assert_eq!(plain_for(&ended), (false, quads), "an ended request");
-    let open_request = CancellationToken::new();
-    assert_eq!(plain_for(&open_request), (true, 0), "plain links");
-    assert_eq!(plain_for(&open_request), (true, 0), "asked again");
+    assert!(!plain_for(&ended), "an ended request");
+    assert_eq!(memory.used() - before, quads, "still due");
+    assert!(plain_for(&request), "plain links");
+    assert_eq!(memory.used(), before, "let go");
+    assert!(plain_for(&request), "asked again");
 }
 
 /// Spec (a query that names an individual the data doesn't is told where the ontology has a key;
