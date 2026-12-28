@@ -156,6 +156,7 @@ pub(crate) fn rewrite_query(
         limits,
         budget: Budget::new(limits.query_work),
         data,
+        stop,
         readable: access
             .map(|access| ReadableGraphs::new(snapshot, access, stop.cloned().unwrap_or_default())),
         unseen: std::cell::RefCell::new(Vec::new()),
@@ -195,6 +196,7 @@ struct Rewriter<'a> {
     /// The steps the query's patterns have left together.
     budget: Budget,
     data: Option<&'a DataCheck<'a>>,
+    stop: Option<&'a crate::Resources>,
     /// The graphs the reader's schema was read from (`None`: every graph): where a query
     /// predicate occurs for it ([`Self::occurs`]).
     readable: Option<ReadableGraphs<'a>>,
