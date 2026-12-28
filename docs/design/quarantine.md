@@ -79,9 +79,10 @@ the document, from its first character to where parsing resumed after it, the `@
 `@prefix` directives in effect, and its TriG block's graph. The line formats give the
 line; Turtle and TriG the statement up to its `.` (the recovery's own unit); RDF/XML the
 outermost node element and JSON-LD the element of the document's array, by their byte
-offsets. The loader reads the span's bytes back from the file, and counts the lines before
-an RDF/XML or JSON-LD one there, once over the file for all of a load's errors: built on the
-error path only.
+offsets. The loader reads the span's bytes back from the file. An RDF/XML or JSON-LD file is
+parsed in its order, so it is read back in that order too, 64 KiB at a time, and a piece gives the
+line of every bad element in it and the text of each that lies whole in it; another is read alone.
+Built on the error path only.
 
 **A file mustn't be changed while it is loaded.** What is read back is only of the file the parser
 itself opened: its length and the time it was written are the same before and after the reading,

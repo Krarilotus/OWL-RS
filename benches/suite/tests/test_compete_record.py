@@ -27,13 +27,15 @@ from suitekit.workloads import Plan  # noqa: E402
 READS = ("benches/",)
 
 
-def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, failing=None, then=()) -> tuple[dict, list[list[str]]]:
+def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, failing=None, then=(),
+             counts_only=False) -> tuple[dict, list[list[str]]]:
     """`fast.py compete` on CASE alone: its entry in compete.json, and the argv of every suite run it starts. Nothing
     runs: NRESE's own runs are `run_case`'s records, its containers `docker`'s answers, a suite run is `suite`'s (its
     options) and leaves no rows; `failing`: a suite run ends with this code, having said this much; `then`: the cases
-    asked for after it. The entry's `exit` is compete's own exit code."""
+    asked for after it. The entry's `exit` is compete's own exit code, its `programs` those of the build that the image
+    is asked about (clib.py)."""
     done = subprocess.CompletedProcess([], 0, "", "")
-    suites = []
+    suites, asked = [], []
 
     def launch(start, command, **kwargs):
         if command[0] == "git":
@@ -49,13 +51,13 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, fail
         return subprocess.CompletedProcess(command, failing[0], "", "") if failing else done
 
     args = SimpleNamespace(cases=",".join(c["name"] for c in (case, *then)), areas=None, systems=None, runs=runs, licensed=False,
-                           counts_only=False)
+                           counts_only=counts_only)
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as patched:
         root = Path(tmp).resolve()
         for target, name, value in (
                 (fast, "load_cases", lambda: [case, *then]), (fast, "ensure_data", lambda spec: {}),
                 (fast.manifest, "git", lambda root: {}),
-                (fast, "pin_images", lambda tags: None), (fast, "pinned", lambda tag: tag),
+                (fast, "pin_images", lambda tags, programs=(): asked.extend(programs)), (fast, "pinned", lambda tag: tag),
                 (fast, "quiet_slot", lambda what: contextlib.nullcontext({})), (fast, "SCRATCH", root / "scratch"),
                 (fast, "run_case", run_case), (fast, "docker", docker or (lambda argv, **kwargs: done)),
                 (fast.hosts, "launch", launch), (compete, "results_home", lambda: root)):
@@ -63,7 +65,8 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, fail
         (root / "scratch").mkdir()
         code = compete.compete(args)
         report = json.loads(next(root.glob("*/compete.json")).read_text(encoding="utf-8"))
-    return {**report["cases"][case["name"]], "exit": code, "nrese": report.get("nrese"), "cores": report.get("cores")}, suites
+    return {**report["cases"][case["name"]], "exit": code, "nrese": report.get("nrese"), "cores": report.get("cores"),
+            "programs": set(asked)}, suites
 
 
 class TheSameWork(unittest.TestCase):
@@ -553,6 +556,31 @@ class ReasonsWhenAsked(unittest.TestCase):
                 self.assertEqual((found["nrese_query_ms"], found["their_query_ms"]), (10.0, 40.0) if judged else (None, None))
                 for record in (entry, found):
                     self.assertEqual("reasons when it is first asked" in record.get("why", ""), not judged)
+
+
+class AskedPrograms(unittest.TestCase):
+    """The image is asked about the programs that the comparison starts, no others: a build made on a newer host is
+    refused for a program that would not start, never for one that isn't used."""
+    LAB, SERVER, PRINTER = "release/examples/perf_lab", "release/nrese-server", "release/examples/ql_print_check"
+    STORE = {"name": "lookups", "semantics": "none", "data": "social people=10", "queries": "@none", "cap_gb": 4,
+             "metric": "sum_p50_ms", "check": {}}
+
+    def programs(self, systems: list[str], counts_only: bool = False) -> set[str]:
+        return competed({**self.STORE, "systems": systems}, 1, counts_only=counts_only)[0]["programs"]
+
+    def test_beside_a_store_the_server_too(self):
+        self.assertEqual(self.programs(["jena:plain"]), {self.LAB, self.SERVER})
+
+    def test_for_rewritten_queries_their_printer_too(self):
+        self.assertEqual(self.programs(["jena:rewritten"]), {self.LAB, self.SERVER, self.PRINTER})
+
+    def test_for_the_counts_alone_no_server(self):
+        self.assertEqual(self.programs(["jena:plain", "jena:rewritten"], counts_only=True), {self.LAB, self.PRINTER})
+
+    def test_beside_a_reasoner_the_case_s_own_tool(self):
+        sides = Sides([("ok", 2.0, "consistent")], hermit=[("consistent", 30)])
+        found, _ = competed({**DL, "systems": ["hermit:dl"]}, 1, sides.run_case, sides.docker)
+        self.assertEqual(found["programs"], {self.LAB, "release/examples/tableau_consistency"})
 
 
 class StoppedRuns(unittest.TestCase):

@@ -3,6 +3,7 @@
 //!
 //! - [`upper`]: U1 from `nrese-owl`'s DL-clauses, PAGOdA's datalog strengthening (Zhou et
 //!   al., JAIR 2015, §5.1).
+//! - `tables`: many definitions over one role, compiled once.
 //! - [`program`]: what U1 is: rules over triple patterns with provenance.
 //! - [`gap`]: the gap between the lower bound L (the OWL 2 RL closure) and U1, per
 //!   atomic query: what is left for the DL engine.
@@ -27,6 +28,7 @@ mod clauses;
 pub mod gap;
 pub mod program;
 mod project;
+mod tables;
 pub mod upper;
 
 pub use gap::{Answer, AtomicQuery, Bounds};

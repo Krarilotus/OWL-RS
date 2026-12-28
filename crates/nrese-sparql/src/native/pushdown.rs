@@ -456,8 +456,8 @@ fn covers(pattern: &GraphPattern, variables: &[Variable]) -> bool {
     variables.iter().all(|v| bound.contains(v))
 }
 
-/// The most variables that are looked through one by one: hashing so few costs more.
-const LOOKED_THROUGH: usize = 32;
+/// The most names that are looked through one by one: hashing so few costs more.
+pub(super) const LOOKED_THROUGH: usize = 32;
 
 /// Those of `names` that `others` has too, in their order.
 pub(super) fn among(mut names: Vec<Variable>, others: &[Variable]) -> Vec<Variable> {

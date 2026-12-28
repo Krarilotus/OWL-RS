@@ -175,8 +175,8 @@ pub struct UpdateContext<'a> {
     pub(crate) union_default_graph: bool,
     /// [`crate::StoreConfig::geosparql_stated_only`].
     pub(crate) geosparql_stated_only: bool,
-    /// [`crate::StoreConfig::pattern_text_bytes`].
-    pub(crate) pattern_text: usize,
+    /// [`crate::StoreConfig::pattern_limits`].
+    pub(crate) pattern_limits: nrese_sparql::value::PatternLimits,
     /// [`crate::StoreService::search_scope`], as the write started.
     pub(crate) search_scope: nrese_sparql::SearchScope,
     pub(crate) services: Option<nrese_sparql::Services>,
@@ -205,7 +205,7 @@ impl UpdateContext<'_> {
         nrese_sparql::Resources {
             cancellation: Some(self.cancellation.clone()),
             memory: self.memory.clone(),
-            pattern_text: Some(self.pattern_text),
+            pattern_limits: self.pattern_limits,
             workers: Default::default(),
         }
     }

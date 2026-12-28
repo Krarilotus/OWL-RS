@@ -11,12 +11,15 @@ license.workspace = true
 foldhash = { workspace = true }
 # The task's stop, polled by work units.
 nrese-exec = { path = "../nrese-exec" }
+# The datatype map: its datatypes, facets and their IRIs.
+nrese-xsd = { path = "../rdf/nrese-xsd" }
 
 [features]
 # Test-only work counters for other crates' tests (debug builds only).
 witness = []
 
 [dev-dependencies]
+nrese-seed = { path = "../nrese-seed" }
 nrese-rdf = { path = "../rdf/nrese-rdf" }
 nrese-rdf-io = { path = "../rdf/nrese-rdf-io" }
 

@@ -915,14 +915,10 @@ fn cases(witnesses: Option<&[usize]>) -> usize {
 /// Replay the pinned QL cases when the tier is unset or `landing`, with no QL or fuzz seed or count.
 fn pinned() -> bool {
     !crate::support::nightly()
-        && [
-            "NRESE_QL_CASES",
-            "NRESE_QL_SEED",
-            "NRESE_FUZZ_CASES",
-            "NRESE_FUZZ_SEED",
-        ]
-        .iter()
-        .all(|knob| std::env::var_os(knob).is_none())
+        && !nrese_seed::is_given()
+        && ["NRESE_QL_CASES", "NRESE_QL_SEED", "NRESE_FUZZ_CASES"]
+            .iter()
+            .all(|knob| std::env::var_os(knob).is_none())
 }
 
 // Case 1 catches a fault that drops certain answers. Case 22 catches one that drops EXISTS answers.
