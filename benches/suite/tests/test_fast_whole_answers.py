@@ -203,7 +203,8 @@ class RowsInAnyOrder(unittest.TestCase):
 
 class SeriesAfterCommits(unittest.TestCase):
     """Spec: a case that measures its queries again after commits (`--then-commits`) plans a series for
-    every query in every state, as the perf lab names them: one that goes missing is missed."""
+    every query in every state, as the perf lab names them: one that goes missing is missed. With `--after-only` the
+    perf lab leaves out the first measurement, so the plan does too: one it never prints would fail every gate."""
 
     def test_every_query_has_a_series_in_every_state(self):
         case = {**CASE, "queries": "q-star", "args": ["--then-commits", "/src/a/one.ru", "--runs", "3",
@@ -211,6 +212,9 @@ class SeriesAfterCommits(unittest.TestCase):
         self.assertEqual(fast.case_manifest([case])["series"]["whole"],
                          ["star-city", "star-count", "star-city@one", "star-count@one",
                           "star-city@edited", "star-count@edited"])
+        case["args"].append("--after-only")
+        self.assertEqual(fast.case_manifest([case])["series"]["whole"],
+                         ["star-city@one", "star-count@one", "star-city@edited", "star-count@edited"])
 
 
 class TouchedPredicates(unittest.TestCase):

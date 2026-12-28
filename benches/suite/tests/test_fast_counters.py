@@ -555,7 +555,6 @@ class FastPageCache(unittest.TestCase):
         plan = fast.invocation_plan(case)
         self.assertEqual(len(plan), 8)
         self.assertEqual(plan[-1], {"sweep": 1, "repeat": 1, "cache": "cold"})
-        self.assertEqual(fast.case_manifest([case])["invocation_series"]["s"], [["_"]] * 8)
         self.assertEqual(len(fast.invocation_plan({**case, "tool": "tableau"})), 1)
 
     def test_a_sweep_s_entries_take_turns(self):

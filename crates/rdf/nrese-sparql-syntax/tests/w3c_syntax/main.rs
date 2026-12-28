@@ -249,7 +249,7 @@ fn a_literal_spelled_like_a_path_node_stays_itself() {
 fn w3c_sparql_syntax() {
     let Some(root) = sparql_root() else {
         assert!(
-            std::env::var_os("NRESE_W3C_REQUIRED").is_none(),
+            std::env::var_os("NRESE_W3C_REQUIRED").is_none_or(|v| v.is_empty()),
             "the W3C suites are required: run scripts/fetch-w3c-tests.sh"
         );
         eprintln!("skipped: no W3C suites (scripts/fetch-w3c-tests.sh)");

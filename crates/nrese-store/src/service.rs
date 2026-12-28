@@ -46,7 +46,7 @@ pub use system_store::SystemStore;
 /// nothing else hands a query an envelope. The first, on the preparing runtime, shares its
 /// parse's.
 pub struct QueryRun {
-    store: StoreService,
+    store: std::sync::Arc<StoreService>,
     prepared: PreparedQuery,
     memory: nrese_exec::Envelope,
 }
@@ -3073,9 +3073,9 @@ impl StoreService {
     /// Opens one run of `prepared` on this store, with an envelope of its own: its memory
     /// limit within this catalog's budget, which the run draws on and so does what its
     /// transport holds of its output ([`QueryRun::memory`]).
-    pub fn open_run(&self, prepared: &PreparedQuery) -> QueryRun {
+    pub fn open_run(self: &std::sync::Arc<Self>, prepared: &PreparedQuery) -> QueryRun {
         QueryRun {
-            store: self.clone(),
+            store: std::sync::Arc::clone(self),
             prepared: prepared.clone(),
             memory: self.settings.query_envelope(prepared),
         }

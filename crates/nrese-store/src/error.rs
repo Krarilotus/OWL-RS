@@ -84,18 +84,15 @@ pub enum StoreError {
         cause: Box<StoreError>,
     },
     /// A long operation stopped because the process reached its memory limit
-    /// ([`crate::StoreConfig::process_memory_bytes`]); nothing of it was applied.
-    #[error(
-        "stopped at the process's memory limit ({} MiB); nothing was applied",
-        .limit / (1 << 20)
-    )]
+    /// ([`crate::StoreConfig::process_memory_bytes`]); nothing of it was applied. What went
+    /// before it may be ([`Self::Installed`]), so its text names the cause alone.
+    #[error("stopped at the process's memory limit ({} MiB)", .limit / (1 << 20))]
     ProcessMemoryLimit { limit: u64 },
     /// A long operation stopped because the process's memory couldn't be read, so its
     /// memory limit couldn't be enforced (`nrese_exec::memory::Unread`); nothing of it was
-    /// applied.
+    /// applied. Its text as [`Self::ProcessMemoryLimit`]'s.
     #[error(
-        "stopped: the process's memory couldn't be read to hold it to its limit ({} MiB); \
-         nothing was applied",
+        "stopped: the process's memory couldn't be read to hold it to its limit ({} MiB)",
         .limit / (1 << 20)
     )]
     MemoryUnreadable { limit: u64 },
@@ -351,8 +348,8 @@ impl StoreError {
     }
 
     /// The evaluation error, of a query or of an update's pattern: both are classified
-    /// alike (the review of 3 October 2026, A6).
-    fn evaluation(&self) -> Option<&QueryEvaluationError> {
+    /// alike.
+    pub fn evaluation(&self) -> Option<&QueryEvaluationError> {
         match self {
             Self::SparqlEvaluation(error)
             | Self::SparqlUpdate(nrese_sparql::UpdateError::Evaluation(error)) => Some(error),
@@ -444,6 +441,8 @@ impl StoreError {
                     | QueryEvaluationError::MemoryLimit(_)
                     | QueryEvaluationError::Unexpected(_)
                     | QueryEvaluationError::ScopedInferenceUnavailable(_)
+                    | QueryEvaluationError::Service(_)
+                    | QueryEvaluationError::ServiceTimedOut(_)
                     | QueryEvaluationError::Cancelled
             );
         }
@@ -573,6 +572,22 @@ mod tests {
     use nrese_sparql::UpdateError;
 
     use super::*;
+
+    /// Spec: the error of a write that is in never says that nothing was applied, whichever
+    /// memory stop a later step met.
+    #[test]
+    fn an_installed_writes_error_does_not_say_that_nothing_was_applied() {
+        for stop in [
+            StoreError::ProcessMemoryLimit { limit: 1 << 30 },
+            StoreError::MemoryUnreadable { limit: 1 << 30 },
+        ] {
+            let cause = stop.to_string();
+            let told = StoreError::installed(3, stop).to_string();
+            assert!(told.contains("published at revision 3"), "{told}");
+            assert!(told.contains(&cause), "{told}");
+            assert!(!told.contains("nothing was applied"), "{told}");
+        }
+    }
 
     // Spec R2: a parser's I/O failure is a server error, including for a staged upload.
     #[test]

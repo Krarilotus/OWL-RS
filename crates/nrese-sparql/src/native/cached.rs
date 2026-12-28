@@ -36,7 +36,7 @@ struct Held {
     /// Each one's position in the query's computed terms, in the part's order.
     order: Vec<usize>,
     /// Each held id's id in the part.
-    local: HashMap<u64, u64>,
+    local: nrese_exec::IdMap<u64>,
 }
 
 /// The cache and what every key of a context starts with.
@@ -1167,8 +1167,9 @@ mod tests {
             result_cache: Some(std::sync::Arc::clone(&cache)),
             ..QueryOptions::default()
         };
+        // The 2,000 rows' two columns fit, 32,000 bytes, and the BIND's 16,000 more don't.
         let mut little = options.clone();
-        little.resources.memory = nrese_exec::Envelope::new(Some(80 << 10), None);
+        little.resources.memory = nrese_exec::Envelope::new(Some(40 << 10), None);
         let mut cancelled = options.clone();
         let token = crate::CancellationToken::new();
         token.cancel();

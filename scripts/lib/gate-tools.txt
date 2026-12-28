@@ -1,6 +1,6 @@
-# The gate's tools, at these versions wherever it runs: scripts/check.sh fails a run whose tools
-# differ (scripts/lib/gate-key.sh gate_tools_check), scripts/lib/gate-job.sh installs them on a
-# fleet host, and a pass's identity includes this file and benches/suite/requirements.txt.
+# The gate's tools. Its jobs install them at these versions (scripts/lib/gate-job.sh, windows-job.sh);
+# scripts/check.sh refuses another cargo-nextest there (nextest) and another cargo-deny anywhere
+# (deny_version). A pass's identity includes this file and benches/suite/requirements.txt.
 #
 #   name version
 cargo-nextest 0.9.146

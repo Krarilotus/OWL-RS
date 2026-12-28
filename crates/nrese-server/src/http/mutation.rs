@@ -115,13 +115,10 @@ fn map_error(
                 ApiError::conflict(source.to_string())
             } else if source.is_term_too_deep() {
                 ApiError::bad_request(format!("{source} (rdf.max_triple_term_depth)"))
-            } else if let Some(stop @ StoreError::ProcessMemoryLimit { .. }) =
-                source.process_memory_stop()
-            {
-                // The process's limit, which every write's memory stop is (also one its
-                // pattern met): the server is busy, and the same write may succeed later. An
-                // unreadable memory stays its fault, told as the write's failure below.
-                crate::http::sparql::at_the_limit(stop)
+            } else if let Some(stopped) = crate::http::memory_stopped(&source) {
+                stopped
+            } else if let Some(failed) = crate::http::sparql::endpoint_failed(&source) {
+                failed
             } else if !source.is_request_error() {
                 ApiError::internal(format!("{} failed: {source}", kind_name(kind)))
             } else if matches!(source, StoreError::SparqlSyntax(_)) {
@@ -288,6 +285,23 @@ mod tests {
             "a stop at the limit says when to try again"
         );
         assert_eq!(unread.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        for stop in [
+            StoreError::ProcessMemoryLimit { limit: 1 << 30 },
+            StoreError::MemoryUnreadable { limit: 1 << 30 },
+        ] {
+            let told = crate::http::memory_stopped(&stop)
+                .expect("a stop")
+                .to_string();
+            assert!(told.contains("nothing was applied"), "{told}");
+            let installed = StoreError::Installed {
+                revision: 3,
+                cause: Box::new(stop),
+            };
+            assert!(
+                crate::http::memory_stopped(&installed).is_none(),
+                "{installed}"
+            );
+        }
         let message = StoreError::MemoryUnreadable { limit: 1 << 30 }.to_string();
         assert!(message.contains("couldn't be read"), "{message}");
         assert!(

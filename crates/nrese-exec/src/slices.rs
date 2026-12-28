@@ -23,8 +23,8 @@
 //!
 //! The one lock here is the claim's: held to take the next item, never across the function.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
 
 /// `f(i, &items[i])` for every item, in item order: run by the caller and by up to `lanes`
 /// threads of no pool (the module docs: `f` calls into no Rayon). A panic in `f` is raised
@@ -51,7 +51,7 @@ pub fn map_mut<T: Send, R: Send>(
     let claims = Mutex::new(items.iter_mut().enumerate());
     run(len, lanes, || {
         // The claim's lock is let go before `f` runs.
-        let claimed = claims.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let claimed = crate::lock(&claims).next();
         claimed.map(|(i, item)| (i, f(i, item)))
     })
 }

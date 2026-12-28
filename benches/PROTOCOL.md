@@ -503,10 +503,10 @@ arises, the same for every side:
   entry has nothing to reverse, and naming one is refused.
 
 **The paired comparison.** What a correctness fix costs an input that was right before it, bounded
-([suitekit/paired.py](suite/suitekit/paired.py); `release_gate.py paired`, `paired-again`, `bounded`). *Its verdicts are
-provisional until the paired mode's validation runs have passed; a page that quotes one says so.* Run B passed on 26
-December 2026: a known loss of 42 % was signalled in every link order (+39.8 to +41.7 %), a case known to be 3 % faster
-was bounded (-4.3 to -2.4 %). Two are open: A, rows within a few steps of the clock, and C, a tree against itself.
+([suitekit/paired.py](suite/suitekit/paired.py); `release_gate.py paired`, `paired-again`, `bounded`). Three runs of
+26 and 27 December 2026 tried it on one host: a known loss of 42 % was signalled; a case known to be 3 % faster, and a
+tree against itself, were not. All three were first looks and diagnostics: no run has read *cleared* yet, and the second
+look has been tried on simulated passes only. Rows of some 4 µs are too short to be cleared (*The clock*, below).
 The release gate asks whether any workload lost; this asks how much one fix can have cost, on the cases it reaches:
 
 - *A control decides, the failing input doesn't.* The input the fix is for is answered wrongly by the reference, so its
@@ -533,9 +533,12 @@ The release gate asks whether any workload lost; this asks how much one fix can 
   the digest its attempt recorded before anything was timed; and that the report and the settings read before the first
   block, kept as they were when it began, are of the job's latest attempt, the report of these very passes. It reads the
   cases as the harness holds them.
+- *One host.* A look builds and reads the settings on the host that times it, beside other work, and has that host
+  alone from its first block.
 - *The clock.* Each raw reading is checked by its printed unit, which the tool declares (`time_digits`; a tool that says
   nothing prints as v1.5.0 does); the clock's own grid is measured in every block. What the two may add to a bound is at
-  most a tenth of the precision, else the row stays undecided.
+  most a tenth of the precision, else the row stays undecided. At 3 % that takes a reading of some 7 µs where the clock
+  moves in steps of 10 ns, as the timing host's does: a shorter one can be signalled slower there, never cleared.
 - *The settings.* Both trees print the settings they run with; a pair that differs is refused before its first block,
   each setting and both values named, unless `--changes` names it as the change under test. An older tree prints its own
   through its measurement commit: its product tree plus what the perf lab and the two DL tools print. Git's list of that

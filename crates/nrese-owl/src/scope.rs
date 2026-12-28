@@ -23,13 +23,13 @@
 //! reduction loses no case. Anonymous individuals, annotations, imports and declarations
 //! beyond the universe's are outside the scope.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::fuzz::Name;
+use crate::fuzz::{Name, integers};
 use crate::mapping::{BuiltinProperties, Ontology};
 use crate::model::{
-    Axiom, Characteristic, ClassExpr, DataRange, DataTerms, EntityKind, ExprId, Literal, ObjProp,
-    RangeId, Term,
+    Axiom, Characteristic, ClassExpr, DataRange, DataTerms, EntityKind, ExprId, ObjProp, RangeId,
+    Term, canonical,
 };
 use crate::vocab::{OWL, XSD};
 
@@ -570,8 +570,6 @@ impl Tables {
         self.axiom_ids.get(a).copied()
     }
 
-    // Features ---------------------------------------------------------------------------
-
     fn role_features(r: Role) -> u128 {
         match r {
             Role::Prop(_, true) => Feature::Inverse.bit(),
@@ -702,8 +700,6 @@ impl Tables {
         }
     }
 }
-
-// Symmetries -----------------------------------------------------------------------------
 
 /// A renaming of the universe: swap A and B, swap r and s (after inverting each where
 /// `flip` says), swap a and b.
@@ -860,8 +856,6 @@ impl Symmetry {
             .expect("the axioms are closed under the symmetries")
     }
 }
-
-// The global restrictions ----------------------------------------------------------------
 
 /// Whether the axioms (indexes of `t.axioms`) are within OWL 2 DL's global restrictions
 /// (*OWL 2 Structural Specification* §11.2): simple roles where required, a regular
@@ -1170,8 +1164,6 @@ fn least_order_ok(less: &mut [u8; 8], reach: &[u8; 8]) -> bool {
     })
 }
 
-// Cases ----------------------------------------------------------------------------------
-
 /// How far the enumeration goes: `max_total[k - 1]` is the largest total size of the
 /// axioms of a `k`-axiom ontology (below `k`: no ontologies of `k` axioms).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1338,8 +1330,6 @@ impl Iterator for Combinations<'_> {
     }
 }
 
-// Covering arrays -----------------------------------------------------------------------
-
 /// What a covering array covers: every `strength`-subset of the features that some
 /// ontology of `min..=max` axioms within OWL 2 DL has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1379,6 +1369,25 @@ pub struct Coverage {
     pub uncovered: Vec<Vec<Feature>>,
 }
 
+/// `axioms` as the next case: the tuples of its features `f` are covered.
+fn take(
+    axioms: Vec<u32>,
+    f: u128,
+    strength: usize,
+    uncovered: &mut HashSet<Vec<u8>>,
+    cases: &mut Vec<Case>,
+) {
+    let mut covered = Vec::new();
+    subsets(f, strength, &mut covered);
+    for x in covered {
+        uncovered.remove(&x);
+    }
+    cases.push(Case {
+        index: cases.len() as u64,
+        axioms,
+    });
+}
+
 /// The `k`-subsets of `items`' set bits, each as a sorted list.
 fn subsets(bits: u128, k: usize, out: &mut Vec<Vec<u8>>) {
     let items: Vec<u8> = (0..128u8).filter(|&i| bits & (1 << i) != 0).collect();
@@ -1404,7 +1413,6 @@ fn subsets(bits: u128, k: usize, out: &mut Vec<Vec<u8>>) {
 /// run of batches covers none. Deterministic by `c.seed`. The cases are within OWL 2 DL and
 /// numbered from 0.
 pub fn covering(t: &Tables, c: Covering) -> Coverage {
-    use std::collections::HashSet;
     let mut rng = crate::fuzz::Rng::new(c.seed);
     let features: Vec<u128> = (0..t.axioms.len() as u32)
         .map(|a| t.axiom_features(a))
@@ -1468,15 +1476,7 @@ pub fn covering(t: &Tables, c: Covering) -> Coverage {
             Some((gain, axioms)) if gain > 0 => {
                 idle = 0;
                 let f = axioms.iter().fold(0u128, |m, &a| m | features[a as usize]);
-                let mut covered = Vec::new();
-                subsets(f, c.strength, &mut covered);
-                for x in covered {
-                    uncovered.remove(&x);
-                }
-                cases.push(Case {
-                    index: cases.len() as u64,
-                    axioms,
-                });
+                take(axioms, f, c.strength, &mut uncovered, &mut cases);
             }
             _ => {
                 idle += 1;
@@ -1515,15 +1515,7 @@ pub fn covering(t: &Tables, c: Covering) -> Coverage {
             if target.iter().any(|&i| f & (1 << i) == 0) || !within_dl(t, &axioms) {
                 continue;
             }
-            let mut covered = Vec::new();
-            subsets(f, c.strength, &mut covered);
-            for x in covered {
-                uncovered.remove(&x);
-            }
-            cases.push(Case {
-                index: cases.len() as u64,
-                axioms,
-            });
+            take(axioms, f, c.strength, &mut uncovered, &mut cases);
             break;
         }
     }
@@ -1538,8 +1530,6 @@ pub fn covering(t: &Tables, c: Covering) -> Coverage {
         cases,
     }
 }
-
-// Building the ontologies ----------------------------------------------------------------
 
 /// The universe's terms, interned by the caller.
 #[derive(Debug, Clone)]
@@ -1621,17 +1611,7 @@ impl Universe {
     }
 
     fn data_terms(&self) -> DataTerms {
-        let mut data = DataTerms::default();
-        for (i, &t) in self.literals.iter().enumerate() {
-            data.literals.insert(
-                t,
-                Literal {
-                    lexical: i.to_string(),
-                    datatype: Some(format!("{XSD}integer")),
-                    language: None,
-                },
-            );
-        }
+        let mut data = integers(&self.literals);
         for (t, name) in [
             (self.integer, "integer"),
             (self.string, "string"),
@@ -1782,11 +1762,11 @@ impl Builder<'_> {
             }
             D::Not(x) => DataRange::Not(self.range(x)),
             D::And(x, y) => {
-                let v = sorted(vec![self.range(x), self.range(y)]);
+                let v = canonical(vec![self.range(x), self.range(y)]);
                 DataRange::And(v)
             }
             D::Or(x, y) => {
-                let v = sorted(vec![self.range(x), self.range(y)]);
+                let v = canonical(vec![self.range(x), self.range(y)]);
                 DataRange::Or(v)
             }
         };
@@ -1805,11 +1785,11 @@ impl Builder<'_> {
             C::DataHasValue(p, v) => ClassExpr::DataHasValue(u.dprop(p), u.literals[v as usize]),
             C::Not(x) => ClassExpr::Not(self.class(x)),
             C::And(x, y) => {
-                let v = sorted(vec![self.class(x), self.class(y)]);
+                let v = canonical(vec![self.class(x), self.class(y)]);
                 ClassExpr::And(v)
             }
             C::Or(x, y) => {
-                let v = sorted(vec![self.class(x), self.class(y)]);
+                let v = canonical(vec![self.class(x), self.class(y)]);
                 ClassExpr::Or(v)
             }
             C::Some(r, x) => ClassExpr::Some(u.role(r), self.class(x)),
@@ -1832,23 +1812,23 @@ impl Builder<'_> {
         match a {
             Ax::SubClassOf(x, y) => Axiom::SubClassOf(self.class(*x), self.class(*y)),
             Ax::EquivalentClasses(x, y) => {
-                Axiom::EquivalentClasses(sorted(vec![self.class(*x), self.class(*y)]))
+                Axiom::EquivalentClasses(canonical(vec![self.class(*x), self.class(*y)]))
             }
             Ax::DisjointClasses(x, y) => {
-                Axiom::DisjointClasses(sorted(vec![self.class(*x), self.class(*y)]))
+                Axiom::DisjointClasses(canonical(vec![self.class(*x), self.class(*y)]))
             }
             Ax::DisjointUnion(k, x, y) => Axiom::DisjointUnion(
                 self.e(ClassExpr::Class(u.classes[*k as usize])),
-                sorted(vec![self.class(*x), self.class(*y)]),
+                canonical(vec![self.class(*x), self.class(*y)]),
             ),
             Ax::SubObjectPropertyOf(chain, sup) => {
                 Axiom::SubObjectPropertyOf(chain.iter().map(|&r| u.role(r)).collect(), u.role(*sup))
             }
             Ax::EquivalentObjectProperties(x, y) => {
-                Axiom::EquivalentObjectProperties(sorted(vec![u.role(*x), u.role(*y)]))
+                Axiom::EquivalentObjectProperties(canonical(vec![u.role(*x), u.role(*y)]))
             }
             Ax::DisjointObjectProperties(x, y) => {
-                Axiom::DisjointObjectProperties(sorted(vec![u.role(*x), u.role(*y)]))
+                Axiom::DisjointObjectProperties(canonical(vec![u.role(*x), u.role(*y)]))
             }
             Ax::InverseObjectProperties(x, y) => {
                 Axiom::InverseObjectProperties(u.role(*x), u.role(*y))
@@ -1860,10 +1840,10 @@ impl Builder<'_> {
             Ax::Characteristic(kind, r) => Axiom::ObjectCharacteristic(*kind, u.role(*r)),
             Ax::SubDataPropertyOf(x, y) => Axiom::SubDataPropertyOf(u.dprop(*x), u.dprop(*y)),
             Ax::EquivalentDataProperties(x, y) => {
-                Axiom::EquivalentDataProperties(sorted(vec![u.dprop(*x), u.dprop(*y)]))
+                Axiom::EquivalentDataProperties(canonical(vec![u.dprop(*x), u.dprop(*y)]))
             }
             Ax::DisjointDataProperties(x, y) => {
-                Axiom::DisjointDataProperties(sorted(vec![u.dprop(*x), u.dprop(*y)]))
+                Axiom::DisjointDataProperties(canonical(vec![u.dprop(*x), u.dprop(*y)]))
             }
             Ax::DataPropertyDomain(p, x) => Axiom::DataPropertyDomain(u.dprop(*p), self.class(*x)),
             Ax::DataPropertyRange(p, d) => Axiom::DataPropertyRange(u.dprop(*p), self.range(*d)),
@@ -1887,16 +1867,12 @@ impl Builder<'_> {
             Ax::NegativeDataPropertyAssertion(p, i, v) => {
                 Axiom::NegativeDataPropertyAssertion(u.dprop(*p), ind(*i), u.literals[*v as usize])
             }
-            Ax::SameIndividual => Axiom::SameIndividual(sorted(u.individuals.to_vec())),
-            Ax::DifferentIndividuals => Axiom::DifferentIndividuals(sorted(u.individuals.to_vec())),
+            Ax::SameIndividual => Axiom::SameIndividual(canonical(u.individuals.to_vec())),
+            Ax::DifferentIndividuals => {
+                Axiom::DifferentIndividuals(canonical(u.individuals.to_vec()))
+            }
         }
     }
-}
-
-fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
-    v.sort();
-    v.dedup();
-    v
 }
 
 #[cfg(test)]
