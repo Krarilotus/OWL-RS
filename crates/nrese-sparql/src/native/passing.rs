@@ -47,12 +47,19 @@ fn without_services(pattern: &GraphPattern) -> Option<GraphPattern> {
         GraphPattern::LeftJoin { left, .. } | GraphPattern::Minus { left, .. } => {
             without_services(left)
         }
-        GraphPattern::Filter { inner, .. } | GraphPattern::Extend { inner, .. } => {
-            without_services(inner)
-        }
+        GraphPattern::Filter { inner, .. }
+        | GraphPattern::Extend { inner, .. }
+        | GraphPattern::Distinct { inner } => without_services(inner),
         GraphPattern::Graph { name, inner } => Some(GraphPattern::Graph {
             name: name.clone(),
             inner: Box::new(without_services(inner)?),
+        }),
+        GraphPattern::Union { inputs } => Some(GraphPattern::Union {
+            inputs: (inputs.iter().map(without_services)).collect::<Option<_>>()?,
+        }),
+        GraphPattern::Project { inner, variables } => Some(GraphPattern::Project {
+            inner: Box::new(without_services(inner)?),
+            variables: variables.clone(),
         }),
         _ => None,
     }

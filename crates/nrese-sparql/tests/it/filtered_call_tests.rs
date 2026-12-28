@@ -840,16 +840,19 @@ fn an_update_writes_for_the_rows_that_pass_a_filter_around_the_group() {
 /// OPTIONAL that is a search.
 #[test]
 fn an_endpoint_is_not_asked_past_another_part_before_an_optional_search() {
+    let group = "?a :emb ?v ; :ep ?ep . SERVICE ?ep { ?a :q ?c }";
     for more in SIZES {
         let world = World::new(DOWN, None, more);
-        for between in [
-            "OPTIONAL { ?a :is ?k }",
-            "BIND(1 AS ?one)",
-            "MINUS { ?a :no ?k }",
+        for left in [
+            format!("{group} OPTIONAL {{ ?a :is ?k }}"),
+            format!("{group} BIND(1 AS ?one)"),
+            format!("{group} MINUS {{ ?a :no ?k }}"),
+            format!("{{ SELECT ?a ?v ?c {{ {group} }} }}"),
+            format!("{{ SELECT DISTINCT ?a ?v ?c {{ {group} }} }}"),
+            format!("{{ {group} }} UNION {{ ?a :emb ?v ; :no ?c }}"),
         ] {
             let query = format!(
-                "SELECT ?a ?c {{ {{ SELECT * {{ ?a :emb ?v ; :ep ?ep . SERVICE ?ep {{ ?a :q ?c }} {between}
-                 OPTIONAL {{ {SEARCH} }} }} }} FILTER(?a = :none) }}"
+                "SELECT ?a ?c {{ {{ SELECT * {{ {left} OPTIONAL {{ {SEARCH} }} }} }} FILTER(?a = :none) }}"
             );
             assert_eq!(
                 world.answer(&query, None),
