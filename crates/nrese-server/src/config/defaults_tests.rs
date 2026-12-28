@@ -376,7 +376,7 @@ fn default_cell<'a>(reference: &'a str, key: &str) -> Option<&'a str> {
 /// schema writes it (`4GiB`, `false`, `1024`); a setting without a default starts with
 /// none or required. Every setting is checked; the failures are reported together.
 #[test]
-fn the_reference_and_the_schema_state_the_same_defaults() {
+fn checkout_the_reference_and_the_schema_state_the_same_defaults() {
     let schema = settings::schema();
     let absences = absences();
     let reference = include_str!("../../../../docs/ops/config-reference.md");

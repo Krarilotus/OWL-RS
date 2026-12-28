@@ -321,15 +321,6 @@ fn remove_matching_retracts_asserted_statements_only() {
 
 // --- Differential test against a two-set model ------------------------------------------
 
-/// `seed` varied by `NRESE_FUZZ_SEED` (a number) for bug hunts over many seeds; without
-/// it, the same cases on every run.
-fn fuzz(seed: u64) -> u64 {
-    let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-}
 /// SplitMix64: tiny, deterministic, good enough for test-case generation.
 struct Rng(u64);
 
@@ -466,7 +457,7 @@ fn assert_view(
                 .collect();
             assert_eq!(got, want, "{context}: {read_model:?} {pattern:?}");
         }
-        let mut rng = Rng(fuzz(expected.len() as u64));
+        let mut rng = Rng(nrese_seed::varied(expected.len() as u64));
         for _ in 0..8 {
             let probe = random_quad(&mut rng);
             assert_eq!(
@@ -610,15 +601,15 @@ fn run_random_transactions(
 
 /// By default (tier unset or `landing`, with no seed or count), this test replays committed and aborted edits of both stacks. With `NRESE_CHECK_TIER=nightly`, `NRESE_FUZZ_SEED` or `NRESE_FUZZ_CASES`, it draws 25 seeds.
 #[test]
-fn both_stacks_match_the_model_with_compaction() {
+fn seeded_both_stacks_match_the_model_with_compaction() {
     let pinned = !crate::support::nightly()
         && std::env::var_os("NRESE_FUZZ_CASES").is_none()
-        && std::env::var_os("NRESE_FUZZ_SEED").is_none();
+        && !nrese_seed::is_given();
     let mut kinds = BTreeSet::new();
     let seeds = if pinned { 8 } else { 25 };
     for seed in (0..seeds).filter(|seed| !pinned || [0, 2, 4, 7].contains(seed)) {
         let engine = engine(); // inline compaction after every commit
-        let mut rng = Rng(fuzz(seed));
+        let mut rng = Rng(nrese_seed::varied(seed));
         let mut committed = Model::default();
         kinds.extend(run_random_transactions(
             &engine,
@@ -633,13 +624,13 @@ fn both_stacks_match_the_model_with_compaction() {
 }
 
 #[test]
-fn both_stacks_survive_checkpoints_and_reopening() {
+fn seeded_both_stacks_survive_checkpoints_and_reopening() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = EngineConfig {
         background_maintenance: false,
         ..EngineConfig::default()
     };
-    let mut rng = Rng(fuzz(99));
+    let mut rng = Rng(nrese_seed::varied(99));
     let mut committed = Model::default();
     for round in 0..6 {
         let engine = Engine::open(dir.path(), config.clone()).expect("open");
@@ -1189,7 +1180,7 @@ fn columns_as_scanned(
 /// - Expected: the scan's rows, or no answer where runs or stacks have to be merged. All of these
 ///   cases occur.
 #[test]
-fn a_column_read_of_random_stacks_has_the_rows_of_the_scan() {
+fn seeded_a_column_read_of_random_stacks_has_the_rows_of_the_scan() {
     let (mut wholes, mut parts, mut merged, mut emptied) = (0, 0, 0, 0);
     for seed in 0..8 {
         let engine = Engine::new(EngineConfig {
@@ -1202,7 +1193,7 @@ fn a_column_read_of_random_stacks_has_the_rows_of_the_scan() {
         })
         .expect("engine");
         intern_terms(&engine);
-        let (mut rng, mut model) = (Rng(fuzz(seed)), Model::default());
+        let (mut rng, mut model) = (Rng(nrese_seed::varied(seed)), Model::default());
         let mut matched = BTreeSet::new();
         for step in 0..10 {
             let mut tx = engine.transaction();

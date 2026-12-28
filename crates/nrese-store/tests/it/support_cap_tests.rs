@@ -162,7 +162,7 @@ fn mismatches(family: &Family, config: StoreConfig) -> Vec<String> {
 }
 
 #[test]
-fn exact_reads_equal_the_oracle() {
+fn checkout_exact_reads_equal_the_oracle() {
     for family in catalogued() {
         let wrong = mismatches(&family, capped(EXACT));
         assert!(wrong.is_empty(), "{:?}: {wrong:#?}", family.shape);
@@ -173,7 +173,7 @@ fn exact_reads_equal_the_oracle() {
 /// whose graphs hold only a set the cap left out (the 17 sets of `copies 17`, and more) is
 /// decided by the closure of its graphs.
 #[test]
-fn default_reads_equal_the_oracle() {
+fn checkout_default_reads_equal_the_oracle() {
     let wrong: Vec<String> = catalogued()
         .iter()
         .flat_map(|family| {

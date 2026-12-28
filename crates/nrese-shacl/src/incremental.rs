@@ -906,7 +906,13 @@ fn affected_through_path<'a, V: ReadView>(
         reached.union_sorted(seeds)?;
         reached.as_slice()
     };
-    let mut out = Reached::from_sorted(budget, seeds)?;
+    // Where the path may match with no step, a value node is its own focus node.
+    let own = if path::may_be_empty(path) {
+        input
+    } else {
+        seeds
+    };
+    let mut out = Reached::from_sorted(budget, own)?;
     let mut add = |nodes| {
         // A cancelled scan can return a partial set. Let the caller surface the stop.
         if before.cancelled() {

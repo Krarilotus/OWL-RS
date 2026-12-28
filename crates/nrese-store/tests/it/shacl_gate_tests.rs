@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+use nrese_sparql::value::PatternLimits;
 use nrese_store::{
     BulkLoadRequest, CancellationToken, DEFAULT_SHAPES_GRAPH, GateSeverity, GraphTarget,
     MutationCommand, MutationError, MutationPipeline, MutationReject, MutationTicket,
@@ -177,6 +178,26 @@ fn enforce_rejects_a_violation_a_write_brings_to_an_alias() {
         unexpected.is_empty(),
         "expected SHACL refusals: {unexpected:#?}"
     );
+}
+
+/// Spec (docs/design/shacl.md, commit gate; SHACL section 2.3.1.5): under `sh:zeroOrMorePath`
+/// a node is its own value node. A write two steps away that ends its conformance to the nested
+/// shape introduces a result at it, so the enforcing gate refuses the write.
+#[test]
+fn enforce_rejects_a_violation_at_the_node_a_path_of_length_zero_starts_from() {
+    let pipeline = pipeline(ShaclGate::Enforce(GateSeverity::Violation));
+    update(&pipeline, "INSERT DATA { ex:n ex:q ex:o . ex:o a ex:C }").expect("store data");
+    install_shape(
+        &pipeline,
+        "ex:S sh:targetNode ex:n ; sh:path [ sh:zeroOrMorePath ex:p ] ; sh:node ex:N .
+         ex:N sh:property [ sh:path ex:q ; sh:class ex:C ] .",
+    );
+    let result = update(&pipeline, "DELETE DATA { ex:o a ex:C }");
+    assert!(
+        refused_with(&result, "n", "NodeConstraintComponent"),
+        "{result:?}"
+    );
+    assert!(holds(&pipeline, "ex:o a ex:C"));
 }
 
 // The write adds or removes the last premise joining m1 and m2.
@@ -781,7 +802,10 @@ fn a_pattern_past_the_stores_limit_is_refused_in_updates_and_shapes() {
     );
     for (limit, accepted) in [(41, false), (42, true), (0, true)] {
         let pipeline = pipeline_with(StoreConfig {
-            pattern_text_bytes: limit,
+            pattern_limits: PatternLimits {
+                text: limit,
+                ..PatternLimits::DEFAULT
+            },
             ..StoreConfig::in_memory()
         });
         for write in [&filtered, &shaped] {
@@ -799,6 +823,32 @@ fn a_pattern_past_the_stores_limit_is_refused_in_updates_and_shapes() {
     }
 }
 
+/// Spec (`budgets.pattern_work`): a shape whose pattern has very many large classes is refused by the
+/// setting's name, and stored where the setting is no limit.
+#[test]
+fn a_shape_with_many_large_classes_follows_the_stores_limit() {
+    let classes = r"\\W|".repeat(1_600);
+    let shape = format!(
+        "INSERT DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{
+            ex:S sh:targetNode ex:a ; sh:pattern \"{classes}[ab]\" }} }}"
+    );
+    for (work, accepted) in [(0, true), (PatternLimits::DEFAULT.work, false)] {
+        let pipeline = pipeline_with(StoreConfig {
+            pattern_limits: PatternLimits {
+                work,
+                ..PatternLimits::DEFAULT
+            },
+            ..StoreConfig::in_memory()
+        });
+        let written = update(&pipeline, &shape);
+        assert_eq!(written.is_ok(), accepted, "{work}: {written:?}");
+        let stored = format!("GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ ex:S sh:targetNode ex:a }}");
+        assert_eq!(holds(&pipeline, &stored), accepted, "{work}");
+        let told = format!("{written:?}");
+        assert_eq!(told.contains("budgets.pattern_work"), !accepted, "{told}");
+    }
+}
+
 /// Spec (`budgets.pattern_text`): 0 is no limit, not the default. Under the flag `x` the spaces are no
 /// part of the pattern.
 #[test]
@@ -806,10 +856,13 @@ fn a_store_without_a_limit_takes_a_pattern_past_the_default() {
     let long = format!("a{}", " ".repeat(1 << 18));
     let write =
         format!("INSERT {{ ex:s ex:p 1 }} WHERE {{ FILTER REGEX(\"a\", \"{long}\", \"x\") }}");
-    let default = StoreConfig::in_memory().pattern_text_bytes;
+    let default = PatternLimits::DEFAULT.text;
     for (limit, accepted) in [(default, false), (0, true)] {
         let pipeline = pipeline_with(StoreConfig {
-            pattern_text_bytes: limit,
+            pattern_limits: PatternLimits {
+                text: limit,
+                ..PatternLimits::DEFAULT
+            },
             ..StoreConfig::in_memory()
         });
         let written = update(&pipeline, &write);

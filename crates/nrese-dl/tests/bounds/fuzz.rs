@@ -259,10 +259,10 @@ struct Tally {
 const DEFAULT_SEED: u64 = 0x2026_1003_0322;
 
 #[test]
-fn u1_is_a_model_when_clash_free_and_contains_l() {
+fn seeded_u1_is_a_model_when_clash_free_and_contains_l() {
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     let cases = env("NRESE_FUZZ_CASES").unwrap_or(300);
-    let seed = env("NRESE_FUZZ_SEED").unwrap_or(DEFAULT_SEED);
+    let seed = nrese_seed::seed().unwrap_or(DEFAULT_SEED);
     let mut tally = Tally::default();
     let mut failures = Vec::new();
     let covered = |t: &Tally| t.models * 3 >= t.cases;

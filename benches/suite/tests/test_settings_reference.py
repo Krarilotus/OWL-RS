@@ -53,6 +53,7 @@ ALLOWED_NAMED_ENV_READS = {
     ("crates/nrese-engine/src/term/vocabulary_study.rs", '"NRESE_STUDY_CHECKPOINT"'),
     ("crates/nrese-exec/src/measure.rs", "ALONE"),
     ("crates/nrese-exec/src/measure.rs", "ALONE_DEADLINE"),
+    ("crates/nrese-seed/src/lib.rs", "VARIABLE"),  # tests only
     ("crates/nrese-server/src/main.rs", '"NRESE_TEST_'),
     ("crates/nrese-store/src/ql_consistency/mod.rs", '"NRESE_TEST_'),
 }

@@ -26,7 +26,7 @@ Known bypasses:
 - `crates/nrese-dl/src/tableau/engine.rs:489`: Wrapping saturation counter checks time and memory every 4096 steps.
 - `crates/nrese-sparql/src/native/mod.rs:5501`: Probe loop polls cancellation every 4096 input rows, then accounts output growth.
 - `crates/nrese-sparql/src/native/spatial.rs:1693`: Local 1024-row `Context::check` cadence.
-- `crates/nrese-sparql/src/native/wcoj.rs:488`: Private 1024-candidate poll combines sibling cancellation and caller callback.
+- `crates/nrese-sparql/src/native/wcoj.rs:1277`: Private poll each 4096 units, one count for all levels of a join, combines sibling cancellation and caller callback.
 - `crates/nrese-store/src/dl/query/gap.rs:89`: Lower-row hash construction cancellation every 1024 rows.
 - `crates/nrese-store/src/dl/query/gap.rs:108`: Upper-row term collection repeats the same cadence.
 - `crates/nrese-store/src/dl/query/gap.rs:131`: Candidate selection repeats the same cadence.
@@ -191,7 +191,7 @@ carries and so with no answers, is a leaf taken under the writer slot.
 The `owl2-dl` bounds (U1) are `Bounds` in `crates/nrese-store/src/dl/bounds.rs:145`. Its `state` and `view` mutexes guard
 serial work only: taking what a read or a commit needs, a revision check, publishing, applying a computed change. The engine's writer slot and
 the mutation pipeline's ground cache (`crates/nrese-store/src/mutation/pipeline.rs:227`) come before the mutation-side `state`, which `install`
-takes after the commit returns (:363). A build cell's `building` mutex (`crates/nrese-exec/src/cell.rs:382`) comes before the `state`/`view`
+takes after the commit returns (:363). A build cell's `building` mutex (`crates/nrese-exec/src/cell.rs:269`) comes before the `state`/`view`
 check its `kept` closure makes. Inside a build cell, the end of a build nests the cell's `building` mutex → the build's `state` mutex → its
 terminal's lock; nothing takes an outer one of these while holding an inner one.
 No path that holds a bounds guard enters the Rayon pool or the dictionary, nor the engine but for the one check below: U1's change, its
