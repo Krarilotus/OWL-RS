@@ -321,20 +321,23 @@ pub(crate) fn counted_dir_sync_fails(dir: &Path) -> bool {
 
 thread_local! {
     /// The file at whose next durable step a test's step runs.
-    static AT_FILE_STEP: RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> =
-        const { RefCell::new(None) };
+    static AT_FILE_STEP: RefCell<Option<(PathBuf, FileStep)>> = const { RefCell::new(None) };
 }
 
+/// A test's step at a durable step on a file: its error fails that step.
+type FileStep = Box<dyn FnOnce() -> std::io::Result<()>>;
+
 /// Runs `step` once on this thread at the next durable step through [`crate::place`] on the
-/// file `file`: just before its sync, or just after a copy placed it under that name (compared
-/// by name in its directory's canonical path; it need not exist yet).
-pub fn at_file_step(file: &Path, step: impl FnOnce() + 'static) {
+/// file `file`: just after a copy wrote it, before it is synced, or just after a copy placed it
+/// under that name (compared by name in its directory's canonical path; it need not exist yet).
+/// An error of `step` is that step's.
+pub fn at_file_step(file: &Path, step: impl FnOnce() -> std::io::Result<()> + 'static) {
     AT_FILE_STEP.set(Some((file.to_path_buf(), Box::new(step))));
 }
 
 /// The step [`at_file_step`] set for a durable step on `file`, run.
 #[cfg(feature = "fault-points")]
-pub(crate) fn file_step(file: &Path) {
+pub(crate) fn file_step(file: &Path) -> std::io::Result<()> {
     let canonical = |path: &Path| {
         let dir = path.parent()?.canonicalize().ok()?;
         Some(dir.join(path.file_name()?))
@@ -343,8 +346,9 @@ pub(crate) fn file_step(file: &Path) {
         let (armed_file, _) = armed.as_ref()?;
         (canonical(armed_file)? == canonical(file)?).then(|| armed.take())?
     });
-    if let Some((_, step)) = step {
-        step();
+    match step {
+        Some((_, step)) => step(),
+        None => Ok(()),
     }
 }
 

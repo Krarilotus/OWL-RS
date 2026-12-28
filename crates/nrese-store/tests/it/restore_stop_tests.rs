@@ -17,9 +17,9 @@ const STOPPED: &str = "NRESE_TEST_STOPPED_RESTORE";
 const STOPPED_CODE: i32 = 7;
 
 /// In a second process ([`stopped`]): runs the restore [`STOPPED`] names and exits with
-/// [`STOPPED_CODE`] at its stop: `copy`, just before the copy of its image is synced, or
-/// `named`, just after the image has its name; with 4 where the restore ends otherwise. In a
-/// test run (no variable) it does nothing.
+/// [`STOPPED_CODE`] at its stop: `copy`, just after its image is copied, before the copy is
+/// synced, or `named`, just after the image has its name; with 4 where the restore ends
+/// otherwise. In a test run (no variable) it does nothing.
 #[test]
 fn a_restore_this_process_stops() {
     let Ok(job) = std::env::var(STOPPED) else {
@@ -35,7 +35,9 @@ fn a_restore_this_process_stops() {
         "copy" => target.join(format!("{}.placing", manifest.file)),
         _ => target.join(&manifest.file),
     };
-    nrese_engine::fault_points::at_file_step(&at, || std::process::exit(STOPPED_CODE));
+    nrese_engine::fault_points::at_file_step(&at, || -> std::io::Result<()> {
+        std::process::exit(STOPPED_CODE)
+    });
     let ended = match kind.as_str() {
         "image" => restore_image(&backup, &target).map(|_| ()),
         "until" => restore_until(&backup, &target, &[], None, None).map(|_| ()),
@@ -68,13 +70,52 @@ fn stopped(kind: &str, stop: &str, backup: &Path, target: &Path) -> Option<i32> 
 
 /// The image in `root/backup` of a store that holds `<urn:restored> <urn:p> <urn:o>`.
 fn image(root: &Path) -> PathBuf {
-    let store = StoreService::new(StoreConfig::on_disk(root.join("source"))).unwrap();
-    store
-        .execute_update_str("INSERT DATA { <urn:restored> <urn:p> <urn:o> }")
-        .unwrap();
-    let backup = root.join("backup");
+    image_of(root, "restored", 1)
+}
+
+/// The image in `root/backup-{name}` (`root/backup` for `restored`) of a store in
+/// `root/source-{name}` that holds `<urn:{name}> <urn:p> <urn:o>`, written by the first of
+/// `commits` commits.
+fn image_of(root: &Path, name: &str, commits: usize) -> PathBuf {
+    let suffix = if name == "restored" {
+        String::new()
+    } else {
+        format!("-{name}")
+    };
+    let store = StoreService::new(StoreConfig::on_disk(root.join(format!("source{suffix}"))));
+    let store = store.unwrap();
+    for n in 0..commits {
+        let subject = if n == 0 {
+            name.to_owned()
+        } else {
+            format!("{name}{n}")
+        };
+        store
+            .execute_update_str(&format!(
+                "INSERT DATA {{ <urn:{subject}> <urn:p> <urn:o> }}"
+            ))
+            .unwrap();
+    }
+    let backup = root.join(format!("backup{suffix}"));
     store.backup_image(&backup).unwrap();
     backup
+}
+
+/// The image's file name in the backup `backup`.
+fn file(backup: &Path) -> String {
+    nrese_store::read_manifest(backup).unwrap().file
+}
+
+/// Whether the next open of the store in `dir` refuses it as an unfinished restore.
+fn refused(dir: &Path) -> Result<(), String> {
+    match StoreService::new(StoreConfig::on_disk(dir)) {
+        Err(StoreError::Engine(EngineError::UnfinishedRestore)) => Ok(()),
+        Err(error) => Err(format!("the open: {error}")),
+        Ok(store) => Err(format!(
+            "opened, {} quads",
+            store.stats().unwrap().quad_count
+        )),
+    }
 }
 
 /// Whether the store in `dir` holds the image's statement.
@@ -180,4 +221,151 @@ fn an_open_leaves_what_others_named_tmp() {
         Some(&b"mine"[..]),
         "notes.tmp"
     );
+}
+
+/// Spec (`docs/ops/backups.md`, restoring): a plain restore takes over only the mark of the same
+/// image: another image, here of the same revision and so of the same file name, is refused
+/// into a folder a stopped restore left marked, and the next open still refuses it.
+#[test]
+fn another_image_is_refused_where_a_stopped_restore_left_its_mark() {
+    let root = tempdir().unwrap();
+    let backup = image(root.path());
+    let other = image_of(root.path(), "other", 1);
+    assert_eq!(file(&backup), file(&other), "the set-up: one file name");
+    let target = root.path().join("target");
+    let code = stopped("image", "copy", &backup, &target);
+    assert_eq!(code, Some(STOPPED_CODE), "the set-up: stopped in the copy");
+    assert!(
+        restore_image(&other, &target).is_err(),
+        "another image taken in"
+    );
+    assert_eq!(refused(&target), Ok(()));
+}
+
+/// Spec (`docs/ops/backups.md`, restoring): a plain restore that fails with an ordinary error
+/// (a test's, as a full disk gives) during its image's copy or once the image has its name leaves
+/// its mark: the next open refuses the folder, and the same restore again succeeds with the
+/// image's statement. Every row is checked.
+#[test]
+fn a_plain_restore_that_fails_leaves_its_mark_and_the_same_again_goes_on() {
+    let root = tempdir().unwrap();
+    let backup = image(root.path());
+    let name = file(&backup);
+    let mut wrong = Vec::new();
+    for (stop, at) in [("copy", format!("{name}.placing")), ("named", name.clone())] {
+        let target = root.path().join(format!("failed-{stop}"));
+        nrese_engine::fault_points::at_file_step(&target.join(&at), || {
+            Err(std::io::Error::other("a test's failure"))
+        });
+        let failed = restore_image(&backup, &target);
+        assert!(failed.is_err(), "{stop}: the set-up: the restore failed");
+        if let Err(why) = refused(&target) {
+            wrong.push(format!("{stop}: {why}"));
+        }
+        match restore_image(&backup, &target) {
+            Ok(_) if holds(&target) => {}
+            Ok(_) => wrong.push(format!("{stop}: restored without the image's statement")),
+            Err(error) => wrong.push(format!("{stop}: the same restore again: {error}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (`docs/ops/backups.md`, restoring): an image kept read-only, its restore stopped during
+/// the copy, is restored by the same restore again (on Unix, by a user other than root, whom no
+/// mode stops).
+#[cfg(unix)]
+#[test]
+fn a_read_only_image_stopped_during_its_copy_is_restored_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempdir().unwrap();
+    let backup = image(root.path());
+    let kept = backup.join(file(&backup));
+    let mode = |bits| fs::set_permissions(&kept, fs::Permissions::from_mode(bits));
+    mode(0o444).unwrap();
+    let writable = fs::OpenOptions::new().write(true).open(&kept).is_ok();
+    let target = root.path().join("target");
+    let code = stopped("image", "copy", &backup, &target);
+    let again = restore_image(&backup, &target);
+    mode(0o644).unwrap();
+    assert!(
+        !writable,
+        "the set-up: a read-only file opened for writing (run as root?)"
+    );
+    assert_eq!(code, Some(STOPPED_CODE), "the set-up: stopped in the copy");
+    if let Err(error) = again {
+        panic!("the same restore again: {error}");
+    }
+    assert!(holds(&target), "restored without the image's statement");
+}
+
+/// Spec (`docs/ops/backups.md`, restoring): the same restore again doesn't take in what came
+/// into its marked folder meanwhile: another store's newer checkpoint, or its log, fails it, and
+/// the next open still refuses the folder. Every row is checked.
+#[test]
+fn what_came_into_a_marked_folder_fails_the_restore_again() {
+    let root = tempdir().unwrap();
+    let backup = image(root.path());
+    let newer = image_of(root.path(), "newer", 3);
+    let (ours, theirs) = (
+        nrese_store::read_manifest(&backup).unwrap().revision,
+        nrese_store::read_manifest(&newer).unwrap().revision,
+    );
+    assert!(
+        theirs > ours,
+        "the set-up: a newer store ({theirs} after {ours})"
+    );
+    let log = root.path().join("source-newer").join("wal");
+    let mut wrong = Vec::new();
+    for row in ["checkpoint", "log"] {
+        let target = root.path().join(format!("foreign-{row}"));
+        let code = stopped("image", "copy", &backup, &target);
+        assert_eq!(
+            code,
+            Some(STOPPED_CODE),
+            "{row}: the set-up: stopped in the copy"
+        );
+        match row {
+            "checkpoint" => {
+                let name = file(&newer);
+                fs::copy(newer.join(&name), target.join(&name)).unwrap();
+            }
+            _ => {
+                fs::create_dir_all(target.join("wal")).unwrap();
+                for entry in fs::read_dir(&log).unwrap() {
+                    let path = entry.unwrap().path();
+                    fs::copy(&path, target.join("wal").join(path.file_name().unwrap())).unwrap();
+                }
+            }
+        }
+        if restore_image(&backup, &target).is_ok() {
+            wrong.push(format!("{row}: the same restore again took it in"));
+        }
+        if let Err(why) = refused(&target) {
+            wrong.push(format!("{row}: {why}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (`docs/ops/backups.md`, restoring): the same restore again after a stop once the image
+/// has its name copies nothing again: the image there passes its check against the manifest and
+/// is kept (no copy is written, a fault point's count).
+#[test]
+fn the_same_restore_again_keeps_an_image_that_has_its_name() {
+    let root = tempdir().unwrap();
+    let backup = image(root.path());
+    let target = root.path().join("target");
+    let code = stopped("image", "named", &backup, &target);
+    assert_eq!(code, Some(STOPPED_CODE), "the set-up: stopped once named");
+    let copied = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = std::rc::Rc::clone(&copied);
+    let copy = target.join(format!("{}.placing", file(&backup)));
+    nrese_engine::fault_points::at_file_step(&copy, move || {
+        seen.set(true);
+        Ok(())
+    });
+    restore_image(&backup, &target).unwrap();
+    assert!(!copied.get(), "the image copied again");
+    assert!(holds(&target), "restored without the image's statement");
 }

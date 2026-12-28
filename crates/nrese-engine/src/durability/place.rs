@@ -669,8 +669,6 @@ pub fn sync_file(path: &Path) -> std::io::Result<()> {
         super::fault::check(&super::fault::FAIL_FILE_SYNC, "file sync")?;
         super::fault::SYNCED.with_borrow_mut(|synced| synced.push(path.to_path_buf()));
     }
-    #[cfg(feature = "fault-points")]
-    crate::fault_points::file_step(path);
     OpenOptions::new().write(true).open(path)?.sync_all()
 }
 
@@ -684,7 +682,10 @@ pub fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     let temporary = PathBuf::from(temporary);
     // `fs::copy` keeps the source's permissions: a read-only one (an image kept read-only)
     // is made writable for its sync, which needs a writable handle.
-    let placed = fs::copy(from, &temporary)
+    let copied = fs::copy(from, &temporary);
+    #[cfg(feature = "fault-points")]
+    let copied = copied.and_then(|_| crate::fault_points::file_step(&temporary).map(|()| 0));
+    let placed = copied
         .and_then(|_| writable(&temporary))
         .and_then(|()| sync_file(&temporary))
         .and_then(|()| rename(&temporary, to));
@@ -693,7 +694,7 @@ pub fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
         return Err(error);
     }
     #[cfg(feature = "fault-points")]
-    crate::fault_points::file_step(to);
+    crate::fault_points::file_step(to)?;
     sync_dir(to.parent().unwrap_or_else(|| Path::new(".")))
 }
 
