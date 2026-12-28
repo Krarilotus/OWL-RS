@@ -32,7 +32,7 @@ use nrese_rdf::vocab::{geosparql, xsd};
 use nrese_rdf::{Literal, Term};
 use wkt::{ToWkt, TryFromWkt};
 
-use super::geo_distance::metres_between;
+use super::geo_distance::{metres_between, on_globe};
 use super::geo_formats;
 use super::value::boolean_term;
 
@@ -885,7 +885,9 @@ pub(crate) fn call(name: &str, args: &[Term]) -> Option<Term> {
                 }
             };
             match (a.units(), planar_factor(unit)) {
-                (Units::Geographic, Some(None)) => double(length(&|l| Geodesic.length(l))),
+                (Units::Geographic, Some(None)) if on_globe(&a.geometry) => {
+                    double(length(&|l| Geodesic.length(l)))
+                }
                 (Units::Geographic, Some(Some(per_degree))) => {
                     double(length(&|l| Euclidean.length(l)) / per_degree)
                 }

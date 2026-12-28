@@ -985,6 +985,22 @@ fn epsg_4326_is_latitude_first_under_each_of_its_names() {
     }
 }
 
+/// Spec (OGC 22-047r1, 10.9.25): a length is measured between places. A coordinate that isn't a number
+/// names none, and there is none past a pole: no value, whatever else the shape holds.
+#[test]
+fn a_length_needs_places() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let line = |points: &str| format!("<LineString><posList>{points}</posList></LineString>");
+    let gml = |inside: &str| format!("'<MultiGeometry>{inside}</MultiGeometry>'^^geo:gmlLiteral");
+    let good = format!("<geometryMember>{}</geometryMember>", line("0 0 0 1"));
+    let bad = format!("<geometryMember>{}</geometryMember>", line("0 0 NaN 1"));
+    let length =
+        |shape: String, unit| number(&engine, &format!("geof:length({shape}, uom:{unit})"));
+    assert_eq!(length(gml(&good), "degree"), Some(1.0));
+    assert_eq!(length(gml(&(good + &bad)), "degree"), None);
+    assert_eq!(length(wkt("LINESTRING(0 0, 1 91)"), "metre"), None);
+}
+
 /// GeoJSON and GML literals take part like WKT ones: in relations as triple patterns, in
 /// filters (index-seeded), with GML's EPSG:4326 read latitude first.
 #[test]
