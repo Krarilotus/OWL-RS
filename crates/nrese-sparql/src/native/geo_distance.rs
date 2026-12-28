@@ -18,8 +18,8 @@
 //! distance can be lost, else nothing that a number shows.
 
 use geo::{
-    BoundingRect, Coord, CoordsIter, Distance, Geodesic, GeodesicBearing, Geometry,
-    HaversineMeasure, Line, LineString, LinesIter, MapCoords, Point, Polygon, Relate,
+    BoundingRect, Coord, CoordsIter, Distance, Geodesic, GeodesicBearing, Geometry, Line,
+    LineString, LinesIter, MapCoords, Point, Polygon, Relate,
 };
 
 const RADIUS: f64 = 6_378_137.0;
@@ -29,8 +29,8 @@ const ECCENTRICITY_SQUARED: f64 = FLATTENING * (2.0 - FLATTENING);
 /// More than [`Place::about`] is off, as a share of the distance: 1.3e-5 was the most found.
 const OFF: f64 = 5e-5;
 
-/// Nowhere is the globe bent more than this sphere: no geodesic is shorter than the way on it.
-const INNER_SPHERE: HaversineMeasure = HaversineMeasure::new(RADIUS * (1.0 - ECCENTRICITY_SQUARED));
+/// Nowhere is the globe bent more than a sphere of this radius: no geodesic is shorter than the way on it.
+const INNER_RADIUS: f64 = RADIUS * (1.0 - ECCENTRICITY_SQUARED);
 
 pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64> {
     let points = matches!((a, b), (Geometry::Point(_), Geometry::Point(_)));
@@ -100,7 +100,7 @@ fn search(a: &Geometry<f64>, b: &Geometry<f64>) -> f64 {
                 }
             });
             if !slanted_only {
-                last = Some((at, corner.away.min(corner.least)));
+                last = Some((at, corner.away.min(corner.place.least)));
             }
         };
         each_corner(from, &mut |at| hold(at, false));
@@ -283,11 +283,14 @@ type Look = (f64, [f64; 2]);
 struct Place {
     at: Coord<f64>,
     trig: (f64, f64),
+    /// What is no nearer than this needs no exact look.
+    least: f64,
 }
 
 impl Place {
     /// The look by the formula of Andoyer and Lambert, the way on a sphere corrected to the first order
-    /// in the flattening. It fails for places nearly opposite: past 15,000 km the geodesic is taken.
+    /// in the flattening. It fails for places nearly opposite: past 15,000 km it is the geodesic, or the
+    /// way on the inner sphere where that alone is no nearer than `least`.
     fn about(&self, there: Coord<f64>, (sin, cos): (f64, f64)) -> Look {
         let (corner_sin, corner_cos) = self.trig;
         let (turn_sin, turn_cos) = (-there.x).to_radians().sin_cos();
@@ -297,7 +300,11 @@ impl Place {
         let ahead = sin * corner_sin + cos * corner_cos * turn_cos;
         let way = across.atan2(ahead);
         if way > 2.35 {
-            return self.geodesic(there, (sin, cos));
+            let inner = INNER_RADIUS * way;
+            if inner * (1.0 - OFF) < self.least {
+                return self.geodesic(there, (sin, cos));
+            }
+            return (inner, [east / across, north / across]);
         }
         if across == 0.0 {
             return (0.0, [0.0; 2]);
@@ -384,8 +391,7 @@ struct Corner {
     place: Place,
     /// Metres to a degree here.
     scale: [f64; 2],
-    /// What is no nearer than this needs no look, and how many times the finalists' bound it is.
-    least: f64,
+    /// How many times the finalists' bound the place's `least` is.
     ahead: f64,
     /// No way shorter than `least` has fewer metres to a degree than these: it doesn't reach a
     /// latitude where a degree of longitude is shorter.
@@ -402,9 +408,12 @@ impl Corner {
     fn new(at: Coord<f64>, bound: f64, ahead: f64) -> Self {
         let trig = at.y.to_radians().sin_cos();
         let mut corner = Corner {
-            place: Place { at, trig },
+            place: Place {
+                at,
+                trig,
+                least: f64::INFINITY,
+            },
             scale: per_degree(trig),
-            least: f64::INFINITY,
             ahead,
             floor: [0.0; 2],
             reach: [f64::INFINITY; 2],
@@ -424,7 +433,7 @@ impl Corner {
         } else {
             0.0
         };
-        self.least = least;
+        self.place.least = least;
         self.floor = [longitude, latitude];
         self.reach = [least / longitude, least / latitude];
     }
@@ -443,8 +452,8 @@ impl Corner {
     /// Whether every place between the two is at least `least` away.
     fn beyond(&self, a: Coord<f64>, b: Coord<f64>) -> bool {
         self.last
-            .is_some_and(|(there, away)| away - farther_end(a, b, there) >= self.least)
-            || foot(a, b, self.floor).1 >= self.least * self.least
+            .is_some_and(|(there, away)| away - farther_end(a, b, there) >= self.place.least)
+            || foot(a, b, self.floor).1 >= self.place.least * self.place.least
     }
 
     /// Takes the side in, each way round the globe on which it comes within 180 degrees.
@@ -486,15 +495,6 @@ impl Corner {
     fn piece(&mut self, a: Coord<f64>, b: Coord<f64>, finalists: &mut Finalists) {
         let parallel = a.y == b.y;
         let (t, _) = foot(a, b, if parallel { [1.0, 0.0] } else { self.scale });
-        if self.least > 1.5e7 {
-            // Farther than the formula goes a sphere can still rule the piece out.
-            let there = along(a, b, t);
-            let away = INNER_SPHERE.distance(Point(self.place.at), Point(self.place.at + there));
-            if away - farther_end(a, b, there) >= self.least {
-                self.last = Some((there, away));
-                return;
-            }
-        }
         let look = |there| self.place.about(there, self.place.latitude(there)).0;
         let (mut about, mut share, mut slope) = if parallel {
             (look(along(a, b, t)), t, 0.0)
@@ -513,7 +513,7 @@ impl Corner {
         let away = about * (1.0 - OFF);
         self.last = Some((along(a, b, share), away));
         self.away = self.away.min(away);
-        if away >= self.least {
+        if away >= self.place.least {
             return;
         }
         let off = parallel || (share == 0.0 && slope < -0.02) || (share == 1.0 && slope > 0.02);
@@ -527,7 +527,7 @@ impl Corner {
             off,
         });
         let least = finalists.bound() * self.ahead;
-        if least < self.least {
+        if least < self.place.least {
             self.set(least);
         }
     }
@@ -646,6 +646,7 @@ mod tests {
             let corner = Place {
                 at,
                 trig: at.y.to_radians().sin_cos(),
+                least: f64::INFINITY,
             };
             let (about, _) = corner.about(there, corner.latitude(there));
             assert!(
