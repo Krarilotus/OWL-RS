@@ -32,7 +32,6 @@ import org.semanticweb.owlapi.reasoner.InferenceType;
 import org.semanticweb.owlapi.reasoner.Node;
 import org.semanticweb.owlapi.reasoner.OWLReasoner;
 import org.semanticweb.owlapi.reasoner.OWLReasonerFactory;
-import org.semanticweb.owlapi.reasoner.SimpleConfiguration;
 
 /**
  * NRESE's runner for the reference reasoners (docs/design/owl2-dl.md §11): one JVM runs a
@@ -91,7 +90,7 @@ public final class Runner {
                 AtomicReference<OWLReasoner> running = new AtomicReference<>();
                 Clock clock = new Clock();
                 Future<String[]> future = pool.submit(
-                    () -> run(id, reasoner, task, premise, conclusion, dir, timeout, running, clock));
+                    () -> run(id, reasoner, task, premise, conclusion, dir, running, clock));
                 End end = ended(future, clock, timeout * 1000, BESIDE_SECONDS * 1000);
                 String[] result = end.result();
                 if (end.abandoned()) {
@@ -331,7 +330,7 @@ public final class Runner {
     private static final Map<String, Outside> PROCESSES = Map.of("konclude", Konclude::run, "elk-0.4.3", Elk043::run);
 
     static String[] run(String id, String name, String task, String premise,
-            String conclusion, Path dir, long timeout, AtomicReference<OWLReasoner> running, Clock clock)
+            String conclusion, Path dir, AtomicReference<OWLReasoner> running, Clock clock)
             throws Exception {
         Outside process = PROCESSES.get(name);
         if (process == null) {
@@ -354,7 +353,8 @@ public final class Runner {
         if (process != null) {
             return process.run(id, task, o, dir, clock);
         }
-        OWLReasoner r = factory(name).createReasoner(o, new SimpleConfiguration(timeout * 1000));
+        // It isn't told the limit: Openllet would keep it by the wall clock, which a host may set, and give up early.
+        OWLReasoner r = factory(name).createReasoner(o);
         running.set(r);
         try {
             switch (task) {

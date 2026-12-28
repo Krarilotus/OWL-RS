@@ -98,7 +98,7 @@ public final class LimitsTest {
             text.append("SubClassOf(<e:c" + i + "> <e:c" + (i + 1) + ">)\n");
         }
         Path file = Files.writeString(Files.createTempFile(dir, says, ".ofn"), text.append(")\n"));
-        return clock -> Runner.run(says, "konclude", task, file.toString(), null, dir, 60, new AtomicReference<>(), clock);
+        return clock -> Runner.run(says, "konclude", task, file.toString(), null, dir, new AtomicReference<>(), clock);
     }
 
     private static boolean endless() {
@@ -211,7 +211,7 @@ public final class LimitsTest {
         task.start();
         boolean ran = gone && waited(true);
         task.interrupt();
-        wrong += said("a process whose task is given up", ran && waited(false), ran ? "it ran" : "it never ran") ? 0 : 1;
+        wrong += said("a process whose task is given up", ran && waited(false), ran ? "it ran" : gone ? "it never ran" : "an earlier one still runs") ? 0 : 1;
         System.out.println("TESTS RUN: " + (CHECKS.size() + 1) + ", wrong: " + wrong);
         System.exit(wrong == 0 ? 0 : 1);
     }
