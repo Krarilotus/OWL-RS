@@ -770,17 +770,17 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
 - A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is refused by name where its text is longer than
   [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (by default 256 KiB, a list of about 29,000
   words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. In a text of more than 128 bytes the
-  work for its classes (`\W`, `\p{L}`, `[…]`) and alternatives is estimated before it is done, rather too high, and
-  refused past [`budgets.pattern_work`](ops/config-reference.md#budgets.pattern_work), by default 134 million steps.
-  A character looked up for another case is a step, and a range of characters, every other case under the flag `i`
-  counted as one, 128. Past that limit are some 1,400 times `\W`, 280 times `\p{L}` under `i`, or 40 times
-  `[\S&&[^,]]` under `i`.
-  Classes in nested brackets are counted again at each bracket: 6,000 times `\d` in 180 of them are refused under `i`.
-  It also counts the work of joining classes: for each class with a name or in brackets, each `&&`, `--`
-  or `~~`, and each alternative at each level of alternatives it stands in, at least twice the number of different
-  characters and ranges in the whole pattern, with their other cases and the ranges of `\w` and its like. 16,000
-  characters, no two adjacent, beside 4,500 times `\s` are refused, with `i` or without, and so is a plain list of
-  some 400,000 words, where `budgets.pattern_text` allows it.
+  work for its classes (`\W`, `\p{L}`, `[…]`) and alternatives is estimated in two ways before it is done, both
+  rather too high, and it is refused where either is past
+  [`budgets.pattern_work`](ops/config-reference.md#budgets.pattern_work), by default 134 million steps:
+  - **Its ranges of characters,** every other case under the flag `i` counted as one: 128 steps for each, beyond 16
+    ranges for each byte of the text. Some 1,400 times `\W` are refused, or 400 times `\p{L}` under `i`.
+  - **The characters looked up for another case,** a step for each, again at each bracket around them: 40 times
+    `[\S&&[^,]]`, or 6,000 times `\d` in 180 nested brackets, are refused under `i`. **And the joining of classes:** for
+    each class with a name or in brackets, each `&&`, `--` or `~~`, and each alternative at each level of alternatives
+    it stands in, at least twice the number of different characters and ranges in the whole pattern, with their other
+    cases and the ranges of `\w` and its like. 16,000 characters, no two adjacent, beside 4,500 times `\s` are
+    refused, with `i` or without, and so is a plain list of some 400,000 words, where `budgets.pattern_text` allows it.
 - Compiled patterns count toward the memory of their request. While it compiles one, a request needs about 5 MiB
   free, 10 MiB for a text of more than 128 bytes or one that compiles to more than 128 KiB, and about 1 KiB for each
   byte of its text; many large classes take up to 30 MiB more, and more with a higher `budgets.pattern_work`. With

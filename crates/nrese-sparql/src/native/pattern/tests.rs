@@ -591,6 +591,8 @@ fn each_limit_has_its_setting_and_zero_is_none() {
     let PatternLimits { text, work } = PatternLimits::DEFAULT;
     // As it is built, `(?x)` is in front.
     let long = "-".to_owned() + &" ".repeat(text);
+    // Little work, but more than a lower limit.
+    let small = "-".to_owned() + &"[ab]?".repeat(40);
     for (pattern, limits, refused) in [
         (&classes, (text, work), Some(PatternLimit::Work)),
         (&classes, (0, work), Some(PatternLimit::Work)),
@@ -599,6 +601,8 @@ fn each_limit_has_its_setting_and_zero_is_none() {
         (&long, (text, 0), Some(PatternLimit::Text(text))),
         (&long, (0, work), None),
         (&long, (text + 5, work), None),
+        (&small, (text, work), None),
+        (&small, (text, 1_000), Some(PatternLimit::Work)),
     ] {
         let limits = PatternLimits {
             text: limits.0,
@@ -628,12 +632,8 @@ fn one_class_repeated_in_many_brackets_is_refused_as_a_limit() {
     let plain = patterns.get(&text, "", false);
     assert!(plain.is_ok_and(|p| p.is_match("7") && !p.is_match("a")));
     let refused = patterns.get(&text, "i", false).unwrap_err();
-    assert_eq!(
-        refused.to_string(),
-        "is a regular expression whose character classes (such as \\W or \\p{L}) and alternatives take \
-         too much work to compile (budgets.pattern_work): a limit of this engine, not an error in the \
-         expression"
-    );
+    assert!(matches!(refused, PatternError::Limit(PatternLimit::Work)));
+    assert!(refused.to_string().contains("(budgets.pattern_work)"));
 }
 
 /// Spec: a list of dates or fields is no list of large classes under the flag `i` either: a digit,

@@ -812,7 +812,7 @@ fn a_shape_with_many_large_classes_follows_the_stores_limit() {
         "INSERT DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{
             ex:S sh:targetNode ex:a ; sh:pattern \"{classes}[ab]\" }} }}"
     );
-    for (work, accepted) in [(PatternLimits::DEFAULT.work, false), (0, true)] {
+    for (work, accepted) in [(0, true), (PatternLimits::DEFAULT.work, false)] {
         let pipeline = pipeline_with(StoreConfig {
             pattern_limits: PatternLimits {
                 work,
@@ -822,6 +822,8 @@ fn a_shape_with_many_large_classes_follows_the_stores_limit() {
         });
         let written = update(&pipeline, &shape);
         assert_eq!(written.is_ok(), accepted, "{work}: {written:?}");
+        let stored = format!("GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ ex:S sh:targetNode ex:a }}");
+        assert_eq!(holds(&pipeline, &stored), accepted, "{work}");
         let told = format!("{written:?}");
         assert_eq!(told.contains("budgets.pattern_work"), !accepted, "{told}");
     }

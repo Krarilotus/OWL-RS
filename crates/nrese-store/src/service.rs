@@ -3067,6 +3067,20 @@ impl StoreService {
         self.settings.envelope(limit)
     }
 
+    /// What reading and checking the store's shapes may use where no write asks for it: memory within
+    /// the catalog's budget, and the store's limits on a pattern.
+    pub(crate) fn resources(
+        &self,
+        cancellation: Option<nrese_sparql::CancellationToken>,
+    ) -> nrese_sparql::Resources {
+        nrese_sparql::Resources {
+            cancellation,
+            memory: self.envelope(None),
+            pattern_limits: self.config().pattern_limits,
+            workers: Default::default(),
+        }
+    }
+
     /// Opens one run of `prepared` on this store, with an envelope of its own: its memory
     /// limit within this catalog's budget, which the run draws on and so does what its
     /// transport holds of its output ([`QueryRun::memory`]).
