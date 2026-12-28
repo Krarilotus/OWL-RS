@@ -31,7 +31,7 @@ pub struct PatternLimits {
     /// The bytes of its text.
     pub text: usize,
     /// The steps that expanding and joining its character classes and alternatives takes, by an estimate
-    /// that is rather too high ([`build`]).
+    /// that is rather too high (`budgets.pattern_work` in the configuration reference).
     pub work: usize,
 }
 
