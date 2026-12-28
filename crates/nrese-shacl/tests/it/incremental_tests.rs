@@ -216,6 +216,41 @@ fn a_change_reaches_the_node_a_path_of_length_zero_starts_from() {
     );
 }
 
+/// Spec (docs/design/shacl.md, SHACL-SPARQL: a constraint's query reads the selected graphs as
+/// its default graph and any graph by its name): a change in a graph outside the selection can
+/// bring a result where a constraint names that graph. The change's report holds it, as full
+/// validation does.
+#[test]
+fn a_change_in_a_graph_that_a_constraint_names_is_checked() {
+    let quad = |s, p, o| Quad::new(ex(s), ex(p), ex(o), ex("g"));
+    for (case, shapes) in [
+        (
+            "a target of its own",
+            "ex:N sh:targetNode ex:n ; sh:sparql ex:Check .",
+        ),
+        (
+            "nested, under a path that may be empty",
+            "ex:S sh:targetNode ex:n ; sh:path [ sh:zeroOrOnePath ex:p ] ; sh:node ex:N .
+             ex:N sh:sparql ex:Check .",
+        ),
+    ] {
+        let mut start = shape_quads(&format!(
+            r#"@prefix ex: <{EX}> . @prefix sh: <http://www.w3.org/ns/shacl#> .
+               {shapes}
+               ex:Check sh:select "SELECT $this WHERE {{ GRAPH <{EX}g> {{ $this <{EX}flag> <{EX}on> }} }}" ."#
+        ));
+        start.push(quad("a", "b", "c"));
+        let reports = reports(&start, &[Change::Insert(quad("n", "flag", "on"))], &[]);
+        let found = [&reports.before, &reports.after].map(|report| report.results.len());
+        assert_eq!(found, [0, 1], "{case}: full validation");
+        assert_eq!(
+            compare(&reports.before, &reports.after, &reports.change),
+            Deviation::default(),
+            "{case}"
+        );
+    }
+}
+
 /// SHACL design §7: if a whole validation or a reverse route search runs out
 /// of request memory, the change has no partial report.
 #[test]
