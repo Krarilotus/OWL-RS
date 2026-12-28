@@ -458,10 +458,10 @@ fn problems(shapes: &str) -> Vec<String> {
     errors.map(|error| error.message).collect()
 }
 
-/// `MINUS`, `VALUES`, `SERVICE`, `AS` of a pre-bound variable and a subquery that leaves one
-/// out make a query ill-formed wherever they stand (SHACL Appendix A): here in an `EXISTS`, in
-/// each place that takes an expression and under the patterns that hold others. The same
-/// places take an `EXISTS` without them, and one whose subquery projects `$this`.
+/// `MINUS`, `VALUES`, `SERVICE` and `AS` of a pre-bound variable make a query ill-formed
+/// wherever they stand (SHACL Appendix A): here in an `EXISTS`, in each place that takes an
+/// expression and under the patterns that hold others. The same places take an `EXISTS`
+/// without them, its subquery projecting `$this` or, unlike SHACL 1.0, not.
 #[test]
 fn forbidden_forms_are_ill_formed_in_every_place_of_a_query() {
     let places = [
@@ -495,12 +495,10 @@ fn forbidden_forms_are_ill_formed_in_every_place_of_a_query() {
             "BIND(1 AS $this)",
             Some("binds the pre-bound variable ?this"),
         ),
-        (
-            "{ SELECT ?x { ?x ex:p ?y } }",
-            Some("has a subquery that doesn't project ?this"),
-        ),
         ("$this ex:p ?x", None),
         ("{ SELECT $this { $this ex:p ?y } }", None),
+        ("{ SELECT ?x { $this ex:p ?x } }", None),
+        ("{ SELECT ?x { { SELECT ?x { $this ex:p ?x } } } }", None),
     ];
     let mut wrong = Vec::new();
     for place in places {
@@ -528,8 +526,8 @@ fn forbidden_forms_are_ill_formed_in_every_place_of_a_query() {
 }
 
 /// Every subquery of an `ASK` validator projects `$this`, `$value` and the component's
-/// parameters (SHACL Appendix A), its first and one that is all of its pattern included; the
-/// `ASK` itself projects nothing and needn't name them.
+/// parameters (SHACL Appendix A), its first and one that is all of its pattern included, but
+/// for one in an `EXISTS`; the `ASK` itself projects nothing and needn't name them.
 #[test]
 fn an_ask_validators_subqueries_project_what_is_pre_bound() {
     for (query, problem) in [
@@ -550,8 +548,8 @@ fn an_ask_validators_subqueries_project_what_is_pre_bound() {
             Some("?value"),
         ),
         (
-            "ASK { FILTER EXISTS { SELECT $this $p1 { $this ex:p ?y } } }",
-            Some("?value"),
+            "ASK { FILTER EXISTS { SELECT ?y { $this ex:p ?y } } }",
+            None,
         ),
     ] {
         let found = problems(&format!(
@@ -561,9 +559,80 @@ fn an_ask_validators_subqueries_project_what_is_pre_bound() {
              ex:S a sh:NodeShape ; sh:targetNode ex:a ; ex:p1 1 ."
         ));
         let expected = problem.map(|missing| {
-            format!("a SPARQL query has a subquery that doesn't project {missing} (SHACL §5.6.2)")
+            format!(
+                "a SPARQL query has a subquery that doesn't project {missing} (SHACL Appendix A)"
+            )
         });
         assert_eq!(found, Vec::from_iter(expected), "{query}");
+    }
+}
+
+/// A subquery of a `SELECT` constraint's own pattern projects `$this` (SHACL Appendix A),
+/// under whatever pattern it stands.
+#[test]
+fn a_subquery_of_the_querys_own_pattern_projects_this() {
+    for place in [
+        "{ SUBQUERY }",
+        "$this ex:p ?o OPTIONAL { SUBQUERY }",
+        "{ $this ex:p ?o } UNION { SUBQUERY }",
+        "GRAPH ?g { SUBQUERY }",
+        "$this ex:p ?o LATERAL { SUBQUERY }",
+        "{ SELECT $this { { SUBQUERY } } }",
+    ] {
+        for (subquery, problem) in [
+            ("SELECT $this ?x { $this ex:p ?x }", None),
+            (
+                "SELECT ?x { $this ex:p ?x }",
+                Some("has a subquery that doesn't project ?this"),
+            ),
+        ] {
+            let query = place.replace("SUBQUERY", subquery);
+            let found = problems(&format!(
+                "ex:S sh:targetNode ex:a ; sh:sparql [ sh:select
+                   '''PREFIX ex: <http://example.com/> SELECT $this {{ {query} }}''' ] ."
+            ));
+            let expected =
+                problem.map(|problem| format!("a SPARQL query {problem} (SHACL Appendix A)"));
+            assert_eq!(found, Vec::from_iter(expected), "{query}");
+        }
+    }
+}
+
+/// `$this` holds its value in a subquery of an `EXISTS` that doesn't project it, at any depth:
+/// of ex:a, which has an ex:p, and ex:c, which has none, exactly ex:c is reported. Were `$this`
+/// a variable of the subquery's own, ex:a's ex:p would answer for ex:c too.
+#[test]
+fn this_holds_in_a_subquery_of_an_exists_that_does_not_project_it() {
+    for pattern in [
+        "FILTER NOT EXISTS { SELECT ?x { $this ex:p ?x } }",
+        "FILTER NOT EXISTS { { SELECT ?x { $this ex:p ?x } LIMIT 1 } }",
+        "FILTER NOT EXISTS { SELECT ?x { { SELECT ?x { $this ex:p ?x } } } }",
+        "FILTER NOT EXISTS { SELECT ?x { { SELECT ?x { ?s ex:p ?x FILTER(?s = $this) } } } }",
+        "FILTER NOT EXISTS { { SELECT (COUNT(?x) AS ?n) { $this ex:p ?x } HAVING(COUNT(?x) > 0) } }",
+        "FILTER NOT EXISTS { ?s ex:p ?o FILTER EXISTS { SELECT ?x { $this ex:p ?x } } }",
+        "$this ex:q ?value FILTER NOT EXISTS { SELECT ?x { $this ex:p ?x } }",
+        "$this ex:q ?value FILTER NOT EXISTS { SELECT ?x { { SELECT ?x { $this ex:p ?x } } } }",
+    ] {
+        let engine = engine(
+            "ex:a ex:p ex:b ; ex:q 1 . ex:c ex:q 1 .",
+            &format!(
+                "ex:S sh:targetNode ex:a , ex:c ; sh:sparql [ sh:select
+                   '''PREFIX ex: <http://example.com/> SELECT $this {{ {pattern} }}''' ] ."
+            ),
+        );
+        let snapshot = engine.snapshot();
+        let report = validate(&snapshot, &compiled(&snapshot), DEFAULT);
+        assert!(
+            report.failures.is_empty(),
+            "{pattern}: {:?}",
+            report.failures
+        );
+        let nodes: Vec<String> = report
+            .results
+            .iter()
+            .map(|result| result.focus_node.to_string())
+            .collect();
+        assert_eq!(nodes, [ex("c")], "{pattern}");
     }
 }
 
@@ -637,7 +706,7 @@ fn a_constraints_dataset_is_the_selection_whatever_its_form() {
 
 /// Pre-binding puts `$currentShape` and `$shapesGraph` in throughout the query (SHACL
 /// Appendix A: every basic graph pattern is joined with the pre-bound values), subqueries
-/// included, though a subquery needn't project them (§5.6.2): unprojected, they are still
+/// included, though a subquery needn't project them: unprojected, they are still
 /// bound inside it (research round 12).
 #[test]
 fn current_shape_and_shapes_graph_are_bound_in_subqueries() {
@@ -1568,7 +1637,7 @@ fn a_stored_triple_term_is_the_same_value_bound_or_not() {
     );
 }
 
-/// Spec: SHACL §5.6.2 pre-binds a targetObjectsOf triple focus as $this; an inner
+/// Spec: SHACL Appendix A pre-binds a targetObjectsOf triple focus as $this; an inner
 /// BIND copies it, preserving the blank subject's stored identity (D16-067).
 #[test]
 fn triple_focus_is_copied_by_inner_bind() {

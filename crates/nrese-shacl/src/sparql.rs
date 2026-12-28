@@ -15,9 +15,10 @@
 //! (if the shapes graph is a named graph), `$value` and the parameters. `$PATH` as the
 //! predicate of a triple pattern in a property shape's query is read as its path while the
 //! query is parsed, as if the path were written there; any other use is ill-formed. The
-//! restrictions of §5.6.2 make a query ill-formed: `MINUS`, `VALUES`, `SERVICE`,
+//! restrictions of Appendix A make a query ill-formed: `MINUS`, `VALUES`, `SERVICE`,
 //! binding a pre-bound variable (`AS ?this`), and a subquery that doesn't project every
-//! pre-bound variable (`$shapesGraph` and `$currentShape` aside).
+//! pre-bound variable (`$shapesGraph` and `$currentShape` aside). Departing from it, a
+//! subquery in an `EXISTS` needn't project them: their values are put in there too.
 //!
 //! **Results** map solutions as §5.3.2 says: `sh:focusNode` the focus node, `sh:resultPath`
 //! `?path` if it is an IRI else the shape's path, `sh:value` `?value` if bound else, for a
@@ -53,14 +54,11 @@ const MESSAGE: &str = "message";
 /// a triple pattern, where it is read as the path.
 pub(crate) const PATH: &str = "PATH";
 
-/// Why `pattern`, a query's, can't be pre-bound with `pre_bound` (§5.6.2), if it can't:
-/// `MINUS`, `VALUES`, `SERVICE`, a pre-bound variable bound by `AS`, or a subquery that leaves
-/// out one of `pre_bound` other than `$shapesGraph` and `$currentShape`; anywhere in it, the
-/// patterns of `EXISTS` included.
+/// Why `pattern`, a query's, can't be pre-bound with `pre_bound` (Appendix A), if it can't:
+/// anywhere in it, the patterns of `EXISTS` included, `MINUS`, `VALUES`, `SERVICE` or a
+/// pre-bound variable bound by `AS`; or a subquery that leaves one out ([`unprojected`]).
 pub(crate) fn prebinding_problem(pattern: &GraphPattern, pre_bound: &[String]) -> Option<String> {
-    // The outermost projection, met first, is the query's own; every other is a subquery's.
-    let mut subquery = false;
-    pattern.find_local(|node| match node {
+    let forbidden = pattern.find_local(|node| match node {
         Node::Expression(_) => None,
         Node::Pattern(GraphPattern::Minus { .. }) => Some("uses MINUS".into()),
         Node::Pattern(GraphPattern::Values { .. }) => Some("uses VALUES".into()),
@@ -69,19 +67,6 @@ pub(crate) fn prebinding_problem(pattern: &GraphPattern, pre_bound: &[String]) -
             .iter()
             .find(|(variable, _)| pre_bound.iter().any(|v| v == variable.as_str()))
             .map(|(variable, _)| format!("binds the pre-bound variable {variable}")),
-        Node::Pattern(GraphPattern::Project { variables, .. }) => {
-            if !std::mem::replace(&mut subquery, true) {
-                return None;
-            }
-            pre_bound
-                .iter()
-                .find(|v| {
-                    v.as_str() != SHAPES_GRAPH
-                        && v.as_str() != CURRENT_SHAPE
-                        && !variables.iter().any(|x| x.as_str() == v.as_str())
-                })
-                .map(|missing| format!("has a subquery that doesn't project ?{missing}"))
-        }
         Node::Pattern(
             GraphPattern::Bgp { .. }
             | GraphPattern::Path { .. }
@@ -92,12 +77,44 @@ pub(crate) fn prebinding_problem(pattern: &GraphPattern, pre_bound: &[String]) -
             | GraphPattern::Union { .. }
             | GraphPattern::Graph { .. }
             | GraphPattern::OrderBy { .. }
+            | GraphPattern::Project { .. }
             | GraphPattern::Distinct { .. }
             | GraphPattern::Reduced { .. }
             | GraphPattern::Slice { .. }
             | GraphPattern::Group { .. },
         ) => None,
+    });
+    forbidden.or_else(|| {
+        unprojected(pattern, pre_bound)
+            .map(|missing| format!("has a subquery that doesn't project ?{missing}"))
     })
+}
+
+/// The first of `pre_bound`, `$shapesGraph` and `$currentShape` aside, that a subquery of a
+/// query's own `pattern` leaves out. One in an `EXISTS` isn't looked at: SHACL 1.0 wants the
+/// variables there too, but the values are put in whether it projects them or not
+/// ([`QueryOptions::pre_bound`]), so it is answered as it reads.
+fn unprojected<'a>(pattern: &GraphPattern, pre_bound: &'a [String]) -> Option<&'a String> {
+    // The outermost projection, met first, is the query's own.
+    let mut subquery = false;
+    let mut own = vec![pattern];
+    while let Some(pattern) = own.pop() {
+        if let GraphPattern::Project { variables, .. } = pattern
+            && std::mem::replace(&mut subquery, true)
+            && let Some(missing) = pre_bound.iter().find(|v| {
+                v.as_str() != SHAPES_GRAPH
+                    && v.as_str() != CURRENT_SHAPE
+                    && !variables.iter().any(|x| x.as_str() == v.as_str())
+            })
+        {
+            return Some(missing);
+        }
+        pattern.each_child(|child| match child {
+            Node::Pattern(inner) => own.push(inner),
+            Node::Expression(_) => {}
+        });
+    }
+    None
 }
 
 /// `path` as a SPARQL property path, with `iri` naming each predicate.
