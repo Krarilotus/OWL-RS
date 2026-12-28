@@ -2,6 +2,9 @@
 # the tools in $work, and `build SIDE COMMIT`, which takes the runner from `after`. The job itself defines
 # `overlay`: what it lays over a side's source once that is checked against its tree.
 
+# shellcheck source=../../scripts/lib/source-at.sh
+. scripts/lib/source-at.sh
+
 work=$(mktemp -d "$here/../count.XXXXXX")
 work=$(cd "$work" && pwd)
 mkdir -p "$out/logs" "$work/bin" "$work/deb" "$work/valgrind"
@@ -41,14 +44,11 @@ others() { awk -v RS= -v ORS='\n\n' '!/name = "nrese-count"/' "$1"; }
 # build SIDE COMMIT: SIDE's source from its own commit, checked against its tree, with AFTER's runner
 # as one more member; both sides at one path, each from nothing.
 build() {
-  local side=$1 commit=$2 src=$work/src git
-  git=$(git rev-parse --absolute-git-dir)
-  rm -rf -- "${src:?}" "${CARGO_TARGET_DIR:?}" "$work/index"
+  local side=$1 commit=$2 src=$work/src
+  rm -rf -- "${src:?}" "${CARGO_TARGET_DIR:?}"
   mkdir "$src"
-  git archive "$commit" | tar -x -C "$src"
+  source_at "$commit" "$src"
   cd "$src"
-  GIT_DIR=$git GIT_WORK_TREE=$src GIT_INDEX_FILE=$work/index git add -A -f .
-  [ "$(GIT_DIR=$git GIT_INDEX_FILE=$work/index git write-tree)" = "$(git -C "$here" rev-parse "$commit^{tree}")" ]
   overlay
   cp Cargo.lock "$work/lock"
   rm -rf -- benches/count
