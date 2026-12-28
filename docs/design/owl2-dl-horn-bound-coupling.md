@@ -141,7 +141,7 @@ runs out of its budget, or both in the portfolio's way.
   so every subsumption it gives holds. Exactness needs the critical marking to be
   conservative: a context is non-critical only if no atom outside its core could reach it
   from any predecessor, and nothing it sends back depends on one. The thesis's Table 4 rules
-  are the checklist; the guard is `taxonomies_equal_brute_force` with B switched on, plus the
+  are the checklist; the guard is `seeded_taxonomies_equal_brute_force` with B switched on, plus the
   metamorphic tests (same taxonomy with B on and off).
 - **C:** copies carry only certain extensions, so their consequences are certain too.
   Unconditional merges are closed (adc8e89's guards, `functional.rs`).

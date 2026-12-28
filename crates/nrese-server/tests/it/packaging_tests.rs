@@ -11,7 +11,7 @@ fn read(relative: &str) -> String {
 
 /// The image is built with the compiler `rust-toolchain.toml` pins.
 #[test]
-fn the_image_builds_with_the_pinned_toolchain() {
+fn checkout_the_image_builds_with_the_pinned_toolchain() {
     let toolchain = read("rust-toolchain.toml");
     let pinned = toolchain
         .lines()
@@ -33,7 +33,7 @@ fn the_image_builds_with_the_pinned_toolchain() {
 /// (`--build-arg NRESE_BUILD_REVISION=…`, empty by default) before it runs `cargo build`, so
 /// the build's environment carries it to the server, which names it on `/version`.
 #[test]
-fn the_image_build_hands_its_revision_to_cargo() {
+fn checkout_the_image_build_hands_its_revision_to_cargo() {
     let dockerfile = read("Dockerfile");
     let lines: Vec<&str> = dockerfile.lines().map(str::trim).collect();
     let stage = lines
@@ -61,7 +61,7 @@ fn the_image_build_hands_its_revision_to_cargo() {
 /// The compose file for ResearchSpace points it at an endpoint the server has, and sets
 /// the default graph ResearchSpace needs.
 #[test]
-fn the_researchspace_setup_uses_the_combined_endpoint() {
+fn checkout_the_researchspace_setup_uses_the_combined_endpoint() {
     let compose = read("ops/researchspace/docker-compose.yml");
     assert!(compose.contains("sparqlEndpoint=http://nrese:8080/dataset/sparql"));
     assert!(compose.contains("NRESE_DEFAULT_GRAPH: union"));

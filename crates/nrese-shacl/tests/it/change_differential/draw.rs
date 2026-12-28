@@ -5,7 +5,7 @@ use nrese_rdf::Quad;
 use super::case::{Case, Evaluation, Step, quads};
 use super::gaps::EntryPoint;
 use super::observe::{Count, Deviation};
-use crate::incremental_tests::{Rng, fuzz};
+use crate::incremental_tests::Rng;
 
 const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
 const OBJECTS: [&str; 5] = ["\"a\"", "\"a\"@en", "\"a\"@de", "1", "\"1\"^^xsd:decimal"];
@@ -15,7 +15,8 @@ const TEMPLATES: [&str; 2] = [
 ];
 
 fn seed(index: u64) -> u64 {
-    let mut value = (fuzz(0x312d_7368_6163_6c00) ^ index).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut value =
+        (nrese_seed::varied(0x312d_7368_6163_6c00) ^ index).wrapping_add(0x9e37_79b9_7f4a_7c15);
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     value ^ (value >> 31)
@@ -26,7 +27,11 @@ fn seed(index: u64) -> u64 {
 pub(super) fn case(index: u64) -> Case {
     let (draw, equality) = (index / 2, index.is_multiple_of(2));
     if !equality {
-        return drawn_case(&mut Rng(seed(!draw)), false);
+        let rng = &mut Rng(seed(!draw));
+        if draw.is_multiple_of(4) {
+            return nested_case(rng);
+        }
+        return drawn_case(rng, false);
     }
     let rng = &mut Rng(seed(draw));
     if draw.is_multiple_of(4) {
@@ -87,6 +92,53 @@ fn drawn_case(rng: &mut Rng, equality: bool) -> Case {
                 .flat_map(|step| step.add.iter().chain(&step.infer)),
         )
         .any(|quad| quad.predicate.as_str() == SAME_AS);
+    case
+}
+
+/// Spec (docs/design/shacl.md, commit gate): a change that only a nested shape reads shows at
+/// the focus nodes its parent's path leads from. A free draw all but never holds one: its shapes
+/// mostly refer back, which compares both full reports, and its few statements seldom lie on both
+/// paths. Here the nested shape reads a link that starts at the focus node, under any path of the
+/// parent's, and the statement at the link's end goes and comes back.
+fn nested_case(rng: &mut Rng) -> Case {
+    let (first, second) = (rng.below(4), rng.below(4));
+    let (nested, end) = if rng.below(2) == 0 {
+        (
+            format!("sh:path ex:p{first} ; sh:class ex:C0"),
+            "ex:n1 a ex:C0 .".to_owned(),
+        )
+    } else {
+        (
+            format!("sh:path ( ex:p{first} ex:p{second} ) ; sh:minCount 1"),
+            format!("ex:n1 ex:p{second} ex:n2 ."),
+        )
+    };
+    // `sh:node` takes a node shape only (SHACL section 4.7.1).
+    let node = "[ sh:property ex:S1 ]";
+    let refers = match rng.below(7) {
+        0 => format!("sh:node {node}"),
+        1 => format!("sh:not {node}"),
+        2 => format!("sh:and ( {node} )"),
+        3 => format!("sh:or ( {node} )"),
+        4 => format!("sh:xone ( {node} )"),
+        5 => format!("sh:qualifiedValueShape {node} ; sh:qualifiedMinCount 1"),
+        _ => "sh:property ex:S1".to_owned(),
+    };
+    let shapes = format!(
+        "ex:S0 sh:targetNode ex:n0 ; sh:path {} ; {refers} .\nex:S1 {nested} .",
+        path(rng, 2),
+    );
+    let mut data = format!("ex:n0 ex:p{first} ex:n1 . {end}");
+    for _ in 0..rng.below(7) {
+        let (subject, object) = (rng.below(4), rng.below(4));
+        match rng.below(3) {
+            0 => write!(data, " ex:n{subject} a ex:C{} .", rng.below(2)),
+            _ => write!(data, " ex:n{subject} ex:p{} ex:n{object} .", rng.below(4)),
+        }
+        .unwrap();
+    }
+    let mut case = Case::new(shapes, &data, Step::delete(&end));
+    case.steps.push(Step::insert(&end));
     case
 }
 
