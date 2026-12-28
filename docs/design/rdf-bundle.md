@@ -150,9 +150,10 @@ The crate is built in five parts, each with its W3C suites and tests before the 
     a type or every value of a property applies the same one. Remote contexts and
     `@import` only through a loader the caller supplies, cached per document, with a
     depth limit against recursion.
-  - **Blank nodes** need no table: a label that is a valid N-Triples label and doesn't
-    start with `j` stays as written, any other one becomes `jx` and its bytes in
-    hexadecimal, and nodes without `@id` get `jg` and a counter: three disjoint sets.
+  - **Blank nodes** need no table: a label that is a valid N-Triples label stays as
+    written; any other one (or one that begins as these names do), and a node without
+    `@id`, gets `j`, a key random for the document, and the label in hexadecimal or a
+    counter. The other readers do the same, each with a letter of its own.
     Under `rename_blank_nodes` all of them get fresh names, as in the other formats.
   - **Options**: processing mode (1.0, 1.1), `rdfDirection` (none, `i18n-datatype`,
     `compound-literal`), an expand context, the loader, and the parser's base IRI.

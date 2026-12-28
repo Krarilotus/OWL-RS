@@ -4868,7 +4868,9 @@ fn adds_only(
 ) -> StoreResult<bool> {
     use nrese_sparql_syntax::GraphUpdateOperation as Op;
     let request = match op {
-        crate::StatementOp::Add { .. } => return Ok(true),
+        crate::StatementOp::Add { .. } | crate::StatementOp::AddAsWritten { .. } => {
+            return Ok(true);
+        }
         crate::StatementOp::Update(request) => request,
         _ => return Ok(false),
     };
