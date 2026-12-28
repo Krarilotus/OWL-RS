@@ -12,7 +12,8 @@
 //!   with repairs only on request ([`Repair`]), through the mutation pipeline like any
 //!   write ([`readmit`]), or discarded. Resolutions are recorded with what was admitted.
 //! - **Kept** in `quarantine/` of the data directory: one file per load with quarantined
-//!   statements (`load-<id>.jsonl`, written as the load goes and named so when it commits)
+//!   statements (`load-<id>.jsonl`, written as the load goes, made durable under the
+//!   revision the load will have before it publishes, and named so once it is in the store)
 //!   and one log of resolutions (`resolutions.jsonl`). Both survive restarts; checkpoints
 //!   don't touch them. Stores in memory keep them in memory.
 //! - **Cost.** Nothing without errors: the directory and a load's file come with its first
@@ -47,6 +48,9 @@ const RESOLUTIONS: &str = "resolutions.jsonl";
 /// A load's statements until it commits: a file with this extension at a start is from a
 /// load that didn't.
 const PARTIAL: &str = "partial";
+/// A load's file from just before the load publishes until it is decided: named with the
+/// revision the load will have ([`Collector::stage`], [`Quarantine::open`]).
+const WAITING: &str = "waiting";
 /// Quarantined statements a load report names (the first in its files' order).
 pub const EXAMPLES: usize = 5;
 /// Quarantined statements logged one by one (the rest are only counted).
@@ -255,23 +259,17 @@ pub struct Quarantine {
     placement_faults: PlacementFaults,
 }
 
-/// Test hooks for placing a load's file: each fails the next commit that reaches its step.
+/// Test hooks for placing a load's file: each fails the next load that reaches its step.
 #[cfg(any(test, feature = "fault-points"))]
 #[derive(Debug, Default)]
 struct PlacementFaults {
-    /// The rename moves the file, then reports an error.
+    /// The rename to the waiting name moves the file, then reports an error.
     rename: std::sync::atomic::AtomicBool,
-    /// The rename reports an error without moving the file, and the check whether it moved
-    /// the file fails.
-    unmoved_rename: std::sync::atomic::AtomicBool,
-    /// The check whether a rename that reported an error moved the file.
-    existence: std::sync::atomic::AtomicBool,
-    /// Where a commit whose placement failed stops, holding the state lock: it sends on the
-    /// first once there, and goes on once the second receives a message or is disconnected.
-    pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
-    /// The directory's sync after the rename.
+    /// The rename from the waiting name to the listed one fails without moving the file.
+    naming: std::sync::atomic::AtomicBool,
+    /// The directory's sync after the rename to the waiting name.
     sync: std::sync::atomic::AtomicBool,
-    /// The removal of a file placed but not made durable.
+    /// The removal of a refused load's waiting file.
     removal: std::sync::atomic::AtomicBool,
 }
 
@@ -284,8 +282,7 @@ struct State {
     deciding: std::collections::HashSet<String>,
     /// Statements quarantined, resolved or not, of the loads in `counted`.
     total: u64,
-    /// The loads whose statements `total` counts: a load's records can be listed without
-    /// being counted ([`Collector::commit`]).
+    /// The loads whose statements `total` counts.
     counted: std::collections::HashSet<String>,
 }
 
@@ -295,7 +292,9 @@ impl Quarantine {
     /// where the store holds its revision ([`readmit`]): one logged past `recovered` (its
     /// commit's record never made durable, lost under `OsBuffered`, or an older image under
     /// this quarantine) is open again, and taken out of the log before this returns, so that no
-    /// later commit at that revision brings it back.
+    /// later commit at that revision brings it back. A load's file that still waits for its
+    /// revision ([`Collector::stage`]) is decided here, once, and durably: kept under its
+    /// listed name where the store holds its load ([`holds_load`]), dropped otherwise.
     pub(crate) fn open(
         dir: Option<&Path>,
         recovered: u64,
@@ -307,6 +306,24 @@ impl Quarantine {
             for path in load_files(dir, PARTIAL)? {
                 tracing::warn!(file = %path.display(), "dropped the quarantine of a load that didn't commit");
                 fs::remove_file(&path)?;
+            }
+            let mut decided = false;
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                let Some((load, revision)) = waiting_for(&path) else {
+                    continue;
+                };
+                // Empty: a refused load's, withdrawn ([`Collector::withdraw`]).
+                if fs::metadata(&path)?.len() > 0 && holds_load(recovered, revision) {
+                    nrese_engine::place::rename(&path, &dir.join(format!("load-{load}.jsonl")))?;
+                } else {
+                    tracing::warn!(file = %path.display(), recovered, "dropped the quarantine of a load the store doesn't hold");
+                    fs::remove_file(&path)?;
+                }
+                decided = true;
+            }
+            if decided {
+                nrese_engine::place::sync_dir(dir)?;
             }
             for path in load_files(dir, "jsonl")? {
                 state.total += BufReader::new(File::open(&path)?)
@@ -407,61 +424,35 @@ impl Quarantine {
         })
     }
 
-    /// Test hook for a simulated failure committing this repository's next nonempty quarantine.
+    /// Test hook for a simulated failure making this repository's next nonempty quarantine
+    /// durable before its load publishes.
     #[cfg(feature = "fault-points")]
     pub fn fail_next_commit(&self) {
         self.fail_commit.store(true, Ordering::Relaxed);
     }
 
-    /// Test hook: the next rename of a load's file into place moves it, then reports an error.
+    /// Test hook: the next rename of a load's file to its waiting name moves it, then reports
+    /// an error.
     #[cfg(any(test, feature = "fault-points"))]
     pub fn fail_next_rename_after_moving(&self) {
         self.placement_faults.rename.store(true, Ordering::Relaxed);
     }
 
-    /// Test hook: the next rename of a load's file into place fails without moving it, and the
-    /// check whether it moved the file fails too.
+    /// Test hook: the next rename of a load's file from its waiting name to its listed one,
+    /// after the load, fails without moving it.
     #[cfg(any(test, feature = "fault-points"))]
-    pub fn fail_next_rename_and_existence_check(&self) {
-        self.placement_faults
-            .unmoved_rename
-            .store(true, Ordering::Relaxed);
+    pub fn fail_next_naming(&self) {
+        self.placement_faults.naming.store(true, Ordering::Relaxed);
     }
 
-    /// Test hook: the next check whether a rename that reported an error moved the load's
-    /// file fails.
-    #[cfg(any(test, feature = "fault-points"))]
-    pub fn fail_next_existence_check(&self) {
-        self.placement_faults
-            .existence
-            .store(true, Ordering::Relaxed);
-    }
-
-    /// Test hook: the next commit whose placement fails stops, holding the state lock,
-    /// between placing its file and taking it back or keeping it. The receiver returned gets
-    /// a message once it has stopped; it goes on once the sender returned sends one or is
-    /// dropped.
-    #[cfg(any(test, feature = "fault-points"))]
-    pub fn pause_next_placement_failure(
-        &self,
-    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
-        let (stopped, at_pause) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        *self
-            .placement_faults
-            .pause
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((stopped, released));
-        (at_pause, release)
-    }
-
-    /// Test hook: the next sync of the directory after a load's file is renamed into it fails.
+    /// Test hook: the next sync of the directory after a load's file is renamed to its waiting
+    /// name fails.
     #[cfg(any(test, feature = "fault-points"))]
     pub fn fail_next_placement_sync(&self) {
         self.placement_faults.sync.store(true, Ordering::Relaxed);
     }
 
-    /// Test hook: the next removal of a load's file placed but not made durable fails.
+    /// Test hook: the next removal of a refused load's waiting file fails.
     #[cfg(any(test, feature = "fault-points"))]
     pub fn fail_next_record_removal(&self) {
         self.placement_faults.removal.store(true, Ordering::Relaxed);
@@ -472,9 +463,8 @@ impl Quarantine {
     }
 
     /// Quarantined statements not resolved yet: those counted, less the resolutions of
-    /// their loads' statements. A statement listed but not counted can be resolved too (a
-    /// file never seen under its name, `Collector::commit`); its resolution lowers no
-    /// count. The resolutions are counted at each call, not kept: no hot path asks for it.
+    /// their loads' statements. The resolutions are counted at each call, not kept: no hot
+    /// path asks for it.
     pub fn open_count(&self) -> u64 {
         let state = self.state();
         let resolved = state
@@ -1004,6 +994,21 @@ fn load_files(dir: &Path, extension: &str) -> StoreResult<Vec<PathBuf>> {
     Ok(files.into_iter().map(|(_, _, path)| path).collect())
 }
 
+/// The load and the revision of a load's file that waits for its decision,
+/// `load-<load>.<revision>.waiting` ([`Collector::stage`]).
+fn waiting_for(path: &Path) -> Option<(&str, u64)> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_prefix("load-")?.strip_suffix(WAITING)?;
+    let (load, revision) = stem.strip_suffix('.')?.rsplit_once('.')?;
+    Some((load, revision.parse().ok()?))
+}
+
+/// Whether a store recovered at `recovered` holds the load whose file waits for `revision`:
+/// the one comparison that decides about a waiting file ([`Quarantine::open`]).
+fn holds_load(recovered: u64, revision: u64) -> bool {
+    revision <= recovered
+}
+
 /// The load of the quarantined statement `id`, named `<load>.<file>.<offset>`
 /// ([`Collector::add`]).
 fn statement_load(id: &str) -> &str {
@@ -1261,100 +1266,29 @@ pub(crate) struct LoadFile {
     pub base: Option<String>,
 }
 
-/// An I/O failure committing one load's quarantine records.
+/// An I/O failure making one load's quarantine records durable before it publishes: the load
+/// is refused, and none of its records is listed ([`Collector::stage`]).
 #[derive(Debug, thiserror::Error)]
-pub enum QuarantineCommitError {
-    /// None of the load's records is listed, now or after a power loss.
-    #[error(transparent)]
-    NotListed(#[from] io::Error),
-    /// The load's records are listed under `load`, or may be after a power loss: its file was
-    /// placed, but that wasn't made durable, or taking it back wasn't.
-    #[error("{reason}")]
-    PossiblyListed {
-        #[source]
-        reason: io::Error,
-        load: String,
-        /// The load's file under its listed name, as the store named it.
-        file: PathBuf,
-        /// The file was seen under that name, and its records are listed and counted.
-        seen: bool,
-    },
-}
+#[error(transparent)]
+pub struct QuarantineCommitError(#[from] io::Error);
 
 impl QuarantineCommitError {
-    /// Tells the caller what happened when the load published no RDF changes; `retry_action`
-    /// is how the caller sends it again, a verb whose `-ing` form is regular (`send`, `load`).
-    /// The file the load's quarantine may have been kept as is named relative to the
-    /// server's data directory `data_dir` (without one, relative to the store's, and the
-    /// message says which).
-    pub fn unpublished_message(&self, retry_action: &str, data_dir: Option<&Path>) -> String {
-        let advice = match self {
-            Self::NotListed(_) => {
-                format!("It's safe to {retry_action} it again once the cause is resolved.")
-            }
-            Self::PossiblyListed { file, .. } => format!(
-                "This load's quarantine may have been kept as {}. If that file is there, don't {retry_action} it again. If it isn't, {retry_action}ing it again is safe. If the server restarts before you {retry_action} it again, check again.",
-                kept_as(file, data_dir)
-            ),
-        };
+    /// Tells the caller that the load published nothing; `retry_action` is how the caller
+    /// sends it again (`send`, `load`).
+    pub fn unpublished_message(&self, retry_action: &str) -> String {
         format!(
-            "the load published nothing. The quarantine record couldn't be kept: {self}. {advice}"
+            "the load published nothing. The quarantine record couldn't be kept: {self}. It's safe to {retry_action} it again once the cause is resolved."
         )
-    }
-
-    /// Tells the caller what happened when the load published `revision`, and what failed
-    /// `then` (a sentence with a leading space, or nothing); `retry_action` as in
-    /// [`Self::unpublished_message`].
-    pub fn published_message(&self, revision: u64, then: &str, retry_action: &str) -> String {
-        format!(
-            "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {self}.{}{then} Don't {retry_action} it again.",
-            self.published_note()
-        )
-    }
-
-    /// For a load that published: a sentence naming the load its records are (or, its file
-    /// unseen, may be) listed under, with a leading space, or nothing if none is.
-    pub fn published_note(&self) -> String {
-        match self {
-            Self::NotListed(_) => String::new(),
-            Self::PossiblyListed {
-                load, seen: true, ..
-            } => format!(
-                " This load's records are listed under load ID {load}, but a power loss may lose them."
-            ),
-            Self::PossiblyListed { load, .. } => {
-                format!(" This load's records may be listed under load ID {load}.")
-            }
-        }
     }
 }
 
-/// `file`, a load's file, and the directory it is named in: its path below the server's
-/// data directory `data_dir`, or (without `data_dir`, or one it isn't below) its path in
-/// its store's. Never a path on the server's file system as a whole. Its parts are joined
-/// with `/` on every system, so the answer is one text wherever the server runs.
-fn kept_as(file: &Path, data_dir: Option<&Path>) -> String {
-    match data_dir.and_then(|data_dir| file.strip_prefix(data_dir).ok()) {
-        Some(file) => {
-            let parts: Vec<_> = file
-                .components()
-                .map(|part| part.as_os_str().to_string_lossy())
-                .collect();
-            format!("{} in the server's data directory", parts.join("/"))
-        }
-        None => format!(
-            "{DIR}/{} in the store's data directory",
-            file.file_name().unwrap_or_default().to_string_lossy()
-        ),
-    }
-}
-
-/// The quarantine of one load: its statements go to a file named for the load until it
-/// commits ([`Self::commit`]); dropped before, the load leaves nothing.
+/// The quarantine of one load: its statements go to a file named for the load, which waits
+/// for the load's revision before it publishes ([`Self::stage`]) and is listed once the load
+/// is in the store ([`Self::commit`]). Dropped before it waits, the load leaves nothing.
 pub(crate) struct Collector<'q> {
     quarantine: &'q Quarantine,
     load: String,
-    /// The load's file until it commits (on disk).
+    /// The load's file until it waits (on disk).
     partial: Option<PathBuf>,
     files: Vec<LoadFile>,
     target: Option<String>,
@@ -1369,6 +1303,8 @@ pub(crate) struct Collector<'q> {
 struct Collecting {
     /// The load's file, from its first statement (on disk).
     out: Option<BufWriter<File>>,
+    /// Its waiting name, from the rename to it ([`Collector::stage`]).
+    waiting: Option<PathBuf>,
     /// The statements (in memory).
     held: Vec<QuarantinedStatement>,
     /// The file of the load read again last, open for its next statements. A load reads its files
@@ -1509,119 +1445,105 @@ impl Collector<'_> {
         Ok(())
     }
 
-    /// The load committed: its statements join the quarantine. Returns what it quarantined.
-    /// `published`: the load published changes. If its file's placement isn't made durable,
-    /// a load that published keeps its file listed, for review; one that published nothing
-    /// takes it back, so that sending it again doesn't list its statements twice.
-    pub(crate) fn commit(self, published: bool) -> Result<Quarantined, QuarantineCommitError> {
-        let count = self.count.load(Ordering::Relaxed);
+    /// Before the load publishes `revision` (or, changing nothing, keeps it): its file written,
+    /// synced and named as waiting for that revision, so that whatever follows, this process
+    /// or the next open decides about it ([`Self::commit`], [`Self::withdraw`],
+    /// [`Quarantine::open`]). A load without a file pays nothing. An error refuses the load,
+    /// which then withdraws the file.
+    pub(crate) fn stage(&self, revision: u64) -> Result<(), QuarantineCommitError> {
         #[cfg(feature = "fault-points")]
-        if count > 0 && self.quarantine.fail_commit.swap(false, Ordering::Relaxed) {
+        if self.count.load(Ordering::Relaxed) > 0
+            && self.quarantine.fail_commit.swap(false, Ordering::Relaxed)
+        {
             return Err(io::Error::other("simulated failure").into());
         }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let (Some(out), Some(partial)) = (inner.out.take(), &self.partial) else {
+            return Ok(());
+        };
+        let file = out.into_inner().map_err(|error| error.into_error())?;
+        file.sync_data()?;
+        drop(file);
+        let dir = partial.parent().expect("in the quarantine directory");
+        let waiting = dir.join(format!("load-{}.{revision}.{WAITING}", self.load));
+        // Set first: a rename that reports an error may have moved the file anyway (Windows'
+        // write-through move).
+        inner.waiting = Some(waiting.clone());
+        self.rename_into_place(partial, &waiting)?;
+        Ok(self.sync_placement(dir)?)
+    }
+
+    /// The load is in the store (published, or changing nothing): its statements join the
+    /// quarantine, its file under its listed name. Returns what it quarantined. A rename that
+    /// fails leaves the file waiting, listed from the next open on.
+    pub(crate) fn commit(self) -> Quarantined {
+        let count = self.count.load(Ordering::Relaxed);
         let mut inner =
             std::mem::take(&mut *self.inner.lock().unwrap_or_else(PoisonError::into_inner));
         if count == 0 {
-            return Ok(Quarantined::default());
+            return Quarantined::default();
         }
-        let partial = if let (Some(out), Some(partial)) = (inner.out.take(), &self.partial) {
-            let file = out.into_inner().map_err(|error| error.into_error())?;
-            file.sync_data()?;
-            drop(file);
-            Some(partial)
-        } else {
-            None
-        };
-        // Held from the rename through the syncs, and a listing reads the directory under it
-        // ([`Quarantine::each`]): no listing sees a file that is then taken back. The cost:
-        // listings wait behind one load's directory syncs.
+        // A listing reads the directory under the state lock ([`Quarantine::each`]).
         let mut state = self.quarantine.state();
-        if let Some(partial) = partial {
-            // Durably named before the load is acknowledged: a
-            // load of only invalid statements publishes nothing else.
-            let listed = partial.with_extension("jsonl");
-            let dir = partial.parent().expect("in the quarantine directory");
-            // On failure, also whether the file was seen under its listed name.
-            let placed = match self.rename_into_place(partial, &listed) {
-                Ok(()) => self.sync_placement(dir).map_err(|reason| (reason, true)),
-                // A rename that reports an error may have moved the file anyway (Windows'
-                // write-through move): listed, it is a placement not made durable. If
-                // looking for it fails, it may be listed, but it wasn't seen.
-                Err(error) => match self.listed_exists(&listed) {
-                    Ok(false) => return Err(error.into()),
-                    seen => Err((error, seen.is_ok())),
-                },
-            };
-            if let Err((reason, seen)) = placed {
-                #[cfg(any(test, feature = "fault-points"))]
-                self.pause_at_placement_failure();
-                let withdrawal = match published {
-                    true => Withdrawal::Kept,
-                    false => self.withdraw(&listed, dir),
-                };
-                let seen = match withdrawal {
-                    Withdrawal::Done => return Err(reason.into()),
-                    Withdrawal::Unsynced => false,
-                    Withdrawal::Kept => seen,
-                };
-                if seen {
-                    state.total += count;
-                    state.counted.insert(self.load.clone());
-                }
-                return Err(QuarantineCommitError::PossiblyListed {
-                    reason,
-                    load: self.load.clone(),
-                    file: listed,
-                    seen,
-                });
+        let named = inner.waiting.take().is_none_or(|waiting| {
+            let listed = waiting.with_file_name(format!("load-{}.jsonl", self.load));
+            let named = self.name(&waiting, &listed);
+            if let Err(error) = &named {
+                tracing::warn!(load = %self.load, %error, "a load's quarantine is listed once the store opens again");
             }
+            named.is_ok()
+        });
+        if named {
+            state.held.append(&mut inner.held);
+            state.total += count;
+            state.counted.insert(self.load.clone());
         }
-        state.held.append(&mut inner.held);
-        state.total += count;
-        state.counted.insert(self.load.clone());
         drop(state);
-        Ok(Quarantined {
+        Quarantined {
             load: Some(self.load.clone()),
             count,
             // Never none beside a record: who asks whether anything was lost is told so.
             lost: (inner.lost.0.max(1), inner.lost.1 || inner.lost.0 == 0),
             examples: inner.examples.drain(..).map(|(_, s)| s).collect(),
-        })
-    }
-
-    /// Takes back the load's file `listed`, placed in `dir` but not made durable: removes it,
-    /// then syncs `dir` so that a power loss doesn't bring it back. Best effort.
-    fn withdraw(&self, listed: &Path, dir: &Path) -> Withdrawal {
-        match self.remove_record(listed) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(load = %self.load, %error, "couldn't remove an unsynced quarantine record");
-                return Withdrawal::Kept;
-            }
-        }
-        match nrese_engine::place::sync_dir(dir) {
-            Ok(()) => Withdrawal::Done,
-            Err(error) => {
-                tracing::warn!(load = %self.load, %error, "couldn't sync the removal of an unsynced quarantine record");
-                Withdrawal::Unsynced
-            }
         }
     }
 
-    /// Moves the load's file `partial` to its listed name `listed`.
-    fn rename_into_place(&self, partial: &Path, listed: &Path) -> io::Result<()> {
-        #[cfg(any(test, feature = "fault-points"))]
-        // Left set: the existence check that follows fails too, and ends it.
-        if self
-            .quarantine
-            .placement_faults
-            .unmoved_rename
-            .load(Ordering::Relaxed)
-        {
-            return Err(io::Error::other("the rename failed (a test's)"));
+    /// The load was refused: a later commit takes the revision its file waits for, so no open
+    /// may keep it. The file is emptied and synced first, which an open reads as withdrawn,
+    /// then removed; what can't be withdrawn is logged.
+    pub(crate) fn withdraw(self) {
+        let waiting = (self.inner.lock().unwrap_or_else(PoisonError::into_inner))
+            .waiting
+            .take();
+        let Some(waiting) = waiting else {
+            return;
+        };
+        let missing = |result: io::Result<()>| match result {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+        let emptied = fs::OpenOptions::new()
+            .write(true)
+            .open(&waiting)
+            .and_then(|file| {
+                file.set_len(0)?;
+                file.sync_data()
+            });
+        let withdrawn = match (missing(emptied), missing(self.remove_record(&waiting))) {
+            (Ok(()), _) => Ok(()),
+            (Err(_), Ok(())) => nrese_engine::place::sync_dir(
+                waiting.parent().expect("in the quarantine directory"),
+            ),
+            (Err(error), Err(_)) => Err(error),
+        };
+        if let Err(error) = withdrawn {
+            tracing::error!(file = %waiting.display(), %error, "couldn't withdraw a refused load's quarantine: the next open may list its statements");
         }
-        nrese_engine::place::rename(partial, listed)?;
+    }
+
+    /// Moves the load's file `partial` to its waiting name `waiting`.
+    fn rename_into_place(&self, partial: &Path, waiting: &Path) -> io::Result<()> {
+        nrese_engine::place::rename(partial, waiting)?;
         #[cfg(any(test, feature = "fault-points"))]
         if self
             .quarantine
@@ -1636,47 +1558,18 @@ impl Collector<'_> {
         Ok(())
     }
 
-    /// Whether the load's file is under its listed name `listed`.
-    fn listed_exists(&self, listed: &Path) -> io::Result<bool> {
+    /// Moves the load's file from its waiting name `waiting` to its listed name `listed`.
+    fn name(&self, waiting: &Path, listed: &Path) -> io::Result<()> {
         #[cfg(any(test, feature = "fault-points"))]
         if self
             .quarantine
             .placement_faults
-            .unmoved_rename
+            .naming
             .swap(false, Ordering::Relaxed)
         {
-            return Err(io::Error::other(
-                "looking for the load's file failed (a test's)",
-            ));
+            return Err(io::Error::other("the rename failed (a test's)"));
         }
-        #[cfg(any(test, feature = "fault-points"))]
-        if self
-            .quarantine
-            .placement_faults
-            .existence
-            .swap(false, Ordering::Relaxed)
-        {
-            return Err(io::Error::other(
-                "looking for the load's file failed (a test's)",
-            ));
-        }
-        listed.try_exists()
-    }
-
-    /// Waits where [`Quarantine::pause_next_placement_failure`] set a pause, if it did.
-    #[cfg(any(test, feature = "fault-points"))]
-    fn pause_at_placement_failure(&self) {
-        let pause = self
-            .quarantine
-            .placement_faults
-            .pause
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some((stopped, released)) = pause {
-            let _ = stopped.send(());
-            let _ = released.recv();
-        }
+        nrese_engine::place::rename(waiting, listed)
     }
 
     /// Makes the load's file, just renamed into `dir`, durably named.
@@ -1695,7 +1588,7 @@ impl Collector<'_> {
         nrese_engine::place::sync_dir(dir)
     }
 
-    /// Removes the load's file `path`, placed but not made durable.
+    /// Removes a refused load's file `path`.
     fn remove_record(&self, path: &Path) -> io::Result<()> {
         #[cfg(any(test, feature = "fault-points"))]
         if self
@@ -1713,20 +1606,10 @@ impl Collector<'_> {
     }
 }
 
-/// How far taking back a load's file got ([`Collector::withdraw`]).
-#[derive(Debug, Clone, Copy)]
-enum Withdrawal {
-    /// Removed, durably: nothing of the load is listed, now or after a power loss.
-    Done,
-    /// Removed, but a power loss may bring it back.
-    Unsynced,
-    /// Still listed.
-    Kept,
-}
-
 impl Drop for Collector<'_> {
     fn drop(&mut self) {
-        // Committed, the file was renamed; otherwise the load left nothing.
+        // Waiting, the file was renamed, and is decided by this process or the next open;
+        // otherwise the load left nothing.
         let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
         drop(inner.out.take());
         if let Some(partial) = &self.partial

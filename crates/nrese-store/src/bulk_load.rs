@@ -333,10 +333,18 @@ pub(crate) fn bulk_load(
         Ok(withheld)
     });
     let summary = prepared
+        .map_err(StoreError::from)
         .and_then(|load| {
+            // What it left out, durable under the revision it will have, before it publishes.
+            if let Some(collector) = &collector {
+                let revision = load.snapshot().revision();
+                collector
+                    .stage(revision)
+                    .map_err(StoreError::LoadQuarantineNotRecorded)?;
+            }
             let certificate = load.snapshot().certificate().cloned();
             quad_count = load.snapshot().len_in(ReadModel::Asserted);
-            load.adopt(certificate)
+            Ok(load.adopt(certificate)?)
         })
         .map(|finished| finished.summary());
     let published = run.publication.installed();
@@ -347,15 +355,23 @@ pub(crate) fn bulk_load(
     let repaired = repaired.unwrap_or_default();
     progress.repaired.store(repaired.count, Ordering::Relaxed);
     memory::release_all();
-    let summary = summary?;
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::BEFORE_QUARANTINE_COMMIT);
-    // A no-op load can still have a quarantine to record.
-    let quarantined = collector
-        .map(|collector| collector.commit(published))
-        .transpose()
-        .map_err(StoreError::LoadQuarantineNotRecorded)?
-        .unwrap_or_default();
+    // The list follows the load: listed where the load is in the store (a no-op load too),
+    // left waiting for the next open where that is unknown, withdrawn where it was refused.
+    let quarantined = match (collector, &summary) {
+        (None, _) => Default::default(),
+        (Some(collector), Err(error)) if error.is_unsettled() => {
+            drop(collector);
+            Default::default()
+        }
+        (Some(collector), Err(_)) if !published => {
+            collector.withdraw();
+            Default::default()
+        }
+        (Some(collector), _) => collector.commit(),
+    };
+    let summary = summary?;
     if quarantined.count > 0 {
         tracing::warn!(
             records = quarantined.count,

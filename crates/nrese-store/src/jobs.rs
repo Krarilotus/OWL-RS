@@ -39,15 +39,11 @@ impl JobFailure {
     /// How a load's error ends its job. Only a load that stopped for its cancellation ends
     /// cancelled. Every other error is a failure with its message, and an unpublished load
     /// whose quarantine record couldn't be kept says how to `retry_action` it again.
-    pub fn of_load(
-        error: crate::StoreError,
-        retry_action: &str,
-        data_dir: Option<&std::path::Path>,
-    ) -> Self {
+    pub fn of_load(error: crate::StoreError, retry_action: &str) -> Self {
         match error {
             crate::StoreError::LoadCancelled => Self::Cancelled,
             crate::StoreError::LoadQuarantineNotRecorded(error) => {
-                Self::Failed(error.unpublished_message(retry_action, data_dir))
+                Self::Failed(error.unpublished_message(retry_action))
             }
             error => Self::Failed(error.to_string()),
         }
