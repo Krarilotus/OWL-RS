@@ -50,13 +50,14 @@ fn admissible(c: &Clause, equality: bool) -> bool {
 }
 
 /// The Horn part's consequences over `classes` (sorted), or `None` if the context core
-/// takes none of it; the context core runs with `core` (its proofs off) on `workers`.
+/// takes none of it; the context core runs with `core` (its proofs off) on `workers`. `run`
+/// says when the whole classification is stopped; `core`'s budget is only a share of its time.
 pub fn horn_lower_bound(
     normalised: &Normalised,
     classes: &[Term],
     core: &crate::context::Options,
     workers: &nrese_exec::workers::Workers,
-    cancel: Option<crate::Cancel>,
+    run: &crate::tableau::Config,
 ) -> Option<Lower> {
     let all = &normalised.clauses;
     let budget = core.budget.clone();
@@ -87,20 +88,13 @@ pub fn horn_lower_bound(
         proofs: false,
         ..core.clone()
     };
-    if let Some(l) = saturate(
-        normalised,
-        kept,
-        classes,
-        &with(first),
-        workers,
-        cancel.clone(),
-    ) {
+    if let Some(l) = saturate(normalised, kept, classes, &with(first), workers, run) {
         return Some(l);
     }
     if all_horn {
         return None;
     }
-    saturate(normalised, horn, classes, &with(budget), workers, cancel)
+    saturate(normalised, horn, classes, &with(budget), workers, run)
 }
 
 /// The context core on the clauses `part` (indexes) of `n`, dropping clauses it refuses a
@@ -111,7 +105,7 @@ fn saturate(
     classes: &[Term],
     options: &crate::context::Options,
     workers: &nrese_exec::workers::Workers,
-    cancel: Option<crate::Cancel>,
+    run: &crate::tableau::Config,
 ) -> Option<Lower> {
     let build = |part: &[usize]| {
         let mut subset = Normalised::default();
@@ -126,12 +120,12 @@ fn saturate(
             &build(&part),
             classes,
             options,
-            cancel.clone(),
+            run.cancel.clone(),
             workers,
         ) {
             Ok(saturated) => {
                 let mut lower = lower(&saturated.classification(), classes);
-                exact_for(&mut lower, &saturated, n, &part, classes);
+                exact_for(&mut lower, &saturated, n, &part, classes, run);
                 return Some(lower);
             }
             Err(why) => why,
@@ -182,6 +176,7 @@ fn exact_for(
     n: &Normalised,
     part: &[usize],
     classes: &[Term],
+    run: &crate::tableau::Config,
 ) {
     // Axioms the clauses don't cover: no part of them is exact.
     if n.unsupported
@@ -263,7 +258,7 @@ fn exact_for(
         role_ids.len(),
         local.len()
     ));
-    let untouched = saturated.untouched(&triggers, &role_ids, &local);
+    let untouched = saturated.untouched(&triggers, &role_ids, &local, &|| run.stopped().is_some());
     let names = &saturated.program().names;
     lower.exact_for = classes
         .iter()

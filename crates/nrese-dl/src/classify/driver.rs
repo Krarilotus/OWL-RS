@@ -114,6 +114,7 @@ impl<'a> Driver<'a> {
         let mut lower_top = Vec::new();
         if self.options.horn_lower_bound {
             let t = Instant::now();
+            let run = self.config();
             let core = self.options.core(self.deadline.budget(
                 self.options,
                 // Unlimited: half of what is left of the deadline.
@@ -124,7 +125,7 @@ impl<'a> Driver<'a> {
                 self.classes,
                 &core,
                 &self.options.workers,
-                self.options.tableau.cancel.clone(),
+                &run,
             ) {
                 if lower.inconsistent {
                     return self.inconsistent();

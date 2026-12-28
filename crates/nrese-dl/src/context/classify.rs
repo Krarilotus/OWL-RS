@@ -388,19 +388,20 @@ impl Saturated {
     /// a role in `roles`. The model the calculus builds for the concept then has no
     /// element in a trigger, so clauses left out of the program whose bodies need one
     /// hold in it: what was derived for the concept is all that holds.
-    /// Asked again at each context: past the saturation's budget, no concept.
+    /// `stopped` is asked at each context: once it holds, no concept.
     pub fn untouched(
         &self,
         triggers: &[ConceptId],
         roles: &[super::atoms::RoleId],
         local: &[Local],
+        stopped: &dyn Fn() -> bool,
     ) -> Vec<bool> {
         let triggers: std::collections::HashSet<ConceptId> = triggers.iter().copied().collect();
         let n = self.engine.count();
         let mut tainted = vec![false; n];
         let mut stack = Vec::new();
         for (id, state) in self.engine.states() {
-            if self.engine.out_of_budget() {
+            if stopped() {
                 return vec![false; self.query.len() + 1];
             }
             let c = &state.clauses;
@@ -582,11 +583,12 @@ mod tests {
     use super::*;
     use nrese_owl::ExprId;
 
-    /// Spec ([`Saturated::untouched`]): it asks the budget itself, so cancelled after the
-    /// saturation it calls no class untouched, and what the saturation derived stands. `1 ⊑ 2`,
-    /// `2 ⊑ 3`, with nothing left out.
+    /// Spec ([`Saturated::untouched`]): it asks the run's stop alone. With the saturation's own
+    /// budget spent (here cancelled), a share of the run's, its classes are still found; once the
+    /// run is stopped, none is, and what the saturation derived stands. `1 ⊑ 2`, `2 ⊑ 3`, with
+    /// nothing left out.
     #[test]
-    fn past_its_budget_no_class_is_called_untouched() {
+    fn untouched_classes_are_found_until_the_run_is_stopped() {
         let mut o = Ontology::default();
         for (sub, sup) in [(1, 2), (2, 3)] {
             let class = |o: &mut Ontology, t| ExprId(o.classes.intern(ClassExpr::Class(t)));
@@ -601,10 +603,11 @@ mod tests {
                 .unwrap_or_else(|_| panic!("a Horn ontology"));
         let derived = saturated.classification();
         assert!(derived.subsumptions.contains(&(1, 3)), "{derived:?}");
-        // Three classes and `owl:Thing`.
-        assert_eq!(saturated.untouched(&[], &[], &[]), [true; 4]);
         cancel.cancel();
-        assert_eq!(saturated.untouched(&[], &[], &[]), [false; 4]);
+        assert!(saturated.engine.out_of_budget(), "premise");
+        // Three classes and `owl:Thing`.
+        assert_eq!(saturated.untouched(&[], &[], &[], &|| false), [true; 4]);
+        assert_eq!(saturated.untouched(&[], &[], &[], &|| true), [false; 4]);
         assert_eq!(saturated.classification(), derived);
     }
 }
