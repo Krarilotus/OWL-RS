@@ -106,8 +106,8 @@ async fn a_statement_only_owl2_dl_derives_is_justified_in_every_mode() -> TestRe
 
 /// Spec (docs/design/owl2-dl.md §10: `core` is the intersection of all justifications): where
 /// the rules derive a statement, OWL 2 DL may have justifications they don't know, so no mode
-/// but `one` is `complete`. Here it has one: without the two statements of the rules' only
-/// justification, `:x a :D` still holds.
+/// but `one` is `complete`, and the regime they fall short of is OWL 2 DL's. Here it has one:
+/// without the two statements of the rules' only justification, `:x a :D` still holds.
 #[tokio::test]
 async fn the_rules_justifications_are_not_told_to_be_all_under_owl2_dl() -> TestResult {
     let app = dl_app(DlConfig::default()).await?;
@@ -115,14 +115,18 @@ async fn the_rules_justifications_are_not_told_to_be_all_under_owl2_dl() -> Test
     for mode in MODES {
         let (status, header, body) = explain(&app, ("x", "D"), Some(mode)).await?;
         let complete = mode == "one";
-        let told = header.starts_with("complete;");
+        let told = match complete {
+            true => "complete; regime=owl2-rl",
+            false => "sound-only; regime=owl2-dl;",
+        };
         let set = match body.get("statements") {
             Some(statements) => statements,
             None => &body["justifications"][0],
         };
         if status != StatusCode::OK
             || set.as_array().map(Vec::len) != Some(2)
-            || (body["complete"] == true, told) != (complete, complete)
+            || body["complete"] != complete
+            || !header.starts_with(told)
             || body.get("owl2_dl").is_some()
         {
             wrong.push(format!("{mode}: {status}, {header:?}, {body}"));

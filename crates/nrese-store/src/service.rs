@@ -4196,6 +4196,7 @@ impl StoreService {
                 );
             }
             if under_dl && mode != crate::reasoning::JustificationMode::One {
+                status.regime = Some(nrese_sparql::Regime::Owl2Dl);
                 status.incomplete("dl", crate::dl::explain::MORE.to_owned());
             }
             let claim = self.assess(
