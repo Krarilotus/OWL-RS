@@ -340,7 +340,8 @@ class Ends(unittest.TestCase):
         for end, change, of_asked in [
                 (0, {}, {}), (0, unstable, {}), (75, {**unstable, HERE + "/y": [TWO, ONE, TWO, TWO]}, {}), (75, {"plain/control/planted": TWO}, {}),
                 (0, {HERE + "/y": [END] * 4}, {}), (75, {HERE + "/y": [END] * 4, HERE + "/z": [said("no answer in time")] * 4}, {}), (0, {HERE + "/x": [said("complete"), TWO, TWO, TWO]}, {}),
-                (75, {HERE + "/x": [said("complete")] * 4}, {}), (75, {}, {HERE: {**asked, "questions": 1}}), (75, {}, {HERE: {**asked, "checksum": "d"}}), (0, {}, {"owl2-rl/grid": None}), (0, {HERE + "/x": said("complete", "<a>", "<b>", "<c>")}, {}),
+                (75, {HERE + "/x": [said("complete")] * 4}, {}), (75, {}, {HERE: {**asked, "questions": 1}}), (75, {}, {HERE: {**asked, "checksum": "d"}}), (0, {}, {"owl2-rl/grid": None}), (0, {HERE + "/x": [said("sound-only", "<a>")] * 2 + [TWO] * 2}, {}),
+                (1, {HERE + "/x": said("complete", "<a>", "<b>", "<c>")}, {}),
                 (1, {HERE + "/x": ONE}, {}), (1, {HERE + "/x": NO}, {"owl2-rl/grid": None}), (1, {"plain/control/here": TWO}, {}), (1, {"plain/control/here": END}, {}), (1, {"plain/control/planted": END}, {}),
                 (1, {"plain/control/other": ONE}, {}), (1, {HERE + "/x": [TWO, ONE, NO, NO]}, {}), (1, {HERE + "/x": [TWO, None, NO, NO]}, {}), (0, {HERE + "/y": [TWO, TWO, None, None]}, {})]:
             records = [{"id": f"{n}#q", "ordered": False, "answers": a if isinstance(a, list) else [TWO, TWO, a, a]} for n, a in {**good, **change}.items()]
