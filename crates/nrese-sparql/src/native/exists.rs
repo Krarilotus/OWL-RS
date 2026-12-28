@@ -400,7 +400,67 @@ fn split(
     }
 }
 
+/// What `arm` filters if it is what `first`, a basic graph pattern, has no solution for: `{ … FILTER NOT
+/// EXISTS { first } }`, as the OWL 2 QL rewriting adds the solutions only it finds. Evaluation joins that
+/// `EXISTS` ([`correlation_safe`]), so beside `first` in a union its rows are the ones to join.
+pub(super) fn new_beside<'p>(
+    arm: &'p GraphPattern,
+    first: &GraphPattern,
+) -> Option<&'p GraphPattern> {
+    match arm {
+        GraphPattern::Filter {
+            expr: Expression::Not(exists),
+            inner,
+        } if matches!(first, GraphPattern::Bgp { .. })
+            && matches!(&**exists, Expression::Exists(pattern) if **pattern == *first) =>
+        {
+            Some(inner)
+        }
+        _ => None,
+    }
+}
+
+/// Keeps the rows of `solutions` that a row of `found` is compatible with, or the others if not `matching`.
+fn keep_compatible(
+    solutions: &mut Solutions,
+    found: &Solutions,
+    matching: bool,
+) -> NativeResult<()> {
+    let (lk, rk) = shared_columns(solutions, found);
+    let (table, found) = (&mut solutions.table, &found.table);
+    if has_undef(table, &lk) || has_undef(found, &rk) {
+        // An unbound variable isn't put into the pattern: any value matches.
+        let mask = compatible_mask(table, found, &lk, &rk, false)
+            .map_err(crate::QueryEvaluationError::from)?;
+        table.retain_mask(&mask.iter().map(|m| *m == matching).collect::<Vec<_>>());
+        return Ok(());
+    }
+    match matching {
+        true => semi_join_in_place(table, found, &lk, &rk),
+        false => anti_join_in_place(table, found, &lk, &rk),
+    }
+    .map_err(crate::QueryEvaluationError::from)?;
+    Ok(())
+}
+
 impl Context<'_> {
+    /// The rows of `solutions` that none of `found` is compatible with.
+    pub(super) fn not_among(
+        &self,
+        mut solutions: Solutions,
+        found: &Solutions,
+    ) -> NativeResult<Solutions> {
+        let start = std::time::Instant::now();
+        let input = solutions.table.len();
+        keep_compatible(&mut solutions, found, false)?;
+        if self.trace.is_some() {
+            let detail = format!("the {} row(s) of the pattern before", found.table.len());
+            let estimate = Some((input as f64 * 0.9).round() as u64);
+            self.note("anti join", detail, estimate, solutions.table.len(), start);
+        }
+        Ok(solutions)
+    }
+
     /// A variable no query can name, for a column the executor adds for itself (`what`, one
     /// word: [`nrese_sparql_syntax::internal::variable`]).
     pub(super) fn synthetic(&self, what: &str) -> Variable {
@@ -514,43 +574,28 @@ impl Context<'_> {
             let found = match looked {
                 Some(found) => found,
                 None if self.as_written || shared.is_empty() || !in_default => {
-                    self.exists_eval(pattern)?
+                    self.eval(pattern)?
                 }
                 None => self.eval_set(pattern, &shared)?,
             };
-            let (lk, rk) = shared_columns(&solutions, &found);
-            let names: Vec<String> = lk.iter().map(|&c| solutions.vars[c].to_string()).collect();
+            let shared = shared_columns(&solutions, &found).0;
+            let names = shared.iter().map(|&c| solutions.vars[c].to_string());
+            let names: Vec<String> = names.collect();
             let detail = format!(
                 "EXISTS {how}, as a set of {} row(s) over {}",
                 found.table.len(),
                 names.join(" ")
             );
-            if !has_undef(&solutions.table, &lk) && !has_undef(&found.table, &rk) {
-                match keep_matching {
-                    true => semi_join_in_place(&mut solutions.table, &found.table, &lk, &rk),
-                    false => anti_join_in_place(&mut solutions.table, &found.table, &lk, &rk),
-                }
-                .map_err(crate::QueryEvaluationError::from)?;
-                self.consumed(found);
-                note(joined, detail, solutions.table.len());
-                return Ok(solutions);
-            }
-            // An unbound variable isn't put into the pattern: any value matches.
-            let mask = compatible_mask(&solutions.table, &found.table, &lk, &rk, false)
-                .map_err(crate::QueryEvaluationError::from)?;
+            keep_compatible(&mut solutions, &found, keep_matching)?;
             self.consumed(found);
-            let kept = mask.iter().filter(|m| **m == keep_matching).count();
-            note(joined, detail, kept);
-            mask
+            note(joined, detail, solutions.table.len());
+            return Ok(solutions);
         };
-        if correlated {
-            let kept = mask.iter().filter(|m| **m == keep_matching).count();
-            let detail = "the pattern once, joined to the rows' distinct values".to_owned();
-            note("correlated exists", detail, kept);
-        }
         solutions
             .table
             .retain_mask(&mask.iter().map(|m| *m == keep_matching).collect::<Vec<_>>());
+        let detail = "the pattern once, joined to the rows' distinct values".to_owned();
+        note("correlated exists", detail, solutions.table.len());
         Ok(solutions)
     }
 
@@ -636,8 +681,7 @@ impl Context<'_> {
         // The sort's scratch, then the mask in its place: a byte a value, less than the scratch.
         let refused = crate::QueryEvaluationError::MemoryLimit;
         let mut held = Reservation::new(&*self.budget);
-        held.charge(sort_scratch_bytes(&keys.table))
-            .map_err(refused)?;
+        self.charge(&mut held, sort_scratch_bytes(&keys.table))?;
         keys.table.dedup();
         let asked = keys.table.len();
         held.resize(asked).map_err(refused)?;
@@ -696,14 +740,6 @@ impl Context<'_> {
             );
         }
         Ok(Some(keys))
-    }
-
-    /// `pattern`, an `EXISTS`' own, evaluated: marked for the calls in it.
-    fn exists_eval(&self, pattern: &GraphPattern) -> NativeResult<Solutions> {
-        let outer = self.in_exists.replace(true);
-        let found = self.eval(pattern);
-        self.in_exists.set(outer);
-        found
     }
 
     /// Whether a top filter conjunct of `pattern` reads only variables that the filtered
@@ -776,16 +812,13 @@ impl Context<'_> {
             }
             let substituted = super::substitute::Values::new(self, &terms)?.pattern(pattern);
             self.check_scoped_operators(&substituted)?;
-            let outer = self.in_exists.replace(true);
             let found = match graph {
                 Some(id) => self.in_graph(
                     GraphScope::Named(nrese_engine::TermId::from_raw(id)),
                     &substituted,
-                ),
-                None => self.eval(&substituted),
+                )?,
+                None => self.eval(&substituted)?,
             };
-            self.in_exists.set(outer);
-            let found = found?;
             let holds = !found.table.is_empty();
             self.consumed(found);
             if !per_row {
@@ -816,7 +849,7 @@ impl Context<'_> {
         if correlated.is_empty() {
             let found = match self.looked_up(solutions, pattern)? {
                 Some(found) => found,
-                None => self.exists_eval(pattern)?,
+                None => self.eval(pattern)?,
             };
             let (lk, rk) = shared_columns(solutions, &found);
             let mask = compatible_mask(&solutions.table, &found.table, &lk, &rk, false)
@@ -824,7 +857,7 @@ impl Context<'_> {
             self.consumed(found);
             return Ok(mask);
         }
-        let mut found = self.exists_eval(inner)?;
+        let mut found = self.eval(inner)?;
         for conjunct in local {
             found = self.filter(found, conjunct)?;
         }
@@ -901,17 +934,9 @@ impl Context<'_> {
         })?;
         let (lk, rk) = shared_columns(&numbered, &right);
         let vars = super::joined_vars(&numbered, &right, &rk);
-        let max_rows = self.row_limit(vars.len());
-        let pairs = outer_join_with_undef(
-            &numbered.table,
-            &right.table,
-            &lk,
-            &rk,
-            None,
-            false,
-            max_rows,
-        )
-        .map_err(|e| self.join_stopped(e, vars.len()))?;
+        let pairs = self.within_rows(vars.len(), |limit| {
+            outer_join_with_undef(&numbered.table, &right.table, &lk, &rk, None, false, limit)
+        })?;
         self.consumed(right);
         let pairs = self.produced(Solutions {
             vars,

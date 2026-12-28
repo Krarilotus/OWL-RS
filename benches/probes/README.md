@@ -2,9 +2,8 @@
 
 Small measurements outside the benchmark suite, each one script with a usage line at its
 top: per-request HTTP latency, large results over HTTP, autocompletion, a count after a
-restart, BSBM over HTTP and in the perf lab, resident memory over a load, load memory
-against the bulk-load budget, the baseline branch against today's, plain against
-FSST-compressed vocabularies.
+restart, BSBM over HTTP and in the perf lab, the baseline branch against today's, plain
+against FSST-compressed vocabularies.
 
 They assume the checks host's layout by default (`~/nrese-bench` with the repository in it
 and datasets under `scratch/`, prepared by `scripts/office/`); `NRESE_BENCH` and

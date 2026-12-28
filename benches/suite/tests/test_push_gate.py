@@ -2087,6 +2087,10 @@ class WindowsJob(Repo):
                  "tracked_changes": "", "job": f"win-{case}", "fleet_host": "win-host", "summary": True},
                 f"SPEC windows-record: case {case}")
             failed = dict([fail.split(":")]) if fail else {}
+            if code == 75:  # no step after it: no other could make a verdict of it
+                self.assertEqual([(s["name"], s["code"]) for s in result["steps"]], [("W3C data", 0), ("build", 75)],
+                                 f"SPEC windows-run: case {case}")
+                continue
             self.assertEqual([(s["name"], s["code"]) for s in result["steps"]],
                              [("W3C data", 0), ("build", int(failed.get("build", 0))),
                               ("clippy", int(failed.get("clippy", 0))), ("test", 0), ("doc tests", 0),

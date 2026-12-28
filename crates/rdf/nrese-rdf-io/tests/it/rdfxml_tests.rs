@@ -175,10 +175,94 @@ fn what_rdf_xml_cant_hold_is_an_error() {
     assert!(write(&parse("<http://e/s> <http://e/p> \"fine\" .")[0]).is_ok());
 }
 
-/// `xml:lang` takes any text in XML, but a literal's language must be a BCP 47 tag: found by
-/// fuzzing (`nrese-fuzz`), the RDF/XML reader took `"bar"@es/wn` and wrote N-Quads that
-/// didn't read back. Now it refuses the document, as the other readers do; unchecked, it
-/// still takes it.
+/// A blank node label N-Triples allows reads back from our own RDF/XML: U+2070, U+200C and
+/// U+1F600 are XML name characters (XML 1.0 §2.3 `NameStartChar`) that aren't letters,
+/// first in a label and inside it.
+#[test]
+fn blank_node_labels_with_non_letter_name_characters_round_trip() {
+    for c in ['\u{2070}', '\u{200C}', '\u{1F600}'] {
+        for label in [format!("{c}a"), format!("a{c}b")] {
+            let text = format!("_:{label} <http://e/p> <http://e/o> .\n");
+            let quads: BTreeSet<Quad> = RdfParser::from_format(RdfFormat::NQuads)
+                .for_slice(text.as_bytes())
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let mut writer = RdfSerializer::from_format(RdfFormat::RdfXml).for_writer(Vec::new());
+            for quad in &quads {
+                writer.serialize_quad(quad).unwrap();
+            }
+            let written = writer.finish().unwrap();
+            let mut back: Dataset = RdfParser::from_format(RdfFormat::RdfXml)
+                .for_slice(&written)
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|error| {
+                    panic!("{label:?}: {error}\n{}", String::from_utf8_lossy(&written))
+                });
+            back.canonicalize();
+            let mut expected: Dataset = quads.into_iter().collect();
+            expected.canonicalize();
+            assert_eq!(
+                back,
+                expected,
+                "{label:?}\n{}",
+                String::from_utf8_lossy(&written)
+            );
+        }
+    }
+}
+
+/// `rdf:nodeID` and `rdf:ID` must be XML names (the RDF/XML grammar's `nodeIdAttr` and
+/// `idAttr`: an `NCName`); `×`, `÷` and
+/// U+037E are outside `NameStartChar` and `NameChar` (XML 1.0 §2.3), first or inside.
+#[test]
+fn names_xml_excludes_are_refused_in_node_ids_and_ids() {
+    let read = |attribute: &str, value: &str| {
+        let document = format!(
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"http://example.com/\">\
+             <rdf:Description {attribute}=\"{value}\"><e:p rdf:resource=\"http://example.com/o\"/></rdf:Description></rdf:RDF>"
+        );
+        RdfParser::from_format(RdfFormat::RdfXml)
+            .with_base_iri("http://example.com/doc")
+            .unwrap()
+            .for_slice(document.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+    };
+    for attribute in ["rdf:nodeID", "rdf:ID"] {
+        assert!(read(attribute, "ab").is_ok(), "{attribute}");
+        for c in ['\u{D7}', '\u{F7}', '\u{37E}'] {
+            for value in [format!("{c}a"), format!("a{c}b")] {
+                assert!(read(attribute, &value).is_err(), "{attribute} {value:?}");
+            }
+        }
+    }
+}
+
+/// An element with a refused term is read on under the same rules: an `rdf:ID` twice in it ends
+/// its count, and one that it shares with a later element takes nothing from that one. Under
+/// another base the same name is another `rdf:ID`.
+#[test]
+fn an_element_read_on_for_its_count_keeps_its_ids_to_itself() {
+    let document = r#"<r:RDF xml:base="urn:x:" xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:">
+<e:C r:about="bad iri"><e:p r:ID="a">1</e:p><e:q r:ID="a">2</e:q></e:C>
+<e:C r:about="urn:s"><e:p r:ID="a">1</e:p></e:C></r:RDF>"#;
+    let rebased = document.replace("<e:q ", "<e:q xml:base=\"urn:y:\" ");
+    // Its class, the first property, and the four statements its `rdf:ID` makes; then the second's.
+    for (document, held) in [(document, (6, true)), (&rebased, (11, false))] {
+        let results: Vec<_> = RdfParser::from_format(RdfFormat::RdfXml)
+            .recovering()
+            .for_slice(document.as_bytes())
+            .collect();
+        let lost: Vec<_> = (results.iter())
+            .filter_map(|result| match result {
+                Err(nrese_rdf_io::RdfParseError::Syntax(error)) => Some(error.statement()?.lost),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lost, [held]);
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 6);
+    }
+}
+
 /// A recovering RDF/XML parser skips the rest of the outermost node element an error is
 /// in, wherever in it the error is (deep inside, or at an end tag), and goes on after it;
 /// XML that isn't well-formed still stops it.
@@ -242,6 +326,10 @@ fn recovering_parsers_skip_bad_node_elements_and_go_on() {
     assert!(subjects(&results).is_empty(), "{results:?}");
 }
 
+/// `xml:lang` takes any text in XML, but a literal's language must be a BCP 47 tag: found by
+/// fuzzing (`nrese-fuzz`), the RDF/XML reader took `"bar"@es/wn` and wrote N-Quads that
+/// didn't read back. Now it refuses the document, as the other readers do; unchecked, it
+/// still takes it.
 #[test]
 fn xml_lang_must_be_a_language_tag() {
     let document = |lang: &str| {

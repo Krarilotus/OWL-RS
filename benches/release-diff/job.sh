@@ -10,8 +10,10 @@ no_verdict() { echo "NO VERDICT: $*" | tee -a "$out/report.txt"; exit 75; }
 export PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=$work/target CARGO_BUILD_JOBS=4 PYTHONDONTWRITEBYTECODE=1 LC_ALL=C.UTF-8
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS NRESE_FUZZ_SEED NRESE_FUZZ_CASES
 
+# From an empty target folder: `git archive` dates files by their commit, older than the other side's build, so cargo could
+# keep that side's crates for this one.
 build() { # SIDE COMMIT: that commit's release build, as bin/SIDE
-  mkdir "$work/$1" && git archive "$2" | tar -x -C "$work/$1" || no_verdict "$1: no source of $2"
+  rm -rf -- "${CARGO_TARGET_DIR:?}" && mkdir "$work/$1" && git archive "$2" | tar -x -C "$work/$1" || no_verdict "$1: no source of $2"
   (cd "$work/$1" && timeout -k 15 2700 cargo build --release --locked -p nrese-server) > "$out/logs/build-$1.log" 2>&1 \
     && mv "$CARGO_TARGET_DIR/release/nrese-server" "$work/bin/$1" || no_verdict "$1 doesn't build"
   echo "$1 $2 tree $(git rev-parse "$2^{tree}") sha256 $(sha256sum < "$work/bin/$1" | cut -c1-16)" >> "$out/builds.txt"
@@ -25,6 +27,8 @@ timeout -k 15 1200 cargo run --locked -p nrese-owl --example release_diff > "$wo
 NRESE_ORACLE_DUMP=$work/dump timeout -k 15 2700 bash scripts/tests-ran.sh cargo test --locked -p nrese-sparql --test it -- --exact \
   $tests::native_results_equal_the_reference_on_random_queries $tests::pushed_filters_equal_the_reference \
   $tests::computed_values_equal_the_reference > "$out/logs/dump.log" 2>&1 || no_verdict "the random queries weren't written"
+# Each test writes a folder of its own. tests-ran.sh passes where one was renamed and another ran.
+[ "$(ls "$work/dump" | wc -l)" = 3 ] || no_verdict "random queries of three tests expected, written: $(ls "$work/dump" | tr '\n' ' ')"
 curl -sSfL --max-time 300 -o "$all" https://www.w3.org/2009/11/owl-test/all.rdf \
   && echo "$(sed -n 's/^OWL_TESTS_SHA256=//p' scripts/fetch-w3c-tests.sh)  $all" | sha256sum -c --quiet - \
   || no_verdict "the W3C OWL 2 test cases don't match their pin"

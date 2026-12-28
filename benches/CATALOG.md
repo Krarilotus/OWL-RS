@@ -56,8 +56,8 @@ materialisation about 100 B per final statement at peak.
 | SPARQL, synthetic | Sparqloscope on our datasets | WatDiv | LUBM materialised, basics mix |
 | SPARQL, real logs | | WDBench (Wikidata, from logs): later, on a cluster | basics mix's hand-written mixes only |
 | Updates, writes under readers | LDBC SPB; commit latency under 0-64 readers (ours) | BSBM explore and update | write scaling, concurrency scorecard, soak |
-| Rule reasoning | LUBM, OWL2Bench RL | real ontologies (DBpedia, YAGO); Datalog graph programs (TC, SG, CSPA) | LUBM, OWL2Bench (QL wrong today) |
-| Incremental maintenance | SSPE, Claros (clique-targeted), LUBM batches | | commit latency on LUBM (`local-bulk.sh`) only |
+| Rule reasoning | LUBM, OWL2Bench RL | real ontologies (DBpedia, YAGO); Datalog graph programs (TC, SG, CSPA) | LUBM, OWL2Bench |
+| Incremental maintenance | SSPE, Claros (clique-targeted), LUBM batches | | commit latency on LUBM: `reasoning/maintenance` (0, 1, 8, 64 readers), `local-bulk.sh` (none); on generated data the fast case `commits-readers` (8) |
 | OWL 2 DL | ORE 2015 | OWL2Bench EL/DL classification; PAGOdA's test suite (query answering) | W3C DL suite, ORE dev subset, random EL |
 | OWL 2 QL / OBDA | | NPD; LUBM∃ | OWL2Bench QL |
 | SHACL | | ERA-SHACL | W3C suite |
@@ -147,7 +147,7 @@ Later goals, from QLever's other strengths (catalogue rows only; no work now):
 | Benchmark | Measures; who publishes | Check | Shows about NRESE | Mark | Now |
 |---|---|---|---|---|---|
 | LDBC SPB 2.0 (BBC) | editorial updates under an RDFS-to-OWL 2 RL ontology with concurrent aggregation agents; GraphDB publishes audited results | the official validator (query results and inference) | per-commit maintenance under readers against GraphDB's design; also needs full-text and GeoSPARQL in the advanced mix | core | planned |
-| Commit latency under readers (ours, report item 20) | commit p50/p99 under 0, 1, 8, 64 readers with the closure complete at every commit; nobody publishes it | committed state equals rematerialisation | the paper's claim | core | partial: `local-bulk.sh` (no readers) |
+| Commit latency under readers (ours, report item 20) | commit p50/p99 under 0, 1, 8, 64 readers with the closure complete at every commit; nobody publishes it | committed state equals rematerialisation | the paper's claim | core | partial: `reasoning/maintenance/maintenance.py` (0, 1, 8, 64 readers); 8 readers in the fast case `commits-readers` |
 | BSBM explore and update | the explore mix with updates interleaved, multi-client | qualification mode | write throughput without reasoning against others | representative | probes only |
 | Write scaling | single and batch writes at 1 M, 10 M | statements read back | P1 gate (< 5 ms at 10 M) | covered | ready |
 | Concurrency scorecard | throughput with concurrent clients, writes under read load | counts | | covered | `competitors/scorecard.sh` |
@@ -375,7 +375,7 @@ about 30 min per system. This is QLever's and Virtuoso's home turf.
 
 | Benchmark | Measures | Check | Mark | Now |
 |---|---|---|---|---|
-| Memory-budget series (report item 20): LUBM 1000 load, reasoning and queries under 16, 12, 8, 6, 4, 2 GB caps | the slowdown curve, or where it stops | the same closure and answers as uncapped | core | bulk-load budget measured on DBpedia only (5.47 → 4.02 GB peak, +18 % time) |
+| Memory-budget series (report item 20): LUBM 1000 load, reasoning and queries under 16, 12, 8, 6, 4, 2 GB caps | the slowdown curve, or where it stops | the same closure and answers as uncapped | core | a bulk load under its budget only: the fast cases `mem-load-2g-spill` and `mem-load-20m-2g-spill` |
 | WDBench under a cap | real queries on 1.2 B statements with less RAM than the data | counts | representative; later, on a cluster | – |
 | Wikidata truthy | 8 B statements on one node | counts | later (a cluster) | – |
 
@@ -681,7 +681,7 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `fits` | memory | rdfs | none: NRESE's own column |  | 131,072 rows of one pattern, half stated and half inferred, read after a commit elsewhere under a memory limit of 2.76 MB: the least that v1.5.0 answers under, and 5 %. The case passes where the query is answered; its time says little. The loaded store isn't asked, as it needs 4.2 MB |
 | `ten-patterns` | query | none | none: NRESE's own column |  | one query of ten triple patterns around one subject, one row, repeated with the result cache on. What is timed is the key of a query of ten patterns and its lookup, without parsing and planning. A watch |
 | `filter-ids` | operator | none | none: NRESE's own column |  | a FILTER with an OR that is decided on ids, without a term's text, over 100,000 rows of which it keeps one in a hundred: its cost a row |
-| `exists-ql` | query | owl2-ql | none: NRESE's own column |  | FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL: what preparing a tiny one costs. Five rows have a value that isn't inside, and fail |
+| `exists-ql` | query | owl2-ql | none: NRESE's own column |  | FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL, beside 200,000 statements that it doesn't touch: what preparing a tiny one costs in a store like a user's. Five rows have a value that isn't inside, and fail |
 | `exists-ql-large` | query | owl2-ql | none: NRESE's own column |  | FILTER NOT EXISTS over 300 outer rows and two patterns of 100,000 rows each, of which three join, under OWL 2 QL: the walk over the inner patterns' groups. The rows without a value and three others fail |
 | `tiny-ql` | query | owl2-ql | none: NRESE's own column |  | three questions of 2 to 20 rows under OWL 2 QL over a property that an axiom generates: a join, a join with a text search, and a FILTER EXISTS with a text search inside. So short that preparing one shows, which longer queries hide. In each some rows fail |
 | `search-forms-ql` | query | owl2-ql | none: NRESE's own column |  | a text search in five forms under OWL 2 QL, over a property that an axiom generates: alone; joined with that property, written as a list with one output and with three; beside a join that shares nothing with it; and with three outputs beside every statement of the property. 2 to 60 rows, and 3,060 for the last |
@@ -718,6 +718,7 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `checkpoint-under-readers-w1` | concurrency | none | none: NRESE's own column |  | checkpoint-under-readers on a pool of one thread: the checkpoint's thread is the pool's only one |
 | `cache-replay` | cache | none | qlever: plain | QLever | a repeating query log (1,000 entries: a few queries recurring by a power law, a long tail of lookups) replayed in order with NRESE's result cache off and on (256 MiB) |
 | `cache-never-repeated` | cache | none | none: NRESE's own column |  | what the result cache costs queries that never repeat: two stars, an OPTIONAL chain and two aggregates, each timed once per process, with the cache off and at the size a store has by default. The time is the sum of the five first runs; a run's observations name each query's own. No timed run is answered from the cache (cache_hits). A difference is what filling it costs, and with it the effect of the untimed runs between the queries: each query runs again once its time is taken, for its answer and its plan, in full with the cache off and mostly from the cache with it on |
+| `kept-answers` | cache | none | none: NRESE's own column |  | a query that hasn't been asked, computed and its answer kept: 2,000 rows with a computed text in each, the same rows without it, and 10,000 points in time. The cache has the size a store has by default and is emptied before each execution |
 | `cache-replay-cached` | cache | none | none: NRESE's own column |  | the same query log with the result cache on (256 MiB) alone, checked: a recurring query is answered from the cache (N11's timing) |
 | `ql-owl2bench` | reasoning | owl2-ql | qlever: rewritten, oxigraph: rewritten, virtuoso: rewritten |  | OWL2Bench's QL profile under owl2-ql at the default settings: tree-witness rewriting and sound-only answers |
 | `dlmode-lubm1` | dl | owl2-dl | none: NRESE's own column |  | LUBM 1 under owl2-dl: the 14 queries over the bounds, each answer's status (sound, complete) and the path that decided it |

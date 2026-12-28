@@ -14,16 +14,12 @@ import sys
 import tomllib
 from pathlib import Path
 
+from .sparql_plans import Plan
+
 DATALOG = "benches/reasoning/datalog/datalog.py"
 MAINTENANCE = "benches/reasoning/maintenance/maintenance.py"
 SPB = "benches/reasoning/spb/spb.py"
 RULE_ENGINES = {"nrese", "souffle", "nemo", "vlog", "glog", "flowlog"}
-
-
-def Plan(*args, **kwargs):
-    """workloads.Plan, imported when a plan is made (workloads.py registers this module)."""
-    from .workloads import Plan as _Plan
-    return _Plan(*args, **kwargs)
 
 
 def datalog_case(root: Path, workload: str, tier: str) -> str | None:

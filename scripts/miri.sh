@@ -7,8 +7,8 @@
 # Leaks are not Miri's to report here: crossbeam-epoch keeps its collector for the process
 # by design, and the tests check what they made is freed (drop counts, budget charges).
 #
-# Usage: scripts/miri.sh. Needs the nightly toolchain with Miri:
-#   rustup toolchain install nightly --component miri
+# Usage: scripts/miri.sh. Needs Miri on the nightly scripts/lib/gate-tools.txt pins:
+#   rustup toolchain install <that nightly> --component miri
 set -u
 cd "$(dirname "$0")/.."
 # The tests that exercise unsafe code (one filter each).
@@ -20,8 +20,9 @@ tests=(
   region::tests::a_region_is_charged_before_it_grows_and_returns_everything
   region::tests::a_region_holds_at_its_boundaries
 )
-if ! cargo +nightly miri --version > /dev/null 2>&1; then
-  echo "miri.sh: no nightly Miri; rustup toolchain install nightly --component miri" >&2
+nightly=$(sed -n 's/^miri //p' scripts/lib/gate-tools.txt | tr -d '\r')
+if ! RUSTUP_AUTO_INSTALL=0 cargo "+$nightly" miri --version > /dev/null 2>&1; then
+  echo "miri.sh: no Miri on $nightly; rustup toolchain install $nightly --component miri" >&2
   exit 1
 fi
 export MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-ignore-leaks"
@@ -31,7 +32,7 @@ export CARGO_TARGET_DIR=target/miri
 status=0
 # Through cargo-guarded.sh: Miri's compiles wait for room like any other (no CPU flag, as before).
 for test in "${tests[@]}"; do
-  NRESE_TARGET_CPU=portable bash scripts/cargo-guarded.sh +nightly miri test --locked -q \
+  NRESE_TARGET_CPU=portable bash scripts/cargo-guarded.sh "+$nightly" miri test --locked -q \
     --target x86_64-unknown-linux-gnu -p nrese-exec --lib \
     -- --exact "$test" || status=1
 done

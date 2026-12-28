@@ -84,16 +84,6 @@ class Invalid(Exception):
     """A family that can't be run: its problems, one line each."""
 
 
-def family_path(path: str | Path, repo: Path) -> str:
-    """The family's path as the jobs and NRESE_FAMILY name it: relative to the checkout `repo`."""
-    resolved = Path(path).resolve()
-    try:
-        return resolved.relative_to(Path(repo).resolve()).as_posix()
-    except ValueError:
-        raise Invalid([f"{path}: a family with cases of its own lives in the repository (benches/abba/), "
-                       "where the harness's fast suite reads them; a family of registry cases runs from anywhere"])
-
-
 def read_family(path: str | Path, repo: Path) -> tuple[str, bytes, bool]:
     """The family's name as the jobs give it, its bytes, and whether it lies in the checkout `repo`:
     env:ABBA_FAMILY (its text in that variable), a file of the repository (its relative path), or
