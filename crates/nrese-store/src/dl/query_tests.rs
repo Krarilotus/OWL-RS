@@ -1790,7 +1790,7 @@ fn first_named(reason: &Option<String>) -> Option<String> {
 /// whose reason comes first). `NRESE_FUZZ_SEED` (default 0) varies the stores; each run prints
 /// how often the indexes decided and how often the whole ontology found each reason.
 #[test]
-fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() {
+fn seeded_the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() {
     use crate::{MutationCommand, MutationTicket, Requester, SparqlUpdateRequest};
     use nrese_rdf::{BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
     use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
@@ -1881,10 +1881,7 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
             q.subject, q.predicate, q.object
         ),
     };
-    let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
+    let fuzz = nrese_seed::seed().unwrap_or(0);
     let mut r = Draw(fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x6d61_726b);
     let (mut wrong, mut refused, mut keeping) = (Vec::new(), 0, 0);
     // By the indexes: a reason, none, the ontology's to decide; by the whole ontology: an
@@ -2057,11 +2054,12 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
 /// ontology. Each store also has `:a :p :b`, sometimes with a reification of it, and besides a
 /// random transaction three fixed ones: one adding `:c a :A`, one deleting `:a :p :b`, one
 /// adding `:b owl:sameAs :c`; the first store has nothing random, so each seed has a record
-/// taken over by an insert and by a delete (an equality is no plain change). `NRESE_FUZZ_SEED` (default 0) varies them; each run prints, per kind of
-/// transaction, how many kept the record and how many of those the base's clean record
-/// answered, and how many deletions a reification kept from it.
+/// taken over by an insert and by a delete (an equality is no plain change). `NRESE_FUZZ_SEED`
+/// (default 0) varies them; each run prints, per kind of transaction, how many kept the record
+/// and how many of those the base's clean record answered, and how many deletions a
+/// reification kept from it.
 #[test]
-fn a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
+fn seeded_a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
     use crate::{MutationCommand, MutationTicket, Requester, SparqlUpdateRequest};
     use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
     use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
@@ -2087,10 +2085,7 @@ fn a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
         };
         Quad::new(s, p, o, GraphName::DefaultGraph)
     };
-    let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
+    let fuzz = nrese_seed::seed().unwrap_or(0);
     let mut r = Draw(fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x6b65_6570);
     // `:a :p :b`, which every store has and the fixed deletion removes, and its reification.
     let anchor = Quad::new(ex("a"), ex("p"), ex("b"), GraphName::DefaultGraph);

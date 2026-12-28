@@ -407,11 +407,9 @@ fn well_formed(q: &Quad, literals: &[&str], nodes: &[&str]) -> bool {
 /// prints how many it judged, how many of them hold each statement of [`SCHEMA`], and how many
 /// changes were taken, how many refused changes do alter the reading, and how many don't.
 #[test]
-fn a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
+fn seeded_a_plain_change_leaves_the_rest_of_the_ontology_as_it_was_read() {
     const STORES: usize = 60;
-    let fuzz: u64 = (std::env::var("NRESE_FUZZ_SEED").ok())
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
+    let fuzz = nrese_seed::seed().unwrap_or(0);
     let mut r = Draw(fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x706c_6169);
     let (mut wrong, mut drawn, mut judged, mut partly) = (Vec::new(), 0, 0, 0);
     let (mut counts, mut holding) = (Counts::default(), [0usize; SCHEMA.len()]);

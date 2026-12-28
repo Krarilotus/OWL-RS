@@ -354,7 +354,7 @@ fn literal_budget(line: &str) -> bool {
 }
 
 #[test]
-fn no_literal_budget_hides_in_the_dl_sources() {
+fn checkout_no_literal_budget_hides_in_the_dl_sources() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     for dir in ["src", "examples", "../nrese-store/src/dl"] {
