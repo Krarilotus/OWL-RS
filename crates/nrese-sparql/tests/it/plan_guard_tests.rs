@@ -924,6 +924,69 @@ fn what_can_only_reject_a_known_row_is_asked_first() {
     assert!(shown.iter().all(|s| s.rows <= 33), "{shown:#?}");
 }
 
+/// What rejects a node that the pattern itself finds is asked as soon as that node is there, before two
+/// hundred values of one property multiply two hundred of another. Where something holds the node, the
+/// product is the answer.
+#[test]
+fn what_rejects_a_node_the_pattern_finds_comes_before_its_values_multiply() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    let mut put = |s: String, p: &str, o: String| {
+        tx.insert(Quad::new(ex(&s), ex(p), ex(&o), GraphName::DefaultGraph).as_ref());
+    };
+    for i in 0..1000u32 {
+        put(format!("s{i}"), "capital", format!("c{i}"));
+        for n in 0..if i == 1 { 200 } else { 2 } {
+            put(format!("t{i}x{n}"), "visited", format!("c{i}"));
+            put(format!("u{i}x{n}"), "seen", format!("c{i}"));
+        }
+        if i > 2 {
+            (0..3).for_each(|n| put(format!("h{i}x{n}"), "guards", format!("c{i}")));
+        }
+    }
+    put("h".to_owned(), "guards", "c2".to_owned());
+    tx.commit().unwrap();
+    for (s, right) in [("s1", 0), ("s2", 4)] {
+        let own = "{ SELECT DISTINCT ?s ?o ?t ?u WHERE {
+            ?s e:capital ?o . ?t e:visited ?o . ?u e:seen ?o . ?h e:guards ?o } }";
+        let shown = steps(
+            &engine,
+            &format!("SELECT * WHERE {{ VALUES ?s {{ e:{s} }} {own} }}"),
+        );
+        assert_eq!(shown[0].rows, right, "{shown:#?}");
+        assert!(shown.iter().all(|s| s.rows <= 3000), "{shown:#?}");
+    }
+}
+
+/// A part that hands out no name is tied to nothing, though it may empty the answer alone: such a pattern
+/// is evaluated by itself. All fifteen hundred are read where one node is both.
+#[test]
+fn a_pattern_with_a_part_that_hands_out_no_name_starts_nothing() {
+    for both in [0, 1] {
+        let engine = engine();
+        let mut tx = engine.transaction();
+        let mut put = |s: String, p: &str, o: String| {
+            tx.insert(Quad::new(ex(&s), ex(p), ex(&o), GraphName::DefaultGraph).as_ref());
+        };
+        for i in 0..2000u32 {
+            put(format!("a{i}"), "is", "one".to_owned());
+            put(format!("b{i}"), "is", "other".to_owned());
+        }
+        (0..1500).for_each(|i| put(format!("n{i}"), "holds", format!("m{i}")));
+        (0..both).for_each(|i| put(format!("a{i}"), "is", "other".to_owned()));
+        tx.commit().unwrap();
+        let own =
+            "{ SELECT DISTINCT ?s ?o WHERE { ?s e:holds ?o . ?h e:is e:one . ?h e:is e:other } }";
+        let shown = steps(
+            &engine,
+            &format!("SELECT * WHERE {{ VALUES ?s {{ e:n1 }} {own} }}"),
+        );
+        assert_eq!(shown[0].rows, both, "{shown:#?}");
+        let whole = shown.iter().any(|s| s.rows == 1500);
+        assert!(both == 0 || whole, "{shown:#?}");
+    }
+}
+
 /// Where only the keys of a pattern are asked for, it reads its groups, not its statements: forty here,
 /// fewer than looks for three hundred known rows.
 #[test]

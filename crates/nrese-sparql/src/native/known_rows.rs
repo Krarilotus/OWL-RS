@@ -1,7 +1,7 @@
 //! A `DISTINCT` and an `EXISTS` started from the few rows they stand beside: whether these reach little
 //! of what the pattern reads alone, and the pattern in parts, so that names nobody reads don't multiply.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use nrese_engine::TermId;
 use nrese_rdf::Variable;
@@ -16,77 +16,93 @@ use super::{Context, NativeResult, PROBE_FACTOR, ScanPattern, Slot, Solutions, p
 /// is often a group walk: over few groups that costs less than reading more rows' values.
 pub(super) const ASKED_ROWS: usize = 128;
 
-/// `pattern`, triples or `BIND`s over them, for a consumer that reads only `out` and takes copies out:
-/// the triples of each variable it doesn't read as a `SELECT DISTINCT` of their own, so that no two
-/// such variables multiply the rows. `None` for other patterns, where one triple has two of them, and
-/// for a search, whose triples belong together; and once the request is `stopped`. A part that only the
-/// names of the `keys` bind comes first: it can only reject a row, before others multiply it.
-fn apart(
-    pattern: &GraphPattern,
-    out: &[Variable],
-    keys: &[Variable],
-    stopped: &dyn Fn() -> bool,
-) -> Option<GraphPattern> {
-    match pattern {
-        GraphPattern::Bgp { patterns } if !super::search::may_hold(pattern) => {
-            let mut parts: BTreeMap<Vec<Variable>, Vec<TriplePattern>> = BTreeMap::new();
-            for t in patterns {
-                let patterns = vec![t.clone()];
-                let mut hidden =
-                    super::sets::scope_with_blank_nodes(&GraphPattern::Bgp { patterns });
-                hidden.retain(|v| !out.contains(v));
-                (hidden.len() < 2 && !stopped()).then_some(())?;
-                parts.entry(hidden).or_default().push(t.clone());
-            }
-            let part = |(hidden, patterns): (Vec<Variable>, Vec<TriplePattern>)| {
-                let inner = GraphPattern::Bgp { patterns };
-                let mut variables = super::sets::scope_with_blank_nodes(&inner);
-                variables.retain(|v| out.contains(v));
-                let adds = variables.iter().any(|v| !keys.contains(v));
-                if hidden.is_empty() {
-                    return (adds, inner);
-                }
-                let inner = Box::new(inner);
-                let inner = Box::new(GraphPattern::Project { inner, variables });
-                (adds, GraphPattern::Distinct { inner })
-            };
-            if parts.len() < 2 {
-                return Some(pattern.clone());
-            }
-            let mut parts: Vec<_> = parts.into_iter().map(part).collect();
-            parts.sort_by_key(|(adds, _)| *adds);
-            let inputs = parts.into_iter().map(|(_, part)| part).collect();
-            Some(GraphPattern::Join { inputs })
-        }
-        GraphPattern::Extend { inner, bindings }
-            if !bindings.iter().any(|(_, e)| pushdown::per_solution(e)) =>
-        {
-            let read = bindings
-                .iter()
-                .flat_map(|(_, e)| super::expression_variables(e));
-            let out: Vec<Variable> = out.iter().cloned().chain(read).collect();
-            let (inner, bindings) = (
-                Box::new(apart(inner, &out, keys, stopped)?),
-                bindings.clone(),
-            );
-            Some(GraphPattern::Extend { inner, bindings })
-        }
-        GraphPattern::Union { inputs } => {
-            let inputs = inputs
-                .iter()
-                .map(|p| apart(p, out, keys, stopped))
-                .collect::<Option<_>>()?;
-            Some(GraphPattern::Union { inputs })
-        }
-        _ => None,
-    }
-}
-
 impl Context<'_> {
+    /// `pattern`, triples or `BIND`s over them, for a consumer that reads only `out` and takes copies
+    /// out: the triples of each variable it doesn't read as a `SELECT DISTINCT` of their own, so that no
+    /// two such variables multiply the rows, and each other triple by itself. In this order: what adds no
+    /// name to the `keys` and the parts before it, for it can only reject a row before others multiply
+    /// it; then the smallest; what nothing ties last. `None` for other patterns, where one triple has two
+    /// such variables or a part hands out no name, so that nothing ties it, for a search, whose triples
+    /// belong together, and once the request is stopped.
+    fn apart(
+        &self,
+        pattern: &GraphPattern,
+        out: &[Variable],
+        keys: &[Variable],
+    ) -> Option<GraphPattern> {
+        match pattern {
+            GraphPattern::Bgp { patterns } if !super::search::may_hold(pattern) => {
+                let mut parts: BTreeMap<Vec<Variable>, Vec<TriplePattern>> = BTreeMap::new();
+                for t in patterns {
+                    let patterns = vec![t.clone()];
+                    let mut hidden =
+                        super::sets::scope_with_blank_nodes(&GraphPattern::Bgp { patterns });
+                    hidden.retain(|v| !out.contains(v));
+                    (hidden.len() < 2 && !self.cancelled_now()).then_some(())?;
+                    parts.entry(hidden).or_default().push(t.clone());
+                }
+                if parts.len() < 2 {
+                    return Some(pattern.clone());
+                }
+                let part = |(hidden, patterns): (Vec<Variable>, Vec<TriplePattern>)| {
+                    let inner = GraphPattern::Bgp { patterns };
+                    let mut variables = super::sets::scope_with_blank_nodes(&inner);
+                    variables.retain(|v| out.contains(v));
+                    if hidden.is_empty() {
+                        return (variables, inner);
+                    }
+                    let (inner, names) = (Box::new(inner), variables.clone());
+                    let inner = Box::new(GraphPattern::Project { inner, variables });
+                    (names, GraphPattern::Distinct { inner })
+                };
+                let free = parts.remove(&Vec::new()).unwrap_or_default();
+                let free = free.into_iter().map(|t| (Vec::new(), vec![t]));
+                let mut waiting: Vec<_> = free.chain(parts).map(part).collect();
+                let named = |(names, _): &(Vec<Variable>, _)| !names.is_empty();
+                waiting.iter().all(named).then_some(())?;
+                waiting.sort_by(|a, b| self.estimate(&a.1).total_cmp(&self.estimate(&b.1)));
+                let mut bound: HashSet<Variable> = keys.iter().cloned().collect();
+                let mut inputs = Vec::with_capacity(waiting.len());
+                while !waiting.is_empty() {
+                    let order = |i: &usize| {
+                        let names = &waiting[*i].0;
+                        let new = names.iter().filter(|v| !bound.contains(v)).count();
+                        (new == names.len(), new > 0)
+                    };
+                    let left = (0..waiting.len()).filter(|_| !self.cancelled_now());
+                    let next = left.min_by_key(order)?;
+                    let (names, part) = waiting.remove(next);
+                    bound.extend(names);
+                    inputs.push(part);
+                }
+                Some(GraphPattern::Join { inputs })
+            }
+            GraphPattern::Extend { inner, bindings }
+                if !bindings.iter().any(|(_, e)| pushdown::per_solution(e)) =>
+            {
+                let read = bindings
+                    .iter()
+                    .flat_map(|(_, e)| super::expression_variables(e));
+                let out: Vec<Variable> = out.iter().cloned().chain(read).collect();
+                let (inner, bindings) = (self.apart(inner, &out, keys)?, bindings.clone());
+                let inner = Box::new(inner);
+                Some(GraphPattern::Extend { inner, bindings })
+            }
+            GraphPattern::Union { inputs } => {
+                let inputs = inputs
+                    .iter()
+                    .map(|p| self.apart(p, out, keys))
+                    .collect::<Option<_>>()?;
+                Some(GraphPattern::Union { inputs })
+            }
+            _ => None,
+        }
+    }
+
     /// The distinct rows of `pattern` over `out` for a consumer that joins them with the `known` rows,
     /// a `DISTINCT` or an `EXISTS`: from these rows' values, where they reach little of what the pattern
     /// reads alone ([`Self::reach_little`]). `None` where they don't, or it can't start from them
-    /// ([`apart`]). And not over a merge of some graphs, whose statements the counts don't tell from the
+    /// ([`Self::apart`]). And not over a merge of some graphs, whose statements the counts don't tell from the
     /// others': what a reader can't see would choose the order of the rows.
     pub(super) fn set_from(
         &self,
@@ -116,7 +132,7 @@ impl Context<'_> {
         if held.charge_unrecorded(bytes).is_err() {
             return Ok(None);
         }
-        let Some(parts) = apart(pattern, out, &shared, &|| self.cancelled_now()) else {
+        let Some(parts) = self.apart(pattern, out, &shared) else {
             return Ok(None);
         };
         let Some(keys) = self.keys(known, &shared) else {
@@ -172,28 +188,29 @@ impl Context<'_> {
                     first = Some((all, key, scan));
                 }
             }
-            let untouched = first.as_ref().is_some_and(|(n, ..)| *n > least);
-            if untouched && patterns.len() > 2 {
+            // No triple touches the rows: there is nothing to start from.
+            let Some((all, key, scan)) = first else {
+                return true;
+            };
+            if all > least && patterns.len() > 2 {
                 return true;
             }
-            !first.is_none_or(|(all, key, scan)| {
-                let unread = |v: &Variable| *v == key || !out.contains(v) && mentions(v) == 1;
-                let groups = || scan.vars().iter().all(unread);
-                let of = |row: usize| {
-                    let mut scan = scan.clone();
-                    for slot in &mut scan.slots {
-                        if let Slot::Var(v) = slot
-                            && let Some(column) = column(v)
-                        {
-                            *slot = Slot::Const(TermId::from_raw(known.table.get(row, column)));
-                        }
+            let unread = |v: &Variable| *v == key || !out.contains(v) && mentions(v) == 1;
+            let groups = || scan.vars().iter().all(unread);
+            let of = |row: usize| {
+                let mut scan = scan.clone();
+                for slot in &mut scan.slots {
+                    if let Slot::Var(v) = slot
+                        && let Some(column) = column(v)
+                    {
+                        *slot = Slot::Const(TermId::from_raw(known.table.get(row, column)));
                     }
-                    count(&scan)
-                };
-                let reached = || (0..rows).take_while(|_| !self.cancelled_now()).map(of);
-                (!groups() || few < self.distinct(&scan, &key, all))
-                    && (rows > ASKED_ROWS || reached().sum::<u64>().saturating_mul(2) < least)
-            })
+                }
+                count(&scan)
+            };
+            let reached = || (0..rows).take_while(|_| !self.cancelled_now()).map(of);
+            groups() && few >= self.distinct(&scan, &key, all)
+                || rows <= ASKED_ROWS && reached().sum::<u64>().saturating_mul(2) >= least
         };
         !pattern.find(&mut much)
     }
