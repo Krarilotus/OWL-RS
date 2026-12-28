@@ -1,23 +1,16 @@
 //! Whether a lexical form is in a datatype's lexical space (`sh:datatype` rejects
 //! ill-typed literals of the datatypes the engine's datatype map knows).
 
-use std::str::FromStr;
-
-use nrese_xsd::owl::{Datatype as OwlDatatype, Value};
-use nrese_xsd::{
-    Date, DateTime, DayTimeDuration, Duration, GDay, GMonth, GMonthDay, GYear, GYearMonth, Time,
-    YearMonthDuration,
-};
+use nrese_xsd::owl::{Datatype as OwlDatatype, Value, is_ill_typed_outside_map};
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
 /// Whether the literal with `lexical` (and `language`, a language-tagged one's tag) is a
-/// literal of `datatype`, `of_the_map` where that has it, not ill-typed. Every datatype of the
-/// engine's datatype map (nrese-xsd's, which OWL reads too) is checked by that map's lexical facts: what it calls
-/// ill-typed is ill-typed here; `xsd:dateTime` and the XSD types outside the map that SPARQL
-/// compares (dates, times, durations) by their own parsers. A form the map can't represent but
-/// doesn't reject (a number past 128 bits, more digits of a second than it keeps) is
-/// well-typed. Datatypes outside the map accept everything.
+/// literal of `datatype`, `of_the_map` where that has it, not ill-typed. nrese-xsd tells it: of the
+/// engine's datatype map, which OWL reads too, by that map's lexical facts, and beside it for dates,
+/// times and durations. A form it can't represent but doesn't reject (a number past 128 bits, a year
+/// past 10^11, more digits of a second than it keeps) is well-typed. Other datatypes outside the map
+/// accept everything.
 ///
 /// `rdf:langString` is matched by its datatype IRI alone, as before the map was read: the
 /// map's text model holds XML's Char only, while RDF 1.1 Concepts §3.3 gives language strings
@@ -30,37 +23,15 @@ pub(crate) fn well_formed(
 ) -> bool {
     match of_the_map {
         Some(OwlDatatype::LangString) => true,
-        Some(datatype) if datatype != OwlDatatype::DateTime || language.is_some() => {
-            Value::is_form(lexical, datatype, language)
-        }
-        _ => {
-            language.is_some()
-                || datatype
-                    .strip_prefix(XSD)
-                    .and_then(|local| xsd_lexical(local, lexical))
-                    .unwrap_or(true)
-        }
+        Some(datatype) => Value::is_form(lexical, datatype, language),
+        None => match datatype.strip_prefix(XSD) {
+            Some(
+                "date" | "time" | "gYear" | "gYearMonth" | "gMonth" | "gMonthDay" | "gDay"
+                | "duration" | "dayTimeDuration" | "yearMonthDuration",
+            ) if language.is_none() => !is_ill_typed_outside_map(datatype, lexical),
+            _ => true,
+        },
     }
-}
-
-/// Whether `lexical` is a lexical form of the XSD type `local`, for the types checked by their
-/// own parsers; `None` for the others. `dateTime`'s takes no year past 64 bits, where the map
-/// calls such a form unrepresented.
-fn xsd_lexical(local: &str, lexical: &str) -> Option<bool> {
-    Some(match local {
-        "date" => Date::from_str(lexical).is_ok(),
-        "dateTime" => DateTime::from_str(lexical).is_ok(),
-        "time" => Time::from_str(lexical).is_ok(),
-        "gYear" => GYear::from_str(lexical).is_ok(),
-        "gYearMonth" => GYearMonth::from_str(lexical).is_ok(),
-        "gMonth" => GMonth::from_str(lexical).is_ok(),
-        "gMonthDay" => GMonthDay::from_str(lexical).is_ok(),
-        "gDay" => GDay::from_str(lexical).is_ok(),
-        "duration" => Duration::from_str(lexical).is_ok(),
-        "dayTimeDuration" => DayTimeDuration::from_str(lexical).is_ok(),
-        "yearMonthDuration" => YearMonthDuration::from_str(lexical).is_ok(),
-        _ => return None,
-    })
 }
 
 #[cfg(test)]

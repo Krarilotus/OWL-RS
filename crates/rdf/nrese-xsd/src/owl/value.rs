@@ -258,16 +258,23 @@ impl Value {
 /// Whether `lexical` is no form of the datatype `iri`, one of XML Schema 1.1 outside the map;
 /// `false` too for a datatype whose forms aren't read here (`xsd:NOTATION`, `rdf:JSON`).
 pub fn is_ill_typed_outside_map(iri: &str, lexical: &str) -> bool {
+    // A form its parser takes is valid. One it refuses may only be past what is represented, so
+    // it is read again with its numbers shortened.
     fn bad<T: FromStr>(lexical: &str) -> bool {
-        T::from_str(&shortened(lexical)).is_err()
+        T::from_str(lexical).is_err() && T::from_str(&shortened(lexical)).is_err()
     }
-    let digit = |c: char| c.is_ascii_digit();
     // Digits on one side of the seconds' point are enough (Part 2 §3.3.6.2, production 49).
-    let duration = || match lexical.split_once('.') {
-        Some((a, "S")) if a.ends_with(digit) => format!("{a}.0S"),
-        Some((a, b)) if !a.ends_with(digit) && b.starts_with(digit) => format!("{a}0.{b}"),
-        _ => lexical.to_owned(),
-    };
+    fn bad_duration<T: FromStr>(lexical: &str) -> bool {
+        let digit = |c: char| c.is_ascii_digit();
+        bad::<T>(lexical)
+            && match lexical.split_once('.') {
+                Some((a, "S")) if a.ends_with(digit) => bad::<T>(&format!("{a}.0S")),
+                Some((a, b)) if !a.ends_with(digit) && b.starts_with(digit) => {
+                    bad::<T>(&format!("{a}0.{b}"))
+                }
+                _ => true,
+            }
+    }
     match iri.strip_prefix("http://www.w3.org/2001/XMLSchema#") {
         Some("error") => true,
         Some("date") => bad::<crate::Date>(lexical),
@@ -277,9 +284,9 @@ pub fn is_ill_typed_outside_map(iri: &str, lexical: &str) -> bool {
         Some("gMonthDay") => bad::<crate::GMonthDay>(lexical),
         Some("gDay") => bad::<crate::GDay>(lexical),
         Some("gMonth") => bad::<crate::GMonth>(lexical),
-        Some("duration") => bad::<crate::Duration>(&duration()),
-        Some("yearMonthDuration") => bad::<crate::YearMonthDuration>(&duration()),
-        Some("dayTimeDuration") => bad::<crate::DayTimeDuration>(&duration()),
+        Some("duration") => bad_duration::<crate::Duration>(lexical),
+        Some("yearMonthDuration") => bad_duration::<crate::YearMonthDuration>(lexical),
+        Some("dayTimeDuration") => bad_duration::<crate::DayTimeDuration>(lexical),
         Some("ID" | "IDREF") => !text::is_ncname(lexical),
         Some("IDREFS") => !lexical.split(' ').all(text::is_ncname),
         Some("NMTOKENS") => !lexical.split(' ').all(text::is_nmtoken),
