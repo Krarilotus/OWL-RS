@@ -11,12 +11,11 @@ cargo run --release --manifest-path benches/nrese-bench-harness/Cargo.toml -- <c
 |---|---|---|
 | `query-mix` | runs a directory of queries against an endpoint: warm-up, repeated runs, fixed or seeded shuffled order, timings and result counts | the suite (`benches/suite`) |
 | `write-scaling` | batch-load throughput, single inserts and sequential COUNT latency as the store grows | the suite |
-| `bench` | a query and update workload against NRESE and optionally a reference engine | by hand |
-| `compat`, `pack`, `pack-validate`, `pack-matrix` | protocol compatibility cases and workload packs (`fixtures/compat/`, `fixtures/packs/`) compared between NRESE and a reference engine | by hand |
-| `seed`, `generate` | load a seed dataset into both sides; generate a synthetic dataset | by hand |
-| `catalog-sync` | refresh the vendored ontologies of `fixtures/catalog/ontologies.toml` into `fixtures/catalog-cache/` (see its README for provenance and licences) | by hand |
+| `generate` | writes the synthetic dataset of `write-scaling` as an N-Triples file | `benches/competitors/prepare-entities.sh` |
 
-`cargo run … -- help` prints every option. Reports go where `--report-json` or `--report-dir` say; nothing is
+`fixtures/catalog-cache/` holds the published vocabularies the store's tests read ([sources and licences](fixtures/catalog-cache/README.md)).
+
+`cargo run … -- help` prints every option. Reports go where `--report-json` says; nothing is
 written into the repository.
 
 `write-scaling` accepts NRESE, a reference endpoint, or both. For a reference endpoint alone,

@@ -151,7 +151,7 @@ benches/
     ├── kept/            programs over the released versions, built once per host and kept
     ├── ask/             a program that answers the questions of a file, over any version
     ├── oxigraph-comparison/  NRESE's RDF bundle against Oxigraph's libraries
-    ├── nrese-bench-harness/  the Rust HTTP client: query-mix, write-scaling, compatibility packs
+    ├── nrese-bench-harness/  the Rust HTTP client: query-mix, write-scaling, generate
     ├── probes/          single measurements: HTTP latency, large results, memory, autocompletion
     └── cluster/         the same suite on a SLURM cluster (Apptainer)
 ```

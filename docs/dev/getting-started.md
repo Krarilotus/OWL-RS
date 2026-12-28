@@ -145,12 +145,6 @@ These environment variables are optional.
 Every setting is in [docs/ops/config-reference.md](../ops/config-reference.md), and this list
 gives only the common ones.
 
-### Compare answers with a reference engine
-
-The bench harness's `pack-matrix` command runs workload packs on NRESE and on a reference engine
-and compares the answers. It is run by hand
-([benches/nrese-bench-harness/README.md](../../benches/nrese-bench-harness/README.md)).
-
 ### Run with durable storage
 
 ```bash

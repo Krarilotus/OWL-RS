@@ -580,8 +580,7 @@ class Driver(unittest.TestCase):
         program's declared dependency envelope (what its build can read, not an exact
         read set) at its own source's commit, so a receipt is compared by content. NRESE: crates,
         Cargo.toml, Cargo.lock, rust-toolchain.toml, .cargo, from its source, which can be another
-        checkout. The harness, a workspace of its own built with --manifest-path whose path
-        dependencies are crates/ members inheriting from the root Cargo.toml: its workspace
+        checkout. The harness, a workspace of its own built with --manifest-path: its workspace
         directory, crates, Cargo.toml, rust-toolchain.toml, .cargo, from the repository. Both: the
         launcher, scripts/cargo-guarded.sh and what it sources."""
         self.checkout(self.root, "suite")
