@@ -53,24 +53,18 @@ pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64
         }
     }
     let mut least = f64::INFINITY;
-    if let Some(at) = a.coords_iter().next() {
-        // The side that looks nearest to one corner goes first: most others then lie out of reach.
-        let (scale, mut nearest) = (per_degree(at.y), (f64::INFINITY, None));
-        each_side(b, &mut |side| {
-            let (_, square) = foot(side.start - at, side.end - at, scale);
-            if square < nearest.0 {
-                nearest = (square, Some(side));
-            }
-        });
-        let mut corner = Corner::new(at, least);
-        nearest.1.into_iter().for_each(|side| corner.side(side));
-        least = corner.least;
-    }
     for (from, to) in [(a, b), (b, a)] {
+        let mut last: Option<(Coord<f64>, f64)> = None;
         let mut hold = |at| {
-            let mut corner = Corner::new(at, least);
-            each_side(to, &mut |side| corner.side(side));
-            least = corner.least;
+            // From a place this far from the last one the other shape is nearer or farther by no more.
+            let (was, way) = last.map_or((f64::INFINITY, 0.0), |(there, was)| {
+                (was, at_most(at - there))
+            });
+            if was - way <= least || was.is_infinite() {
+                let nearest = nearest(at, to, was + way);
+                least = least.min(nearest);
+                last = Some((at, nearest));
+            }
         };
         from.coords_iter().for_each(&mut hold);
         each_side(from, &mut |side| {
@@ -79,6 +73,24 @@ pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64
         });
     }
     least.is_finite().then_some(least)
+}
+
+/// The distance from this place to the shape, known to be no more than `bound`.
+fn nearest(at: Coord<f64>, to: &Geometry<f64>, bound: f64) -> f64 {
+    let mut corner = Corner::new(at, bound);
+    if bound.is_infinite() {
+        // The side that looks nearest goes first: most others then lie out of reach.
+        let (scale, mut first) = (per_degree(at.y), (f64::INFINITY, None));
+        each_side(to, &mut |side| {
+            let (_, square) = foot(side.start - at, side.end - at, scale);
+            if square < first.0 {
+                first = (square, Some(side));
+            }
+        });
+        first.1.into_iter().for_each(|side| corner.side(side));
+    }
+    each_side(to, &mut |side| corner.side(side));
+    corner.least
 }
 
 /// Every side of the shape; a point is a side without length.
@@ -110,16 +122,10 @@ fn per_degree(latitude: f64) -> [f64; 2] {
     ]
 }
 
-/// How much more than its slope says the distance to a point this many metres away can shrink along a
-/// piece of a side, for each square metre of the piece's length squared. With E the metres to a radian
-/// of longitude: a side straight in degrees bends by at most 1.4 sin / E, its metres to a degree
-/// change by at most sin / E, and within a quarter of the globe and a bit (2 radians) the globe adds
-/// less than half a radius; half of each counts. Nearer to a pole or farther away nothing is said.
-fn bends(north: f64, metres: f64) -> f64 {
-    if north > 80.0 || metres > 2.0 * RADIUS {
-        return f64::INFINITY;
-    }
-    1.4 / per_degree(north)[0].to_degrees() + 1.0 / RADIUS
+/// No way so many degrees along and up is longer than this, in metres: a degree of longitude is longest
+/// at the equator, one of latitude at a pole.
+fn at_most(degrees: Coord<f64>) -> f64 {
+    degrees.x.abs() * 111_320.0 + degrees.y.abs() * 111_695.0
 }
 
 /// Where the line from `a` to `b` is nearest to the origin, from 0 to 1, and the square of that
@@ -145,6 +151,8 @@ struct Corner {
     floor: [f64; 2],
     /// `least` in degrees of longitude and of latitude, by `floor`.
     reach: [f64; 2],
+    /// The place measured last, given from this corner on, and its distance.
+    last: (Coord<f64>, f64),
 }
 
 impl Corner {
@@ -155,6 +163,7 @@ impl Corner {
             least,
             floor: none,
             reach: none,
+            last: (Coord::zero(), 0.0),
         };
         corner.set(least);
         corner
@@ -187,7 +196,9 @@ impl Corner {
 
     /// Whether every point between the two, given from this corner on, is at least `least` away.
     fn beyond(&self, a: Coord<f64>, b: Coord<f64>) -> bool {
-        foot(a, b, self.floor).1 >= self.least * self.least
+        let (there, metres) = self.last;
+        metres - at_most(a - there).max(at_most(b - there)) >= self.least
+            || foot(a, b, self.floor).1 >= self.least * self.least
     }
 
     /// Takes the side in, each way round the globe on which it comes within 180 degrees.
@@ -203,7 +214,7 @@ impl Corner {
             let (a, b) = (a + turn, b + turn);
             if side.start == side.end {
                 if !self.beyond(a, b) {
-                    self.found(Geodesic.distance(Point(self.at), Point(side.start)));
+                    self.found(a, Geodesic.distance(Point(self.at), Point(side.start)));
                 }
                 continue;
             }
@@ -219,24 +230,19 @@ impl Corner {
         if self.beyond(a, b) {
             return;
         }
-        let north = (self.at.y + a.y).abs().max((self.at.y + b.y).abs());
         let (mut t, _) = foot(a, b, per_degree(self.at.y));
         let mut last: Option<[f64; 2]> = None;
         for _ in 0..4 {
-            let place = Point(self.at + a + (b - a) * t);
+            let there = a + (b - a) * t;
+            let place = Point(self.at + there);
             let (bearing, metres) = place.geodesic_bearing_distance(Point(self.at));
-            self.found(metres);
-            let ([x, y], (east, toward_north)) =
-                (per_degree(place.y()), bearing.to_radians().sin_cos());
+            self.found(there, metres);
+            let ([x, y], (east, north)) = (per_degree(place.y()), bearing.to_radians().sin_cos());
             let [x, y] = [(b.x - a.x) * x, (b.y - a.y) * y];
             let long = x * x + y * y;
             // How fast the distance shrinks along the side, and how fast that changes: as in a
             // plane, then as the last two places tell it (from far away the globe bends it much).
-            let slope = east * x + toward_north * y;
-            let rest = if slope > 0.0 { 1.0 - t } else { t };
-            if metres - slope.abs() * rest - long * bends(north, metres) > self.least {
-                return; // Nowhere on this piece is it less.
-            }
+            let slope = east * x + north * y;
             let bend = last
                 .map(|[before, was]| (was - slope) / (t - before))
                 .filter(|bend| *bend > 0.0)
@@ -250,7 +256,8 @@ impl Corner {
         }
     }
 
-    fn found(&mut self, metres: f64) {
+    fn found(&mut self, there: Coord<f64>, metres: f64) {
+        self.last = (there, metres);
         if metres < self.least {
             self.set(metres);
         }
