@@ -11,6 +11,7 @@
 //! - [`graph`]: adjacency, strongly connected components, reachability and closures
 //!   (property paths, hierarchies)
 //! - [`classes`]: equivalence classes by union (`owl:sameAs` classes)
+//! - [`aside`]: parallel tasks that hold parallel work of their own, one at a time on a thread
 //! - [`budget`]: memory accounting: the server's budget, each request's envelope, its parts,
 //!   reservations and vectors charged before they grow
 //! - [`cell`]: a value built once per key while those who need it wait (helping with its
@@ -39,6 +40,7 @@
 //! the `COMPUTED_TAG` range, values computed during a query (for example a sum) that
 //! have no stored id.
 
+pub mod aside;
 pub mod budget;
 pub mod cell;
 pub mod charged_map;

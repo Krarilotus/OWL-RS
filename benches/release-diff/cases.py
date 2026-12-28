@@ -1,7 +1,7 @@
 """The cases of the release comparison (README.md): cases.py DUMP ALL_RDF ONTOLOGIES OUT [INPUT,INPUT...]
 
 One JSON line a case: {id, settings: {reasoning, graph}, data: [[target, type, text]], asks: [...]}. An id starts with
-its input, MODE/SOURCE. An ask has an `id` and one of `query` (with `ordered`, or with `direct`: the question a SERVICE
+its input, MODE/SOURCE. A target `update` is an update; `once` has the same data for one load. An ask has an `id` and one of `query` (with `ordered`, or with `direct`: the question a SERVICE
 to the server itself wraps) and `get` (a path of the repository, with `field` of its JSON). @HERE@ is the repository.
 """
 import hashlib
@@ -29,11 +29,22 @@ def query(name, text, **more):
 
 
 # ---- The random queries of the differential tests (NRESE_ORACLE_DUMP, benches/oracle/README.md).
-SCHEMA = (f"<{EX}p0> <{RDFS}subPropertyOf> <{EX}p1> .\n<{EX}p1> <{OWL}inverseOf> <{EX}p2> .\n"
+INVERSE = f"<{EX}p1> <{OWL}inverseOf> <{EX}p2> .\n"
+SCHEMA = (f"<{EX}p0> <{RDFS}subPropertyOf> <{EX}p1> .\n{INVERSE}"
           f"<{EX}p2> <{RDFS}domain> <{EX}C> .\n<{EX}C> <{RDFS}subClassOf> <{EX}D> .\n")
 MORE = {"owl2-rl": SCHEMA + f"<{EX}p3> <{RDF}type> <{OWL}TransitiveProperty> .\n",
         "owl2-ql": SCHEMA + f"<{EX}C> <{RDFS}subClassOf> _:r .\n_:r <{RDF}type> <{OWL}Restriction> .\n"
                             f"_:r <{OWL}onProperty> <{EX}p3> .\n_:r <{OWL}someValuesFrom> <{EX}C> .\n"}
+
+
+def writes(text):
+    """TEXT's statements by writes: some loaded, the rest inserted beside others of the same terms, which go again with some
+    of its own, and those come back."""
+    lines = text.splitlines(keepends=True)
+    others = {f"{a.split(' ', 1)[0]} {b.split(' ', 1)[1]}" for a, b in zip(lines, lines[1:])} - set(lines)
+    loaded, rest, back = lines[::2], lines[1::2], lines[::4]
+    return [["default", NT, "".join(loaded)]] + [["update", "application/sparql-update", f"{do} DATA {{\n{''.join(some)}}}"] for do, some in (
+        ("INSERT", rest + sorted(others)), ("DELETE", back + sorted(others)), ("INSERT", back))]
 
 
 def dump(root):
@@ -42,13 +53,16 @@ def dump(root):
         text, name = (d / "data.nq").read_text(encoding="utf-8"), f"{d.parent.name}/{d.name}"
         asks = [query(q.stem, q.read_text(encoding="utf-8"), ordered=q.with_suffix(".ordered").exists())
                 for q in sorted(d.glob("q*.rq"), key=number)]
-        yield "plain/dump", name, [["default", NT, text]], asks
+        for source in ("plain/dump", "plain/replayed", "plain/shipped"):
+            yield source, name, [["default", NT, text]], asks
         yield "plain/service", name, [["default", NT, text]], [
             query(a["id"], f"SELECT * {{ SERVICE <@HERE@/query> {{ {a['query']} }} }}", direct=a["query"]) for a in asks]
         # Every statement in one named graph, every second one in another too.
         yield "union/dump", name, [["graph=urn:g:1", NT, text], ["graph=urn:g:2", NT, "".join(text.splitlines(keepends=True)[::2])]], asks
         for mode, schema in MORE.items():
             yield f"{mode}/dump", name, [["default", NT, text + schema]], asks
+        # An inverse beside literals gives facts no store holds, so writes and a load may differ (docs/limits.md): not in a replay.
+        yield "owl2-rl/replayed", name, [["default", NT, text + MORE["owl2-rl"].replace(INVERSE, "")]], asks
 
 
 # ---- The datatype grid: datatype|a literal's form|a form it doesn't allow, `~` for a space; `xsd:` where no prefix is.
@@ -154,12 +168,17 @@ def ontologies(path):
         yield seed, NT, text, asks
 
 
-def every(dumped, all_rdf, written):
-    for name, c in tomllib.loads(Path(__file__).with_name("known.toml").read_text(encoding="utf-8"))["control"].items():
+def every(dumped, all_rdf, written, only):
+    known = tomllib.loads(Path(__file__).with_name("known.toml").read_text(encoding="utf-8"))
+    for name, c in known["control"].items():
         planted = {"planted": SPARQL + c["planted"]} if "planted" in c else {}
         yield "plain/control", name, [["default", TTL, TURTLE + c["data"]]], [query("q", SPARQL + c["query"], ordered="ORDER BY" in c["query"], **planted)]
+    for name, w in known["witness"].items():  # their texts bring their own prefixes beside these
+        yield f"{w['mode']}/witness", name, [["default", TTL, TURTLE + w["data"]]], [query("q", SPARQL + w["query"])]
     yield from dump(dumped)
     for source, stores in (("grid", grid()), ("w3c", w3c(all_rdf)), ("random", ontologies(written))):
+        if only != "all" and f"/{source}" not in only:
+            continue  # its files needn't be there
         for name, kind, text, asks in stores:
             for mode in STORES:
                 field, trees = ("dl.consistency", ("classification", "realisation")) if mode == "owl2-dl" else ("consistency", ())
@@ -169,15 +188,18 @@ def every(dumped, all_rdf, written):
 
 def main(dumped, all_rdf, written, out, only="all"):
     asked, cases = {}, []
-    for source, name, data, asks in every(Path(dumped), Path(all_rdf), Path(written)):
+    for source, name, data, asks in every(Path(dumped), Path(all_rdf), Path(written), only):
         if only == "all" or source in ["plain/control", *only.split(",")]:
             mode = source.split("/")[0]
             settings = {"reasoning": mode if mode in STORES else "disabled", "graph": "union" if mode == "union" else "default"}
-            line = json.dumps({"id": f"{source}/{name}", "settings": settings, "data": data, "asks": asks}) + "\n"
-            cases.append((mode, line))
+            if source.endswith("/shipped"):
+                settings["shipped"] = True
+            replay = {"once": data, "data": writes(data[0][2])} if source.endswith("/replayed") else {"data": data}
+            line = json.dumps({"id": f"{source}/{name}", "settings": settings, **replay, "asks": asks}) + "\n"
+            cases.append((json.dumps(settings), line))
             count, texts = asked.get(source, (0, ""))
             asked[source] = count + len(asks) + 1, texts + hashlib.sha256(line.encode()).hexdigest()  # 1: are the data taken
-    # One server for each mode: its cases stand together.
+    # One server for each settings: its cases stand together.
     Path(out, "cases.jsonl").write_text("".join(line for _, line in sorted(cases, key=lambda c: c[0])), encoding="utf-8", newline="\n")
     Path(out, "asked.json").write_text(json.dumps(
         {source: {"questions": n, "checksum": hashlib.sha256(texts.encode()).hexdigest()[:16]} for source, (n, texts) in asked.items()}))

@@ -8,7 +8,7 @@ use nrese_engine::{GraphSelector, ReadModel, Snapshot, TermId, Transaction};
 use super::{Program, decoded, pattern, triple};
 use crate::delta::{Base, VisitsBase};
 use crate::eval::{GroundProgram, NEVER, Poller, Probe, Stop, Stopped, Visit};
-use crate::explain::Exhausted;
+use crate::explain::{DERIVATIONS, Exhausted};
 use crate::ir::{Triple, Violation};
 
 /// What an OWL 2 RL consistency rule's violation means, for reject reports.
@@ -375,14 +375,15 @@ pub struct JustificationAnswer {
 /// The justifications of the fact `[s, p, o]` in `snapshot` under `program`: minimal sets
 /// of asserted statements it follows from, computed on its proof graph
 /// (`explain::proof_graph`, the proof IR of `nrese-owl`). `None` if it
-/// doesn't hold. `readable` as for [`explain_fact`].
+/// doesn't hold; [`Exhausted`] if it holds and the graph has no justification of it. So an
+/// empty `core` says that no statement is in every one. `readable` as for [`explain_fact`].
 pub fn justify_fact(
     program: &Program,
     snapshot: &Snapshot,
     fact: Triple,
     mode: JustificationMode,
     readable: Option<&dyn Fn(Triple) -> bool>,
-) -> Option<JustificationAnswer> {
+) -> Option<Result<JustificationAnswer, Exhausted>> {
     justify_fact_until(program, snapshot, fact, mode, readable, NEVER)
 }
 
@@ -394,7 +395,7 @@ pub fn justify_fact_until(
     mode: JustificationMode,
     readable: Option<&dyn Fn(Triple) -> bool>,
     stop: Stop<'_>,
-) -> Option<JustificationAnswer> {
+) -> Option<Result<JustificationAnswer, Exhausted>> {
     let base = SnapshotBase {
         snapshot,
         axioms: &program.axioms,
@@ -405,6 +406,13 @@ pub fn justify_fact_until(
     }
     let ground = program.ground_program_until(snapshot, stop).ok()?;
     let graph = crate::explain::proof_graph(&base, &ground, fact, EXPLANATION_BUDGET, &poll)?;
+    if !graph.derivable(&|_| true) {
+        return Some(Err(Exhausted {
+            budget: EXPLANATION_BUDGET,
+            counted: "distinct statements",
+            branches: DERIVATIONS,
+        }));
+    }
     let (sets, complete) = match mode {
         JustificationMode::One => (graph.one().into_iter().collect(), graph.complete),
         JustificationMode::Core => (vec![graph.core()], graph.complete),
@@ -418,9 +426,9 @@ pub fn justify_fact_until(
                 _ => JUSTIFICATIONS_AT_MOST,
             };
             let found = graph.justifications(limit, JUSTIFICATION_BUDGET);
-            // Top-k asks for k: having them is the whole answer.
+            // Top-k asks for the k smallest: having them is the whole answer.
             let complete = found.complete
-                || matches!(mode, JustificationMode::Top(k) if found.found.len() == k && graph.complete);
+                || matches!(mode, JustificationMode::Top(k) if found.found.len() == k && found.ranked);
             (found.found, complete)
         }
     };
@@ -457,7 +465,7 @@ pub fn justify_fact_until(
             origin: "asserted",
         }
     };
-    Some(JustificationAnswer {
+    Some(Ok(JustificationAnswer {
         mode,
         sets: sets
             .into_iter()
@@ -465,7 +473,7 @@ pub fn justify_fact_until(
             .collect(),
         complete,
         verified,
-    })
+    }))
 }
 
 /// A committed state as the reasoner reads it: asserted and inferred statements of every

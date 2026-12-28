@@ -206,6 +206,17 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "work one carry-over probe does, past which the commit reads",
     ),
     (
+        "dl/bounds_plain.rs",
+        "STANDING",
+        "statements looked at for one that keeps a name's kind, past which a pending read reads \
+         the ontology",
+    ),
+    (
+        "dl/bounds_plain.rs",
+        "HEADERS",
+        "ontology nodes read once for a pending change, past which each subject is looked up",
+    ),
+    (
         "dl/source.rs",
         "FRESH",
         "fresh individuals the entailment tests use",
