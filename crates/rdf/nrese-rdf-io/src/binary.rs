@@ -33,7 +33,7 @@ use nrese_rdf::{
     Triple,
 };
 
-use crate::blank::BlankNodes;
+use crate::blank::{BlankNodes, NameKey, Unnamed};
 use crate::error::{RdfParseError, RdfSyntaxError, TextPosition};
 use crate::repair::LanguageStrings;
 
@@ -155,6 +155,7 @@ pub(crate) struct BinaryParser<R: Read> {
     charset: Charset,
     declared: Declared,
     blank_nodes: BlankNodes,
+    unnamed: Unnamed,
     unchecked: bool,
     language_strings: LanguageStrings,
     pub(crate) current: Option<Quad>,
@@ -165,6 +166,7 @@ impl<R: Read> BinaryParser<R> {
     pub(crate) fn new(
         reader: R,
         blank_nodes: BlankNodes,
+        unnamed_key: NameKey,
         unchecked: bool,
         language_strings: LanguageStrings,
     ) -> Self {
@@ -175,6 +177,7 @@ impl<R: Read> BinaryParser<R> {
             charset: Charset::Utf8,
             declared: Declared::default(),
             blank_nodes,
+            unnamed: Unnamed::new('d', unnamed_key),
             unchecked,
             language_strings,
             current: None,
@@ -411,8 +414,16 @@ impl<R: Read> BinaryParser<R> {
             }
             BNODE_VALUE => {
                 let label = self.string()?;
-                let mut fresh = String::new();
-                let name = self.blank_nodes.name(&label, &mut fresh);
+                let (names, unnamed) = (&self.blank_nodes, &self.unnamed);
+                let mut name = String::new();
+                if let BlankNodes::Fresh(_) = names {
+                    // Every label is hashed as it is, and no node here is without one.
+                    names.name(&label, &mut name);
+                } else if unnamed.stays(&label, unnamed.preload || valid_label(&label)) {
+                    name = label;
+                } else {
+                    unnamed.label(&label, false, names, &mut name);
+                }
                 BlankNode::new_unchecked(name).into()
             }
             PLAIN_LITERAL_VALUE => Literal::new_simple_literal(self.string()?).into(),
@@ -517,6 +528,11 @@ impl<R: Read> BinaryParser<R> {
             }
         }
     }
+}
+
+/// Whether N-Triples can write `label`: RDF4J's labels are any string.
+fn valid_label(label: &str) -> bool {
+    nrese_rdf::BlankNodeRef::new(label).is_ok()
 }
 
 /// Values the writer refers to by id: the most it keeps at once.

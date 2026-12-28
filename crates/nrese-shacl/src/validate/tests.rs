@@ -9,6 +9,141 @@ use crate::compile;
 use fixture::{DEFAULT, compiled, engine, failing_component, id, shapes_selection};
 use nrese_rdf::NamedNode;
 
+thread_local! {
+    static STANDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The constraints' queries asked on this thread.
+    static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Cancelled by the next constraint's query on this thread, as it starts.
+    static CANCELLED: std::cell::Cell<Option<CancellationToken>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A constraint's query on its thread, from before it starts until it is dropped: none stands
+/// there yet, and its thread's flag is set, in any test of this crate.
+pub(super) struct Query;
+
+impl Query {
+    pub(super) fn starts() -> Self {
+        assert!(!STANDS.replace(true), "a query on top of another");
+        assert!(super::VALIDATES.get(), "a query of no task");
+        ASKED.set(ASKED.get() + 1);
+        if let Some(token) = CANCELLED.take() {
+            token.cancel();
+        }
+        Self
+    }
+}
+
+impl Drop for Query {
+    fn drop(&mut self) {
+        STANDS.set(false);
+    }
+}
+
+/// Spec: the nodes are cut into parts that hold each of them once, in order, and at least
+/// [`super::TASK_NODES`] where there are as many.
+#[test]
+fn every_node_is_in_one_part() {
+    for len in [0, 1, 31, 32, 63, 64, 65, 200, 2_000, 65_537] {
+        let (tasks, part) = super::cut(len);
+        let nodes: Vec<usize> = (0..tasks).flat_map(&part).collect();
+        assert_eq!(nodes, (0..len).collect::<Vec<_>>());
+        let least = (0..tasks).map(|i| part(i).len()).min();
+        assert!(least >= Some(len.min(super::TASK_NODES)), "{len} nodes");
+    }
+    assert_eq!((super::cut(63).0, super::cut(64).0), (1, 2));
+    // The longest list there could be, at its first, middle and last boundary.
+    let (tasks, part) = super::cut(usize::MAX);
+    for i in [1, tasks / 2, tasks - 1] {
+        assert_eq!(part(i - 1).end, part(i).start);
+        assert!((part(0).len() - 1..=part(0).len()).contains(&part(i).len()));
+    }
+    assert_eq!((part(0).start, part(tasks - 1).end), (0, usize::MAX));
+}
+
+/// Spec: tasks put aside, because nodes are being validated on their thread already, are run
+/// later: each node's three results are there once, in the nodes' order. Each is asked for the
+/// last three of 4,200 values (ranked in parallel, from 4,096): in a pool with a quarter as many
+/// threads as tasks; in two validations at once; in a pool of one; and where nodes are being
+/// validated on every thread but the caller's, which then runs them all. Once stopped, no other
+/// node's query is asked.
+#[test]
+fn nodes_put_aside_are_validated_later() {
+    let nodes = 16 * super::TASK_NODES;
+    let mut data: String = (0..4_200)
+        .map(|n| format!("ex:v{n} ex:value \"{n:05}\" .\n"))
+        .collect();
+    data.extend((0..nodes).map(|n| format!("ex:m{n} a ex:C .\n")));
+    let store = engine(
+        &data,
+        r#"ex:S sh:targetClass ex:C ; sh:sparql [ sh:select
+        "SELECT $this ?value WHERE { $this a <http://example.com/C> . ?x <http://example.com/value> ?value } ORDER BY DESC(?value) LIMIT 3" ] ."#,
+    );
+    let snapshot = store.snapshot();
+    let shapes = compiled(&snapshot);
+    let shape = shapes.targeted().next().expect("the shape");
+    let run = |resources: &Resources, nodes: usize| {
+        let validator = super::Validator::new(&snapshot, &shapes, DEFAULT, resources);
+        let focus = validator.focus_nodes(&shapes.shapes[shape]);
+        let work: Vec<_> = focus.into_iter().map(|node| (shape, node)).collect();
+        let found = validator.validate_all(&work[..nodes]);
+        validator.into_failures().map(|_| found)
+    };
+    let open = Resources::default();
+    let last = ["04199", "04198", "04197"].map(|value| {
+        let value = nrese_rdf::LiteralRef::new_simple_literal(value);
+        snapshot.lookup(value.into()).expect("a value")
+    });
+    let mut members: Vec<TermId> = (0..nodes)
+        .map(|n| id(&snapshot, &format!("http://example.com/m{n}")))
+        .collect();
+    members.sort_unstable();
+    let check = |found: Result<Vec<super::RawResult>, QueryEvaluationError>, nodes: usize| {
+        let found = found.expect("a report").into_iter().map(|result| {
+            let Some(super::ResultTerm::Stored(value)) = result.value else {
+                panic!("a stored value: {result:?}")
+            };
+            (result.focus, value)
+        });
+        let expected = members[..nodes].iter().flat_map(|&m| last.map(|v| (m, v)));
+        assert!(found.eq(expected), "{nodes} nodes");
+    };
+    let pool = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
+        pool.expect("a pool")
+    };
+    check(pool(4).install(|| run(&open, nodes)), nodes);
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| run(&open, nodes));
+        check(run(&open, 100), 100);
+        check(other.join().unwrap(), nodes);
+    });
+    let one = pool(1);
+    check(one.install(|| run(&open, 100)), 100);
+    let taken = pool(3);
+    let found = taken.install(|| {
+        let caller = rayon::current_thread_index();
+        taken.broadcast(|at| super::VALIDATES.set(Some(at.index()) != caller));
+        run(&open, 100)
+    });
+    check(found, 100);
+    let mut asked = taken.broadcast(|_| ASKED.get());
+    asked.sort_unstable();
+    assert_eq!(asked, [0, 0, 100]);
+    let token = CancellationToken::new();
+    let stopping = Resources {
+        cancellation: Some(token.clone()),
+        ..Resources::default()
+    };
+    let (outcome, asked) = one.install(|| {
+        ASKED.set(0);
+        CANCELLED.set(Some(token));
+        (run(&stopping, 100), ASKED.get())
+    });
+    assert!(matches!(outcome, Err(QueryEvaluationError::Cancelled)));
+    assert_eq!(asked, 1);
+}
+
 /// Concurrent SPARQL reads of a large private transaction finish:
 /// every focus node's check asks the one view for its evaluation snapshot, the first on a
 /// cold memo builds it, and a pending state of 16,384 or more changes is built in parallel

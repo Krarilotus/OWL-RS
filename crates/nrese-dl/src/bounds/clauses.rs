@@ -8,6 +8,7 @@ use nrese_owl::{
 
 use super::program::{Approximations, Atom, INVENTED_VALUE, Origin, Provenance, Slot};
 use super::project::Projections;
+use super::tables::part_name;
 use super::upper::Compiler;
 use crate::internal::u1;
 
@@ -330,8 +331,18 @@ impl<A> Compiler<'_, A> {
         head: &mut Vec<Atom>,
     ) -> bool {
         let collapsed = n > self.max_skolems;
+        let part = match filler {
+            Filler::Is(concept) if n == 1 && self.one_part.contains(&role) => Some(concept),
+            _ => None,
+        };
         let constants: Vec<Term> = (0..n.clamp(1, self.max_skolems))
-            .map(|i| self.skolem(&u1(format_args!("sk{index}-{k}-{i}"))))
+            .map(|i| match part {
+                Some(concept) => {
+                    let (role, class) = (part_name(role), self.concept(concept));
+                    self.skolem(&u1(format_args!("part-{role}-{class}")))
+                }
+                None => self.skolem(&u1(format_args!("sk{index}-{k}-{i}"))),
+            })
             .collect();
         let provenance = Provenance {
             origin: Origin::Skolem,

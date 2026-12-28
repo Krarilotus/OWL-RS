@@ -123,17 +123,13 @@ pub(crate) fn pattern(source: &str) -> Result<Arc<Pattern>, PatternError> {
 }
 
 /// An `rdf:langRange`: the (lower-case) language tags it matches under RFC 4647's extended
-/// filtering (§3.3.2).
-pub(crate) fn lang_range(range: &str) -> Arc<Pattern> {
+/// filtering (§3.3.2). Well-formed by construction; one past the automaton's states is an
+/// error, as a pattern's is.
+pub(crate) fn lang_range(range: &str) -> Result<Arc<Pattern>, PatternError> {
     let range = range.to_ascii_lowercase();
-    let built = intern(Target::Tag, &range, || {
+    intern(Target::Tag, &range, || {
         Dfa::from_ast(&lang_range_ast(&range))
-    });
-    match built {
-        Ok(p) => p,
-        // The expression is small and well-formed by construction.
-        Err(e) => unreachable!("a language range's automaton: {e}"),
-    }
+    })
 }
 
 /// Extended filtering as an expression: the first subtags equal (or the range's is `*`);
