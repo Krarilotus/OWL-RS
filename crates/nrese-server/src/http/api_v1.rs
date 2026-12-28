@@ -843,6 +843,10 @@ struct ImportReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     examples: Vec<QuarantineExample>,
     elapsed_ms: u128,
+    /// Why the stored shapes don't compile, whichever write stored them: while the SHACL gate is
+    /// on, data writes are refused until the shapes graph is repaired or cleared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shapes_problem: Option<String>,
     /// The inferences recomputed after the load, where the repository reasons.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<ReasoningRun>,
@@ -1020,7 +1024,8 @@ pub async fn import(
         super::mutation::publication_headers(state.store().config().shacl_gate, true, load);
     let response = match outcome {
         Ok(Ok((loaded, reasoning))) => {
-            Json(import_report(&loaded, reasoning.as_ref(), load)).into_response()
+            let store = state.store();
+            Json(import_report(&store, &loaded, reasoning.as_ref(), load)).into_response()
         }
         Ok(Err(issue)) => {
             let error = match issue.as_ref() {
@@ -1175,6 +1180,7 @@ fn import_worker(
 }
 
 fn import_report(
+    store: &nrese_store::StoreService,
     loaded: &nrese_store::BulkLoadReport,
     reasoning: Option<&nrese_store::MaterialisationReport>,
     load_effect: WriteEffect,
@@ -1205,6 +1211,7 @@ fn import_report(
             })
             .collect(),
         elapsed_ms: loaded.elapsed.as_millis(),
+        shapes_problem: store.shacl_gate_state().dont_compile().map(str::to_owned),
         reasoning: reasoning.map(ReasoningRun::from),
     }
 }
@@ -1246,7 +1253,8 @@ fn start_import(
         let load = progress.load_effect();
         let outcome = match outcome {
             Ok((loaded, reasoning)) => {
-                serde_json::to_value(import_report(&loaded, reasoning.as_ref(), load))
+                let store = state.store();
+                serde_json::to_value(import_report(&store, &loaded, reasoning.as_ref(), load))
                     .map_err(|error| JobFailure::Failed(error.to_string()))
             }
             Err(ImportIssue::Load(error)) => match error.unkept_quarantine() {

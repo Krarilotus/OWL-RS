@@ -840,6 +840,11 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
             eprintln!("  {example}");
         }
     }
+    if let Some(why) = store.shacl_gate_state().dont_compile() {
+        eprintln!(
+            "warning: {why}. While the SHACL gate is on, data writes are refused until the shapes graph is repaired or cleared"
+        );
+    }
     if report.quarantined_records > 0 {
         eprintln!("warning: {}, the first:", report.lost());
         for example in &report.examples {

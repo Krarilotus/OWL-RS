@@ -1012,6 +1012,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "shapes_problem": {
+            "description": "Why the stored shapes don't compile, whichever write stored them: while the SHACL gate is\non, data writes are refused until the shapes graph is repaired or cleared.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "skipped": {
             "description": "`quarantined`, by its older name.",
             "format": "int64",

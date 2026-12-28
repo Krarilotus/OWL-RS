@@ -744,6 +744,7 @@ fn the_kept_diagnostic_is_bounded() {
         .unwrap();
     let state = store.shacl_gate_state();
     assert_eq!(state.shapes, None, "{state:?}");
+    assert_eq!(state.dont_compile(), state.not_counted.as_deref());
     let why = state.not_counted.unwrap();
     assert!(why.len() <= SHAPES_DIAGNOSTIC_BYTES, "{} bytes", why.len());
     assert!(why.contains("don't compile"), "{why}");
@@ -782,6 +783,7 @@ fn stopped_writers_leave_the_shapes_for_the_next_refresh() {
         assert_eq!(state.shapes, None, "{path}: {state:?}");
         assert_eq!(state.vacuous, None, "{path}");
         assert_eq!(state.revision, first, "{path}");
+        assert_eq!(state.dont_compile(), None, "{path}: only stopped");
         assert!(state.not_counted.unwrap().contains("stopped"), "{path}");
         if let Some(primary) = primary {
             primary.update_ungated(&data_insert()).unwrap();
