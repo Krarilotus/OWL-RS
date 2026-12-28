@@ -69,8 +69,8 @@
 # and nothing runs here instead: no verdict, no push. For windows the start window is 1800 s and
 # the ask 4 cores, measured: a 4-core run took 899 s and started within 11 min, where a 6-core
 # one hadn't started in 25 (PR #66's, 31 Oct 2026: the host's console cap gives the fleet 8 of its
-# 16 threads, its owner's own load 2-6 of those); 6 cores took 696 s. The build and the tests are
-# what more cores speed up, not the suite contracts (466 s of the 899).
+# 16 threads, its owner's own load 2-6 of those); 6 cores took 696 s, the suite contracts, one by
+# one then, 466 s of the 899.
 set -u
 mode=$1 list=$2 tree=$3 list_hash=$4 identity=$5 where=$6 commit=$7 base=${8:-}
 cd "$(git rev-parse --show-toplevel)" || exit 75

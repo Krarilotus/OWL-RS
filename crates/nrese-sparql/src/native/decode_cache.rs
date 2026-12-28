@@ -10,9 +10,12 @@
 //! - A term offered that doesn't fit so means what the query holds has outgrown the cache's
 //!   share: the cache lets go of everything it keeps and starts afresh, and that term is
 //!   decoded again as it is needed.
-//! - Residual: a required charge made while only cached terms are read, with no term decoded
-//!   in between, still meets the cache as it was, holding at most what it left free when it
-//!   last kept a term.
+//! - A charge of its context's that has no room beside it has it let go of everything
+//!   ([`super::Context::charge`]), and so has a join its row limit stopped, before it runs once
+//!   more ([`super::Context::more_rows`]). It starts afresh, once; the next time it keeps nothing
+//!   more.
+//! - Residual: a charge made elsewhere, as an index scan's, still meets the cache as it was,
+//!   holding at most what it left free when it last kept a term.
 //! - Where the budget refuses an entry anyway, the cache lets go of everything it keeps, with
 //!   its charge, and keeps nothing more for the rest of its life.
 //!
@@ -31,6 +34,8 @@ pub(super) struct DecodeCache {
     entries: usize,
     /// Entries from earlier fills still count toward a save point's insertion mark.
     retired: usize,
+    /// It let go for a charge of the query's before.
+    gave_way: bool,
 }
 
 /// What a cache keeps, and its charge.
@@ -64,6 +69,7 @@ impl DecodeCache {
             kept: Some(Kept::new(budget, workers)),
             entries,
             retired: 0,
+            gave_way: false,
         }
     }
 
@@ -133,6 +139,22 @@ impl DecodeCache {
                 self.kept = None;
             }
         }
+    }
+
+    /// Lets go of everything for a charge of the query's; the second time for good. Whether it kept
+    /// a term, so `true` at most twice. An empty cache holds no bytes: where an entry is refused,
+    /// [`Self::keep`] ends it.
+    pub(super) fn give_way(&mut self) -> bool {
+        let Some(kept) = self.kept.take_if(|kept| !kept.terms.is_empty()) else {
+            return false;
+        };
+        let (budget, workers) = (Arc::clone(&kept.budget), kept.workers);
+        self.retired += kept.terms.len();
+        drop(kept);
+        if !std::mem::replace(&mut self.gave_way, true) {
+            self.kept = Some(Kept::new(&budget, workers));
+        }
+        true
     }
 
     /// Whether the cache still keeps terms (no charge of it was refused).

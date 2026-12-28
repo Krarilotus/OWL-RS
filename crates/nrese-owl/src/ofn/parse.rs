@@ -106,8 +106,6 @@ impl<'t, 'm> Parser<'t, 'm> {
         }
     }
 
-    // Tokens ----------------------------------------------------------------------------
-
     fn peek(&mut self) -> &Tok<'t> {
         if self.peeked.is_none() {
             self.peeked = Some(self.lex.next());
@@ -163,8 +161,6 @@ impl<'t, 'm> Parser<'t, 'm> {
             }
         }
     }
-
-    // IRIs and terms --------------------------------------------------------------------
 
     /// The IRI a prefixed name abbreviates.
     fn expand(&mut self, name: &'t str, at: usize) -> R<Rc<str>> {
@@ -312,8 +308,6 @@ impl<'t, 'm> Parser<'t, 'm> {
         }
     }
 
-    // Annotations -----------------------------------------------------------------------
-
     /// `Annotation(…)*`, counted, each property an annotation property's use.
     fn annotations(&mut self) -> R<()> {
         while matches!(self.peek(), Tok::Name("Annotation")) {
@@ -354,8 +348,6 @@ impl<'t, 'm> Parser<'t, 'm> {
             _ => self.iri_text().map(|_| ()),
         }
     }
-
-    // Expressions -----------------------------------------------------------------------
 
     fn e(&mut self, expr: ClassExpr) -> ExprId {
         ExprId(self.model.classes.intern(expr))
@@ -553,8 +545,6 @@ impl<'t, 'm> Parser<'t, 'm> {
         }
         Ok(xs)
     }
-
-    // Axioms ----------------------------------------------------------------------------
 
     fn add(&mut self, axiom: Axiom) {
         self.model.axioms.insert(axiom, ());
@@ -803,8 +793,6 @@ impl<'t, 'm> Parser<'t, 'm> {
         Ok(())
     }
 
-    // Rules -----------------------------------------------------------------------------
-
     /// A rule's `Body(…) Head(…)` (`crate::rules`).
     fn rule(&mut self, at: usize) -> R<Rule> {
         let mut variables: Vec<Term> = Vec::new();
@@ -922,8 +910,6 @@ impl<'t, 'm> Parser<'t, 'm> {
             None => DArg::Literal(self.literal()?),
         })
     }
-
-    // The document ----------------------------------------------------------------------
 
     fn prefix(&mut self) -> R<()> {
         self.take();

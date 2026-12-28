@@ -636,8 +636,7 @@ impl Context<'_> {
         // The sort's scratch, then the mask in its place: a byte a value, less than the scratch.
         let refused = crate::QueryEvaluationError::MemoryLimit;
         let mut held = Reservation::new(&*self.budget);
-        held.charge(sort_scratch_bytes(&keys.table))
-            .map_err(refused)?;
+        self.charge(&mut held, sort_scratch_bytes(&keys.table))?;
         keys.table.dedup();
         let asked = keys.table.len();
         held.resize(asked).map_err(refused)?;
@@ -890,17 +889,9 @@ impl Context<'_> {
         })?;
         let (lk, rk) = shared_columns(&numbered, &right);
         let vars = super::joined_vars(&numbered, &right, &rk);
-        let max_rows = self.row_limit(vars.len());
-        let pairs = outer_join_with_undef(
-            &numbered.table,
-            &right.table,
-            &lk,
-            &rk,
-            None,
-            false,
-            max_rows,
-        )
-        .map_err(|e| self.join_stopped(e, vars.len()))?;
+        let pairs = self.within_rows(vars.len(), |limit| {
+            outer_join_with_undef(&numbered.table, &right.table, &lk, &rk, None, false, limit)
+        })?;
         self.consumed(right);
         let pairs = self.produced(Solutions {
             vars,

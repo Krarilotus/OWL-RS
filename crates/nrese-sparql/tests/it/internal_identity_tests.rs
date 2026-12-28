@@ -442,7 +442,7 @@ fn a_pre_bound_endpoint_that_is_no_iri_is_never_called() {
         let local = engine(&[]);
         let snapshot = local.snapshot();
         match evaluate_query(&snapshot, &failing, &options) {
-            Err(QueryEvaluationError::Service(_)) => {}
+            Err(QueryEvaluationError::ServiceRefused(_)) => {}
             Err(other) => panic!("{value}: {other}"),
             Ok(_) => panic!("{value}: answered"),
         }

@@ -1,13 +1,13 @@
 """scripts/check-doc-paths.py: a doc that links or names a path that doesn't exist fails the check.
 
-    python3 -B scripts/tests/test_check_doc_paths.py
-
 Spec: the checker's docstring; what is a link is what CommonMark makes one (markdown-it-py in
 CommonMark mode, the oracle of PR #92). The documents below are PR #92's fixtures and
 witnesses, each beside a control whose target exists.
 Needs markdown-it-py
 (benches/suite/requirements.txt); every document is written to a temporary directory, nothing in
 the checkout changes.
+
+Run: python benches/suite/tests/isolation.py test_check_doc_paths
 """
 import contextlib
 import importlib.util
@@ -17,10 +17,13 @@ import shutil
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
+READS = ("scripts/check-doc-paths.py",)
+
 sys.dont_write_bytecode = True  # importing the checker leaves no __pycache__ in the checkout
-SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "check-doc-paths.py")
+SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "check-doc-paths.py"
 spec = importlib.util.spec_from_file_location("check_doc_paths", SCRIPT)
 checker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checker)

@@ -128,7 +128,7 @@ The deployment posture has these effects.
 |---|---|---|---|---|---|
 | <a id="store.mode"></a>`store.mode` | `NRESE_STORE_MODE` | choice: `in-memory` (aliases `inmemory`, `memory`), `on-disk` (aliases `ondisk`, `disk`, `durable`) | `in-memory` | start | Where the store keeps its data; `in-memory` loses it at exit. Unknown values are a startup error |
 | <a id="store.data_dir"></a>`store.data_dir` | `NRESE_DATA_DIR` | text: a path | `./data` | start | The data directory (on disk: the log, checkpoints, repositories; one process at a time, [locked](server-setup.md#err-data-directory-locked)) |
-| <a id="store.ontology_path"></a>`store.ontology_path` | `NRESE_ONTOLOGY_PATH` | text: a path | none | start | A file loaded at startup; a missing file is a startup error. Unset: nothing is preloaded (no implicit fallback locations) |
+| <a id="store.ontology_path"></a>`store.ontology_path` | `NRESE_ONTOLOGY_PATH` | text: a path | none | start | A file loaded at startup; a missing file is a startup error. Unset: nothing is preloaded (no implicit fallback locations). Its format comes from its extension, [as for a load](server-setup.md#loading-data) |
 | <a id="store.default_graph"></a>`store.default_graph` | `NRESE_DEFAULT_GRAPH` | choice: `default`, `union` | `default` | start | What a query that names no dataset reads (below) |
 | <a id="store.geosparql_relations"></a>`store.geosparql_relations` | `NRESE_GEOSPARQL_RELATIONS` | choice: `computed`, `stated` | `computed` | start | What a GeoSPARQL relation in a triple pattern matches (below) |
 | <a id="store.search_scope"></a>`store.search_scope` | `NRESE_SEARCH_SCOPE` | choice: `global`, `reader` | `global` | repo | What full-text relevance, IRI search and vector selection are computed over (below) |

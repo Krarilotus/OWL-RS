@@ -46,6 +46,7 @@ import time
 import threading
 import tomllib
 import uuid
+from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -75,19 +76,6 @@ def bench_volume() -> str:
 TARGET_VOLUME = ns.name("target", ROOT)
 CARGO_VOLUME = ns.shared("cargo")
 OWNER = "fast"
-
-
-def target_mount() -> str:
-    """What the containers mount as /target: the directory of prebuilt binaries a job names
-    (NRESE_TARGET_VOLUME, absolute), as the suite's adapters take it (adapters.target_mount), so
-    one harness times any revision's build; else this checkout's own build volume. A volume name
-    from outside is refused: another job's name would be its build to time."""
-    given = os.environ.get("NRESE_TARGET_VOLUME", "")
-    if not given:
-        return TARGET_VOLUME
-    if not os.path.isabs(given):
-        raise SystemExit(f"NRESE_TARGET_VOLUME={given}: a directory of binaries (absolute), not a volume name")
-    return given
 # Its scratch in the shared fast volume.
 VOLUME_SCRATCH = f"/fast/scratch/{ns.name('scratch', ROOT)}"
 # The host lock under which shared fast data is made (generated or concatenated): one job at a time.
@@ -411,7 +399,7 @@ def container(kind: str, cap_gb: float, command: list[str], env: dict | None = N
     if not measured and declared:
         memory = declared  # an unmeasured container (a generator's) measures nothing: it takes what the job declares
     argv = [*run_args(name, memory, cpus()), "--rm", *queue_label(),
-            "-v", f"{target_mount()}:/target:ro", "-v", f"{data_volume()}:/fast",
+            "-v", f"{ns.target_mount(TARGET_VOLUME)}:/target:ro", "-v", f"{data_volume()}:/fast",
             "-v", f"{bench_volume()}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
             "-v", f"{host_path(SCRATCH)}:/out"]
     for key, value in (env or {}).items():
@@ -2326,9 +2314,10 @@ def case_manifest(catalog: list[dict], root: Path = ROOT) -> dict:
             elif query == "@cache-log":
                 series[name] = ["_"]  # the replay is one timing (samples())
             else:
-                args = case.get("args", [])  # the set, then again after each file of commits
+                # The set (not with --after-only), then again after each file of commits.
+                args = case.get("args", [])
                 after = [Path(file).stem for flag, file in zip(args, args[1:]) if flag == "--then-commits"]
-                series[name] = [p.stem + state for state in ["", *(f"@{s}" for s in after)] for p in paths]
+                series[name] = [p.stem + state for state in [""] * ("--after-only" not in args) + [f"@{s}" for s in after] for p in paths]
         elif case.get("metric") == "cold_ms":
             modes = case.get("page_cache", ["warm"])
             cache_modes[name] = modes
@@ -2344,12 +2333,7 @@ def case_manifest(catalog: list[dict], root: Path = ROOT) -> dict:
     fingerprint = hashlib.sha256(json.dumps([catalog, queries, series], sort_keys=True).encode()).hexdigest()
     return {"fingerprint": fingerprint, "series": series, "clients": clients,
             "counters": required_counters, "cache_modes": cache_modes,
-            "invocations": {c["name"]: invocation_plan(c) for c in catalog},
-            "invocation_series": {c["name"]: [
-                (["_", *([ready_name(c, " ".join(c["sweep"][i["sweep"]]))] if ready_timed(c) else [])]
-                 if c.get("sweep") else [s for s in series.get(c["name"], [])
-                 if c["name"] not in cache_modes or s.startswith(i["cache"] + "/")])
-                for i in invocation_plan(c)] for c in catalog}}
+            "invocations": {c["name"]: invocation_plan(c) for c in catalog}}
 
 
 def vector_recall(case: dict, expect: dict) -> dict[str, float]:
@@ -2876,11 +2860,30 @@ def use_side(side: dict) -> None:
     OPTIONS.update(routes=side["routes"], empty_queries=side["empty_queries"], timing=side["timing"])
 
 
-def clock_grid_ns(readings: int = 10_000) -> int:
-    """What this host's clock moves in: the greatest common divisor of the differences between readings of the clock
-    the tools time with (CLOCK_MONOTONIC, Rust's Instant on Linux). Its unit alone, nanoseconds, doesn't say."""
-    seen = [time.monotonic_ns() for _ in range(readings)]
-    return math.gcd(*(b - a for a, b in zip(seen, seen[1:])))
+def clock_grid_ns(seen: list[int] | None = None) -> int | None:
+    """The step this host's clock moves in (CLOCK_MONOTONIC, the tools' clock; Rust's Instant on Linux), in whole
+    nanoseconds: the largest that 19 in 20 differences between readings (`seen`) are near a multiple of; None for a
+    clock that didn't move. Not their common divisor: a clock of 10.02 ns steps reads 61 after 60, and would pass for
+    one of 1 ns."""
+    if seen is None:
+        seen = []
+        for i in range(10_000):
+            for _ in range(i % 8):  # readings at an even pace would show the pace
+                pass
+            seen.append(time.monotonic_ns())
+    moved = Counter(b - a for a, b in zip(seen, seen[1:]) if b != a)
+    if not moved:
+        return None
+
+    often = max(moved, key=moved.get)
+
+    def near(apart: int, k: int) -> bool:
+        """The step tried is a k-th of the commonest difference, itself a whole nanosecond up to 1 off."""
+        times = round(apart * k / often)
+        return abs(apart - times * often / k) <= min(1 + times / k, often / k / 4)
+
+    return next((round(often / k) for k in range(1, min(often, 1000) + 1)
+                 if sum(n for apart, n in moved.items() if near(apart, k)) >= 0.95 * moved.total()), 1)
 
 
 def settings(args) -> int:
@@ -3169,7 +3172,6 @@ def clean(args) -> int:
     cleanup: what carries its namespace and checkout, nothing else, ns.clean); the fast data
     volume only with `--data`, by hand, and never while a container uses it: it is shared by
     every job on the host and holds copies of the verified inputs besides the generated data."""
-    import shutil
     if runtime() == "native":
         shutil.rmtree(SCRATCH, ignore_errors=True)
         files(f"rm -rf '{VOLUME_SCRATCH}'")
