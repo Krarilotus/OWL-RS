@@ -86,6 +86,95 @@ fn data() -> (Vec<Quad>, Vec<Quad>) {
     (local, remote)
 }
 
+/// Spec (SPARQL 1.1 Federated Query §4; docs/design/ql-rewriting.md §3): an `EXISTS` that calls an endpoint calls it as
+/// often under OWL 2 QL as without it, also where one solution outside has a value for a search's node and one hasn't.
+#[test]
+fn an_exists_with_a_search_and_a_service_asks_it_as_often_when_rewritten() {
+    use nrese_sparql::ql::{Closure, QlRewriting};
+    let mut tx_data = data();
+    let label = Literal::new_simple_literal("alpha");
+    tx_data.0.push(Quad::new(
+        ex("a"),
+        ex("label"),
+        label,
+        GraphName::DefaultGraph,
+    ));
+    let local = engine(&tx_data.0);
+    let schema = "PREFIX ex: <http://example.com/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+        PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> INSERT DATA { ex:a a ex:C .
+        ex:C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:p ; owl:someValuesFrom owl:Thing ] }";
+    let update = SparqlParser::new().parse_update(schema).unwrap();
+    let mut tx = local.transaction();
+    nrese_sparql::apply_update(&mut tx, &update, &nrese_sparql::UpdateOptions::default()).unwrap();
+    tx.commit().unwrap();
+    let text = format!(
+        "PREFIX ex: <http://example.com/> PREFIX luc: <http://www.ontotext.com/owlim/lucene#>
+        SELECT ?k {{ VALUES (?k ?z) {{ (1 ex:a) (2 UNDEF) }} FILTER EXISTS {{ ?z ex:p _:m ; luc:idx \"alpha\" .
+        ex:a ex:p _:m ; luc:score ?r . SERVICE <{REMOTE}> {{ ex:city1 ex:country ?c }} }} }}"
+    );
+    let asked = [false, true].map(|ql| {
+        let endpoint = Arc::new(Endpoint {
+            engine: engine(&tx_data.1),
+            queries: Mutex::default(),
+            fail: false,
+        });
+        let options = QueryOptions {
+            services: Some(Services(endpoint.clone())),
+            ql: ql.then(|| Arc::new(QlRewriting::new(Closure { lists: true }))),
+            ..QueryOptions::default()
+        };
+        rows(&local, &text, &options).unwrap();
+        endpoint.queries.lock().unwrap().len()
+    });
+    assert!(asked[0] > 0 && asked[0] == asked[1], "{asked:?}");
+}
+
+/// Spec (SPARQL 1.1 §18.6): no solution is left to test, so no endpoint is asked: also where the query itself chooses
+/// between two by `BOUND`, and the call stands in an `EXISTS` inside the one chosen.
+#[test]
+fn a_choice_by_bound_over_no_solutions_asks_no_endpoint() {
+    let call = format!("SERVICE <{REMOTE}> {{ ?s ?p ?o }}");
+    for (text, asked) in [
+        (
+            format!(
+                "SELECT ?x {{ VALUES ?x {{}} FILTER(IF(BOUND(?x), true, EXISTS {{ FILTER EXISTS {{ {call} }} }})) }}"
+            ),
+            0,
+        ),
+        (
+            format!(
+                "SELECT ?x {{ VALUES ?x {{}} FILTER(IF(BOUND(?x), EXISTS {{ {call} }}, EXISTS {{ {call} }})) }}"
+            ),
+            0,
+        ),
+        (
+            format!(
+                "SELECT ?k {{ VALUES ?k {{ 1 }} FILTER(IF(BOUND(?x), true, EXISTS {{ {call} }})) }}"
+            ),
+            1,
+        ),
+    ] {
+        for as_written in [false, true] {
+            let endpoint = Arc::new(Endpoint {
+                engine: engine(&data().1),
+                queries: Mutex::default(),
+                fail: false,
+            });
+            let options = QueryOptions {
+                services: Some(Services(endpoint.clone())),
+                as_written,
+                ..QueryOptions::default()
+            };
+            rows(&engine(&[]), &text, &options).unwrap();
+            assert_eq!(
+                endpoint.queries.lock().unwrap().len(),
+                asked,
+                "{as_written}: {text}"
+            );
+        }
+    }
+}
+
 fn engine(quads: &[Quad]) -> Engine {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();

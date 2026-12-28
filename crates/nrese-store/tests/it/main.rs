@@ -39,6 +39,7 @@ mod language_string_conversion_tests;
 mod literal_equality_status_tests;
 mod mutation_pipeline_tests;
 mod mutation_safety_tests;
+mod no_step_status_tests;
 mod old_file_tests;
 mod open_settles_tests;
 mod ql_assertion_tests;

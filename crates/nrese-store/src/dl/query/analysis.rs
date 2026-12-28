@@ -700,17 +700,21 @@ pub(super) fn typed_constant(query: &Query) -> Option<String> {
 /// read's status takes: only what is returned is copied from the query.
 pub(super) type SpellingComparisons = Vec<(String, Vec<Option<String>>)>;
 
+/// The names and literals at the ends of each path that can match zero steps as it is written: the
+/// parts of a sequence, which the parser joins through made variables, are one path.
+pub(super) type NoStepEnds = Vec<Vec<Term>>;
+
 /// A place of a variable or (`true`) a blank node, by its name; and what a literal there is read
 /// through, by its range in the walk's list: `None` where none can stand.
 type Place<'a> = ((bool, &'a str), Option<Range<usize>>);
 
-pub(super) fn compared_values<'a>(query: &'a Query) -> SpellingComparisons {
+pub(super) fn compared_values<'a>(query: &'a Query) -> (SpellingComparisons, NoStepEnds) {
     use nrese_sparql_syntax::algebra::{AggregateExpression::*, Expression};
     // The predicates read, one after another: a place names its own by their range here.
     let mut read: Vec<Option<&'a str>> = Vec::new();
     let mut ends: Vec<Place<'a>> = Vec::new();
     let (mut grouped, mut bound, mut deduped) = (HashSet::new(), HashSet::new(), HashSet::new());
-    let (mut distinct, mut all, mut marks) = (false, false, Vec::new());
+    let (mut distinct, mut all, mut marks, mut written) = (false, false, Vec::new(), Vec::new());
     pattern_of(query).find(&mut |node| {
         // `p`: what a literal there is read through; `None` where none can stand.
         let mut end = |t: &'a TermPattern, p: Option<Range<usize>>| match t {
@@ -731,6 +735,7 @@ pub(super) fn compared_values<'a>(query: &'a Query) -> SpellingComparisons {
                     let found = predicate.is_some_and(nrese_sparql::finds_literal);
                     end(&t.subject, found.then_some(at..at));
                     end(&t.object, Some(at..at + 1));
+                    written.extend(PathPart::of(false, [&t.subject, &t.object]));
                 }
                 ends.extend(patterns.iter().filter_map(|t| match &t.predicate {
                     NamedNodePattern::Variable(v) => Some(((false, v.as_str()), None)),
@@ -758,6 +763,7 @@ pub(super) fn compared_values<'a>(query: &'a Query) -> SpellingComparisons {
                     (can_stop_at_start || can_step_back).then(|| through.clone()),
                 );
                 end(object, Some(through.clone()));
+                written.extend(PathPart::of(can_stop_at_start, [subject, object]));
                 if can_stop_at_start {
                     marks.push(("a path that can match zero steps".to_owned(), through));
                 } else if can_step_back {
@@ -860,7 +866,59 @@ pub(super) fn compared_values<'a>(query: &'a Query) -> SpellingComparisons {
             .map(|(what, p)| (what, copied(p).collect())),
     );
     compared.sort();
-    compared
+    (compared, no_step_ends(written))
+}
+
+/// A path, or a part of a sequence: the made variables at its ends, by which the parser joins the
+/// parts, whether it can match zero steps, and what its other ends name.
+struct PathPart {
+    joins: Vec<String>,
+    no_step: bool,
+    named: Vec<Term>,
+}
+
+impl PathPart {
+    /// `None` for a triple pattern or a path that takes a step and is no part of a sequence.
+    fn of(no_step: bool, ends: [&TermPattern; 2]) -> Option<Self> {
+        let made = |end: &TermPattern| match end {
+            TermPattern::Variable(v) => {
+                nrese_sparql_syntax::internal::path_spelling(v).map(str::to_owned)
+            }
+            _ => None,
+        };
+        let joins: Vec<String> = ends.into_iter().filter_map(made).collect();
+        (no_step || !joins.is_empty()).then(|| Self {
+            joins,
+            no_step,
+            named: ends.into_iter().filter_map(constant).collect(),
+        })
+    }
+}
+
+/// [`NoStepEnds`] of `parts`: a sequence can match zero steps where each of its parts can.
+fn no_step_ends(parts: Vec<PathPart>) -> NoStepEnds {
+    let roots = nrese_sparql::plan::components(parts.iter().map(|part| &part.joins[..]));
+    let mut whole: Vec<Option<Vec<Term>>> = parts.iter().map(|_| Some(Vec::new())).collect();
+    for (&root, part) in roots.iter().zip(parts) {
+        match &mut whole[root] {
+            Some(named) if part.no_step => named.extend(part.named),
+            path => *path = None,
+        }
+    }
+    let first = whole
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, _)| roots[i] == i);
+    first.filter_map(|(_, named)| named).collect()
+}
+
+/// The term a pattern's end names, if it names one.
+fn constant(end: &TermPattern) -> Option<Term> {
+    match end {
+        TermPattern::NamedNode(n) => Some(n.clone().into()),
+        TermPattern::Literal(l) => Some(l.clone().into()),
+        TermPattern::Variable(_) | TermPattern::BlankNode(_) | TermPattern::Triple(_) => None,
+    }
 }
 
 /// Whether `path` has a reversed step (`^p`, `!(^p)`) anywhere, under `*`, `+`, `?`, `|` or
