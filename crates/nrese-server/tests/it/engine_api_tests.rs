@@ -1113,7 +1113,7 @@ async fn the_repository_list_gives_the_default_repository_its_changed_title() {
 }
 
 /// Waits for job `path` to end; its last state.
-async fn finished(app: &Router, path: &str) -> serde_json::Value {
+pub(crate) async fn finished(app: &Router, path: &str) -> serde_json::Value {
     for _ in 0..500 {
         let (status, text) = send(app, Method::GET, path, None, "").await;
         assert_eq!(status, StatusCode::OK, "{text}");
