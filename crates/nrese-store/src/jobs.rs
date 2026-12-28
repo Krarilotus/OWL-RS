@@ -391,7 +391,7 @@ mod tests {
         let id = job.id();
         let error =
             crate::StoreError::Engine(nrese_engine::EngineError::CommitUnsettled { revision: 7 });
-        job.finish(Err(JobFailure::of_load(error, "send", None)));
+        job.finish(Err(JobFailure::of_load(error, "send")));
 
         let view = jobs.get(id).unwrap();
         assert_eq!(view.state, JobState::Failed, "{view:?}");
@@ -429,7 +429,7 @@ mod tests {
             "expected an unpublished quarantine error, got {error}"
         );
         jobs.cancel(id);
-        job.finish(Err(JobFailure::of_load(error, "send", None)));
+        job.finish(Err(JobFailure::of_load(error, "send")));
 
         let view = serde_json::to_value(jobs.get(id).unwrap()).unwrap();
         assert_eq!(view["state"], "failed", "GET job body: {view}");
@@ -463,7 +463,7 @@ mod tests {
         let id = job.id();
         assert!(jobs.cancel(id));
         let error = store.bulk_load_with(&request, job.progress()).unwrap_err();
-        let failure = JobFailure::of_load(error, "send", None);
+        let failure = JobFailure::of_load(error, "send");
         assert_eq!(failure, JobFailure::Cancelled);
         job.finish(Err(failure));
 

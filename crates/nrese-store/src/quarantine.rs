@@ -2185,7 +2185,7 @@ mod tests {
         collector.add(0, version, &errors[0]).unwrap();
         fs::remove_file(&path).unwrap();
         collector.add(0, version, &errors[1]).unwrap();
-        let quarantined = collector.commit(true).unwrap();
+        let quarantined = collector.commit();
         assert_eq!((quarantined.count, quarantined.lost), (2, (4, true)));
     }
 
@@ -2781,7 +2781,7 @@ mod tests {
             fs::remove_file(&current).unwrap();
             symlink(&other, &current).unwrap();
         }
-        let kept = collector.commit(true).unwrap().examples;
+        let kept = collector.commit().examples;
         let kept: Vec<_> = (kept.iter())
             .map(|s| (s.text.as_deref().unwrap(), s.line))
             .collect();
@@ -2834,11 +2834,10 @@ mod tests {
     const INVALID_LOAD: &str = "_:b <urn:p> \"invalid\" extra .\n";
     /// A load of one valid and one invalid statement: it publishes.
     const MIXED_LOAD: &str = "<urn:a> <urn:p> \"valid\" .\n_:b <urn:p> \"invalid\" extra .\n";
-    /// The advice of a load that published nothing and whose records may be listed, as the
-    /// store gives it, without the server's data directory.
-    fn may_be_listed(load: &str) -> String {
+    /// The answer to a load refused because its records couldn't be made durable by `cause`.
+    fn refused(cause: &str) -> String {
         format!(
-            "This load's quarantine may have been kept as quarantine/load-{load}.jsonl in the store's data directory. If that file is there, don't send it again. If it isn't, sending it again is safe. If the server restarts before you send it again, check again."
+            "the load published nothing. The quarantine record couldn't be kept: {cause}. It's safe to send it again once the cause is resolved."
         )
     }
 
@@ -2892,16 +2891,6 @@ mod tests {
                 .unwrap()
         }
 
-        fn listed_of(&self, load: &str) -> Vec<QuarantineItem> {
-            self.store
-                .quarantine()
-                .list(&QuarantineFilter {
-                    load: Some(load.to_owned()),
-                    ..QuarantineFilter::default()
-                })
-                .unwrap()
-        }
-
         fn message(&self) -> String {
             self.result.as_ref().unwrap_err().to_string()
         }
@@ -2919,280 +2908,91 @@ mod tests {
         }
     }
 
-    /// The revision of a load that published without its quarantine record, and why.
-    fn unkept<T>(result: &Result<T, StoreError>) -> Option<(u64, &QuarantineCommitError)> {
-        result.as_ref().err()?.unkept_quarantine()
-    }
-
-    /// A load that published nothing, whose file's placement wasn't made durable, takes its
-    /// file back: nothing of it is listed or counted, and sending it again is safe.
+    /// A load refused because its records couldn't be made durable: its answer, exactly.
     #[test]
-    fn failed_quarantine_directory_sync_leaves_no_listed_records() {
+    fn a_refused_load_says_that_sending_it_again_is_safe() {
         let run = FailedCommit::run(INVALID_LOAD, |quarantine, _| {
             quarantine.fail_next_placement_sync();
         });
-
-        let Err(StoreError::LoadQuarantineNotRecorded(QuarantineCommitError::NotListed(_))) =
-            &run.result
-        else {
-            panic!("{:?}", run.result);
-        };
-        assert_eq!(run.listed(), run.before);
-        assert_eq!(run.store.quarantine().open_count(), run.open);
         assert_eq!(
             run.message(),
-            "the load published nothing. The quarantine record couldn't be kept: the quarantine's directory sync failed (a test's). It's safe to send it again once the cause is resolved."
+            refused("the quarantine's directory sync failed (a test's)")
         );
     }
 
-    /// A load that published nothing, whose file's removal fails after its placement wasn't
-    /// made durable: the file stays listed and counted, and the answer names the load and
-    /// says when sending it again is safe.
+    /// Spec (docs/design/quarantine.md, section 3): a load whose records can't be made durable
+    /// under their waiting name is refused and publishes nothing; its file is withdrawn, so
+    /// nothing of it is listed or counted, now or after a restart, and the answer says that
+    /// sending it again is safe. For each way that step can fail, a load of only invalid
+    /// statements (its file waits for the store's own revision) and one that would publish.
     #[test]
-    fn failed_record_removal_keeps_the_records_listed_and_counted() {
-        let run = FailedCommit::run(INVALID_LOAD, |quarantine, _| {
-            quarantine.fail_next_placement_sync();
-            quarantine.fail_next_record_removal();
-        });
-
-        let Err(StoreError::LoadQuarantineNotRecorded(QuarantineCommitError::PossiblyListed {
-            load,
-            ..
-        })) = &run.result
-        else {
-            panic!("{:?}", run.result);
-        };
-        assert_eq!(run.listed_of(load).len(), 1, "{:#?}", run.listed());
-        assert_eq!(run.listed().len(), run.before.len() + 1);
-        assert_eq!(run.store.quarantine().open_count(), run.open + 1);
-        assert_eq!(
-            run.message(),
-            format!(
-                "the load published nothing. The quarantine record couldn't be kept: the quarantine's directory sync failed (a test's). {}",
-                may_be_listed(load)
-            )
-        );
-    }
-
-    /// A load that published nothing took its file back, but the sync that makes the removal
-    /// durable failed: a power loss may bring the file back, so the answer names the load and
-    /// says when sending it again is safe.
-    #[test]
-    fn failed_sync_of_a_record_removal_may_leave_it_listed() {
-        use nrese_engine::fault_points::fail_dir_sync_of;
-
-        let run = FailedCommit::run(INVALID_LOAD, |_, dir| {
-            fail_dir_sync_of(Some((dir, io::ErrorKind::Other)));
-        });
-
-        let Err(StoreError::LoadQuarantineNotRecorded(QuarantineCommitError::PossiblyListed {
-            load,
-            ..
-        })) = &run.result
-        else {
-            panic!("{:?}", run.result);
-        };
-        assert_eq!(run.listed(), run.before);
-        assert_eq!(run.store.quarantine().open_count(), run.open);
-        let message = run.message();
-        assert!(
-            message.ends_with(&format!(". {}", may_be_listed(load))),
-            "{message}"
-        );
-    }
-
-    /// A load that published keeps its quarantined statements when its file's placement isn't
-    /// made durable: they stay listed and counted for review, and the answer names their load.
-    #[test]
-    fn published_load_keeps_its_records_when_the_directory_sync_fails() {
-        let run = FailedCommit::run(MIXED_LOAD, |quarantine, _| {
-            quarantine.fail_next_placement_sync();
-        });
-
-        let Some((revision, _)) = unkept(&run.result) else {
-            panic!("{:?}", run.result);
-        };
-        let listed = run.listed();
-        let new = listed
-            .iter()
-            .filter(|item| !run.before.contains(item))
-            .collect::<Vec<_>>();
-        assert_eq!(new.len(), 1, "{listed:#?}");
-        assert_eq!(run.store.quarantine().open_count(), run.open + 1);
-        let load = &new[0].statement.load;
-        assert_eq!(
-            run.message(),
-            format!(
-                "the load completed at published revision {revision}. Its quarantine record couldn't be kept: the quarantine's directory sync failed (a test's). This load's records are listed under load ID {load}, but a power loss may lose them. Don't send it again."
-            )
-        );
-    }
-
-    /// A rename that reports an error may have moved the file anyway (Windows' write-through
-    /// move): its file listed is a placement not made durable. A load that published nothing
-    /// takes it back; one that published keeps it, listed and counted, and names its load.
-    #[test]
-    fn rename_failing_after_it_moved_the_file_is_a_placement_not_made_durable() {
-        let unpublished = FailedCommit::run(INVALID_LOAD, |quarantine, _| {
-            quarantine.fail_next_rename_after_moving();
-        });
-        let Err(StoreError::LoadQuarantineNotRecorded(QuarantineCommitError::NotListed(_))) =
-            &unpublished.result
-        else {
-            panic!("{:?}", unpublished.result);
-        };
-        assert_eq!(unpublished.listed(), unpublished.before);
-        assert_eq!(
-            unpublished.store.quarantine().open_count(),
-            unpublished.open
-        );
-
-        let published = FailedCommit::run(MIXED_LOAD, |quarantine, _| {
-            quarantine.fail_next_rename_after_moving();
-        });
-        let Some((_, QuarantineCommitError::PossiblyListed { load, .. })) =
-            unkept(&published.result)
-        else {
-            panic!("{:?}", published.result);
-        };
-        assert_eq!(
-            published.listed_of(load).len(),
-            1,
-            "{:#?}",
-            published.listed()
-        );
-        assert_eq!(
-            published.store.quarantine().open_count(),
-            published.open + 1
-        );
-    }
-
-    /// What a failed commit leaves listed and counted is what a restart finds, for each way
-    /// the placement of a load's file can fail.
-    #[test]
-    fn failed_placements_list_and_count_the_same_after_a_restart() {
+    fn a_load_whose_records_cant_wait_durably_is_refused_and_leaves_nothing() {
         use nrese_engine::fault_points::fail_dir_sync_of;
 
         type Fail = fn(&Quarantine, &Path);
-        let outcomes: [(&str, &str, Fail); 6] = [
-            ("taken back", INVALID_LOAD, |quarantine, _| {
+        let ways: [(&str, Fail); 4] = [
+            ("the directory's sync fails", |quarantine, _| {
                 quarantine.fail_next_placement_sync();
             }),
-            ("removal failed", INVALID_LOAD, |quarantine, _| {
+            ("its removal fails too", |quarantine, _| {
                 quarantine.fail_next_placement_sync();
                 quarantine.fail_next_record_removal();
             }),
-            ("removal not made durable", INVALID_LOAD, |_, dir| {
+            ("no sync of the directory works", |_, dir| {
                 fail_dir_sync_of(Some((dir, io::ErrorKind::Other)));
             }),
-            ("published, kept", MIXED_LOAD, |quarantine, _| {
-                quarantine.fail_next_placement_sync();
+            ("the rename moves it, then fails", |quarantine, _| {
+                quarantine.fail_next_rename_after_moving();
             }),
-            (
-                "rename failed after moving",
-                INVALID_LOAD,
-                |quarantine, _| {
-                    quarantine.fail_next_rename_after_moving();
-                },
-            ),
-            (
-                "published, rename failed after moving",
-                MIXED_LOAD,
-                |quarantine, _| {
-                    quarantine.fail_next_rename_after_moving();
-                },
-            ),
         ];
+        let (start, end) = refused("|")
+            .split_once('|')
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+            .unwrap();
         let mut wrong = Vec::new();
-        for (outcome, content, fail) in outcomes {
-            let run = FailedCommit::run(content, fail);
-            let at_end = (run.listed(), run.store.quarantine().open_count());
-            let reopened = run.reopened();
-            if reopened != at_end {
-                wrong.push(format!(
-                    "{outcome}: {} listed, {} open before the restart; {} listed, {} open after",
-                    at_end.0.len(),
-                    at_end.1,
-                    reopened.0.len(),
-                    reopened.1
-                ));
+        for (way, fail) in ways {
+            for (kind, content) in [
+                ("only invalid", INVALID_LOAD),
+                ("would publish", MIXED_LOAD),
+            ] {
+                let row = format!("{way}, {kind}");
+                let run = FailedCommit::run(content, fail);
+                match &run.result {
+                    Err(error @ StoreError::LoadQuarantineNotRecorded(_)) => {
+                        let told = error.to_string();
+                        if !(told.starts_with(&start) && told.ends_with(&end)) {
+                            wrong.push(format!("{row}: told {told}"));
+                        }
+                    }
+                    other => wrong.push(format!("{row}: answered {other:?}")),
+                }
+                if holds_the_valid_statement(&run.store) {
+                    wrong.push(format!("{row}: published"));
+                }
+                let before = (run.before.clone(), run.open);
+                let at_end = (run.listed(), run.store.quarantine().open_count());
+                let reopened = run.reopened();
+                for (when, (listed, open)) in [("at once", at_end), ("after a restart", reopened)] {
+                    if listed != before.0 || open != before.1 {
+                        wrong.push(format!(
+                            "{row}, {when}: {} listed, {open} open",
+                            listed.len()
+                        ));
+                    }
+                }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// A rename that fails without moving the file, after which looking for the file fails:
-    /// a load that published neither counts its records nor says they are listed, since the
-    /// file was never seen under its name.
-    #[test]
-    fn records_never_seen_under_their_name_are_not_counted_or_called_listed() {
-        let run = FailedCommit::run(MIXED_LOAD, |quarantine, _| {
-            quarantine.fail_next_rename_and_existence_check();
-        });
-
-        let Some((revision, QuarantineCommitError::PossiblyListed { load, .. })) =
-            unkept(&run.result)
-        else {
-            panic!("{:?}", run.result);
-        };
-        assert_eq!(run.listed(), run.before);
-        assert_eq!(run.store.quarantine().open_count(), run.open);
-        assert_eq!(
-            run.message(),
-            format!(
-                "the load completed at published revision {revision}. Its quarantine record couldn't be kept: the rename failed (a test's). This load's records may be listed under load ID {load}. Don't send it again."
-            )
-        );
-    }
-
-    /// A published load whose rename moved its file and reported an error, and whose check
-    /// for the file then failed: its record is listed but not counted. Discarding it leaves
-    /// the open count as it was, and the count of a later load's record right.
-    #[test]
-    fn discarding_a_record_never_counted_leaves_the_open_count_right() {
-        let dir = tempfile::tempdir().unwrap();
-        let store_dir = dir.path().join("store");
-        let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
-        let quarantine = store.quarantine();
-        let bulk_load = || {
-            let file = dir.path().join("load.nt");
-            fs::write(&file, MIXED_LOAD).unwrap();
-            store.bulk_load(&crate::BulkLoadRequest {
-                files: vec![file],
-                replace: false,
-                graph: crate::GraphTarget::DefaultGraph,
-                invalid: None,
-            })
-        };
-        quarantine.fail_next_rename_after_moving();
-        quarantine.fail_next_existence_check();
-        let uncounted = bulk_load();
-        let Some((_, QuarantineCommitError::PossiblyListed { load, seen, .. })) =
-            unkept(&uncounted)
-        else {
-            panic!("{uncounted:?}");
-        };
-        assert!(!seen, "{uncounted:?}");
-        let listed = quarantine.list(&QuarantineFilter::default()).unwrap();
-        assert_eq!(listed.len(), 1, "{listed:#?}");
-        assert_eq!(&listed[0].statement.load, load);
-        assert_eq!(quarantine.open_count(), 0);
-
-        let id = listed[0].statement.id.clone();
-        quarantine.discard(&[id], None).unwrap();
-        assert_eq!(quarantine.open_count(), 0, "after the discard");
-        bulk_load().unwrap();
-        assert_eq!(quarantine.open_count(), 1, "after a counted load");
-    }
-
     /// Spec (docs/design/quarantine.md, section 3): "A load that published keeps its file,
     /// listed and counted, so that its statements can still be reviewed". A load that
-    /// published, whose rename of its file into the listed name fails without moving it (and
-    /// looking for it then fails): after a restart, its left-out statement is listed.
+    /// published, whose rename of its file into the listed name fails without moving it:
+    /// after a restart, its left-out statement is listed.
     #[test]
     fn a_published_loads_left_out_statements_stay_listed_when_their_rename_fails() {
         let run = FailedCommit::run(MIXED_LOAD, |quarantine, _| {
-            quarantine.fail_next_rename_and_existence_check();
+            quarantine.fail_next_naming();
         });
         assert!(
             holds_the_valid_statement(&run.store),
@@ -3488,59 +3288,6 @@ mod tests {
                 "{row}: only the next load's statement after a restart: {listed:#?}"
             );
         }
-    }
-
-    /// A commit holds the state lock from placing its file to taking it back, and a listing
-    /// reads the directory under it: a listing taken while a commit is between the two waits
-    /// for it, and then neither shows the file taken back nor fails on it.
-    #[test]
-    fn a_listing_waits_for_a_commit_taking_its_file_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let store_dir = dir.path().join("store");
-        quarantined(&store_dir, dir.path());
-        let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
-        let quarantine = store.quarantine();
-        let before = quarantine.list(&QuarantineFilter::default()).unwrap();
-        let file = dir.path().join("load.nt");
-        fs::write(&file, INVALID_LOAD).unwrap();
-        let bound = std::time::Duration::from_secs(60);
-        quarantine.fail_next_placement_sync();
-        let (stopped, release) = quarantine.pause_next_placement_failure();
-
-        let (load, waited, listed) = std::thread::scope(|scope| {
-            // Owned here: a failure below drops it, and the commit goes on.
-            let go_on = release;
-            let load = scope.spawn(|| {
-                store.bulk_load(&crate::BulkLoadRequest {
-                    files: vec![file],
-                    replace: false,
-                    graph: crate::GraphTarget::DefaultGraph,
-                    invalid: None,
-                })
-            });
-            // The commit has placed its file and waits, holding the state lock.
-            stopped
-                .recv_timeout(bound)
-                .expect("the commit stops after its placement failed");
-            let (sender, receiver) = std::sync::mpsc::channel();
-            scope.spawn(move || {
-                let _ = sender.send(quarantine.list(&QuarantineFilter::default()));
-            });
-            let during = receiver.recv_timeout(std::time::Duration::from_millis(500));
-            let _ = go_on.send(());
-            let waited = during.is_err();
-            let listed = during
-                .or_else(|_| receiver.recv_timeout(bound))
-                .expect("the listing ends");
-            (load.join().unwrap(), waited, listed)
-        });
-
-        assert!(load.is_err(), "{load:?}");
-        assert!(waited, "listed while the commit held its file: {listed:#?}");
-        assert!(
-            matches!(&listed, Ok(items) if *items == before),
-            "{listed:#?}"
-        );
     }
 
     /// The log a start reads is the one a power loss keeps: a start that

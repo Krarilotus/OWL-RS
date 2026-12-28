@@ -771,11 +771,6 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
     if std::env::var_os("NRESE_TEST_FAIL_QUARANTINE_COMMIT").is_some() {
         store.quarantine().fail_next_commit();
     }
-    // The load's quarantine file is placed and its directory's sync fails.
-    #[cfg(feature = "fault-points")]
-    if std::env::var_os("NRESE_TEST_FAIL_QUARANTINE_SYNC").is_some() {
-        store.quarantine().fail_next_placement_sync();
-    }
     let request = BulkLoadRequest {
         files: load.files,
         replace: load.replace,
