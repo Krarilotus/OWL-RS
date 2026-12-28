@@ -1,5 +1,5 @@
 """fast.py under Docker times the NRESE build a job names (NRESE_TARGET_VOLUME, a directory of binaries), as the
-suite's adapters do (suitekit/adapters.target_mount), so one harness can time any revision's build."""
+suite's adapters do (suitekit/ns.target_mount), so one harness can time any revision's build."""
 import os
 import sys
 import tempfile

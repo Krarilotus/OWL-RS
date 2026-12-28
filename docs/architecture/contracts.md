@@ -142,8 +142,12 @@ What stays outside a request's envelope in v1.5, by design (users read the short
   request's, and a count stops when its query does. What a characteristic-set build holds isn't charged, a view of
   the data builds sets of its own that no budget limits, and closing the store doesn't stop a rebuild.
 - A join's cap, half the room left at its start, is checked every 1,024 rows, and the capacity of its vectors and
-  the joining of its parts can exceed it.
-- A cached decoding near the limit can refuse while the cache holds memory it could give back.
+  the joining of its parts can exceed it. A join that its cap stops has the cache of decoded terms let go, and is
+  made once more where its cap is larger then.
+- The query's tables, sorts and joins have the cache of decoded terms let go before they are refused. A charge made
+  elsewhere still can be refused while the cache holds memory it could give back: an index scan's, one key's matches
+  and the later chunks' tables in an index join, the texts of an `ORDER BY` key, a `LATERAL`'s results,
+  `CONSTRUCT`'s triples.
 
 DL documents sampled accounting in `crates/nrese-dl/src/memory.rs:1`; it is not exact pre-allocation admission.
 
@@ -187,7 +191,7 @@ carries and so with no answers, is a leaf taken under the writer slot.
 The `owl2-dl` bounds (U1) are `Bounds` in `crates/nrese-store/src/dl/bounds.rs:145`. Its `state` and `view` mutexes guard
 serial work only: taking what a read or a commit needs, a revision check, publishing, applying a computed change. The engine's writer slot and
 the mutation pipeline's ground cache (`crates/nrese-store/src/mutation/pipeline.rs:227`) come before the mutation-side `state`, which `install`
-takes after the commit returns (:363). A build cell's `building` mutex (`crates/nrese-exec/src/cell.rs:382`) comes before the `state`/`view`
+takes after the commit returns (:363). A build cell's `building` mutex (`crates/nrese-exec/src/cell.rs:269`) comes before the `state`/`view`
 check its `kept` closure makes. Inside a build cell, the end of a build nests the cell's `building` mutex → the build's `state` mutex → its
 terminal's lock; nothing takes an outer one of these while holding an inner one.
 No path that holds a bounds guard enters the Rayon pool or the dictionary, nor the engine but for the one check below: U1's change, its

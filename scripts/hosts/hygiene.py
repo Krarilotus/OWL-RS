@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """What a Linux host's state is when a timing starts: the CPU frequency policy (driver,
 governor, energy preference, boost), transparent huge pages, the CPU and cache topology,
-the NUMA nodes, the load and who else is busy, memory and swap, temperatures, and what this
-user may change without a password. One JSON object on stdout; read-only, never changes
-anything (benches/PROTOCOL.md §5, "Host hygiene").
+the NUMA nodes, the load and who else is busy, memory and swap, and temperatures. One JSON
+object on stdout; read-only, never changes anything (benches/PROTOCOL.md §5, "Host hygiene").
 
     hygiene.py                 the state now
     hygiene.py --cpus 0-7      ... and whether that CPU list lies on one L3 and NUMA node
-    hygiene.py --check         exit 1 when the state isn't what timings need (`problems`)
     hygiene.py --declared JSON ... and `undeclared`: how it differs from the host's declared
                                configuration JSON (hosts.toml `config`; undeclared())
 
@@ -165,21 +163,6 @@ def temperatures() -> dict:
     return out
 
 
-def allowed() -> dict:
-    """What this user may run as root without a password (sudo -n -l), and whether the user's
-    systemd delegates the cpuset controller (AllowedCPUs= on a user scope)."""
-    try:
-        sudo = subprocess.run(["sudo", "-n", "-l"], capture_output=True, text=True, timeout=10)
-        rules = [line.strip() for line in sudo.stdout.splitlines() if "NOPASSWD" in line]
-    except (OSError, subprocess.TimeoutExpired):
-        rules = []
-    uid = os.getuid()
-    controllers = read(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers", "")
-    return {"sudo_nopasswd": rules, "user_cgroup_controllers": (controllers or "").split(),
-            "taskset": bool(subprocess.run(["sh", "-c", "command -v taskset"], capture_output=True).stdout),
-            "numactl": bool(subprocess.run(["sh", "-c", "command -v numactl"], capture_output=True).stdout)}
-
-
 # Desktop file indexers: they read and index files while a timing runs.
 INDEXERS = ("localsearch-3", "tracker-miner-f", "tracker-miner-fs-3", "baloo_file")
 
@@ -254,7 +237,7 @@ def problems(state: dict) -> list[str]:
 def state(cpus: list[int] | None = None, sample_s: float = 1.0, declared: dict | None = None) -> dict:
     s = {"host": os.uname().nodename, "kernel": os.uname().release, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
          "frequency": frequency(), "topology": topology(cpus), "load": busy(sample_s), "memory": memory(),
-         "temperature_c": temperatures(), "presence": presence(), "allowed": allowed()}
+         "temperature_c": temperatures(), "presence": presence()}
     s["problems"] = problems(s)
     if declared is not None:
         s["declared"] = declared
@@ -266,16 +249,15 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--cpus", help="a CPU list (taskset notation) the timings are pinned to")
     p.add_argument("--sample-s", type=float, default=1.0)
-    p.add_argument("--check", action="store_true")
     p.add_argument("--declared", help="the host's declared configuration, as JSON (hosts.toml `config`)")
     args = p.parse_args()
     if not Path("/proc/self").exists():
         print(json.dumps({"host": os.environ.get("COMPUTERNAME"), "problems": ["not Linux: no host state"]}))
-        return 1 if args.check else 0
+        return 0
     declared = json.loads(args.declared) if args.declared is not None else None
     s = state(cpu_list(args.cpus) if args.cpus else None, args.sample_s, declared)
     print(json.dumps(s, indent=1))
-    return 1 if args.check and s["problems"] else 0
+    return 0
 
 
 if __name__ == "__main__":

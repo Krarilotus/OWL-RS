@@ -235,55 +235,14 @@ impl<F: Fs> Walk<'_, F> {
         Ok(dir)
     }
 
-    /// Every directory of `group` the views reach: through each view whose group holds it
-    /// without a step above (its names below the view's), its point opened and then each name,
-    /// every handle on the view's own mount. A view the kernel answers otherwise doesn't reach
-    /// it (another mount over the point or the way, or a name not there). A way the kernel
-    /// refuses or fails to open is a view that may show the group and wasn't read:
-    /// `Unknown`.
-    fn places(&self, group: &Path) -> Result<Vec<Place<F::Handle>>, Unknown> {
-        let mut found = Vec::new();
-        for view in &self.views {
-            let Some(below) = group.strip_prefix(view.root.as_slice()) else {
-                continue;
-            };
-            if below.iter().any(|name| name == "..") {
-                continue;
-            }
-            let mut dir = match self.point(&view.point) {
-                Ok(dir) => dir,
-                Err(error) if absent(&error) => continue,
-                Err(_) => return Err(Unknown),
-            };
-            let mut reached = self.mount(&dir)? == view.id;
-            for name in below {
-                if !reached {
-                    break;
-                }
-                match self.fs.open_at(&dir, name) {
-                    Ok(next) => {
-                        reached = self.mount(&next)? == view.id;
-                        dir = next;
-                    }
-                    Err(error) if absent(&error) => reached = false,
-                    Err(_) => return Err(Unknown),
-                }
-            }
-            if reached {
-                found.push(Place {
-                    dir: Rc::new(dir),
-                    mount: view.id,
-                });
-            }
-        }
-        Ok(found)
-    }
-
-    /// Each view's way to `group` ([`Trail`]), in the views' order: the opens and checks of
-    /// [`Self::places`] for `group`, every directory on the way kept. A way the kernel refuses
-    /// or fails to open is `Unknown`, as there. The kept directories stay open until the reading
-    /// ends, one descriptor for each name on each view's way: a process
-    /// short of descriptors gets `EMFILE`, and its limit is unknown, not absent.
+    /// Each view's way to `group` ([`Trail`]), in the views' order: through each view whose
+    /// group holds it without a step above (its names below the view's), its point opened and
+    /// then each name, every directory on the view's own mount kept. A view the kernel answers
+    /// otherwise doesn't reach it (another mount over the point or the way, or a name not
+    /// there). A way the kernel refuses or fails to open is a view that may show the group and
+    /// wasn't read: `Unknown`. The kept directories stay open as long as the trails, one
+    /// descriptor for each name on each view's way: a process short of descriptors gets
+    /// `EMFILE`, and its limit is unknown, not absent.
     fn trails(&self, group: &Path) -> Result<Vec<Trail<F::Handle>>, Unknown> {
         let mut trails = Vec::new();
         for (at, view) in self.views.iter().enumerate() {
@@ -319,14 +278,11 @@ impl<F: Fs> Walk<'_, F> {
     }
 
     /// The first view's directory of `up`, a group on the ways `trails` walked (`up` a prefix
-    /// of their group): what [`Self::places`] would find first for it, without walking again.
+    /// of their group), without walking again.
     fn on_trails(&self, trails: &[Trail<F::Handle>], up: &Path) -> Option<Place<F::Handle>> {
         trails.iter().find_map(|trail| {
             let view = &self.views[trail.view];
             let below = up.strip_prefix(view.root.as_slice())?;
-            if below.iter().any(|name| name == "..") {
-                return None;
-            }
             let dir = trail.dirs.get(below.len())?;
             Some(Place {
                 dir: Rc::clone(dir),
@@ -449,11 +405,11 @@ fn limited<F: Fs>(
         // None reaches it (above every view's group, or hidden by a mount): not visible to
         // the process, as above a namespace, so nothing above it is read (option 1). A group
         // on the ways down is read from them; one past their top (a step above the namespace's
-        // root, `..`) is walked to as before.
+        // root, `..`) is walked to.
         let found = if own.starts_with(&up) {
             walk.on_trails(&trails, &up)
         } else {
-            walk.places(&up)?.into_iter().next()
+            walk.on_trails(&walk.trails(&up)?, &up)
         };
         let Some(found) = found else {
             return Ok(());

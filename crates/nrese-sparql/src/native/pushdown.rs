@@ -20,7 +20,8 @@
 //! | `Project(P, vars)` | below it | `V` is within `vars` |
 //!
 //! From outside, no conjunct goes into a group whose vector search ranks its rows ([`ranks`]):
-//! the search would rank fewer. It stays on top of that group.
+//! the search would rank fewer. It stays on top of what the search ranks, and the calls written
+//! after the search are joined to the rows it leaves.
 //!
 //! "Certainly bound": bound in every solution ([`certain`]). A variable that may be
 //! unbound (from an OPTIONAL, a `BIND` that can fail, one branch of a UNION) keeps its
@@ -33,12 +34,15 @@
 //! `STRUUID` or `BNODE` (evaluated per row: fewer rows, other draws), and without
 //! variables.
 
+use std::collections::HashSet;
+
 use nrese_rdf::Variable;
 use nrese_sparql_syntax::algebra::{Expression, Function, GraphPattern};
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern};
 use nrese_sparql_syntax::visit::Node;
 
-use super::expression_variables;
+use super::{expression_variables, stopped};
+use crate::CancellationToken;
 
 /// Whether [`push_filters`] can change a pattern with this node in it: only a filter or an
 /// OPTIONAL's condition moves; every other node is rebuilt as it was.
@@ -59,20 +63,27 @@ pub(super) fn changes_at(node: &GraphPattern) -> bool {
 pub(super) type Charge<'c> = &'c dyn Fn(usize) -> bool;
 
 /// `pattern` with its filters pushed down, in every sub-pattern; their copies charged to
-/// `charge`.
-pub(super) fn push_filters(pattern: GraphPattern, charge: Charge<'_>) -> GraphPattern {
-    let boxed = |pattern: Box<GraphPattern>| Box::new(push_filters(*pattern, charge));
+/// `charge`. Asks `stop`, the request's, at each conjunct.
+pub(super) fn push_filters(
+    pattern: GraphPattern,
+    charge: Charge<'_>,
+    stop: Option<&CancellationToken>,
+) -> GraphPattern {
+    let boxed = |pattern: Box<GraphPattern>| Box::new(push_filters(*pattern, charge, stop));
     match pattern {
         GraphPattern::Filter { expr, inner } => {
-            let mut pattern = push_filters(*inner, charge);
+            let mut pattern = push_filters(*inner, charge, stop);
             let mut kept = Vec::new();
             for conjunct in conjuncts(expr) {
+                if stopped(stop) {
+                    break;
+                }
                 if !movable(&conjunct) {
                     kept.push(conjunct);
                     continue;
                 }
                 let variables = expression_variables(&conjunct);
-                match sink(conjunct, &variables, pattern, charge) {
+                match sink(conjunct, &variables, pattern, charge, false) {
                     Ok(pushed) => pattern = pushed,
                     Err(back) => {
                         let (conjunct, unchanged) = *back;
@@ -95,9 +106,12 @@ pub(super) fn push_filters(pattern: GraphPattern, charge: Charge<'_>) -> GraphPa
             expression,
         } => {
             let left = boxed(left);
-            let mut right = push_filters(*right, charge);
+            let mut right = push_filters(*right, charge, stop);
             let mut kept = Vec::new();
             for conjunct in expression.map(conjuncts).unwrap_or_default() {
+                if stopped(stop) {
+                    break;
+                }
                 let variables = expression_variables(&conjunct);
                 if movable(&conjunct) && covers(&right, &variables) {
                     right = place(conjunct, &variables, right, charge);
@@ -114,13 +128,13 @@ pub(super) fn push_filters(pattern: GraphPattern, charge: Charge<'_>) -> GraphPa
         GraphPattern::Join { inputs } => GraphPattern::Join {
             inputs: inputs
                 .into_iter()
-                .map(|p| push_filters(p, charge))
+                .map(|p| push_filters(p, charge, stop))
                 .collect(),
         },
         GraphPattern::Union { inputs } => GraphPattern::Union {
             inputs: inputs
                 .into_iter()
-                .map(|p| push_filters(p, charge))
+                .map(|p| push_filters(p, charge, stop))
                 .collect(),
         },
         GraphPattern::Minus { left, right } => GraphPattern::Minus {
@@ -178,7 +192,7 @@ fn place(
     pattern: GraphPattern,
     charge: Charge<'_>,
 ) -> GraphPattern {
-    sink(conjunct, variables, pattern, charge).unwrap_or_else(|back| on_top(back.0, back.1))
+    sink(conjunct, variables, pattern, charge, false).unwrap_or_else(|back| on_top(back.0, back.1))
 }
 
 /// `conjunct` on top of `pattern`: in the filter there, if there is one. Balanced (ADR-0012):
@@ -196,18 +210,16 @@ fn on_top(conjunct: Expression, pattern: GraphPattern) -> GraphPattern {
     }
 }
 
-/// [`place`] in a group of its own inside the one `conjunct` stands in: on top of the group if
-/// a vector search ranks its rows.
+/// [`place`] in a group of its own inside the one `conjunct` stands in: no deeper than on top of
+/// what a vector search ranks, if one ranks the group's rows.
 fn enter(
     conjunct: Expression,
     variables: &[Variable],
     group: GraphPattern,
     charge: Charge<'_>,
 ) -> GraphPattern {
-    match ranks(&group) {
-        true => on_top(conjunct, group),
-        false => place(conjunct, variables, group, charge),
-    }
+    let ranked = ranks(&group);
+    sink(conjunct, variables, group, charge, ranked).unwrap_or_else(|back| on_top(back.0, back.1))
 }
 
 /// Whether a vector search ranks the rows of `group`'s own patterns: one joined to them, or the
@@ -232,15 +244,18 @@ fn ranks(group: &GraphPattern) -> bool {
 type Unmoved = Box<(Expression, GraphPattern)>;
 
 /// Moves `conjunct` below the top operator of `pattern`; `Err` gives both back if it must
-/// stay above it.
+/// stay above it. From outside a group whose rows are `ranked` ([`ranks`]) it goes down to the
+/// join with the search, and there on top of all but the calls written after the last search.
 fn sink(
     conjunct: Expression,
     variables: &[Variable],
     pattern: GraphPattern,
     charge: Charge<'_>,
+    ranked: bool,
 ) -> Result<GraphPattern, Unmoved> {
+    let put = if ranked { enter } else { place };
     let placed =
-        |inner: Box<GraphPattern>, conjunct| Box::new(place(conjunct, variables, *inner, charge));
+        |inner: Box<GraphPattern>, conjunct| Box::new(put(conjunct, variables, *inner, charge));
     let entered =
         |inner: Box<GraphPattern>, conjunct| Box::new(enter(conjunct, variables, *inner, charge));
     // Whether its copies for `inputs` have room: one fewer than it goes into, as `repeat_n`
@@ -248,7 +263,21 @@ fn sink(
     let copies = |inputs: usize| {
         inputs <= 1 || charge((inputs - 1).saturating_mul(Node::Expression(&conjunct).held_bytes()))
     };
+    let call = |p: &GraphPattern| matches!(p, GraphPattern::Service { .. });
     match pattern {
+        // Into the inputs up to the last search; the calls after it are joined to what is left.
+        GraphPattern::Join { mut inputs } if ranked && inputs.iter().any(call) => {
+            let bound: std::collections::HashSet<_> = inputs.iter().flat_map(certain).collect();
+            let last = inputs.iter().rposition(ranks).map_or(0, |at| at + 1);
+            if !variables.iter().all(|v| bound.contains(v)) || !inputs[last..].iter().any(call) {
+                return Err(Box::new((conjunct, GraphPattern::Join { inputs })));
+            }
+            let after: Vec<_> = inputs.extract_if(last.., |p| call(p)).collect();
+            let group = enter(conjunct, variables, GraphPattern::join_all(inputs), charge);
+            Ok(GraphPattern::Join {
+                inputs: std::iter::once(group).chain(after).collect(),
+            })
+        }
         // Into every input that binds all its variables; above the join if none does.
         GraphPattern::Join { inputs } => {
             let into: Vec<bool> = inputs.iter().map(|p| covers(p, variables)).collect();
@@ -260,6 +289,7 @@ fn sink(
             Ok(GraphPattern::Join {
                 inputs: (inputs.into_iter().zip(into))
                     .map(|(input, into)| match into.then(|| each.next()).flatten() {
+                        Some(conjunct) if ranks(&input) => put(conjunct, variables, input, charge),
                         Some(conjunct) => place(conjunct, variables, input, charge),
                         None => input,
                     })
@@ -270,11 +300,15 @@ fn sink(
             left,
             right,
             expression,
-        } if covers(&left, variables) => Ok(GraphPattern::LeftJoin {
-            left: placed(left, conjunct),
-            right,
-            expression,
-        }),
+        } if covers(&left, variables)
+            && (!ranked || ranks(&left) && !(call(&right) && ranks(&right))) =>
+        {
+            Ok(GraphPattern::LeftJoin {
+                left: placed(left, conjunct),
+                right,
+                expression,
+            })
+        }
         GraphPattern::Minus { left, right } => Ok(GraphPattern::Minus {
             left: placed(left, conjunct),
             right,
@@ -293,7 +327,7 @@ fn sink(
         // Conjuncts that end at the same place make one filter: the executor reads the
         // value ranges of a filter directly above a basic graph pattern.
         GraphPattern::Filter { expr, inner } => {
-            Ok(match sink(conjunct, variables, *inner, charge) {
+            Ok(match sink(conjunct, variables, *inner, charge, ranked) {
                 Ok(inner) => GraphPattern::Filter {
                     expr,
                     inner: Box::new(inner),
@@ -422,11 +456,35 @@ fn covers(pattern: &GraphPattern, variables: &[Variable]) -> bool {
     variables.iter().all(|v| bound.contains(v))
 }
 
+/// The most variables that are looked through one by one: hashing so few costs more.
+const LOOKED_THROUGH: usize = 32;
+
+/// Those of `names` that `others` has too, in their order.
+pub(super) fn among(mut names: Vec<Variable>, others: &[Variable]) -> Vec<Variable> {
+    if names.len() <= LOOKED_THROUGH {
+        names.retain(|v| others.contains(v));
+    } else {
+        let others: HashSet<&Variable> = others.iter().collect();
+        names.retain(|v| others.contains(v));
+    }
+    names
+}
+
 /// The variables bound in every solution of `pattern`.
 pub(crate) fn certain(pattern: &GraphPattern) -> Vec<Variable> {
-    let mut out = Vec::new();
+    let (mut out, mut seen) = (Vec::<Variable>::new(), HashSet::new());
     let mut add = |variable: &Variable| {
-        if !out.contains(variable) {
+        if out.len() < LOOKED_THROUGH {
+            if !out.contains(variable) {
+                out.push(variable.clone());
+            }
+            return;
+        }
+        if seen.is_empty() {
+            seen.extend(out.iter().cloned());
+        }
+        if !seen.contains(variable) {
+            seen.insert(variable.clone());
             out.push(variable.clone());
         }
     };
@@ -458,11 +516,8 @@ pub(crate) fn certain(pattern: &GraphPattern) -> Vec<Variable> {
         // What every input binds.
         GraphPattern::Union { inputs } => {
             if let Some((first, rest)) = inputs.split_first() {
-                let rest: Vec<Vec<Variable>> = rest.iter().map(certain).collect();
-                certain(first)
-                    .iter()
-                    .filter(|v| rest.iter().all(|other| other.contains(v)))
-                    .for_each(&mut add);
+                let rest = rest.iter().map(certain);
+                return rest.fold(certain(first), |all, bound| among(all, &bound));
             }
         }
         GraphPattern::Graph { name, inner } => {
@@ -481,20 +536,10 @@ pub(crate) fn certain(pattern: &GraphPattern) -> Vec<Variable> {
                 }
             }
         }
-        GraphPattern::Project { inner, variables } => {
-            certain(inner)
-                .iter()
-                .filter(|v| variables.contains(v))
-                .for_each(&mut add);
-        }
-        GraphPattern::Group {
+        GraphPattern::Project { inner, variables }
+        | GraphPattern::Group {
             inner, variables, ..
-        } => {
-            certain(inner)
-                .iter()
-                .filter(|v| variables.contains(v))
-                .for_each(&mut add);
-        }
+        } => return among(certain(inner), variables),
         // The left side's rows, some extended or removed. `BIND` may fail and leave its
         // variable unbound.
         GraphPattern::LeftJoin { left: inner, .. }
@@ -517,7 +562,7 @@ mod tests {
 
     /// Pushed down with room for every copy.
     fn push_filters(pattern: GraphPattern) -> GraphPattern {
-        super::push_filters(pattern, &|_| true)
+        super::push_filters(pattern, &|_| true, None)
     }
 
     /// The WHERE clause of `SELECT * WHERE { … }` after pushdown, as SPARQL.
@@ -626,7 +671,7 @@ mod tests {
             asked.set(asked.get() + bytes);
             false
         };
-        assert_eq!(super::push_filters(pattern.clone(), &refuse), pattern);
+        assert_eq!(super::push_filters(pattern.clone(), &refuse, None), pattern);
         assert!(asked.get() > 0);
     }
 
@@ -641,7 +686,7 @@ mod tests {
                 charged.set(charged.get() + bytes);
                 true
             };
-            super::push_filters(group_of(group), &charge);
+            super::push_filters(group_of(group), &charge, None);
             charged.get()
         };
         let one = charged("?a :p ?b . ?b :q+ ?c FILTER(?b != :x)");
@@ -696,6 +741,7 @@ mod tests {
     fn a_filter_from_outside_stays_on_top_of_a_group_with_a_vector_search() {
         let search = "SERVICE <urn:nrese:vector:search> { ?v <urn:nrese:vector:near> \"[1]\" }";
         let group = format!("?a :e ?v . {search}");
+        let far = "SERVICE :far { ?a :p ?w }";
         let (filter, other) = ("FILTER(?a = :x)", "?a :p ?b . ?b :q+ ?c");
         let below = format!("{{ ?a :p ?b {filter} }} ?b :q+ ?c");
         for (from, to) in [
@@ -717,6 +763,56 @@ mod tests {
                 "{ SELECT ?a WHERE { { ?a :e ?v FILTER(?a = :x) } SERVICE :far { ?v :p ?w } } }"
                     .into(),
             ),
+            // An endpoint after the search is joined to the rows the filter leaves, also under a
+            // BIND, an OPTIONAL and an ORDER BY; what the search ranks it ranks whole.
+            (
+                format!("{{ SELECT * WHERE {{ {group} {far} }} }} {filter}"),
+                format!("{{ SELECT * WHERE {{ {{ {group} {filter} }} {far} }} }}"),
+            ),
+            (
+                format!(
+                    "GRAPH :g {{ {group} {far} OPTIONAL {{ ?a :r ?d }} BIND(1 AS ?e) }} {filter}"
+                ),
+                format!(
+                    "GRAPH :g {{ {{ {group} {filter} }} {far} OPTIONAL {{ ?a :r ?d }} BIND(1 AS ?e) }}"
+                ),
+            ),
+            (
+                format!("GRAPH :g {{ {group} OPTIONAL {{ {far} }} }} {filter}"),
+                format!("GRAPH :g {{ {{ {group} {filter} }} OPTIONAL {{ {far} }} }}"),
+            ),
+            // Braces that hold the search with a BIND, and the pattern beside them, take it each.
+            (
+                format!("GRAPH :g {{ ?a :p ?b {{ {group} {far} BIND(1 AS ?e) }} }} {filter}"),
+                format!(
+                    "GRAPH :g {{ {{ ?a :p ?b {filter} }}
+                     {{ {{ {group} {filter} }} {far} BIND(1 AS ?e) }} }}"
+                ),
+            ),
+            // Past the OPTIONAL of one before another.
+            (
+                format!("GRAPH :g {{ {group} OPTIONAL {{ {far} }} {far} }} {filter}"),
+                format!("GRAPH :g {{ {{ {{ {group} {filter} }} OPTIONAL {{ {far} }} }} {far} }}"),
+            ),
+            // A second search ranks what the first found, also as the group's OPTIONAL.
+            (
+                format!("GRAPH :g {{ {group} OPTIONAL {{ {search} }} }} {filter}"),
+                format!("GRAPH :g {{ {{ {group} OPTIONAL {{ {search} }} }} {filter} }}"),
+            ),
+            // One before the last search is part of what that ranks.
+            (
+                format!("GRAPH :g {{ {group} {far} {search} {far} }} {filter}"),
+                format!("GRAPH :g {{ {{ {group} {far} {search} {filter} }} {far} }}"),
+            ),
+            // A filter on the endpoint's answer, or on a BIND, stays above it.
+            (
+                format!("GRAPH :g {{ {group} {far} }} FILTER(?w = :x)"),
+                format!("GRAPH :g {{ {{ {group} {far} }} FILTER(?w = :x) }}"),
+            ),
+            (
+                format!("GRAPH :g {{ {group} {far} BIND(1 AS ?e) }} FILTER(?e = 1)"),
+                format!("GRAPH :g {{ {{ {group} {far} BIND(1 AS ?e) }} FILTER(?e = 1) }}"),
+            ),
             // Its own group's filter goes to what binds its variables.
             (
                 format!("{group} {filter}"),
@@ -737,6 +833,7 @@ mod tests {
             format!("{{ SELECT ?a WHERE {{ {group} }} }}"),
             format!("{{ {group} }} UNION {{ ?a :p ?b }}"),
             format!("GRAPH :g {{ {group} }}"),
+            format!("GRAPH :g {{ {group} SERVICE :far {{ ?a :p ?w }} }}"),
         ] {
             let depth = |filters: usize| {
                 let filters = "FILTER(?a != :x) ".repeat(filters);
@@ -773,5 +870,34 @@ mod tests {
             pushed("{ ?a :p ?b . ?b :q+ ?c FILTER(?a = :x) } UNION { ?a :r ?b }"),
             written("{ { ?a :p ?b FILTER(?a = :x) } ?b :q+ ?c } UNION { ?a :r ?b }")
         );
+    }
+
+    /// Each once, in the order the pattern names them, however many there are.
+    #[test]
+    fn many_certainly_bound_variables_are_named_once_each() {
+        let chain = |from: usize, to: usize| {
+            let triple = |i: usize| format!("?v{i} :p ?v{} . ", i + 1);
+            (from..to).map(triple).collect::<String>()
+        };
+        let certain = |group: String| {
+            let names = super::certain(&group_of(&group));
+            let names: Vec<String> = names.iter().map(|v| v.as_str().to_owned()).collect();
+            names
+        };
+        let named = |from: usize, to: usize| -> Vec<String> {
+            (from..=to).map(|i| format!("v{i}")).collect()
+        };
+        for n in [2, 31, 32, 80] {
+            let twice = format!("{} {}", chain(0, n), chain(0, n));
+            assert_eq!(certain(twice), named(0, n));
+            let either = format!("{{ {} }} UNION {{ {} }}", chain(0, n), chain(1, n + 1));
+            assert_eq!(certain(either), named(1, n));
+            let names: String = (1..=n).rev().map(|i| format!("?v{i} ")).collect();
+            for more in ["", "GROUP BY "] {
+                let by = if more.is_empty() { "" } else { &names };
+                let some = format!("{{ SELECT {names} {{ {} }} {more}{by} }}", chain(0, n));
+                assert_eq!(certain(some), named(1, n));
+            }
+        }
     }
 }

@@ -223,7 +223,7 @@ follow from their rules); nothing is assumed.
 | A2 Reads in client transactions without the writer slot | done | Speculative transactions; the view cached per session by base version, operation count and the reader's access |
 | A2 The reasoner's list cap | done | Lists of any length; native rules where expansion is quadratic; a chain, key or intersection past the bounds of ordinary rules uses rules per cell, and a list with no accepting walk (malformed or cyclic) is reported, never truncated ([list limits](spec/reasoning-semantics.md#owl2-rl-owl-2-rlrdf-rules)) |
 | A2 `Decoded::keep` without the moved `Box` | done | Raw pointers with a `Drop`; a test |
-| A2 Miri over the engine's unsafe code | deferred | Never ran (Miri isn't installed on the development machine). Planned with the refactoring after the merge to `main` ([roadmap](ROADMAP.md) step 4) |
+| A2 Miri over the engine's unsafe code | deferred | Never ran: Miri checks `nrese-exec`'s unsafe code only (`scripts/miri.sh`, in the push tier). Planned with the refactoring after the merge to `main` ([roadmap](ROADMAP.md) step 4) |
 | A2 Dead wildcard arms | done | Four deleted; six covered real variants and name them |
 | A3 `scripts/check.sh` gate, pre-commit, pre-merge-commit and pre-push hooks | done | The pre-push gate tests the changed crates and every crate depending on them, on the fleet; pre-merge-commit calls pre-commit so ordinary commits and clean merges check format, lock files and Docker names |
 | A3 Workspace lints, resolver 3, `rust-version`, `publish = false` | done | Suppressions are `#[expect]`, except a few `#[allow]` that remain (`git grep -n '#\[allow('`: test-only `dead_code` and clippy argument/type lints) |
