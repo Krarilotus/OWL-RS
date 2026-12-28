@@ -53,7 +53,7 @@ fn a_merge_reads_the_merged_node_s_subtree_only() {
         assert_eq!(pruned(&e.g), [child, grandchild, second]);
         assert!(e.g.live(other));
         let reads = READS.get();
-        assert!(reads <= 3, "{reads} nodes read to prune 3");
+        assert_eq!(reads, 3, "nodes read to prune 3");
     });
 }
 
