@@ -1,12 +1,26 @@
+PREFIX clc: <http://geo.linkedopendata.gr/corine/ontology#> 
+PREFIX noa: <http://teleios.di.uoa.gr/ontologies/noaOntology.owl#> 
+PREFIX gadm: <http://www.gadm.org/ontology#> 
+PREFIX lgdo: <http://linkedgeodata.org/ontology/> 
+PREFIX geonames: <http://www.geonames.org/ontology#> 
+PREFIX gag: <http://geo.linkedopendata.gr/gag/ontology/> 
+PREFIX lgdp: <http://linkedgeodata.org/property/> 
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> 
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> 
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> 
+PREFIX strdf: <http://strdf.di.uoa.gr/ontology#> 
 PREFIX geof: <http://www.opengis.net/def/function/geosparql/> 
+PREFIX geo: <http://www.opengis.net/ont/geosparql#> 
+PREFIX geo-sf: <http://www.opengis.net/ont/sf#> 
+PREFIX ext: <http://rdf.useekm.com/ext#> 
+PREFIX dbpedia: <http://dbpedia.org/property/> 
+PREFIX ns: <http://geographica.di.uoa.gr/dataset/> 
+PREFIX owl: <http://www.w3.org/2002/07/owl#> 
+PREFIX census: <http://geographica.di.uoa.gr/cencus/ontology#> 
 
-SELECT ?s1 ?s2
-WHERE { 
-	GRAPH <http://geographica.di.uoa.gr/dataset/geonames> {
-		?s1 <http://www.geonames.org/ontology#asWKT> ?o1
-	} 
-	GRAPH <http://geographica.di.uoa.gr/dataset/dbpedia> {
-		?s2 <http://dbpedia.org/property/asWKT> ?o2
-	} 
-  	FILTER(geof:sfEquals(?o1, ?o2)).  
-}
+
+ select ?s1 ?s2 where { 
+	GRAPH <http://geographica.di.uoa.gr/dataset/geonames> {?s1 <http://www.geonames.org/ontology#asWKT> ?o1} 
+	GRAPH <http://geographica.di.uoa.gr/dataset/dbpedia> {?s2 <http://dbpedia.org/property/asWKT> ?o2} 
+  FILTER(geof:sfEquals(?o1, ?o2)).  
+} 

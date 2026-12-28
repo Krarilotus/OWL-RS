@@ -237,10 +237,28 @@ fn names_xml_excludes_are_refused_in_node_ids_and_ids() {
     }
 }
 
-/// `xml:lang` takes any text in XML, but a literal's language must be a BCP 47 tag: found by
-/// fuzzing (`nrese-fuzz`), the RDF/XML reader took `"bar"@es/wn` and wrote N-Quads that
-/// didn't read back. Now it refuses the document, as the other readers do; unchecked, it
-/// still takes it.
+/// An element with a refused term is read on under the same rules: an `rdf:ID` twice in it ends
+/// its count, and one that it shares with a later element takes nothing from that one.
+#[test]
+fn an_element_read_on_for_its_count_keeps_its_ids_to_itself() {
+    let document = r#"<r:RDF xml:base="urn:x:" xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:">
+<e:C r:about="bad iri"><e:p r:ID="a">1</e:p><e:q r:ID="a">2</e:q></e:C>
+<e:C r:about="urn:s"><e:p r:ID="a">1</e:p></e:C></r:RDF>"#;
+    let results: Vec<_> = RdfParser::from_format(RdfFormat::RdfXml)
+        .recovering()
+        .for_slice(document.as_bytes())
+        .collect();
+    let lost: Vec<_> = (results.iter())
+        .filter_map(|result| match result {
+            Err(nrese_rdf_io::RdfParseError::Syntax(error)) => Some(error.statement()?.lost),
+            _ => None,
+        })
+        .collect();
+    // Its class, the first property, and the four statements its `rdf:ID` makes.
+    assert_eq!(lost, [(6, true)]);
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 6);
+}
+
 /// A recovering RDF/XML parser skips the rest of the outermost node element an error is
 /// in, wherever in it the error is (deep inside, or at an end tag), and goes on after it;
 /// XML that isn't well-formed still stops it.
@@ -304,6 +322,10 @@ fn recovering_parsers_skip_bad_node_elements_and_go_on() {
     assert!(subjects(&results).is_empty(), "{results:?}");
 }
 
+/// `xml:lang` takes any text in XML, but a literal's language must be a BCP 47 tag: found by
+/// fuzzing (`nrese-fuzz`), the RDF/XML reader took `"bar"@es/wn` and wrote N-Quads that
+/// didn't read back. Now it refuses the document, as the other readers do; unchecked, it
+/// still takes it.
 #[test]
 fn xml_lang_must_be_a_language_tag() {
     let document = |lang: &str| {

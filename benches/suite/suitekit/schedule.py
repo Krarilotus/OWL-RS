@@ -1,7 +1,6 @@
 """benches/suite/schedule.toml: the order the benchmark families are measured in.
 
     load()               the schedule
-    rank(name)           a family's place: its index in `now`, then the backlog, then `last`
     problems(workloads)  families in no list or in two, names that are nothing
 """
 from __future__ import annotations
@@ -11,22 +10,11 @@ from pathlib import Path
 
 SCHEDULE = Path(__file__).resolve().parent.parent / "schedule.toml"
 LISTS = ("now", "backlog", "last")
-# A job naming no family, or one the schedule doesn't know, waits behind `now` and before
-# the backlog.
-UNPLACED = 500
 
 
 def load(path: Path = SCHEDULE) -> dict:
     with open(path, "rb") as f:
         return tomllib.load(f)
-
-
-def rank(name: str | None, schedule: dict | None = None) -> int:
-    schedule = load() if schedule is None else schedule
-    for offset, key in zip((0, 1000, 2000), LISTS):
-        if name in schedule.get(key, []):
-            return offset + schedule[key].index(name)
-    return UNPLACED
 
 
 def problems(workloads: dict, schedule: dict | None = None) -> list[str]:

@@ -17,8 +17,10 @@
 //!   decides that before the query starts.
 //!
 //! An `EXISTS` nested in an expression (`FILTER(?x || EXISTS {…})`, `BIND(EXISTS {…} AS
-//! ?b)`, an OPTIONAL's condition) becomes a boolean column that the expression reads in
-//! its place ([`Context::with_exists`]).
+//! ?b)`, an OPTIONAL's condition, an ORDER BY key) becomes a boolean column that the
+//! expression reads in its place ([`Context::with_exists`]). One in an aggregate's argument
+//! is refused as unsupported, as is one in an ORDER BY key whose pattern has a triple term
+//! with variables.
 
 use std::collections::HashMap;
 
@@ -512,7 +514,7 @@ impl Context<'_> {
             let found = match looked {
                 Some(found) => found,
                 None if self.as_written || shared.is_empty() || !in_default => {
-                    self.exists_eval(pattern)?
+                    self.eval(pattern)?
                 }
                 None => self.eval_set(pattern, &shared)?,
             };
@@ -634,8 +636,7 @@ impl Context<'_> {
         // The sort's scratch, then the mask in its place: a byte a value, less than the scratch.
         let refused = crate::QueryEvaluationError::MemoryLimit;
         let mut held = Reservation::new(&*self.budget);
-        held.charge(sort_scratch_bytes(&keys.table))
-            .map_err(refused)?;
+        self.charge(&mut held, sort_scratch_bytes(&keys.table))?;
         keys.table.dedup();
         let asked = keys.table.len();
         held.resize(asked).map_err(refused)?;
@@ -694,14 +695,6 @@ impl Context<'_> {
             );
         }
         Ok(Some(keys))
-    }
-
-    /// `pattern`, an `EXISTS`' own, evaluated: marked for the calls in it.
-    fn exists_eval(&self, pattern: &GraphPattern) -> NativeResult<Solutions> {
-        let outer = self.in_exists.replace(true);
-        let found = self.eval(pattern);
-        self.in_exists.set(outer);
-        found
     }
 
     /// Whether a top filter conjunct of `pattern` reads only variables that the filtered
@@ -774,16 +767,13 @@ impl Context<'_> {
             }
             let substituted = super::substitute::Values::new(self, &terms)?.pattern(pattern);
             self.check_scoped_operators(&substituted)?;
-            let outer = self.in_exists.replace(true);
             let found = match graph {
                 Some(id) => self.in_graph(
                     GraphScope::Named(nrese_engine::TermId::from_raw(id)),
                     &substituted,
-                ),
-                None => self.eval(&substituted),
+                )?,
+                None => self.eval(&substituted)?,
             };
-            self.in_exists.set(outer);
-            let found = found?;
             let holds = !found.table.is_empty();
             self.consumed(found);
             if !per_row {
@@ -814,7 +804,7 @@ impl Context<'_> {
         if correlated.is_empty() {
             let found = match self.looked_up(solutions, pattern)? {
                 Some(found) => found,
-                None => self.exists_eval(pattern)?,
+                None => self.eval(pattern)?,
             };
             let (lk, rk) = shared_columns(solutions, &found);
             let mask = compatible_mask(&solutions.table, &found.table, &lk, &rk, false)
@@ -822,7 +812,7 @@ impl Context<'_> {
             self.consumed(found);
             return Ok(mask);
         }
-        let mut found = self.exists_eval(inner)?;
+        let mut found = self.eval(inner)?;
         for conjunct in local {
             found = self.filter(found, conjunct)?;
         }
@@ -899,17 +889,9 @@ impl Context<'_> {
         })?;
         let (lk, rk) = shared_columns(&numbered, &right);
         let vars = super::joined_vars(&numbered, &right, &rk);
-        let max_rows = self.row_limit(vars.len());
-        let pairs = outer_join_with_undef(
-            &numbered.table,
-            &right.table,
-            &lk,
-            &rk,
-            None,
-            false,
-            max_rows,
-        )
-        .map_err(|e| self.join_stopped(e, vars.len()))?;
+        let pairs = self.within_rows(vars.len(), |limit| {
+            outer_join_with_undef(&numbered.table, &right.table, &lk, &rk, None, false, limit)
+        })?;
         self.consumed(right);
         let pairs = self.produced(Solutions {
             vars,

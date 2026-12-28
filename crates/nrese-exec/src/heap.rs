@@ -14,6 +14,8 @@ use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::lock;
+
 /// A global allocator that counts the bytes live and the most live since the last phase
 /// began, and forwards every call to `A`.
 pub struct Counting<A>(pub A);
@@ -128,7 +130,7 @@ pub fn peak() -> usize {
 
 /// Starts a profile: phases are recorded from here on, the first one named `label`.
 pub fn start(label: &'static str) {
-    let mut phases = PHASES.lock().unwrap_or_else(|p| p.into_inner());
+    let mut phases = lock(&PHASES);
     phases.log.clear();
     phases.steps.clear();
     phases.current = Some(label);
@@ -142,7 +144,7 @@ pub fn phase(label: &'static str) {
     if !ON.load(Ordering::Relaxed) {
         return;
     }
-    let mut phases = PHASES.lock().unwrap_or_else(|p| p.into_inner());
+    let mut phases = lock(&PHASES);
     let live = live();
     let peak = PEAK.swap(live, Ordering::Relaxed);
     if let Some(previous) = phases.current.replace(label) {
@@ -158,7 +160,7 @@ pub fn phase(label: &'static str) {
 pub fn finish() -> Vec<Phase> {
     phase("");
     ON.store(false, Ordering::Relaxed);
-    let mut phases = PHASES.lock().unwrap_or_else(|p| p.into_inner());
+    let mut phases = lock(&PHASES);
     phases.current = None;
     std::mem::take(&mut phases.log)
 }
@@ -180,12 +182,12 @@ pub fn end_step(label: &'static str) {
     let peak = THREAD
         .try_with(|thread| (thread.peak.get() - thread.mark.get()).max(0) as usize)
         .unwrap_or(0);
-    let mut phases = PHASES.lock().unwrap_or_else(|p| p.into_inner());
+    let mut phases = lock(&PHASES);
     phases.steps.push(Step { label, peak });
 }
 
 /// The steps recorded since the profile started, in the order they ended.
 pub fn steps() -> Vec<Step> {
-    let phases = PHASES.lock().unwrap_or_else(|p| p.into_inner());
+    let phases = lock(&PHASES);
     phases.steps.clone()
 }

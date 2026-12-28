@@ -86,16 +86,6 @@ def check(systems, workloads):
     return errors
 
 
-def verdict(system, workload):
-    """None if the workload runs on the system, else what is missing."""
-    have = set(system.get("capabilities", []))
-    missing = [c for c in workload.get("needs", []) if c not in have]
-    alternatives = workload.get("any", [])
-    if alternatives and not have & set(alternatives):
-        missing.append(" or ".join(alternatives))
-    return ", ".join(missing) or None
-
-
 def main(argv):
     systems, workloads = load()
     errors = check(systems, workloads)
@@ -139,6 +129,7 @@ def main(argv):
         from suitekit import cases
         print(f"{len(systems)} systems, {len(workloads)} workloads, {len(cases.load())} cases: ok")
         return 0
+    from suitekit.status import verdict
     if len(argv) == 2:
         system = systems.get(argv[1])
         if system is None:

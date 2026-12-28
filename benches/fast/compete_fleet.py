@@ -54,19 +54,11 @@ STEP = ('set -e; export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; ' + CORE
         'uv run --no-project python -B benches/fast/fast.py compete --cases "$case" --systems "$systems" --runs "$runs"')
 
 
-def kind(case: dict, system: str, semantics: str) -> tuple[str | None, str]:
-    """Which of compete's runners a comparator goes to, or None and why these jobs don't run it."""
-    of, why = compete.runner(case, system, semantics)
-    if of == "rewritten":
-        return None, "rewritten queries: their printer takes other memory than the job declares"
-    return of, why
-
-
 def memory_gb(case: dict, of: str) -> int:
     """The memory compete gives every container of a case's runner (compete.suite_run, dl_run, nemo_run): NRESE's and
-    the comparators'."""
+    the comparators'. With rewritten queries it is what their printer asks for (compete.print_queries), the stores' too."""
     cap = int(case["cap_gb"])
-    return {"suite": max(cap, 8), "dl": max(cap, compete.DL_MEMORY_GB), "nemo": cap}[of]
+    return {"suite": max(cap, 8), "dl": max(cap, compete.DL_MEMORY_GB), "nemo": cap, "rewritten": max(cap * 2, 8)}[of]
 
 
 def jobs(cases: list[dict], nrese: str, *, runs: int, cpus: int, start_within_min: int, host: str | None, harness: str,
@@ -79,7 +71,7 @@ def jobs(cases: list[dict], nrese: str, *, runs: int, cpus: int, start_within_mi
         if not declared:
             skipped.append(f"{case['name']} (declares {'none of the systems asked for' if case['systems'] else 'no comparator'})")
         for system, semantics in declared:
-            of, why = kind(case, system, semantics)
+            of, why = compete.runner(case, system, semantics)
             if of is None:
                 skipped.append(f"{case['name']} {system}:{semantics} ({why})")
             else:

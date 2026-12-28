@@ -11,6 +11,7 @@ mod differential_tests;
 mod equality_answer_tests;
 mod exists_from_rows_tests;
 mod federation_tests;
+mod filtered_call_tests;
 mod function_tests;
 mod geosparql_scope_tests;
 mod geosparql_set_tests;

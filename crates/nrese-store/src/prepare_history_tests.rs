@@ -375,8 +375,9 @@ impl History {
 }
 
 /// Whether `shape` has an open fault in `case`, so that the default and nightly forms don't run it
-/// there. It says what isn't run and never judges a red. Each line has its own ignored tests below
-/// and their lines in scripts/lib/known-faults.tsv: they go together, when the fault is fixed.
+/// there. It says what isn't run and never judges a red. Each line has its own ignored tests, below
+/// or where it says, and their lines in scripts/lib/known-faults.tsv: they go together, when the
+/// fault is fixed.
 ///
 /// One open fault depends on a state and not on a case: beside an old clash a commit's verdict
 /// misses what an inverse expression gave. So in those forms a history of that shape ends where the
@@ -390,6 +391,9 @@ fn open_in(shape: Shape, case: Case) -> bool {
         Shape::LiteralSubject => !matches!(case.mode, Rdfs | RdfsFull),
         // A commit and a rebuild read a class that holds a literal or a datatype differently.
         Shape::DeclaredAlias => case.equality == Equality::Compact,
+        // A commit that hides an unnamed union leaves the memberships in it, which a rebuild
+        // drops, and every history of this shape begins with one (tests/it/hidden_union_writes.rs).
+        Shape::HiddenUnion => true,
         _ => false,
     }
 }
@@ -882,8 +886,11 @@ fn check_seed(seed: u64, cases: &[(Case, bool)], sweep: bool, until: Instant, fo
     let name = format!("seed={seed} {shape:?}");
     settle(&name, seed, &history, reds, &inside, sweep, until, found);
     // Within one commit the store does use the derived facts that RDF can't write
-    // (docs/limits.md), so there nothing is open, in any case.
-    if matches!(shape, Shape::TwoSpellings | Shape::LiteralSubject) {
+    // (docs/limits.md), and hides no union that was in use, so there nothing is open, in any case.
+    if matches!(
+        shape,
+        Shape::TwoSpellings | Shape::LiteralSubject | Shape::HiddenUnion
+    ) {
         let whole = history.in_one_commit();
         let drawn = sweep.then_some(seed);
         let reds = (self::cases().into_iter())
@@ -960,13 +967,13 @@ fn settle(
     }
 }
 
-/// The default form's seeds, one of each shape in [`SHAPES`]' order. Those of the five shapes with
+/// The default form's seeds, one of each shape in [`SHAPES`]' order. Those of the four shapes with
 /// no line in [`open_in`] were each seen to turn red when the maintenance their shape is for was
 /// broken on purpose. Another draw of the same shape may not (an old violation shows on 141, not on
 /// 5), so that is to be checked again when the generator changes. So is that 414 shows, in the drawn
 /// order alone, a fault that depends on the order of ids: a commit that merges two classes and brings
 /// back what it removes, where that stood on the name that no longer stands for its class. The other
-/// three shapes have faults that are open, and their own tests.
+/// four shapes have faults that are open, and their own tests.
 const DEFAULT_SEEDS: [u64; 8] = [0, 1, 26, 51, 44, 141, 414, 7];
 
 /// Spec: docs/spec/reasoning-semantics.md, "Maintenance" and "Consistency": after every commit
@@ -1274,12 +1281,11 @@ fn a_compact_merge_drops_a_statement_deleted_from_a_named_graph() {
     );
 }
 
-/// Known open fault: beside an old clash a delete that brings no new one is refused, where it splits
-/// the class of the clash's individual and hides an unnamed class. The clash is named by the class's
-/// first member, which is the one that leaves: `ex:i0` must get its id before `ex:i1` and `ex:i2`,
-/// as it does here. On none of the pinned seeds, so [`open_in`] has no line for it.
+/// Spec: as above: beside an old clash a delete that brings no new one is accepted, also where it
+/// splits the class of the clash's individual and hides an unnamed class. The clash is named by the
+/// class's first member, which is the one that leaves: `ex:i0` must get its id before `ex:i1` and
+/// `ex:i2`, as it does here, so that the clash has another name after the split.
 #[test]
-#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn a_delete_that_splits_a_class_is_accepted_beside_its_old_clash() {
     expect_no_red(
         &[ReasoningMode::Owl2Rl],

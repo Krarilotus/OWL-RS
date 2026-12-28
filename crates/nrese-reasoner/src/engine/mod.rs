@@ -46,9 +46,7 @@ pub use explain::{
     JustifiedStatement, explain_fact, explain_fact_until, explain_violation,
     explain_violation_until, justify_fact, justify_fact_until,
 };
-pub use maintain::{
-    EngineBase, Maintenance, maintain, maintain_with, maintain_with_report_budget, maintain_within,
-};
+pub use maintain::{EngineBase, Maintenance, maintain, maintain_with, maintain_within};
 pub use materialise::{
     Closure, equality_report_until, equality_report_with, materialise, materialise_until,
     materialise_with, materialise_within,
@@ -348,17 +346,6 @@ impl Program {
             self.things,
         )
     }
-}
-
-/// Whether an asserted or inferred statement mentions this term in any triple position.
-fn mentions(snapshot: &Snapshot, term: u64) -> bool {
-    [
-        [Some(term), None, None],
-        [None, Some(term), None],
-        [None, None, Some(term)],
-    ]
-    .into_iter()
-    .any(|terms| snapshot.exists_in(ReadModel::Materialised, &pattern(terms, GraphSelector::Any)))
 }
 
 /// An id decoded for reports (`term_text`); `#id` if the dictionary lacks it.

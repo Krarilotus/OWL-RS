@@ -21,12 +21,12 @@
 //!   ancestor in the literal hasn't declared them, attributes sorted, text and attribute
 //!   values escaped as canonicalisation says.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead};
 use std::sync::Arc;
 
-use nrese_rdf::vocab::rdf;
+use nrese_rdf::vocab::{rdf, xsd};
 use nrese_rdf::{
     BaseDirection, BlankNode, Datatype, GraphName, Iri, Literal, NamedNode, NamedOrBlankNode, Quad,
     Term, Triple,
@@ -194,9 +194,18 @@ pub(crate) struct RdfXmlParser<R: BufRead> {
     header: String,
     /// The error that ended the document inside an element being skipped.
     pending: Option<RdfParseError>,
+    /// The first term refused in the outermost node element open, which is read on for what it
+    /// would give ([`RdfXmlParser::refuse`]), and how many statements that was so far.
+    refused: OnceCell<RdfSyntaxError>,
+    lost: u64,
+    /// The `rdf:ID`s of that element behind the term.
+    ids_unseen: HashSet<String>,
     /// The work of every entity inclusion so far (see [`RdfXmlParser::entity`]), and of the
     /// current top-level reference's.
     expanded: Cell<u64>,
+    /// The same of the elements read on for their count alone: they take none of the others'
+    /// allowance. The two change places while one is read on.
+    expanded_unseen: Cell<u64>,
     reference: Cell<u64>,
 }
 
@@ -254,7 +263,11 @@ impl<R: BufRead> RdfXmlParser<R> {
             outermost_start: 0,
             header: String::new(),
             pending: None,
+            refused: OnceCell::new(),
+            lost: 0,
+            ids_unseen: HashSet::new(),
             expanded: Cell::new(0),
+            expanded_unseen: Cell::new(0),
             reference: Cell::new(0),
         }
     }
@@ -270,24 +283,113 @@ impl<R: BufRead> RdfXmlParser<R> {
                 self.current = None;
                 return Ok(false);
             }
-            if let Err(mut error) = self.event() {
-                self.queue.clear();
-                self.done = true;
-                let mut ends = true;
-                if self.settings.recover
-                    && let RdfParseError::Syntax(syntax) = error
-                {
-                    error = match self.resync() {
-                        Some(skipped) => {
-                            ends = false;
-                            self.done = self.pending.is_some();
-                            syntax.with_statement(skipped).into()
-                        }
-                        None => syntax.into(),
-                    };
-                }
-                return Err(error.ending(ends, false));
+            if let Err(error) = self.event() {
+                return Err(self.failed(error));
             }
+            if self.refused.get().is_some()
+                && let Some(error) = self.read_on()
+            {
+                return Err(error);
+            }
+        }
+    }
+
+    /// The error of an event that can't be read, or of the first term refused in its element
+    /// before it; recovering, the rest of the element is skipped.
+    #[cold]
+    #[inline(never)]
+    fn failed(&mut self, mut error: RdfParseError) -> RdfParseError {
+        self.queue.clear();
+        self.done = true;
+        // The document ends here: that error is the next one, as where the skipping meets it.
+        let refused = self.take_refused();
+        let over = refused.is_some() && (self.broken || matches!(error, RdfParseError::Io(_)));
+        if let Some(refused) = refused {
+            let last = std::mem::replace(&mut error, refused.into());
+            self.pending = over.then_some(last);
+        }
+        let lost = (std::mem::take(&mut self.lost).max(1), true);
+        let mut ends = true;
+        if self.settings.recover
+            && let RdfParseError::Syntax(syntax) = error
+        {
+            let skipped = match over {
+                true => Some(self.outermost_skipped(lost)),
+                false => self.resync(lost),
+            };
+            error = match skipped {
+                Some(skipped) => {
+                    ends = false;
+                    self.done = self.pending.is_some();
+                    syntax.with_statement(skipped).into()
+                }
+                None => syntax.into(),
+            };
+        }
+        error.ending(ends, false)
+    }
+
+    /// After an event of an element with a refused term: its statements are counted, not given; the
+    /// term's error once the element has ended.
+    #[cold]
+    #[inline(never)]
+    fn read_on(&mut self) -> Option<RdfParseError> {
+        self.lost += self.queue.len() as u64;
+        self.queue.clear();
+        // The element's own start tag, of an empty one: `start` puts it one byte late.
+        let event = self.reader.buffer_position() - self.buffer.len() as u64;
+        if event + 1 == self.outermost_start {
+            self.outermost_start = event;
+        }
+        if self.stack.len() > self.outermost() {
+            return None;
+        }
+        let refused = self.take_refused()?;
+        let lost = (std::mem::take(&mut self.lost), false);
+        let skipped = self.outermost_skipped(lost);
+        let error = RdfParseError::from(refused.with_statement(skipped));
+        Some(error.ending(false, false))
+    }
+
+    /// `error`, a term's: recovering, inside the root element, it is noted, the outermost node
+    /// element's first, and the element is read on for what it would give ([`Self::read_on`]); else
+    /// it ends the element.
+    #[cold]
+    fn refuse(&self, error: RdfParseError) -> Step<()> {
+        match error {
+            RdfParseError::Syntax(syntax) if self.settings.recover && self.namespaces.len() > 1 => {
+                // Only the first is told.
+                if self.refused.set(syntax).is_ok() {
+                    self.expanded.swap(&self.expanded_unseen);
+                }
+                Ok(())
+            }
+            error => Err(error),
+        }
+    }
+
+    fn take_refused(&mut self) -> Option<RdfSyntaxError> {
+        let refused = self.refused.take()?;
+        self.expanded.swap(&self.expanded_unseen);
+        self.ids_unseen.clear();
+        Some(refused)
+    }
+
+    /// The outermost node element, open until here, as skipped.
+    fn outermost_skipped(&mut self, lost: (u64, bool)) -> SkippedStatement {
+        let top = self.outermost();
+        self.stack.truncate(top);
+        self.namespaces.truncate(top);
+        self.capturing = 0;
+        let at = |offset| TextPosition {
+            offset: offset + self.mark.unwrap_or(0),
+            ..TextPosition::default()
+        };
+        SkippedStatement {
+            span: at(self.outermost_start)..at(self.reader.buffer_position()),
+            context: self.header.clone(),
+            graph: None,
+            lost,
         }
     }
 
@@ -336,9 +438,9 @@ impl<R: BufRead> RdfXmlParser<R> {
     /// with the statements of the failing event not handed out yet; parsing goes on after it.
     /// An error that ends the document before that is the next one (`pending`). `None` where
     /// there is nothing to resume: the XML isn't well-formed, the input ended, or the error is
-    /// in `rdf:RDF` itself.
+    /// in `rdf:RDF` itself. `lost`: what the element held.
     #[cold]
-    fn resync(&mut self) -> Option<SkippedStatement> {
+    fn resync(&mut self, lost: (u64, bool)) -> Option<SkippedStatement> {
         if self.broken || self.stack.is_empty() || self.namespaces.is_empty() {
             return None;
         }
@@ -369,18 +471,8 @@ impl<R: BufRead> RdfXmlParser<R> {
             }
         }
         self.buffer = buffer;
-        self.stack.truncate(top);
-        self.namespaces.truncate(top);
-        self.capturing = 0;
-        let at = |offset| TextPosition {
-            offset: offset + self.mark.unwrap_or(0),
-            ..TextPosition::default()
-        };
-        Some(SkippedStatement {
-            span: at(start)..at(self.reader.buffer_position()),
-            context: self.header.clone(),
-            graph: None,
-        })
+        self.outermost_start = start;
+        Some(self.outermost_skipped(lost))
     }
 
     /// The document's byte reached: past the element the current quad came from.
@@ -413,7 +505,14 @@ impl<R: BufRead> RdfXmlParser<R> {
         if let Some(iri) = self.iri_cache.borrow().get(key.as_str()) {
             return Ok(iri.clone());
         }
-        let iri = self.iri(key.clone())?;
+        let iri = match self.iri(key.clone()) {
+            Ok(iri) => iri,
+            // Refused each time: not kept.
+            Err(error) => {
+                self.refuse(error)?;
+                return Ok(NamedNode::new_unchecked(key.as_str()));
+            }
+        };
         let mut cache = self.iri_cache.borrow_mut();
         // Bounded: a document with ever new names can't grow it without end.
         if cache.len() >= 65_536 {
@@ -568,8 +667,19 @@ impl<R: BufRead> RdfXmlParser<R> {
             .ok_or_else(|| self.error(format!("an invalid character reference &#{code};")))
     }
 
-    /// An IRI reference resolved against the base in scope.
+    /// [`Self::resolve_checked`]; a reference it refuses stays as it is ([`Self::refuse`]).
     fn resolve(&self, reference: &str) -> Step<NamedNode> {
+        match self.resolve_checked(reference) {
+            Ok(iri) => Ok(iri),
+            Err(error) => {
+                self.refuse(error)?;
+                Ok(NamedNode::new_unchecked(reference))
+            }
+        }
+    }
+
+    /// An IRI reference resolved against the base in scope.
+    fn resolve_checked(&self, reference: &str) -> Step<NamedNode> {
         match self.base() {
             Some(base) if self.settings.unchecked => Ok(NamedNode::new_unchecked(
                 base.resolve_unchecked(reference).into_inner(),
@@ -624,7 +734,14 @@ impl<R: BufRead> RdfXmlParser<R> {
             return Err(self.error(format!("rdf:ID {id:?} is not an XML name")));
         }
         let iri = self.resolve(&format!("#{id}"))?;
-        if !self.ids.insert(iri.as_str().to_owned()) {
+        // An element that isn't given takes no name from the others.
+        let new = match self.refused.get() {
+            None => self.ids.insert(iri.as_str().to_owned()),
+            Some(_) => {
+                !self.ids.contains(iri.as_str()) && self.ids_unseen.insert(iri.as_str().to_owned())
+            }
+        };
+        if !new {
             return Err(self.error(format!("rdf:ID {id:?} is used twice")));
         }
         Ok(iri)
@@ -959,10 +1076,12 @@ impl<R: BufRead> RdfXmlParser<R> {
                     // The base without its fragment.
                     let reference = attribute.value.split('#').next().unwrap_or("");
                     let resolved = self.resolve(reference)?;
-                    inherited.base = Some(Arc::new(
-                        Iri::parse(resolved.into_string())
-                            .map_err(|e| self.error(format!("an invalid xml:base: {e}")))?,
-                    ));
+                    match Iri::parse(resolved.into_string()) {
+                        Ok(base) => inherited.base = Some(Arc::new(base)),
+                        Err(e) => {
+                            self.refuse(self.error(format!("an invalid xml:base: {e}")))?;
+                        }
+                    }
                 }
                 (XML, "lang") => {
                     // XML allows any text here; RDF only BCP 47 tags (as the other readers).
@@ -971,10 +1090,10 @@ impl<R: BufRead> RdfXmlParser<R> {
                         && !self.settings.unchecked
                         && !nrese_rdf::language::is_well_formed(&tag)
                     {
-                        return Err(self.error(format!(
+                        self.refuse(self.error(format!(
                             "xml:lang {:?} is not a BCP 47 language tag",
                             attribute.value
-                        )));
+                        )))?;
                     }
                     inherited.language = (!tag.is_empty()).then(|| Arc::from(tag));
                 }
@@ -1012,7 +1131,8 @@ impl<R: BufRead> RdfXmlParser<R> {
         let inherited = self.scope(&element)?;
         let expects_node = match self.stack.last().map(|s| &s.frame) {
             None | Some(Frame::Rdf) => {
-                // One past it for an empty element, in which nothing can fail.
+                // One past it for an empty element, in which nothing can fail but its own terms
+                // (`read_on`).
                 self.outermost_start = self.reader.buffer_position() - tag.len() as u64 - 2;
                 true
             }
@@ -1314,8 +1434,13 @@ impl<R: BufRead> RdfXmlParser<R> {
                 Some("datatype") => {
                     let iri = self.resolve(&attribute.value)?;
                     let checked = self.settings.language_strings.datatype(iri);
-                    datatype =
-                        Some(checked.map_err(|error| self.error(error.to_string()).untagged())?);
+                    datatype = Some(match checked {
+                        Ok(datatype) => datatype,
+                        Err(error) => {
+                            self.refuse(self.error(error.to_string()).untagged())?;
+                            xsd::STRING.into()
+                        }
+                    });
                 }
                 Some("type") => properties.push((
                     rdf::TYPE.into_owned(),
