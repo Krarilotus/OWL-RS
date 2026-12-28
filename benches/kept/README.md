@@ -24,23 +24,13 @@ own profile settings.
 
 - Without a `Cargo.lock` it takes the version's, and is refused where that doesn't pin all it needs.
 - A `prepare.sh` in it runs first, in the version's source: for a program that needs a crate changed.
-- Every file in it is in the key, so keep scripts that only read results elsewhere.
-
-## Answers
-
-    answers=$(bash benches/kept/kept.sh v1.5.1 ask --answers questions.jsonl) || exit 1
-
-prints the path of [`ask`](../ask/README.md)'s answers to the file, asked the first time and kept: they are the same as long as the
-questions, the data files they name and the program are. Only on request, so nobody gets a kept answer unawares.
-
-- Not kept: a file with a `count`, and a run that ended badly.
-- A query with `NOW()`, `RAND()` or `UUID()` comes back with the values of its first run.
-- Files over one version are asked one after another on a host.
+- Its own tests, where it has a `tests/`, run in the same build before the program is kept. After a red one, or where none ran, there is no program.
+- Every file in it is in the key, so keep scripts that only read results elsewhere. What it takes from outside itself and the
+  version is not: a symbolic link is refused, and a `path` dependency or a `prepare.sh` must not reach out.
 
 ## What is kept
 
-`~/fleet/cache/owlrs-gate/kept/VERSION-PROGRAM/PROFILE-KEY/`: the program, `KEY` and their hashes; answers in
-`VERSION-ask-answers/KEY/`, whose key has the hashes of the questions and the data too. The key is the version's tree,
-the program's files, the profile, the toolchain, `RUSTFLAGS`, the CPU and the C compiler. Another one of them is another
-entry. The hashes are checked at each use, and a program that fails is built again. Two jobs that ask at once build it once. An entry
+`~/fleet/cache/owlrs-gate/kept/VERSION-PROGRAM/PROFILE-KEY/`: the program, `KEY` and their hashes. The key is the version's tree,
+the program's files, the profile, the toolchain, `RUSTFLAGS`, the host's own cargo settings, the CPU and the C compiler. Another
+one of them is another entry. No other variable of the job's reaches the build, but `CARGO_BUILD_JOBS`. The hashes are checked at each use, and a program that fails is built again. Two jobs that ask at once build it once. An entry
 that nobody used for 14 days goes with the gates' sweep.

@@ -6,6 +6,7 @@ Run: python benches/suite/tests/isolation.py test_kept
 An assertion tagged `SPEC <tag>` states the behaviour its test is for.
 """
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -18,43 +19,49 @@ import isolation
 
 READS = ("benches/kept/", "benches/count/night.py", "benches/count/night.toml", "benches/count/report.py", "benches/suite/suitekit/lock.py", "scripts/lib/disk.sh",
          "scripts/lib/gate-key.sh", "scripts/lib/gate-publish.sh", "scripts/lib/ns.sh", "scripts/lib/source-at.sh",
-         "scripts/lib/suite-python.sh")
+         "scripts/lib/suite-python.sh", "scripts/tests-ran.sh")
 ROOT = Path(__file__).resolve().parents[3]
 BASH = shutil.which("bash")
 TOOLS = [read for read in READS if not read.endswith("night.toml")]
 
 # A workspace with one program of its own, and what a folder beside it is asked for: `metadata` names the targets, `build`
-# writes a program that says what it was built from.
+# writes a program that says what it was built from. No variable of the job's reaches it: what a test wants of it stands in a
+# file beside it (`orders`), as do its calls and the environment it was given.
 CARGO = """#!/usr/bin/env python
 import json, os, pathlib, sys
-here, args = pathlib.Path.cwd(), sys.argv[1:]
+here, args, beside = pathlib.Path.cwd(), sys.argv[1:], pathlib.Path(__file__).parent
+orders = json.loads((beside / "orders").read_text())
 folder = (here / "src/main.rs").exists()
 name = "a-kit" if folder else "nrese-store"
 if folder and (here / "Cargo.toml").read_text().split().count("[workspace]") != 1:
     sys.exit("error: current package believes it's in a workspace when it's not")
 if args[0] == "metadata":
-    if "--no-deps" not in args and os.environ.get("RESOLVES"):
+    if "--no-deps" not in args and "RESOLVES" in orders:
         with open("Cargo.lock", "a") as lock:
-            lock.write(os.environ["RESOLVES"])
+            lock.write(orders["RESOLVES"])
     targets = [{"kind": ["bin"], "name": "kit"}] if folder else [{"kind": ["lib"], "name": "perf_lab"}, {"kind": ["example"], "name": "perf_lab"}]
     print(json.dumps({"packages": [{"name": name, "targets": targets}]}))
     sys.exit()
-with open(os.environ["CALLS"], "a") as calls:
+with open(beside / "calls", "a") as calls:
     print(*args, file=calls)
-if os.environ.get("BUILD_FAILS"):
+(beside / "environment").write_text(json.dumps(dict(os.environ)))
+if args[0] in orders.get("FAILS", ""):
     sys.exit("error: no such type")
+if args[0] == "test":
+    print(f"test result: ok. {orders.get('RUN', 1)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s")
+    sys.exit()
 crate = (here / ("../crates/lib.rs" if folder else "crates/lib.rs")).read_text().strip()
 own = (here / "src/main.rs").read_text().strip() if folder else "its own"
 built = pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / "built"
 built.parent.mkdir(parents=True, exist_ok=True)
-built.write_text(f'''#!/bin/sh\\ncat << 'END'\\n{crate}, {own}\\nEND\\n[ -z "$ASKED" ] || echo asked >> "$ASKED"\\nexit ${{EXITS:-0}}\\n''', newline="\\n")
+built.write_text(f'''#!/bin/sh\\ncat << 'END'\\n{crate}, {own}\\nEND\\n''', newline="\\n")
 built.chmod(0o755)
 print(json.dumps({"reason": "compiler-artifact", "executable": None}))
 print(json.dumps({"reason": "compiler-artifact", "executable": str(built)}))
 """
 RUSTC = """#!/bin/sh
 case "$*" in
-  *target-cpus*) echo "    native  - the CPU of this host (currently ${CPU:-znver4})." ;;
+  *target-cpus*) [ "${RUSTUP_TOOLCHAIN:-1.0.0}" = 1.0.0 ] && echo "    native  - the CPU of this host (currently ${CPU:-znver4})." ;;
   *) printf 'rustc 1\\nrelease: %s\\ncommit-hash: 0123456789abcdef\\n' "${RUSTC_RELEASE:-1.0.0}" ;;
 esac
 """
@@ -77,9 +84,10 @@ class Keeper(unittest.TestCase):
                            "cc": "#!/bin/sh\necho cc 1\n"}.items():
             (bin_dir / name).write_text(text, newline="\n")
             (bin_dir / name).chmod(0o755)
-        self.cache = self.root / "cache"
+        self.beside, self.cache = bin_dir, self.root / "cache"
+        self.order()
         self.env = isolation.inherit("NRESE_", "FLEET_", "CARGO_", "RUST", PATH=bin_dir.as_posix() + os.pathsep + os.environ["PATH"],
-                                     CALLS=(self.root / "calls").as_posix(), NRESE_PYTHON=sys.executable,
+                                     NRESE_PYTHON=sys.executable,
                                      NRESE_GATE_CACHE=self.cache.as_posix(), NRESE_KEPT_FREE_GB="0", PYTHONDONTWRITEBYTECODE="1")
         self.repo = self.root / "repo"
         self.repo.mkdir()
@@ -109,6 +117,9 @@ class Keeper(unittest.TestCase):
         self.git("commit", "-q", "-m", "a commit")
         return self.git("rev-parse", "HEAD")
 
+    def order(self, **orders):
+        (self.beside / "orders").write_text(json.dumps(orders))
+
     def start(self, *args, **env):
         return subprocess.Popen([BASH, (self.repo / "benches/kept/kept.sh").as_posix(), *args], cwd=self.root, text=True,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**self.env, **env})
@@ -123,7 +134,7 @@ class Keeper(unittest.TestCase):
         return subprocess.run([BASH, "-c", 'exec "$1"', "-", path], capture_output=True, text=True, timeout=20).stdout.strip()
 
     def builds(self):
-        calls = self.root / "calls"
+        calls = self.beside / "calls"
         return calls.read_text().splitlines() if calls.exists() else []
 
 
@@ -166,68 +177,75 @@ class KeptOnce(Keeper):
                          f"SPEC kept-together\n{said}")
 
 
-class KeptAnswers(Keeper):
-    def setUp(self):
-        super().setUp()
-        self.commit({"benches/ask/Cargo.toml": "[package]\n", "benches/ask/src/main.rs": "ask\n"})
-        self.env["ASKED"] = (self.root / "asked").as_posix()
-        self.questions = self.root / "questions.jsonl"
-        self.questions.write_text('{"id": "a", "data": "a.ttl", "query": "ASK {}"}\n{"id": "b", "data": "a.ttl"}\nno question\n')
-        (self.root / "a.ttl").write_text("data\n")
+class KeptClosed(Keeper):
+    def test_the_job_s_environment_does_not_reach_a_build(self):
+        # Spec (review, 28 Dec 2026): only what the key holds gets in. RUSTUP_TOOLCHAIN outranks the release's own toolchain file,
+        # CC and CFLAGS reach the C code, NRESE_BUILD_REVISION is compiled into the server; and where RUSTFLAGS isn't set at all,
+        # cargo takes a host's own.
+        _, path, _ = self.ask("v1", "perf_lab")
+        shutil.rmtree(self.cache)
+        job = {"RUSTUP_TOOLCHAIN": "nightly", "CC": "clang", "CFLAGS": "-O0", "NRESE_BUILD_REVISION": "another", "RUSTC_WRAPPER": "sccache",
+               "CARGO_PROFILE_RELEASE_LTO": "off", "CARGO_BUILD_JOBS": "3"}
+        code, again, log = self.ask("v1", "perf_lab", **job)
+        self.assertEqual((code, again), (0, path), f"SPEC kept-closed: the same entry\n{log}")
+        given = json.loads((self.beside / "environment").read_text())
+        self.assertEqual({name: given.get(name) for name in (*job, "RUSTFLAGS")},
+                         {**dict.fromkeys(job), "RUSTUP_TOOLCHAIN": "1.0.0", "CARGO_BUILD_JOBS": "3", "RUSTFLAGS": ""}, "SPEC kept-closed")
 
-    def answers(self, **env):
-        """(exit, the path printed, the log, how often the questions were asked so far)"""
-        code, path, log = self.ask("v1", "ask", "--answers", self.questions.as_posix(), **env)
-        asked = self.root / "asked"
-        return code, path, log, len(asked.read_text().splitlines()) if asked.exists() else 0
-
-    def test_the_answers_to_a_file_are_asked_once_until_a_question_or_its_data_changes(self):
-        code, first, log, asked = self.answers()
-        self.assertEqual((code, asked), (0, 1), f"SPEC kept-answers\n{log}")
-        self.assertEqual(Path(first).read_text().strip(), "the release's crate, ask", "SPEC kept-answers: what the program said")
-        self.assertEqual(self.answers()[::3] + self.answers()[1:2], (0, 1, first), "SPEC kept-answers: not asked again")
-        (self.root / "a.ttl").write_text("other data\n")
-        code, second, log, asked = self.answers()
-        self.assertEqual((code, asked, second != first), (0, 2, True), f"SPEC kept-answers-data\n{log}")
-        self.questions.write_text(self.questions.read_text() + '{"id": "c"}\n')
-        code, third, log, asked = self.answers()
-        self.assertEqual((code, asked, third in (first, second)), (0, 3, False), f"SPEC kept-answers-questions\n{log}")
-
-    def test_what_may_come_out_otherwise_is_not_kept(self):
-        # A run that ended badly, a count, and data that isn't there now but may be tomorrow.
-        code, path, log, asked = self.answers(EXITS="3")
-        self.assertEqual((code != 0, path, asked), (True, "", 1), f"SPEC kept-answers-failed\n{log}")
-        self.assertEqual(self.answers()[::3], (0, 2), "SPEC kept-answers-failed: asked again")
-        for line, why in (('{"id": "c", "want": ["rows", "count"]}', "count"), ('{"id": "c", "data": "none.ttl"}', "none.ttl")):
-            with self.subTest(why):
-                self.questions.write_text(line + "\n")
-                code, path, log, asked = self.answers()
-                self.assertEqual((code != 0, path, asked, why in log), (True, "", 2, True), f"SPEC kept-answers-refused\n{log}")
+    def test_a_folder_s_own_tests_run_before_its_program_is_kept(self):
+        # In the build's target and profile; one that has none is built alone. After a red one there is no program.
+        self.ask("v1", self.kit.as_posix())
+        self.assertEqual([call.split()[0] for call in self.builds()], ["build"], "SPEC kept-tests: none")
+        (self.kit / "tests").mkdir()
+        (self.kit / "tests/kit.rs").write_text("a test\n")
+        for orders, why in (({"FAILS": "test"}, "error: no such type"), ({"RUN": 0}, "none ran")):
+            self.order(**orders)
+            code, path, log = self.ask("v1", self.kit.as_posix(), "lab")
+            self.assertEqual((code != 0, path, why in log), (True, "", True), f"SPEC kept-tests: {why}\n{log}")
+        self.order()
+        code, path, log = self.ask("v1", self.kit.as_posix(), "lab")
+        self.assertEqual((code, self.says(path)), (0, "the release's crate, the kit"), f"SPEC kept-tests: green\n{log}")
+        self.assertEqual([(call.split()[0], "--profile lab" in call) for call in self.builds()[1:]],
+                         [("build", True), ("test", True)] * 3, "SPEC kept-tests")
 
 
 class KeptApart(Keeper):
     def test_what_a_program_is_made_of_names_it(self):
         paths = [self.ask("v1", self.kit.as_posix())[1]]
-        for args, env in (((), {"RUSTC_RELEASE": "1.0.1"}), ((), {"CPU": "znver5"}), ((), {"RUSTFLAGS": "--cfg other"}), (("lab",), {})):
+        (self.root / "cargo").mkdir()
+        (self.root / "cargo/config.toml").write_text("[target.x]\nlinker = 'y'\n")
+        for args, env in (((), {"RUSTC_RELEASE": "1.0.1"}), ((), {"CPU": "znver5"}), ((), {"RUSTFLAGS": "--cfg other"}), (("lab",), {}),
+                          ((), {"CARGO_HOME": (self.root / "cargo").as_posix()})):
             paths.append(self.ask("v1", self.kit.as_posix(), *args, **env)[1])
         (self.kit / "src/main.rs").write_text("the kit, changed\n")
         paths.append(self.ask("v1", self.kit.as_posix())[1])
-        self.assertEqual((len(set(paths)), len(self.builds())), (6, 6), "SPEC kept-key: toolchain, CPU, flags, profile, source")
+        self.assertEqual((len(set(paths)), len(self.builds())), (7, 7), "SPEC kept-key: toolchain, CPU, flags, profile, cargo's settings, source")
         self.assertIn("--profile lab", self.builds()[4])
 
     def test_what_can_change_is_refused_and_nothing_is_built(self):
         # A commit that is no release, a program nobody has, and a crate that the release's lock doesn't pin: it would be
         # another one on another day.
         unpinned = '\n[[package]]\nname = "new"\nversion = "1.0.0"\nsource = "registry"\n'
-        for args, env, why in (((self.head, "perf_lab"), {}, "no release"), (("v1", "no_such"), {}, "no program no_such"),
-                               (("v1", self.kit.as_posix()), {"RESOLVES": unpinned}, "new 1.0.0")):
+        linked = self.root / "linked"
+        shutil.copytree(self.kit, linked)
+        cases = [((self.head, "perf_lab"), {}, "no release"), (("v1", "no_such"), {}, "no program no_such"),
+                 (("v1", self.kit.as_posix()), {"RESOLVES": unpinned}, "new 1.0.0")]
+        try:
+            (linked / "outside").symlink_to(self.kit / "Cargo.toml")
+            cases.append((("v1", linked.as_posix()), {}, "symbolic link"))  # what it names isn't in the key
+        except OSError:
+            pass  # a Windows user without the right to make one
+        for args, orders, why in cases:
             with self.subTest(why):
-                code, path, log = self.ask(*args, **env)
+                self.order(**orders)
+                code, path, log = self.ask(*args)
                 self.assertEqual((code != 0, path, self.builds(), why in log), (True, "", [], True), f"SPEC kept-refused\n{log}")
 
     def test_a_build_that_fails_leaves_no_program_and_shows_its_error(self):
-        code, path, log = self.ask("v1", "perf_lab", BUILD_FAILS="1")
+        self.order(FAILS="build")
+        code, path, log = self.ask("v1", "perf_lab")
         self.assertEqual((code != 0, path, "error: no such type" in log), (True, "", True), f"SPEC kept-failed\n{log}")
+        self.order()
         self.assertEqual(self.ask("v1", "perf_lab")[0], 0, "SPEC kept-failed: the next job builds it")
 
 
