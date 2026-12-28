@@ -63,7 +63,7 @@ fn what_preparing_holds_grows_with_the_text() {
         },
         |n| {
             let all: Vec<String> = (0..n).map(|i| format!("STR(?y{i})")).collect();
-            let groups = "{ ?a :q ?c } ".repeat(n);
+            let groups = "{ ?a :q ?c BIND(1 AS ?d) } ".repeat(n);
             let made = format!("BIND(CONCAT({}) AS ?k)", all.join(", "));
             format!("SELECT * {{ {groups} ?x :p _:m . {made} ?k :p _:m }}")
         },

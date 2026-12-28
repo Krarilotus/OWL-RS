@@ -164,6 +164,9 @@ stands. Once evaluation has read the searches, it writes one name for two that a
 they look up (`native/search.rs`), so nothing is compared pair by pair. All other triples get the branch's one name
 here. A list's node that a search reads isn't bound, so its comparison counts only where it is.
 
+Beside a search, alternatives of a branch that share no name with the rest of it are asked for one solution: a
+branch's answers are taken once each, and as written they would be joined to all that the search finds.
+
 Three names are the branch's in a search's triples too:
 - **One subject.** Where the searches of a pattern name one subject only, another name changes nothing, and a
   constant there spares a look at every match. A blank node, which may be a list, and a literal that is found keep

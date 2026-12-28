@@ -57,7 +57,7 @@ fn engine() -> Engine {
     engine
 }
 
-fn select(engine: &Engine, query: &str) -> Vec<Vec<Option<Term>>> {
+pub(super) fn select(engine: &Engine, query: &str) -> Vec<Vec<Option<Term>>> {
     let text = format!("{PREFIXES}{query}");
     let query = SparqlParser::new()
         .parse_query(&text)
