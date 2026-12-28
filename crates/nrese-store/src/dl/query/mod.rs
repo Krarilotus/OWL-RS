@@ -144,15 +144,20 @@ fn read_ontology(
 /// answer that isn't known, its reading stopped or refused, is never kept.
 #[derive(Default)]
 pub(crate) struct PendingAnswers {
-    /// Set where the operations keep their base's record of what the reader left out
+    /// The statements the operations insert and delete, until [`Self::plain`] is answered; none
+    /// where the reading request had no memory for them.
+    changed: std::sync::Mutex<Option<Arc<ChangedStatements>>>,
+    /// Whether the operations keep their base's record of what the reader left out
     /// (`dl::bounds::keeps_record`).
-    plain: std::sync::OnceLock<()>,
+    plain: std::sync::OnceLock<bool>,
     /// [`reads_differently`]'s, past the base's record, of the view it was decided on: it reads
     /// inferred equalities too.
     differs: std::sync::OnceLock<(nrese_engine::SnapshotIdentity, Option<String>)>,
     /// [`has_keys`]'s: of the asserted statements alone, which the version's views share.
     keys: std::sync::OnceLock<bool>,
 }
+
+type ChangedStatements = nrese_exec::ChargedVec<nrese_engine::EncodedQuad>;
 
 impl PendingAnswers {
     /// The one of `pending`, a transaction's pending state; `None` for a snapshot whose reads
@@ -170,15 +175,55 @@ impl PendingAnswers {
         }
     }
 
-    /// Says that the operations `pending` was made by keep their base's record.
-    pub(crate) fn changes_are_plain(pending: &Snapshot) {
-        if let Some(kept) = Self::of(pending) {
-            let _ = kept.plain.set(());
+    /// Keeps what `tx` changes, charged to `budget`, with `pending`, the state it leaves.
+    pub(crate) fn keep_changes(
+        pending: &Snapshot,
+        tx: &impl nrese_engine::PendingView,
+        budget: &Arc<nrese_exec::Budget>,
+    ) {
+        let (inserted, deleted) = tx.pending();
+        let changed = tx.inserted().chain(tx.deleted());
+        if let Some(kept) = Self::of(pending)
+            && let Ok(changed) =
+                ChangedStatements::collect(Arc::clone(budget), inserted + deleted, changed)
+        {
+            *kept.changed() = Some(Arc::new(changed));
         }
     }
 
-    pub(crate) fn plain(pending: &Snapshot) -> bool {
-        Self::of(pending).is_some_and(|kept| kept.plain.get().is_some())
+    fn changed(&self) -> std::sync::MutexGuard<'_, Option<Arc<ChangedStatements>>> {
+        self.changed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether the operations that made the pending state `at` keep their base's record: asked at
+    /// the first need and kept with that state, which lets their statements go. Where it isn't
+    /// known (the request ended, the store's stop fired, no memory for the statements), the
+    /// answer is no, and isn't kept.
+    pub(crate) fn plain(store: &StoreService, at: Revision<'_>) -> bool {
+        let Revision::Pending { base, snapshot, .. } = at else {
+            return false;
+        };
+        let Some(kept) = Self::of(snapshot) else {
+            return false;
+        };
+        // Taken before the answer is looked for: whoever lets them go has set it.
+        let changed = kept.changed().clone();
+        if let Some(&plain) = kept.plain.get() {
+            return plain;
+        }
+        let Some(changed) = changed else {
+            return false;
+        };
+        #[cfg(test)]
+        super::bounds::seam::at(&store.dl().bounds, super::bounds::seam::Point::Record);
+        let task = store.dl_stop(None);
+        let stop = || at.ended() || task.reached();
+        let plain = super::bounds::keeps_record(base, snapshot, &changed, &stop);
+        if plain || !stop() {
+            let _ = kept.plain.set(plain);
+            *kept.changed() = None;
+        }
+        plain
     }
 }
 
@@ -586,6 +631,8 @@ pub(crate) enum Revision<'a> {
         snapshot: &'a Snapshot,
         /// Whether one of the operations may delete.
         deletes: bool,
+        /// The reading request's.
+        cancel: &'a CancellationToken,
     },
 }
 
@@ -604,6 +651,11 @@ impl Revision<'_> {
             Revision::View { base, .. } | Revision::Pending { base, .. } => base,
             _ => self.snapshot(),
         }
+    }
+
+    /// Whether the request that reads a pending state has ended.
+    fn ended(&self) -> bool {
+        matches!(self, Revision::Pending { cancel, .. } if cancel.is_cancelled())
     }
 }
 
@@ -644,10 +696,10 @@ pub(crate) fn mark(
     // The ontology that tells whether there are keys: a pending state's own, but where its
     // changes leave the base's axioms as they are.
     let task = store.dl_stop(None);
-    let stop = || task.reached();
+    let stop = || at.ended() || task.reached();
     let pending = matches!(at, Revision::Pending { .. });
     let ontology = || match pending {
-        true if PendingAnswers::plain(snapshot) => ontology_at(store, at.base(), &stop),
+        true if PendingAnswers::plain(store, at) => ontology_at(store, at.base(), &stop),
         true => read_ontology(store, snapshot, &stop),
         false => ontology_at(store, snapshot, &stop),
     };
@@ -771,7 +823,7 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     // pending state's own.
     let indexed = by_index(snapshot);
     let equal = indexed.is_none();
-    let recorded = left_out && (!pending || PendingAnswers::plain(snapshot));
+    let recorded = left_out && (!pending || PendingAnswers::plain(store, at));
     if let Some(why) = indexed.filter(|why| why.is_some() || recorded) {
         keep(&why);
         return why;
@@ -785,7 +837,7 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     cancellation_tests::ONTOLOGY_PASSES.set(cancellation_tests::ONTOLOGY_PASSES.get() + 1);
     let read = if pending { read_ontology } else { ontology_at };
     let task = store.dl_stop(None);
-    let stop = || task.reached();
+    let stop = || at.ended() || task.reached();
     let unknown = || {
         let why = match stop() {
             true => source::stopped("the revision", &task),

@@ -1462,11 +1462,7 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
         for &change in deleted {
             tx.remove(quad(change).as_ref()).unwrap();
         }
-        let keeps_record = crate::dl::bounds::keeps_record(
-            &tx,
-            &Arc::new(nrese_exec::Budget::unlimited()),
-            &|| false,
-        );
+        let keeps_record = crate::dl::bounds::transaction_keeps_record(&tx);
         if keeps_record != takes {
             wrong.push(format!(
                 "{case} (from {route}): takes the record: {keeps_record}"
@@ -1483,6 +1479,7 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
                     base: &snapshot,
                     snapshot: &pending,
                     deletes: false,
+                    cancel: &CancellationToken::new(),
                 };
                 let own = reads_differently(&store, at);
                 if !own.as_ref().is_some_and(|why| why.contains("two kinds")) {
@@ -1501,11 +1498,12 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
                 "{case}: setup: the record {record:?} isn't taken alone"
             ));
         }
-        PendingAnswers::changes_are_plain(&pending);
+        PendingAnswers::keep_changes(&pending, &tx, &Arc::new(nrese_exec::Budget::unlimited()));
         let at = Revision::Pending {
             base: &snapshot,
             snapshot: &pending,
             deletes: !deleted.is_empty(),
+            cancel: &CancellationToken::new(),
         };
         let told = reads_differently(&store, at);
         let own = super::pending_reading_tests::alone(|| reads_differently(&store, at));
@@ -1944,19 +1942,14 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
             })
             .collect();
         let pending = tx.pending_snapshot().unwrap();
-        let keeps_record = crate::dl::bounds::keeps_record(
-            &tx,
-            &Arc::new(nrese_exec::Budget::unlimited()),
-            &|| false,
-        );
+        let keeps_record = crate::dl::bounds::transaction_keeps_record(&tx);
         keeping += usize::from(keeps_record);
-        if keeps_record {
-            PendingAnswers::changes_are_plain(&pending);
-        }
+        PendingAnswers::keep_changes(&pending, &tx, &Arc::new(nrese_exec::Budget::unlimited()));
         let at = Revision::Pending {
             base: &snapshot,
             snapshot: &pending,
             deletes: true,
+            cancel: &CancellationToken::new(),
         };
         let reads = [
             ("committed", Revision::Committed(&snapshot), &snapshot),
@@ -2181,18 +2174,13 @@ fn a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
                 }
             }
             let pending = tx.pending_snapshot().unwrap();
-            let keeps_record = crate::dl::bounds::keeps_record(
-                &tx,
-                &Arc::new(nrese_exec::Budget::unlimited()),
-                &|| false,
-            );
-            if keeps_record {
-                PendingAnswers::changes_are_plain(&pending);
-            }
+            let keeps_record = crate::dl::bounds::transaction_keeps_record(&tx);
+            PendingAnswers::keep_changes(&pending, &tx, &Arc::new(nrese_exec::Budget::unlimited()));
             let at = Revision::Pending {
                 base: &snapshot,
                 snapshot: &pending,
                 deletes: !removed.is_empty(),
+                cancel: &CancellationToken::new(),
             };
             let told = reads_differently(&store, at);
             let own = super::pending_reading_tests::alone(|| reads_differently(&store, at));

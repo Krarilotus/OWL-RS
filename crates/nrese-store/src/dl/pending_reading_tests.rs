@@ -78,7 +78,13 @@ impl Open {
     /// read for it.
     fn read(&self, query: &str) -> (Vec<String>, usize) {
         let request = crate::SparqlQueryRequest::all(format!("{MARK_PREFIXES}{query}"));
-        let prepared = self.store.prepare_query(&request).unwrap();
+        let (told, reads) = self.ask(&request);
+        (told.expect("a status"), reads)
+    }
+
+    /// [`Self::read`] of a request; no reasons where it is told no status.
+    fn ask(&self, request: &crate::SparqlQueryRequest) -> (Option<Vec<String>>, usize) {
+        let prepared = self.store.prepare_query(request).unwrap();
         let pending = StatementsRequest {
             ops: self.store.sessions().pending(&self.session, None).unwrap(),
             session: Some(self.session.clone()),
@@ -93,9 +99,8 @@ impl Open {
         (self.store)
             .run_query_pending_reporting(&pending, &prepared, &cancel, out, read)
             .unwrap();
-        let reasons = told.expect("a status").reasons.clone();
-        let texts = reasons.into_iter().map(|r| r.text).collect();
-        (texts, ONTOLOGY_READS.get())
+        let texts = |claim: crate::Claim| claim.reasons.iter().map(|r| r.text.clone()).collect();
+        (told.map(texts), ONTOLOGY_READS.get())
     }
 }
 
@@ -218,6 +223,70 @@ fn an_operation_added_after_a_read_is_seen_by_the_next() {
         [false, true, false],
         "before {before:?}\nafter {after:?}\nundone {undone:?}"
     );
+}
+
+/// Spec (the same: a state's answer is its own, whichever of its reads needs it first): a read of
+/// the asserted statements, told no status, comes first; the next read of the state is told what a
+/// first read is told, without the ontology; and a write that makes the changes not plain is told
+/// by the read after it, which never takes the earlier state's answer.
+#[test]
+fn a_state_first_read_without_a_status_answers_the_next_read_and_no_later_state() {
+    let open = Open::on(":owner rdfs:domain :Pet . :tib :owner :ann . ");
+    open.insert(":rex :likes :tib .");
+    let mut request = crate::SparqlQueryRequest::all(format!("{MARK_PREFIXES}{NAMED}"));
+    request.read_model = Some(ReadModel::Asserted);
+    let (stated, reads) = open.ask(&request);
+    assert_eq!((stated.is_none(), reads), (true, 0), "the asserted read");
+    let first = Open::on(":owner rdfs:domain :Pet . :tib :owner :ann . ");
+    first.insert(":rex :likes :tib .");
+    let due = first.read(NAMED);
+    assert_eq!(due.1, 0, "setup: a plain change");
+    assert_eq!(open.read(NAMED), due, "the same state's next read");
+    open.insert(":rex :owner \"Rex\" .");
+    let (told, reads) = open.read(NAMED);
+    assert!(
+        told.iter().any(|reason| reason.contains("two kinds")) && reads == 1,
+        "after a second kind: {told:?}, {reads} whole ontologies read"
+    );
+}
+
+/// Spec (what a read keeps with a pending state is charged): the statements the operations change
+/// are charged while the state's answer is due, and let go once it is known.
+#[test]
+fn the_changed_statements_are_charged_until_the_answer_is_known() {
+    let open = Open::on(":tib :likes :ann . ");
+    let budget = Arc::new(nrese_exec::Budget::unlimited());
+    let base = open.store.engine().snapshot();
+    let mut tx = (open
+        .store
+        .engine()
+        .speculative_over(&base, Arc::clone(&budget)))
+    .unwrap();
+    let node = |name: &str| nrese_rdf::NamedNode::new_unchecked(format!("urn:test:{name}"));
+    for i in 0..100 {
+        let quad = nrese_rdf::Quad::new(
+            node(&format!("m{i}")),
+            node("likes"),
+            node("ann"),
+            nrese_rdf::GraphName::DefaultGraph,
+        );
+        assert!(tx.try_insert(quad.as_ref()).unwrap());
+    }
+    let pending = tx.pending_snapshot_within(&budget).unwrap();
+    let before = budget.used();
+    PendingAnswers::keep_changes(&pending, &tx, &budget);
+    let due = budget.used() - before;
+    let cancel = CancellationToken::new();
+    let at = Revision::Pending {
+        base: &base,
+        snapshot: &pending,
+        deletes: false,
+        cancel: &cancel,
+    };
+    assert!(PendingAnswers::plain(&open.store, at), "setup: plain links");
+    let quads = 100 * std::mem::size_of::<nrese_engine::EncodedQuad>();
+    assert_eq!((due, budget.used() - before), (quads, 0), "due, known");
+    assert!(PendingAnswers::plain(&open.store, at), "asked again");
 }
 
 /// Spec (a query that names an individual the data doesn't is told where the ontology has a key;
@@ -347,6 +416,7 @@ fn an_ontology_a_read_had_no_memory_for_is_asked_again() {
         base: &snapshot,
         snapshot: &pending,
         deletes: false,
+        cancel: &CancellationToken::new(),
     };
     let kept = Arc::clone(store.dl().bounds.kept());
     let rest = kept.remaining();

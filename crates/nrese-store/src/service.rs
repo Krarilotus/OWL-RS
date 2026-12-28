@@ -3430,18 +3430,6 @@ impl StoreService {
             },
         )
         .map_err(crate::StoreError::refusal_within)?;
-        let cancelled = || cancellation.is_cancelled();
-        // Only a status under `owl2-dl` asks it (`dl::query::mark`), which a reader of some
-        // graphs isn't told: the lookups are of every graph, and their time would tell of one it
-        // can't read.
-        let asks = scope.access().is_none() && Certificate::route(&base, &self.dl).0;
-        let plain = asks && {
-            #[cfg(test)]
-            crate::dl::bounds::seam::at(&self.dl().bounds, crate::dl::bounds::seam::Point::Record);
-            crate::dl::bounds::keeps_record(&tx, &budget, &cancelled)
-        };
-        // A stop inside the check answers "don't keep" for this request alone: it ends
-        // cancelled, as its other stops end it, and its session keeps nothing of it.
         cancellation.check()?;
         let means = || self.means(memory, Some(cancellation));
         let view = match crate::scopes::resolve(means, scope, None).layer {
@@ -3458,8 +3446,9 @@ impl StoreService {
                 view
             }
         };
-        if plain {
-            crate::dl::query::PendingAnswers::changes_are_plain(&view);
+        // For a status under `owl2-dl` (`dl::query::mark`): a reader of some graphs is told none.
+        if scope.access().is_none() && Certificate::route(&base, &self.dl).0 {
+            crate::dl::query::PendingAnswers::keep_changes(&view, &tx, &budget);
         }
         self.sessions.keep_view(
             tx.base().clone(),
@@ -3565,6 +3554,7 @@ impl StoreService {
                     base: &latest,
                     snapshot,
                     deletes,
+                    cancel: cancellation,
                 };
                 let status = || self.status_outside_dl(prepared, None, at, None);
                 self.refuse_exact(prepared, &latest, status)?;
@@ -6370,6 +6360,7 @@ mod context_tests {
                                         base,
                                         snapshot: &pending,
                                         deletes: false,
+                                        cancel: &cancel,
                                     },
                                     false,
                                 ),
@@ -6379,6 +6370,7 @@ mod context_tests {
                                         base,
                                         snapshot: &pending,
                                         deletes: true,
+                                        cancel: &cancel,
                                     },
                                     false,
                                 ),

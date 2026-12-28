@@ -9,7 +9,7 @@ use nrese_rdf::NamedNodeRef;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 
 use super::seam::{self, Point};
-use super::{Kinds, keeps_record, lock, route_kept, routed_to_rules_within};
+use super::{Kinds, lock, route_kept, routed_to_rules_within, transaction_keeps_record};
 use crate::{
     MutationCommand, MutationPipeline, MutationTicket, Requester, SparqlUpdateRequest, StoreConfig,
     StoreService,
@@ -556,7 +556,7 @@ fn a_cancelled_row_of_reifiers_is_asked_for_a_plain_change_in_bounded_work() {
     let mut tx = engine.transaction();
     assert!(tx.insert(quad("a", "p", "b", "g").as_ref()));
     let before = get(Site::ScanSteps);
-    let _ = keeps_record(&tx, &unlimited(), &|| false);
+    let _ = transaction_keeps_record(&tx);
     let steps = get(Site::ScanSteps) - before;
     assert!(
         steps <= (SOURCES / 4) as u64,
@@ -582,17 +582,13 @@ fn an_undecided_row_of_reifiers_declines_a_plain_change() {
     let keeps = ["a", "c"].map(|subject| {
         let mut tx = engine.transaction();
         assert!(tx.insert(quad(subject, "p", "b", "g").as_ref()));
-        keeps_record(&tx, &unlimited(), &|| false)
+        transaction_keeps_record(&tx)
     });
     assert_eq!(
         keeps,
         [false, true],
         "about the row's subject, about another"
     );
-}
-
-fn unlimited() -> Arc<nrese_exec::Budget> {
-    Arc::new(nrese_exec::Budget::unlimited())
 }
 
 /// An engine that merges no runs, `:p` declared an object property, the roles of a reifier

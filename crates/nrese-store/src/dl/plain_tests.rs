@@ -5,7 +5,7 @@
 use super::cancellation_tests::Draw;
 use super::pending_reading_tests::alone;
 use super::*;
-use crate::dl::bounds::keeps_record;
+use crate::dl::bounds::transaction_keeps_record;
 use nrese_owl::{DataRange, RangeId};
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, Quad, Term, Triple};
@@ -274,17 +274,16 @@ impl Judge<'_> {
         };
         let added = triples(tx.inserted().collect());
         let removed = triples(tx.deleted().collect());
-        let taken = keeps_record(&tx, &unlimited(), &|| false);
+        let taken = transaction_keeps_record(&tx);
         let pending = tx.pending_snapshot().unwrap();
         let after = reading(self.store, &pending)?;
         let altering = self.before.rest != after.rest;
-        if taken {
-            PendingAnswers::changes_are_plain(&pending);
-        }
+        PendingAnswers::keep_changes(&pending, &tx, &unlimited());
         let at = Revision::Pending {
             base: &self.base,
             snapshot: &pending,
             deletes: !deleted.is_empty(),
+            cancel: &CancellationToken::new(),
         };
         let told = || reads_differently(self.store, at);
         let own = || alone(|| reads_differently(self.store, at));
@@ -786,7 +785,7 @@ fn a_plain_change_of_a_kept_ontology_leaves_the_rest_as_it_was_read() {
             ];
             let read = judge.before.takes(&triple);
             let deleting = judge.transaction(&[], std::slice::from_ref(q));
-            match keeps_record(&deleting, &unlimited(), &|| false) {
+            match transaction_keeps_record(&deleting) {
                 true if read => taken += 1,
                 true => wrong.push(format!("{name}: {q} is taken, and not read as one")),
                 false => declined += usize::from(read),

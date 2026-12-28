@@ -1,10 +1,10 @@
 //! Spec: a reading request whose stop fires while it checks whether its pending operations keep
-//! their base's record ends stopped, and leaves its session nothing of that check: the
-//! session's next read of the same operations, never stopped, takes the record as a read that
-//! was never stopped does.
+//! their base's record ends stopped, and leaves nothing of that check: the session's next read of
+//! the same operations, never stopped, takes the record as a read that was never stopped does.
 
 use std::sync::Arc;
 
+use nrese_engine::ReadModel;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 use nrese_sparql::{CancellationToken, QueryEvaluationError};
 
@@ -17,7 +17,7 @@ use crate::{
 const PREFIXES: &str = "PREFIX : <urn:case:> PREFIX owl: <http://www.w3.org/2002/07/owl#> ";
 
 #[test]
-fn a_read_stopped_in_its_record_check_keeps_nothing_for_its_session() {
+fn after_a_read_stopped_in_its_record_check_the_sessions_next_read_takes_the_record() {
     let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
     let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Dl));
     let pipeline = MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
@@ -36,21 +36,35 @@ fn a_read_stopped_in_its_record_check_keeps_nothing_for_its_session() {
         assert!(store.sessions().add(&id, None, ops).unwrap());
         id
     };
-    let scope = ReadScope::of(None);
-    let memory = nrese_exec::Envelope::unlimited();
+    let text = format!("{PREFIXES}ASK {{ :fido a :Pet }}");
+    let prepared = (store.prepare_query(&crate::SparqlQueryRequest::all(text))).unwrap();
+    let pending = |id: &str| StatementsRequest {
+        ops: store.sessions().pending(id, None).unwrap(),
+        session: Some(id.to_owned()),
+    };
     let read = |id: &str, cancel: &CancellationToken| {
-        let request = StatementsRequest {
-            ops: store.sessions().pending(id, None).unwrap(),
-            session: Some(id.to_owned()),
-        };
-        let latest = store.engine().snapshot();
-        store.with_pending(latest, &request, &scope, &memory, cancel, |view| {
-            Ok(crate::dl::query::PendingAnswers::plain(view))
+        store.run_query_pending(&pending(id), &prepared, cancel, Vec::new())
+    };
+    // Whether the session's state, kept by a read, takes its base's record.
+    let takes = |id: &str| {
+        let (latest, scope) = (store.engine().snapshot(), ReadScope::of(None));
+        let (memory, cancel) = (nrese_exec::Envelope::unlimited(), CancellationToken::new());
+        let base = latest.clone();
+        store.with_pending(latest, &pending(id), &scope, &memory, &cancel, |snapshot| {
+            let at = crate::dl::query::Revision::Pending {
+                base: &base,
+                snapshot,
+                deletes: false,
+                cancel: &cancel,
+            };
+            Ok(crate::dl::query::PendingAnswers::plain(&store, at))
         })
     };
+    let never_stopped = open();
+    read(&never_stopped, &CancellationToken::new()).unwrap();
     assert!(
-        read(&open(), &CancellationToken::new()).unwrap(),
-        "setup: a read never stopped keeps the record"
+        takes(&never_stopped).unwrap(),
+        "setup: a read never stopped takes the record"
     );
 
     let id = open();
@@ -62,19 +76,24 @@ fn a_read_stopped_in_its_record_check_keeps_nothing_for_its_session() {
         Err(crate::StoreError::SparqlEvaluation(QueryEvaluationError::Cancelled)) => {}
         stopped => wrong.push(format!("the stopped read ended {stopped:?}")),
     }
-    match read(&id, &CancellationToken::new()) {
+    if let Err(next) = read(&id, &CancellationToken::new()) {
+        wrong.push(format!("the session's next read ended {next:?}"));
+    }
+    match takes(&id) {
         Ok(true) => {}
-        next => wrong.push(format!("the session's next read: {next:?}")),
+        next => wrong.push(format!(
+            "the session's next read takes the record: {next:?}"
+        )),
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Spec: whether pending changes keep their base's record matters to a status under `owl2-dl`
-/// alone, so a read inside a transaction asks it there and under no other mode; and not for a
+/// alone, so a read inside a transaction asks it there and under no other mode; not for a
 /// reader of some graphs, who is told no such status and would learn from the time it takes
-/// what a graph it can't read says.
+/// what a graph it can't read says; and not for a read of the asserted statements, which has none.
 #[test]
-fn only_a_read_under_owl2_dl_asks_whether_its_changes_keep_the_record() {
+fn only_a_read_told_a_status_under_owl2_dl_asks_whether_its_changes_keep_the_record() {
     let some = ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
         patterns: nrese_sparql::GraphPatterns {
             default_graph: true,
@@ -85,11 +104,20 @@ fn only_a_read_under_owl2_dl_asks_whether_its_changes_keep_the_record() {
         ..nrese_sparql::GraphAccess::default()
     }));
     let reads = [
-        (ReasoningMode::Owl2Dl, ReadScope::All),
-        (ReasoningMode::Owl2Rl, ReadScope::All),
-        (ReasoningMode::Owl2Dl, some),
+        (
+            ReasoningMode::Owl2Dl,
+            ReadScope::All,
+            ReadModel::Materialised,
+        ),
+        (
+            ReasoningMode::Owl2Rl,
+            ReadScope::All,
+            ReadModel::Materialised,
+        ),
+        (ReasoningMode::Owl2Dl, some, ReadModel::Materialised),
+        (ReasoningMode::Owl2Dl, ReadScope::All, ReadModel::Asserted),
     ];
-    let asked = reads.map(|(mode, scope)| {
+    let asked = reads.map(|(mode, scope, model)| {
         let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
         let reasoner = ReasonerService::new(ReasonerConfig::for_mode(mode));
         let pipeline = MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
@@ -107,7 +135,8 @@ fn only_a_read_under_owl2_dl_asks_whether_its_changes_keep_the_record() {
             seen.store(true, std::sync::atomic::Ordering::SeqCst)
         });
         let text = format!("{PREFIXES}ASK {{ :fido a :Pet }}");
-        let request = crate::SparqlQueryRequest::new(text, scope);
+        let mut request = crate::SparqlQueryRequest::new(text, scope);
+        request.read_model = Some(model);
         let prepared = store.prepare_query(&request).unwrap();
         let ops = vec![StatementOp::Update(update(
             "INSERT DATA { :fido a :Pet . }",
@@ -128,7 +157,8 @@ fn only_a_read_under_owl2_dl_asks_whether_its_changes_keep_the_record() {
     });
     assert_eq!(
         asked,
-        [true, false, false],
-        "under owl2-dl, under owl2-rl, under owl2-dl for a reader of some graphs"
+        [true, false, false, false],
+        "under owl2-dl, under owl2-rl, under owl2-dl for a reader of some graphs and without \
+         inferences"
     );
 }
