@@ -12,6 +12,7 @@ unanswered = 3 # questions neither release answers
 [input]
 "plain/dump" = { questions = 9660, checksum = "20fd6bd7a452253d", with_rows = 4489 }
 "plain/witness" = { questions = 2, checksum = "f1715bd91d0f0217", with_rows = 0 }
+"owl2-ql/witness" = { questions = 4, checksum = "caeee37a04364377", with_rows = 2 }
 "plain/service" = { questions = 9660, checksum = "da183fb4ad8817ec", with_rows = 4489 }
 "plain/replayed" = { questions = 9660, checksum = "b05df3bb11836ba5", with_rows = 4489 }
 "owl2-rl/replayed" = { questions = 9660, checksum = "088816fc0d2ef346", with_rows = 4489 }
@@ -32,6 +33,8 @@ unanswered = 3 # questions neither release answers
 # Single questions beside the drawn ones, each with its small store; `mode`: `plain`, or a regime. Asked and compared like any other.
 [witness]
 call-behind-a-filter-nobody-passes = { mode = "plain", data = "@prefix nrv: <urn:nrese:vector:> . :x :embedding '[1,0]'^^nrv:vector ; :o 1 . :y :embedding '[0,1]'^^nrv:vector ; :o 2 .", query = "PREFIX nrv: <urn:nrese:vector:> SELECT * { { SELECT * { ?x :embedding ?v . SERVICE nrv:search { ?v nrv:near '[1,0]'^^nrv:vector ; nrv:k 10 } SERVICE <http://127.0.0.1:9/query> { ?x :o ?o } } } FILTER(?x = :none) }" }
+a-search-and-a-score-in-an-exists = { mode = "owl2-ql", data = "@prefix luc: <http://www.ontotext.com/owlim/lucene#> . :C a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] . :a a :C ; :label 'alpha' . :b a :C ; :label 'beta' .", query = "PREFIX luc: <http://www.ontotext.com/owlim/lucene#> SELECT ?z { VALUES ?z { :a } FILTER EXISTS { ?z :p _:m ; luc:idx 'alpha' . :a :p _:m ; luc:score ?r } }" }
+a-search-and-a-score-in-a-not-exists = { mode = "owl2-ql", data = "@prefix luc: <http://www.ontotext.com/owlim/lucene#> . :C a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] . :a a :C ; :label 'alpha' . :b a :C ; :label 'beta' .", query = "PREFIX luc: <http://www.ontotext.com/owlim/lucene#> SELECT ?z { VALUES ?z { :a :b } FILTER NOT EXISTS { ?z :p _:m ; luc:idx 'alpha' . :a :p _:m ; luc:score ?r } }" }
 
 # Known differences with the candidate's exact answer. `against`: the releases that show it. `planted`: what the candidate
 # is asked in place of `query`, so it shows against every release and proves that the run can see a loss.

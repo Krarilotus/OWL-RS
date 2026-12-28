@@ -46,7 +46,7 @@ reason. `fleet results SET-answers` has its report.txt, differences.tsv and answ
 |---|---|---|---|
 | `plain/dump`, `union/dump`, `owl2-rl/dump`, `owl2-ql/dump` | the random data sets of the differential tests ([the dump](../oracle/README.md)); under `union` in two named graphs; under a regime with a few schema statements | reasoning off, off with the union default graph, `owl2-rl`, `owl2-ql` | the tests' random queries |
 | `plain/service` | the same | reasoning off | each query through `SERVICE` to the server itself, held against its own direct answer |
-| `plain/witness` | a small store each, in `known.toml` | reasoning off | single questions beside the drawn ones |
+| `plain/witness`, `owl2-ql/witness` | a small store each, in `known.toml` | reasoning off, `owl2-ql` | single questions beside the drawn ones |
 | `plain/replayed`, `owl2-rl/replayed` | the same by writes: some loaded, the rest inserted, other statements put in and taken out again; no `owl:inverseOf`, as OWL 2 has none for literals | reasoning off, `owl2-rl` | the same, also held against the same data loaded at once |
 | `plain/shipped` | the same as `plain/dump` | as shipped: only the port, the folder and the reasoning are given | the same |
 | `MODE/grid` | every datatype in up to eight small stores: named, with a value, with an impossible one, beside a class hierarchy | `owl2-dl`, `owl2-rl`, `owl2-ql` | reads, the store's consistency; under `owl2-dl` also `/classification` and `/realisation`; `/explain` in the hierarchy stores |
