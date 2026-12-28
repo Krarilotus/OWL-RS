@@ -1373,11 +1373,11 @@ fn env(name: &str) -> Option<u64> {
 
 #[test]
 #[ignore = "needs the DL kit's reference reasoners: benches/reasoning/dl/outside.sh"]
-fn dl_answers_agree_with_outside_reasoners() {
+fn seeded_dl_answers_agree_with_outside_reasoners() {
     let command = std::env::var("NRESE_DL_REFERENCE").expect("NRESE_DL_REFERENCE");
     let out = PathBuf::from(std::env::var("NRESE_DL_OUT").expect("NRESE_DL_OUT"));
     std::fs::create_dir_all(&out).expect("NRESE_DL_OUT");
-    let first = env("NRESE_FUZZ_SEED").unwrap_or(0);
+    let first = nrese_seed::seed().unwrap_or(0);
     let cases = env("NRESE_FUZZ_CASES").unwrap_or(50);
     let workers = env("NRESE_DL_WORKERS").unwrap_or(1);
     let wait = Duration::from_secs(env("NRESE_DL_WAIT").unwrap_or(60));

@@ -15,8 +15,8 @@ mkdir -p "$(dirname "$REPORT")"
 cd "$ROOT"
 tests=native_differential_tests
 NRESE_ORACLE_DUMP=$(native "$DUMP") scripts/cargo-guarded.sh test --locked -p nrese-sparql \
-  --test it -- --exact $tests::native_results_equal_the_reference_on_random_queries \
-  $tests::pushed_filters_equal_the_reference $tests::computed_values_equal_the_reference
+  --test it -- --exact $tests::seeded_native_results_equal_the_reference_on_random_queries \
+  $tests::seeded_pushed_filters_equal_the_reference $tests::seeded_computed_values_equal_the_reference
 # A name that is gone is left out in silence, so each test's folder of cases is asked for.
 [ "$(ls "$DUMP" | wc -l)" = 3 ] || { echo "not all three tests wrote their cases: $(ls "$DUMP" | tr '\n' ' ')" >&2; exit 1; }
 docker image inspect nrese-bench/jena:6.3.0 >/dev/null 2>&1 ||

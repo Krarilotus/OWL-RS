@@ -1452,7 +1452,7 @@ mod tests {
     /// fresh closure, under each plan of the maintenance policy forced and the cheapest, in
     /// both store modes (every copy, or over representatives). Varied by `NRESE_FUZZ_SEED`.
     #[test]
-    fn every_maintenance_plan_keeps_the_stack_equal_to_recomputation() {
+    fn seeded_every_maintenance_plan_keeps_the_stack_equal_to_recomputation() {
         let (_, failures) = plans_keep_the_stack(false, false, (6, 12));
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
@@ -1462,7 +1462,7 @@ mod tests {
     /// By default one history of 4 commits for each plan and store mode; with
     /// `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, 6 of 12.
     #[test]
-    fn every_maintenance_plan_keeps_the_stack_over_graphs_in_either_order_of_names() {
+    fn pinned_every_maintenance_plan_keeps_the_stack_over_graphs_in_either_order_of_names() {
         let size = match crate::tests::test_cases(1, 6) {
             1 => (1, 4),
             histories => (histories, 12),
@@ -1494,10 +1494,7 @@ mod tests {
         (histories, commits): (u64, usize),
     ) -> (BTreeMap<String, BTreeSet<String>>, Vec<String>) {
         use crate::delta::policy::Plan;
-        let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(0);
+        let fuzz = nrese_seed::seed().unwrap_or(0);
         let plans = [
             None,
             Some(Plan::Dred),
