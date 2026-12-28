@@ -147,7 +147,7 @@ pub(crate) fn rewrite_query(
     stop: Option<&crate::Resources>,
 ) -> (GraphPattern, QlReport) {
     let (search, outside, blanks) = holds(pattern);
-    let open = outside.then(|| opened(pattern));
+    let open = outside.then(|| opened(pattern, stop.and_then(|s| s.cancellation.as_ref())));
     let open = open.unwrap_or_default();
     let mut rewriter = Rewriter {
         tbox,
@@ -228,8 +228,17 @@ fn decode(unseen: &std::cell::RefCell<Vec<Term>>, snapshot: &Snapshot, id: u64) 
 }
 
 impl Rewriter<'_> {
+    /// Whether the request is stopped ([`super::stopped`]).
+    #[cfg_attr(test, track_caller)]
+    fn stopped(&self) -> bool {
+        super::stopped(self.stop.and_then(|s| s.cancellation.as_ref()))
+    }
+
     fn walk(&mut self, pattern: &GraphPattern, needed: &Needed, set: bool) -> GraphPattern {
         use GraphPattern as P;
+        if self.stopped() {
+            return P::default();
+        }
         let boxed = |p: GraphPattern| Box::new(p);
         // What the rewriting doesn't enter here may miss answers (design §7).
         if !self.named.is_empty()
@@ -275,14 +284,18 @@ impl Rewriter<'_> {
                         .enumerate()
                         .filter(|(_, input)| !is_written(input))
                         .map(|(i, input)| {
+                            if self.stopped() {
+                                return None;
+                            }
                             let others = mentions
                                 .iter()
                                 .enumerate()
                                 .filter(|&(j, _)| j != i)
                                 .flat_map(|(_, m)| m.iter().cloned());
-                            self.walk(input, &needed.with(others), set)
+                            Some(self.walk(input, &needed.with(others), set))
                         })
-                        .collect(),
+                        .collect::<Option<_>>()
+                        .unwrap_or_default(),
                 };
                 if one { P::join_all(vec![join]) } else { join }
             }
@@ -323,29 +336,26 @@ impl Rewriter<'_> {
                     .map(|input| self.walk(input, needed, set))
                     .collect(),
             },
-            P::Extend { inner, bindings } => P::Extend {
-                bindings: bindings
-                    .iter()
-                    .map(|(variable, expression)| {
-                        let outer = Outer::of(&[inner], &self.open);
+            P::Extend { inner, bindings } => {
+                let outer = Outer::of(&[inner], &self.open);
+                let bind = |(variable, expression): &(Variable, Expression)| {
+                    (!self.stopped()).then(|| {
                         let expression = self.expression(expression, &outer, Polarity::Both);
                         (variable.clone(), expression)
                     })
-                    .collect(),
-                inner: boxed(self.walk(
-                    inner,
-                    &needed.with(bindings.iter().flat_map(|(_, e)| used(e))),
-                    set,
-                )),
-            },
+                };
+                let rewritten = bindings.iter().map(bind).collect::<Option<_>>();
+                let needed = needed.with(bindings.iter().flat_map(|(_, e)| used(e)));
+                P::Extend {
+                    bindings: rewritten.unwrap_or_default(),
+                    inner: boxed(self.walk(inner, &needed, set)),
+                }
+            }
             P::Minus { left, right } => {
                 // The right side removes what it is compatible with: read as a set, the
                 // variables it shares with the left as answer variables.
-                let on_left = mentioned(left);
-                let shared: HashSet<Variable> = mentioned(right)
-                    .into_iter()
-                    .filter(|v| on_left.contains(v))
-                    .collect();
+                let shared = super::pushdown::among(mentioned(right), &mentioned(left));
+                let shared: HashSet<Variable> = shared.into_iter().collect();
                 let rewritten = self.negated(Polarity::Negative, "MINUS", |this| {
                     this.walk(right, &Needed::Only(shared), true)
                 });
@@ -568,6 +578,9 @@ impl Rewriter<'_> {
     /// A basic graph pattern, rewritten if the QL part of the schema adds to it.
     fn bgp(&mut self, patterns: &[TriplePattern], needed: &Needed, set: bool) -> GraphPattern {
         let (mut cq, mut terms, mut places) = self.query(patterns, needed);
+        if self.stopped() {
+            return GraphPattern::default();
+        }
         // A term the query uses as a predicate and never as a class, which the axioms can
         // make hold of an individual no statement names.
         let predicate = |t: u64| {
@@ -659,7 +672,7 @@ impl Rewriter<'_> {
         };
         let union = |this: &Self, branches: &mut dyn Iterator<Item = &Branch>| {
             let branches: Vec<GraphPattern> = branches
-                .map(|b| this.branch(b, patterns, &names, &cq))
+                .map(|b| this.branch(b, patterns, &names, &cq, !set))
                 .collect();
             (!branches.is_empty()).then(|| GraphPattern::union_all(branches))
         };
@@ -1127,20 +1140,29 @@ impl Rewriter<'_> {
             .filter_map(|(free, end)| stands(end).filter(|_| !free))
             .collect();
         let mut terms: Vec<TermPattern> = Vec::new();
-        let var = |t: &TermPattern, terms: &mut Vec<TermPattern>| -> u32 {
+        let mut known: HashMap<TermPattern, usize> = HashMap::new();
+        let few = patterns.len() <= pushdown::LOOKED_THROUGH;
+        let mut var = |t: &TermPattern, terms: &mut Vec<TermPattern>| -> u32 {
             let kept = stands(t).filter(|v| kept.contains(v));
-            let t = &kept.map_or_else(|| t.clone(), Into::into);
-            match terms.iter().position(|x| x == t) {
-                Some(at) => at as u32,
-                None => {
-                    terms.push(t.clone());
-                    (terms.len() - 1) as u32
+            let t = kept.map_or_else(|| t.clone(), Into::into);
+            let at = match few {
+                true => terms.iter().position(|x| *x == t),
+                false => known.get(&t).copied(),
+            };
+            at.unwrap_or_else(|| {
+                if !few {
+                    known.insert(t.clone(), terms.len());
                 }
-            }
+                terms.push(t);
+                terms.len() - 1
+            }) as u32
         };
         let mut atoms = Vec::new();
         for (n, triple) in patterns.iter().enumerate() {
-            let term = |t: &TermPattern, terms: &mut Vec<TermPattern>| -> Option<QTerm> {
+            if self.stopped() {
+                break;
+            }
+            let mut term = |t: &TermPattern, terms: &mut Vec<TermPattern>| -> Option<QTerm> {
                 match t {
                     TermPattern::Variable(_) | TermPattern::BlankNode(_) => {
                         Some(QTerm::Var(var(t, terms)))
@@ -1220,13 +1242,15 @@ impl Rewriter<'_> {
         )
     }
 
-    /// One branch of the rewriting as algebra.
+    /// One branch of the rewriting as algebra, for what it adds under a `DISTINCT` of its own (`added`) or in
+    /// the pattern's place.
     fn branch(
         &self,
         branch: &Branch,
         patterns: &[TriplePattern],
         names: &Names<'_>,
         cq: &Cq,
+        added: bool,
     ) -> GraphPattern {
         let free = names.free;
         // One name for all that this branch makes one: the one it uses, or that of a search, which
@@ -1405,6 +1429,29 @@ impl Rewriter<'_> {
             }
             let unbound = internal::is_variable(variable);
             individuals.push(search::hold(variable, expression, unbound));
+        }
+        // Alternatives that share no name only ask whether there is one, where a branch's answers are taken once
+        // each. As written, they would be joined to all that a search finds. In the pattern's place the stated
+        // ones are among them, and an `OFFSET` or a template's blank node counts those.
+        if self.searches && added {
+            let scope = |p: &GraphPattern| super::sets::scope_with_blank_nodes(p);
+            let mut held: HashMap<Variable, usize> = HashMap::new();
+            for v in (unions.iter().flat_map(scope))
+                .chain(triples.iter().flat_map(super::triple_variables))
+                .chain(individuals.iter().flat_map(used))
+                .chain(given.iter().flat_map(|(_, term)| used(term)))
+            {
+                *held.entry(v).or_default() += 1;
+            }
+            // Made by this rewriting, so read nowhere else.
+            let own = |v: &Variable| v.as_str().starts_with("ql ") && held[v] == 1;
+            for part in unions.iter_mut().filter(|part| scope(part).iter().all(own)) {
+                *part = GraphPattern::Slice {
+                    inner: Box::new(std::mem::take(part)),
+                    start: 0,
+                    length: Some(1),
+                };
+            }
         }
         let mut pattern = super::one_filter(
             GraphPattern::join_all(

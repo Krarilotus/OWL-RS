@@ -2134,6 +2134,109 @@ fn a_search_joins_what_is_written_of_the_node_it_is_made_one_with() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec (docs/design/ql-rewriting.md §2, docs/ops/http-api.md, Full-text search): each node that a search finds
+/// and that has a `:p` is a row, once: whether a statement gives the `:p`, the node's class, or both. Asked
+/// again too, and whether the store keeps answers or not.
+#[test]
+fn a_node_found_by_a_search_is_one_row_however_it_has_its_property() {
+    let data = ":stated :label \"rare one\" ; :p :n . :derived a :C ; :label \"rare two\" .
+        :both a :C ; :label \"rare three\" ; :p :n . :neither :label \"rare four\" .";
+    let trig = format!("{}{data}", restrictions(AXIOMS));
+    let world = World::new(&trig, AXIOMS);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("data.trig");
+    std::fs::write(&file, format!("{TRIG_PREFIXES}{trig}")).unwrap();
+    let config = StoreConfig {
+        ql_rewriting: nrese_store::QlRewritingMode::On,
+        query_cache_bytes: 0,
+        ..StoreConfig::in_memory()
+    };
+    let keeps_none = loaded(&file, config, Ruleset::Owl2Ql);
+    let mut wrong = Vec::new();
+    for pattern in [
+        "?x text:query (:label \"rare\") ; :p _:m",
+        "(?x ?r ?l) text:query (:label \"rare\") . ?x :p _:m",
+        "?x text:query \"rare\" ; :p _:m",
+        "?x luc:idx \"rare\" ; :p _:m",
+        "?x luc:idx \"rare\" ; luc:score ?r ; :p _:m",
+        "?x :label ?l . ?l bds:search \"rare\" . ?x :p _:m",
+    ] {
+        let text = format!("SELECT ?x WHERE {{ {pattern} }}");
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            got.extend(world.routes(&text, true));
+            let request = SparqlQueryRequest::all(format!("{PREFIXES}{text}"));
+            let answer = (keeps_none.execute_query(&request))
+                .map(|r| solutions(&r.payload))
+                .map(|(v, rows)| Answer::new(&v, rows))
+                .map_err(|e| e.to_string());
+            got.push(("no answers kept", answer));
+        }
+        for (route, got) in got {
+            let got = got.map(|got| got.short());
+            if got.as_deref() != Ok("[x] 3 rows: (:both) (:derived) (:stated)") {
+                wrong.push(format!("{route}: {got:?}: {pattern}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (docs/design/ql-rewriting.md §2, §3): beside a search, a statement about nodes nobody names only asks whether
+/// there is one: each node found is a row for each stated `:p`, or once where only an axiom gives one, and none where
+/// nothing does. What gives it isn't joined to the nodes found.
+#[test]
+fn a_statement_about_no_named_node_beside_a_search_is_asked_for_once() {
+    let hits = ":x :label \"rare one\" . :y :label \"rare two\" .";
+    let mut members: String = (0..9).map(|i| format!(":m{i} a :C . ")).collect();
+    members.push_str(":m5 :q :z .");
+    // The rows with one such statement, and with two; and where the two share their node, or a hit has the statement.
+    for (data, one, two) in [
+        (hits.to_owned(), 0, 0),
+        (format!("{hits} {members}"), 2, 2),
+        (
+            format!("{hits} {members} :m0 :p :n . :m1 :p :n , :o ."),
+            6,
+            18,
+        ),
+    ] {
+        let world = World::new(&format!("{}{data}", restrictions(AXIOMS)), AXIOMS);
+        // Of one member alone, which only the axiom gives a `:p`.
+        let of_one = if one > 0 { 2 } else { 0 };
+        for (pattern, right) in [
+            ("(?x ?r ?l) text:query (:label \"rare\") ; :p _:m", one),
+            ("?x luc:idx \"rare\" . _:n :p _:m", one),
+            ("?x luc:idx \"rare\" . _:n :p _:m . _:o :p _:k", two),
+            ("?x luc:idx \"rare\" . _:n :p _:m ; :q _:k", of_one),
+            ("?x luc:idx \"rare\" . _:n :p _:m ; :q+ _:k", of_one),
+            ("?x luc:idx \"rare\" . ?n :p _:m . FILTER(?n = :m2)", of_one),
+            ("?x luc:idx \"rare\" ; :p _:m", 0),
+        ] {
+            let text = format!("SELECT ?x {{ {pattern} }}");
+            for (route, got) in world.routes(&text, true) {
+                assert_eq!(got.unwrap().rows.len(), right, "{route}: {text}: {data}");
+            }
+            let count = format!("SELECT (COUNT(*) AS ?n) {{ {pattern} }}");
+            let counted = format!("[n] 1 rows: ({right})");
+            for (route, got) in world.routes(&count, true) {
+                assert_eq!(got.unwrap().short(), counted, "{route}: {count}: {data}");
+            }
+            let options = QueryOptions {
+                ql: ql(true),
+                ..QueryOptions::default()
+            };
+            let (query, snapshot) = (parse(&text).unwrap(), world.data.snapshot());
+            let plan = nrese_sparql::explain_query(&snapshot, &query, &options).unwrap();
+            let most = plan.steps.iter().map(|s| s.rows as usize).max();
+            assert!(
+                !pattern.contains("text:query") || most <= Some(right.max(3)),
+                "{text}: {:?}",
+                plan.steps
+            );
+        }
+    }
+}
+
 /// Spec (docs/design/ql-rewriting.md §2): a label on both sides of a `BIND` is one existential, also
 /// where the `BIND` draws a value, which neither side reads.
 #[test]

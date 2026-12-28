@@ -114,6 +114,7 @@ nrese-store:it:ql_pattern_tests::draws::random_groups_answer_as_their_status_say
 nrese-store:it:session_schedule_tests::replayed_schedules_match_atomic_commits_and_private_pending_writes
 nrese-store:lib:dl::query::cancellation_tests::a_kept_record_marks_a_pending_read_as_its_own_ontology_does
 nrese-store:lib:dl::query::cancellation_tests::the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores
+nrese-store:lib:dl::query::equality_names_tests::asking_of_the_equalities_tells_what_asking_of_every_name_tells
 # The prepared-writes replay: 200 of 200 fresh seeds (700001-700200) pass; of their 2,400 steps 2,380
 # are compared and 20 unresolved (an existing clash given a new member, on which the semantics page is
 # silent: not compared; the writers refuse all 20).

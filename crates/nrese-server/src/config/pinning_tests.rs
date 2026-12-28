@@ -59,7 +59,10 @@ fn every_default_is_pinned() {
             documents_per_probe: 10,
         },
         total_query_memory_bytes: (8 * GIB) as usize,
-        pattern_text_bytes: 256 << 10,
+        pattern_limits: nrese_sparql::value::PatternLimits {
+            text: 256 << 10,
+            work: 134_217_728,
+        },
         process_memory_bytes: ProcessMemory::Bytes(12 * GIB),
         huge_pages: nrese_store::memory::HugePages::On,
         reasoning_release: false,
