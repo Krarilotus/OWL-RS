@@ -128,6 +128,7 @@ pub fn normalise_within<A: AssertionEvidence + Default>(
     let mut n = Normaliser::<A>::new(ontology, &universal, poll, mentions, copies);
     n.expand_up_to = options.expand_at_most_up_to.min(Options::MAX_EXPANSION);
     n.exact_provenance = options.exact_provenance;
+    n.hub = rewritten.as_ref().map(|r| r.hub);
     n.max_clause_variables = options.max_clause_variables;
     if options.lazy_definitions {
         match crate::definitions::unfolded(ontology, n.poll) {
@@ -349,6 +350,8 @@ struct Normaliser<'a, 's, A> {
     base_nfas: std::cell::RefCell<HashMap<Term, Option<std::rc::Rc<Nfa>>>>,
     /// Transitions name exactly the inclusions they need (`Options::exact_provenance`).
     exact_provenance: bool,
+    /// The hub's role, where the universal property is encoded (`universal.rs`).
+    hub: Option<Term>,
     /// The single-role inclusions as edges between role expressions, both ways (`R ⊑ S`
     /// gives `R → S` and `R⁻ → S⁻`), with the axiom of each.
     up: HashMap<ObjProp, Vec<(ObjProp, usize)>>,
@@ -416,6 +419,7 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
             nfas: HashMap::new(),
             base_nfas: Default::default(),
             exact_provenance: true,
+            hub: None,
             up: HashMap::new(),
             down: HashMap::new(),
             equivalent: std::cell::RefCell::new(HashMap::new()),
@@ -1763,7 +1767,7 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
         head: Vec<HeadAtom>,
         source: usize,
         with: Vec<usize>,
-    ) {
+    ) -> usize {
         let mut needed = with.clone();
         needed.push(source);
         needed.sort_unstable();
@@ -1790,6 +1794,7 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
         {
             self.defined.push((at, name, with));
         }
+        at
     }
 
     /// Each clause of a shared name's definition, given by every axiom that takes the name
@@ -2205,8 +2210,15 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
         // context core's proof test, 3 October 2026). They are the automaton's: what takes
         // its start state gives them too.
         let outer = std::mem::replace(&mut self.taker, Taker::Name(start));
+        // Whether the steps beside the role's own only apply the ontology's role inclusions
+        // (`Flags::by_inclusions`). A minimal automaton needn't have the role's own step. The
+        // universal property in an inclusion is two steps through the hub, and no axiom gives
+        // the edge they stand for.
+        let hub = |label: &Option<ObjProp>| label.is_some_and(|l| Some(l.named()) == self.hub);
+        let by_inclusions =
+            self.exact_provenance && !nfa.edges.iter().any(|(_, label, ..)| hub(label));
         for (a, label, b, axioms) in &nfa.edges {
-            match label {
+            let at = match label {
                 Some(edge) => self.add_needing(
                     vec![
                         BodyAtom::Concept(state(*a), Var::X),
@@ -2222,6 +2234,12 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
                     source,
                     axioms.clone(),
                 ),
+            };
+            if by_inclusions
+                && (label.is_none() || (*a, *b) != (nfa.start, nfa.end))
+                && let Some(clause) = self.out.clauses.get_mut(at)
+            {
+                clause.flags.by_inclusions = true;
             }
         }
         self.taker = outer;
