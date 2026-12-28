@@ -203,6 +203,19 @@ fn budgets_and_limits_report_incompleteness() {
     let starved = g.justifications(usize::MAX, 4);
     assert!(!starved.complete);
     assert!(starved.found.len() < 12);
+    // A goal that is derived has a justification, and one is listed on any budget; a goal that
+    // isn't derived has none.
+    let one = g.justifications(usize::MAX, 0);
+    assert_eq!((one.found.len(), one.complete), (1, false));
+    assert_eq!(
+        one.found[0].len(),
+        1,
+        "any one of the axioms gives the goal"
+    );
+    let mut underived = ProofGraph::new(0u32);
+    underived.add("from what nothing derives", &[1], &[0u32], 0);
+    let none = underived.justifications(usize::MAX, 0);
+    assert_eq!((none.found.len(), none.complete), (0, false));
     // A graph its engine didn't finish collecting is never complete.
     g.complete = false;
     assert!(!g.justifications(usize::MAX, usize::MAX).complete);
