@@ -2793,6 +2793,97 @@ fn two_names_from_outside_are_compared_from_the_nodes_found() {
     }
 }
 
+/// Spec (docs/ops/http-api.md, Full-text search: what a search binds; OWL 2 QL): two names that share an anonymous
+/// `:p` are one node, so one that the search gives no value has the other's, also where a `LATERAL` or an `EXISTS`
+/// puts that in: an IRI, or a blank node.
+#[test]
+fn a_name_a_search_leaves_empty_has_the_value_put_in_for_its_node() {
+    let every = "owl:Thing rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ;
+        owl:someValuesFrom owl:Thing ] . :a :label \"alpha\" . :b :label \"beta\" .";
+    let blank = "_:n a :C ; :label \"gamma\" .";
+    let option = "_:l bds:search \"alpha\" ; bds:maxRank ?y . ?y :p _:m";
+    let mut wrong = Vec::new();
+    for (data, text) in [
+        (
+            every,
+            "SELECT DISTINCT ?x ?y { VALUES ?x { :a } LATERAL {
+            ?l bds:search \"beta\", ?y . ?y :p _:m . ?x text:query \"alpha\" ; :p _:m } }"
+                .to_owned(),
+        ),
+        (
+            every,
+            format!(
+                "SELECT DISTINCT ?z ?y {{ VALUES ?z {{ :a }} LATERAL {{
+                {option} . ?z :p _:m ; luc:idx \"alpha\" }} }}"
+            ),
+        ),
+        (
+            every,
+            format!(
+                "SELECT ?z {{ VALUES ?z {{ :a }} FILTER EXISTS {{ SELECT ?z {{
+                {option} . ?z :p _:m ; luc:idx \"alpha\" }} LIMIT 1 }} }}"
+            ),
+        ),
+        (
+            blank,
+            "SELECT * { ?w :label \"gamma\" LATERAL { ?w :p _:m ; luc:idx \"gamma\" .
+            _:l bds:search \"gamma\" ; bds:maxRank ?y . ?y :p _:m } }"
+                .to_owned(),
+        ),
+    ] {
+        let rows = told(data, &text).0;
+        if rows != 1 {
+            wrong.push(format!("{rows} rows: {text}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: a predicate from outside might make a search of its triple.
+/// Where it makes none, two names for one node still join there: 3,000 statements whose nodes all have a `:p` take more
+/// than the query has if each is paired with each.
+#[test]
+fn names_of_one_node_join_where_a_predicate_from_outside_makes_no_search() {
+    let e = |name: &str| format!("<http://e/{name}>");
+    let owl = "http://www.w3.org/2002/07/owl#";
+    let mut nquads = format!(
+        "{c} <http://www.w3.org/2000/01/rdf-schema#subClassOf> _:r .\n\
+         _:r {TYPE} <{owl}Restriction> .\n_:r <{owl}onProperty> {p} .\n\
+         _:r <{owl}someValuesFrom> <{owl}Thing> .\n{a} {TYPE} {c} .\n{u} {knows} {a} .\n{a} {knows} {u} .\n",
+        c = e("C"),
+        p = e("p"),
+        a = e("a"),
+        u = e("u"),
+        knows = e("knows"),
+    );
+    for i in 0..3_000 {
+        let (u, w, c) = (e(&format!("u{i}")), e(&format!("w{i}")), e("C"));
+        nquads.push_str(&format!(
+            "{u} {} {w} .\n{u} {TYPE} {c} .\n{w} {TYPE} {c} .\n",
+            e("knows")
+        ));
+    }
+    let engine = engine(&nquads);
+    for (pattern, rows) in [
+        ("?l ?op ?y . ?k ?op ?z . ?y :p _:m . ?z :p _:m", 3_001),
+        ("?y ?op ?l . ?z ?op ?k . ?y :p _:m . ?z :p _:m", 3_001),
+        ("?l ?op ?y . ?y :p _:m . :a :p _:m", 1),
+    ] {
+        let text = format!("SELECT * {{ VALUES ?op {{ :knows }} LATERAL {{ {pattern} }} }}");
+        let options = QueryOptions {
+            ql: ql(true),
+            resources: nrese_sparql::Resources {
+                memory: nrese_exec::Envelope::new(Some(8 << 20), None),
+                ..Default::default()
+            },
+            ..QueryOptions::default()
+        };
+        let answer = evaluate(&engine.snapshot(), &parse(&text).unwrap(), &options)
+            .unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(answer.rows.len(), rows, "{text}");
+    }
+}
+
 const RECORDS: &str = include_str!("ql_pattern/records.txt");
 
 /// Spec: the settings differential's QL records answer their oracle's rows, each on its

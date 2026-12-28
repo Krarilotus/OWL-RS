@@ -101,7 +101,7 @@ pub(super) fn kept_is_published() -> bool {
 }
 
 /// The statements that state `sameAs`, where the dictionary has it.
-fn same_as(snapshot: &Snapshot) -> Option<QuadPattern> {
+pub(super) fn same_as(snapshot: &Snapshot) -> Option<QuadPattern> {
     let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(SAME_AS).into())?;
     Some(QuadPattern {
         subject: None,

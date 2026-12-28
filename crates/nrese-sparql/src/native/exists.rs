@@ -877,8 +877,9 @@ impl Context<'_> {
         }
         let settled = (!every.is_empty()).then(|| {
             let mut settled = pattern.clone();
-            let same = nrese_rdf::NamedNodeRef::new_unchecked(super::equality::SAME_AS);
-            let equal = self.snapshot.lookup(same.into()).is_some();
+            // One look into the index: without a `sameAs` statement a node has one name.
+            let stated = |same| self.snapshot.estimate_in(self.model, &same) > 0;
+            let equal = super::equality::same_as(&self.snapshot).is_some_and(stated);
             super::search::settle(NodeMut::Pattern(&mut settled), &every, equal);
             settled
         });

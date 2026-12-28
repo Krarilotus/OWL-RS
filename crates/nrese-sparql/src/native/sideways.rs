@@ -359,10 +359,9 @@ impl Context<'_> {
         };
         let (rows, waiting): (_, Vec<usize>) = match together {
             Some(parts) => {
-                let rows = match parts.0.is_empty() {
-                    true => self.bgp_from(self.unit()?, &parts.1, &mut Vec::new())?,
-                    false => self.searched(parts, None, filters)?,
-                };
+                let none = parts.0.is_empty();
+                let seed = none.then(|| self.unit()).transpose()?;
+                let rows = self.searched(parts, seed, filters)?;
                 (rows, (run.len()..inputs.len()).collect())
             }
             None => {

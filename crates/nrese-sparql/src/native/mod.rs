@@ -3687,6 +3687,11 @@ impl<'a> Context<'a> {
         if let Some(parts) = search::split(triples) {
             return self.searched(parts, None, filters);
         }
+        // What might have been a search: its names are held together too.
+        if filters.iter().any(|(conjunct, _)| search::holds(conjunct)) {
+            let parts = (Vec::new(), triples.to_vec(), Vec::new());
+            return self.searched(parts, Some(self.unit()?), filters);
+        }
         // Fast path for a single-triple BGP with no hints, filters, limit, trace, or cache:
         // scans directly without allocating join-planning vectors (`scans`, `ranged`, `counts`,
         // `planned`, `links`, `plan`, `given`).

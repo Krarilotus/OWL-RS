@@ -46,19 +46,19 @@ fn both(conjunct: &Expression) -> Option<(&Expression, &Expression)> {
     }
 }
 
-/// The name and the term that `conjunct` holds together, if it is one of [`hold`]'s.
+/// The name and the term that `conjunct` holds together, if it is one of [`hold`]'s: a value put in for one of the two
+/// since is the term, on whichever side it stands.
 fn held(conjunct: &Expression) -> Option<(&Variable, TermPattern)> {
-    // A value put in for the name since is no name: the condition is asked as it stands.
-    let (x, term) = both(conjunct)?;
-    let term = match term {
-        Expression::Variable(v) => v.clone().into(),
-        Expression::NamedNode(n) if !internal::is_constant(n.as_str()) => n.clone().into(),
+    let (x, term) = match both(conjunct)? {
+        (Expression::Variable(x), term) | (term, Expression::Variable(x)) => (x, term),
         _ => return None,
     };
-    match x {
-        Expression::Variable(x) => Some((x, term)),
-        _ => None,
-    }
+    let term = match term {
+        Expression::Variable(v) => v.clone().into(),
+        Expression::NamedNode(n) => n.clone().into(),
+        _ => return None,
+    };
+    Some((x, term))
 }
 
 /// The name that `conjunct` holds to an IRI, if it is one of [`hold`]'s.
