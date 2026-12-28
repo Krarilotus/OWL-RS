@@ -299,6 +299,8 @@ def judge(counts: dict, name: str, plan: dict, asked: dict, last: bool = False) 
     """Whether the row was compared, and what the table says of it. Its `ratio` stands wherever both sides were counted. Against the LAST
     of two releases a gain that has to stay is a row like any other: it was made over the first one."""
     row, found = plan["rows"][name], asked.get(name, {})
+    if unasked := [f"{side} wasn't asked" for side in SIDES if "landing" not in row and side not in found]:
+        return False, {"says": "no count", "why": unasked}
     refused = {side: once["error"] for side, once in found.items() if "error" in once}
     answered = {side: once for side, once in found.items() if "error" not in once}
     wrong = [f"{side} {other}" for side, once in answered.items() if (other := unexpected(row, once["answer"]) or (
