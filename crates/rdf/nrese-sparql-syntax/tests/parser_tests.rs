@@ -751,6 +751,55 @@ fn a_blank_node_spans_a_filter_before_a_path() {
     assert_eq!(again, printed);
 }
 
+/// Spec: SPARQL 1.1 §18.2.2.5: adjacent triples are one basic graph pattern, and a path ends it. The
+/// standard doesn't say where the triples of a `[ … ]` stand among the others (§4.1.4). Here what the
+/// brackets hold up to their last path stands before their statement's own triples, in the order it
+/// is written; the rest directly before its triple, the subject's before the object's.
+#[test]
+fn a_path_in_brackets_parts_no_property_list() {
+    /// Its basic graph patterns, each by its predicates, and its paths.
+    fn parts(pattern: &GraphPattern) -> String {
+        match pattern {
+            GraphPattern::Project { inner, .. } => parts(inner),
+            GraphPattern::Join { inputs } => {
+                inputs.iter().map(parts).collect::<Vec<_>>().join(", ")
+            }
+            GraphPattern::Bgp { patterns } => {
+                let names = patterns.iter().map(|t| t.predicate.to_string());
+                names.collect::<Vec<_>>().join(" ")
+            }
+            GraphPattern::Path { path, .. } => path.to_string(),
+            other => panic!("{other:?}"),
+        }
+    }
+    let wrong: Vec<String> = [
+        ("?s :a 1 ; :b [ :p+ :x ] ; :c 2", "(:p)+, :a :b :c"),
+        (
+            "?s :a [ :p+ [ :q+ :x ] ] ; :b [ :r+ :y ] , [ :t+ :z ]",
+            "(:q)+, (:p)+, (:r)+, (:t)+, :a :b :b",
+        ),
+        ("?s :a [ :p+ :x ; :d 1 ] ; :c 2", "(:p)+, :d :a :c"),
+        (
+            "[ :p+ :x ; :d 1 ] :a/:b ?y ; :c [ :q+ :z ]",
+            "(:p)+, (:q)+, :d :a :b :c",
+        ),
+        ("[ :p+ :x ; :d 1 ] ^(:a/:b) ?y", "(:p)+, :a :d :b"),
+        ("?s :a 1 ; :p+ :x ; :b [ :q+ :y ]", "(:q)+, :a, (:p)+, :b"),
+        ("?s :a 1 . ?s :c 2 ; :b [ :p+ :x ]", ":a, (:p)+, :c :b"),
+        ("[ :d 1 ] ^:a [ :e 2 ]", ":d :e :a"),
+    ]
+    .into_iter()
+    .filter_map(|(text, want)| {
+        let query = parse(&format!("PREFIX : <urn:> SELECT * {{ {text} }}"));
+        let got = parts(query.pattern())
+            .replace("<urn:", ":")
+            .replace('>', "");
+        (got != want).then(|| format!("{text}: {got}"))
+    })
+    .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A path variable (SHACL's `$PATH`) reads as its path in the predicate position, as the
 /// path written there would (a sequence through fresh blank nodes), and nowhere else: a
 /// literal, a comment and a longer name keep their text.
