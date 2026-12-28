@@ -428,3 +428,32 @@ fn unequal_values_past_the_patterns_of_one_set_are_searched() {
         assert_eq!(verdict, *want, "{of:?}");
     }
 }
+
+/// The answer doesn't depend on the thread it runs on.
+#[test]
+fn a_large_component_is_checked() {
+    let mut f = Fixture::new();
+    let mut theory = DatatypeTheory::default();
+    let mut path: Vec<DataVar> = Vec::new();
+    for i in 0..2_000 {
+        let value = f.literal(&format!("n{i}"), "string");
+        let one = f.r(DataRange::OneOf(vec![value]));
+        path.push(theory.var());
+        theory.add_range(path[i], one, true, DepSetId::EMPTY);
+    }
+    for ends in path.windows(2) {
+        theory.add_not_equal(ends[0], ends[1], DepSetId::EMPTY);
+    }
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+    ranges.finish();
+    let verdict = std::thread::scope(|scope| {
+        let small = std::thread::Builder::new().stack_size(128 << 10);
+        let check = || theory.check_until(&path, &ranges, &mut DepSets::default(), &|| false);
+        small.spawn_scoped(scope, check).expect("starts").join()
+    });
+    let sat = Verdict::Sat {
+        approximate: None,
+        limited: None,
+    };
+    assert_eq!(verdict.expect("ends"), sat);
+}
