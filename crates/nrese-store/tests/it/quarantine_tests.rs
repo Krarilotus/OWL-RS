@@ -971,7 +971,7 @@ fn the_count_of_what_was_lost_is_the_same_however_much_text_is_kept() {
     // The file's name, its text, the records, and the count with whether there may be more.
     type Case<'t> = (&'t str, &'t [u8], u64, (u64, bool));
     let rdf = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><r:Description r:about="bad iri"/></r:RDF>"#;
-    let cases: [Case<'_>; 12] = [
+    let cases: [Case<'_>; 13] = [
         ("a.nt", b"<urn:s> <urn:p> <bad iri> .", 1, (1, false)),
         ("a.nt", b"<urn:s> <urn:p> \"\xFF\" .", 1, (1, false)),
         (
@@ -1000,6 +1000,14 @@ fn the_count_of_what_was_lost_is_the_same_however_much_text_is_kept() {
         ("a.nq", long.as_bytes(), 1, (1, true)),
         ("a.ttl", ttl.as_bytes(), 1, (3, false)),
         ("a.jsonld", b"[{\"@id\": 42, \"urn:p\": 1}]", 1, (1, true)),
+        // An element counts as one, however many statements it would have given
+        // (docs/design/quarantine.md).
+        (
+            "a.jsonld",
+            b"[{\"@id\": 42, \"urn:p\": [1, 2, 3]}]",
+            1,
+            (1, true),
+        ),
     ];
     for (name, text, records, lost) in cases {
         let file = dir.path().join(name);

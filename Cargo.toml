@@ -11,6 +11,7 @@ members = [
     "crates/nrese-store",
     "crates/nrese-vector",
     "crates/nrese-reasoner",
+    "crates/nrese-seed",
     "crates/nrese-server",
     "crates/rdf/nrese-json",
     "crates/rdf/nrese-rdf",

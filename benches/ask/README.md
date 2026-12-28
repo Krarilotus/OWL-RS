@@ -49,7 +49,7 @@ Its tests run first, as the keeper has them run, and the program is `ask/target/
 `bash benches/ask/count.sh "$ask" questions.jsonl` runs the file under callgrind. `count` is the instructions of one round, from the
 query's text to its last row (at the store's level, to its last byte as TSV), after as many rounds that aren't counted. One thread; split a long file.
 Of `ask` itself it holds a call for each row and, at the store's level, emptying the result cache and a scan of the TSV for its line ends.
-It takes one exact valgrind, as `benches/count` does, and refuses on a host whose Ubuntu doesn't offer it (24.04 does).
+It brings its valgrind, one exact version, as `benches/count` does.
 
 **Compare counts of `ask` with counts of `ask` only.** They lie a little off those of a program with one query in it, over v1.5.1 up
 to 0.7 % above on small queries at the engine's level and 0.1 to 1.0 % below at the store's. Both do the same work, by function:

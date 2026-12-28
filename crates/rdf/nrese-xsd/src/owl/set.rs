@@ -863,7 +863,11 @@ impl ValueSet {
         for (c, line) in self.real.iter().enumerate() {
             for s in line.segments() {
                 if let Some(p) = s.point() {
-                    out.push(Value::Real(*p));
+                    // A class's line may hold a point of another class (the decimals from 0
+                    // to 0 hold 0 on the decimals' line too): the set holds it on its own.
+                    if class_of(p) == c {
+                        out.push(Value::Real(*p));
+                    }
                     continue;
                 }
                 if c != 0 {
@@ -991,9 +995,12 @@ impl ValueSet {
             for s in line.segments() {
                 let (lo, hi) = integer_range(&s);
                 let mut ordinals: Vec<i128> = Vec::new();
+                // Inside the segment only: past an infinity lie NaN's bit patterns, one value.
+                let inside =
+                    |o: &i128| lo.is_none_or(|lo| lo <= *o) && hi.is_none_or(|hi| *o <= hi);
                 for j in 0..steps {
-                    ordinals.extend(lo.map(|lo| lo + j));
-                    ordinals.extend(hi.map(|hi| hi - j));
+                    ordinals.extend(lo.map(|lo| lo + j).filter(inside));
+                    ordinals.extend(hi.map(|hi| hi - j).filter(inside));
                     if lo.is_none() && hi.is_none() {
                         ordinals.push(j);
                     }
@@ -1157,7 +1164,10 @@ pub fn facet(datatype: Datatype, facet: Facet, value: &Value) -> Option<ValueSet
         (Datatype::PlainLiteral | Datatype::LangString, Value::String(range))
             if facet == Facet::LangRange =>
         {
-            s.tagged = Patched::of(Texts::matching(Family::Strings, regular::lang_range(range)));
+            s.tagged = Patched::of(Texts::matching(
+                Family::Strings,
+                regular::lang_range(range).ok()?,
+            ));
         }
         _ => return None,
     }
@@ -1630,6 +1640,67 @@ mod tests {
             let mut expected: Vec<Value> = members.into_iter().cloned().collect();
             expected.sort();
             assert_eq!(listed, expected);
+        }
+    }
+
+    /// `[v, v]` over the numbers of `d`.
+    fn only(d: Datatype, v: &Value) -> ValueSet {
+        let ends = [Facet::MinInclusive, Facet::MaxInclusive];
+        restricted(d, &ends.map(|end| (end, v.clone())))
+    }
+
+    /// Spec (OWL 2 Structural Specification §4.1: an integer is a decimal too): the decimals from
+    /// 0 to 0 without the integers hold no value, so none is listed or sampled.
+    #[test]
+    fn a_decimal_range_holding_only_zero_without_the_integers_lists_no_value() {
+        let zero = lit("0.0", Datatype::Decimal);
+        let set = only(Datatype::Decimal, &zero)
+            .intersection(&ValueSet::of(Datatype::Integer).complement());
+        assert_eq!(set.count(), Count::exact(0));
+        assert_eq!(set.values(10), Some(Vec::new()));
+        assert!(set.sample(3).is_empty());
+    }
+
+    /// A number in a range of a wider datatype (0, an integer, and 0.5, a decimal, among the
+    /// decimals, rationals and reals) is listed once, and only where the set holds it.
+    #[test]
+    fn a_number_in_a_range_of_a_wider_datatype_is_listed_once_where_the_set_holds_it() {
+        let zero = lit("0.0", Datatype::Decimal);
+        let half = lit("0.5", Datatype::Decimal);
+        for d in [Datatype::Decimal, Datatype::Rational, Datatype::Real] {
+            assert_eq!(only(d, &zero).values(1), Some(vec![zero.clone()]), "{d:?}");
+            assert_eq!(only(d, &half).values(1), Some(vec![half.clone()]), "{d:?}");
+        }
+        let not_decimal = ValueSet::of(Datatype::Decimal).complement();
+        let set = only(Datatype::Rational, &half).intersection(&not_decimal);
+        assert_eq!(set.values(10), Some(Vec::new()));
+    }
+
+    /// NaN is one value, whatever its bits (OWL 2 Structural Specification §4.2), so a sample holds
+    /// it once at most. Of an infinity, NaN and the two booleans, three values are the infinity and
+    /// two others.
+    #[test]
+    fn a_sample_holds_nan_once() {
+        let nan = |v: &Value| match v {
+            Value::Float(b) => f32::from_bits(*b).is_nan(),
+            Value::Double(b) => f64::from_bits(*b).is_nan(),
+            _ => false,
+        };
+        for d in [Datatype::Float, Datatype::Double] {
+            for infinity in ["INF", "-INF"] {
+                let set = [lit(infinity, d), lit("NaN", d)]
+                    .iter()
+                    .fold(ValueSet::of(Datatype::Boolean), |s, v| {
+                        s.union(&ValueSet::single(v))
+                    });
+                let sample = set.sample(3);
+                assert!(
+                    sample.iter().filter(|v| nan(v)).count() <= 1,
+                    "{d:?} {infinity}: {sample:?}"
+                );
+                assert_eq!(sample.len(), 3, "{d:?} {infinity}: {sample:?}");
+                assert!(sample.iter().all(|v| set.contains(v)), "{sample:?}");
+            }
         }
     }
 }

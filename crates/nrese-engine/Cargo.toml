@@ -44,6 +44,7 @@ tracing.workspace = true
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+nrese-seed = { path = "../nrese-seed" }
 tempfile = { workspace = true }
 # The canonical views' memory guard measures against budgets (tests/canonical_view_memory.rs),
 # and the unit tests' counting allocator (src/lib.rs) checks that what the statistics keep is
@@ -52,6 +53,8 @@ nrese-exec = { path = "../nrese-exec", features = ["measure", "witness"] }
 # The N-Triples parser that read triple terms keyed by their text before: the oracle that
 # their reader (src/term/text_triple.rs) matches.
 nrese-rdf-io = { path = "../rdf/nrese-rdf-io" }
+# The datatype map whose integer bounds the packed table cuts to 64 bits (src/term/inline.rs).
+nrese-xsd = { path = "../rdf/nrese-xsd" }
 
 [lints]
 workspace = true
