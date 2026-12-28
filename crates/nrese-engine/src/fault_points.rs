@@ -319,6 +319,39 @@ pub(crate) fn counted_dir_sync_fails(dir: &Path) -> bool {
     false
 }
 
+thread_local! {
+    /// The file at whose next durable step a test's step runs.
+    static AT_FILE_STEP: RefCell<Option<(PathBuf, FileStep)>> = const { RefCell::new(None) };
+}
+
+/// A test's step at a durable step on a file: its error fails that step.
+type FileStep = Box<dyn FnOnce() -> std::io::Result<()>>;
+
+/// Runs `step` once on this thread at the next durable step through [`crate::place`] on the
+/// file `file`: just after a copy wrote it, before it is synced, or just after a copy placed it
+/// under that name (compared by name in its directory's canonical path; it need not exist yet).
+/// An error of `step` is that step's.
+pub fn at_file_step(file: &Path, step: impl FnOnce() -> std::io::Result<()> + 'static) {
+    AT_FILE_STEP.set(Some((file.to_path_buf(), Box::new(step))));
+}
+
+/// The step [`at_file_step`] set for a durable step on `file`, run.
+#[cfg(feature = "fault-points")]
+pub(crate) fn file_step(file: &Path) -> std::io::Result<()> {
+    let canonical = |path: &Path| {
+        let dir = path.parent()?.canonicalize().ok()?;
+        Some(dir.join(path.file_name()?))
+    };
+    let step = AT_FILE_STEP.with_borrow_mut(|armed| {
+        let (armed_file, _) = armed.as_ref()?;
+        (canonical(armed_file)? == canonical(file)?).then(|| armed.take())?
+    });
+    match step {
+        Some((_, step)) => step(),
+        None => Ok(()),
+    }
+}
+
 /// Makes a recovery's point-in-time cut (`DurabilityConfig::recover_until`) on this thread
 /// stop with an error once `passes` of its steps have passed: step 0 is before anything is
 /// cut, each later one before the removal of a segment after the cut. `None` ends it.

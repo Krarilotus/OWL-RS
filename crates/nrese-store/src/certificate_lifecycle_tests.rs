@@ -1211,6 +1211,7 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
     let cancel = CancellationToken::new();
     let addition = format!("{PREFIXES}INSERT DATA {{ :tom a :Dog }}");
     let private = store.with_pending(
+        store.engine().snapshot(),
         &StatementsRequest::new(vec![StatementOp::Update(SparqlUpdateRequest::new(
             addition.clone(),
         ))]),
@@ -1239,6 +1240,7 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
         ..nrese_sparql::GraphAccess::default()
     })));
     let private = store.with_pending(
+        store.engine().snapshot(),
         &StatementsRequest::new(vec![StatementOp::Update(SparqlUpdateRequest::new(
             addition.clone(),
         ))]),
@@ -1664,6 +1666,48 @@ fn a_store_leaving_quarantine_is_not_complete_until_revalidated_then_as_clean_da
     );
 }
 
+/// Spec (docs/spec/reasoning-semantics.md, "Consistency"): with a clash only OWL 2 DL finds, the
+/// number of violations is the rules' own, and none is told until they have checked the version.
+/// The data hold such a clash and one of the rules; a commit removes the second. Until the
+/// check after it, the store is told `inconsistent` with no number, not with the one of the
+/// version before; checked, it is told 0.
+#[test]
+fn a_clash_of_owl2_dl_alone_tells_no_number_until_the_rules_have_checked() {
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    load(
+        &store,
+        ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :B ] , \
+           [ a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom :C ] . \
+         :B owl:disjointWith :C . :x a :A . :bad a owl:Nothing .",
+    );
+    let rules = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl).materialised_program();
+    store
+        .rematerialise(rules.expect("a closure"))
+        .expect("rebuilt");
+    let told = |store: &StoreService| {
+        let report = store.publication_report();
+        let word = report.claim.consistency().as_str();
+        assert_eq!(store.is_quarantined(), report.quarantined);
+        (word, report.quarantined, report.violations)
+    };
+    status(&store, READ);
+    let before = told(&store);
+    assert!(before.2.is_some_and(|n| n > 0), "setup: {before:?}");
+    let (reader, seen) = (Arc::clone(&store), Arc::new(Mutex::new(None)));
+    let kept = Arc::clone(&seen);
+    hooks::BEFORE_REVALIDATION.set(Some(Box::new(move || {
+        *kept.lock().unwrap() = Some(told(&reader));
+    })));
+    let removed = dl.execute_update_str(&format!("{PREFIXES}DELETE DATA {{ :bad a owl:Nothing }}"));
+    hooks::BEFORE_REVALIDATION.set(None);
+    removed.expect("accepted on inconsistent data");
+    let during = seen.lock().unwrap().take().expect("the hook ran");
+    assert_eq!(during, ("inconsistent", true, None), "before the check");
+    status(&store, READ);
+    assert_eq!(told(&store), ("inconsistent", true, Some(0)), "checked");
+}
+
 /// What a read over data the full check finds inconsistent is told (`dl::query`).
 const INCONSISTENT: &str = "the data is inconsistent under OWL 2 DL, so it entails every answer";
 
@@ -1773,9 +1817,15 @@ fn a_readers_pending_view_scans_a_key_through_an_alias_of_has_key() {
     let memory = store.settings.query_envelope(&prepared);
     let inferred = |view: &nrese_engine::Snapshot| view.len_in(nrese_engine::ReadModel::Inferred);
     let scan = |view: &nrese_engine::Snapshot| Ok((store.lists_left_out(view), inferred(view)));
-    let (pending, seen) =
-        (store.with_pending(&add, &reader, &memory, &CancellationToken::new(), scan))
-            .expect("the reader's pending view");
+    let (pending, seen) = (store.with_pending(
+        store.engine().snapshot(),
+        &add,
+        &reader,
+        &memory,
+        &CancellationToken::new(),
+        scan,
+    ))
+    .expect("the reader's pending view");
     let full = store.engine.snapshot();
     assert!(inferred(&full) > 0, "the setup: no inference in the store");
     let committed = store.lists_left_out(&full);

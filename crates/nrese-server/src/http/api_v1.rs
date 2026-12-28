@@ -8,7 +8,9 @@ use axum::body::Bytes;
 use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use nrese_store::dl::explain::HeldBecause;
 use nrese_store::jobs::JobFailure;
+use nrese_store::reasoning::JustificationMode;
 use nrese_store::{LoadProgress, Publication, RecordPublication, WriteEffect};
 use serde::Serialize;
 
@@ -473,8 +475,7 @@ pub async fn session_rollback(
 }
 
 /// What `explain` answers: a derivation, or with `justifications` the sets.
-#[derive(utoipa::ToSchema)]
-#[expect(dead_code)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(untagged)]
 enum ExplainAnswer {
     Derivation(Explanation),
@@ -558,16 +559,29 @@ struct ExplanationStep {
     premises: Vec<usize>,
 }
 
+impl From<nrese_store::reasoning::InferenceStep> for ExplanationStep {
+    fn from(step: nrese_store::reasoning::InferenceStep) -> Self {
+        Self {
+            subject: step.subject,
+            predicate: step.predicate,
+            object: step.object,
+            origin: step.origin,
+            rule: step.rule,
+            premises: step.premises,
+        }
+    }
+}
+
 #[utoipa::path(get, path = "/api/v1/repositories/{id}/explain", tag = "reasoning",
     params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("subj" = String, Query, description = "N-Triples term"),
         ("pred" = String, Query, description = "N-Triples term"), ("obj" = String, Query, description = "N-Triples term"),
-        ("justifications" = Option<String>, Query, description = "Instead of one derivation, minimal sets of asserted statements the statement follows from: `one`, `core` (in every set), `union` (in some set), `top-k` (the `k` smallest), `all` (smallest first)"),
+        ("justifications" = Option<String>, Query, description = "Instead of one derivation, sets of asserted statements the statement follows from, minimal among the derivations the search collected: `one`, `core` (in every set), `union` (in some set), `top-k` (the `k` smallest), `all` (smallest first)"),
         ("k" = Option<usize>, Query, minimum = 1, description = "For `justifications=top-k`: how many (default 3)")),
-    responses((status = 200, description = "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`", body = ExplainAnswer, headers(("NRESE-Completeness"))),
+    responses((status = 200, description = "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`, or `{\"mode\", \"complete\", \"owl2_dl\"}` where only OWL 2 DL derives the statement", body = ExplainAnswer, headers(("NRESE-Completeness"))),
         (status = 400, description = "`subj`, `pred` or `obj` missing or not an N-Triples term, an unknown `justifications` mode, or a `k` that isn't a positive number", body = crate::http::openapi::Problem),
         (status = 403, description = "Statement explanations require a grant to read every graph (problem type `https://nrese.dev/problems/explanation-needs-every-graph`)", body = crate::http::openapi::Problem),
         (status = 404, description = "The statement doesn't hold, or reasoning is off; under `owl2-dl`, a statement the rules don't derive is explained by `owl2_dl` (a minimal set of axioms) if OWL 2 DL entails it", body = crate::http::openapi::Problem),
-        (status = 422, description = "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)", body = crate::http::openapi::Problem, headers(("NRESE-Completeness")))))]
+        (status = 422, description = "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate; with `justifications`, 4,096 distinct statements, the asserted ones too, and up to 256) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)", body = crate::http::openapi::Problem, headers(("NRESE-Completeness")))))]
 /// Why the statement `subj pred obj` (N-Triples terms, as RDF4J's parameters) holds: a
 /// derivation from asserted statements, the statement first. 404 if it doesn't hold or
 /// reasoning is off; 403 for users whose grant covers only some graphs.
@@ -601,77 +615,59 @@ pub async fn explain(
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.clone())
     };
-    if let Some(mode) = param("justifications") {
-        use nrese_store::reasoning::JustificationMode;
-        let mode = match mode.as_str() {
-            "one" => JustificationMode::One,
-            "core" => JustificationMode::Core,
-            "union" => JustificationMode::Union,
-            "all" => JustificationMode::All,
-            "top-k" => JustificationMode::Top(match param("k") {
-                Some(k) => k
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|k| *k > 0)
-                    .ok_or_else(|| ApiError::bad_request("k must be a positive number"))?,
-                None => 3,
-            }),
-            other => {
-                return Err(ApiError::bad_request(format!(
-                    "justifications is one, core, union, top-k or all, not {other}"
-                )));
-            }
-        };
-        let answer = tokio::task::spawn_blocking(move || {
-            store.justify_statement(
-                program,
-                &scope,
-                [subject.as_ref(), predicate.as_ref(), object.as_ref()],
-                mode,
-            )
-        })
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .map_err(|error| super::sparql::map_query_error(&state.policy(), error))?
-        .ok_or_else(|| ApiError::not_found("the statement doesn't hold"))?;
-        let claim = super::sparql::claim_header(&answer.claim);
-        let mut response = Json(Justified::from(answer)).into_response();
-        response
-            .headers_mut()
-            .insert(super::sparql::COMPLETENESS, claim);
-        return Ok(response);
-    }
+    let justify = match param("justifications").as_deref() {
+        None => None,
+        Some("one") => Some(JustificationMode::One),
+        Some("core") => Some(JustificationMode::Core),
+        Some("union") => Some(JustificationMode::Union),
+        Some("all") => Some(JustificationMode::All),
+        Some("top-k") => Some(JustificationMode::Top(match param("k") {
+            Some(k) => k
+                .parse::<usize>()
+                .ok()
+                .filter(|k| *k > 0)
+                .ok_or_else(|| ApiError::bad_request("k must be a positive number"))?,
+            None => 3,
+        })),
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "justifications is one, core, union, top-k or all, not {other}"
+            )));
+        }
+    };
     let found = tokio::task::spawn_blocking(move || {
         let statement = [subject.as_ref(), predicate.as_ref(), object.as_ref()];
-        store.explain_held(program, &scope, statement)
+        store.explain_held(program, &scope, statement, justify)
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(|error| super::sparql::map_query_error(&state.policy(), error))?
     .ok_or_else(|| ApiError::not_found("the statement doesn't hold"))?;
-    let (steps, owl2_dl) = match found {
-        nrese_store::dl::explain::HeldBecause::Rules(steps) => (steps, None),
-        nrese_store::dl::explain::HeldBecause::Dl(explanation) => (Vec::new(), Some(*explanation)),
+    let claim = match &found {
+        HeldBecause::Rules(_) => None,
+        HeldBecause::Justified(sets) => Some(super::sparql::claim_header(&sets.claim)),
+        HeldBecause::Dl(explanation) => Some(super::sparql::claim_header(&explanation.claim)),
     };
-    let claim = owl2_dl
-        .as_ref()
-        .map(|explanation| super::sparql::claim_header(&explanation.claim));
-    let steps: Vec<ExplanationStep> = steps
-        .into_iter()
-        .map(|step| ExplanationStep {
-            subject: step.subject,
-            predicate: step.predicate,
-            object: step.object,
-            origin: step.origin,
-            rule: step.rule,
-            premises: step.premises,
-        })
-        .collect();
-    let mut response = Json(Explanation {
-        steps,
-        owl2_dl: owl2_dl.map(DlJustified::from),
-    })
-    .into_response();
+    let answer = match (found, justify) {
+        (HeldBecause::Rules(steps), _) => ExplainAnswer::Derivation(Explanation {
+            steps: steps.into_iter().map(ExplanationStep::from).collect(),
+            owl2_dl: None,
+        }),
+        (HeldBecause::Justified(sets), _) => ExplainAnswer::Sets(Justified::from(*sets)),
+        (HeldBecause::Dl(explanation), None) => ExplainAnswer::Derivation(Explanation {
+            steps: Vec::new(),
+            owl2_dl: Some(DlJustified::from(*explanation)),
+        }),
+        (HeldBecause::Dl(explanation), Some(mode)) => ExplainAnswer::Sets(Justified {
+            mode: mode_name(mode),
+            justifications: None,
+            statements: None,
+            complete: explanation.claim.complete,
+            verified: None,
+            owl2_dl: Some(DlJustified::from(*explanation)),
+        }),
+    };
+    let mut response = Json(answer).into_response();
     if let Some(claim) = claim {
         response
             .headers_mut()
@@ -685,17 +681,35 @@ pub async fn explain(
 struct Justified {
     /// `one`, `core`, `union`, `top-k` or `all`.
     mode: &'static str,
-    /// `one`, `top-k`, `all`: the minimal sets, smallest first.
+    /// `one`, `top-k`, `all`: the sets, smallest first. The statement follows from each; where
+    /// `complete` is false, one may hold a statement too many.
     #[serde(skip_serializing_if = "Option::is_none")]
     justifications: Option<Vec<Vec<JustifiedStatement>>>,
-    /// `core`: the statements in every set; `union`: those in some set.
+    /// `core`: the statements in every set; `union`: those in some set. Where `complete` is
+    /// false, either may name a statement too many.
     #[serde(skip_serializing_if = "Option::is_none")]
     statements: Option<Vec<JustifiedStatement>>,
-    /// Whether the answer is exact (no budget or limit cut it short).
+    /// Whether the answer is exact (no budget or limit cut it short; under `owl2-dl` only
+    /// `one` can be).
     complete: bool,
     /// `one`, `top-k`, `all`: whether a proof from each set was checked against the rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     verified: Option<bool>,
+    /// Under `owl2-dl`, for a statement the rules don't derive but OWL 2 DL entails: one
+    /// justification, in place of `justifications` or `statements`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owl2_dl: Option<DlJustified>,
+}
+
+/// The mode as `justifications` names it.
+fn mode_name(mode: JustificationMode) -> &'static str {
+    match mode {
+        JustificationMode::One => "one",
+        JustificationMode::Core => "core",
+        JustificationMode::Union => "union",
+        JustificationMode::Top(_) => "top-k",
+        JustificationMode::All => "all",
+    }
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -713,7 +727,6 @@ struct JustifiedStatement {
 
 impl From<nrese_store::service::StatementJustification> for Justified {
     fn from(answer: nrese_store::service::StatementJustification) -> Self {
-        use nrese_store::reasoning::JustificationMode;
         let convert =
             |set: Vec<nrese_store::reasoning::JustifiedStatement>| -> Vec<JustifiedStatement> {
                 set.into_iter()
@@ -725,24 +738,18 @@ impl From<nrese_store::service::StatementJustification> for Justified {
                     })
                     .collect()
             };
-        let mode = match answer.mode {
-            JustificationMode::One => "one",
-            JustificationMode::Core => "core",
-            JustificationMode::Union => "union",
-            JustificationMode::Top(_) => "top-k",
-            JustificationMode::All => "all",
-        };
         let single = matches!(
             answer.mode,
             JustificationMode::Core | JustificationMode::Union
         );
         let mut sets: Vec<Vec<JustifiedStatement>> = answer.sets.into_iter().map(convert).collect();
         Self {
-            mode,
+            mode: mode_name(answer.mode),
             statements: single.then(|| sets.pop().unwrap_or_default()),
             justifications: (!single).then_some(sets),
             complete: answer.claim.complete,
             verified: answer.verified,
+            owl2_dl: None,
         }
     }
 }
@@ -1025,12 +1032,7 @@ pub async fn import(
         Ok(Err(issue)) => {
             let error = match issue.as_ref() {
                 ImportIssue::Load(nrese_store::StoreError::LoadQuarantineNotRecorded(error)) => {
-                    ApiError::internal(
-                        error.unpublished_message("send", Some(state.repositories().data_dir())),
-                    )
-                }
-                ImportIssue::Load(error) if error.unkept_quarantine().is_some() => {
-                    ApiError::internal(format!("{error}{}", progress.repaired_note()))
+                    ApiError::internal(error.unpublished_message("send"))
                 }
                 ImportIssue::Load(error) if error.is_term_too_deep() => {
                     ApiError::bad_request(format!("{error} (rdf.max_triple_term_depth)"))
@@ -1094,11 +1096,7 @@ fn both_failed(
     reasoning: &crate::repositories::CatalogError,
     retry: &str,
 ) -> String {
-    let then = format!(" Reasoning failed: {reasoning}.");
-    match load.unkept_quarantine() {
-        Some((revision, reason)) => reason.published_message(revision, &then, retry),
-        None => format!("the load was {load}.{then} Don't {retry} it again."),
-    }
+    format!("the load was {load}. Reasoning failed: {reasoning}. Don't {retry} it again.")
 }
 
 /// What a client is told of a `load` that is done and whose rebuild failed with `error`.
@@ -1249,23 +1247,10 @@ fn start_import(
                 serde_json::to_value(import_report(&loaded, reasoning.as_ref(), load))
                     .map_err(|error| JobFailure::Failed(error.to_string()))
             }
-            Err(ImportIssue::Load(error)) => match error.unkept_quarantine() {
-                Some((revision, reason)) => {
-                    let warning = format!(
-                        "the quarantine record couldn't be kept: {reason}.{} Don't {retry} it again.",
-                        reason.published_note()
-                    );
-                    Ok(
-                        serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load, "repaired": { "count": progress.repaired() } }),
-                    )
-                }
-                None => Err(match after_load(progress, retry, Some(&error)) {
-                    Some(detail) => JobFailure::Failed(detail),
-                    None => {
-                        JobFailure::of_load(error, retry, Some(state.repositories().data_dir()))
-                    }
-                }),
-            },
+            Err(ImportIssue::Load(error)) => Err(match after_load(progress, retry, Some(&error)) {
+                Some(detail) => JobFailure::Failed(detail),
+                None => JobFailure::of_load(error, retry),
+            }),
             Err(ImportIssue::Both(load, reasoning)) => {
                 Err(JobFailure::Failed(both_failed(&load, &reasoning, retry)))
             }

@@ -681,8 +681,16 @@ pub fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     temporary.push(".placing");
     let temporary = PathBuf::from(temporary);
     // `fs::copy` keeps the source's permissions: a read-only one (an image kept read-only)
-    // is made writable for its sync, which needs a writable handle.
-    let placed = fs::copy(from, &temporary)
+    // is made writable for its sync, which needs a writable handle. One that a stop left,
+    // read-only, would refuse the copy: removed first.
+    match fs::remove_file(&temporary) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let copied = fs::copy(from, &temporary);
+    #[cfg(feature = "fault-points")]
+    let copied = copied.and_then(|_| crate::fault_points::file_step(&temporary).map(|()| 0));
+    let placed = copied
         .and_then(|_| writable(&temporary))
         .and_then(|()| sync_file(&temporary))
         .and_then(|()| rename(&temporary, to));
@@ -690,6 +698,8 @@ pub fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
+    #[cfg(feature = "fault-points")]
+    crate::fault_points::file_step(to)?;
     sync_dir(to.parent().unwrap_or_else(|| Path::new(".")))
 }
 

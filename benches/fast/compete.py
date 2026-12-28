@@ -56,14 +56,15 @@ from suitekit.summary import summarise
 from suitekit.versus import NO_COMPARABLE_TIME, answer_verdicts, reasons_when_asked
 
 TOOLBOX = fast.ROOT / ".cache/bench-toolbox"  # tools installed on this machine: their images stay
-DL_TIMEOUT_S = 120  # per task of a DL comparison, on both sides; a case's own limit where that is longer
+DL_TIMEOUT_S = 120  # per task of a DL comparison, on both sides, until the answer; a case's own limit where that is longer
+BESIDE_S = 300  # and what our own work beside it may take, a reference's (Runner.java, BESIDE_SECONDS) or our tool's writing
 # The reference image starts its JVM with -Xmx8g: its container gets that and room around it,
 # whatever the case's own cap (below it the kernel kills the JVM before it reports).
 DL_MEMORY_GB = 10
 
-SUITE_SYSTEMS = {"qlever", "oxigraph", "virtuoso", "jena", "rdf4j", "nemo", "owlrl",
-                 "graphdb", "rdfox", "anzograph", "stardog"}
+SUITE_SYSTEMS = {"qlever", "oxigraph", "virtuoso", "jena", "rdf4j", "nemo", "owlrl", "graphdb", "anzograph"}
 DL_SYSTEMS = {"hermit", "openllet", "konclude", "elk"}
+NOT_STARTED = "compete can't start it, so it isn't compared"
 CONSISTENCY_TOOLS = ("tableau", "endpoint-consistency")  # the DL tools that ask whether an ontology is consistent; the others classify
 LICENSED = {name for name, system in tomllib.loads((fast.ROOT / "benches/suite/systems.toml").read_text(encoding="utf-8")).items()
             if system.get("publish") == "permission"}
@@ -109,6 +110,8 @@ def runner(case: dict, system: str, semantics: str, licensed: bool = False) -> t
         return None, f"hangs: {hang}"  # known to hang: recorded as such, not run again
     if why := (case.get("not_run") or {}).get(f"{system}:{semantics}"):
         return None, why  # the case says why the pair gives no fair measurement yet
+    if system not in SUITE_SYSTEMS | DL_SYSTEMS:
+        return None, NOT_STARTED
     if system in LICENSED and not licensed:
         return None, "licensed; fast.py compete --licensed"
     if system in DL_SYSTEMS and semantics in ("dl", "el"):
@@ -157,8 +160,10 @@ def print_queries(case: dict) -> dict:
         elif len(rest) >= 4:
             entry[form] = {"nrese_rows": rest[0], "printed_rows": rest[1], "same": rest[2] == "yes",
                            "status": rest[3], "expressible": True}
-    return {"verdicts": verdicts, "exit": code, "wall_s": round(wall, 1),
-            "error": err.strip().splitlines()[-1][:200] if code not in (0, 1) and err.strip() else ""}
+    # It ends with 1 where a printed query answers differently, and then says so; any other end is one before its last query.
+    whole = code == 0 or code == 1 and "printed queries answer differently" in err
+    return {"verdicts": verdicts, "exit": code, "wall_s": round(wall, 1), "whole": whole,
+            "error": "" if whole else (err.strip().splitlines() or ["no word"])[-1][:200]}
 
 
 def printed_dir(case: dict, form: str, verdicts: dict) -> Path | None:
@@ -176,6 +181,14 @@ def printed_dir(case: dict, form: str, verdicts: dict) -> Path | None:
             (target / f"{name}.rq").write_text(printed.read_text(encoding="utf-8"), encoding="utf-8")
             kept += 1
     return target if kept else None
+
+
+def asked(systems: str | None) -> set[str] | None:
+    """The comparators `--systems` names, whole or by their system (None: every one); it ends at one compete can't start."""
+    names = set(systems.split(",")) if systems else None
+    if missing := sorted({name.partition(":")[0] for name in names or ()} - SUITE_SYSTEMS - DL_SYSTEMS):
+        sys.exit("\n".join(f"{name}: {NOT_STARTED}" for name in missing))
+    return names
 
 
 def comparators(case: dict, only: set[str] | None) -> list[tuple[str, str]]:
@@ -425,9 +438,13 @@ def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dic
 
 
 # What a time of each route covers, on both sides (the record states it).
-DL_SPAN = ("reading the file to the answer, process and JVM start left out; NRESE's at its endpoint is the load, which decides "
-           "a consistency, and for a classification the request after it; a classification's also holds writing its "
-           "result, Konclude's also the conversion of the file to its syntax and its own process start")
+DL_SPAN = ("from reading the file to the reasoner's answer; for NRESE's classifiers the sum of their phases between the two; at NRESE's endpoint "
+           "the load, which decides a consistency, and for a classification the request after it, its answer in JSON included. Outside every "
+           "time: a server's and a JVM's start, and our reading and writing of a reference's result. Outside Konclude's alone: OWL API's reading "
+           "of the RDF into axioms and their conversion to its syntax (`beside`), which HermiT, Openllet, ELK and NRESE do inside theirs. Inside "
+           "Konclude's alone: the start of its process (`start_ms`: its whole time on an ontology of one class) and the writing of its "
+           "hierarchy. The limit holds for the same span, but for NRESE's endpoint, whose limit also holds its server's start")
+START = "el classes=1 roles=3"  # that ontology, by the generator
 RULES_SPAN = "the rules alone, as each engine reports them: loading and process start left out"
 
 
@@ -502,9 +519,12 @@ def stated(case: dict, nrese: dict, others: dict[str, dict]) -> str:
 
 
 def nrese_reading(case: dict, run: int) -> dict:
-    """NRESE's own reading of the case, one fresh process of the fast suite's (perf lab or DL tool)."""
+    """NRESE's own reading of the case, one fresh process of the fast suite's (perf lab or DL tool). A classifier writes its
+    result after its answer and has room for that; every tool's answer is held against the case's limit."""
+    limit = case.get("timeout_s")
+    room = BESIDE_S if limit and case.get("tool") in ("classify-el", "classify-horn") else 0
     try:
-        record = fast.run_case(once(case), "compete", run)
+        record = fast.run_case(once({**case, "timeout_s": limit + room} if room else case), "compete", run)
     except fast.OldAnswers as error:  # this case's alone: the comparison goes on
         return {"status": "failed", "answer": None, "ms": None, "detail": str(error)}
     result = record.get("result", {})
@@ -512,8 +532,12 @@ def nrese_reading(case: dict, run: int) -> dict:
     answer = next((a for a in (check.get("got"), result.get("answer"), result.get("hash"), result.get("subsumptions")) if a is not None), None)
     right = record["status"] in ("ok", "off-route")  # off its route, an answer is still right and its time its own
     ms = record.get("metric")
-    if case.get("tool") == "endpoint-classify" and ms is not None:
-        ms += result["load_ms"]  # the case's own time is the request alone; a reference's starts at the file
+    # From the file to the answer, as a reference's: what the case's own time leaves out of that, or counts after it.
+    apart, sign = {"endpoint-classify": ("load_ms", 1), "classify-horn": ("read", 1), "classify-el": ("write", -1)}.get(case.get("tool"), ("", 0))
+    if sign and ms is not None:
+        ms += sign * result[apart]
+    if limit and right and ms is not None and ms > limit * 1000:
+        return {"status": "timeout", "answer": None, "ms": None, "detail": f"answered after {ms / 1000:.1f} s, past its {limit} s"}
     return {"status": record["status"], "answer": str(answer) if answer is not None and (right or record["status"] == "wrong") else None,
             "ms": ms if right else None, "detail": "; ".join(record.get("notes", []))}
 
@@ -540,20 +564,21 @@ def dl_reading(case: dict, system: str, task: str, work: str, run: int) -> dict:
     manifest.write_text(f"{case['name']}\t{system}\t{task}\t/work/{file}\n", encoding="utf-8", newline="\n")
     done = comparator(f"compete {case['name']} {system}",
                       ["-v", f"{fast.data_volume()}:/work", fast.pinned(fast.dl_image()), "batch", f"/out/{manifest.name}",
-                       f"/out/{results.name}", f"/work/{work}-tax", str(case["timeout_s"])], case["timeout_s"] + 300, DL_MEMORY_GB, work)
-    # Its one row: id, reasoner, task, status, ms, detail (Runner.java); none when it was stopped before it answered.
+                       f"/out/{results.name}", f"/work/{work}-tax", str(case["timeout_s"])], case["timeout_s"] + BESIDE_S + 300, DL_MEMORY_GB, work)
+    # Its one row: id, reasoner, task, status, ms, detail, what lies beside its clock (Runner.java); none when it was
+    # stopped before it answered.
     row = results.read_text(encoding="utf-8").rstrip("\n").split("\t") if results.exists() else []
     if len(row) >= 5:
         status, ms, detail = row[3], float(row[4]), row[5] if len(row) > 5 else ""
     elif done is None:
-        status, ms, detail = "timeout", None, ""
+        status, ms, detail = "failed", None, "the runner wrote no row past both its limits"
     elif done.returncode == 137:
         status, ms, detail = "memory-limit", None, f"killed at {DL_MEMORY_GB} GB"
     else:
         status, ms, detail = "failed", None, f"exit {done.returncode}: {(done.stderr or done.stdout).strip()}"
     # A classification's answer is its taxonomy's hash, the row's detail.
     answer = detail if status == "classified" else status if status in ("consistent", "inconsistent") else None
-    return {"status": status, "answer": answer, "ms": ms if answer else None, "detail": detail}
+    return {"status": status, "answer": answer, "ms": ms if answer else None, "detail": detail, "beside": row[6] if len(row) > 6 else ""}
 
 
 def dl_run(case: dict, systems: list[str], runs: int) -> dict:
@@ -567,6 +592,9 @@ def dl_run(case: dict, systems: list[str], runs: int) -> dict:
     readings = repeated({"nrese": partial(nrese_reading, case),
                          **{s: partial(dl_reading, case, s, task, work) for s in systems}}, runs)
     nrese, results = settled(readings.pop("nrese")), {name: settled(found) for name, found in readings.items()}
+    if "konclude" in results:
+        fast.ensure_data(START)
+        results["konclude"]["start_ms"] = dl_reading({**case, "name": f"{case['name']}-start", "data": START}, "konclude", task, work, 1)["ms"]
     out = {"data": case["data"], "results": results, "wall_s": round(time.monotonic() - started, 1), "span": DL_SPAN,
            "limit_s": case["timeout_s"], "nrese_ms": nrese["ms"], "nrese_status": nrese["status"], "nrese_runs": nrese["runs"],
            "nrese_answer": nrese["answer"] if task == "consistency" else None,
@@ -657,7 +685,7 @@ def timed_build() -> dict:
 @fast.hosts.run_snapshot
 def compete(args) -> int:
     cases = fast.select(fast.load_cases(), args)
-    only = set(args.systems.split(",")) if args.systems else None
+    only = asked(args.systems)
     stamp = datetime.datetime.now().strftime("%Y-%m-%d-%H%M")
     report = {"started": stamp, "git": fast.manifest.git(fast.ROOT), "nrese": timed_build(), "cores": os.environ.get("NRESE_STEP_CORES", ""), "cases": {}}
     licensed = getattr(args, "licensed", False)
@@ -734,7 +762,9 @@ def compete(args) -> int:
             not_expressible = sum(1 for f in printed["verdicts"].values() if not f.get("paths", {}).get("expressible", True))
             print(f"  printer: {len(printed['verdicts'])} queries; same rows as NRESE: paths {fast_counts['paths']}, "
                   f"values {fast_counts['values']}; not expressible: {not_expressible}")
-            for form in () if args.counts_only else ("paths", "values"):
+            if not printed["whole"]:
+                result["no_runner"].append(f"rewritten: NRESE's printer failed, exit {printed['exit']}: {printed['error']}")
+            for form in () if args.counts_only or not printed["whole"] else ("paths", "values"):
                 directory = printed_dir(case, form, printed["verdicts"])
                 if directory is None:
                     result["no_runner"].append(f"rewritten-{form}: no printed query with NRESE's rows")
@@ -750,7 +780,7 @@ def compete(args) -> int:
     for (name, semantics), (case, systems) in jobs.items():
         copy_volume_files(case)
         if semantics == "closure" and export_closure(case) is None:
-            report["cases"][name]["no_runner"].append("closure export failed")
+            report["cases"][name]["no_runner"].append("closure: NRESE's export failed")
             continue
         queries = fast.cache_log() if case.get("queries") == "@cache-log" else None
         # A case's tracks (defaults, best configuration) each run with their own settings.
@@ -787,6 +817,7 @@ def compete(args) -> int:
     outcomes = {c["name"]: c.get("outcome", "ok") for c in cases}
     failed = {case: f"{r['status']} {r['detail']}" for case, found in report["cases"].items() for c in found["comparisons"].values()
               for r in c.get("nrese_runs", []) if r["status"] not in ("ok", "off-route", outcomes[case])}
+    failed |= {case: why for case, found in report["cases"].items() for why in found["no_runner"] if "NRESE's" in why and " failed" in why}
     for case, why in failed.items():
         print(f"NRESE's own run failed: {case}: {why}")
     return 1 if broken or failed else 0

@@ -47,7 +47,8 @@ pub(crate) struct Gate {
     pub memory_stop: Option<crate::StoreError>,
 }
 
-/// Runs `check` with a [`Cancel`] that fires when `cancelled` does (a cancelled commit).
+/// Runs `check` with a [`Cancel`] that fires when `cancelled` does (a cancelled commit): a
+/// thread beside it looks every 10 ms, until the check has ended and wakes it.
 pub(crate) fn cancellable<T>(
     cancelled: &(dyn Fn() -> bool + Sync),
     check: impl FnOnce(Cancel) -> T,
@@ -68,18 +69,19 @@ pub(crate) fn cancellable<T>(
                         cancel.cancel();
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::park_timeout(Duration::from_millis(10));
                 }
             })
         };
         // Also release the watcher if the operation unwinds.
-        struct Done<'a>(&'a AtomicBool);
+        struct Done<'a>(&'a AtomicBool, std::thread::Thread);
         impl Drop for Done<'_> {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Release);
+                self.1.unpark();
             }
         }
-        let finished = Done(&done);
+        let finished = Done(&done, watcher.thread().clone());
         let checked = check(cancel);
         drop(finished);
         #[cfg(test)]
@@ -772,6 +774,31 @@ mod tests {
     #[test]
     fn bridge_observes_an_already_cancelled_request_before_starting_work() {
         cancellable(&|| true, |cancel| assert!(cancel.is_cancelled()));
+    }
+
+    /// Spec ([`cancellable`]): it answers when its check has ended, not when its watcher
+    /// looks for the caller's stop again. The check here ends once the watcher has looked and
+    /// rests, 10 ms if nothing wakes it; the quickest of 20 shows it on a busy machine too.
+    #[test]
+    fn a_finished_check_does_not_wait_for_its_watcher_to_look_again() {
+        use std::sync::atomic::AtomicUsize;
+        let took = |_| {
+            let looks = AtomicUsize::new(0);
+            let look = || {
+                looks.fetch_add(1, Ordering::AcqRel);
+                false
+            };
+            let started = Instant::now();
+            // The first look is the caller's own, the second its watcher's.
+            cancellable(&look, |_| {
+                while looks.load(Ordering::Acquire) < 2 {
+                    std::thread::yield_now();
+                }
+            });
+            started.elapsed()
+        };
+        let quickest = (0..20).map(took).min().expect("twenty");
+        assert!(quickest < Duration::from_millis(5), "{quickest:?}");
     }
 
     #[test]
