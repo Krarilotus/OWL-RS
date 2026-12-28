@@ -1,7 +1,5 @@
 package nrese.dl;
 
-import java.io.FileOutputStream;
-import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -11,9 +9,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
-import java.util.concurrent.TimeUnit;
 
-import org.semanticweb.owlapi.formats.FunctionalSyntaxDocumentFormat;
 import org.semanticweb.owlapi.model.AxiomType;
 import org.semanticweb.owlapi.model.OWLAxiom;
 import org.semanticweb.owlapi.model.OWLClass;
@@ -27,10 +23,10 @@ import org.semanticweb.owlapi.reasoner.structural.StructuralReasonerFactory;
 
 /**
  * KoncludeCLI run directly, as a process of its own (docs/design/owl2-dl.md §11: not
- * through OWLLink): the premise in functional syntax, a hard kill at the timeout.
+ * through OWLLink): the premise in functional syntax, ended when its task is given up.
  * Classification reads Konclude's hierarchy back as told axioms and takes the canonical
  * taxonomy through OWL API's structural reasoner, over the premise's classes. Realisation
- * runs Konclude's classification and realisation (two processes, each with the timeout)
+ * runs Konclude's classification and realisation (two processes under the task's one limit)
  * and reduces the class assertions it returns to direct types over that hierarchy.
  * Entailment isn't offered by the command line: `unsupported`.
  */
@@ -42,20 +38,18 @@ final class Konclude {
     /** A Konclude process's outcome: an answer (status, detail), or its output file. */
     private record Outcome(String[] answer, Path output) {}
 
-    static String[] run(String id, String task, OWLOntology o, Path dir, long timeout) throws Exception {
+    static String[] run(String id, String task, OWLOntology o, Path dir, Runner.Clock clock) throws Exception {
         if (!task.equals("consistency") && !task.equals("classify") && !task.equals("realise")) {
             return new String[] {"unsupported", "Konclude's command line has no " + task};
         }
         Path work = Files.createTempDirectory("konclude");
         try {
             Path input = work.resolve("input.ofn");
-            try (OutputStream out = new FileOutputStream(input.toFile())) {
-                o.getOWLOntologyManager().saveOntology(o, new FunctionalSyntaxDocumentFormat(), out);
-            }
+            Runner.convert(o, input, clock);
             if (task.equals("consistency")) {
-                return process(work, "consistency", input, timeout).answer();
+                return process(work, "consistency", input, clock).answer();
             }
-            Outcome classified = process(work, "classification", input, timeout);
+            Outcome classified = process(work, "classification", input, clock);
             if (classified.answer() != null) {
                 return classified.answer();
             }
@@ -65,7 +59,7 @@ final class Konclude {
                 if (task.equals("classify")) {
                     return Runner.written(dir, id, "konclude", Runner.taxonomy(hierarchy, structural));
                 }
-                Outcome realised = process(work, "realization", input, timeout);
+                Outcome realised = process(work, "realization", input, clock);
                 if (realised.answer() != null) {
                     return realised.answer();
                 }
@@ -82,7 +76,7 @@ final class Konclude {
     }
 
     /** One Konclude command; an answer when it ends without an output to read. */
-    private static Outcome process(Path work, String command, Path input, long timeout) throws Exception {
+    private static Outcome process(Path work, String command, Path input, Runner.Clock clock) throws Exception {
         Path output = work.resolve(command + ".ofn");
         Path logFile = work.resolve(command + ".log");
         // As many workers as the container has CPUs, as every system of a comparison gets them. The JVM
@@ -91,30 +85,31 @@ final class Konclude {
         List<String> line = command.equals("consistency")
             ? List.of(BINARY, "consistency", "-w", workers, "-i", input.toString())
             : List.of(BINARY, command, "-w", workers, "-i", input.toString(), "-o", output.toString());
-        Process p = new ProcessBuilder(line).redirectErrorStream(true).redirectOutput(logFile.toFile()).start();
-        if (!p.waitFor(timeout, TimeUnit.SECONDS)) {
-            p.destroyForcibly().waitFor();
-            return new Outcome(new String[] {"timeout", ""}, null);
-        }
+        Process p = Runner.process(
+            new ProcessBuilder(line).redirectErrorStream(true).redirectOutput(logFile.toFile()), clock);
         String log = Files.readString(logFile, StandardCharsets.UTF_8);
-        // Konclude reports an ontology it couldn't read (even a missing file) as
-        // consistent, with an {error} line: such a run is no answer.
+        if (p.exitValue() != 0) {
+            return new Outcome(new String[] {"error", "exit " + p.exitValue() + ": " + tail(log)}, null);
+        }
+        // Of a contradiction it says so, and then in {error} lines which steps it can't do any more.
+        String lower = log.toLowerCase();
+        if (lower.contains("is inconsistent")) {
+            return new Outcome(new String[] {"inconsistent", ""}, null);
+        }
+        // An ontology it couldn't read (even a missing file) it reports as consistent, with an
+        // {error} line: such a run is no answer.
         String errors = log.lines().filter(l -> l.startsWith("{error}"))
             .reduce((a, b) -> a + " | " + b).orElse("");
         if (!errors.isEmpty()) {
             return new Outcome(new String[] {"error", errors}, null);
         }
-        String lower = log.toLowerCase();
         if (command.equals("consistency")) {
-            if (lower.contains("is inconsistent")) {
-                return new Outcome(new String[] {"inconsistent", ""}, null);
-            }
             if (lower.contains("is consistent")) {
                 return new Outcome(new String[] {"consistent", ""}, null);
             }
             return new Outcome(new String[] {"error", "exit " + p.exitValue() + ": " + tail(log)}, null);
         }
-        if (lower.contains("is inconsistent") || lower.contains("inconsistent ontology")) {
+        if (lower.contains("inconsistent ontology")) {
             return new Outcome(new String[] {"inconsistent", ""}, null);
         }
         if (!Files.exists(output)) {

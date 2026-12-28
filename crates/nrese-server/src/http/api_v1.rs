@@ -1031,12 +1031,7 @@ pub async fn import(
         Ok(Err(issue)) => {
             let error = match issue.as_ref() {
                 ImportIssue::Load(nrese_store::StoreError::LoadQuarantineNotRecorded(error)) => {
-                    ApiError::internal(
-                        error.unpublished_message("send", Some(state.repositories().data_dir())),
-                    )
-                }
-                ImportIssue::Load(error) if error.unkept_quarantine().is_some() => {
-                    ApiError::internal(format!("{error}{}", progress.repaired_note()))
+                    ApiError::internal(error.unpublished_message("send"))
                 }
                 ImportIssue::Load(error) if error.is_term_too_deep() => {
                     ApiError::bad_request(format!("{error} (rdf.max_triple_term_depth)"))
@@ -1100,11 +1095,7 @@ fn both_failed(
     reasoning: &crate::repositories::CatalogError,
     retry: &str,
 ) -> String {
-    let then = format!(" Reasoning failed: {reasoning}.");
-    match load.unkept_quarantine() {
-        Some((revision, reason)) => reason.published_message(revision, &then, retry),
-        None => format!("the load was {load}.{then} Don't {retry} it again."),
-    }
+    format!("the load was {load}. Reasoning failed: {reasoning}. Don't {retry} it again.")
 }
 
 /// What a client is told of a `load` that is done and whose rebuild failed with `error`.
@@ -1180,11 +1171,6 @@ fn import_worker(
     }
 }
 
-/// Why the shapes `store` holds now don't compile, for an import's report.
-fn shapes_problem(store: &nrese_store::StoreService) -> Option<String> {
-    (store.shacl_gate_state().dont_compile()).map(str::to_owned)
-}
-
 fn import_report(
     store: &nrese_store::StoreService,
     loaded: &nrese_store::BulkLoadReport,
@@ -1217,7 +1203,7 @@ fn import_report(
             })
             .collect(),
         elapsed_ms: loaded.elapsed.as_millis(),
-        shapes_problem: shapes_problem(store),
+        shapes_problem: store.shacl_gate_state().dont_compile().map(str::to_owned),
         reasoning: reasoning.map(ReasoningRun::from),
     }
 }
@@ -1263,25 +1249,10 @@ fn start_import(
                 serde_json::to_value(import_report(&store, &loaded, reasoning.as_ref(), load))
                     .map_err(|error| JobFailure::Failed(error.to_string()))
             }
-            Err(ImportIssue::Load(error)) => match error.unkept_quarantine() {
-                Some((revision, reason)) => {
-                    let warning = format!(
-                        "the quarantine record couldn't be kept: {reason}.{} Don't {retry} it again.",
-                        reason.published_note()
-                    );
-                    let mut report = serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load, "repaired": { "count": progress.repaired() } });
-                    if let Some(why) = shapes_problem(&state.store()) {
-                        report["shapes_problem"] = why.into();
-                    }
-                    Ok(report)
-                }
-                None => Err(match after_load(progress, retry, Some(&error)) {
-                    Some(detail) => JobFailure::Failed(detail),
-                    None => {
-                        JobFailure::of_load(error, retry, Some(state.repositories().data_dir()))
-                    }
-                }),
-            },
+            Err(ImportIssue::Load(error)) => Err(match after_load(progress, retry, Some(&error)) {
+                Some(detail) => JobFailure::Failed(detail),
+                None => JobFailure::of_load(error, retry),
+            }),
             Err(ImportIssue::Both(load, reasoning)) => {
                 Err(JobFailure::Failed(both_failed(&load, &reasoning, retry)))
             }

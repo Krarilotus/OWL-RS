@@ -133,6 +133,57 @@ fn anonymous_individuals_outside_owl2_dl_are_reported() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// OWL 2 Structural Specification §11.2 holds after a single write as in a store read whole: the
+/// write that closes a cycle of unnamed individuals, which has a model and so no clash, and the one
+/// that equates an unnamed individual are reported. Equating two named ones is allowed.
+#[test]
+fn a_single_write_outside_the_rule_on_anonymous_individuals_is_reported() {
+    let cases = [
+        (
+            "_:x :r _:y . _:y :r _:z .",
+            "INSERT { ?z :r ?x } WHERE { ?x :r ?y . ?y :r ?z }",
+            "anonymous individual cycle",
+        ),
+        (
+            "_:x :r :b .",
+            "INSERT { ?x owl:sameAs :a } WHERE { ?x :r :b }",
+            "anonymous individual in SameIndividual",
+        ),
+        ("_:x :r :b .", "INSERT DATA { :a owl:sameAs :b }", ""),
+    ];
+    let mut wrong = Vec::new();
+    for (data, write, expected) in cases {
+        let dl = pipeline();
+        insert(
+            &dl,
+            &format!(
+                ":r a owl:ObjectProperty . :a a owl:NamedIndividual .
+                 :b a owl:NamedIndividual . {data}"
+            ),
+        )
+        .expect("admitted");
+        let report = || {
+            let (_, status) = query(&dl, "ASK { ?s ?p ?o }");
+            let reasons = status.reasons();
+            reasons.into_iter().find(|r| r.contains("anonymous"))
+        };
+        assert_eq!(report(), None, "premise: {data}");
+        let revision = dl.store().current_revision();
+        assert!(
+            super::update(&dl, write).expect("the write") > revision,
+            "premise: {write}"
+        );
+        let told = report();
+        if !match &told {
+            Some(reason) => !expected.is_empty() && reason.contains(expected),
+            None => expected.is_empty(),
+        } {
+            wrong.push(format!("{write}: expected {expected:?}, got {told:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// OWL 2 Structural Specification §11.2 permits a singleton anonymous tree
 /// with one named attachment. Two attachments give a membership report on a
 /// read of a fixed user predicate.

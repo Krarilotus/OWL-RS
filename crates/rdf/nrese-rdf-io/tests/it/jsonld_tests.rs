@@ -311,3 +311,23 @@ fn recovering_parsers_skip_bad_elements_and_go_on() {
         "{results:?}"
     );
 }
+
+/// Two labels are two nodes (RDF 1.1 Concepts §3.4: a label is an identifier within its document),
+/// whatever they are: `_:?`, which N-Triples can't write and the reader must rename, beside
+/// `_:jx3f`, its bytes in hexadecimal; with the labels fresh and as written.
+#[test]
+fn a_label_n_triples_cant_write_meets_no_other() {
+    let text = r#"[{"@id": "_:?", "http://e/p": "1"}, {"@id": "_:jx3f", "http://e/p": "2"},
+                   {"@id": "_:?", "http://e/p": "3"}]"#;
+    let as_written = RdfParser::from_format(RdfFormat::JsonLd);
+    for (mode, parser) in [
+        ("fresh", as_written.clone().rename_blank_nodes()),
+        ("as written", as_written),
+    ] {
+        let quads: Result<Vec<Quad>, _> = parser.for_slice(text.as_bytes()).collect();
+        let subjects = quads.unwrap().into_iter().map(|q| q.subject.to_string());
+        let subjects: Vec<String> = subjects.collect();
+        assert_ne!(subjects[0], subjects[1], "{mode}: {subjects:?}");
+        assert_eq!(subjects[0], subjects[2], "{mode}: {subjects:?}");
+    }
+}

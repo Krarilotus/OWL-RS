@@ -1762,6 +1762,9 @@ struct Context<'a> {
     first: Cell<bool>,
     /// The graph that triple patterns match in (`GRAPH`).
     graph: RefCell<GraphScope>,
+    /// How many `EXISTS` around this one test their rows in two parts, and whether one was too deep for it.
+    parted: Cell<usize>,
+    too_deep: Cell<bool>,
     /// [`QueryOptions::as_written`].
     as_written: bool,
     /// Whether the request asks for that itself, not the query by a search it may hold.
@@ -2050,6 +2053,8 @@ impl<'a> Context<'a> {
             limit: Cell::new(None),
             first: Cell::default(),
             graph: RefCell::new(scope),
+            parted: Cell::default(),
+            too_deep: Cell::default(),
             synthetic: Cell::new(0),
             services: options.services.clone(),
             service_denied: options
@@ -3051,6 +3056,7 @@ impl<'a> Context<'a> {
                     GraphPattern::Join { inputs } => self.join_inputs(inputs, &mut held)?,
                     other => self.eval(other)?,
                 };
+                solutions = self.filled(solutions, &held)?;
                 for conjunct in held.into_iter().map(|(c, _)| c).chain(rest) {
                     solutions = self.filter(solutions, conjunct)?;
                 }
@@ -3430,7 +3436,7 @@ impl<'a> Context<'a> {
             values.dedup();
             (values.last() != Some(&UNDEF)).then_some(values)
         };
-        if self.as_written {
+        if self.asked_as_written {
             return self.filtered_path(path, None, start);
         }
         let (Ok(s), Ok(o)) = (self.path_end(path.subject)?, self.path_end(path.object)?) else {
@@ -3701,6 +3707,11 @@ impl<'a> Context<'a> {
         // Full-text searches start the joins (`search`).
         if let Some(parts) = search::split(triples) {
             return self.searched(parts, None, filters);
+        }
+        // What might have been a search: its names are held together too.
+        if filters.iter().any(|(conjunct, _)| search::holds(conjunct)) {
+            let parts = (Vec::new(), triples.to_vec(), Vec::new());
+            return self.searched(parts, Some(self.unit()?), filters);
         }
         // Fast path for a single-triple BGP with no hints, filters, limit, trace, or cache:
         // scans directly without allocating join-planning vectors (`scans`, `ranged`, `counts`,
@@ -4628,7 +4639,9 @@ impl<'a> Context<'a> {
     ) -> NativeResult<Solutions> {
         let mut index = 0;
         while index < filters.len() {
-            if !filters[index].1.iter().all(|v| bound.contains(v)) {
+            // Names held together wait for their values ([`Self::filled`]).
+            let (conjunct, names) = &filters[index];
+            if !names.iter().all(|v| bound.contains(v)) || search::holds(conjunct) {
                 index += 1;
                 continue;
             }
