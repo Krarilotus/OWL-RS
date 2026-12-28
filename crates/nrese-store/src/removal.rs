@@ -254,6 +254,27 @@ pub(crate) mod tests {
         /// refused open, or its entry at the mark's name.
         pub(crate) static AT_MARK: std::cell::RefCell<Option<Box<MarkHook>>> =
             const { std::cell::RefCell::new(None) };
+        /// Names of entries that a start's listing of the repositories' folder reads as an
+        /// error in their place.
+        pub(crate) static UNREADABLE: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// An entry of a start's listing, or an error in its place where [`UNREADABLE`] names it.
+    pub(crate) fn listed(
+        entry: std::io::Result<std::fs::DirEntry>,
+    ) -> std::io::Result<std::fs::DirEntry> {
+        let entry = entry?;
+        let name = entry.file_name();
+        let unreadable = UNREADABLE.with_borrow(|names| {
+            names
+                .iter()
+                .any(|unreadable| name.to_str() == Some(unreadable))
+        });
+        match unreadable {
+            true => Err(std::io::Error::other("a test's unreadable entry")),
+            false => Ok(entry),
+        }
     }
 
     pub(crate) type MarkHook =

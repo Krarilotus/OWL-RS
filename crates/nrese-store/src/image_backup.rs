@@ -77,6 +77,8 @@ pub(crate) fn backup_image(
     }
     store.make_dir(dir).map_err(|e| io(e, dir))?;
     let image = store.engine().write_image(dir)?;
+    #[cfg(test)]
+    tests::between_image_and_manifest();
     if for_replica && image.equality.is_some() {
         let _ = fs::remove_file(&image.path);
         return Err(StoreError::CompactPrimary);
@@ -497,6 +499,93 @@ pub fn prune_wal_archive(archive: &Path, revision: u64) -> StoreResult<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Runs once a backup's image is written, before its manifest is.
+        static BETWEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The hook [`BETWEEN`] holds, if a test set one.
+    pub(super) fn between_image_and_manifest() {
+        if let Some(hook) = BETWEEN.with_borrow_mut(Option::take) {
+            hook();
+        }
+    }
+
+    /// A store on disk in `dir` with the statements `<urn:{name}> <urn:p> <urn:o>`, one commit
+    /// each.
+    fn store_of(dir: &Path, names: &[&str]) -> crate::StoreService {
+        let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir)).unwrap();
+        for name in names {
+            let mut tx = store.engine().transaction();
+            let node = |name: &str| nrese_rdf::NamedNode::new_unchecked(format!("urn:{name}"));
+            let quad = nrese_rdf::Quad::new(
+                node(name),
+                node("p"),
+                node("o"),
+                nrese_rdf::GraphName::DefaultGraph,
+            );
+            tx.insert(quad.as_ref());
+            tx.commit().unwrap();
+        }
+        store
+    }
+
+    /// Spec (`docs/ops/backups.md`, image backups: a backup's image and manifest, which a
+    /// restore checks against each other): a second backup into a folder while the first is
+    /// written there is refused, and the first, reported done, restores its own store's
+    /// statements. The second runs where the first's image is written and its manifest isn't
+    /// (a test's hook). Rows: the two stores at one revision, and at two.
+    #[test]
+    fn a_second_backup_into_a_folder_being_written_is_refused() {
+        let mut wrong = Vec::new();
+        for (row, theirs) in [
+            ("one revision", &["theirs"][..]),
+            ("two revisions", &["theirs", "more"][..]),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let backup = root.path().join("backup");
+            let ours = store_of(&root.path().join("ours"), &["ours"]);
+            let other = store_of(&root.path().join("theirs"), theirs);
+            let second = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let (record, folder) = (std::rc::Rc::clone(&second), backup.clone());
+            BETWEEN.set(Some(Box::new(move || {
+                *record.borrow_mut() = Some(other.backup_image(&folder));
+            })));
+            let first = ours.backup_image(&backup);
+            BETWEEN.set(None);
+            let Some(second) = second.borrow_mut().take() else {
+                panic!("{row}: the set-up: the second backup ran");
+            };
+            if second.is_ok() {
+                wrong.push(format!("{row}: the second backup reported done"));
+            }
+            if let Err(error) = first {
+                wrong.push(format!("{row}: the first backup: {error}"));
+                continue;
+            }
+            let target = root.path().join("restored");
+            if let Err(error) = restore_image(&backup, &target) {
+                wrong.push(format!("{row}: the first backup's restore: {error}"));
+                continue;
+            }
+            let restored = crate::StoreService::new(crate::StoreConfig::on_disk(&target)).unwrap();
+            let holds = |name: &str| {
+                let ask = format!("ASK {{ <urn:{name}> <urn:p> <urn:o> }}");
+                let answer = restored.execute_query_str(&ask).unwrap();
+                String::from_utf8_lossy(&answer.payload).contains("true")
+            };
+            if !holds("ours") || holds("theirs") {
+                wrong.push(format!(
+                    "{row}: the first backup restores ours {}, theirs {}",
+                    holds("ours"),
+                    holds("theirs")
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 
     /// A manifest naming its image by a path out of the backup (a tampered archive or
     /// primary) is refused before the name is used: nothing outside is read or written.

@@ -619,6 +619,8 @@ impl Catalog {
             let synced = crate::metadata::sync(root)
                 .inspect_err(|error| tracing::warn!(dir = %root.display(), %error, "folder not synced: no old trash deleted and no removal mark beside no directory cleared at this start"))
                 .is_ok();
+            #[cfg(test)]
+            let entries = entries.map(removal::tests::listed);
             let entries: Vec<_> = entries.flatten().collect();
             let name = |entry: &std::fs::DirEntry| entry.file_name().to_str().map(str::to_owned);
             // Removals that didn't finish (files still held when they ran): finished now.

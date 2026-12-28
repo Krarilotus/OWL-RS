@@ -877,3 +877,55 @@ fn a_restore_comes_after_the_removal_of_its_name() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A start of the catalogue on the data directory `dir`, its error kept.
+fn started(dir: &Path) -> Result<Catalog, CatalogError> {
+    let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir)).unwrap();
+    Catalog::open(
+        store,
+        nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default()),
+    )
+}
+
+/// Spec (`Catalog::open`): a folder of repositories that isn't there means no repositories; one
+/// that can't be listed (here a file lies in its place) ends the start, its error naming the
+/// folder, rather than serve none of the repositories without a word.
+#[test]
+fn a_start_that_cant_list_the_folder_of_repositories_stops_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repositories");
+    let none = started(dir.path()).expect("the guard: no folder, no repositories");
+    assert!(none.list().is_empty(), "the guard");
+    drop(none);
+    std::fs::write(&root, b"not a folder").unwrap();
+    let Err(error) = started(dir.path()) else {
+        panic!("a start that can't list {} opened", root.display());
+    };
+    assert!(
+        error.to_string().contains(&root.display().to_string()),
+        "{error}"
+    );
+}
+
+/// Spec (`Catalog::open`): a start whose listing of the folder of repositories yields an error
+/// in place of an entry (a test's hook) ends, its error naming the folder, rather than leave
+/// that entry's repository neither served nor listed unavailable.
+#[test]
+fn a_start_whose_listing_cant_read_an_entry_stops_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repositories");
+    with_statement(&on_disk(dir.path()), "live");
+    crate::removal::tests::UNREADABLE.set(vec!["live".to_owned()]);
+    let opened = started(dir.path());
+    crate::removal::tests::UNREADABLE.set(Vec::new());
+    let Err(error) = opened else {
+        panic!(
+            "a start whose listing of {} couldn't read an entry opened",
+            root.display()
+        );
+    };
+    assert!(
+        error.to_string().contains(&root.display().to_string()),
+        "{error}"
+    );
+}
