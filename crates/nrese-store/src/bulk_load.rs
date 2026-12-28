@@ -371,7 +371,7 @@ pub(crate) fn bulk_load(
         }
         (Some(collector), _) => collector.commit(),
     };
-    let summary = summary?;
+    // Told also where a later step of an installed load failed: its list is kept.
     if quarantined.count > 0 {
         tracing::warn!(
             records = quarantined.count,
@@ -381,6 +381,7 @@ pub(crate) fn bulk_load(
             "the load quarantined statements it couldn't read"
         );
     }
+    let summary = summary?;
     Ok(BulkLoadReport {
         revision: summary.revision,
         published,

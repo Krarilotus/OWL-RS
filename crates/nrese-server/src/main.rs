@@ -779,9 +779,8 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
             .map_or(GraphTarget::DefaultGraph, GraphTarget::NamedGraph),
         invalid: load.invalid,
     };
-    let report =
-        store.bulk_load_with(&request, progress).map_err(|error| {
-            match error {
+    let report = store.bulk_load_with(&request, progress);
+    let report = report.map_err(|error| match error {
         nrese_store::StoreError::LoadQuarantineNotRecorded(error) => {
             anyhow::Error::msg(error.unpublished_message("load"))
         }
@@ -796,8 +795,7 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
             ),
             None => anyhow::Error::new(error).context("bulk load failed"),
         },
-    }
-        })?;
+    })?;
     let seconds = report.elapsed.as_secs_f64();
     tracing::info!(
         revision = report.revision,
