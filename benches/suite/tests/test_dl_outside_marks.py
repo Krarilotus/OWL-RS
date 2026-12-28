@@ -77,10 +77,13 @@ class OutsideMarks(unittest.TestCase):
                 self.assertEqual(exit_code, code, "SPEC outside-exit: the test binary's, the counts never change it")
 
     def test_a_run_in_which_nothing_was_compared_is_not_clean(self):
-        # Spec (outside.sh: rows without a reference's answer are no evidence of agreement): where no case had a query judged, of
-        # however few cases, the run doesn't end as clean; a failure it found keeps its own exit.
-        refused = [row(0, "q", "reference-undecided", "reference-undecided"), row(0, "write", "agree", "pass"), row(1, "q", "reference-gap", "reference-gap")]
+        # Spec (outside.sh: rows without a reference's answer are no evidence of agreement): where no reference answered, of
+        # however few cases, the run doesn't end as clean; a judged write, a case's only row, is a comparison; a failure
+        # it found keeps its own exit.
+        refused = [row(0, "q", "reference-undecided", "reference-undecided"), row(1, "q", "reference-gap", "reference-gap")]
+        writes = [row(0, "write", "agree", "pass"), row(1, "write", "agree", "pass")]
         for what, rows, code, ends in (("every query refused", refused, 0, 7), ("one judged beside them", [*refused, row(1, "r", "agree", "pass")], 0, 0),
+                                       ("writes alone judged", writes, 0, 0),
                                        ("refused, and a failure found", refused, 101, 101)):
             with self.subTest(what):
                 self.assertEqual(self.counts(rows, 2, code)[1], ends, "SPEC outside-nothing-compared")
