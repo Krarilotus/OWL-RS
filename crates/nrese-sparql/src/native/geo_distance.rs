@@ -8,9 +8,9 @@
 //! 30, is held against the other's sides.
 //!
 //! A geodesic costs as much as a dozen looks by a formula that is off by less than [`OFF`]. So the
-//! shapes are searched twice: first by the formula alone, which tells about how near they are, then
-//! for the places that can still be the nearest, and only these are measured. On sides of many
-//! degrees a few millionths of the distance can be lost, else nothing that a number shows.
+//! shapes are searched by the formula, and only the places that can still be the nearest are
+//! measured ([`Finalists`]). On sides of many degrees a few millionths of the distance can be lost,
+//! else nothing that a number shows.
 
 use geo::{
     BoundingRect, Coord, CoordsIter, Distance, Geodesic, GeodesicBearing, Geometry,
@@ -21,7 +21,7 @@ const RADIUS: f64 = 6_378_137.0;
 const FLATTENING: f64 = 1.0 / 298.257_223_563;
 const ECCENTRICITY_SQUARED: f64 = FLATTENING * (2.0 - FLATTENING);
 
-/// More than [`Corner::about`] is off, as a share of the distance: 1.3e-5 was the most found.
+/// More than [`Place::about`] is off, as a share of the distance: 1.3e-5 was the most found.
 const OFF: f64 = 5e-5;
 
 /// Nowhere is the globe bent more than this sphere: no geodesic is shorter than the way on it.
@@ -49,9 +49,7 @@ pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64
             return Some(0.0);
         }
     }
-    let (about, _) = search(a, b, f64::INFINITY, false);
-    let (_, nearest) = search(a, b, about * (1.0 + 4.0 * OFF), true);
-    let metres = nearest.map_or(about, |pair| pair.metres);
+    let metres = search(a, b);
     metres.is_finite().then_some(metres)
 }
 
@@ -62,34 +60,23 @@ pub(super) fn on_globe(shape: &Geometry<f64>) -> bool {
     shape.coords_iter().all(within)
 }
 
-/// Two places and the geodesic between them.
-#[derive(Clone, Copy)]
-struct Pair {
-    ends: [Coord<f64>; 2],
-    metres: f64,
-}
-
-/// How near the shapes are, or `bound` if that is less: by the formula, or measured, and then with the
-/// nearest pair.
-fn search(a: &Geometry<f64>, b: &Geometry<f64>, bound: f64, measured: bool) -> (f64, Option<Pair>) {
-    let (mut least, mut nearest) = (bound, None);
+/// How near two shapes are that don't meet.
+fn search(a: &Geometry<f64>, b: &Geometry<f64>) -> f64 {
+    let mut finalists = Finalists::new();
     for (from, to) in [(a, b), (b, a)] {
         // Looking a little beyond the least tells how far the next places can be passed over: that
         // pays on a walk of many.
-        let ahead = if from.coords_count() > 256 {
-            1.125
-        } else {
-            1.0
-        };
+        let ahead = if from.coords_count() > 32 { 1.125 } else { 1.0 };
         // The place looked from last, and what the other shape is away from it at least.
         let mut last: Option<(Coord<f64>, f64)> = None;
         let mut hold = |at| {
             // From here it is nearer than that by no more than the way between the two.
-            if last.is_some_and(|(there, away)| away - at_most(at - there) >= least) {
+            let bound = finalists.bound();
+            if last.is_some_and(|(there, away)| away - at_most(at - there) >= bound) {
                 return;
             }
-            let mut corner = Corner::new(at, least * ahead, measured, nearest);
-            if least.is_infinite() {
+            let mut corner = Corner::new(at, bound, ahead);
+            if bound.is_infinite() {
                 // The side that looks nearest goes first: most others then lie out of reach.
                 let mut first = (f64::INFINITY, None);
                 each_side(to, &mut |side| {
@@ -98,17 +85,17 @@ fn search(a: &Geometry<f64>, b: &Geometry<f64>, bound: f64, measured: bool) -> (
                         first = (square, Some(side));
                     }
                 });
-                first.1.into_iter().for_each(|side| corner.side(side));
+                if let Some(side) = first.1 {
+                    corner.side(side, &mut finalists);
+                }
             }
-            each_side(to, &mut |side| corner.side(side));
-            least = least.min(corner.least);
-            nearest = corner.nearest;
+            each_side(to, &mut |side| corner.side(side, &mut finalists));
             last = Some((at, corner.least));
         };
         from.coords_iter().for_each(&mut hold);
         each_side(from, &mut |side| {
-            let long = degrees(side);
-            let n = if measured && long > 30.0 {
+            let long = degrees(side.start, side.end);
+            let n = if long > 30.0 {
                 (long / 10.0).ceil() as i32
             } else {
                 1
@@ -116,7 +103,83 @@ fn search(a: &Geometry<f64>, b: &Geometry<f64>, bound: f64, measured: bool) -> (
             (1..n).for_each(|i| hold(along(side.start, side.end, f64::from(i) / f64::from(n))));
         });
     }
-    (least, nearest)
+    finalists.measure();
+    finalists.metres
+}
+
+/// A place that can be the nearest to a corner: that share of the way from `a` to `b`, what the formula
+/// says, and whether the way to the corner leads clearly off the piece there.
+struct Finalist {
+    corner: Place,
+    a: Coord<f64>,
+    b: Coord<f64>,
+    share: f64,
+    about: f64,
+    off: bool,
+}
+
+/// How near the shapes are as far as is known, by the formula and measured, and what waits to be
+/// measured.
+struct Finalists {
+    about: f64,
+    metres: f64,
+    /// The two places measured nearest.
+    nearest: Option<[Coord<f64>; 2]>,
+    held: Vec<Finalist>,
+}
+
+impl Finalists {
+    const ROOM: usize = 8;
+
+    fn new() -> Self {
+        Finalists {
+            about: f64::INFINITY,
+            metres: f64::INFINITY,
+            nearest: None,
+            held: Vec::with_capacity(Self::ROOM),
+        }
+    }
+
+    /// What is no nearer than this can't be the nearest.
+    fn bound(&self) -> f64 {
+        (self.about * (1.0 + 4.0 * OFF)).min(self.metres * (1.0 + 2.0 * OFF))
+    }
+
+    fn take(&mut self, finalist: Finalist) {
+        self.about = self.about.min(finalist.about);
+        if self.held.len() == Self::ROOM {
+            self.measure();
+        }
+        self.held.push(finalist);
+    }
+
+    fn measure(&mut self) {
+        for Finalist {
+            corner,
+            a,
+            b,
+            share,
+            about,
+            off,
+        } in self.held.drain(..)
+        {
+            let ends = [corner.at, corner.plus(along(a, b, share))];
+            // Not what can't be the nearest any more, nor the nearest pair from its other end.
+            if about * (1.0 - OFF) >= self.metres.min(self.about * (1.0 + 2.0 * OFF))
+                || self.nearest == Some([ends[1], ends[0]])
+            {
+                continue;
+            }
+            let metres = if off {
+                Geodesic.distance(Point(ends[0]), Point(ends[1]))
+            } else {
+                corner.walk(a, b, share, 1e-6, Place::geodesic).0
+            };
+            if metres < self.metres {
+                (self.metres, self.nearest) = (metres, Some(ends));
+            }
+        }
+    }
 }
 
 /// Every side of the shape; a point is a side without length.
@@ -135,9 +198,9 @@ fn each_side(shape: &Geometry<f64>, each: &mut dyn FnMut(Line<f64>)) {
     }
 }
 
-/// How many degrees a side is long, along or up.
-fn degrees(side: Line<f64>) -> f64 {
-    side.dx().abs().max(side.dy().abs())
+/// How many degrees it is from one to the other, along or up.
+fn degrees(a: Coord<f64>, b: Coord<f64>) -> f64 {
+    (b.x - a.x).abs().max((b.y - a.y).abs())
 }
 
 /// The place that share of the way from `a` to `b`: at the end `b` itself, as the next side has it.
@@ -174,152 +237,60 @@ fn foot(a: Coord<f64>, b: Coord<f64>, [x, y]: [f64; 2]) -> (f64, f64) {
     (t, u * u + v * v)
 }
 
-/// What a look from a place at the corner tells: the metres, and the way there as east and north, one
+/// What a look from a place at a corner tells: the metres, and the way there as east and north, one
 /// long together.
 type Look = (f64, [f64; 2]);
 
-/// A corner of one shape, and how near the other is to it as far as is known. Places on the other are
-/// given from this corner on.
-struct Corner {
+/// A corner, with the sine and cosine of its latitude. Places on the other shape are given from it on.
+#[derive(Clone, Copy)]
+struct Place {
     at: Coord<f64>,
-    /// The sine and cosine of its latitude, and the metres to a degree there.
     trig: (f64, f64),
-    scale: [f64; 2],
-    least: f64,
-    /// No way shorter than `least` has fewer metres to a degree than these: it doesn't reach a
-    /// latitude where a degree of longitude is shorter.
-    floor: [f64; 2],
-    /// `least` in degrees of longitude and of latitude, by `floor`.
-    reach: [f64; 2],
-    /// The place looked at last, and what it is away at least.
-    last: Option<(Coord<f64>, f64)>,
-    /// Whether what can be the nearest is measured, the place measured last, and the nearest pair.
-    measured: bool,
-    seen: Option<(Coord<f64>, f64)>,
-    nearest: Option<Pair>,
 }
 
-impl Corner {
-    fn new(at: Coord<f64>, least: f64, measured: bool, nearest: Option<Pair>) -> Self {
-        let trig = at.y.to_radians().sin_cos();
-        let mut corner = Corner {
-            at,
-            trig,
-            scale: per_degree(trig),
-            least,
-            floor: [0.0; 2],
-            reach: [0.0; 2],
-            last: None,
-            measured,
-            seen: None,
-            nearest,
-        };
-        corner.set(least);
-        corner
+impl Place {
+    /// The look by the formula of Andoyer and Lambert, the way on a sphere corrected to the first order
+    /// in the flattening. It fails for places nearly opposite: past 15,000 km the geodesic is taken.
+    fn about(&self, there: Coord<f64>, (sin, cos): (f64, f64)) -> Look {
+        let (corner_sin, corner_cos) = self.trig;
+        let (turn_sin, turn_cos) = (-there.x).to_radians().sin_cos();
+        let east = corner_cos * turn_sin;
+        let north = cos * corner_sin - sin * corner_cos * turn_cos;
+        let across = (east * east + north * north).sqrt();
+        let ahead = sin * corner_sin + cos * corner_cos * turn_cos;
+        let way = across.atan2(ahead);
+        if way > 2.35 {
+            return self.geodesic(there, (sin, cos));
+        }
+        if across == 0.0 {
+            return (0.0, [0.0; 2]);
+        }
+        let ratio = across / way;
+        let sum = (3.0 * ratio - 1.0) / (1.0 + ahead) * ((sin + corner_sin) / 2.0).powi(2);
+        let difference = (3.0 * ratio + 1.0) * (1.0 + ahead) / (across * across)
+            * ((sin - corner_sin) / 2.0).powi(2);
+        let metres = RADIUS * way * (1.0 + FLATTENING * (sum - difference));
+        (metres, [east / across, north / across])
     }
 
-    fn set(&mut self, least: f64) {
-        // A degree of latitude is shortest at the equator.
-        let latitude = (RADIUS * (1.0 - ECCENTRICITY_SQUARED)).to_radians();
-        let farthest = self.at.y.abs() + least / latitude;
-        let longitude = if farthest < 90.0 {
-            per_degree(farthest.to_radians().sin_cos())[0]
-        } else {
-            0.0
-        };
-        self.least = least;
-        self.floor = [longitude, latitude];
-        self.reach = [least / longitude, least / latitude];
-    }
-
-    /// Whether the line between the two stays out of the box that `reach` spans, on every way round
-    /// the globe.
-    fn out_of_reach(&self, a: Coord<f64>, b: Coord<f64>) -> bool {
-        let [x, y] = self.reach;
-        let (west, east) = (a.x.min(b.x), a.x.max(b.x));
-        a.y.min(b.y) > y
-            || a.y.max(b.y) < -y
-            || (west > x && east < 360.0 - x)
-            || (east < -x && west > x - 360.0)
-    }
-
-    /// Whether every place between the two is at least `least` away.
-    fn beyond(&self, a: Coord<f64>, b: Coord<f64>) -> bool {
-        self.last
-            .is_some_and(|(there, away)| away - farther_end(a, b, there) >= self.least)
-            || foot(a, b, self.floor).1 >= self.least * self.least
-    }
-
-    /// Takes the side in, each way round the globe on which it comes within 180 degrees.
-    fn side(&mut self, side: Line<f64>) {
-        let (a, b) = (side.start - self.at, side.end - self.at);
-        if self.out_of_reach(a, b) {
-            return;
-        }
-        let (west, east) = (a.x.min(b.x), a.x.max(b.x));
-        let turns = if west >= -180.0 && east <= 180.0 {
-            0..=0
-        } else {
-            ((-180.0 - east) / 360.0).ceil() as i32..=((180.0 - west) / 360.0).floor() as i32
-        };
-        // From far away a longer piece can have more than one nearest place.
-        let pieces = (degrees(side) / 5.0).ceil().max(1.0);
-        for turn in turns {
-            let turn = geo::coord! { x: 360.0 * f64::from(turn), y: 0.0 };
-            let end = |n: i32| along(a + turn, b + turn, f64::from(n) / pieces);
-            (0..pieces as i32).for_each(|n| self.piece(end(n), end(n + 1)));
-        }
-    }
-
-    fn piece(&mut self, a: Coord<f64>, b: Coord<f64>) {
-        if self.beyond(a, b) {
-            return;
-        }
-        let (t, _) = foot(a, b, self.scale);
-        if self.least > 1e7 {
-            // Farther than the formula goes a sphere can still rule the piece out.
-            let there = along(a, b, t);
-            let away = INNER_SPHERE.distance(Point(self.at), Point(self.at + there));
-            if away - farther_end(a, b, there) >= self.least {
-                self.last = Some((there, away));
-                return;
-            }
-        }
-        let (mut metres, mut t, mut slope) = self.walk(a, b, t, 1e-3, Self::about);
-        if metres > 1.9e7 {
-            // Nearly opposite it can be least at an end that the walk leads away from.
-            for (end, there, out) in [(0.0, a, -1.0), (1.0, b, 1.0)] {
-                let (away, _) = self.about(there, self.latitude(there));
-                if away < metres {
-                    (metres, t, slope) = (away, end, out);
-                }
-            }
-        }
-        let there = along(a, b, t);
-        self.last = Some((there, metres * (1.0 - OFF)));
-        if metres * (1.0 - OFF) >= self.least {
-            return;
-        }
-        // At an end from which the way leads clearly off the piece there is nothing to walk.
-        let off = a == b || (t == 0.0 && slope < -0.02) || (t == 1.0 && slope > 0.02);
-        match (self.measured, off) {
-            (false, _) if metres < self.least => self.set(metres),
-            (false, _) => {}
-            (true, true) => self.measure(there),
-            (true, false) => _ = self.walk(a, b, t, 1e-6, Self::geodesic),
-        }
+    /// The look by the geodesic.
+    fn geodesic(&self, there: Coord<f64>, _: (f64, f64)) -> Look {
+        let place = Point(self.plus(there));
+        let (bearing, metres) = place.geodesic_bearing_distance(Point(self.at));
+        let (east, north) = bearing.to_radians().sin_cos();
+        (metres, [east, north])
     }
 
     /// From that share of the piece on along it, until a look says that the way to the corner stands
     /// square to it, or leads off its end, but for so small a share of the distance. Tells the metres
     /// and the share of the nearest place looked from, and the cosine between the piece and the way.
     fn walk(
-        &mut self,
+        &self,
         a: Coord<f64>,
         b: Coord<f64>,
         mut t: f64,
         fine: f64,
-        look: fn(&mut Self, Coord<f64>, (f64, f64)) -> Look,
+        look: fn(&Self, Coord<f64>, (f64, f64)) -> Look,
     ) -> (f64, f64, f64) {
         let (mut nearest, mut last) = ((f64::INFINITY, t, 0.0), None::<[f64; 2]>);
         for _ in 0..4 {
@@ -349,78 +320,157 @@ impl Corner {
         nearest
     }
 
-    /// The sine and cosine of that place's latitude. The sum can round to past a pole.
+    /// Where that is on the globe. The sum can round to past a pole.
+    fn plus(&self, there: Coord<f64>) -> Coord<f64> {
+        geo::coord! { x: self.at.x + there.x, y: (self.at.y + there.y).clamp(-90.0, 90.0) }
+    }
+
+    /// The sine and cosine of its latitude.
     fn latitude(&self, there: Coord<f64>) -> (f64, f64) {
-        (self.at.y + there.y)
-            .clamp(-90.0, 90.0)
-            .to_radians()
-            .sin_cos()
+        self.plus(there).y.to_radians().sin_cos()
+    }
+}
+
+/// How near the other shape is to a corner, as far as is known.
+struct Corner {
+    place: Place,
+    /// Metres to a degree here.
+    scale: [f64; 2],
+    /// What is no nearer than this needs no look, and how many times the finalists' bound it is.
+    least: f64,
+    ahead: f64,
+    /// No way shorter than `least` has fewer metres to a degree than these: it doesn't reach a
+    /// latitude where a degree of longitude is shorter.
+    floor: [f64; 2],
+    /// `least` in degrees of longitude and of latitude, by `floor`.
+    reach: [f64; 2],
+    /// The place looked at last, and what it is away at least.
+    last: Option<(Coord<f64>, f64)>,
+}
+
+impl Corner {
+    fn new(at: Coord<f64>, bound: f64, ahead: f64) -> Self {
+        let trig = at.y.to_radians().sin_cos();
+        let mut corner = Corner {
+            place: Place { at, trig },
+            scale: per_degree(trig),
+            least: f64::INFINITY,
+            ahead,
+            floor: [0.0; 2],
+            reach: [f64::INFINITY; 2],
+            last: None,
+        };
+        corner.set(bound * ahead);
+        corner
     }
 
-    /// The look by the formula of Andoyer and Lambert, the way on a sphere corrected to the first order
-    /// in the flattening. It fails for places nearly opposite: past 15,000 km the geodesic is taken.
-    fn about(&mut self, there: Coord<f64>, (sin, cos): (f64, f64)) -> Look {
-        let (corner_sin, corner_cos) = self.trig;
-        let (turn_sin, turn_cos) = (-there.x).to_radians().sin_cos();
-        let east = corner_cos * turn_sin;
-        let north = cos * corner_sin - sin * corner_cos * turn_cos;
-        let across = (east * east + north * north).sqrt();
-        let ahead = sin * corner_sin + cos * corner_cos * turn_cos;
-        let way = across.atan2(ahead);
-        if way > 2.35 {
-            return self.geodesic(there, (sin, cos));
+    fn set(&mut self, least: f64) {
+        // A degree of latitude is shortest at the equator.
+        let latitude = (RADIUS * (1.0 - ECCENTRICITY_SQUARED)).to_radians();
+        let farthest = self.place.at.y.abs() + least / latitude;
+        let longitude = if farthest < 90.0 {
+            per_degree(farthest.to_radians().sin_cos())[0]
+        } else {
+            0.0
+        };
+        self.least = least;
+        self.floor = [longitude, latitude];
+        self.reach = [least / longitude, least / latitude];
+    }
+
+    /// Whether the line between the two stays out of the box that `reach` spans, on every way round
+    /// the globe.
+    fn out_of_reach(&self, a: Coord<f64>, b: Coord<f64>) -> bool {
+        let [x, y] = self.reach;
+        let (west, east) = (a.x.min(b.x), a.x.max(b.x));
+        a.y.min(b.y) > y
+            || a.y.max(b.y) < -y
+            || (west > x && east < 360.0 - x)
+            || (east < -x && west > x - 360.0)
+    }
+
+    /// Whether every place between the two is at least `least` away.
+    fn beyond(&self, a: Coord<f64>, b: Coord<f64>) -> bool {
+        self.last
+            .is_some_and(|(there, away)| away - farther_end(a, b, there) >= self.least)
+            || foot(a, b, self.floor).1 >= self.least * self.least
+    }
+
+    /// Takes the side in, each way round the globe on which it comes within 180 degrees.
+    fn side(&mut self, side: Line<f64>, finalists: &mut Finalists) {
+        let (a, b) = (side.start - self.place.at, side.end - self.place.at);
+        if self.out_of_reach(a, b) {
+            return;
         }
-        if across == 0.0 {
-            return (0.0, [0.0; 2]);
+        let (west, east) = (a.x.min(b.x), a.x.max(b.x));
+        if west >= -180.0 && east <= 180.0 {
+            return self.stretch(a, b, finalists);
         }
-        let ratio = across / way;
-        let sum = (3.0 * ratio - 1.0) / (1.0 + ahead) * ((sin + corner_sin) / 2.0).powi(2);
-        let difference = (3.0 * ratio + 1.0) * (1.0 + ahead) / (across * across)
-            * ((sin - corner_sin) / 2.0).powi(2);
-        let metres = RADIUS * way * (1.0 + FLATTENING * (sum - difference));
-        (metres, [east / across, north / across])
-    }
-
-    /// The look by the geodesic.
-    fn geodesic(&mut self, there: Coord<f64>, _: (f64, f64)) -> Look {
-        let place = self.place(there);
-        let (bearing, metres) = Point(place).geodesic_bearing_distance(Point(self.at));
-        self.found(there, place, metres);
-        let (east, north) = bearing.to_radians().sin_cos();
-        (metres, [east, north])
-    }
-
-    /// Measures the place, if it wasn't just now and isn't the other end of the nearest pair.
-    fn measure(&mut self, there: Coord<f64>) {
-        let place = self.place(there);
-        let known = self.seen.is_some_and(|(seen, _)| seen == there)
-            || self
-                .nearest
-                .is_some_and(|pair| pair.ends == [place, self.at]);
-        if !known {
-            self.found(
-                there,
-                place,
-                Geodesic.distance(Point(self.at), Point(place)),
-            );
+        let first = ((-180.0 - east) / 360.0).ceil() as i32;
+        let last = ((180.0 - west) / 360.0).floor() as i32;
+        for turn in first..=last {
+            let turn = geo::coord! { x: 360.0 * f64::from(turn), y: 0.0 };
+            self.stretch(a + turn, b + turn, finalists);
         }
     }
 
-    fn place(&self, there: Coord<f64>) -> Coord<f64> {
-        let place = self.at + there;
-        geo::coord! { x: place.x, y: place.y.clamp(-90.0, 90.0) }
+    fn stretch(&mut self, a: Coord<f64>, b: Coord<f64>, finalists: &mut Finalists) {
+        if self.beyond(a, b) {
+            return;
+        }
+        let long = degrees(a, b);
+        if long <= 5.0 {
+            return self.piece(a, b, finalists);
+        }
+        // From far away a longer piece can have more than one nearest place.
+        let pieces = (long / 5.0).ceil();
+        for n in 0..pieces as i32 {
+            let [a, b] = [n, n + 1].map(|n| along(a, b, f64::from(n) / pieces));
+            if !self.beyond(a, b) {
+                self.piece(a, b, finalists);
+            }
+        }
     }
 
-    fn found(&mut self, there: Coord<f64>, place: Coord<f64>, metres: f64) {
-        self.seen = Some((there, metres));
-        if self.measured && self.nearest.is_none_or(|pair| metres < pair.metres) {
-            self.nearest = Some(Pair {
-                ends: [self.at, place],
-                metres,
-            });
+    fn piece(&mut self, a: Coord<f64>, b: Coord<f64>, finalists: &mut Finalists) {
+        let (t, _) = foot(a, b, self.scale);
+        if self.least > 1e7 {
+            // Farther than the formula goes a sphere can still rule the piece out.
+            let there = along(a, b, t);
+            let away = INNER_SPHERE.distance(Point(self.place.at), Point(self.place.at + there));
+            if away - farther_end(a, b, there) >= self.least {
+                self.last = Some((there, away));
+                return;
+            }
         }
-        if metres < self.least {
-            self.set(metres);
+        let (mut about, mut share, mut slope) = self.place.walk(a, b, t, 1e-3, Place::about);
+        if about > 1.9e7 {
+            // Nearly opposite it can be least at an end that the walk leads away from.
+            for (end, there, out) in [(0.0, a, -1.0), (1.0, b, 1.0)] {
+                let (metres, _) = self.place.about(there, self.place.latitude(there));
+                if metres < about {
+                    (about, share, slope) = (metres, end, out);
+                }
+            }
+        }
+        let away = about * (1.0 - OFF);
+        self.last = Some((along(a, b, share), away));
+        if away >= self.least {
+            return;
+        }
+        let off = a == b || (share == 0.0 && slope < -0.02) || (share == 1.0 && slope > 0.02);
+        let corner = self.place;
+        finalists.take(Finalist {
+            corner,
+            a,
+            b,
+            share,
+            about,
+            off,
+        });
+        let least = finalists.bound() * self.ahead;
+        if least < self.least {
+            self.set(least);
         }
     }
 }
@@ -511,7 +561,10 @@ mod tests {
                 y: ((share(0.414_213_562) * 2.0 - 1.0) * size).clamp(-90.0 - at.y, 90.0 - at.y),
             };
             let metres = Geodesic.distance(Point(at), Point(at + there));
-            let mut corner = Corner::new(at, f64::INFINITY, false, None);
+            let corner = Place {
+                at,
+                trig: at.y.to_radians().sin_cos(),
+            };
             let (about, _) = corner.about(there, corner.latitude(there));
             assert!(
                 (about - metres).abs() <= OFF / 2.0 * metres + 1e-9,
