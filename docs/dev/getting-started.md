@@ -209,7 +209,7 @@ example under `crates/nrese-reasoner/src/tests`.
 
 The aim is that runtime code stays focused on runtime behaviour, that tests stay close to the
 concern they check and that private module behaviour can be tested without bloating production
-files. Shared minimal RDF fixtures live under `fixtures/ontologies/` and exercise service-level
+files. Shared minimal RDF fixtures live under `crates/nrese-store/tests/fixtures/` and exercise service-level
 behaviour with real Turtle input.
 
 The convention follows Cargo's split between unit and integration tests.
