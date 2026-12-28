@@ -9,8 +9,9 @@
 //!
 //! Along a parallel the way to a corner grows with the difference in longitude, on every globe that is
 //! the same all round: the place nearest in longitude is the nearest. Along a meridian there is one
-//! nearest place, but for one about 90 degrees away. So the sides of a box take one search each,
-//! however wide it is; a slanted side takes one every five degrees.
+//! nearest place; about 90 degrees away the flattening decides, and farther it is an end. So the
+//! sides of a box take one search each, however wide it is; a slanted side takes one every five
+//! degrees.
 //!
 //! A geodesic costs as much as a dozen looks by a formula that is off by less than [`OFF`]. So the
 //! shapes are searched by the formula, and only the places that can still be the nearest are
@@ -432,7 +433,8 @@ impl Corner {
     /// second the least of the latitudes between these two: that is at one of them.
     fn across(&self, south: f64, north: f64) -> f64 {
         let (sin, cos) = self.place.trig;
-        // No more than the cosine there, as sin(x) is between x - x³ / 6 and x.
+        // No more than the cosine there, as cos(x) is at least 1 - x² / 2, and sin(x) between x - x³ / 6
+        // and x.
         let cosine = |up: f64| {
             let up = up.to_radians();
             let turned = -sin * up;
@@ -711,6 +713,18 @@ mod tests {
                 "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 5 4, 8 2, 8 8, 2 8, 2 2))",
                 "LINESTRING(4 4.5, 6 4.5)",
                 55_290.191,
+            ),
+            (
+                "leapt over by the latitude alone",
+                "MULTIPOINT((-113 90), (-109 84), (-114 89))",
+                "MULTIPOINT((-115 82), (-114 87), (-118 89))",
+                7_795.724,
+            ),
+            (
+                "a box that ends near a pole",
+                "LINESTRING(-29 -55, -39 -90)",
+                "LINESTRING(-58 -87, -148 27)",
+                113_482.741,
             ),
         ] {
             for found in [metres(a, b), metres(b, a)] {
