@@ -839,11 +839,14 @@ fn an_update_writes_for_the_rows_that_pass_a_filter_around_the_group() {
 /// Spec: SPARQL 1.1 §18.5: as for the places above, where another part stands between the call and an
 /// OPTIONAL that is a search.
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn an_endpoint_is_not_asked_past_another_part_before_an_optional_search() {
     for more in SIZES {
         let world = World::new(DOWN, None, more);
-        for between in ["OPTIONAL { ?a :is ?k }", "BIND(1 AS ?one)"] {
+        for between in [
+            "OPTIONAL { ?a :is ?k }",
+            "BIND(1 AS ?one)",
+            "MINUS { ?a :no ?k }",
+        ] {
             let query = format!(
                 "SELECT ?a ?c {{ {{ SELECT * {{ ?a :emb ?v ; :ep ?ep . SERVICE ?ep {{ ?a :q ?c }} {between}
                  OPTIONAL {{ {SEARCH} }} }} }} FILTER(?a = :none) }}"

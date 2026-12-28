@@ -2989,11 +2989,19 @@ impl<'a> Context<'a> {
     }
 
     /// `pattern` under `filter`, which the group with a SERVICE in it is given ([`Self::service_join`]).
+    /// Past a BIND, an OPTIONAL or a MINUS it isn't: the rows there are read ahead of a call.
     fn eval_under(&self, pattern: &GraphPattern, filter: &Expression) -> NativeResult<Solutions> {
-        if !with_service(pattern) {
-            return self.eval(pattern);
+        let part = std::slice::from_ref(pattern);
+        if with_service(pattern) {
+            self.eval_by(pattern, |_| self.eval_with_service(pattern, Some(filter)))
+        } else if !self.as_written
+            && passing::calls_endpoint(pattern)
+            && self.none_passes(part, filter, false)?
+        {
+            self.eval_by(pattern, |_| self.emptied(part, false))
+        } else {
+            self.eval(pattern)
         }
-        self.eval_by(pattern, |_| self.eval_with_service(pattern, Some(filter)))
     }
 
     /// A pattern [`with_service`]: the SERVICE gets the values that the rest binds. A search in an
@@ -3135,7 +3143,10 @@ impl<'a> Context<'a> {
                     self.filter(solutions, expr)
                 }
                 other => {
-                    let solutions = self.eval_under(other, expr)?;
+                    let solutions = match with_service(other) {
+                        true => self.eval_under(other, expr)?,
+                        false => self.eval(other)?,
+                    };
                     self.filter(solutions, expr)
                 }
             },
