@@ -1140,23 +1140,29 @@ impl Rewriter<'_> {
             .filter_map(|(free, end)| stands(end).filter(|_| !free))
             .collect();
         let mut terms: Vec<TermPattern> = Vec::new();
-        let var = |t: &TermPattern, terms: &mut Vec<TermPattern>| -> u32 {
+        let mut known: HashMap<TermPattern, usize> = HashMap::new();
+        let few = patterns.len() <= pushdown::LOOKED_THROUGH;
+        let mut var = |t: &TermPattern, terms: &mut Vec<TermPattern>| -> u32 {
             let kept = stands(t).filter(|v| kept.contains(v));
-            let t = &kept.map_or_else(|| t.clone(), Into::into);
-            match terms.iter().position(|x| x == t) {
-                Some(at) => at as u32,
-                None => {
-                    terms.push(t.clone());
-                    (terms.len() - 1) as u32
+            let t = kept.map_or_else(|| t.clone(), Into::into);
+            let at = match few {
+                true => terms.iter().position(|x| *x == t),
+                false => known.get(&t).copied(),
+            };
+            at.unwrap_or_else(|| {
+                if !few {
+                    known.insert(t.clone(), terms.len());
                 }
-            }
+                terms.push(t);
+                terms.len() - 1
+            }) as u32
         };
         let mut atoms = Vec::new();
         for (n, triple) in patterns.iter().enumerate() {
             if self.stopped() {
                 break;
             }
-            let term = |t: &TermPattern, terms: &mut Vec<TermPattern>| -> Option<QTerm> {
+            let mut term = |t: &TermPattern, terms: &mut Vec<TermPattern>| -> Option<QTerm> {
                 match t {
                     TermPattern::Variable(_) | TermPattern::BlankNode(_) => {
                         Some(QTerm::Var(var(t, terms)))
