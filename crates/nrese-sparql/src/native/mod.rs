@@ -29,6 +29,7 @@ mod fast;
 mod federation;
 mod geo;
 mod geo_formats;
+mod known_rows;
 mod late;
 mod lateral;
 mod numeric;
