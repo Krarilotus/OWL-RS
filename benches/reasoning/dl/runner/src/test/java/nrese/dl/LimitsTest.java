@@ -190,6 +190,12 @@ public final class LimitsTest {
         check("Konclude calls a file it couldn't read consistent", LIMIT, OWN, konclude("consistency", "Unread", 1), "error", "File not found", 0, 3900);
         check("Konclude's two processes for a realisation, each inside the limit", LIMIT, OWN, konclude("realise", "Slow", 1), "timeout", "", LIMIT, 20_000);
 
+        // An answer that passes over what the reasoner doesn't know would count as one.
+        Path date = Files.writeString(dir.resolve("date.ofn"),
+            "Ontology(<e:o> DataPropertyAssertion(<e:p> <e:i> \"2020-01-01\"^^<http://www.w3.org/2001/XMLSchema#date>))");
+        check("HermiT, a datatype it doesn't support", 60_000, OWN, clock ->
+            Runner.run("date", "hermit", "consistency", date.toString(), null, dir, new AtomicReference<>(), clock), "unsupported", "UnsupportedDatatype", 0, 60_000);
+
         conversion("a conversion with the same axioms", "e:b", true);
         conversion("a conversion with another axiom beside a blank individual, as many as before", "e:c", false);
         long wrong = 0;
