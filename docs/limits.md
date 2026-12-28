@@ -686,7 +686,9 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   `enforce` with the default `gates.undecided = mark` can publish a write unchecked. With
   `refuse`, the gate refuses a data write then, and a shapes change after which the shapes check
   nothing where before they checked something. A change of shapes that checked nothing before and
-  check nothing after it is admitted, marked. Imports have no check yet.
+  check nothing after it is admitted, marked,
+  [unless memory is too short to tell](ops/http-api.md#shapes-that-check-nothing). Imports have no
+  check yet.
   To permit an unchecked import, use `gates.undecided = mark` (`NRESE_GATES_UNDECIDED=mark`).
   An upload of shapes that
   fails (one that runs past its timeout, say) stores none. The repository's info says which

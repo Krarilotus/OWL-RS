@@ -199,7 +199,8 @@ fn under_refuse_a_shapes_change_that_disarms_the_gate_is_refused() {
 /// where memory is short): however little there is for the shapes before, a change that leaves
 /// nothing to check is never taken for one that disarmed nothing. It is refused under `refuse`:
 /// the shapes before are compiled without those after beside them, and where they don't fit even
-/// alone, they may have checked something. Under `mark` it is accepted.
+/// alone, they may have checked something. Under `mark` it is accepted. Control: shapes that
+/// checked nothing and fit alone are told from these, and the change is admitted.
 #[test]
 fn a_shapes_change_that_disarms_the_gate_is_refused_where_memory_is_short() {
     let patterns: String = (0..20)
@@ -212,24 +213,46 @@ fn a_shapes_change_that_disarms_the_gate_is_refused_where_memory_is_short() {
         shapes("?s sh:pattern ?q ; sh:deactivated true"),
         shapes("?s sh:pattern ?p"),
     );
+    let deactivated = patterns.replace("$\" .", "$\" ; sh:deactivated true .");
     let mut unexpected = Vec::new();
-    for (case, update, memory) in [
-        // For twenty of the patterns while one more is built, not for forty.
-        ("not for both", other_patterns_deactivated, 36 << 20),
-        ("not for those before", no_shapes_left(), 8 << 20),
+    // For twenty of the patterns while one more is built, not for forty; and for none.
+    let (twenty, none) = (36 << 20, 8 << 20);
+    for (case, stored, update, memory, disarms) in [
+        (
+            "not for both",
+            &patterns,
+            &other_patterns_deactivated,
+            twenty,
+            true,
+        ),
+        (
+            "not for those before",
+            &patterns,
+            &no_shapes_left(),
+            none,
+            true,
+        ),
+        (
+            "not for both, deactivated before",
+            &deactivated,
+            &other_patterns_deactivated,
+            twenty,
+            false,
+        ),
     ] {
         for policy in [UndecidedPolicy::Refuse, UndecidedPolicy::Mark] {
             let config = StoreConfig {
                 total_query_memory_bytes: memory,
                 ..StoreConfig::in_memory()
             };
-            let (store, pipeline) = enforcing_in(config, policy, &patterns);
+            let (store, pipeline) = enforcing_in(config, policy, stored);
             let before = published(&store);
-            let answer = write(&pipeline, &update);
+            let answer = write(&pipeline, update);
             let after = published(&store);
-            let as_specified = match policy {
-                UndecidedPolicy::Refuse => refused_no_shapes(&answer) && after == before,
-                UndecidedPolicy::Mark => answer.is_ok() && after.1 == "Marked(NoShapes)",
+            let as_specified = if disarms && policy == UndecidedPolicy::Refuse {
+                refused_no_shapes(&answer) && after == before
+            } else {
+                answer.is_ok() && after.0 == before.0 + 1 && after.1 == "Marked(NoShapes)"
             };
             if !as_specified {
                 unexpected.push(format!("{case}, {policy:?}: {answer:?}, {}", after.1));
