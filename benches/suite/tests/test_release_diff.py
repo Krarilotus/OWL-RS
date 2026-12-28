@@ -460,6 +460,7 @@ class Command(unittest.TestCase):
         for file in ("benches/release-diff/run.sh", "benches/release-diff/known.toml", "benches/count/night.sh", "benches/count/night.py", "benches/count/night.toml", "benches/count/report.py", "scripts/lib/fleet-job.sh"):
             self.repo.joinpath(file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / file, self.repo / file)
+        shutil.copytree(ROOT / "benches/suite/suitekit", self.repo / "benches/suite/suitekit", ignore=shutil.ignore_patterns("__pycache__"))  # night.py reads it
         self.git("init", "-q")
         self.release, self.line = self.commit("crates/nrese-store/src/lib.rs", "one"), self.commit("crates/nrese-store/src/lib.rs", "two")
         self.git("update-ref", "refs/remotes/origin/refactor/engine-v2", self.line)
