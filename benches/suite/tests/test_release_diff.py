@@ -10,16 +10,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
 
 READS = ("benches/release-diff/", "crates/nrese-owl/src/vocab.rs", "crates/rdf/nrese-rdf/src/vocab.rs", "scripts/verify/verifykit/",
-         "benches/suite/suitekit/")
+         "benches/suite/suitekit/", "benches/count/", "scripts/lib/fleet-job.sh")
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "benches/release-diff"))
 import ask  # noqa: E402
 import cases  # noqa: E402
+import isolation  # noqa: E402
 import verdict  # noqa: E402
 
 DOCS = {"docs/limits.md": "Such a read\nis sound-only, never complete."}
@@ -293,7 +295,7 @@ class Ends(unittest.TestCase):
         for end, change, of_asked in [
                 (0, {}, {}), (0, unstable, {}), (75, {**unstable, HERE + "/y": [TWO, ONE, TWO, TWO]}, {}), (75, {"plain/control/planted": TWO}, {}),
                 (0, {HERE + "/y": [END] * 4}, {}), (75, {HERE + "/y": [END] * 4, HERE + "/z": [said("no answer in time")] * 4}, {}), (0, {HERE + "/x": [said("complete"), TWO, TWO, TWO]}, {}),
-                (75, {HERE + "/x": [said("complete")] * 4}, {}), (75, {}, {HERE: {**asked, "questions": 1}}), (75, {}, {HERE: {**asked, "checksum": "d"}}), (75, {}, {"owl2-rl/grid": None}),
+                (75, {HERE + "/x": [said("complete")] * 4}, {}), (75, {}, {HERE: {**asked, "questions": 1}}), (75, {}, {HERE: {**asked, "checksum": "d"}}), (0, {}, {"owl2-rl/grid": None}), (0, {HERE + "/x": said("complete", "<a>", "<b>", "<c>")}, {}),
                 (1, {HERE + "/x": ONE}, {}), (1, {HERE + "/x": NO}, {"owl2-rl/grid": None}), (1, {"plain/control/here": TWO}, {}), (1, {"plain/control/here": END}, {}), (1, {"plain/control/planted": END}, {}),
                 (1, {"plain/control/other": ONE}, {}), (1, {HERE + "/x": [TWO, ONE, NO, NO]}, {}), (1, {HERE + "/x": [TWO, None, NO, NO]}, {}), (0, {HERE + "/y": [TWO, TWO, None, None]}, {})]:
             records = [{"id": f"{n}#q", "ordered": False, "answers": a if isinstance(a, list) else [TWO, TWO, a, a]} for n, a in {**good, **change}.items()]
@@ -301,12 +303,142 @@ class Ends(unittest.TestCase):
                     mock.patch.object(verdict.tomllib, "loads", return_value=known):
                 Path(out, "a.gz").write_bytes(gzip.compress("\n".join(map(json.dumps, [{"versions": ["1", "3"]}, *records])).encode()))
                 Path(out, "asked").write_text(json.dumps({n: a for n, a in {verdict.CONTROLS: asked, HERE: asked, "owl2-rl/grid": asked, **of_asked}.items() if a}))
-                self.assertEqual(verdict.main(Path(out, "a.gz"), Path(out, "asked"), "HEAD"), end)
+                self.assertEqual(verdict.main(Path(out, "a.gz"), Path(out, "asked"), "HEAD", "another"), end)
                 report = "\n".join(str(c.args[0]) for c in said_.call_args_list if c.args)
                 listed = [line.split("\t")[1] for line in Path(out, "differences.tsv").read_text().splitlines()]
+                self.assertEqual("NOT ASKED: owl2-rl/grid" in report, None in of_asked.values())
                 self.assertEqual("'not compared': 1" in report, any(a == [TWO, TWO, None, None] for a in change.values()))
                 for n, a in change.items():
                     if a == [END] * 4:
                         self.assertIn(f"answered by neither release: {n}#q: the server ended", report)
                     if a in (ONE, NO, END):
                         self.assertIn(f"{n}#q", listed)
+
+    def test_the_release_held_against_itself_shows_no_known_difference_and_is_silent(self):
+        same, planted = said("complete", "<a>"), verdict.show([ONE], False)
+        known = {"limit": {}, "input": {}, "control": {"planted": {"planted": "q", "new": planted}, "since": {"against": ["1"], "new": verdict.show([TWO], False)}}}
+        records = [{"id": "plain/control/planted#q", "ordered": False, "answers": [TWO, TWO, ONE, ONE]}, {"id": "plain/control/since#q", "ordered": False, "answers": [same] * 4}]
+        for candidate, end in (("r", 0), ("another", 1)):
+            with self.subTest(candidate), tempfile.TemporaryDirectory() as out, mock.patch("builtins.print"), mock.patch.object(verdict.tomllib, "loads", return_value=known):
+                Path(out, "a.gz").write_bytes(gzip.compress("\n".join(map(json.dumps, [{"versions": ["1", "1"]}, *records])).encode()))
+                Path(out, "asked").write_text(json.dumps({verdict.CONTROLS: {"questions": 2, "checksum": "c"}}))
+                self.assertEqual(verdict.main(Path(out, "a.gz"), Path(out, "asked"), "r", candidate), end)
+
+
+class Page(unittest.TestCase):
+    """README.md, "One page": what a head loses against the release, apart from what the line has lost already."""
+
+    def page(self, answers=(), rows=(), line_answers=(), line_rows=(), report="", planted="found", without=(), cut=()):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("builtins.print") as out:
+            for place, some, counted in (("mine", answers, rows), ("line", line_answers, line_rows)):
+                Path(tmp, place).mkdir()
+                Path(tmp, place, "differences.tsv").write_text("".join("\t".join(d) + "\n" for d in some), encoding="utf-8")
+                Path(tmp, place, "count.json").write_text(json.dumps({"pair": "a to b", "planted": planted, "without": list(without), "rows": [{"why": [], "bound": 0.005, **row} for row in counted]}), encoding="utf-8")
+            Path(tmp, "mine/report.txt").write_text(report, encoding="utf-8")
+            end = verdict.page(*(Path(tmp, name) for name in ("mine/report.txt", "mine/count.json", "line/differences.tsv", "line/count.json")), *cut)
+        return end, "\n".join(str(c.args[0]) if c.args else "" for c in out.call_args_list)
+
+    LOST = ("LESS", "plain/dump/d1#q1", "complete; 1 rows gone, 0 rows new", "complete, 2 rows aa", "complete, 1 rows bb", "no entry")
+    DEARER = {"row": "star", "says": "more", "change": 0.02}
+
+    def test_a_loss_is_the_heads_own_unless_the_line_has_the_same_one(self):
+        other = (*self.LOST[:4], "complete, 0 rows cc", "no entry")
+        for word, mine, line, end in (("LESS", {"answers": [self.LOST]}, {"line_answers": [self.LOST]}, 0), ("LESS", {"answers": [self.LOST]}, {"line_answers": [other]}, 1), ("LESS", {"answers": [self.LOST]}, {}, 1),
+                                      ("REFUSED", {"answers": [(*self.LOST[:4], "refused 400 bad-request, 0 rows dd", "no entry")]}, {}, 1),
+                                      ("SLOWER", {"rows": [self.DEARER]}, {"line_rows": [self.DEARER]}, 0), ("SLOWER", {"rows": [self.DEARER | {"rose": True}]}, {"line_rows": [self.DEARER]}, 1),
+                                      ("SLOWER", {"rows": [self.DEARER]}, {}, 1), ("REFUSED", {"rows": [{"row": "fits", "says": "no longer fits"}]}, {}, 1),
+                                      ("LESS", {"rows": [{"row": "star", "says": "no count", "why": ["after answered rows 5, not 7"]}]}, {}, 1)):
+            with self.subTest(word=word, line=line):
+                ended, text = self.page(**mine, **line)
+                self.assertEqual(ended, end, text)
+                own, _, has = text.partition("The line has it already")
+                self.assertIn(word, has if end == 0 else own)
+                self.assertEqual(self.page(**mine, **line, cut=["--cut"])[0], 1, "a release cut takes both lists")
+
+    def test_what_fails_nobody_is_printed_all_the_same(self):
+        more = ("MORE", *self.LOST[1:5], "no entry")
+        for given, says in (({"answers": [more]}, "MORE"), ({"rows": [{"row": "rebuild", "says": "unsteady"}]}, "rebuild"), ({"answers": [(*self.LOST[:5], "listed")]}, "known.toml"),
+                            ({"without": ["nrese-shacl"]}, "nrese-shacl"), ({"report": "NOT ASKED: owl2-ql/grid\n"}, "owl2-ql/grid"), ({}, "SHACL")):
+            with self.subTest(says):
+                ended, text = self.page(**given)
+                self.assertEqual(ended, 0, text)
+                self.assertIn(says, text)
+
+    def test_a_part_without_a_verdict_leaves_the_page_without_one_but_hides_no_loss(self):
+        for broken in ({"report": "NO VERDICT: last doesn't build\n"}, {"planted": "not looked for", "rows": [{"row": "star", "says": "no count", "why": ["the job is failed"]}]}):
+            with self.subTest(broken):
+                self.assertEqual(self.page(**broken)[0], 75)
+                self.assertEqual(self.page(**broken, answers=[self.LOST])[0], 1)
+
+
+# A fleet that takes every job, keeps what it was given, and says of every job what stands in ANSWER.
+FLEET = """#!/bin/sh
+case $1 in submit) cp "$2" "$KEPT"; echo set:x; echo x-answers ;; *) cat "$KEPT.$1" ;; esac
+"""
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "a bash script over git's objects")
+class Command(unittest.TestCase):
+    """README.md: one command sends both parts for a head, and counts what it changes on the line."""
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.repo, self.kept = Path(self.scratch.name, "repo"), Path(self.scratch.name, "kept")
+        for file in ("benches/release-diff/run.sh", "benches/count/night.sh", "benches/count/night.py", "benches/count/night.toml", "benches/count/report.py", "scripts/lib/fleet-job.sh"):
+            self.repo.joinpath(file).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / file, self.repo / file)
+        self.git("init", "-q")
+        self.release, self.line = self.commit("crates/nrese-store/src/lib.rs", "one"), self.commit("crates/nrese-store/src/lib.rs", "two")
+        self.git("update-ref", "refs/remotes/origin/refactor/engine-v2", self.line)
+        fleet = Path(self.scratch.name, "fleet")
+        fleet.write_text(FLEET, encoding="utf-8", newline="\n")
+        fleet.chmod(0o755)
+        self.env = {**isolation.inherit(), "FLEET_OWNER": "t", "NRESE_FLEET_BIN": fleet.as_posix(), "KEPT": self.kept.as_posix()}
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=self.repo, capture_output=True, text=True, check=True, env=isolation.inherit()).stdout.strip()
+
+    def commit(self, file, text):
+        self.repo.joinpath(file).parent.mkdir(parents=True, exist_ok=True)
+        self.repo.joinpath(file).write_text(text, encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", text)
+        return self.git("rev-parse", "HEAD")
+
+    def run_sh(self, *args):
+        return subprocess.run([shutil.which("bash"), "benches/release-diff/run.sh", *args], cwd=self.repo, capture_output=True, text=True, timeout=120, env=self.env, stdin=subprocess.DEVNULL)
+
+    def test_a_head_is_asked_whole_and_counted_by_the_crates_it_changes_on_the_line(self):
+        self.commit("crates/rdf/nrese-xsd/src/lib.rs", "three")
+        head = self.commit("crates/nrese-shacl/src/lib.rs", "four")
+        for asked, crates in ((head, "nrese-shacl,nrese-xsd"), (self.line, "all")):
+            with self.subTest(crates):
+                done = self.run_sh(asked, self.release)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                sent = tomllib.loads(self.kept.read_text(encoding="utf-8"))
+                self.assertEqual(done.stdout.strip(), sent["set"]["id"])
+                answers, count = sent["job"]
+                self.assertEqual((answers["id"], count["id"]), (f"{sent['set']['id']}-answers", f"{sent['set']['id']}-count"))
+                self.assertEqual(answers["steps"], [["bash", "benches/release-diff/job.sh", self.release, asked, "all"]])
+                self.assertEqual(count["steps"], [["bash", "benches/count/night-job.sh", self.release, asked, crates]])
+                self.assertEqual({job["purpose"] for job in sent["job"]}, {"builder"})
+
+    def test_a_head_that_changes_no_crate_has_nothing_to_compare(self):
+        done = self.run_sh(self.commit("docs/a.md", "three"), self.release)
+        self.assertEqual((done.returncode, done.stdout, self.kept.exists()), (0, "", False), done.stderr)
+
+    def test_a_release_that_is_not_in_the_heads_history_is_brought_along(self):
+        self.git("checkout", "-q", "--orphan", "apart")
+        apart = self.commit("crates/nrese-store/src/lib.rs", "apart")
+        self.git("checkout", "-q", "-f", self.line)
+        self.assertEqual(self.run_sh(self.line, apart).returncode, 0)
+        held = tomllib.loads(self.kept.read_text(encoding="utf-8"))["job"][0]["inputs"][0]["source"]["rev"]
+        self.git("merge-base", "--is-ancestor", apart, held)
+        self.assertEqual(self.git("rev-parse", f"{held}^{{tree}}"), self.git("rev-parse", "HEAD^{tree}"))
+
+    def test_a_page_waits_for_both_parts(self):
+        Path(f"{self.kept}.status").write_text('{"state": "running"}', encoding="utf-8")
+        done = self.run_sh("report", "set:x")
+        self.assertEqual((done.returncode, done.stdout), (3, ""), done.stderr)
+        self.assertIn("x-answers hasn't ended", done.stderr)

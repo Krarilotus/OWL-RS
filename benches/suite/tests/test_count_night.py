@@ -63,6 +63,9 @@ class List(unittest.TestCase):
         rows = night.listed("nrese-dl")
         self.assertEqual({name for name, row in rows.items() if "nrese-dl" not in row["crates"]}, {"star", "planted"})
         self.assertIn("classify-horn", rows)
+        self.assertEqual(night.listed("nrese-dl,nrese-shacl"), rows)
+        self.assertEqual(night.plan("nrese-dl,nrese-shacl")["without"], ["nrese-shacl"], "a crate that no row runs is named")
+        self.assertEqual((night.plan("nrese-dl")["without"], night.plan("all")["without"]), ([], []))
         with self.assertRaisesRegex(ValueError, "nrese-none"):
             night.listed("nrese-dl,nrese-none")
         with self.assertRaisesRegex(ValueError, "the name is nrese-dl"):
