@@ -10,7 +10,7 @@ use memchr::memchr2;
 use nrese_rdf::{GraphName, Iri, IriParseError, Quad, QuadRef, Term};
 
 use crate::binary::BinaryParser;
-use crate::blank::BlankNodes;
+use crate::blank::{BlankNodes, NameKey};
 use crate::error::{RdfParseError, RdfSyntaxError, TextPosition};
 use crate::format::RdfFormat;
 use crate::input::{Before, Lines};
@@ -40,6 +40,7 @@ pub struct RdfParser {
     default_graph: GraphName,
     without_named_graphs: bool,
     blank_nodes: BlankNodes,
+    unnamed_key: NameKey,
     unchecked: bool,
     language_strings: LanguageStrings,
     max_nesting: usize,
@@ -59,6 +60,7 @@ impl RdfParser {
             default_graph: GraphName::DefaultGraph,
             without_named_graphs: false,
             blank_nodes: BlankNodes::AsWritten,
+            unnamed_key: NameKey::Random,
             unchecked: false,
             language_strings: LanguageStrings::default(),
             max_nesting: MAX_NESTING,
@@ -93,6 +95,28 @@ impl RdfParser {
     /// document, and another one than in any other document.
     pub fn rename_blank_nodes(mut self) -> Self {
         self.blank_nodes = BlankNodes::fresh();
+        self
+    }
+
+    /// Names the nodes a document gives no label (`[]`, a list's cells, a JSON-LD node object
+    /// without an `@id`) from `key`, where by default a key random for each document does; and so
+    /// a label N-Triples can't write, or that begins as these names do. With its labels as
+    /// written, the same document read whole with the same key has the same names, in every
+    /// version of this library; two documents read with one key share them. A document read in
+    /// parts doesn't take the key.
+    pub fn with_unnamed_key(mut self, key: u128) -> Self {
+        self.unnamed_key = NameKey::Given(key);
+        self
+    }
+
+    /// The names a store's startup preload has always given, for that preload alone: it reads its
+    /// ontology file again at each start, into a store that holds the names of the last one, of an
+    /// earlier version too. JSON-LD's node objects without an `@id` are counted from `jg0`, and its
+    /// labels that begin with `j` or that N-Triples can't write become `jx` and their bytes in
+    /// hexadecimal; Binary RDF's labels stay whatever they are, one N-Triples can't write too. It
+    /// goes when the loader gives a key of the file's own ([`Self::with_unnamed_key`]).
+    pub fn with_preload_names(mut self) -> Self {
+        self.unnamed_key = NameKey::Preload;
         self
     }
 
@@ -173,6 +197,7 @@ impl RdfParser {
                 let parser = BinaryParser::new(
                     bytes,
                     self.blank_nodes.clone(),
+                    self.unnamed_key,
                     self.unchecked,
                     self.language_strings.clone(),
                 );
@@ -208,6 +233,7 @@ impl RdfParser {
                 let parser = BinaryParser::new(
                     BufReader::new(reader),
                     self.blank_nodes.clone(),
+                    self.unnamed_key,
                     self.unchecked,
                     self.language_strings.clone(),
                 );
@@ -222,6 +248,7 @@ impl RdfParser {
             trig: self.format == RdfFormat::TriG,
             base: self.base_iri.clone(),
             blank_nodes: self.blank_nodes.clone(),
+            unnamed_key: self.unnamed_key,
             unchecked: self.unchecked,
             language_strings: self.language_strings.clone(),
             max_depth: self.max_nesting,
@@ -234,6 +261,7 @@ impl RdfParser {
         JsonLdSettings {
             base: self.base_iri.clone(),
             blank_nodes: self.blank_nodes.clone(),
+            unnamed_key: self.unnamed_key,
             unchecked: self.unchecked,
             language_strings: self.language_strings.clone(),
             max_depth: self.max_nesting,
@@ -246,6 +274,7 @@ impl RdfParser {
         RdfXmlSettings {
             base: self.base_iri.clone(),
             blank_nodes: self.blank_nodes.clone(),
+            unnamed_key: self.unnamed_key,
             unchecked: self.unchecked,
             language_strings: self.language_strings.clone(),
             recover: self.recover,

@@ -78,7 +78,7 @@ pub enum StoreError {
     MaterialisationCancelled,
     /// A write installed `revision`, and a later step of it failed: the store holds the change.
     /// Told from the route's install record, whatever the kind of `cause`.
-    #[error("{}", installed_message(*.revision, .cause))]
+    #[error("published at revision {revision}, then failed: {cause}")]
     Installed {
         revision: u64,
         cause: Box<StoreError>,
@@ -111,9 +111,9 @@ pub enum StoreError {
     /// be taken back, or a file in place whose directory's sync failed.
     #[error("whether it was recorded is unknown until the store is opened again: {0}")]
     Unsettled(#[source] std::io::Error),
-    /// The quarantine record could not be kept and the load published no changes; for a load
-    /// that did, the cause in [`Self::Installed`].
-    #[error("{}", .0.unpublished_message("send", None))]
+    /// The quarantine record could not be made durable before the load published: it published
+    /// nothing.
+    #[error("{}", .0.unpublished_message("send"))]
     LoadQuarantineNotRecorded(#[source] crate::quarantine::QuarantineCommitError),
     /// A classification or realisation request gave up waiting for the computation under
     /// way for its revision, which runs on and is kept.
@@ -272,17 +272,6 @@ impl StoreError {
             self,
             Self::Engine(EngineError::CommitUnsettled { .. }) | Self::Unsettled(_)
         )
-    }
-
-    /// The revision of an installed load whose quarantine record couldn't be kept, and why.
-    pub fn unkept_quarantine(&self) -> Option<(u64, &crate::quarantine::QuarantineCommitError)> {
-        match self {
-            Self::Installed { revision, cause } => match &**cause {
-                Self::LoadQuarantineNotRecorded(reason) => Some((*revision, reason)),
-                _ => None,
-            },
-            _ => None,
-        }
     }
 
     /// This error with a memory refusal's bytes held and asked for left out (for a reader
@@ -489,16 +478,6 @@ impl StoreError {
             // can't be proven complete).
             | Self::Incomplete(_) => false,
         }
-    }
-}
-
-/// What an error after an install says: the revision, then what failed.
-fn installed_message(revision: u64, cause: &StoreError) -> String {
-    match cause {
-        StoreError::LoadQuarantineNotRecorded(reason) => {
-            reason.published_message(revision, "", "send")
-        }
-        cause => format!("published at revision {revision}, then failed: {cause}"),
     }
 }
 
