@@ -163,7 +163,7 @@ can't be proven complete is then a 422 error naming the undecided candidates.
 
 | Capability | Limits and notes |
 |---|---|
-| [SHACL](https://www.w3.org/TR/shacl/) (W3C Recommendation, 2017): Core and SHACL-SPARQL | Data is validated with its inferred statements unless `infer=false`. Not supported: SHACL Advanced Features (rules), and `sh:entailment`, which is reported as a failure. A SHACL-SPARQL query with `MINUS`, `VALUES`, `SERVICE` or `AS` on a pre-bound variable is refused, as is a subquery that doesn't select every pre-bound variable, except that one in an `EXISTS` may leave `$this` and the others out, which SHACL 1.0 doesn't allow |
+| [SHACL](https://www.w3.org/TR/shacl/) (W3C Recommendation, 2017): Core and SHACL-SPARQL | Data is validated with its inferred statements unless `infer=false`. Not supported: SHACL Advanced Features (rules), and `sh:entailment`, which is reported as a failure. A SHACL-SPARQL query with `MINUS`, `VALUES`, `SERVICE` or `AS` on a pre-bound variable is refused, as is a subquery that doesn't select every pre-bound variable. `$currentShape` and `$shapesGraph` may always be left out; in an `EXISTS` so may `$this` and the others, which SHACL 1.0 doesn't allow |
 | Validation on request (`/dataset/shacl`), against stored shapes or shapes sent with the request | Sent shapes live in a transaction that is never committed, and count against the request's memory ([HTTP interface](ops/http-api.md#shacl-validation)) |
 | Validation on commit (`shacl.gate`: `report` or `enforce`), only for the focus nodes the commit can affect | Off by default. `enforce` refuses results of [`shacl.gate_severity`](ops/config-reference.md#shacl.gate_severity) or above, `violation` by default |
 

@@ -92,8 +92,8 @@ pub(crate) fn prebinding_problem(pattern: &GraphPattern, pre_bound: &[String]) -
 
 /// The first of `pre_bound`, `$shapesGraph` and `$currentShape` aside, that a subquery of a
 /// query's own `pattern` leaves out. One in an `EXISTS` isn't looked at: SHACL 1.0 wants the
-/// variables there too, but the values are put in whether it projects them or not
-/// ([`QueryOptions::pre_bound`]), so it is answered as it reads.
+/// variables there too, but their values are put in whether it projects them or not
+/// ([`QueryOptions::pre_bound`]).
 fn unprojected<'a>(pattern: &GraphPattern, pre_bound: &'a [String]) -> Option<&'a String> {
     // The outermost projection, met first, is the query's own.
     let mut subquery = false;

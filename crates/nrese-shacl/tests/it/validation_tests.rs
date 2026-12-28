@@ -548,6 +548,10 @@ fn an_ask_validators_subqueries_project_what_is_pre_bound() {
             Some("?value"),
         ),
         (
+            "ASK { $this ex:p ?o LATERAL { SELECT ?x { ?o ex:p ?x } } }",
+            Some("?this"),
+        ),
+        (
             "ASK { FILTER EXISTS { SELECT ?y { $this ex:p ?y } } }",
             None,
         ),
@@ -558,12 +562,13 @@ fn an_ask_validators_subqueries_project_what_is_pre_bound() {
                  '''PREFIX ex: <http://example.com/> {query}''' ] .
              ex:S a sh:NodeShape ; sh:targetNode ex:a ; ex:p1 1 ."
         ));
-        let expected = problem.map(|missing| {
-            format!(
-                "a SPARQL query has a subquery that doesn't project {missing} (SHACL Appendix A)"
-            )
-        });
-        assert_eq!(found, Vec::from_iter(expected), "{query}");
+        let right = match problem {
+            Some(missing) => {
+                matches!(&found[..], [one] if one.contains(&format!("project {missing} ")))
+            }
+            None => found.is_empty(),
+        };
+        assert!(right, "{query}: {found:?}");
     }
 }
 
@@ -577,32 +582,43 @@ fn a_subquery_of_the_querys_own_pattern_projects_this() {
         "{ $this ex:p ?o } UNION { SUBQUERY }",
         "GRAPH ?g { SUBQUERY }",
         "$this ex:p ?o LATERAL { SUBQUERY }",
+        "$this ex:p ?o LATERAL { OPTIONAL { SUBQUERY } }",
         "{ SELECT $this { { SUBQUERY } } }",
     ] {
         for (subquery, problem) in [
             ("SELECT $this ?x { $this ex:p ?x }", None),
-            (
-                "SELECT ?x { $this ex:p ?x }",
-                Some("has a subquery that doesn't project ?this"),
-            ),
+            ("SELECT ?x { $this ex:p ?x }", Some("?this")),
         ] {
             let query = place.replace("SUBQUERY", subquery);
             let found = problems(&format!(
                 "ex:S sh:targetNode ex:a ; sh:sparql [ sh:select
                    '''PREFIX ex: <http://example.com/> SELECT $this {{ {query} }}''' ] ."
             ));
-            let expected =
-                problem.map(|problem| format!("a SPARQL query {problem} (SHACL Appendix A)"));
-            assert_eq!(found, Vec::from_iter(expected), "{query}");
+            let right = match problem {
+                Some(missing) => {
+                    matches!(&found[..], [one] if one.contains(&format!("project {missing} ")))
+                }
+                None => found.is_empty(),
+            };
+            assert!(right, "{query}: {found:?}");
         }
     }
 }
 
-/// `$this` holds its value in a subquery of an `EXISTS` that doesn't project it, at any depth:
-/// of ex:a, which has an ex:p, and ex:c, which has none, exactly ex:c is reported. Were `$this`
-/// a variable of the subquery's own, ex:a's ex:p would answer for ex:c too.
+/// A refused query's message says where the standard restricts it.
 #[test]
-fn this_holds_in_a_subquery_of_an_exists_that_does_not_project_it() {
+fn a_refused_query_cites_the_restrictions() {
+    let shapes =
+        "ex:S sh:targetNode ex:a ; sh:sparql [ sh:select 'SELECT $this { VALUES ?x { 1 } }' ] .";
+    let expected = "a SPARQL query uses VALUES (SHACL Appendix A)";
+    assert_eq!(problems(shapes), [expected]);
+}
+
+/// The value of `$this` is put into a subquery of an `EXISTS` that doesn't project it too: of
+/// ex:a, which has an ex:p, and ex:c, which has none, exactly ex:c is reported. Were `$this` a
+/// variable of the subquery's own, ex:a's ex:p would answer for ex:c too.
+#[test]
+fn this_is_put_into_a_subquery_of_an_exists_that_does_not_project_it() {
     for pattern in [
         "FILTER NOT EXISTS { SELECT ?x { $this ex:p ?x } }",
         "FILTER NOT EXISTS { { SELECT ?x { $this ex:p ?x } LIMIT 1 } }",
