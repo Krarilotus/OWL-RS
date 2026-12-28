@@ -863,7 +863,11 @@ impl ValueSet {
         for (c, line) in self.real.iter().enumerate() {
             for s in line.segments() {
                 if let Some(p) = s.point() {
-                    out.push(Value::Real(*p));
+                    // A class's line may hold a point of another class (the decimals from 0
+                    // to 0 hold 0 on the decimals' line too): the set holds it on its own.
+                    if class_of(p) == c {
+                        out.push(Value::Real(*p));
+                    }
                     continue;
                 }
                 if c != 0 {
