@@ -783,8 +783,8 @@ async fn removing_repository_during_import_rebuild_ends_not_found_unserved_and_r
     )
     .await;
 
-    // The rebuild is still held, unless the hold ended by itself (after 60 s): only then was
-    // the DELETE answered while the rebuild waited, so the removal didn't wait for it.
+    // `true`: the rebuild was held until now, so the DELETE was answered without waiting for
+    // it. A DELETE that waits is answered only once the hold ends by itself (after 60 s).
     let held_until_release = hold.release(DEADLINE);
 
     let finished_job = wait_for_job_end(&app, &job_path, DEADLINE).await;
@@ -1027,8 +1027,8 @@ async fn removing_on_disk_repository_during_import_refuses_recreate_until_old_st
     )
     .await;
 
-    // The rebuild is still held, unless the hold ended by itself (after 60 s): only then was
-    // the DELETE answered while the rebuild waited, so the removal didn't wait for it.
+    // `true`: the rebuild was held until now, so the DELETE was answered without waiting for
+    // it. A DELETE that waits is answered only once the hold ends by itself (after 60 s).
     let held_until_release = hold.release(DEADLINE);
 
     let finished_job = wait_for_job_end(&app, &job_path, DEADLINE).await;
