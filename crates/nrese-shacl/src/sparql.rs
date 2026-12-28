@@ -36,7 +36,8 @@ use nrese_sparql::{
     QueryEvaluationError, QueryOptions, QueryResults, QuerySolution, QuerySolutionIter, ReadView,
     Resources,
 };
-use nrese_sparql_syntax::algebra::{Expression, GraphPattern, PropertyPathExpression};
+use nrese_sparql_syntax::algebra::{GraphPattern, PropertyPathExpression};
+use nrese_sparql_syntax::visit::Node;
 
 use crate::graph::Selection;
 use crate::model::{Path, SparqlCheck};
@@ -52,105 +53,51 @@ const MESSAGE: &str = "message";
 /// a triple pattern, where it is read as the path.
 pub(crate) const PATH: &str = "PATH";
 
-/// Why `pattern` can't be pre-bound with `pre_bound` (§5.6.2), if it can't: `MINUS`,
-/// `VALUES`, `SERVICE`, a pre-bound variable bound by `AS`, or a subquery that leaves out
-/// one of `pre_bound` other than `$shapesGraph` and `$currentShape`.
+/// Why `pattern`, a query's, can't be pre-bound with `pre_bound` (§5.6.2), if it can't:
+/// `MINUS`, `VALUES`, `SERVICE`, a pre-bound variable bound by `AS`, or a subquery that leaves
+/// out one of `pre_bound` other than `$shapesGraph` and `$currentShape`; anywhere in it, the
+/// patterns of `EXISTS` included.
 pub(crate) fn prebinding_problem(pattern: &GraphPattern, pre_bound: &[String]) -> Option<String> {
-    fn walk(pattern: &GraphPattern, pre_bound: &[String], top: bool) -> Option<String> {
-        let inner = |p: &GraphPattern| walk(p, pre_bound, top);
-        let below = |p: &GraphPattern| walk(p, pre_bound, false);
-        match pattern {
-            GraphPattern::Minus { .. } => Some("uses MINUS".into()),
-            GraphPattern::Values { .. } => Some("uses VALUES".into()),
-            GraphPattern::Service { .. } => Some("uses SERVICE".into()),
-            GraphPattern::Extend { inner: p, bindings } => {
-                for (variable, expression) in bindings {
-                    if pre_bound.iter().any(|v| v == variable.as_str()) {
-                        return Some(format!(
-                            "binds the pre-bound variable ?{}",
-                            variable.as_str()
-                        ));
-                    }
-                    if let Some(problem) = expression_problem(expression, pre_bound) {
-                        return Some(problem);
-                    }
-                }
-                inner(p)
+    // The outermost projection, met first, is the query's own; every other is a subquery's.
+    let mut subquery = false;
+    pattern.find_local(|node| match node {
+        Node::Expression(_) => None,
+        Node::Pattern(GraphPattern::Minus { .. }) => Some("uses MINUS".into()),
+        Node::Pattern(GraphPattern::Values { .. }) => Some("uses VALUES".into()),
+        Node::Pattern(GraphPattern::Service { .. }) => Some("uses SERVICE".into()),
+        Node::Pattern(GraphPattern::Extend { bindings, .. }) => bindings
+            .iter()
+            .find(|(variable, _)| pre_bound.iter().any(|v| v == variable.as_str()))
+            .map(|(variable, _)| format!("binds the pre-bound variable {variable}")),
+        Node::Pattern(GraphPattern::Project { variables, .. }) => {
+            if !std::mem::replace(&mut subquery, true) {
+                return None;
             }
-            GraphPattern::Project {
-                inner: p,
-                variables,
-            } => {
-                if !top {
-                    let missing = pre_bound.iter().find(|v| {
-                        v.as_str() != SHAPES_GRAPH
-                            && v.as_str() != CURRENT_SHAPE
-                            && !variables.iter().any(|x| x.as_str() == v.as_str())
-                    });
-                    if let Some(missing) = missing {
-                        return Some(format!("has a subquery that doesn't project ?{missing}"));
-                    }
-                }
-                below(p)
-            }
-            GraphPattern::Filter { expr, inner: p } => {
-                expression_problem(expr, pre_bound).or_else(|| inner(p))
-            }
-            GraphPattern::LeftJoin {
-                left,
-                right,
-                expression,
-            } => expression
-                .as_ref()
-                .and_then(|e| expression_problem(e, pre_bound))
-                .or_else(|| inner(left))
-                .or_else(|| inner(right)),
-            GraphPattern::Join { inputs } | GraphPattern::Union { inputs } => {
-                inputs.iter().find_map(&inner)
-            }
-            GraphPattern::Graph { inner: p, .. }
-            | GraphPattern::Distinct { inner: p }
-            | GraphPattern::Reduced { inner: p }
-            | GraphPattern::Slice { inner: p, .. }
-            | GraphPattern::OrderBy { inner: p, .. }
-            | GraphPattern::Group { inner: p, .. } => inner(p),
-            _ => None,
+            pre_bound
+                .iter()
+                .find(|v| {
+                    v.as_str() != SHAPES_GRAPH
+                        && v.as_str() != CURRENT_SHAPE
+                        && !variables.iter().any(|x| x.as_str() == v.as_str())
+                })
+                .map(|missing| format!("has a subquery that doesn't project ?{missing}"))
         }
-    }
-    walk(pattern, pre_bound, true)
-}
-
-/// The problem of an `EXISTS` inside `expression`, if any.
-fn expression_problem(expression: &Expression, pre_bound: &[String]) -> Option<String> {
-    match expression {
-        Expression::Exists(pattern) => prebinding_problem(pattern, pre_bound),
-        Expression::Or(a, b)
-        | Expression::And(a, b)
-        | Expression::Equal(a, b)
-        | Expression::SameTerm(a, b)
-        | Expression::Greater(a, b)
-        | Expression::GreaterOrEqual(a, b)
-        | Expression::Less(a, b)
-        | Expression::LessOrEqual(a, b)
-        | Expression::Add(a, b)
-        | Expression::Subtract(a, b)
-        | Expression::Multiply(a, b)
-        | Expression::Divide(a, b) => {
-            expression_problem(a, pre_bound).or_else(|| expression_problem(b, pre_bound))
-        }
-        Expression::UnaryPlus(a) | Expression::UnaryMinus(a) | Expression::Not(a) => {
-            expression_problem(a, pre_bound)
-        }
-        Expression::If(a, b, c) => expression_problem(a, pre_bound)
-            .or_else(|| expression_problem(b, pre_bound))
-            .or_else(|| expression_problem(c, pre_bound)),
-        Expression::In(a, list) => expression_problem(a, pre_bound)
-            .or_else(|| list.iter().find_map(|x| expression_problem(x, pre_bound))),
-        Expression::Coalesce(list) | Expression::FunctionCall(_, list) => {
-            list.iter().find_map(|x| expression_problem(x, pre_bound))
-        }
-        _ => None,
-    }
+        Node::Pattern(
+            GraphPattern::Bgp { .. }
+            | GraphPattern::Path { .. }
+            | GraphPattern::Join { .. }
+            | GraphPattern::LeftJoin { .. }
+            | GraphPattern::Lateral { .. }
+            | GraphPattern::Filter { .. }
+            | GraphPattern::Union { .. }
+            | GraphPattern::Graph { .. }
+            | GraphPattern::OrderBy { .. }
+            | GraphPattern::Distinct { .. }
+            | GraphPattern::Reduced { .. }
+            | GraphPattern::Slice { .. }
+            | GraphPattern::Group { .. },
+        ) => None,
+    })
 }
 
 /// `path` as a SPARQL property path, with `iri` naming each predicate.
