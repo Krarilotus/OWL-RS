@@ -27,7 +27,8 @@ LOSSES = ("LESS", "REFUSED", "SLOWER")
 CONTROLS = "plain/control"
 # What neither part asks: the page names it every time, as a silent gap reads as "all is well".
 UNASKED = ("time, where a count is blind: threads that wait for each other, many clients, disk, a cold start, several cores",
-           "peak and held memory, size on disk", "the number of requests to other servers", "SHACL, access rules, updates, stores on disk, upgrades")
+           "peak and held memory, size on disk", "the number of requests to other servers", "SHACL, access rules, what a write answers",
+           "a store on disk, and one that the last release wrote and the head opens", "long runs")
 MOST = 12  # lines the page shows of one word; the files have them all
 
 
@@ -141,7 +142,7 @@ def told(file):
     for row in json.loads(text)["rows"]:
         why = "; ".join(row["why"])
         word = {"more": "SLOWER", "no longer fits": "REFUSED", "not comparable": "LESS", "unsteady": "not known",
-                "no count": "LESS" if why.startswith("after") else "not known"}.get(row["says"])
+                "no count": "LESS" if why.startswith(("after answered", "after: ")) else "not known"}.get(row["says"])
         if not word and row["says"] != "planted" and row.get("change", 0) > 0.005:
             word = "accepted by its bound in night.toml"
         if word:  # a row the line has too is the head's own where it rose above the line

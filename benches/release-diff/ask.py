@@ -28,10 +28,9 @@ class Server(server.Server):
     """One server of one release. Every case gets a repository of its own; after an end the server starts anew."""
 
     def __init__(self, arm, binary, work, settings):
-        super().__init__(["prlimit", f"--data={3 << 30}", binary], {
-            "store.mode": "in-memory", "store.default_graph": settings["graph"], "reasoner.mode": settings["reasoning"], "federation.allow": "*",
-            "budgets.query_timeout": "60s", "budgets.query_memory": "1GiB", "budgets.total_query_memory": "1GiB",
-        }, {"RUST_LOG": "warn", "NO_COLOR": "1"}, work / f"{arm}.log", start_timeout=60, scratch=work)
+        ours = {} if settings.get("shipped") else {"store.default_graph": settings["graph"], "federation.allow": "*",
+                                                   "budgets.query_timeout": "60s", "budgets.query_memory": "1GiB", "budgets.total_query_memory": "1GiB"}
+        super().__init__(["prlimit", f"--data={3 << 30}", binary], {"store.mode": "in-memory", "reasoner.mode": settings["reasoning"], **ours}, {"RUST_LOG": "warn", "NO_COLOR": "1"}, work / f"{arm}.log", start_timeout=60, scratch=work)
         self.arm, self.made = arm, 0
         self.launch()
 
@@ -85,14 +84,21 @@ class Server(server.Server):
             connection.close()
 
     def load(self, case):
+        """The case's data in a repository of its own; `once`, where it has it, in another one first: `beside`."""
+        self.beside = None
+        if "once" in case:
+            self.load({"settings": case["settings"], "data": case["once"]})
+            beside = self.api
         self.made += 1
         self.api = f"/api/v1/repositories/r{self.made}"
         status, _, body = self.send("PUT", self.api, json.dumps({"reasoning": case["settings"]["reasoning"]}), {"Content-Type": "application/json"})
         for target, kind, text in case["data"] if status == 201 else []:
             base = {"Content-Location": "http://www.w3.org/2007/OWL/test-base/"} if "xml" in kind else {}
-            status, _, body = self.send("POST", f"{self.api}/data?{target}", text, {"Content-Type": kind, **base})
+            status, _, body = self.send("POST", f"{self.api}/{'update' if target == 'update' else f'data?{target}'}", text, {"Content-Type": kind, **base})
             if status not in (200, 201, 204):
                 break
+        if "once" in case:
+            self.beside = beside
         return {"word": "accepted", "rows": []} if status in (200, 201, 204) else failed(status, body)
 
     def ask(self, ask, text):
@@ -123,7 +129,13 @@ class Server(server.Server):
             if "direct" in ask and not answer["word"].startswith(("refused", "the ", "no answer", "unreadable")):
                 alike = sorted(map(repr, answer["rows"])) == sorted(map(repr, self.ask(ask, ask["direct"])["rows"]))
                 answer["word"] = "as asked directly" if alike else "not as asked directly"
-        self.send("DELETE", self.api)
+            if self.beside and not answer["word"].startswith(("refused", "the ", "no answer", "unreadable")):
+                here, self.api = self.api, self.beside
+                once, self.api = self.ask(ask, ask["query"]), here
+                if (once["word"], sorted(map(repr, once["rows"]))) != (answer["word"], sorted(map(repr, answer["rows"]))):
+                    answer["word"] = "not as loaded at once"
+        for api in filter(None, (self.api, self.beside)):
+            self.send("DELETE", api)
         self.revived(case, told)
         return told
 

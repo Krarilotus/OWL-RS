@@ -47,6 +47,8 @@ reason. `fleet results SET-answers` has its report.txt, differences.tsv and answ
 | `plain/dump`, `union/dump`, `owl2-rl/dump`, `owl2-ql/dump` | the random data sets of the differential tests ([the dump](../oracle/README.md)); under `union` in two named graphs; under a regime with a few schema statements | reasoning off, off with the union default graph, `owl2-rl`, `owl2-ql` | the tests' random queries |
 | `plain/service` | the same | reasoning off | each query through `SERVICE` to the server itself, held against its own direct answer |
 | `plain/witness` | a small store each, in `known.toml` | reasoning off | single questions beside the drawn ones |
+| `plain/replayed`, `owl2-rl/replayed` | the same by writes: some loaded, the rest inserted, other statements put in and taken out again | reasoning off, `owl2-rl` | the same, also held against the same data loaded at once |
+| `plain/shipped` | the same as `plain/dump` | as shipped: only the port, the folder and the reasoning are given | the same |
 | `MODE/grid` | every datatype in up to eight small stores: named, with a value, with an impossible one, beside a class hierarchy | `owl2-dl`, `owl2-rl`, `owl2-ql` | reads, the store's consistency; under `owl2-dl` also `/classification` and `/realisation`; `/explain` in the hierarchy stores |
 | `MODE/w3c` | the W3C OWL 2 test cases' ontologies, as published, without their imports | the same | every statement, and up to 12 names of each as a class and as a property |
 | `MODE/random` | 300 random ontologies, by the generator and sizes of the DL oracle check | the same | two to four random patterns each |
@@ -88,7 +90,7 @@ another question, so a row lost behind `SERVICE` is there to find whatever the r
 ## What it can't see
 
 The library's own entailment questions, a `/classification` stopped early, `/explain` beyond the hierarchy stores, speed, logs, SHACL,
-access rules, updates, stores on disk and upgrades. The page names these kinds each time. The W3C SPARQL cases aren't asked: they have their own suite. Ten W3C
+access rules, what a write answers, stores on disk, upgrades and long runs. The page names these kinds each time. The W3C SPARQL cases aren't asked: they have their own suite. Ten W3C
 ontologies are left out by name in [cases.py](cases.py): the last release's server ended or stayed silent on nine of them, and one
 passes the run's memory cap of 3 GiB a server. A fault both releases have doesn't show. Some stores ask little: 131 of the 456 W3C ontologies have no name to ask about, only every
 statement and their state, and under `owl2-dl` both releases refuse 110 of them and 43 of the random ones.
