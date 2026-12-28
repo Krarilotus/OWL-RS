@@ -2075,7 +2075,7 @@ fn a_dl_read_does_not_record_consistency_for_an_ill_typed_literal() {
     let snapshot = store.engine().snapshot();
     let witness = super::Certificate::of(&snapshot)
         .expect("the read has a certified revision")
-        .ill_typed(&snapshot, &|| false, &store.memory_stop())
+        .ill_typed(&snapshot, &|| false, None)
         .flatten();
     assert!(
         witness.is_some(),

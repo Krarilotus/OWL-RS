@@ -622,21 +622,20 @@ impl Certificate {
 
     /// The ill-typed literal `data`, this certificate's version, holds: found once, on the first
     /// need of a published snapshot, by one scan (`dl::query::ill_typed`; concurrent needs wait)
-    /// that `stop` or the operation's `memory` may end, `None` then, kept unset, so the need
-    /// fails closed. A pending state reads the cell as it is. `Some(None)` outside `owl2-dl`.
+    /// that `stop` or the lack of `room` may end, `None` then, kept unset, so the need fails
+    /// closed. A pending state reads the cell as it is. `Some(None)` outside `owl2-dl`.
     pub(crate) fn ill_typed(
         &self,
         data: &Snapshot,
         stop: &dyn Fn() -> bool,
-        memory: &MemoryStop,
+        room: Option<&nrese_exec::memory::MemoryWatch>,
     ) -> IllTyped {
         let Some(cell) = &self.ill_typed else {
             return Some(None);
         };
         let mut cell = cell.lock().unwrap_or_else(|p| p.into_inner());
         if cell.is_none() && data.shared_state().is_some() {
-            let stop = || stop() || memory.exceeded();
-            *cell = crate::dl::query::ill_typed(data, &stop, memory.watch()).ok();
+            *cell = crate::dl::query::ill_typed(data, stop, room).ok();
         }
         *cell
     }
@@ -1782,7 +1781,7 @@ impl StoreService {
         };
         let found = witness.unwrap_or_else(|| {
             let memory = self.memory_stop();
-            certificate.ill_typed(snapshot, &|| false, &memory)
+            certificate.ill_typed(snapshot, &|| memory.exceeded(), memory.watch())
         });
         match found {
             Some(None) => status,

@@ -1561,7 +1561,7 @@ fn conditions(
     let ill_typed = certificate.filter(|_| completeness.regime == Some(Owl2Dl));
     let found = ill_typed.map(|c| {
         let memory = store.memory_stop();
-        c.ill_typed(snapshot, &|| false, &memory)
+        c.ill_typed(snapshot, &|| memory.exceeded(), memory.watch())
     });
     match found {
         Some(Some(None)) | None => {}
