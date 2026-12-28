@@ -226,9 +226,9 @@ Repairs (`Repair`), on request only:
 Blank nodes: the load gave its labels a prefix (`blank_nodes`), so the statement's
 `_:b1` is the store's `_:<prefix>b1`. The pipeline's payloads get fresh blank nodes
 (`RdfPayload`, like `INSERT DATA`); a statement with blank nodes is refused unless the
-request accepts fresh ones (`fresh_blank_nodes`). To keep them the load's, the pipeline's
-statements payload would need RDF4J's `preserveNodeId` for adds (the v2.0 core thread's
-gated write path; proposed, not done).
+request accepts fresh ones (`fresh_blank_nodes`). An add can keep its payload's labels
+(`StatementOp::add`, RDF4J's `preserveNodeId`), but a re-admission doesn't use it: to name
+the load's nodes, its labels would need the load's prefix first.
 
 ## 5. The API proposed
 

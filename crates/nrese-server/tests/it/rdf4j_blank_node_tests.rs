@@ -263,6 +263,85 @@ async fn preserved_label_read_back_names_the_stored_node() {
     assert_eq!(n, 1, "the label read back names the stored node");
 }
 
+/// Two `POST`s with `preserveNodeId=true`, `first` to one graph and `second` to the other, each
+/// a content type and a body: the distinct blank subjects then.
+async fn after_two_preserved(first: (&str, &str), second: (&str, &str)) -> u64 {
+    let app = test_app().unwrap();
+    for ((content_type, body), graph) in [(first, G1), (second, G2)] {
+        let pairs = encode(&[("preserveNodeId", "true"), ("context", graph)]);
+        let uri = format!("{REPO}/statements?{pairs}");
+        let (status, text) = send(&app, Method::POST, &uri, Some(content_type), None, body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{content_type}: {text}");
+    }
+    blank_subjects(&app).await
+}
+
+/// A node its payload gives no label is that payload's own (RDF 1.1 Turtle §2.6: `[]` allocates
+/// a fresh blank node; JSON-LD 1.1 §3.3: a node object without `@id` is a blank node), so with
+/// `preserveNodeId=true`, which keeps labels, two payloads that name none hold two nodes.
+#[tokio::test]
+async fn nodes_without_a_label_stay_apart_across_preserved_uploads() {
+    let xml = |property: &str| {
+        format!(
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+             xmlns:e=\"http://example.org/\"><rdf:Description><e:{property}>x</e:{property}>\
+             </rdf:Description></rdf:RDF>"
+        )
+    };
+    let cases = [
+        (
+            "text/turtle",
+            "[] <http://example.org/name> \"x\" .".to_owned(),
+            "[] <http://example.org/age> \"x\" .".to_owned(),
+        ),
+        ("application/rdf+xml", xml("name"), xml("age")),
+        (
+            "application/ld+json",
+            "{\"http://example.org/name\": \"x\"}".to_owned(),
+            "{\"http://example.org/age\": \"x\"}".to_owned(),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (content_type, name, age) in cases {
+        let n = after_two_preserved((content_type, &name), (content_type, &age)).await;
+        println!("{content_type}, no label, preserveNodeId=true: {n} blank subjects");
+        if n != 2 {
+            failures.push(format!("{content_type}: expected 2, got {n}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// With `preserveNodeId=true` a label names the store's node with that label
+/// (docs/ops/http-api.md), whichever format sends it: a node Turtle named, named again by each.
+#[tokio::test]
+async fn a_preserved_label_names_one_node_in_every_format() {
+    let turtle = "_:jane <http://example.org/name> \"x\" .";
+    let xml = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+               xmlns:e=\"http://example.org/\"><rdf:Description rdf:nodeID=\"jane\">\
+               <e:age>3</e:age></rdf:Description></rdf:RDF>";
+    let cases = [
+        (
+            "application/n-triples",
+            "_:jane <http://example.org/age> \"3\" .\n",
+        ),
+        ("application/rdf+xml", xml),
+        (
+            "application/ld+json",
+            "{\"@id\": \"_:jane\", \"http://example.org/age\": \"3\"}",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (content_type, body) in cases {
+        let n = after_two_preserved(("text/turtle", turtle), (content_type, body)).await;
+        println!("_:jane in Turtle, then {content_type}: {n} blank subjects");
+        if n != 1 {
+            failures.push(format!("{content_type}: expected 1, got {n}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// Control. Two uploads (`POST`, then `PUT`) sharing a label without `preserveNodeId`: each
 /// payload's label is its own node, two in all.
 #[tokio::test]
