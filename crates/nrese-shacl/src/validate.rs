@@ -182,7 +182,200 @@ fn path_bytes(path: &Path) -> usize {
 /// then their charge returned.
 pub(crate) struct Failures {
     pub(crate) list: Vec<String>,
+    /// The key of each focus-node failure, `list[graph_wide..]`'s, in its order, where the
+    /// validator was keyed ([`Validator::keyed`]); else none.
+    pub(crate) keys: Vec<FailureKey>,
     pub(crate) held: Reservation,
+    /// How many of `list`'s first entries are graph-wide (an unsupported `sh:entailment`):
+    /// they have no focus node. The rest are each at a focus node.
+    pub(crate) graph_wide: usize,
+}
+
+/// A focus-node failure as it is compared across two compilations (design 9a §6.3): the
+/// shape's node, the focus node and the constraint, its `sh:sourceConstraint` or, for a
+/// component's validator, the component with its parameters' predicates and values
+/// ([`crate::model::SparqlCheck::constraint`]). Its text is not part of it: two constraints
+/// can fail with the same words. Terms by id, of the one dictionary both states share.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FailureKey {
+    shape: TermId,
+    focus: TermId,
+    source: Option<TermId>,
+    component: Component,
+    parameters: Box<[(TermId, TermId)]>,
+}
+
+/// The size a failure's text is charged at where it is kept ([`charge_to`]), and released
+/// at: its slot twice (for the vector's growth), and the text.
+pub(crate) fn failure_bytes(failure: &str) -> usize {
+    2 * std::mem::size_of::<String>() + failure.len()
+}
+
+/// The size a failure's key is charged at, where one is kept for a comparison
+/// ([`KeptFailures::Keyed`]), and released at when it is freed ([`subtract`]): its slot
+/// twice, and its parameters.
+fn key_bytes(key: &FailureKey) -> usize {
+    2 * std::mem::size_of::<FailureKey>() + std::mem::size_of_val(&*key.parameters)
+}
+
+/// How many entries the indexing and the subtraction of failures take between checks of
+/// their resources.
+const CHECK_EVERY: usize = 1024;
+
+/// A later validation's focus-node failures by key, each taken by at most one earlier
+/// failure with its key, so what the earlier side matches doesn't depend on the order its
+/// evaluations run in. Indexed once every later failure is made ([`Matches::index`]); the
+/// earlier side's evaluations match only while it is open ([`Matches::open`]).
+pub(crate) struct Matches {
+    index: OnceLock<Index>,
+    open: std::sync::atomic::AtomicBool,
+    held: std::sync::Mutex<Reservation>,
+}
+
+/// The later failures' keys, the positions of the keys in key order, and at the first
+/// position of each run of equal keys how many of the run are taken (the run's first ones).
+struct Index {
+    keys: Vec<FailureKey>,
+    order: Vec<usize>,
+    taken: Vec<std::sync::atomic::AtomicUsize>,
+}
+
+impl Matches {
+    pub(crate) fn new(resources: &Resources) -> Self {
+        Self {
+            index: OnceLock::new(),
+            open: std::sync::atomic::AtomicBool::new(true),
+            held: std::sync::Mutex::new(Reservation::new(Arc::new(resources.memory.part()))),
+        }
+    }
+
+    /// Takes `keys`, the later side's, and sorts their positions by key, each position
+    /// charged first; checks `resources` as it goes and around the sort.
+    pub(crate) fn index(
+        &self,
+        keys: Vec<FailureKey>,
+        resources: &Resources,
+    ) -> Result<(), QueryEvaluationError> {
+        let position = 2 * std::mem::size_of::<usize>();
+        lock(&self.held).charge(keys.len() * position)?;
+        let (mut order, mut taken) = (
+            Vec::with_capacity(keys.len()),
+            Vec::with_capacity(keys.len()),
+        );
+        for at in 0..keys.len() {
+            if at % CHECK_EVERY == 0 {
+                resources.check()?;
+            }
+            order.push(at);
+            taken.push(std::sync::atomic::AtomicUsize::new(0));
+        }
+        resources.check()?;
+        order.sort_unstable_by(|&a, &b| keys[a].cmp(&keys[b]));
+        resources.check()?;
+        let indexed = self.index.set(Index { keys, order, taken });
+        assert!(indexed.is_ok(), "the later failures are indexed once");
+        Ok(())
+    }
+
+    /// Whether the earlier side's evaluations match: only those whose failures count.
+    pub(crate) fn open(&self, open: bool) {
+        self.open.store(open, std::sync::atomic::Ordering::Release);
+    }
+
+    /// An earlier failure with `key`: it takes a later one with the same key not yet taken,
+    /// the run of equal keys found by two binary searches and counted at its first position.
+    fn matched(&self, key: &FailureKey) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        if !self.open.load(Acquire) {
+            return;
+        }
+        let Some(index) = self.index.get() else {
+            return;
+        };
+        let first = index.order.partition_point(|&at| index.keys[at] < *key);
+        let run = index.order[first..].partition_point(|&at| index.keys[at] == *key);
+        if run > 0 {
+            let _ = index.taken[first]
+                .fetch_update(AcqRel, Acquire, |taken| (taken < run).then_some(taken + 1));
+        }
+    }
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Takes from `failures` each focus-node failure an earlier one took: what is left is the
+/// change's, the graph-wide failures whole. Every key is freed, with the texts it removes,
+/// then their charge returned; it polls `resources` as it goes, then frees `matches` and
+/// returns its charge.
+pub(crate) fn subtract(
+    failures: &mut Failures,
+    matches: Matches,
+    resources: &Resources,
+) -> Result<(), QueryEvaluationError> {
+    let Matches { index, held, .. } = matches;
+    let mut held = held
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Which failures were taken, in their own order.
+    let (keys, taken) = match index.into_inner() {
+        Some(Index { keys, order, taken }) => {
+            held.charge(keys.len() * std::mem::size_of::<bool>())?;
+            let mut removed = vec![false; keys.len()];
+            // A run's taken count is at its first position: its first ones are removed.
+            let mut left = 0;
+            for (position, (&at, taken)) in order.iter().zip(&taken).enumerate() {
+                if position % CHECK_EVERY == 0 {
+                    resources.check()?;
+                }
+                left = left.max(taken.load(std::sync::atomic::Ordering::Acquire));
+                if left > 0 {
+                    removed[at] = true;
+                    left -= 1;
+                }
+            }
+            (keys, removed)
+        }
+        None => (std::mem::take(&mut failures.keys), Vec::new()),
+    };
+    let wide = failures.graph_wide;
+    let (mut kept, mut released) = (wide, 0);
+    for at in wide..failures.list.len() {
+        if at % CHECK_EVERY == 0 {
+            resources.check()?;
+        }
+        released += keys.get(at - wide).map_or(0, key_bytes);
+        if taken.get(at - wide).copied().unwrap_or(false) {
+            released += failure_bytes(&failures.list[at]);
+            continue;
+        }
+        failures.list.swap(kept, at);
+        kept += 1;
+    }
+    failures.list.truncate(kept);
+    failures.list.shrink_to_fit();
+    drop((keys, taken));
+    failures.held.release(released);
+    drop(held);
+    resources.check()
+}
+
+/// Which failures a validator keeps.
+#[derive(Clone, Copy)]
+enum KeptFailures<'a> {
+    /// Every failure's text, and no key: nothing compares them.
+    All,
+    /// Every failure's text, and each focus-node one's key, for a comparison with another
+    /// state's ([`Validator::keyed`]).
+    Keyed,
+    /// None is made or charged ([`validate_raw_results`]).
+    None,
+    /// None is kept: each focus-node failure is matched against the later side's, by key,
+    /// with no text made; no graph-wide one is made.
+    Matching(&'a Matches),
 }
 
 /// What a validation keeps ([`Validator::into_failures`]): its results, its failures with
@@ -221,45 +414,61 @@ impl TaskResults {
     }
 }
 
+/// What a full validation is for.
+#[derive(Clone, Copy)]
+pub(crate) enum Purpose {
+    /// It is the answer to who asked ([`Validator::taken`]).
+    Answer,
+    /// A change is judged by it: its results are compared with each other and with those of the
+    /// state before ([`Validator::comparing`]), its focus-node failures only where that state
+    /// has shapes (`failures_too`, [`Validator::keyed`]).
+    Change { failures_too: bool },
+}
+
 /// Validates the data in `data` against every targeted shape: the results, and the
 /// failures (SPARQL-based constraints that couldn't be evaluated), with their charge to
 /// `resources`' envelope. Focus nodes are validated in parallel; the results keep the
 /// sequential order. A stop of `resources` is the outcome instead
-/// ([`Validator::into_failures`]). `compares`: the results will be compared with another
-/// state's ([`Validator::comparing`]). `reports`: they are the answer to who asked
-/// ([`Validator::taken`]).
+/// ([`Validator::into_failures`]).
 pub(crate) fn validate_raw<V: ReadView + Sync>(
     view: &V,
     shapes: &Shapes,
     data: Selection,
     resources: &Resources,
-    compares: bool,
-    reports: bool,
+    purpose: Purpose,
 ) -> Result<Kept, QueryEvaluationError> {
     resources.check()?;
     let mut validator = Validator::new(view, shapes, data, resources);
-    validator.reports = reports;
-    if compares {
-        validator = validator.comparing();
+    match purpose {
+        Purpose::Answer => validator.reports = true,
+        Purpose::Change { failures_too } => {
+            validator = validator.comparing();
+            if failures_too {
+                validator = validator.keyed();
+            }
+        }
     }
     let results = validate_every_focus(&validator, shapes);
     let (failures, held) = validator.into_failures()?;
     Ok((results, failures, held))
 }
 
-/// [`validate_raw`]'s results alone, with their charge, for a validation whose failures are
-/// thrown away (the state before a change, compared with the state after): its failures
-/// are neither kept nor charged, so they can't refuse it. Its terms are told stored or
-/// computed against `frontier`, the state after's dictionary ([`ResultTerm`]).
+/// [`validate_raw`]'s results, with their charge, for the state before a change, compared
+/// with the state after: its failures are not kept, so they can't refuse it; each focus-node
+/// one is matched in `matches` (the state after's), and none is made where there are none.
+/// Its terms are told stored or computed against `frontier`, the state after's dictionary
+/// ([`ResultTerm`]).
 pub(crate) fn validate_raw_results<'a, V: ReadView + Sync>(
     view: &'a V,
     shapes: &'a Shapes,
     data: Selection,
     resources: &'a Resources,
     frontier: &'a Frontier<'a>,
+    matches: Option<&'a Matches>,
 ) -> Result<(Vec<RawResult>, Reservation), QueryEvaluationError> {
     resources.check()?;
-    let validator = Validator::discarding_failures(view, shapes, data, resources)
+    let kept = matches.map_or(KeptFailures::None, KeptFailures::Matching);
+    let validator = Validator::build(view, shapes, data, resources, kept)
         .with_frontier(frontier)
         .comparing();
     let results = validate_every_focus(&validator, shapes);
@@ -399,7 +608,8 @@ pub(crate) struct Validator<'a, V: ReadView> {
     /// charge. From then on work returns without results, and the stop is the validation's
     /// outcome, whatever the work returned.
     stop: OnceLock<QueryEvaluationError>,
-    failures: std::sync::Mutex<Vec<String>>,
+    /// The failures' texts, and the focus-node ones' keys ([`Failures`]).
+    failures: std::sync::Mutex<(Vec<String>, Vec<FailureKey>)>,
     /// The charge, to the request's envelope, for the failures kept: made before each is
     /// kept; it goes with them ([`Failures`]). Declared after them: freed, then returned.
     held_failures: std::sync::Mutex<Reservation>,
@@ -408,9 +618,11 @@ pub(crate) struct Validator<'a, V: ReadView> {
     held_results: std::sync::Mutex<Reservation>,
     /// The budget the results are charged to (`held_results`' and the tasks').
     results_budget: Arc<Budget>,
-    /// Whether failures are kept: not where they are thrown away ([`validate_raw_results`]),
+    /// Which failures are kept: none where they are thrown away ([`validate_raw_results`]),
     /// so they are neither made nor charged there.
-    keep_failures: bool,
+    keep_failures: KeptFailures<'a>,
+    /// How many of the failures are graph-wide: those made as the validator is built.
+    graph_wide: usize,
     /// The view whose dictionary decides whether a term a query bound is stored or computed
     /// ([`ResultTerm`]); `None`: this validator's own.
     frontier: Option<&'a Frontier<'a>>,
@@ -467,7 +679,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
         data: Selection,
         resources: &'a Resources,
     ) -> Self {
-        Self::build(view, shapes, data, resources, true)
+        Self::build(view, shapes, data, resources, KeptFailures::All)
     }
 
     /// A validator whose failures are thrown away: none is made or charged.
@@ -477,7 +689,25 @@ impl<'a, V: ReadView> Validator<'a, V> {
         data: Selection,
         resources: &'a Resources,
     ) -> Self {
-        Self::build(view, shapes, data, resources, false)
+        Self::build(view, shapes, data, resources, KeptFailures::None)
+    }
+
+    /// A validator of the state before a change whose focus-node failures are matched in
+    /// `matches`, the state after's, and not kept ([`validate_raw_results`]).
+    pub(crate) fn matching(
+        view: &'a V,
+        shapes: &'a Shapes,
+        data: Selection,
+        resources: &'a Resources,
+        matches: &'a Matches,
+    ) -> Self {
+        Self::build(
+            view,
+            shapes,
+            data,
+            resources,
+            KeptFailures::Matching(matches),
+        )
     }
 
     fn build(
@@ -485,7 +715,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
         shapes: &'a Shapes,
         data: Selection,
         resources: &'a Resources,
-        keep_failures: bool,
+        keep_failures: KeptFailures<'a>,
     ) -> Self {
         let graph = GraphView::new(view, data);
         let results_budget = Arc::new(resources.memory.part());
@@ -502,6 +732,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
             held_results: std::sync::Mutex::new(Reservation::new(Arc::clone(&results_budget))),
             results_budget,
             keep_failures,
+            graph_wide: 0,
             frontier: None,
             compares: false,
             reports: false,
@@ -537,7 +768,10 @@ impl<'a, V: ReadView> Validator<'a, V> {
         }
         // The shapes graph's `sh:entailment` values are failures of every validation (SHACL
         // §1.5: no entailment regime is supported), the first ones, charged as the others are.
-        if validator.keep_failures {
+        if matches!(
+            validator.keep_failures,
+            KeptFailures::All | KeptFailures::Keyed
+        ) {
             for &regime in &shapes.entailments {
                 let regime = graph
                     .decode(regime)
@@ -549,13 +783,12 @@ impl<'a, V: ReadView> Validator<'a, V> {
                 if charge_to(
                     &validator.held_failures,
                     &validator.stop,
-                    2 * std::mem::size_of::<String>() + failure.len(),
+                    failure_bytes(&failure),
                 ) {
-                    validator
-                        .failures
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(failure);
+                    let failures = validator.failures.get_mut();
+                    let failures = failures.unwrap_or_else(std::sync::PoisonError::into_inner);
+                    failures.0.push(failure);
+                    validator.graph_wide = failures.0.len();
                 }
             }
         }
@@ -578,6 +811,15 @@ impl<'a, V: ReadView> Validator<'a, V> {
     /// [`validate_shapes_change`]: crate::validate_shapes_change
     pub(crate) fn comparing(mut self) -> Self {
         self.compares = true;
+        self
+    }
+
+    /// The validator, keeping each focus-node failure's key beside its text, charged with it,
+    /// for a comparison with another state's failures ([`Matches`]); without it none is made.
+    pub(crate) fn keyed(mut self) -> Self {
+        if matches!(self.keep_failures, KeptFailures::All) {
+            self.keep_failures = KeptFailures::Keyed;
+        }
         self
     }
 
@@ -694,7 +936,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
         if let Some(stop) = self.stop.into_inner() {
             return Err(stop);
         }
-        let list = self
+        let (list, keys) = self
             .failures
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -706,7 +948,28 @@ impl<'a, V: ReadView> Validator<'a, V> {
             .held_results
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok((Failures { list, held }, results))
+        let graph_wide = self.graph_wide;
+        Ok((
+            Failures {
+                list,
+                keys,
+                held,
+                graph_wide,
+            },
+            results,
+        ))
+    }
+
+    /// How many focus-node failures it has made.
+    pub(crate) fn focus_failures(&self) -> usize {
+        lock(&self.failures).1.len()
+    }
+
+    /// Indexes its focus-node failures' keys in `matches` ([`Matches::index`]), which holds
+    /// them from then on; they keep their charge, which [`subtract`] returns.
+    pub(crate) fn index_failures(&self, matches: &Matches) -> Result<(), QueryEvaluationError> {
+        let keys = std::mem::take(&mut lock(&self.failures).1);
+        matches.index(keys, self.resources)
     }
 
     /// Whether a stop was met: the results made are then dropped before the validator (and
@@ -1134,27 +1397,49 @@ impl<'a, V: ReadView> Validator<'a, V> {
             source: check.source,
             messages,
         };
-        let failure = |problem: &str| {
-            // Where failures are thrown away, none is made.
-            if !self.keep_failures {
-                return;
-            }
+        let failure = |problem: &str, parameters: &[(nrese_rdf::Variable, TermId)]| {
+            // A stop while its parameters are sorted is the validation's.
+            let key = || match check.constraint(parameters, self.resources) {
+                Ok(parameters) => Some(FailureKey {
+                    shape: shape.node,
+                    focus,
+                    source: check.source,
+                    component: check.component,
+                    parameters,
+                }),
+                Err(stop) => {
+                    let _ = self.stop.set(stop);
+                    None
+                }
+            };
+            let key = match self.keep_failures {
+                // Where failures are thrown away, none is made.
+                KeptFailures::None => return,
+                // The state before's is matched by its key, its text never made.
+                KeptFailures::Matching(matches) => {
+                    if let Some(key) = key() {
+                        matches.matched(&key);
+                    }
+                    return;
+                }
+                KeptFailures::All => None,
+                KeptFailures::Keyed => match key() {
+                    Some(key) => Some(key),
+                    None => return,
+                },
+            };
             let at = self
                 .graph
                 .decode(focus)
                 .map_or_else(String::new, |term| term.to_string());
             let failure = format!("a SPARQL constraint at focus node {at}: {problem}");
-            // Charged first (twice its slot, for the vector's growth), to the failures' own
-            // charge, which the report takes over with them.
-            if charge_to(
-                &self.held_failures,
-                &self.stop,
-                2 * std::mem::size_of::<String>() + failure.len(),
-            ) {
-                self.failures
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(failure);
+            // Charged first, to the failures' own charge, which the report takes over with
+            // them.
+            let bytes = failure_bytes(&failure) + key.as_ref().map_or(0, key_bytes);
+            if charge_to(&self.held_failures, &self.stop, bytes) {
+                let mut failures = lock(&self.failures);
+                failures.0.push(failure);
+                failures.1.extend(key);
             }
         };
         // Each combination of the parameters' values is a constraint of its own (SHACL §6.2),
@@ -1179,7 +1464,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                     let _ = self.stop.set(stop);
                     return ControlFlow::Break(());
                 }
-                Err(sparql::Problem::Failed(error)) => failure(&error),
+                Err(sparql::Problem::Failed(error)) => failure(&error, parameters),
                 Ok(sparql::Outcome::Failed(failed)) => {
                     // An ASK validator's solution is `$this` and `$value` (SHACL §6.3).
                     for value in failed {
@@ -1223,7 +1508,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                             }
                             Err(sparql::Problem::Failed(error)) => {
                                 results.truncate(start);
-                                failure(&error);
+                                failure(&error, parameters);
                                 break;
                             }
                         };
@@ -1231,7 +1516,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                         // `?failure` row's are dropped unread.
                         let found = sparql::found(solution, check);
                         if found.failure {
-                            failure("the query reported ?failure");
+                            failure("the query reported ?failure", parameters);
                             continue;
                         }
                         // The bound value and path are the result's (SHACL §5.3.2), stored or

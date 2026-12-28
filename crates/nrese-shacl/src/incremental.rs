@@ -199,76 +199,54 @@ fn validate_data_incrementally<V: ReadView + Sync>(
     // Both states tell a query's terms stored or computed by the state after's dictionary:
     // one term, one form in both ([`ResultTerm`]).
     let frontier = |term: &Term| graph_after.lookup(term);
-    // The state before's failures are thrown away: none is made or charged.
-    let validator_before = Validator::discarding_failures(before, shapes, data, resources)
+    // The state before's focus-node failures are matched against the state after's by key,
+    // where its own evaluation of a shape's nodes (not a route probe) makes them; none is
+    // kept. Declared before the validators, so dropped after them.
+    let matches = validate::Matches::new(resources);
+    matches.open(false);
+    let validator_before = Validator::matching(before, shapes, data, resources, &matches)
         .with_frontier(&frontier)
         .comparing();
-    let validator_after = Validator::new(after, shapes, data, resources).comparing();
+    let validator_after = Validator::new(after, shapes, data, resources)
+        .comparing()
+        .keyed();
     let mut introduced: BTreeSet<RawResult> = BTreeSet::new();
     if !changed.is_empty() {
         let walk_budget = resources.memory.part();
         let mut before_routes = None;
         let rdf_type = graph_after.iri(RDF_TYPE);
-        for shape in shapes.targeted() {
-            // After a stop in either state the difference means nothing: it is the outcome.
-            if validator_after.stopped() || validator_before.stopped() {
-                break;
-            }
-            let after_focus = validator_after.focus_nodes(&shapes.shapes[shape]);
-            resources.check()?;
-            if after_focus.is_empty() {
-                continue;
-            }
-            let affected = if classes_moved {
-                None
-            } else {
-                let seeds = seeds(
-                    shapes,
-                    shape,
-                    &changed,
-                    rdf_type,
-                    classes,
-                    resources,
-                    &walk_budget,
-                )?;
-                match seeds {
-                    Some(seeds) => affected(
-                        shapes,
-                        shape,
-                        seeds.as_slice(),
-                        &graph_before,
-                        &graph_after,
-                        &walk_budget,
-                    )?
-                    .filter(|nodes| nodes.len() <= MAX_AFFECTED),
-                    None if classes.is_some() => return Ok(None),
-                    None => None,
-                }
-            };
-            resources.check()?;
-            let focus = |validator_focus: Vec<TermId>| match &affected {
-                Some(nodes) => validator_focus
-                    .into_iter()
-                    .take_while(|_| resources.check().is_ok())
-                    .filter(|node| nodes.contains(node))
-                    .collect::<Vec<_>>(),
-                None => validator_focus,
-            };
-            let work = |nodes: Vec<TermId>| -> Vec<(ShapeRef, TermId)> {
-                nodes
-                    .into_iter()
-                    .take_while(|_| resources.check().is_ok())
-                    .map(|node| (shape, node))
-                    .collect()
-            };
-            let after_results = validator_after.validate_all(&work(focus(after_focus)));
-            resources.check()?;
-            if after_results.is_empty() {
-                continue;
-            }
-            let before_results = validator_before.validate_all(&work(focus(
-                validator_before.focus_nodes(&shapes.shapes[shape]),
-            )));
+        let focus = |affected: &Option<Reached<'_>>, validator_focus: Vec<TermId>| match affected {
+            Some(nodes) => validator_focus
+                .into_iter()
+                .take_while(|_| resources.check().is_ok())
+                .filter(|node| nodes.contains(node))
+                .collect::<Vec<_>>(),
+            None => validator_focus,
+        };
+        let work = |shape: ShapeRef, nodes: Vec<TermId>| -> Vec<(ShapeRef, TermId)> {
+            nodes
+                .into_iter()
+                .take_while(|_| resources.check().is_ok())
+                .map(|node| (shape, node))
+                .collect()
+        };
+        // A root's earlier evaluation, its results charged to the state before's validator.
+        let earlier = |shape: ShapeRef, affected: &Option<Reached<'_>>| {
+            validator_before.validate_all(&work(
+                shape,
+                focus(
+                    affected,
+                    validator_before.focus_nodes(&shapes.shapes[shape]),
+                ),
+            ))
+        };
+        // A root's later results against its earlier evaluation: those it introduces are
+        // kept, the others freed.
+        let mut compare = |shape: ShapeRef,
+                           affected: &Option<Reached<'_>>,
+                           after_results: Vec<RawResult>|
+         -> Result<(), QueryEvaluationError> {
+            let before_results = earlier(shape, affected);
             resources.check()?;
             // Charged per result found, so counted before the set drops repeated ones.
             let mut before_bytes = 0;
@@ -317,6 +295,87 @@ fn validate_data_incrementally<V: ReadView + Sync>(
             validator_after.release(dropped);
             drop(before);
             validator_before.release(before_bytes);
+            Ok(())
+        };
+        // Each root's results are compared as it is taken, one root at a time, with no
+        // earlier failure matched. The failures are matched once every root's later ones are
+        // indexed, against every earlier failure whatever route made it: where the later side
+        // failed at a focus node, the earlier side runs once more for each root that can
+        // fail there, its results freed root by root, so neither the order of the roots nor
+        // a route the change removed decides which failures remain.
+        for shape in shapes.targeted() {
+            // After a stop in either state the difference means nothing: it is the outcome.
+            if validator_after.stopped() || validator_before.stopped() {
+                break;
+            }
+            let after_focus = validator_after.focus_nodes(&shapes.shapes[shape]);
+            resources.check()?;
+            if after_focus.is_empty() {
+                continue;
+            }
+            let affected = if classes_moved {
+                None
+            } else {
+                let seeds = seeds(
+                    shapes,
+                    shape,
+                    &changed,
+                    rdf_type,
+                    classes,
+                    resources,
+                    &walk_budget,
+                )?;
+                match seeds {
+                    Some(seeds) => affected(
+                        shapes,
+                        shape,
+                        seeds.as_slice(),
+                        &graph_before,
+                        &graph_after,
+                        &walk_budget,
+                    )?
+                    .filter(|nodes| nodes.len() <= MAX_AFFECTED),
+                    None if classes.is_some() => return Ok(None),
+                    None => None,
+                }
+            };
+            resources.check()?;
+            let made = validator_after.focus_failures();
+            let after_results =
+                validator_after.validate_all(&work(shape, focus(&affected, after_focus)));
+            resources.check()?;
+            if after_results.is_empty() && validator_after.focus_failures() == made {
+                continue;
+            }
+            compare(shape, &affected, after_results)?;
+        }
+        let stopped = || validator_after.stopped() || validator_before.stopped();
+        if validator_after.focus_failures() > 0 && !stopped() {
+            validator_after.index_failures(&matches)?;
+            for shape in shapes.targeted() {
+                if stopped() {
+                    break;
+                }
+                // Only a root whose active references reach a SPARQL check can fail at a
+                // focus node (the traversal tells a closed shape alike): each such root's
+                // earlier side whole, whatever its later side found.
+                if predicates(shapes, shape, &mut BTreeSet::new(), resources, &walk_budget)? {
+                    continue;
+                }
+                matches.open(true);
+                let results = earlier(shape, &None);
+                matches.open(false);
+                let mut bytes = 0;
+                for (i, result) in results.iter().enumerate() {
+                    if i % CHECK_EVERY == 0 {
+                        resources.check()?;
+                    }
+                    bytes += result.retained_bytes();
+                }
+                drop(results);
+                validator_before.release(bytes);
+                resources.check()?;
+            }
         }
     }
     // A stop in either state is the outcome: what was introduced is freed before the
@@ -324,12 +383,12 @@ fn validate_data_incrementally<V: ReadView + Sync>(
     if validator_after.has_stopped() || validator_before.has_stopped() {
         introduced.clear();
     }
-    // Only the state after reports its failures, which the report takes over with their
-    // charge; the state before's are dropped now, with theirs.
-    let (failures, held_after) = validator_after.into_failures()?;
+    // Only the state after reports its failures, less those the state before matched; the
+    // report takes them over with their charge.
+    let (mut failures, held_after) = validator_after.into_failures()?;
     let (earlier_failures, held_before) = validator_before.into_failures()?;
     drop(earlier_failures);
-    resources.check()?;
+    validate::subtract(&mut failures, matches, resources)?;
     let raw: Vec<RawResult> = introduced.into_iter().collect();
     // The raw results are freed as they are decoded, then their charges returned.
     let report = decode(after, shapes, raw, failures, resources);
@@ -350,12 +409,9 @@ fn validate_data_full<V: ReadView + Sync>(
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    let ((mut results, failures, held), _) =
+    // Change reports are sets in raw result order ([`unique`]).
+    let ((results, failures, held), _) =
         validate_full_difference(before, Some(shapes), after, shapes, data, resources)?;
-    // Change reports are sets in raw result order.
-    results.sort_unstable();
-    results.dedup();
-    resources.check()?;
     let report = decode(after, shapes, results, failures, resources);
     drop(held);
     report
@@ -363,14 +419,18 @@ fn validate_data_full<V: ReadView + Sync>(
 
 /// The results a change of the shapes introduces in `data`: full validation against
 /// `shapes_after` in `after`, less what full validation against `shapes_before` found in
-/// `before` (`None`: the shapes didn't compile before, so nothing was found), with the
-/// failures of the state after. Both views must share one dictionary, and each set of
-/// shapes be compiled from it. Runs on `resources` as [`crate::validate`] does.
+/// `before` (`None`: the shapes didn't compile before, so nothing was found, and the whole
+/// later validation is the outcome), each finding once, with the failures of the state
+/// after less its focus-node failures the state before had too. Both views must share one
+/// dictionary, and each set of shapes be compiled from it. Runs on `resources` as
+/// [`crate::validate`] does.
 ///
-/// The state before is validated only to tell its results apart: not at all when the state
-/// after has none, and without its failures, which are neither made nor charged. So a
-/// commit that removes what failed (an unsupported `sh:entailment`, a broken constraint)
-/// can't be refused by what it removes.
+/// The state before is validated only to tell the state after's results and focus-node
+/// failures apart: not at all when the state after has neither, and making no failure but
+/// one the state after has. So a commit that removes what failed (an unsupported
+/// `sh:entailment`, a broken constraint) can't be refused by what it removes, and one that
+/// leaves a focus-node failure as it was isn't refused for it. A graph-wide failure (an
+/// unsupported `sh:entailment`) is the state after's whatever was before.
 ///
 /// A result is the same finding in either compilation when its focus node, path, value,
 /// shape (by node), component, source constraint, the shape's severity and the messages in
@@ -424,29 +484,69 @@ fn validate_full_difference<V: ReadView + Sync>(
     data: Selection,
     resources: &Resources,
 ) -> Result<(validate::Kept, bool), QueryEvaluationError> {
-    // Its results are compared only where there were shapes before.
-    let compares = shapes_before.is_some();
-    let (raw, failures, held_after) =
-        validate::validate_raw(after, shapes_after, data, resources, compares, false)?;
+    // A fresh value among its results has its comparison form, its term kept for the report.
+    let purpose = validate::Purpose::Change {
+        failures_too: shapes_before.is_some(),
+    };
+    let (raw, mut failures, held_after) =
+        validate::validate_raw(after, shapes_after, data, resources, purpose)?;
     let clean = raw.is_empty() && failures.list.is_empty();
     // Declared after their charge, so dropped before it, whatever the outcome.
     let mut later = raw;
     if let Some(shapes_before) = shapes_before
-        && !later.is_empty()
+        && (!later.is_empty() || !failures.keys.is_empty())
     {
         // Both states tell a query's terms stored or computed by the state after's
         // dictionary, which the state after's own ids (its shapes' paths included) are of.
         let graph_after = GraphView::new(after, data);
         let frontier = |term: &Term| graph_after.lookup(term);
-        let (earlier, held_before) =
-            validate::validate_raw_results(before, shapes_before, data, resources, &frontier)?;
+        // A focus-node failure the earlier shapes gave too is not the change's: one copy
+        // for each the state before had, by key. Graph-wide failures stay, whatever was before.
+        let matches = validate::Matches::new(resources);
+        let matching = !failures.keys.is_empty();
+        matches.index(std::mem::take(&mut failures.keys), resources)?;
+        let (earlier, held_before) = validate::validate_raw_results(
+            before,
+            shapes_before,
+            data,
+            resources,
+            &frontier,
+            matching.then_some(&matches),
+        )?;
         let kept = introduced(&earlier, shapes_before, later, shapes_after, resources);
         // The earlier results are freed, then their charge returned.
         drop(earlier);
         drop(held_before);
         later = kept?;
+        validate::subtract(&mut failures, matches, resources)?;
     }
-    Ok(((later, failures, held_after), clean))
+    Ok((
+        (
+            unique(later, shapes_after, resources)?,
+            failures,
+            held_after,
+        ),
+        clean,
+    ))
+}
+
+/// `results` with one witness for each finding ([`Key`]: SHACL 1.0 §2.1.3 makes a shape's
+/// focus nodes a set, so a result reached from two targets is one), in raw result order.
+fn unique(
+    mut results: Vec<RawResult>,
+    shapes: &Shapes,
+    resources: &Resources,
+) -> Result<Vec<RawResult>, QueryEvaluationError> {
+    fn order(a: &RawResult, b: &RawResult, shapes: &Shapes) -> Ordering {
+        Key { result: a, shapes }.order(&Key { result: b, shapes })
+    }
+    resources.check()?;
+    results.sort_unstable_by(|a, b| order(a, b, shapes));
+    resources.check()?;
+    results.dedup_by(|a, b| order(a, b, shapes).is_eq());
+    results.sort_unstable();
+    resources.check()?;
+    Ok(results)
 }
 
 /// A message in effect, borrowed, as it is compared: a stored one by id, before any a query
@@ -522,7 +622,9 @@ fn introduced(
             shapes: shapes_before,
         });
     }
+    resources.check()?;
     keys.sort_unstable_by(Key::order);
+    resources.check()?;
     // In place: the later results kept stay where they are, the others are freed.
     let mut checked = 0;
     let mut stop = None;

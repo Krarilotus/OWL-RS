@@ -271,13 +271,22 @@ pub(crate) struct SparqlCheck {
     /// An ASK validator: run per value node, with `$value`; a value fails when it answers
     /// false. Otherwise a SELECT: each solution is a result.
     pub(crate) ask: bool,
-    /// The component's parameters: the variable each is pre-bound as, and the shape's values
-    /// for it. The component constrains the shape once per combination of these values
-    /// (SHACL §6.2), each run in turn ([`SparqlCheck::each_combination`]); they aren't
-    /// multiplied out, which would grow as a power of the shapes graph.
-    pub(crate) parameters: Vec<(nrese_rdf::Variable, Vec<TermId>)>,
+    /// The component's parameters the shape has values for. The component constrains the
+    /// shape once per combination of these values (SHACL §6.2), each run in turn
+    /// ([`SparqlCheck::each_combination`]); they aren't multiplied out, which would grow as a
+    /// power of the shapes graph.
+    pub(crate) parameters: Vec<Parameter>,
     /// The `sh:message`s of the constraint or validator (else the component's).
     pub(crate) messages: Vec<Message>,
+}
+
+/// A constraint component's parameter as a shape uses it: its predicate, the variable it is
+/// pre-bound as, and the shape's values for it.
+#[derive(Debug)]
+pub(crate) struct Parameter {
+    pub(crate) predicate: TermId,
+    pub(crate) variable: nrese_rdf::Variable,
+    pub(crate) values: Vec<TermId>,
 }
 
 /// An `sh:message` of a SPARQL check: its literal, and its template where it has blocks to
@@ -305,14 +314,14 @@ impl SparqlCheck {
         &self,
         mut each: impl FnMut(&[(nrese_rdf::Variable, TermId)]) -> std::ops::ControlFlow<()>,
     ) {
-        if self.parameters.iter().any(|(_, values)| values.is_empty()) {
+        if self.parameters.iter().any(|p| p.values.is_empty()) {
             return;
         }
         let mut at = vec![0; self.parameters.len()];
         let mut chosen: Vec<(nrese_rdf::Variable, TermId)> = self
             .parameters
             .iter()
-            .map(|(variable, values)| (variable.clone(), values[0]))
+            .map(|p| (p.variable.clone(), p.values[0]))
             .collect();
         loop {
             if each(&chosen).is_break() {
@@ -326,7 +335,7 @@ impl SparqlCheck {
                     return;
                 }
                 parameter -= 1;
-                let values = &self.parameters[parameter].1;
+                let values = &self.parameters[parameter].values;
                 at[parameter] += 1;
                 if at[parameter] < values.len() {
                     chosen[parameter].1 = values[at[parameter]];
@@ -336,6 +345,28 @@ impl SparqlCheck {
                 chosen[parameter].1 = values[0];
             }
         }
+    }
+
+    /// The constraint a combination of [`SparqlCheck::each_combination`] is, as compilations
+    /// of the shapes compare it: each parameter's predicate with its value, sorted, so the
+    /// order the parameters are declared in is not part of it, the parameters a shape has
+    /// values for are.
+    /// `resources` are checked around the sort.
+    pub(crate) fn constraint(
+        &self,
+        chosen: &[(nrese_rdf::Variable, TermId)],
+        resources: &nrese_sparql::Resources,
+    ) -> Result<Box<[(TermId, TermId)]>, nrese_sparql::QueryEvaluationError> {
+        let mut pairs: Box<[(TermId, TermId)]> = self
+            .parameters
+            .iter()
+            .zip(chosen)
+            .map(|(parameter, (_, value))| (parameter.predicate, *value))
+            .collect();
+        resources.check()?;
+        pairs.sort_unstable();
+        resources.check()?;
+        Ok(pairs)
     }
 }
 

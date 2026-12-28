@@ -500,8 +500,9 @@ fn introduced_in<V: ValidationView>(
         if let Some(refused) = no_room.filter(|_| !clean) {
             return Err(QueryEvaluationError::MemoryLimit(refused).into());
         }
-        let cause = (!clean).then_some(ShaclCause::ShapesChange);
-        return Ok(Some((report, cause)));
+        // A check that ran to completion is the receipt's claim, whatever the state still
+        // holds; its difference decides refusal and what is reported.
+        return Ok(Some((report, None)));
     }
     let Some(shapes) = compiled(before)?.map_err(compile_error)? else {
         return Ok(None);
@@ -1169,3 +1170,7 @@ impl StoreService {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "shacl_witness_tests.rs"]
+mod witness_tests;

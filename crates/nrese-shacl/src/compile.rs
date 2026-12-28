@@ -1074,7 +1074,7 @@ impl<V: ReadView> Compiler<'_, V> {
             if self.graph.cancelled() {
                 break;
             }
-            let mut values: Vec<(Variable, Vec<TermId>)> = Vec::new();
+            let mut values: Vec<crate::model::Parameter> = Vec::new();
             let mut applies = true;
             for (predicate, variable, optional) in &component.parameters {
                 let found = self.graph.objects(node, *predicate);
@@ -1083,7 +1083,11 @@ impl<V: ReadView> Compiler<'_, V> {
                     break;
                 }
                 if !found.is_empty() {
-                    values.push((variable.clone(), found));
+                    values.push(crate::model::Parameter {
+                        predicate: *predicate,
+                        variable: variable.clone(),
+                        values: found,
+                    });
                 }
             }
             if !applies || values.is_empty() {
