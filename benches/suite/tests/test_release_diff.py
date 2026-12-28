@@ -243,10 +243,10 @@ class Judge(unittest.TestCase):
                 ("LESS", said("does not hold"), said("refused 422 incomplete-answer")), ("LESS", NO, said("unreadable")),
                 ("LESS", TWO, said("sound-only", "<a>", "<b>", "<c>")), ("LESS", TWO, said("a word nobody knows", "<a>", "<b>")),
                 ("OTHER", TWO, said("complete", "<a>", "<c>")), ("OTHER", said("consistent"), said("inconsistent")),
-                ("MORE", TWO, said("complete", "<a>", "<b>", "<b>")), ("MORE", NO, TWO),
-                ("MORE", said("does not hold"), said("unsound", "e", size=4)),
-                # A row more is no gain where the answer says itself that its rows may be wrong; it is one where it no longer says so.
-                ("OTHER", said("unsound", "<a>"), said("unsound", "<a>", "<b>")), ("MORE", said("unsound", "<a>"), said("sound-only", "<a>", "<b>"))]:
+                ("MORE", said("sound-only", "<a>"), ONE), ("MORE", said("unsound", "<a>"), said("sound-only", "<a>")), ("MORE", NO, TWO),
+                # A row more is a gain only where the old answer says that some may be missing; any other one it contradicts.
+                ("MORE", said("sound-only", "<a>"), said("sound-only", "<a>", "<b>")), ("OTHER", TWO, said("complete", "<a>", "<b>", "<b>")),
+                ("OTHER", said("unsound", "<a>"), said("unsound", "<a>", "<b>")), ("OTHER", said("does not hold"), said("unsound", "e", size=4))]:
             with self.subTest(old=old, new=new):
                 self.assertEqual(judged(old, new)["direction"], direction)
 
@@ -284,6 +284,7 @@ class Entries(unittest.TestCase):
         three = said("complete", "<a>", "<b>", "<c>")
         for old, new, may in [
                 (TWO, said("sound-only", "<a>", "<b>"), True), (said("consistent"), said("unknown"), True), (TWO, three, True), (said("sound-only"), said("complete", "<a>"), True),
+                (said("unsound", "<a>"), said("unsound", "<a>", "<b>"), True), (TWO, said("complete", "<a>", "<c>", "<d>"), False),
                 (TWO, said("sound-only", "<a>"), False), (TWO, NO, False), (TWO, END, False), (NO, TWO, False), (TWO, said("sound-only", "<a>", "<b>", "<c>"), False),
                 (said("consistent"), said("inconsistent"), False), (said("explained", size=4), said("does not hold"), False), (said("explained", size=4), said("explained", size=8), False),
                 (said("as asked directly"), said("not as asked directly"), False)]:
