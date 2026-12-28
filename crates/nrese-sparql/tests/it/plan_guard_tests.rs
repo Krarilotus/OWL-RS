@@ -730,6 +730,132 @@ fn exists_runs_once_as_a_set() {
     assert!(exists.iter().any(|o| o == "semi join"), "{exists:?}");
 }
 
+/// A subquery for distinct solutions starts from the rows it is joined to where these are few
+/// beside it, and is evaluated alone where they aren't. What a `BIND` in it gives is compared.
+#[test]
+fn a_distinct_subquery_starts_from_the_few_rows_it_joins() {
+    let engine = engine();
+    let friends = "{ SELECT DISTINCT ?s ?f WHERE { ?s e:knows ?o . ?o e:knows ?f } }";
+    let few = steps(
+        &engine,
+        &format!("SELECT * WHERE {{ ?s e:label \"label number 5\" {friends} }}"),
+    );
+    assert_eq!(few[0].rows, 6, "{few:#?}");
+    assert!(few.iter().all(|s| s.rows <= 9), "{few:#?}");
+    let many = steps(
+        &engine,
+        &format!("SELECT * WHERE {{ ?s e:kind ?k {friends} }}"),
+    );
+    assert_eq!(many[0].rows, 18_000, "{many:#?}");
+    assert!(many.iter().any(|s| s.operator == "distinct"), "{many:#?}");
+    // Each variable nobody reads by itself: together they would multiply the copies.
+    let star = "?s e:knows ?a . ?s e:knows ?b . ?s e:knows ?c";
+    let star = format!("?s e:label \"label number 5\" {{ SELECT DISTINCT ?s WHERE {{ {star} }} }}");
+    let star = steps(&engine, &format!("SELECT * WHERE {{ {star} }}"));
+    assert!(star.iter().all(|s| s.rows <= 3), "{star:#?}");
+    let made = "{ SELECT DISTINCT ?s ?v WHERE { ?s e:knows ?o BIND(\"y\" AS ?v) } }";
+    let compared =
+        format!("SELECT * WHERE {{ VALUES (?s ?v) {{ (e:n5 \"n\") (e:n6 \"y\") }} {made} }}");
+    let compared = steps(&engine, &compared);
+    assert_eq!(compared[0].rows, 1, "{compared:#?}");
+    assert!(compared.iter().all(|s| s.rows <= 6), "{compared:#?}");
+}
+
+/// So does an `EXISTS`: a variable that two of its triples share is looked for from the known rows.
+#[test]
+fn an_exists_starts_from_the_few_rows_it_tests() {
+    let engine = engine();
+    let both = "?s e:knows ?o . ?t e:knows ?o";
+    for (t, not, rows) in [("10", "", 1), ("10", "NOT", 0), ("5", "NOT", 1)] {
+        let known = format!("VALUES (?s ?t) {{ (e:n4 e:n{t}) }} FILTER {not} EXISTS {{ {both} }}");
+        let steps = steps(&engine, &format!("SELECT * WHERE {{ {known} }}"));
+        assert_eq!(steps[0].rows, rows, "{steps:#?}");
+        assert!(steps.iter().all(|s| s.rows <= 9), "{steps:#?}");
+    }
+}
+
+/// Few known rows aren't few where one of them holds most of a property's values, which its average
+/// doesn't tell: the pattern is evaluated alone then, as it is beside many rows.
+#[test]
+fn a_known_node_that_holds_most_values_starts_nothing() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    let holds = |of: String, what: u32| {
+        let what = ex(&format!("n{what}"));
+        Quad::new(ex(&of), ex("holds"), what, GraphName::DefaultGraph)
+    };
+    (0..3000).for_each(|i| assert!(tx.insert(holds("hub".to_owned(), i).as_ref())));
+    (0..300).for_each(|i| assert!(tx.insert(holds(format!("n{i}"), i).as_ref())));
+    tx.commit().unwrap();
+    let both = "FILTER NOT EXISTS { ?s e:holds ?o . ?t e:holds ?o }";
+    let own = "{ SELECT DISTINCT ?s ?o WHERE { ?s e:holds ?o } }";
+    for (node, how, alone) in [
+        ("hub", "EXISTS once", true),
+        ("n4", "EXISTS from the rows", false),
+    ] {
+        let known = format!("SELECT * WHERE {{ VALUES (?s ?t) {{ (e:{node} e:n5) }} {both} }}");
+        let shown = steps(&engine, &known);
+        assert!(
+            shown.iter().any(|s| s.detail.starts_with(how)),
+            "{shown:#?}"
+        );
+        let shown = steps(
+            &engine,
+            &format!("SELECT * WHERE {{ VALUES ?s {{ e:{node} }} {own} }}"),
+        );
+        assert_eq!(
+            shown.iter().any(|s| s.operator == "distinct"),
+            alone,
+            "{shown:#?}"
+        );
+    }
+}
+
+/// Where only the keys of a pattern are asked for, it reads its groups, not its statements: forty here,
+/// fewer than looks for three hundred known rows.
+#[test]
+fn an_exists_with_few_groups_is_evaluated_once() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    for i in 0..12_000u32 {
+        let (node, what) = (ex(&format!("n{}", i % 40)), ex(&format!("m{i}")));
+        tx.insert(Quad::new(node, ex("many"), what, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let query = "SELECT ?s WHERE { ?s e:kind e:k1 FILTER EXISTS { ?s e:many ?m } }";
+    let shown = steps(&engine, query);
+    assert_eq!(shown[0].rows, 4, "{shown:#?}");
+    assert!(
+        shown.iter().any(|s| s.detail.starts_with("EXISTS once")),
+        "{shown:#?}"
+    );
+}
+
+/// Spec (SPARQL 1.1 §13.3): under `GRAPH ?g` an `EXISTS` is asked of the row's own graph, also where few
+/// known rows meet many statements.
+#[test]
+fn an_exists_under_a_graph_variable_reads_the_rows_graph() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    let mut holds = |of: String, what: String, graph: &str| {
+        let graph = GraphName::NamedNode(ex(graph));
+        tx.insert(Quad::new(ex(&of), ex("holds"), ex(&what), graph).as_ref());
+    };
+    (10..3000).for_each(|i| holds(format!("n{i}"), format!("m{i}"), "g1"));
+    for (graph, of_n5) in [("g1", "a"), ("g2", "b")] {
+        holds("n4".to_owned(), "a".to_owned(), graph);
+        holds("n5".to_owned(), of_n5.to_owned(), graph);
+    }
+    tx.commit().unwrap();
+    let both = "FILTER NOT EXISTS { ?s e:holds ?o . ?t e:holds ?o }";
+    let known = "VALUES (?s ?t) { (e:n4 e:n5) } ?s e:holds ?own";
+    let shown = steps(
+        &engine,
+        &format!("SELECT ?g {{ GRAPH ?g {{ {known} {both} }} }}"),
+    );
+    assert_eq!(shown[0].rows, 1, "only g2: {shown:#?}");
+}
+
 /// EXPLAIN shows every operator's estimated rows beside its actual ones (the merge
 /// checklist's item): the operators the query names and those inside them.
 #[test]

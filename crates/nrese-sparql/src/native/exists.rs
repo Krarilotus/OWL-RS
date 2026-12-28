@@ -506,12 +506,16 @@ impl Context<'_> {
                 true => self.looked_up(&solutions, pattern)?,
                 false => None,
             };
-            let how = if looked.is_some() {
-                "by index looks"
-            } else {
-                "once"
+            let from_rows = match looked.is_none() && in_default && !self.as_written {
+                true => self.set_from(&solutions, pattern, &shared)?,
+                false => None,
             };
-            let found = match looked {
+            let how = match (&looked, &from_rows) {
+                (Some(_), _) => "by index looks",
+                (None, Some(_)) => "from the rows",
+                (None, None) => "once",
+            };
+            let found = match looked.or(from_rows) {
                 Some(found) => found,
                 None if self.as_written || shared.is_empty() || !in_default => {
                     self.eval(pattern)?
