@@ -77,7 +77,8 @@ The checkout that starts the job makes the cases, once for both sides. Whether a
 An entry in [known.toml](known.toml) has the sentence a user reads, a ground and its cases. The ground is a page of the W3C's or a
 passage of the *last release's* docs, looked up there: a change can't bring its own ground along. A case is a question with this
 tree's exact new answer, so a second change to it shows again. An entry no question shows any more fails. After a release the
-entries go, and `[input]` and the controls are brought up to date.
+entries go, and `[input]` and the controls are brought up to date. Each answer the release repaired leaves one question
+among the witnesses, with its small store: the drawn questions seldom meet such data, and a later head could lose it unseen.
 
 Many alike may stand as one group, with their number and a checksum over every question and new answer: one word of completeness
 or consistency for another over the same rows (never `consistent` for `inconsistent`), or the same number of new rows under the
