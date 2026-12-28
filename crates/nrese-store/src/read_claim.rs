@@ -348,10 +348,14 @@ impl StoreService {
                     None,
                 )
             }
-            // OWL 2 DL's known clash, with the rules' own number of violations.
+            // OWL 2 DL's known clash, with the violations the rules found in this version.
             Evidence::Publication(verdict) if self.dl_holds(verdict.as_ref()) => {
-                let record = super::Certificate::record(snapshot);
-                let violations = record.map_or(0, |record| record.state.violations);
+                let rules = super::Certificate::assessment(snapshot, self.config.replica).rules;
+                let violations = match rules {
+                    ConsistencyStatus::Inconsistent { violations }
+                    | ConsistencyStatus::Undecided { violations, .. } => violations,
+                    _ => 0,
+                };
                 (
                     None,
                     ConsistencyStatus::Inconsistent { violations },

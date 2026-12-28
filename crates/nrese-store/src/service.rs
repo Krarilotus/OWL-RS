@@ -1946,8 +1946,7 @@ impl StoreService {
             let held = Certificate::assessment(snapshot, self.config.replica).held;
             return held || self.dl_holds(dl.as_ref());
         }
-        let claim = self.assess(Revision::Committed(snapshot), Evidence::Publication(None));
-        self.quarantined_at(snapshot, &claim)
+        self.quarantined_at(snapshot, &self.publication_claim(snapshot).0)
     }
 
     /// The answer and metadata for repository information, from a single held publication.
@@ -1964,6 +1963,13 @@ impl StoreService {
                 .is_some_and(|record| record.held && record.state.ruleset.contains("+custom:"));
         let violations = match claim.ql_report() {
             Some(_) => recorded.map(|record| record.state.violations),
+            // Found by OWL 2 DL alone, before the rules have checked this version.
+            None if self.dl_holds(claim.dl_verdict())
+                && Certificate::assessment(&snapshot, false).rules
+                    == crate::ConsistencyStatus::Unknown =>
+            {
+                None
+            }
             None => match claim.consistency() {
                 crate::ConsistencyStatus::Inconsistent { violations }
                 | crate::ConsistencyStatus::Undecided { violations, .. } => Some(violations),
