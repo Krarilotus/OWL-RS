@@ -441,9 +441,9 @@ def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dic
 DL_SPAN = ("from reading the file to the reasoner's answer; NRESE's at its endpoint is the load, which decides a consistency, and for "
            "a classification the request after it, its answer in JSON included. Outside every time: a server's and a JVM's start, our "
            "conversion of the file for Konclude and our reading and writing of a reference's result. Inside Konclude's alone: "
-           "the start of its process (`start_ms`: its whole time on an ontology of one axiom) and the writing of its hierarchy. "
+           "the start of its process (`start_ms`: its whole time on an ontology of one class) and the writing of its hierarchy. "
            "The limit holds for the same span")
-START = "process-start"  # the id of that ontology's task
+START = "el classes=1 roles=3"  # that ontology, by the generator
 RULES_SPAN = "the rules alone, as each engine reports them: loading and process start left out"
 
 
@@ -553,16 +553,13 @@ def comparator(what: str, argv: list[str], timeout: float, memory_gb: int, name:
 
 
 def dl_reading(case: dict, system: str, task: str, work: str, run: int) -> dict:
-    """One reference reasoner on the case's ontology (START's: one axiom) in a JVM of its own (the DL kit's image)."""
+    """One reference reasoner on the case's ontology in a JVM of its own (the DL kit's image)."""
     # The ontology as the fast suite's volume holds it, mounted at /work here.
-    file = "/work/" + fast.data_file(case["data"]).removeprefix("/fast/")
+    file = fast.data_file(case["data"]).removeprefix("/fast/")
     fast.SCRATCH.mkdir(parents=True, exist_ok=True)
-    if case["name"] == START:
-        file = f"/out/{work}.start.nt"
-        (fast.SCRATCH / f"{work}.start.nt").write_text("<e:a> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <e:b> .\n", encoding="utf-8", newline="\n")
     manifest, results = (fast.SCRATCH / f"{work}.{part}.tsv" for part in ("manifest", "results"))
     results.unlink(missing_ok=True)
-    manifest.write_text(f"{case['name']}\t{system}\t{task}\t{file}\n", encoding="utf-8", newline="\n")
+    manifest.write_text(f"{case['name']}\t{system}\t{task}\t/work/{file}\n", encoding="utf-8", newline="\n")
     done = comparator(f"compete {case['name']} {system}",
                       ["-v", f"{fast.data_volume()}:/work", fast.pinned(fast.dl_image()), "batch", f"/out/{manifest.name}",
                        f"/out/{results.name}", f"/work/{work}-tax", str(case["timeout_s"])], case["timeout_s"] + BESIDE_S + 300, DL_MEMORY_GB, work)
@@ -594,7 +591,8 @@ def dl_run(case: dict, systems: list[str], runs: int) -> dict:
                          **{s: partial(dl_reading, case, s, task, work) for s in systems}}, runs)
     nrese, results = settled(readings.pop("nrese")), {name: settled(found) for name, found in readings.items()}
     if "konclude" in results:
-        results["konclude"]["start_ms"] = dl_reading({**case, "name": START}, "konclude", task, work, 1)["ms"]
+        fast.ensure_data(START)
+        results["konclude"]["start_ms"] = dl_reading({**case, "name": f"{case['name']}-start", "data": START}, "konclude", task, work, 1)["ms"]
     out = {"data": case["data"], "results": results, "wall_s": round(time.monotonic() - started, 1), "span": DL_SPAN,
            "limit_s": case["timeout_s"], "nrese_ms": nrese["ms"], "nrese_status": nrese["status"], "nrese_runs": nrese["runs"],
            "nrese_answer": nrese["answer"] if task == "consistency" else None,

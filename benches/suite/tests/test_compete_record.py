@@ -406,8 +406,8 @@ class Sides:
             manifest, results = (Path(mounts["/out"]) / argv[argv.index("batch") + i].removeprefix("/out/") for i in (1, 2))
             rows = []
             for line in manifest.read_text(encoding="utf-8").splitlines():
-                case, system, task, _ = line.split("\t")
-                if case == "process-start":  # a process's own start, on an ontology of one axiom
+                case, system, task, file = line.split("\t")
+                if file == "/work/" + fast.data_file(compete.START).removeprefix("/fast/"):  # a process's own start
                     rows.append("\t".join((case, system, task, "consistent", "7", "", "")) + "\n")
                     continue
                 self.order.append(system)
