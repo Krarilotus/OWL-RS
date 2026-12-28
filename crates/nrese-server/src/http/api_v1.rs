@@ -684,7 +684,8 @@ struct Justified {
     /// `one`, `top-k`, `all`: the minimal sets, smallest first.
     #[serde(skip_serializing_if = "Option::is_none")]
     justifications: Option<Vec<Vec<JustifiedStatement>>>,
-    /// `core`: the statements in every set; `union`: those in some set.
+    /// `core`: the statements in every set; `union`: those in some set. Under `owl2-dl` the
+    /// rules' sets: OWL 2 DL may do without a statement of `core`.
     #[serde(skip_serializing_if = "Option::is_none")]
     statements: Option<Vec<JustifiedStatement>>,
     /// Whether the answer is exact (no budget or limit cut it short; under `owl2-dl` only

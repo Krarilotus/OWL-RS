@@ -78,6 +78,16 @@ async fn explain(
     Ok((status, header, body))
 }
 
+/// How NRESE-Completeness starts for `mode` under `owl2-dl`, by whom `one` is answered: a list
+/// or a union may lack a justification, and a core may name what one of them does without.
+fn claimed(mode: &str, one: &'static str) -> &'static str {
+    match mode {
+        "one" => one,
+        "core" => "unsound; regime=owl2-dl;",
+        _ => "sound-only; regime=owl2-dl;",
+    }
+}
+
 /// Spec (docs/ops/http-api.md, `GET …/repositories/{id}/explain`: 404 only where the statement
 /// doesn't hold): a statement only OWL 2 DL derives is answered in every mode with the engines'
 /// justification. `one` is then the whole answer. The other modes ask about every justification,
@@ -88,13 +98,12 @@ async fn a_statement_only_owl2_dl_derives_is_justified_in_every_mode() -> TestRe
     let mut wrong = Vec::new();
     for mode in MODES {
         let (status, header, body) = explain(&app, ("w", "D"), Some(mode)).await?;
-        let complete = mode == "one";
-        let told = header.starts_with("complete;");
         let axioms = body["owl2_dl"]["axioms"].as_array().map(Vec::len);
         let listed = body.get("statements").or(body.get("justifications"));
         if status != StatusCode::OK
             || axioms != Some(3)
-            || (body["complete"] == true, told) != (complete, complete)
+            || body["complete"] != (mode == "one")
+            || !header.starts_with(claimed(mode, "complete; regime=owl2-dl"))
             || listed.is_some()
         {
             wrong.push(format!("{mode}: {status}, {header:?}, {body}"));
@@ -106,27 +115,22 @@ async fn a_statement_only_owl2_dl_derives_is_justified_in_every_mode() -> TestRe
 
 /// Spec (docs/design/owl2-dl.md §10: `core` is the intersection of all justifications): where
 /// the rules derive a statement, OWL 2 DL may have justifications they don't know, so no mode
-/// but `one` is `complete`, and the regime they fall short of is OWL 2 DL's. Here it has one:
-/// without the two statements of the rules' only justification, `:x a :D` still holds.
+/// but `one` is `complete`, and `core` isn't sound. Here it has one: without the two statements
+/// of the rules' only justification, `:x a :D` still holds, so neither is in the core.
 #[tokio::test]
 async fn the_rules_justifications_are_not_told_to_be_all_under_owl2_dl() -> TestResult {
     let app = dl_app(DlConfig::default()).await?;
     let mut wrong = Vec::new();
     for mode in MODES {
         let (status, header, body) = explain(&app, ("x", "D"), Some(mode)).await?;
-        let complete = mode == "one";
-        let told = match complete {
-            true => "complete; regime=owl2-rl",
-            false => "sound-only; regime=owl2-dl;",
-        };
         let set = match body.get("statements") {
             Some(statements) => statements,
             None => &body["justifications"][0],
         };
         if status != StatusCode::OK
             || set.as_array().map(Vec::len) != Some(2)
-            || body["complete"] != complete
-            || !header.starts_with(told)
+            || body["complete"] != (mode == "one")
+            || !header.starts_with(claimed(mode, "complete; regime=owl2-rl"))
             || body.get("owl2_dl").is_some()
         {
             wrong.push(format!("{mode}: {status}, {header:?}, {body}"));

@@ -241,9 +241,23 @@ pub enum HeldBecause {
     Dl(Box<DlExplanation>),
 }
 
-/// Why an answer about every justification isn't complete under `owl2-dl`: the rules know their
-/// own only, and the engines look for one.
-pub(crate) const MORE: &str = "OWL 2 DL may have justifications beyond those given";
+/// What an answer to `mode` can claim under `owl2-dl`, noted in `status`, whoever gave it: the
+/// rules know their own justifications only, and the engines look for one. So one is one; a list
+/// or a union may lack some; and a core, what all of them share, may be smaller than the one
+/// known.
+pub(crate) fn limit_claim(status: &mut nrese_sparql::Completeness, mode: JustificationMode) {
+    if mode == JustificationMode::One {
+        return;
+    }
+    status.regime = Some(nrese_sparql::Regime::Owl2Dl);
+    if mode == JustificationMode::Core {
+        let why = "OWL 2 DL may have a justification without some of what is given";
+        status.unsound("dl", why.to_owned());
+    } else {
+        let why = "OWL 2 DL may have justifications beyond those given";
+        status.incomplete("dl", why.to_owned());
+    }
+}
 
 /// The justification's axioms with their sources, decoded: each triple of an axiom's RDF
 /// form under every graph of `snapshot` (its ontology's) that asserts it.
@@ -278,8 +292,8 @@ impl crate::StoreService {
     /// ([`Self::explain_statement`]), or their justifications as `justify` asks
     /// ([`Self::justify_statement`]); under `owl2-dl`, for a statement the rules don't derive
     /// or whose derivation their search didn't reach, OWL 2 DL's justification
-    /// ([`Self::explain_dl`]), complete only where one was asked for. `None` if it doesn't
-    /// hold. A statement the rules hold stays
+    /// ([`Self::explain_dl`]). Both are asked of one version of the store. `None` if it
+    /// doesn't hold. A statement the rules hold stays
     /// [`crate::StoreError::Incomplete`] when their search didn't reach its derivation and
     /// OWL 2 DL gives none: the rules hold more than OWL 2 DL reads (user rules), so OWL 2
     /// DL's "doesn't hold" or "undecided" doesn't decide it.
@@ -291,13 +305,16 @@ impl crate::StoreService {
         justify: Option<JustificationMode>,
     ) -> crate::StoreResult<Option<HeldBecause>> {
         use crate::StoreError::Incomplete;
-        let [s, p, o] = statement;
+        scope.require_explanation_access()?;
         let program = program.into();
         let (under_dl, _) = self.dl().mode_of(&program);
+        let snapshot = self.explanation_snapshot();
         let by_rules = match justify {
-            Some(mode) => (self.justify_statement(program, scope, statement, mode))
+            Some(mode) => self
+                .justify_statement_at(&snapshot, under_dl, program, statement, mode)
                 .map(|found| found.map(|sets| HeldBecause::Justified(Box::new(sets)))),
-            None => (self.explain_statement(program, scope, s, p, o))
+            None => self
+                .explain_statement_at(&snapshot, program, statement)
                 .map(|found| found.map(HeldBecause::Rules)),
         };
         let held = match by_rules {
@@ -305,8 +322,8 @@ impl crate::StoreService {
             Err(Incomplete(held)) if under_dl => Some(held),
             decided => return decided,
         };
-        let every = justify.is_some_and(|mode| mode != JustificationMode::One);
-        match (self.entailed_because(scope, statement, every), held) {
+        let mode = justify.unwrap_or(JustificationMode::One);
+        match (self.explain_dl_at(&snapshot, statement, mode), held) {
             (Ok(Some(dl)), _) => Ok(Some(HeldBecause::Dl(Box::new(dl)))),
             (Ok(None) | Err(Incomplete(_)), Some(held)) => Err(Incomplete(held)),
             (dl, _) => dl.map(|_| None),
@@ -325,28 +342,31 @@ impl crate::StoreService {
         scope: &crate::ReadScope,
         statement: [nrese_rdf::TermRef<'_>; 3],
     ) -> crate::StoreResult<Option<DlExplanation>> {
-        self.entailed_because(scope, statement, false)
-    }
-
-    /// [`Self::explain_dl`]; where `every` justification is asked for, the one found isn't
-    /// told complete.
-    fn entailed_because(
-        &self,
-        scope: &crate::ReadScope,
-        statement: [nrese_rdf::TermRef<'_>; 3],
-        every: bool,
-    ) -> crate::StoreResult<Option<DlExplanation>> {
-        use nrese_rdf::NamedNodeRef;
         // Before any term is looked up: the refusal is the same whatever the statement, so
         // the reader can't tell a term of a hidden graph from one the store doesn't hold.
         scope.require_explanation_access()?;
+        self.explain_dl_at(
+            &self.explanation_snapshot(),
+            statement,
+            JustificationMode::One,
+        )
+    }
+
+    /// [`Self::explain_dl`] at `snapshot`, for a reader of every graph who asked for `mode`: one
+    /// justification is found whatever it is, and the claim says what that is worth.
+    fn explain_dl_at(
+        &self,
+        snapshot: &Snapshot,
+        statement: [nrese_rdf::TermRef<'_>; 3],
+        mode: JustificationMode,
+    ) -> crate::StoreResult<Option<DlExplanation>> {
+        use nrese_rdf::NamedNodeRef;
         let started = Instant::now();
-        let snapshot = self.explanation_snapshot();
         let undecided = |why: String| {
             let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Dl);
             status.incomplete("dl", why);
             let claim = self.assess(
-                super::query::Revision::Committed(&snapshot),
+                super::query::Revision::Committed(snapshot),
                 crate::service::Evidence::Service {
                     status,
                     verdict: None,
@@ -371,7 +391,7 @@ impl crate::StoreService {
         #[cfg(feature = "fault-points")]
         self.record_explanation_work(crate::service::ExplanationStage::OntologyLookup);
         let base =
-            super::query::ontology_at(self, &snapshot, &stop).map_err(|failure| match failure {
+            super::query::ontology_at(self, snapshot, &stop).map_err(|failure| match failure {
                 nrese_exec::Stop::Memory(error) => error.into(),
                 _ => undecided(super::source::stopped("the revision", &task)),
             })?;
@@ -380,16 +400,16 @@ impl crate::StoreService {
         let mut scratch = nrese_dl::memory::Scratch::new(Some(&memory));
         scratch.charge(|| nrese_dl::memory::ontology_bytes(base.value()))?;
         let mut ontology = (**base.value()).clone();
-        let doubt = super::consistency::set_aside(&mut ontology, &snapshot);
-        let ids = super::query::Ids::of(&snapshot);
-        let axiom = super::query::ground_axiom(&mut ontology, &snapshot, [s, p, o], ids)
+        let doubt = super::consistency::set_aside(&mut ontology, snapshot);
+        let ids = super::query::Ids::of(snapshot);
+        let axiom = super::query::ground_axiom(&mut ontology, snapshot, [s, p, o], ids)
             .map_err(undecided)?;
         // The tests' own names, in a private vocabulary charged to the request's envelope
         // (dictionary lifecycle V1): ids past the snapshot's, which no premise term has. A
         // refusal is the request's memory limit.
         let tx = super::source::private_over(
             self.engine(),
-            &snapshot,
+            snapshot,
             std::sync::Arc::new(memory.part()),
         );
         let replica = self.dl().replica();
@@ -440,18 +460,16 @@ impl crate::StoreService {
         if let Some(why) = doubt {
             status.incomplete("dl", why);
         }
-        if every {
-            status.incomplete("dl", MORE.to_owned());
-        }
+        limit_claim(&mut status, mode);
         let claim = self.assess(
-            super::query::Revision::Committed(&snapshot),
+            super::query::Revision::Committed(snapshot),
             crate::service::Evidence::Service {
                 status,
                 verdict: None,
             },
         );
         Ok(Some(DlExplanation {
-            axioms: explained(&ontology, &justification, &decode, &snapshot),
+            axioms: explained(&ontology, &justification, &decode, snapshot),
             minimal,
             verified: justification.verified,
             tests: justification.tests,

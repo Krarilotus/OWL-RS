@@ -1194,7 +1194,7 @@
             ]
           },
           "statements": {
-            "description": "`core`: the statements in every set; `union`: those in some set.",
+            "description": "`core`: the statements in every set; `union`: those in some set. Under `owl2-dl` the\nrules' sets: OWL 2 DL may do without a statement of `core`.",
             "items": {
               "$ref": "#/components/schemas/JustifiedStatement"
             },
