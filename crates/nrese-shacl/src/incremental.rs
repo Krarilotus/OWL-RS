@@ -898,16 +898,21 @@ fn affected_through_path<'a, V: ReadView>(
         reached.union_sorted(seeds)?;
         return Ok(Some(reached));
     };
-    // Value nodes affected, and the seeds anywhere along the path: themselves, as a path may
-    // match with no step, and back along every prefix of it, in both states. Seeds from the
-    // change are already sorted and unique.
+    // Value nodes affected, and the seeds anywhere along the path: back along every
+    // prefix of it, in both states. Seeds from the change are already sorted and unique.
     let input = if reached.is_empty() {
         seeds
     } else {
         reached.union_sorted(seeds)?;
         reached.as_slice()
     };
-    let mut out = Reached::from_sorted(budget, input)?;
+    // Where the path may match with no step, a value node is its own focus node.
+    let own = if path::may_be_empty(path) {
+        input
+    } else {
+        seeds
+    };
+    let mut out = Reached::from_sorted(budget, own)?;
     let mut add = |nodes| {
         // A cancelled scan can return a partial set. Let the caller surface the stop.
         if before.cancelled() {
