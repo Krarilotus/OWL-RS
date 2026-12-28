@@ -38,7 +38,15 @@ const MALFORMED: &str = "ex:S a sh:PropertyShape ; sh:targetNode ex:s ; sh:path 
 
 /// A store under an enforcing gate with `statements` in its shapes graph, put there ungated.
 fn enforcing(policy: UndecidedPolicy, statements: &str) -> (Arc<StoreService>, MutationPipeline) {
-    let mut config = StoreConfig::in_memory();
+    enforcing_in(StoreConfig::in_memory(), policy, statements)
+}
+
+/// [`enforcing`], with the other settings of `config`.
+fn enforcing_in(
+    mut config: StoreConfig,
+    policy: UndecidedPolicy,
+    statements: &str,
+) -> (Arc<StoreService>, MutationPipeline) {
     config.shacl_gate = ShaclGate::Enforce(GateSeverity::Violation);
     config.gates_undecided = policy;
     let store = Arc::new(StoreService::new(config).expect("store"));
@@ -183,6 +191,50 @@ fn under_refuse_a_shapes_change_that_disarms_the_gate_is_refused() {
             ),
             "{case}: {forbidden:?}"
         );
+    }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+/// Spec (docs/ops/http-api.md, `gates.undecided`; the memory as in the gate tests' old violations
+/// where memory is short): however little there is for the shapes before, a change that leaves
+/// nothing to check is never taken for one that disarmed nothing. It is refused under `refuse`:
+/// the shapes before are compiled without those after beside them, and where they don't fit even
+/// alone, they may have checked something. Under `mark` it is accepted.
+#[test]
+fn a_shapes_change_that_disarms_the_gate_is_refused_where_memory_is_short() {
+    let patterns: String = (0..20)
+        .map(|i| format!(r#"ex:S{i} sh:targetNode "a" ; sh:pattern "^(\\w{{1,15}}|{i})$" . "#))
+        .collect();
+    let other_patterns_deactivated = format!(
+        r#"DELETE {{ {} }} INSERT {{ {} }} WHERE {{ {}
+           BIND(CONCAT(STRBEFORE(?p, "15"), "14", STRAFTER(?p, "15")) AS ?q) }}"#,
+        shapes("?s sh:pattern ?p"),
+        shapes("?s sh:pattern ?q ; sh:deactivated true"),
+        shapes("?s sh:pattern ?p"),
+    );
+    let mut unexpected = Vec::new();
+    for (case, update, memory) in [
+        // For twenty of the patterns while one more is built, not for forty.
+        ("not for both", other_patterns_deactivated, 36 << 20),
+        ("not for those before", no_shapes_left(), 8 << 20),
+    ] {
+        for policy in [UndecidedPolicy::Refuse, UndecidedPolicy::Mark] {
+            let config = StoreConfig {
+                total_query_memory_bytes: memory,
+                ..StoreConfig::in_memory()
+            };
+            let (store, pipeline) = enforcing_in(config, policy, &patterns);
+            let before = published(&store);
+            let answer = write(&pipeline, &update);
+            let after = published(&store);
+            let as_specified = match policy {
+                UndecidedPolicy::Refuse => refused_no_shapes(&answer) && after == before,
+                UndecidedPolicy::Mark => answer.is_ok() && after.1 == "Marked(NoShapes)",
+            };
+            if !as_specified {
+                unexpected.push(format!("{case}, {policy:?}: {answer:?}, {}", after.1));
+            }
+        }
     }
     assert!(unexpected.is_empty(), "{unexpected:#?}");
 }

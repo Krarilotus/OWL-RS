@@ -40,12 +40,6 @@ impl Shapes {
         self.shapes.is_empty()
     }
 
-    /// Whether validating against these shapes can report nothing at all: no shape, and no
-    /// `sh:entailment`, which is a failure of every validation even without shapes.
-    pub fn is_vacuous(&self) -> bool {
-        self.shapes.is_empty() && self.entailments.is_empty()
-    }
-
     /// Whether validating against these shapes checks anything: an active shape with a
     /// target, where every validation starts (SHACL §2.1), or an `sh:entailment`, a failure
     /// of every validation. Deactivated shapes and shapes without a target don't count: they
