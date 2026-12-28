@@ -126,6 +126,8 @@ fn read_ontology(
     snapshot: &Snapshot,
     stop: &dyn Fn() -> bool,
 ) -> Result<KeptOntology, nrese_exec::Stop> {
+    #[cfg(test)]
+    pending_reading_tests::ONTOLOGY_READS.set(pending_reading_tests::ONTOLOGY_READS.get() + 1);
     let kept = store.dl().bounds.kept();
     let treatments = &store.config().dl.treatments;
     let ontology = Arc::new(source::read_snapshot(snapshot, treatments, stop)?);
@@ -135,6 +137,100 @@ fn read_ontology(
         bytes,
         Arc::clone(kept),
     )?))
+}
+
+/// What a transaction's pending state tells its reads, each answer worked out at its first need
+/// and kept with that version ([`nrese_engine::OwnState`]), whose reads a session's are. An
+/// answer that isn't known, its reading stopped or refused, is never kept.
+#[derive(Default)]
+pub(crate) struct PendingAnswers {
+    /// The statements the operations insert and delete, until [`Self::plain`] is answered; none
+    /// where the reading request had no memory for them.
+    changed: std::sync::Mutex<Option<Arc<ChangedStatements>>>,
+    /// Whether the operations keep their base's record of what the reader left out
+    /// (`dl::bounds::keeps_record`).
+    plain: std::sync::OnceLock<bool>,
+    /// [`reads_differently`]'s, past the base's record, of the view it was decided on: it reads
+    /// inferred equalities too.
+    differs: std::sync::OnceLock<(nrese_engine::SnapshotIdentity, Option<String>)>,
+    /// [`has_keys`]'s: of the asserted statements alone, which the version's views share.
+    keys: std::sync::OnceLock<bool>,
+}
+
+type ChangedStatements = nrese_exec::ChargedVec<nrese_engine::EncodedQuad>;
+
+impl PendingAnswers {
+    /// The one of `pending`, a transaction's pending state; `None` for a snapshot whose reads
+    /// may be cut off.
+    fn of(pending: &Snapshot) -> Option<Arc<Self>> {
+        #[cfg(test)]
+        if pending_reading_tests::ALONE.get() {
+            return None;
+        }
+        match pending.admission() {
+            nrese_engine::Admission::Own(own) if !pending.has_read_budget() => {
+                Some(own.get_or_insert_with(Self::default))
+            }
+            _ => None,
+        }
+    }
+
+    /// Keeps what `tx` changes with `pending`, the state it leaves, charged to `memory`, the
+    /// reading request's: an optional part, as a read without the statements reads the ontology.
+    pub(crate) fn keep_changes(
+        pending: &Snapshot,
+        tx: &impl nrese_engine::PendingView,
+        memory: &nrese_exec::Envelope,
+    ) {
+        let memory = Arc::new(memory.optional_part());
+        let (inserted, deleted) = tx.pending();
+        let changed = tx.inserted().chain(tx.deleted());
+        if let Some(kept) = Self::of(pending)
+            && let Ok(changed) = ChangedStatements::collect(memory, inserted + deleted, changed)
+        {
+            *kept.changed() = Some(Arc::new(changed));
+        }
+    }
+
+    fn changed(&self) -> std::sync::MutexGuard<'_, Option<Arc<ChangedStatements>>> {
+        self.changed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether the operations that made the pending state `at` keep their base's record: asked at
+    /// the first need and kept with that state, which lets their statements go. Where it isn't
+    /// known (the request ended, the store's stop fired, no memory for the statements), the
+    /// answer is no, and isn't kept.
+    pub(crate) fn plain(store: &StoreService, at: Revision<'_>) -> bool {
+        let Revision::Pending { base, snapshot, .. } = at else {
+            return false;
+        };
+        let Some(kept) = Self::of(snapshot) else {
+            return false;
+        };
+        // Taken before the answer is looked for: whoever lets them go has set it.
+        let changed = kept.changed().clone();
+        if let Some(&plain) = kept.plain.get() {
+            return plain;
+        }
+        let Some(changed) = changed else {
+            return false;
+        };
+        #[cfg(test)]
+        super::bounds::seam::at(&store.dl().bounds, super::bounds::seam::Point::Record);
+        let task = store.dl_stop(None);
+        let stop = || at.ended() || task.reached();
+        let plain = super::bounds::keeps_record(base, snapshot, &changed, &stop);
+        if plain || !stop() {
+            let _ = kept.plain.set(plain);
+            *kept.changed() = None;
+        }
+        plain
+    }
+}
+
+/// Whether `ontology` has a key ([`mark`]).
+fn has_keys(ontology: &Ontology) -> bool {
+    (ontology.axioms.iter()).any(|a| matches!(a, Axiom::HasKey(..)))
 }
 
 /// The data's consistency at `snapshot`'s revision: recorded by its commit, proved by U1,
@@ -536,9 +632,8 @@ pub(crate) enum Revision<'a> {
         snapshot: &'a Snapshot,
         /// Whether one of the operations may delete.
         deletes: bool,
-        /// Whether they keep their base's record of what the reader left out
-        /// (`dl::bounds::Bounds::keeps_record`).
-        keeps_record: bool,
+        /// The reading request's.
+        cancel: &'a CancellationToken,
     },
 }
 
@@ -557,6 +652,11 @@ impl Revision<'_> {
             Revision::View { base, .. } | Revision::Pending { base, .. } => base,
             _ => self.snapshot(),
         }
+    }
+
+    /// Whether the request that reads a pending state has ended.
+    fn ended(&self) -> bool {
+        matches!(self, Revision::Pending { cancel, .. } if cancel.is_cancelled())
     }
 }
 
@@ -594,19 +694,29 @@ pub(crate) fn mark(
         };
         any(&by_subject).or_else(|| any(&by_object)).is_some()
     };
-    let read = match at {
-        Revision::Pending { .. } => read_ontology,
-        _ => ontology_at,
-    };
+    // The ontology that tells whether there are keys: a pending state's own, but where its
+    // changes leave the base's axioms as they are.
     let task = store.dl_stop(None);
-    let stop = || task.reached();
+    let stop = || at.ended() || task.reached();
+    let pending = matches!(at, Revision::Pending { .. });
+    let ontology = || match pending {
+        true if PendingAnswers::plain(store, at) => ontology_at(store, at.base(), &stop),
+        true => read_ontology(store, snapshot, &stop),
+        false => ontology_at(store, snapshot, &stop),
+    };
+    let keys = || {
+        let kept = pending.then(|| PendingAnswers::of(snapshot)).flatten();
+        if let Some(&keys) = kept.as_ref().and_then(|kept| kept.keys.get()) {
+            return Some(keys);
+        }
+        let keys = has_keys(ontology().ok()?.value());
+        if let Some(kept) = kept {
+            let _ = kept.keys.set(keys);
+        }
+        Some(keys)
+    };
     if let Some(iri) = named_outside(prepared.query(), held)
-        && read(store, snapshot, &stop).ok().is_none_or(|o| {
-            o.value()
-                .axioms
-                .iter()
-                .any(|a| matches!(a, Axiom::HasKey(..)))
-        })
+        && keys().unwrap_or(true)
     {
         completeness.incomplete(
             "dl",
@@ -679,35 +789,45 @@ const ONLY: &str = "OWL 2 DL may not entail what the OWL 2 RL rules found here, 
 /// individuals only). Off the RL route
 /// only, which both leave (`routed_to_rules` needs neither): what the store's indexes
 /// decide ([`by_index`]), else one read of the ontology `at` ([`ontology_at`], a pending
-/// one's of its own), whose refusal leaves it unknown. First [`left_out`], as recorded
-/// (pending: the base's, taken where it tells something, and where it tells nothing only
-/// where the pending changes keep it, as their commit would).
+/// one's of its own, once: [`PendingAnswers`]), whose refusal leaves it unknown. First
+/// [`left_out`], as recorded (pending: the base's, taken where it tells something, and where
+/// it tells nothing only where the pending changes keep it).
 fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
-    let (snapshot, pending, keeps_record) = match at {
+    let (snapshot, pending) = match at {
         Revision::Decided((_, view)) if view.rules => return None,
-        Revision::Decided((snapshot, _)) => (snapshot, false, true),
-        Revision::Committed(snapshot) | Revision::View { snapshot, .. } => (snapshot, false, true),
-        Revision::Pending {
-            snapshot,
-            keeps_record,
-            ..
-        } => (snapshot, true, keeps_record),
+        Revision::Decided((snapshot, _)) => (snapshot, false),
+        Revision::Committed(snapshot) | Revision::View { snapshot, .. } => (snapshot, false),
+        Revision::Pending { snapshot, .. } => (snapshot, true),
     };
     // Named where its commit wrote it: only a reader of every graph is given the status this
     // reason is in (`status_for_its_reader`, service.rs). U1's proof of consistency is no
     // record: it says nothing of what the rules read beyond the ontology (an unused structure).
-    let left_out = crate::service::PublicationBasis::left_out(snapshot);
+    let left_out = match crate::service::PublicationBasis::left_out(snapshot) {
+        Some(Some(why)) => return Some(why),
+        known => known.is_some(),
+    };
+    let kept = pending.then(|| PendingAnswers::of(snapshot)).flatten();
+    if let Some((of, why)) = kept.as_ref().and_then(|kept| kept.differs.get())
+        && *of == snapshot.identity()
+    {
+        return why.clone();
+    }
+    let keep = |why: &Option<String>| {
+        if let Some(kept) = &kept {
+            let _ = kept.differs.set((snapshot.identity(), why.clone()));
+        }
+    };
     // A pending read's record is its base's: one that tells nothing says nothing of pending
     // changes that may change what the reader reads (a node typed the ontology reads its
     // statements otherwise, a literal gives an object property a second kind), so it reads
-    // its own, but where they keep the record (`Bounds::keeps_record`). The indexes are the
+    // its own, but where they keep the record (`PendingAnswers::plain`). The indexes are the
     // pending state's own.
     let indexed = by_index(snapshot);
     let equal = indexed.is_none();
-    match (left_out, indexed) {
-        (Some(Some(why)), _) | (_, Some(Some(why))) => return Some(why),
-        (Some(None), Some(None)) if keeps_record => return None,
-        _ => {}
+    let recorded = || left_out && (!pending || PendingAnswers::plain(store, at));
+    if let Some(why) = indexed.filter(|why| why.is_some() || recorded()) {
+        keep(&why);
+        return why;
     }
     let basis = crate::service::PublicationBasis::of(snapshot).filter(|_| !pending);
     let marked = || basis.map(|basis| basis.omission.lock().unwrap_or_else(|p| p.into_inner()));
@@ -718,7 +838,7 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     cancellation_tests::ONTOLOGY_PASSES.set(cancellation_tests::ONTOLOGY_PASSES.get() + 1);
     let read = if pending { read_ontology } else { ontology_at };
     let task = store.dl_stop(None);
-    let stop = || task.reached();
+    let stop = || at.ended() || task.reached();
     let unknown = || {
         let why = match stop() {
             true => source::stopped("the revision", &task),
@@ -738,6 +858,10 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     if let Some(mut mark) = marked() {
         *mark = Some(why.clone());
     }
+    if let Some(kept) = &kept {
+        let _ = kept.keys.set(has_keys(ontology.value()));
+    }
+    keep(&why);
     why
 }
 
@@ -2211,6 +2335,14 @@ pub(in crate::dl) mod cancellation_tests;
 #[cfg(test)]
 #[path = "../kept_annotation_tests.rs"]
 mod kept_annotation_tests;
+
+#[cfg(test)]
+#[path = "../pending_reading_tests.rs"]
+mod pending_reading_tests;
+
+#[cfg(test)]
+#[path = "../plain_tests.rs"]
+mod plain_tests;
 
 #[cfg(test)]
 #[path = "../equality_names_tests.rs"]
