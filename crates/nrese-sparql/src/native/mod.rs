@@ -30,6 +30,7 @@ mod federation;
 mod geo;
 mod geo_distance;
 mod geo_formats;
+mod known_rows;
 mod late;
 mod lateral;
 mod numeric;
@@ -40,6 +41,7 @@ pub fn geometry_literal(term: &nrese_rdf::Term) -> Option<(String, ::geo::Geomet
     geo::parse(term).map(|shape| (shape.crs, shape.geometry))
 }
 mod output;
+mod passing;
 mod path_joins;
 mod paths;
 pub(crate) mod pattern;
@@ -1591,6 +1593,16 @@ fn as_path(pattern: &GraphPattern) -> Option<PathPattern<'_>> {
     }
 }
 
+/// Whether `pattern` is a join with a SERVICE, or the OPTIONAL of one.
+fn with_service(pattern: &GraphPattern) -> bool {
+    let service = |p: &GraphPattern| matches!(p, GraphPattern::Service { .. });
+    match pattern {
+        GraphPattern::Join { inputs } => inputs.iter().any(service),
+        GraphPattern::LeftJoin { right, .. } => service(right),
+        _ => false,
+    }
+}
+
 /// The variables in scope of `pattern`: not what a run of BINDs makes for itself alone.
 fn bound_variables(pattern: &GraphPattern, out: &mut Vec<Variable>) {
     pattern.on_in_scope_variable(|v| {
@@ -1600,11 +1612,22 @@ fn bound_variables(pattern: &GraphPattern, out: &mut Vec<Variable>) {
     });
 }
 
-/// No rows, with a column for each of `vars` but `private`.
+/// No rows, with a column for each of `vars` but `private`. Past 32 names they are looked up in a set:
+/// hashing fewer costs more than looking through them.
 fn none_over(vars: impl IntoIterator<Item = Variable>, private: &[Variable]) -> Solutions {
-    let mut out: Vec<Variable> = Vec::new();
+    let (mut out, mut seen) = (Vec::<Variable>::new(), HashSet::new());
     for v in vars {
-        if !out.contains(&v) && !private.contains(&v) {
+        let many = out.len() >= 32;
+        if many && seen.is_empty() {
+            seen.extend(out.iter().cloned());
+        }
+        let known = if many {
+            seen.contains(&v)
+        } else {
+            out.contains(&v)
+        };
+        if !known && !private.contains(&v) {
+            seen.extend(many.then(|| v.clone()));
             out.push(v);
         }
     }
@@ -2651,8 +2674,17 @@ impl<'a> Context<'a> {
     }
 
     fn eval(&self, pattern: &GraphPattern) -> NativeResult<Solutions> {
+        self.eval_by(pattern, |step| self.eval_cached(pattern, step))
+    }
+
+    /// `run`, which evaluates `pattern`, given its step in EXPLAIN's trace, if there is one.
+    fn eval_by(
+        &self,
+        pattern: &GraphPattern,
+        run: impl FnOnce(Option<usize>) -> NativeResult<Solutions>,
+    ) -> NativeResult<Solutions> {
         let Some(trace) = &self.trace else {
-            return (self.eval_cached(pattern, None)).map_err(|error| self.cause(error));
+            return run(None).map_err(|error| self.cause(error));
         };
         let depth = self.depth.get();
         // The plan's estimate of what this operator gives (`estimate`), as `plan_query`
@@ -2682,7 +2714,7 @@ impl<'a> Context<'a> {
         }
         self.depth.set(depth + 1);
         let start = Instant::now();
-        let result = (self.eval_cached(pattern, Some(index))).map_err(|error| self.cause(error));
+        let result = run(Some(index)).map_err(|error| self.cause(error));
         self.bgp_line.set(None);
         self.depth.set(depth);
         if let Ok(solutions) = &result {
@@ -2974,6 +3006,52 @@ impl<'a> Context<'a> {
         })
     }
 
+    /// `pattern` under `filter`, which the group with a SERVICE in it is given ([`Self::service_join`]).
+    /// Past a BIND, an OPTIONAL or a MINUS it isn't: the rows there are read ahead of a call.
+    fn eval_under(&self, pattern: &GraphPattern, filter: &Expression) -> NativeResult<Solutions> {
+        let part = std::slice::from_ref(pattern);
+        if with_service(pattern) {
+            self.eval_by(pattern, |_| self.eval_with_service(pattern, Some(filter)))
+        } else if !self.as_written
+            && passing::calls_endpoint(pattern)
+            && self.none_passes(part, filter, false)?
+        {
+            self.eval_by(pattern, |_| self.emptied(part, false))
+        } else {
+            self.eval(pattern)
+        }
+    }
+
+    /// A pattern [`with_service`]: the SERVICE gets the values that the rest binds. A search in an
+    /// OPTIONAL ranks the rows on its left, so the `filter` stays above, and they are given it.
+    fn eval_with_service(
+        &self,
+        pattern: &GraphPattern,
+        filter: Option<&Expression>,
+    ) -> NativeResult<Solutions> {
+        match pattern {
+            GraphPattern::Join { inputs } => self.service_join(inputs, filter),
+            GraphPattern::LeftJoin {
+                left,
+                right,
+                expression,
+            } => {
+                let GraphPattern::Service {
+                    name,
+                    inner,
+                    silent,
+                } = &**right
+                else {
+                    unreachable!("a pattern with a SERVICE")
+                };
+                let left = filter.map_or_else(|| self.eval(left), |f| self.eval_under(left, f))?;
+                let attach = federation::Attach::Optional(expression.as_ref());
+                self.service_attached(name, inner, *silent, left, attach)
+            }
+            _ => unreachable!("a pattern with a SERVICE"),
+        }
+    }
+
     fn eval_operator(&self, pattern: &GraphPattern) -> NativeResult<Solutions> {
         self.check()?;
         if let Some(classes) = &self.late
@@ -2991,31 +3069,7 @@ impl<'a> Context<'a> {
                 inner,
                 silent,
             } => self.service(name, inner, *silent),
-            // A SERVICE joined to a pattern gets the values the pattern binds.
-            GraphPattern::Join { inputs }
-                if inputs
-                    .iter()
-                    .any(|input| matches!(input, GraphPattern::Service { .. })) =>
-            {
-                self.service_join(inputs)
-            }
-            GraphPattern::LeftJoin {
-                left,
-                right,
-                expression,
-            } if matches!(**right, GraphPattern::Service { .. }) => {
-                let GraphPattern::Service {
-                    name,
-                    inner,
-                    silent,
-                } = &**right
-                else {
-                    unreachable!("matched above")
-                };
-                let left = self.eval(left)?;
-                let attach = federation::Attach::Optional(expression.as_ref());
-                self.service_attached(name, inner, *silent, left, attach)
-            }
+            _ if with_service(pattern) => self.eval_with_service(pattern, None),
             GraphPattern::Path {
                 subject,
                 path,
@@ -3108,7 +3162,10 @@ impl<'a> Context<'a> {
                     self.filter(solutions, expr)
                 }
                 other => {
-                    let solutions = self.eval(other)?;
+                    let solutions = match with_service(other) {
+                        true => self.eval_under(other, expr)?,
+                        false => self.eval(other)?,
+                    };
                     self.filter(solutions, expr)
                 }
             },
@@ -6303,8 +6360,9 @@ impl<'a> Context<'a> {
     /// lacks.
     fn union(&self, left: Solutions, right: Solutions) -> NativeResult<Solutions> {
         let mut vars = left.vars.clone();
-        for v in &right.vars {
-            if !vars.contains(v) {
+        // Where both sides carry the same rows, a variable stands in one place in both.
+        for (i, v) in right.vars.iter().enumerate() {
+            if left.vars.get(i) != Some(v) && !vars.contains(v) {
                 vars.push(v.clone());
             }
         }
@@ -6315,17 +6373,18 @@ impl<'a> Context<'a> {
             let table = if vars.is_empty() {
                 IdTable::from_rows(0, std::iter::repeat_n(&[][..], rows))
             } else {
-                let column = |v: &Variable| {
+                let column = |(i, v): (usize, &Variable)| {
                     let mut column = Vec::with_capacity(rows);
                     for side in [&left, &right] {
-                        match side.column(v) {
+                        let there = (side.vars.get(i) == Some(v)).then_some(i);
+                        match there.or_else(|| side.column(v)) {
                             Some(c) => column.extend_from_slice(side.table.column(c)),
                             None => column.resize(column.len() + side.table.len(), UNDEF),
                         }
                     }
                     column
                 };
-                IdTable::from_columns(vars.iter().map(column).collect())
+                IdTable::from_columns(vars.iter().enumerate().map(column).collect())
             };
             Solutions {
                 vars,

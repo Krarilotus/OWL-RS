@@ -2,9 +2,13 @@
 //! looked up at the rows' values, not evaluated whole. What the answers are is SPARQL 1.1's
 //! (§18.6 `exists`, §18.5 `Minus`); what is read is EXPLAIN's.
 
+use std::sync::Arc;
+
 use nrese_engine::{EncodedTriple, Engine, EngineConfig, InferredSubset};
 use nrese_rdf::{GraphName, NamedNode, Quad, Variable};
-use nrese_sparql::{PlanStep, QueryOptions, QueryResults, ReadView, evaluate_query, explain_query};
+use nrese_sparql::{
+    GraphAccess, PlanStep, QueryOptions, QueryResults, ReadView, evaluate_query, explain_query,
+};
 use nrese_sparql_syntax::{Query, SparqlParser};
 
 const EX: &str = "http://example.com/";
@@ -424,4 +428,76 @@ fn a_pattern_is_not_read_for_no_rows() {
         }
     });
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (SPARQL 1.1 §18.5, §18.6): an empty group has one solution, which binds nothing, also under a
+/// projection. It takes no row away and rejects none, however many statements the store holds, and
+/// whether or not the reader may see them.
+#[test]
+fn a_projected_empty_group_binds_nothing() {
+    let of = |graph: GraphName| {
+        let engine = engine([]);
+        let mut tx = engine.transaction();
+        for i in 0..97 {
+            let mut quad = quad(&format!("u{i} p v"));
+            quad.graph_name = graph.clone();
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+        engine
+    };
+    let reader = QueryOptions {
+        access: Some(Arc::new(GraphAccess::default())),
+        ..QueryOptions::default()
+    };
+    for (engine, options) in [
+        (of(GraphName::DefaultGraph), QueryOptions::default()),
+        (of(GraphName::NamedNode(ex("hidden"))), reader),
+    ] {
+        for (form, kept) in [
+            ("MINUS { SELECT ?x {} }", true),
+            ("{ SELECT DISTINCT ?x {} }", true),
+            ("FILTER EXISTS { SELECT ?x {} }", true),
+            ("FILTER NOT EXISTS { SELECT ?x {} }", false),
+        ] {
+            let text = format!("SELECT ?x {{ VALUES ?x {{ :a }} {form} }}");
+            let expected = if kept { vec!["a"] } else { vec![] };
+            assert_eq!(
+                rows(&engine.snapshot(), &text, &options),
+                expected,
+                "{text}"
+            );
+        }
+    }
+}
+
+/// Spec (SPARQL 1.1 §18.5, §18.6): a name that a subquery hands out and no triple of it binds is unbound
+/// there. It fits every value of the rows, and alone it is no name `MINUS` could take a row by.
+#[test]
+fn a_projected_name_no_triple_binds_fits_every_value() {
+    let engine = engine((0..300).map(|i| format!("u{i} p v")));
+    let both = "VALUES (?x ?z) { (:u1 :b) (:none :b) }";
+    let unbound = "VALUES (?x ?z) { (:u1 UNDEF) (:none UNDEF) }";
+    let handed = "SELECT ?x ?z { ?x :p ?o }";
+    let alone = "SELECT ?z { ?x :p ?o }";
+    for (known, form, expected) in [
+        (both, format!("MINUS {{ {handed} }}"), vec!["none b"]),
+        (unbound, format!("MINUS {{ {handed} }}"), vec!["none -"]),
+        (both, format!("MINUS {{ {alone} }}"), vec!["none b", "u1 b"]),
+        (both, format!("FILTER EXISTS {{ {handed} }}"), vec!["u1 b"]),
+        (
+            both,
+            format!("FILTER EXISTS {{ {alone} }}"),
+            vec!["none b", "u1 b"],
+        ),
+        (
+            both,
+            "{ SELECT DISTINCT ?x ?z { ?x :p ?o } }".to_owned(),
+            vec!["u1 b"],
+        ),
+    ] {
+        let text = format!("SELECT ?x ?z {{ {known} {form} }}");
+        let found = sorted(rows(&engine.snapshot(), &text, &QueryOptions::default()));
+        assert_eq!(found, expected, "{text}");
+    }
 }
