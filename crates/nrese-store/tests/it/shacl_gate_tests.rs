@@ -179,7 +179,7 @@ fn enforce_rejects_a_violation_a_write_brings_to_an_alias() {
     );
 }
 
-/// Spec (docs/design/shacl.md, commit gate; SHACL section 2.3.1.4): under `sh:zeroOrMorePath`
+/// Spec (docs/design/shacl.md, commit gate; SHACL section 2.3.1.5): under `sh:zeroOrMorePath`
 /// a node is its own value node. A write two steps away that ends its conformance to the nested
 /// shape introduces a result at it, so the enforcing gate refuses the write.
 #[test]

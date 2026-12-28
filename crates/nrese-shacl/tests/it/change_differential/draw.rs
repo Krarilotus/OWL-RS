@@ -112,11 +112,20 @@ fn nested_case(rng: &mut Rng) -> Case {
             format!("ex:n1 ex:p{second} ex:n2 ."),
         )
     };
-    let kind = 7 + rng.below(7) as usize;
+    // `sh:node` takes a node shape only (SHACL section 4.7.1).
+    let node = "[ sh:property ex:S1 ]";
+    let refers = match rng.below(7) {
+        0 => format!("sh:node {node}"),
+        1 => format!("sh:not {node}"),
+        2 => format!("sh:and ( {node} )"),
+        3 => format!("sh:or ( {node} )"),
+        4 => format!("sh:xone ( {node} )"),
+        5 => format!("sh:qualifiedValueShape {node} ; sh:qualifiedMinCount 1"),
+        _ => "sh:property ex:S1".to_owned(),
+    };
     let shapes = format!(
-        "ex:S0 sh:targetNode ex:n0 ; sh:path {} ; {} .\nex:S1 {nested} .",
+        "ex:S0 sh:targetNode ex:n0 ; sh:path {} ; {refers} .\nex:S1 {nested} .",
         path(rng, 2),
-        constraint(rng, &["ex:S1".to_owned()], kind),
     );
     let mut data = format!("ex:n0 ex:p{first} ex:n1 . {end}");
     for _ in 0..rng.below(7) {

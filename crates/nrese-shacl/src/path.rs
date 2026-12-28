@@ -25,7 +25,7 @@ pub(crate) fn back<V: ReadView>(
     reach(graph, path, from, true)
 }
 
-/// Whether `path` may match with no step (SPARQL 1.1 section 9.3): a node is then among its
+/// Whether `path` may match with no step (SPARQL 1.1 section 18.4): a node is then among its
 /// own value nodes.
 pub(crate) fn may_be_empty(path: &Path) -> bool {
     match path {
