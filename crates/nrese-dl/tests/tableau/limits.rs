@@ -148,6 +148,11 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "atoms per rule of U1, folded exactly",
     ),
     (
+        "bounds/tables.rs",
+        "ROWS",
+        "pairs of one role worth a table in U1, a route threshold",
+    ),
+    (
         "bounds/upper.rs",
         "MAX_HEAD",
         "atoms per rule head of U1, split exactly",

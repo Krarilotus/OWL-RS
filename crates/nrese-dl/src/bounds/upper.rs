@@ -6,7 +6,8 @@
 //!   head becomes a conjunction. By Lemma 5.4, every atom of every ground clause that
 //!   hyperresolution derives from the ontology is then in U1's closure.
 //! - **Existentials are c-Skolemised** (Definition 4.7): `≥ n R.B` at `x` derives
-//!   `R(x, cᵢ)` and `B(cᵢ)` for `n` constants unique to the clause and head atom. They
+//!   `R(x, cᵢ)` and `B(cᵢ)` for `n` constants unique to the clause and head atom (for `n = 1`
+//!   shared between clauses where that adds no fact: [`super::tables`]). They
 //!   are pairwise different, and outside `B` where the filler is a complement `¬B`, by
 //!   `⊥` rules (as §2.2's footnote 4 encodes `≥ n`), so that a clash-free U1 is a model.
 //! - **Large `n` is collapsed** to [`Options::max_skolems`] constants `c'ⱼ`, tagged
@@ -44,7 +45,8 @@
 //! Where the clauses and PAGOdA's construction don't meet, the choice made:
 //! - The clauses leave role chains and transitivity to automata, which are exact only on
 //!   interpretations closed under the role inclusions. U1 adds the chains and
-//!   transitivity as rules (PAGOdA's (O9)), so the role atoms they entail are in U1.
+//!   transitivity as rules (PAGOdA's (O9)), so the role atoms they entail are in U1, and of
+//!   an automaton only the role's own step is compiled.
 //! - Keys aren't clauses. U1 adds them as rules over every term, not only named ones
 //!   (more equalities: still an upper bound).
 //! - Data values have no theory here: what a range surely holds is the datatype theory's
@@ -160,6 +162,7 @@ pub fn compile_within<A>(
         beyond_map: HashSet::new(),
         top_object,
         top_data,
+        one_part: HashSet::new(),
     };
     c.program.left_out = (ontology.diagnostics.iter()).any(|d| d.denies_model() || d.joins_kinds());
     c.program.leaves_room = c.ranges.leave_room();
@@ -171,8 +174,13 @@ pub fn compile_within<A>(
         .filter(|&&(_, why)| crate::tableau::leaves_out(why))
         .map(|&(axiom, why)| (axiom, why.as_str()))
         .collect();
+    let held = c.tables(ontology);
     for (index, clause) in normalised.clauses.iter().enumerate() {
-        c.clause(index, clause);
+        // Chains and transitivity are rules here (`axiom`): of an automaton, the role's own
+        // step is left.
+        if !clause.flags.by_inclusions && !held.contains(&index) {
+            c.clause(index, clause);
+        }
     }
     for (index, axiom) in ontology.axioms.iter().enumerate() {
         c.axiom(index, axiom);
@@ -210,6 +218,8 @@ pub(super) struct Compiler<'a, A> {
     /// `owl:topObjectProperty` and `owl:topDataProperty`, which hold for every pair.
     pub(super) top_object: Term,
     pub(super) top_data: Term,
+    /// The roles over which every clause's part of one filler is one constant ([`super::tables`]).
+    pub(super) one_part: HashSet<ObjProp>,
 }
 
 impl<A> Compiler<'_, A> {
