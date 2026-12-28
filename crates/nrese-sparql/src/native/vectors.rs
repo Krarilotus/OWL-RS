@@ -253,7 +253,8 @@ impl Context<'_> {
         // charged, as it grows with the hits the searches widen to.
         let mut used: Ids<'_, bool> = Ids::new(&self.budget);
         let within = self.search_in()?;
-        for (near_id, vector) in queries {
+        let none_to_rank = candidates.as_ref().is_some_and(HashSet::is_empty);
+        for (near_id, vector) in queries.into_iter().filter(|_| !none_to_rank) {
             self.check()?;
             let accept = |id: TermId| {
                 candidates

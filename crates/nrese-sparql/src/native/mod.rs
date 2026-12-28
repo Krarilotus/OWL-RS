@@ -1591,6 +1591,16 @@ fn as_path(pattern: &GraphPattern) -> Option<PathPattern<'_>> {
     }
 }
 
+/// Whether `pattern` is a join with a SERVICE, or the OPTIONAL of one.
+fn with_service(pattern: &GraphPattern) -> bool {
+    let service = |p: &GraphPattern| matches!(p, GraphPattern::Service { .. });
+    match pattern {
+        GraphPattern::Join { inputs } => inputs.iter().any(service),
+        GraphPattern::LeftJoin { right, .. } => service(right),
+        _ => false,
+    }
+}
+
 /// The variables in scope of `pattern`: not what a run of BINDs makes for itself alone.
 fn bound_variables(pattern: &GraphPattern, out: &mut Vec<Variable>) {
     pattern.on_in_scope_variable(|v| {
@@ -2978,6 +2988,44 @@ impl<'a> Context<'a> {
         })
     }
 
+    /// `pattern` under `filter`, which the group with a SERVICE in it is given ([`Self::service_join`]).
+    fn eval_under(&self, pattern: &GraphPattern, filter: &Expression) -> NativeResult<Solutions> {
+        if !with_service(pattern) {
+            return self.eval(pattern);
+        }
+        self.eval_by(pattern, |_| self.eval_with_service(pattern, Some(filter)))
+    }
+
+    /// A pattern [`with_service`]: the SERVICE gets the values that the rest binds. A search in an
+    /// OPTIONAL ranks the rows on its left, so the `filter` stays above, and they are given it.
+    fn eval_with_service(
+        &self,
+        pattern: &GraphPattern,
+        filter: Option<&Expression>,
+    ) -> NativeResult<Solutions> {
+        match pattern {
+            GraphPattern::Join { inputs } => self.service_join(inputs, filter),
+            GraphPattern::LeftJoin {
+                left,
+                right,
+                expression,
+            } => {
+                let GraphPattern::Service {
+                    name,
+                    inner,
+                    silent,
+                } = &**right
+                else {
+                    unreachable!("a pattern with a SERVICE")
+                };
+                let left = filter.map_or_else(|| self.eval(left), |f| self.eval_under(left, f))?;
+                let attach = federation::Attach::Optional(expression.as_ref());
+                self.service_attached(name, inner, *silent, left, attach)
+            }
+            _ => unreachable!("a pattern with a SERVICE"),
+        }
+    }
+
     fn eval_operator(&self, pattern: &GraphPattern) -> NativeResult<Solutions> {
         self.check()?;
         if let Some(classes) = &self.late
@@ -2995,31 +3043,7 @@ impl<'a> Context<'a> {
                 inner,
                 silent,
             } => self.service(name, inner, *silent),
-            // A SERVICE joined to a pattern gets the values the pattern binds.
-            GraphPattern::Join { inputs }
-                if inputs
-                    .iter()
-                    .any(|input| matches!(input, GraphPattern::Service { .. })) =>
-            {
-                self.service_join(inputs, None)
-            }
-            GraphPattern::LeftJoin {
-                left,
-                right,
-                expression,
-            } if matches!(**right, GraphPattern::Service { .. }) => {
-                let GraphPattern::Service {
-                    name,
-                    inner,
-                    silent,
-                } = &**right
-                else {
-                    unreachable!("matched above")
-                };
-                let left = self.eval(left)?;
-                let attach = federation::Attach::Optional(expression.as_ref());
-                self.service_attached(name, inner, *silent, left, attach)
-            }
+            _ if with_service(pattern) => self.eval_with_service(pattern, None),
             GraphPattern::Path {
                 subject,
                 path,
@@ -3111,13 +3135,7 @@ impl<'a> Context<'a> {
                     self.filter(solutions, expr)
                 }
                 other => {
-                    let call = |p: &GraphPattern| matches!(p, GraphPattern::Service { .. });
-                    let solutions = match other {
-                        GraphPattern::Join { inputs } if inputs.iter().any(call) => {
-                            self.eval_by(other, |_| self.service_join(inputs, Some(expr)))?
-                        }
-                        _ => self.eval(other)?,
-                    };
+                    let solutions = self.eval_under(other, expr)?;
                     self.filter(solutions, expr)
                 }
             },

@@ -175,7 +175,7 @@ impl Context<'_> {
         if let Some(filter) = filter
             && self.none_passes(inputs, filter, in_hand)?
         {
-            return self.emptied(inputs);
+            return self.emptied(inputs, false);
         }
         let (mut bound, next) = match start {
             Some((s, search, estimate)) => (self.vector_probe(&rest(s), &search, estimate)?, s + 1),
@@ -186,7 +186,7 @@ impl Context<'_> {
                     && !self.some_pass(&rows, &first_rest, filter)?
                 {
                     self.consumed(rows);
-                    return self.emptied(inputs);
+                    return self.emptied(inputs, true);
                 }
                 (rows, 0)
             }

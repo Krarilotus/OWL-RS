@@ -237,7 +237,7 @@ fn an_endpoint_after_the_last_search_is_sent_only_the_rows_a_filter_around_the_g
 
 /// Where a call may stand in a group with a search: each with the group's text, and whether `?ep` is
 /// bound where the FILTER stands.
-fn placed(call: &str) -> [(&'static str, String, bool); 9] {
+fn placed(call: &str) -> [(&'static str, String, bool); 10] {
     let items = "?a :emb ?v ; :ep ?ep .";
     let apart = format!("?a :is ?k ; :ep ?ep . {call}");
     [
@@ -277,6 +277,11 @@ fn placed(call: &str) -> [(&'static str, String, bool); 9] {
             "UNION beside",
             format!("?a :emb ?v . {SEARCH} {{ {apart} }} UNION {{ ?a :no ?c }}"),
             false,
+        ),
+        (
+            "before an OPTIONAL search",
+            format!("{items} {SEARCH} {call} OPTIONAL {{ {SEARCH} }}"),
+            true,
         ),
     ]
 }
@@ -482,7 +487,8 @@ fn a_group_of_which_no_row_passes_is_not_gone_through() {
 
 /// Spec: docs/ops/config-reference.md, federation: a call is an error where the server makes none, and
 /// for a requester who may make none. A query that names its endpoint is refused though no row passes
-/// the FILTER around it; where the rows name it, there is an endpoint to refuse only if one passes.
+/// the FILTER around it; where the rows name it, there is an endpoint to refuse only if one passes. So
+/// it is in a GRAPH, whose pattern is evaluated only where there is such a graph.
 #[test]
 fn a_call_nobody_may_make_is_refused_where_an_endpoint_is_named() {
     for more in SIZES {
@@ -506,6 +512,7 @@ fn a_call_nobody_may_make_is_refused_where_an_endpoint_is_named() {
             ] {
                 let call = format!("SERVICE {name} {{ ?a :q ?c }}");
                 for (place, group, _) in &placed(&call) {
+                    let refused = refused && (filter == "?a = :n" || !place.starts_with("GRAPH"));
                     let query = format!(
                         "{PREFIXES}SELECT ?a ?c {{ {{ SELECT * {{ {group} }} }} FILTER({filter}) }}"
                     );
@@ -538,13 +545,43 @@ fn a_call_nobody_may_make_is_refused_where_an_endpoint_is_named() {
     }
 }
 
+/// Spec: SPARQL 1.1 §18.5: what is never evaluated makes no error. A call that nobody may make, in a
+/// graph that isn't there or in an EXISTS that no row reaches, leaves the rest of the query its rows.
+#[test]
+fn a_call_that_is_never_reached_is_not_refused_in_a_group_of_which_no_row_passes() {
+    let call = format!("SERVICE <{UP}> {{ ?a :q ?c }}");
+    for more in SIZES {
+        let world = World::new(UP, None, more);
+        for part in [
+            format!("GRAPH :absent {{ ?a :is ?k . {call} }}"),
+            format!("?a :emb ?v . OPTIONAL {{ GRAPH :absent {{ ?a :is ?k . {call} }} }}"),
+            format!("?a :emb ?v . OPTIONAL {{ ?a :no ?k FILTER EXISTS {{ {call} }} }}"),
+        ] {
+            let query = format!(
+                "{PREFIXES}SELECT ?a {{ {{ {{ SELECT * {{ {part} {SEARCH} }} }} FILTER(?a = :none) }}
+                 UNION {{ VALUES ?a {{ :ok }} }} }}"
+            );
+            let parsed = SparqlParser::new().parse_query(&query).unwrap();
+            let snapshot = world.local.snapshot();
+            let rows = match evaluate_query(&snapshot, &parsed, &QueryOptions::default()) {
+                Ok(QueryResults::Solutions(rows)) => rows.collect::<Result<Vec<_>, _>>(),
+                Ok(_) => panic!("a SELECT"),
+                Err(error) => Err(error),
+            };
+            let rows = rows
+                .map(|rows| rows.len())
+                .map_err(|error| error.to_string());
+            assert_eq!(rows, Ok(1), "{more}: {query}");
+        }
+    }
+}
+
 /// Spec: docs/ops/http-api.md, `explain=true`: a step for each operator that ran, and for each call
 /// whether it was made, with its requests, or not, and why.
 #[test]
 fn explain_tells_the_calls_made_and_those_no_row_needed() {
     let world = World::new(UP, None, 20);
-    let steps = |name: &str, filter: &str| {
-        let group = format!("?a :emb ?v ; :ep ?ep . {SEARCH} SERVICE {name} {{ ?a :q ?c }}");
+    let steps = |group: &str, filter: &str| {
         let query =
             format!("{PREFIXES}SELECT ?a ?c {{ {{ SELECT * {{ {group} }} }} FILTER({filter}) }}");
         let query = SparqlParser::new().parse_query(&query).unwrap();
@@ -568,7 +605,8 @@ fn explain_tells_the_calls_made_and_those_no_row_needed() {
                 format!("{name}: no row needed it"),
             ),
         ] {
-            let steps = steps(&name, filter);
+            let group = format!("?a :emb ?v ; :ep ?ep . {SEARCH} SERVICE {name} {{ ?a :q ?c }}");
+            let steps = steps(&group, filter);
             let told: Vec<_> = steps
                 .iter()
                 .filter(|(step, _)| step.ends_with("called"))
@@ -585,6 +623,12 @@ fn explain_tells_the_calls_made_and_those_no_row_needed() {
             assert_eq!(joins.count(), 2, "{name} {filter}: {steps:?}");
         }
     }
+    // A call that was made, and left no row that passes, was needed.
+    let call = format!("{{ SELECT ?a ?c {{ ?a :is ?k . SERVICE <{UP}> {{ ?a :no ?c }} }} }}");
+    let steps = steps(&format!("?a :emb ?v . {call} {SEARCH}"), "?a = :n");
+    let told = steps.iter().map(|(step, _)| step.as_str());
+    let told: Vec<_> = told.filter(|step| step.ends_with("called")).collect();
+    assert_eq!(told, ["called"], "{steps:?}");
 }
 
 /// Whether a FILTER lets an item pass.

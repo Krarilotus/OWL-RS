@@ -10,13 +10,13 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use nrese_exec::{IdTable, Reservation};
+use nrese_exec::Reservation;
 use nrese_rdf::{Term, Variable};
 use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
 use nrese_sparql_syntax::term::NamedNodePattern;
 use nrese_sparql_syntax::visit::Node;
 
-use super::{Context, NativeError, NativeResult, Solutions, bound_variables, pushdown};
+use super::{Context, NativeError, NativeResult, Solutions, bound_variables, none_over, pushdown};
 use crate::results::QueryEvaluationError;
 
 /// Whether `pattern` holds a call to an endpoint: a `SERVICE` but a vector search.
@@ -106,43 +106,45 @@ impl Context<'_> {
     }
 
     /// The group of `inputs` of which no row passes the filter around it: its columns and no rows,
-    /// with nothing in it searched and no endpoint asked.
-    pub(super) fn emptied(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
+    /// with nothing in it searched and no endpoint asked. Parts that `ran` told their own errors.
+    pub(super) fn emptied(&self, inputs: &[GraphPattern], ran: bool) -> NativeResult<Solutions> {
         let mut vars = Vec::new();
         for input in inputs {
-            self.refused_in(input)?;
+            if !ran || matches!(input, GraphPattern::Service { .. }) {
+                self.refused_in(input)?;
+            }
             bound_variables(input, &mut vars);
         }
-        let table = IdTable::new(vars.len());
-        Ok(Solutions {
-            vars,
-            table,
-            ordered: false,
-        })
+        Ok(none_over(vars, &[]))
     }
 
     /// Refuses what is wrong with a call or a search in `pattern` whether or not a row needs it: a
-    /// named endpoint nobody may call, without `SILENT`, and options a search doesn't take.
+    /// named endpoint nobody may call, without `SILENT`, and options a search doesn't take. Not in a
+    /// `GRAPH` or an `EXISTS`, which may be evaluated for no row at all.
     fn refused_in(&self, pattern: &GraphPattern) -> NativeResult<()> {
-        let refused = pattern.find_local(|node| {
-            let Node::Pattern(GraphPattern::Service {
-                name,
-                inner,
-                silent,
-            }) = node
-            else {
-                return None;
-            };
-            if super::vectors::is_search(name) {
-                return super::vectors::parse(inner).err().map(Into::into);
+        let mut parts = vec![pattern];
+        while let Some(part) = parts.pop() {
+            match part {
+                GraphPattern::Service { name, inner, .. } if super::vectors::is_search(name) => {
+                    super::vectors::parse(inner)?;
+                }
+                GraphPattern::Service { name, silent, .. } => {
+                    self.note_uncalled(name);
+                    if let NamedNodePattern::NamedNode(name) = name
+                        && !silent
+                    {
+                        self.may_call(name.as_str())?;
+                    }
+                }
+                GraphPattern::Graph { .. } => {}
+                _ => part.each_child(|node| {
+                    if let Node::Pattern(inner) = node {
+                        parts.push(inner);
+                    }
+                }),
             }
-            self.note_uncalled(name);
-            match name {
-                NamedNodePattern::NamedNode(name) if !silent => self.may_call(name.as_str()).err(),
-                _ => None,
-            }
-        });
-        refused.map_or(Ok(()), Err)
+        }
+        Ok(())
     }
 
     /// [`Self::none_passes`]: `inputs`, without their SERVICE clauses, are read under what they
