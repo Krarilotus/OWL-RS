@@ -2590,3 +2590,46 @@ async fn a_failed_import_changes_no_answer() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A node object without an `@id` is a blank node of its own document (JSON-LD 1.1 §3.3), so two
+/// files of one import that each hold one give two nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nodes_without_an_id_in_two_imported_json_ld_files_stay_apart() {
+    let files = tempfile::tempdir().unwrap();
+    for name in ["a", "b"] {
+        let document = format!(r#"{{"http://example.com/{name}": "x"}}"#);
+        std::fs::write(files.path().join(format!("{name}.jsonld")), document).unwrap();
+    }
+    let app = test_app_with_store_config(
+        StoreConfig::in_memory(),
+        PolicyConfig {
+            import_directory: Some(files.path().to_path_buf()),
+            ..PolicyConfig::default()
+        },
+        ReasonerConfig::default(),
+    )
+    .unwrap();
+    let base = "/api/v1/repositories/nrese";
+    let (status, text) = send(
+        &app,
+        Method::POST,
+        &format!("{base}/import/files"),
+        Some("application/json"),
+        r#"{"files": ["a.jsonld", "b.jsonld"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{text}");
+    let started: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let job = finished(&app, started["path"].as_str().unwrap()).await;
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["report"]["inserted"], 2, "{job}");
+    let (_, text) = send(
+        &app,
+        Method::POST,
+        &format!("{base}/query"),
+        Some("application/sparql-query"),
+        "SELECT (COUNT(DISTINCT ?s) AS ?n) WHERE { ?s ?p ?o }",
+    )
+    .await;
+    assert_eq!(count_of(&text), 2, "nodes of two imported files");
+}

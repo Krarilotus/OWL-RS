@@ -146,11 +146,7 @@ fn valid_blank_id(id: &str) -> bool {
     if !(is_pn_chars_u(first) || first.is_ascii_digit()) {
         return false;
     }
-    let rest: Vec<char> = chars.collect();
-    if rest.last() == Some(&'.') {
-        return false;
-    }
-    rest.iter().all(|&c| is_pn_chars(c) || c == '.')
+    !id.ends_with('.') && chars.all(|c| is_pn_chars(c) || c == '.')
 }
 
 fn is_pn_chars_base(c: char) -> bool {

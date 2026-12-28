@@ -33,7 +33,7 @@ use nrese_rdf::{
     Triple,
 };
 
-use crate::blank::BlankNodes;
+use crate::blank::{BlankNodes, Unnamed};
 use crate::error::{RdfParseError, RdfSyntaxError, TextPosition};
 use crate::repair::LanguageStrings;
 
@@ -155,6 +155,7 @@ pub(crate) struct BinaryParser<R: Read> {
     charset: Charset,
     declared: Declared,
     blank_nodes: BlankNodes,
+    unnamed: Unnamed,
     unchecked: bool,
     language_strings: LanguageStrings,
     pub(crate) current: Option<Quad>,
@@ -165,6 +166,7 @@ impl<R: Read> BinaryParser<R> {
     pub(crate) fn new(
         reader: R,
         blank_nodes: BlankNodes,
+        unnamed_key: Option<u128>,
         unchecked: bool,
         language_strings: LanguageStrings,
     ) -> Self {
@@ -175,6 +177,7 @@ impl<R: Read> BinaryParser<R> {
             charset: Charset::Utf8,
             declared: Declared::default(),
             blank_nodes,
+            unnamed: Unnamed::new('d', unnamed_key),
             unchecked,
             language_strings,
             current: None,
@@ -411,8 +414,10 @@ impl<R: Read> BinaryParser<R> {
             }
             BNODE_VALUE => {
                 let label = self.string()?;
-                let mut fresh = String::new();
-                let name = self.blank_nodes.name(&label, &mut fresh);
+                let mut out = String::new();
+                // RDF4J's labels are any string.
+                let writable = nrese_rdf::BlankNodeRef::new(&label).is_ok();
+                let name = (self.unnamed).label(&label, writable, &self.blank_nodes, &mut out);
                 BlankNode::new_unchecked(name).into()
             }
             PLAIN_LITERAL_VALUE => Literal::new_simple_literal(self.string()?).into(),

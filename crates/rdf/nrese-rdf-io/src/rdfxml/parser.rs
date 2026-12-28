@@ -240,7 +240,7 @@ impl<R: BufRead> RdfXmlParser<R> {
         let config = reader.config_mut();
         config.expand_empty_elements = true;
         config.check_end_names = true;
-        let unnamed = Unnamed::new(settings.unnamed_key);
+        let unnamed = Unnamed::new('r', settings.unnamed_key);
         Self {
             reader,
             buffer: Vec::new(),
@@ -721,7 +721,7 @@ impl<R: BufRead> RdfXmlParser<R> {
 
     fn fresh(&mut self) -> BlankNode {
         let mut name = String::new();
-        self.unnamed.name('r', &mut name);
+        self.unnamed.name(&mut name);
         BlankNode::new_unchecked(name)
     }
 
@@ -730,15 +730,12 @@ impl<R: BufRead> RdfXmlParser<R> {
             return Err(self.error(format!("rdf:nodeID {label:?} is not an XML name")));
         }
         let mut out = String::new();
-        let name = self.settings.blank_nodes.name(label, &mut out);
-        if BlankNode::new(name).is_ok() {
-            return Ok(BlankNode::new_unchecked(name));
-        }
-        // An XML name that isn't a blank node label (`object.`: N-Triples labels can't end
-        // with a dot): named from the document's key and the name, in hex, so that every
-        // writer can write it and the same name stays the same node (found by fuzzing,
-        // `nrese-fuzz`).
-        Ok(BlankNode::new_unchecked(self.unnamed.for_label('r', label)))
+        // An XML name needn't be a blank node label (`object.`: N-Triples labels can't end
+        // with a dot; found by fuzzing, `nrese-fuzz`).
+        let writable = nrese_rdf::BlankNodeRef::new(label).is_ok();
+        let labels = &self.settings.blank_nodes;
+        let name = self.unnamed.label(label, writable, labels, &mut out);
+        Ok(BlankNode::new_unchecked(name))
     }
 
     /// The IRI `rdf:ID` makes: the base with the fragment `id`, once per document.

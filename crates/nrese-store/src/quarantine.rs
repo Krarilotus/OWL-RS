@@ -795,8 +795,8 @@ impl Quarantine {
         )?;
         if has_blank_nodes && !request.fresh_blank_nodes {
             return Err(StoreError::Quarantine(format!(
-                "quarantined statement {id} has blank nodes, which a write can't name yet: \
-                 admit it with fresh ones, or fix it"
+                "quarantined statement {id} has blank nodes, whose labels a re-admission \
+                 can't keep: admit it with fresh ones, or fix it"
             )));
         }
         let contexts = match &statement.target {

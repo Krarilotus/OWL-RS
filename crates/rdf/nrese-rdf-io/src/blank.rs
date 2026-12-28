@@ -1,5 +1,5 @@
-//! Blank node labels: as written, or fresh for each document; and the names of the nodes a
-//! document gives no label.
+//! Blank node labels: as written, or fresh for each document; and the names of the nodes that
+//! have no label to keep.
 
 use std::collections::hash_map::RandomState;
 use std::fmt::Write;
@@ -39,36 +39,54 @@ impl BlankNodes {
     }
 }
 
-/// Names the nodes a document gives no label (`[]`, a list's cells, a node object without an
-/// `@id`): the reader's letter, a key and a counter. The key is random for the document, so no
-/// two documents share a name, or the caller's ([`crate::RdfParser::with_unnamed_key`]).
+/// Names a document's blank nodes: a label stays, unless it could be mistaken, and a node
+/// without one (`[]`, a list's cells, a node object without an `@id`) gets the prefix and a count.
 #[derive(Debug)]
 pub(crate) struct Unnamed {
-    /// The key as the names write it: a random one's 16 digits, a given one's 32, never hashed.
-    key: String,
+    /// What every name made here begins with, and no label that stays: the reader's letter and a
+    /// key, never hashed. The key is random for the document (16 digits), so no two documents
+    /// share a name, or the caller's (32, [`crate::RdfParser::with_unnamed_key`]).
+    prefix: String,
     count: u64,
 }
 
 impl Unnamed {
-    pub(crate) fn new(key: Option<u128>) -> Self {
-        let key = match key {
-            Some(key) => format!("{key:032x}"),
-            None => format!("{:016x}", RandomState::new().hash_one(0_u8)),
+    pub(crate) fn new(letter: char, key: Option<u128>) -> Self {
+        let prefix = match key {
+            Some(key) => format!("{letter}{key:032x}"),
+            None => format!("{letter}{:016x}", RandomState::new().hash_one(0_u8)),
         };
-        Self { key, count: 0 }
+        Self { prefix, count: 0 }
     }
 
-    /// The next node's name, appended to `out`.
-    pub(crate) fn name(&mut self, letter: char, out: &mut String) {
+    /// The name of the next node without a label, appended to `out`.
+    pub(crate) fn name(&mut self, out: &mut String) {
         self.count += 1;
-        let _ = write!(out, "{letter}{}x{}", self.key, self.count);
+        let _ = write!(out, "{}x{}", self.prefix, self.count);
     }
 
-    /// The name of a node whose `label` no blank node can have, the same throughout the document.
-    pub(crate) fn for_label(&self, letter: char, label: &str) -> String {
-        let mut out = format!("{letter}{}n", self.key);
+    /// The name of the node the document labels `label`, as `labels` says. The label stays where
+    /// N-Triples can write it (`writable`) and it doesn't begin as the names made here do; any
+    /// other is the prefix and its bytes in hexadecimal, so no two labels, and no label and
+    /// [`Self::name`], meet.
+    pub(crate) fn label<'a>(
+        &self,
+        label: &'a str,
+        writable: bool,
+        labels: &BlankNodes,
+        out: &'a mut String,
+    ) -> &'a str {
+        if writable && !label.starts_with(&self.prefix) {
+            return labels.name(label, out);
+        }
+        let mut name = format!("{}n", self.prefix);
         for b in label.bytes() {
-            let _ = write!(out, "{b:02x}");
+            let _ = write!(name, "{b:02x}");
+        }
+        if let BlankNodes::Fresh(_) = labels {
+            labels.name(&name, out);
+        } else {
+            *out = name;
         }
         out
     }

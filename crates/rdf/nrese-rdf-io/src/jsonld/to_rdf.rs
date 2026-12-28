@@ -136,9 +136,8 @@ impl QuadArena {
     }
 }
 
-/// Blank node names for one document, without a table of the labels seen: a valid N-Triples
-/// label stays, and [`Unnamed`] names a node with any other label or none. Under renaming, each
-/// name is then made fresh for the document.
+/// Blank node names for one document, without a table of the labels seen, by [`Unnamed`]. Under
+/// renaming, each name is then made fresh for the document.
 #[derive(Debug)]
 pub(crate) struct BlankNames {
     blank_nodes: BlankNodes,
@@ -153,7 +152,7 @@ impl BlankNames {
     pub(crate) fn new(blank_nodes: BlankNodes, key: Option<u128>, counted: bool) -> Self {
         Self {
             blank_nodes,
-            unnamed: Unnamed::new(key),
+            unnamed: Unnamed::new('j', key),
             counted: counted.then_some(0),
             name: String::new(),
             fresh: String::new(),
@@ -162,19 +161,17 @@ impl BlankNames {
 
     /// The name for the document's `_:label` (`label` without `_:`).
     fn labelled(&mut self, label: &str, arena: &mut QuadArena) -> Span {
-        self.name.clear();
-        let valid = nrese_rdf::BlankNodeRef::new(label).is_ok();
-        match self.counted {
-            Some(_) if !valid || label.starts_with('j') => {
-                self.name.push_str("jx");
-                for b in label.bytes() {
-                    let _ = write!(self.name, "{b:02x}");
-                }
+        let writable = nrese_rdf::BlankNodeRef::new(label).is_ok();
+        if self.counted.is_some() && (!writable || label.starts_with('j')) {
+            self.name.clear();
+            self.name.push_str("jx");
+            for b in label.bytes() {
+                let _ = write!(self.name, "{b:02x}");
             }
-            None if !valid => self.name = self.unnamed.for_label('j', label),
-            _ => self.name.push_str(label),
+            return self.finish(arena);
         }
-        self.finish(arena)
+        let labels = &self.blank_nodes;
+        arena.push_str((self.unnamed).label(label, writable, labels, &mut self.fresh))
     }
 
     /// A new blank node.
@@ -185,7 +182,7 @@ impl BlankNames {
                 let _ = write!(self.name, "jg{next}");
                 *next += 1;
             }
-            None => self.unnamed.name('j', &mut self.name),
+            None => self.unnamed.name(&mut self.name),
         }
         self.finish(arena)
     }

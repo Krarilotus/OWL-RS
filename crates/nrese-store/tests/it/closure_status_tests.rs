@@ -543,7 +543,6 @@ fn a_read_inside_a_transaction_with_an_add_pending_says_nothing_may_delete() {
             .map(|r| r.text.clone())
             .collect();
         let deletes = reasons.iter().any(|t| t.contains("may delete"));
-        println!("add pending, preserveNodeId={preserve}: reasons {reasons:?}");
         if deletes {
             failures.push(format!("preserveNodeId={preserve}: {reasons:#?}"));
         }

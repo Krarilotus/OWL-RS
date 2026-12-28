@@ -10,7 +10,7 @@
 //! - **Nesting** (`[ … ]`, `( … )`) is recursive, and limited (`max_depth`): hostile input
 //!   gets an error, not a stack overflow.
 //! - **Generated blank nodes** (`[]`, lists) are named from a key random per document (or the
-//!   caller's) and a counter ([`Unnamed`]), so they can't meet a label the document writes.
+//!   caller's) and a counter, and meet no label the document writes ([`Unnamed`]).
 //! - **RDF 1.2** triple terms (`<<( s p o )>>`), reified triples (`<< s p o ~ r >>`) and
 //!   annotations (`s p o ~ r {| … |}`) are terms of the statement's table of triple terms;
 //!   the statement's triples borrow owned copies of them, built once per statement.
@@ -418,10 +418,9 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         self.input.first_line_chars = cut.column;
         // A byte order mark can only be at the document's start.
         self.started = cut.offset > 0;
-        // Each chunk counts from one: a key of its own keeps their names apart.
-        if self.started {
-            self.unnamed = Unnamed::new(None);
-        }
+        // Each chunk counts from one: a key of its own keeps their names apart, and no chunk
+        // takes a given key, whose names the others wouldn't know to keep labels from.
+        self.unnamed = Unnamed::new('g', None);
         if !directives.is_empty() {
             let mut header = TurtleParser::from_slice(directives.as_bytes(), self.settings.clone());
             while let Some(step) = header.next_ref() {
@@ -455,7 +454,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         Self {
             input,
             base: settings.base.clone(),
-            unnamed: Unnamed::new(settings.unnamed_key),
+            unnamed: Unnamed::new('g', settings.unnamed_key),
             settings,
             prefixes: HashMap::new(),
             lookahead: None,
@@ -1282,7 +1281,9 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         let start = self.arena.len();
         match std::str::from_utf8(&self.input.data()[token.text.clone()]) {
             Ok(label) => {
-                let name = self.settings.blank_nodes.name(label, &mut self.scratch);
+                // Turtle's labels are N-Triples'.
+                let labels = &self.settings.blank_nodes;
+                let name = (self.unnamed).label(label, true, labels, &mut self.scratch);
                 self.arena.push_str(name);
             }
             Err(e) => return Err(self.error(token.text.start + e.valid_up_to(), "invalid UTF-8")),
@@ -1293,7 +1294,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     /// A blank node no label names (`[]`, list nodes).
     fn fresh(&mut self) -> Term {
         let start = self.arena.len();
-        self.unnamed.name('g', &mut self.arena);
+        self.unnamed.name(&mut self.arena);
         Term::Blank(self.span_from(start))
     }
 

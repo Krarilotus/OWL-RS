@@ -1315,10 +1315,29 @@ fn a_bad_namespace_declaration_skips_its_node_element_when_recovering() {
     assert_eq!(outcome, Ok(()));
 }
 
+/// The bytes of `text` in hexadecimal.
+fn hex(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A Binary RDF document of one statement about the node `label`, whatever the label (ASCII).
+fn binary_about(label: &str) -> String {
+    let mut writer =
+        nrese_rdf_io::RdfSerializer::from_format(RdfFormat::BinaryRdf).for_writer(Vec::new());
+    let quad = Quad::new(
+        nrese_rdf::BlankNode::new_unchecked(label),
+        NamedNode::new_unchecked("http://e/p"),
+        Literal::new_simple_literal("1"),
+        GraphName::DefaultGraph,
+    );
+    writer.serialize_quad(&quad).unwrap();
+    String::from_utf8(writer.finish().unwrap()).unwrap()
+}
+
 /// Spec (`RdfParser::with_unnamed_key`): "the same document read whole with the same key has the
 /// same names, in every version". So the names are written out here, in every format that has
-/// nodes without a label, and for a label that is none in N-Triples. Any other label is as
-/// written. Without a key two readings share no name.
+/// nodes without a label, and for a label that is none in N-Triples or begins as these names do.
+/// Any other label is as written. Without a key two readings share no name.
 #[test]
 fn a_given_key_names_unlabelled_nodes_the_same_way_for_good() {
     let xml = |attribute: &str| {
@@ -1360,6 +1379,21 @@ fn a_given_key_names_unlabelled_nodes_the_same_way_for_good() {
             r#"{"@id": "_:jane", "http://e/p": 1}"#.to_owned(),
             "jane".to_owned(),
         ),
+        (
+            RdfFormat::BinaryRdf,
+            binary_about("a."),
+            format!("d{key}n612e"),
+        ),
+        (
+            RdfFormat::Turtle,
+            format!("_:g{key} <http://e/p> 1 ."),
+            format!("g{key}n{}", hex(&format!("g{key}"))),
+        ),
+        (
+            RdfFormat::Turtle,
+            "_:g0123x1 <http://e/p> 1 .".to_owned(),
+            "g0123x1".to_owned(),
+        ),
     ];
     let mut wrong = Vec::new();
     for (format, text, name) in rows {
@@ -1375,9 +1409,80 @@ fn a_given_key_names_unlabelled_nodes_the_same_way_for_good() {
         if named != format!("_:{name}") {
             wrong.push(format!("{text}: {named}, not _:{name}"));
         }
-        if name != "jane" && subject(parser.clone()) == subject(parser) {
+        if name.contains(key) && subject(parser.clone()) == subject(parser) {
             wrong.push(format!("{text}: one name in two readings"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A label is an identifier of its document (RDF 1.1 Concepts §3.4), and a node without one is a
+/// node of its own, whatever names the reader makes: so a label that is written as the name a
+/// given key makes for the other node is another node, whichever comes first, and with the labels
+/// made fresh too.
+#[test]
+fn a_written_label_meets_no_name_a_given_key_makes() {
+    let zero = "0".repeat(32);
+    let turtle = [
+        "[] <http://e/p> 1 .".to_owned(),
+        format!("_:g{zero}x1 <http://e/p> 2 ."),
+    ];
+    let xml = |attribute: String, value: u8| {
+        format!("<rdf:Description{attribute}><e:p>{value}</e:p></rdf:Description>")
+    };
+    let id = |label: String| format!(" rdf:nodeID=\"{label}\"");
+    let json =
+        |label: String, value: u8| format!(r#"{{"@id": "_:{label}", "http://e/p": {value}}}"#);
+    let rows = [
+        (RdfFormat::Turtle, turtle.clone()),
+        (RdfFormat::TriG, turtle),
+        (
+            RdfFormat::RdfXml,
+            [xml(String::new(), 1), xml(id(format!("r{zero}x1")), 2)],
+        ),
+        (
+            RdfFormat::RdfXml,
+            [
+                xml(id("a.".to_owned()), 1),
+                xml(id(format!("r{zero}n612e")), 2),
+            ],
+        ),
+        (
+            RdfFormat::JsonLd,
+            [
+                r#"{"http://e/p": 1}"#.to_owned(),
+                json(format!("j{zero}x1"), 2),
+            ],
+        ),
+        (
+            RdfFormat::JsonLd,
+            [json("a.".to_owned(), 1), json(format!("j{zero}n612e"), 2)],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (format, [one, other]) in rows {
+        for (first, second) in [(&one, &other), (&other, &one)] {
+            let text = match format {
+                RdfFormat::RdfXml => format!(
+                    "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+                     xmlns:e=\"http://e/\">{first}{second}</rdf:RDF>"
+                ),
+                RdfFormat::JsonLd => format!("[{first}, {second}]"),
+                _ => format!("{first}\n{second}"),
+            };
+            let keyed = RdfParser::from_format(format).with_unnamed_key(0);
+            for (labels, parser) in [
+                ("fresh", keyed.clone().rename_blank_nodes()),
+                ("as written", keyed),
+            ] {
+                let quads: Result<Vec<Quad>, _> = parser.for_slice(text.as_bytes()).collect();
+                let quads = quads.unwrap();
+                assert_eq!(quads.len(), 2, "{text}");
+                if quads[0].subject == quads[1].subject {
+                    wrong.push(format!("{labels}: {text}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "one node: {wrong:#?}");
 }

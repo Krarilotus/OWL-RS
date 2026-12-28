@@ -99,9 +99,11 @@ impl RdfParser {
     }
 
     /// Names the nodes a document gives no label (`[]`, a list's cells, a JSON-LD node object
-    /// without an `@id`) from `key`, where by default a key random for each document does. With its
-    /// labels as written, the same document read whole with the same key has the same names, in
-    /// every version of this library; two documents read with one key share them.
+    /// without an `@id`) from `key`, where by default a key random for each document does; and so
+    /// a label N-Triples can't write, or that begins as these names do. With its labels as
+    /// written, the same document read whole with the same key has the same names, in every
+    /// version of this library; two documents read with one key share them. A document read in
+    /// parts doesn't take the key.
     pub fn with_unnamed_key(mut self, key: u128) -> Self {
         self.unnamed_key = Some(key);
         self
@@ -184,6 +186,7 @@ impl RdfParser {
                 let parser = BinaryParser::new(
                     bytes,
                     self.blank_nodes.clone(),
+                    self.unnamed_key,
                     self.unchecked,
                     self.language_strings.clone(),
                 );
@@ -219,6 +222,7 @@ impl RdfParser {
                 let parser = BinaryParser::new(
                     BufReader::new(reader),
                     self.blank_nodes.clone(),
+                    self.unnamed_key,
                     self.unchecked,
                     self.language_strings.clone(),
                 );
