@@ -516,7 +516,7 @@ For a write answered with `500`, follow the response's `detail`.
 | `the write-ahead log failed earlier; reopen the engine to recover` | Nothing of this write was applied. The repository takes no writes until the server restarts, because an earlier write's outcome is unknown. Restart it, check the data, then send the write again. |
 
 If the detail names a published revision, do not send the upload again, even if reasoning failed.
-If it also names a load ID, that load's quarantined statements are listed under it.
+If it also names a load ID, that load's quarantined statements are listed under it, or from the next start on where the log says so.
 An unknown-outcome import uses the same read-before-resending instruction as a write.
 
 ### Example: a SPARQL syntax error

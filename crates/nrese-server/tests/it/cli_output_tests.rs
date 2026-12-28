@@ -467,6 +467,33 @@ fn a_cli_load_whose_quarantine_cant_be_kept_publishes_nothing()
     Ok(())
 }
 
+/// A load that published and then failed says so with its revision, and not to load it again.
+#[cfg(feature = "fault-points")]
+#[test]
+fn published_answer_followup_cli_reports_a_failure_after_the_publication()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("mixed.nt");
+    let upload = "<urn:a> <urn:p> \"one\" .\nthis is not a statement\n_:b <urn:p> \"two\" .\n";
+    std::fs::write(&file, upload)?;
+    let mut command = nrese(dir.path(), &dir.path().join("data"));
+    command
+        .env("NRESE_TEST_FAIL_BULK_INSTALL", "1")
+        .arg("load")
+        .arg(&file);
+    eprintln!("{command:?}\nUpload:\n{upload}");
+    let output = run(&mut command)?;
+    eprintln!("{}\n{}", output.status, output.stderr);
+    let detail = "Error: the load was published at revision 1. Don't load it again.";
+    assert!(
+        output.stderr.lines().any(|line| line == detail),
+        "{}",
+        output.stderr
+    );
+    assert!(!output.status.success(), "{}", output.status);
+    Ok(())
+}
+
 #[cfg(feature = "fault-points")]
 #[test]
 fn quarantine_failure_without_publication_says_load_again() -> Result<(), Box<dyn std::error::Error>>

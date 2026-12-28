@@ -4024,7 +4024,7 @@ impl StoreService {
         ));
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);
-        // A quarantine error can follow a publication. Count the shapes that are served.
+        // An error can follow a publication. Count the shapes that are served.
         self.refresh_kept_shapes(&self.engine.snapshot(), &progress.stop());
         #[cfg(feature = "fault-points")]
         if loaded.is_ok() {

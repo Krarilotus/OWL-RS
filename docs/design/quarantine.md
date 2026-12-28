@@ -143,8 +143,9 @@ text is a whole document.
   the file is synced and renamed to `load-<id>.<revision>.waiting`, with the revision the
   load will have, and the directory synced: the two syncs a load with invalid statements
   pays, and one without pays none. Once the load is in the store, the file is renamed to
-  its listed name; if that rename fails, it stays waiting and is listed from the next
-  start on. A load that fails or is cancelled before that removes its file, and
+  its listed name; if that rename reports an error and the file isn't under that name, it
+  stays waiting and is listed from the next start on (the log says so). A load that fails
+  or is cancelled before that removes its file, and
   `quarantine/` if that leaves it empty; a `.partial` found at a start is from such a load
   and is removed. If the file can't be made durable under its waiting name, the load is
   refused and publishes nothing.
@@ -152,11 +153,15 @@ text is a whole document.
   it waited for. It empties the file and syncs it, then removes it; an empty waiting file
   is a withdrawn one. If neither works, the refusal is told as it is and the log names
   the file at error level: after a restart, its statements may be listed although the
-  load never was.
+  load never was. The same holds for a crash in the moment between a refusal by the
+  engine and the withdrawal, where another commit took the writer's place first.
   Where the load's outcome is unknown, the file waits, and so does the store, which takes
   no commit until it opens again. Each start decides about every waiting file before
   anything commits: where the store holds its revision the file is renamed to its listed
-  name, otherwise, or where it is empty, it is removed; then the directory is synced.
+  name, otherwise, or where it is empty, it is removed; then the directory is synced,
+  whether anything waited or not, so that a decision whose sync failed is made durable by
+  the next start. A rename or removal that fails there fails the start; the next one
+  decides.
   Decided once: a file under its listed name is never decided again. Under `OsBuffered`, a
   load acknowledged and lost in a power loss can leave its file listed.
 - `resolutions.jsonl`: append-only, one record per resolved statement (`outcome`

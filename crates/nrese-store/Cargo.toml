@@ -41,7 +41,7 @@ url = "2.5.7"
 # Schemas of the types the engine API returns, for its OpenAPI description.
 openapi = ["dep:utoipa"]
 # Test hooks for callers in other crates.
-fault-points = []
+fault-points = ["nrese-engine/fault-points"]
 
 [dev-dependencies]
 # Enable the integration tests' private diagnostic helpers only in dev builds.

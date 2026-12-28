@@ -95,7 +95,6 @@ async fn an_import_failing_after_its_install_still_recomputes_the_inferences() {
         let load_revision = store.current_revision() + 1;
         let uri = format!("{IMPORT}?async={asynchronous}");
         let (status, body) = send(&app, Method::POST, &uri, ntriples, MIXED_ADDITION).await;
-        drop(fault);
         let (load_effect, told) = if asynchronous {
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
             let job = ended_job(&app, &body).await;
@@ -104,6 +103,9 @@ async fn an_import_failing_after_its_install_still_recomputes_the_inferences() {
             let problem: Value = serde_json::from_str(&body).unwrap();
             (problem["load_effect"].clone(), problem["detail"].clone())
         };
+        // Held until the job has ended: an armed fault that its load never reached would go
+        // to a later one.
+        drop(fault);
 
         let expected = ["fido", "rex"].map(|name| format!("http://example.org/{name}"));
         assert_eq!(

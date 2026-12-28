@@ -771,6 +771,10 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
     if std::env::var_os("NRESE_TEST_FAIL_QUARANTINE_COMMIT").is_some() {
         store.quarantine().fail_next_commit();
     }
+    // The load is installed, then the engine reports a failure.
+    #[cfg(feature = "fault-points")]
+    let _install_fails = std::env::var_os("NRESE_TEST_FAIL_BULK_INSTALL")
+        .map(|_| nrese_store::fault_points::BulkInstallFailure::arm(&store.config().data_dir));
     let request = BulkLoadRequest {
         files: load.files,
         replace: load.replace,

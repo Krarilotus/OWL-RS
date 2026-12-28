@@ -336,15 +336,25 @@ pub(crate) fn bulk_load(
         .map_err(StoreError::from)
         .and_then(|load| {
             // What it left out, durable under the revision it will have, before it publishes.
-            if let Some(collector) = &collector {
-                let revision = load.snapshot().revision();
-                collector
-                    .stage(revision)
-                    .map_err(StoreError::LoadQuarantineNotRecorded)?;
+            if let Some(collector) = &collector
+                && let Err(error) = collector.stage(load.snapshot().revision())
+            {
+                // Withdrawn while the prepared load holds the writer's place, which a commit
+                // that takes the revision needs.
+                collector.withdraw();
+                return Err(StoreError::LoadQuarantineNotRecorded(error));
             }
             let certificate = load.snapshot().certificate().cloned();
             quad_count = load.snapshot().len_in(ReadModel::Asserted);
-            Ok(load.adopt(certificate)?)
+            let adopted = load.adopt(certificate).map_err(StoreError::from);
+            // Refused: withdrawn before anything else, the writer's place free again.
+            if let (Some(collector), Err(error)) = (&collector, &adopted)
+                && !error.is_unsettled()
+                && !run.publication.installed()
+            {
+                collector.withdraw();
+            }
+            adopted
         })
         .map(|finished| finished.summary());
     let published = run.publication.installed();
@@ -357,19 +367,13 @@ pub(crate) fn bulk_load(
     memory::release_all();
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::BEFORE_QUARANTINE_COMMIT);
-    // The list follows the load: listed where the load is in the store (a no-op load too),
-    // left waiting for the next open where that is unknown, withdrawn where it was refused.
+    // The list follows the load: listed where the load is in the store (a no-op load too);
+    // otherwise withdrawn above where it was refused, or waiting for the next open where
+    // that is unknown.
     let quarantined = match (collector, &summary) {
-        (None, _) => Default::default(),
-        (Some(collector), Err(error)) if error.is_unsettled() => {
-            drop(collector);
-            Default::default()
-        }
-        (Some(collector), Err(_)) if !published => {
-            collector.withdraw();
-            Default::default()
-        }
-        (Some(collector), _) => collector.commit(),
+        (Some(collector), Ok(_)) => collector.commit(),
+        (Some(collector), Err(error)) if published && !error.is_unsettled() => collector.commit(),
+        _ => Default::default(),
     };
     // Told also where a later step of an installed load failed: its list is kept.
     if quarantined.count > 0 {
