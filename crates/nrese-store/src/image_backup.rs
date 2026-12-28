@@ -255,7 +255,8 @@ pub fn restore_until_within(
         false => plain_mark(&manifest),
     };
     // A store that is there first: its files aren't a removed store's.
-    if !unfinished(data_dir, (!point_in_time).then_some(&pending))? {
+    let taken_over = unfinished(data_dir, (!point_in_time).then_some(&pending))?;
+    if !taken_over {
         check_holds_no_store(data_dir)?;
     }
     check_target(data_dir)?;
@@ -263,9 +264,16 @@ pub fn restore_until_within(
     if point_in_time {
         check_empty(data_dir, &wal)?;
     }
-    place_bytes(data_dir, RESTORE_PENDING, pending.as_bytes())?;
+    if !taken_over {
+        place_bytes(data_dir, RESTORE_PENDING, pending.as_bytes())?;
+    }
     forget_role(data_dir)?;
-    place::copy(&image, &data_dir.join(name)).map_err(|e| io(e, &image))?;
+    // A stopped restore's image that has its name and is whole stays: no room nor minutes for
+    // a second copy.
+    let placed = data_dir.join(name);
+    if !(taken_over && check_image(&placed, &manifest).is_ok()) {
+        place::copy(&image, &placed).map_err(|e| io(e, &image))?;
+    }
     place::create_dir_all(&wal).map_err(|e| io(e, &wal))?;
     // Those that can hold a revision after the image go along.
     for (i, (_, path)) in segments.iter().enumerate() {
@@ -286,9 +294,17 @@ pub fn restore_until_within(
         },
         compaction_memory,
     )?;
+    // What else came into a taken-over folder (another store's checkpoint or log) shows here:
+    // refused, the mark kept.
+    if !point_in_time && revision != manifest.revision {
+        return Err(StoreError::Configuration(format!(
+            "{} opens at revision {revision}, not at the image's {}: it holds more than the image. To restore it there, delete restore.pending, checkpoint-*.nck* and wal/ in that directory, and nothing else, then restore again",
+            data_dir.display(),
+            manifest.revision
+        )));
+    }
     let marker = data_dir.join(RESTORE_PENDING);
-    fs::remove_file(&marker).map_err(|e| io(e, &marker))?;
-    place::sync_dir(data_dir).map_err(|e| io(e, data_dir))?;
+    crate::metadata::remove(&marker).map_err(|e| io(e, &marker))?;
     Ok((manifest, revision, report))
 }
 

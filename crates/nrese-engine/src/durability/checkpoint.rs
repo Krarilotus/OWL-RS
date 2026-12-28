@@ -47,7 +47,7 @@
 //! A checkpoint is written from a [`Snapshot`], so writers keep committing while it is being
 //! written. It is streamed to `checkpoint-<revision>.tmp`, synced, and atomically renamed
 //! to `checkpoint-<revision>.nck`; a crash at any point leaves either the old or the new
-//! checkpoint, never a partial one. Leftover `.tmp` files are deleted on open.
+//! checkpoint, never a partial one. Leftover `checkpoint-*.tmp` files are deleted on open.
 
 use std::borrow::Cow;
 use std::fs::{self, File};
