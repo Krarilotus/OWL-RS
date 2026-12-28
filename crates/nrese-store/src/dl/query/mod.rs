@@ -27,7 +27,7 @@ use nrese_dl::limits::{Deadline, Limit};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId, TermKind};
+use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, Snapshot, TermId, TermKind};
 use nrese_owl::{Axiom, ClassExpr, ExprId, Literal, ObjProp, Ontology, Poll, ReadView};
 use nrese_rdf::{NamedNodeRef, Term};
 use nrese_sparql::CancellationToken;
@@ -816,17 +816,107 @@ pub(crate) fn may_name_annotation(snapshot: &Snapshot, term: TermId) -> bool {
     matches!(iri, Some(Term::NamedNode(n)) if nrese_owl::may_name_annotation(n.as_str()))
 }
 
-/// Whether `snapshot` holds `owl:sameAs` between two different terms: the first found
-/// decides, as the closure leaves the reflexive ones out but a class member's.
+/// Whether `snapshot` holds `owl:sameAs` between two different terms.
 fn equal_terms(snapshot: &Snapshot) -> bool {
-    let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into());
-    same_as.is_some_and(|p| {
+    Equalities::of(snapshot).is_some_and(|equalities| equalities.any())
+}
+
+/// Which terms a snapshot holds equal to another, its own pending ones too. Where it reads
+/// equality by representatives, its classes say so; a read of `owl:sameAs` would first write
+/// out every pair of a class. They are the default graph's: an equality a named graph states
+/// is read as stored, as each is where the snapshot has no classes.
+struct Equalities<'s> {
+    snapshot: &'s Snapshot,
+    same_as: TermId,
+    classes: Option<Arc<nrese_engine::EqualityClasses>>,
+    /// Whether any statement is read beside the classes, once asked.
+    beside: std::cell::OnceCell<bool>,
+}
+
+impl<'s> Equalities<'s> {
+    /// `None` where the store never held `owl:sameAs`.
+    fn of(snapshot: &'s Snapshot) -> Option<Self> {
+        let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into())?;
+        Some(Self {
+            snapshot,
+            same_as,
+            classes: snapshot.equality_classes(),
+            beside: std::cell::OnceCell::new(),
+        })
+    }
+
+    /// The statements read as stored, of `subject` or of any; a reflexive one may be among them.
+    fn stated(&self, subject: Option<TermId>) -> impl Iterator<Item = EncodedQuad> + '_ {
+        let mut pattern = any_graph(subject, Some(self.same_as), None);
+        if self.classes.is_some() {
+            pattern.graph = nrese_engine::GraphSelector::AnyNamed;
+        }
+        (self.snapshot).quads_for_pattern_in(ReadModel::Materialised, &pattern)
+    }
+
+    fn any(&self) -> bool {
         #[cfg(test)]
         kept_annotation_tests::probed(false);
-        let pattern = any_graph(None, Some(p), None);
-        let mut equal = snapshot.quads_for_pattern_in(ReadModel::Materialised, &pattern);
-        equal.any(|q| q.object != q.subject)
-    })
+        (self.classes.as_ref()).is_some_and(|classes| !classes.is_empty())
+            || self.stated(None).any(|q| q.object != q.subject)
+    }
+
+    /// Whether `term` equals another.
+    fn holds(&self, term: TermId) -> bool {
+        #[cfg(test)]
+        equality_names_tests::asked_of_a_term();
+        let beside = match &self.classes {
+            Some(classes) if classes.class_of(term).is_some() => return true,
+            Some(_) => *(self.beside).get_or_init(|| self.stated(None).next().is_some()),
+            None => true,
+        };
+        beside && self.stated(Some(term)).any(|q| q.object != term)
+    }
+
+    /// The terms that equal another, by their ids, and whether a blank node is among them;
+    /// `None` where the classes' terms and the statements read are `most` or more. A class's
+    /// size is known before its terms are read.
+    fn fewer_than(
+        &self,
+        most: usize,
+        poll: &mut Poll<'_>,
+    ) -> Result<Option<(Vec<u64>, bool)>, nrese_exec::Stop> {
+        #[cfg(test)]
+        if equality_names_tests::OF_EVERY_NAME.get() {
+            return Ok(None);
+        }
+        let (mut terms, mut blank, mut read) = (Vec::new(), false, 0);
+        let mut take = |term: TermId| {
+            blank |= term.kind() == TermKind::BlankNode;
+            terms.push(term.raw());
+        };
+        for (_, members) in self.classes.iter().flat_map(|classes| classes.iter()) {
+            read += members.len();
+            if read >= most {
+                return Ok(None);
+            }
+            for &member in members {
+                poll.tick(1)?;
+                #[cfg(test)]
+                equality_names_tests::walked_an_equality();
+                take(TermId::from_raw(member));
+            }
+        }
+        for quad in self.stated(None) {
+            poll.tick(1)?;
+            #[cfg(test)]
+            equality_names_tests::walked_an_equality();
+            read += 1;
+            if read >= most {
+                return Ok(None);
+            }
+            if quad.object != quad.subject {
+                take(quad.subject);
+            }
+        }
+        poll.canonical(&mut terms)?;
+        Ok(Some((terms, blank)))
+    }
 }
 
 /// The statements of any graph with these terms.
@@ -893,8 +983,7 @@ fn by_ontology_within(
     if let Some(&property) = ontology.annotation_schema.first() {
         return Some(Some(annotation_reason(snapshot, property)));
     }
-    let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into());
-    let Some(same_as) = same_as.filter(|_| equal) else {
+    let Some(equalities) = Equalities::of(snapshot).filter(|_| equal) else {
         return Some(None);
     };
     let mut poll = Poll::new(stop).ok()?;
@@ -908,22 +997,15 @@ fn by_ontology_within(
             .chain(["http://www.w3.org/2002/07/owl#versionIRI"])
     };
     let datas = &ontology.data.iris;
-    // Asked from the smaller side: of each term an equality has, where these statements are no
-    // more than the names, else of each name.
+    // Asked from the smaller side: of each term that equals another, where they are fewer than
+    // the names, else of each name.
     let most = names.names.len() + names.datatypes.len() + datas.len() + own().count();
-    let few = equated_terms(snapshot, same_as, most, &mut poll).ok()?;
-    let equated = |t: TermId| {
-        if let Some(terms) = &few {
-            return terms.binary_search(&t.raw()).is_ok();
-        }
-        #[cfg(test)]
-        equality_names_tests::asked_of_a_term();
-        let equal = any_graph(Some(t), Some(same_as), None);
-        let mut equal = snapshot.quads_for_pattern_in(ReadModel::Materialised, &equal);
-        equal.any(|q| q.object != t)
+    let few = equalities.fewer_than(most, &mut poll).ok()?;
+    let equated = |t: TermId| match &few {
+        Some((terms, _)) => terms.binary_search(&t.raw()).is_ok(),
+        None => equalities.holds(t),
     };
-    let blank = |t: &u64| TermId::from_raw(*t).kind() == TermKind::BlankNode;
-    let describes = few.as_ref().is_none_or(|terms| terms.iter().any(blank));
+    let describes = few.as_ref().is_none_or(|&(_, blank)| blank);
     for predicate in describes
         .then(|| describing(snapshot))
         .into_iter()
@@ -943,7 +1025,7 @@ fn by_ontology_within(
     }
     // The first by its id, so both sides tell the same name.
     let mut found = None;
-    if let Some(terms) = &few {
+    if let Some((terms, _)) = &few {
         let own_name = |t: u64| {
             matches!(snapshot.decode(TermId::from_raw(t)), Some(Term::NamedNode(n))
                 if nrese_owl::diagnostics::reserved_vocabulary(n.as_str())
@@ -986,37 +1068,6 @@ fn by_ontology_within(
         "{name} is a class, datatype or property name and an individual equal to another, which \
          OWL 2 DL equates as individuals only: {ONLY}, or give the individual its own IRI"
     )))
-}
-
-/// The terms `snapshot` equates with another, in the order of their ids, where the statements
-/// that do are at most `most`; `None` where they are more, `most` of them walked.
-fn equated_terms(
-    snapshot: &Snapshot,
-    same_as: TermId,
-    most: usize,
-    poll: &mut Poll<'_>,
-) -> Result<Option<Vec<u64>>, nrese_exec::Stop> {
-    #[cfg(test)]
-    if equality_names_tests::OF_EVERY_NAME.get() {
-        return Ok(None);
-    }
-    let all = any_graph(None, Some(same_as), None);
-    let mut terms = Vec::new();
-    for (walked, quad) in (snapshot.quads_for_pattern_in(ReadModel::Materialised, &all)).enumerate()
-    {
-        poll.tick(1)?;
-        if walked == most {
-            return Ok(None);
-        }
-        #[cfg(test)]
-        equality_names_tests::walked_an_equality();
-        if quad.subject != quad.object {
-            terms.push(quad.subject.raw());
-        }
-    }
-    poll.sort(&mut terms)?;
-    terms.dedup();
-    Ok(Some(terms))
 }
 
 /// The predicates `snapshot` has that make a blank node describe a class, a data range, an
