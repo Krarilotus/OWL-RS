@@ -593,7 +593,7 @@ class Report(unittest.TestCase):
             with self.subTest(why):
                 self.asked["other"]["after"] = {**self.asked["other"]["before"], **change}
                 row = self.report()["other"]
-                self.assertEqual((row["compared"], row["says"]), (False, says))
+                self.assertEqual((row["compared"], row["says"], row.get("failed", [])), (False, says, ["after"] if says == "no count" else []))
                 self.assertIn(why, row["why"][0])
         self.asked["other"]["after"] = {**self.asked["other"]["before"], "digest": "e"}
         self.rows["other"] = {**self.rows["other"], "compare": "rows"}
@@ -601,6 +601,13 @@ class Report(unittest.TestCase):
         for change, why in (({"rows": 8}, "not 8"), ({"cache": "all hits"}, "not all hits, 7")):
             self.rows["other"] = {**self.rows["star"], **change}
             self.assertIn(f"answered rows 7, {why}", self.report()["other"]["why"][0])
+
+    def test_a_counted_run_that_fails_names_the_side_it_failed_on(self):
+        for sides in (("before",), ("after",), night.SIDES):
+            with self.subTest(sides):
+                self.said_by = {(side, "other", 200): "" for side in sides}  # as a run that timed out leaves it
+                row = self.report()["other"]
+                self.assertEqual((row["says"], row["failed"], len(row["why"])), ("no count", list(sides), len(sides)))
 
     def test_an_answer_that_is_kept_no_longer_is_no_gain(self):
         for kept in (3, 0):
@@ -695,8 +702,10 @@ class Report(unittest.TestCase):
         self.asked["after"]["before"]["runs"] = 1
         rows = self.report()
         self.assertTrue(rows["other"]["compared"] and rows["after"]["compared"])
-        self.assertIn("after took another route: no index scan in merge join", rows["other"]["why"])
-        self.assertIn("before merged the commits into the load", rows["after"]["why"])
+        for name, note in (("other", "after took another route: no index scan in merge join"), ("after", "before merged the commits into the load")):
+            self.assertIn(note, rows[name]["why"])
+            self.assertIn(note, rows[name]["doubt"])
+        self.assertEqual(rows["star"]["doubt"], [])
 
     def test_a_read_that_no_longer_fits_its_limit_says_so(self):
         self.assertEqual(self.report()["fits"]["says"], "fits")

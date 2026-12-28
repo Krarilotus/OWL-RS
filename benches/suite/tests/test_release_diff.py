@@ -147,15 +147,15 @@ class Answers(unittest.TestCase):
         says = {"SERVICE": (200, {"boolean": True}), "DIRECT": (200, {"boolean": False}), "ALIKE": (200, {"boolean": True})}
         asks = {"query": "SERVICE", "direct": "ALIKE"}, {"query": "SERVICE", "direct": "DIRECT"}, {"query": "SERVICE", "planted": "DIRECT"}
         for arm, last in (("candidate again", []), ("last again", [["yes"]])):
-            self.assertEqual(self.told(says, *asks, arm=arm)[1], [("as asked directly", [["yes"]]), ("not as asked directly", [["yes"]]), ("sound-only", last)])
+            self.assertEqual(self.told(says, *asks, arm=arm)[1], [("sound-only", [["yes"]]), ("not as asked directly", [["yes"]]), ("sound-only", last)])
 
     def test_a_replayed_store_is_held_against_the_same_data_loaded_at_once(self):
         ask.ENDS.clear()
-        for beside, word in (({"boolean": True}, "sound-only"), ({"boolean": False}, "not as loaded at once")):
+        for beside, word in (((200, {"boolean": True}), "sound-only"), ((200, {"boolean": False}), "not as loaded at once"), ((408, {}), "no answer in time")):
             with self.subTest(word), mock.patch("builtins.print"):
-                server = Stand("candidate", {"/r1/query": (200, beside), "/r2/query": (200, {"boolean": True})})
+                server = Stand("candidate", {"/r1/query": beside, "/r2/query": (200, {"boolean": True})})
                 told = server.tell({"id": "a/b/c", "settings": {"reasoning": "owl2-dl"}, "data": [["default", "t", "part"], ["update", "u", "rest"]], "once": [["default", "t", "whole"]], "asks": [{"id": "q", "query": "ASK"}]})
-                self.assertEqual((told["q"]["word"], told["q"]["rows"]), (word, [["yes"]]))
+                self.assertEqual((told["q"]["word"], told["q"]["rows"]), (word, [] if beside[0] == 408 else [["yes"]]))
                 self.assertIn("/api/v1/repositories/r1/data?defaultwhole", server.asked)
                 self.assertIn("/api/v1/repositories/r2/updaterest", server.asked)
 
@@ -238,7 +238,7 @@ class Judge(unittest.TestCase):
     def test_the_direction_is_what_a_user_loses_or_gains(self):
         for direction, old, new in [
                 ("LESS", TWO, ONE), ("LESS", TWO, said("sound-only", "<a>", "<b>")), ("LESS", TWO, NO), ("LESS", TWO, END), ("LESS", NO, END), ("LESS", NO, said("no answer in time")),
-                ("LESS", said("sound-only"), said("unsound")), ("LESS", said("consistent"), said("unknown")), ("LESS", said("as asked directly"), said("not as asked directly")),
+                ("LESS", said("sound-only"), said("unsound")), ("LESS", said("consistent"), said("unknown")), ("LESS", TWO, said("not as asked directly", "<a>", "<b>")),
                 ("LESS", said("explained", size=4), said("explained", size=8)), ("LESS", said("unsound", "e", size=4), said("does not hold")),
                 ("LESS", said("does not hold"), said("refused 422 incomplete-answer")), ("LESS", NO, said("unreadable")),
                 ("LESS", TWO, said("sound-only", "<a>", "<b>", "<c>")), ("LESS", TWO, said("a word nobody knows", "<a>", "<b>")),
@@ -287,7 +287,7 @@ class Entries(unittest.TestCase):
                 (said("unsound", "<a>"), said("unsound", "<a>", "<b>"), True), (TWO, said("complete", "<a>", "<c>", "<d>"), False),
                 (TWO, said("sound-only", "<a>"), False), (TWO, NO, False), (TWO, END, False), (NO, TWO, False), (TWO, said("sound-only", "<a>", "<b>", "<c>"), False),
                 (said("consistent"), said("inconsistent"), False), (said("explained", size=4), said("does not hold"), False), (said("explained", size=4), said("explained", size=8), False),
-                (said("as asked directly"), said("not as asked directly"), False)]:
+                (said("complete"), said("not as asked directly"), False)]:
             found = judged(old, new)
             group = {"input": HERE, "word": found["what"], "number": 1, "checksum": verdict.checksum([found])}
             with self.subTest(old=old, new=new):
@@ -374,26 +374,34 @@ class Ends(unittest.TestCase):
 class Page(unittest.TestCase):
     """README.md, "One page": what a head loses against the release, apart from what the line has lost already."""
 
-    def page(self, answers=(), rows=(), line_answers=(), line_rows=(), report="", planted="found", without=(), cut=()):
+    def page(self, answers=(), rows=(), line_answers=(), line_rows=(), report="", planted="found", without=(), cut=(), last=None, of="a" * 40, none=()):
+        last = last if last is not None else "DIFFERENT\n" if any(d[0] != "MORE" and d[5] == "no entry" for d in answers) else "ALIKE, MORE OR LISTED\n"
         with tempfile.TemporaryDirectory() as tmp, mock.patch("builtins.print") as out:
-            for place, some, counted in (("mine", answers, rows), ("line", line_answers, line_rows)):
+            for place, some, counted, release, head in (("mine", answers, rows, "a" * 40, "b" * 40), ("line", line_answers, line_rows, of, "c" * 40)):
                 Path(tmp, place).mkdir()
-                Path(tmp, place, "differences.tsv").write_text("".join("\t".join(d) + "\n" for d in some), encoding="utf-8")
-                Path(tmp, place, "count.json").write_text(json.dumps({"pair": "a to b", "planted": planted, "without": list(without), "rows": [{"why": [], "bound": 0.005, **row} for row in counted]}), encoding="utf-8")
-            Path(tmp, "mine/report.txt").write_text(report, encoding="utf-8")
+                Path(tmp, place, "differences.tsv").write_text("".join("\t".join(d) + "\n" for d in [("of", release, head), *some]), encoding="utf-8")
+                Path(tmp, place, "count.json").write_text(json.dumps({"pair": f"{release[:9]} to {head[:9]}", "bound": 0.005, "planted": planted if place == "mine" else "found", "without": list(without), "rows": [
+                    {"why": [], "bound": 0.005, "spread": 0, "time": "", **row} for row in counted]}), encoding="utf-8")
+            Path(tmp, "mine/report.txt").write_text(report + last, encoding="utf-8")
+            for file in none:
+                Path(tmp, "mine", file).unlink()
             end = verdict.page(*(Path(tmp, name) for name in ("mine/report.txt", "mine/count.json", "line/differences.tsv", "line/count.json")), *cut)
         return end, "\n".join(str(c.args[0]) if c.args else "" for c in out.call_args_list)
 
     LOST = ("LESS", "plain/dump/d1#q1", "complete; 1 rows gone, 0 rows new", "complete, 2 rows aa", "complete, 1 rows bb", "no entry")
     DEARER = {"row": "star", "says": "more", "change": 0.02}
+    FAILED = {"row": "star", "says": "no count", "why": ["after, 200 calls, run 1: exit 124, 0 instructions"], "failed": ["after"]}
 
     def test_a_loss_is_the_heads_own_unless_the_line_has_the_same_one(self):
         other = (*self.LOST[:4], "complete, 0 rows cc", "no entry")
         for word, mine, line, end in (("LESS", {"answers": [self.LOST]}, {"line_answers": [self.LOST]}, 0), ("LESS", {"answers": [self.LOST]}, {"line_answers": [other]}, 1), ("LESS", {"answers": [self.LOST]}, {}, 1),
                                       ("REFUSED", {"answers": [(*self.LOST[:4], "refused 400 bad-request, 0 rows dd", "no entry")]}, {}, 1),
-                                      ("SLOWER", {"rows": [self.DEARER]}, {"line_rows": [self.DEARER]}, 0), ("SLOWER", {"rows": [self.DEARER | {"rose": True}]}, {"line_rows": [self.DEARER]}, 1),
+                                      ("SLOWER", {"rows": [self.DEARER]}, {"line_rows": [self.DEARER]}, 0), ("SLOWER", {"rows": [self.DEARER | {"change": 0.03}]}, {"line_rows": [self.DEARER]}, 1),
+                                      ("SLOWER", {"rows": [self.DEARER | {"change": 0.03, "spread": 0.004}]}, {"line_rows": [self.DEARER | {"spread": 0.003}]}, 0),
+                                      ("SLOWER", {"rows": [self.DEARER | {"says": "gain shrank", "bound": -0.95}]}, {}, 1), ("LESS", {"rows": [self.FAILED]}, {}, 1),
+                                      ("LESS", {"rows": [self.FAILED]}, {"line_rows": [self.FAILED]}, 0), ("LESS", {"rows": [self.FAILED]}, {"line_rows": [self.FAILED | {"why": ["after answered rows 5, not 7"]}]}, 1),
                                       ("SLOWER", {"rows": [self.DEARER]}, {}, 1), ("REFUSED", {"rows": [{"row": "fits", "says": "no longer fits"}]}, {}, 1),
-                                      ("LESS", {"rows": [{"row": "star", "says": "no count", "why": ["after answered rows 5, not 7"]}]}, {}, 1)):
+                                      ("LESS", {"rows": [self.FAILED | {"why": ["after answered rows 5, not 7"]}]}, {}, 1)):
             with self.subTest(word=word, line=line):
                 ended, text = self.page(**mine, **line)
                 self.assertEqual(ended, end, text)
@@ -404,17 +412,30 @@ class Page(unittest.TestCase):
     def test_what_fails_nobody_is_printed_all_the_same(self):
         more = ("MORE", *self.LOST[1:5], "no entry")
         for given, says in (({"answers": [more]}, "MORE"), ({"rows": [{"row": "rebuild", "says": "unsteady"}]}, "rebuild"), ({"answers": [(*self.LOST[:5], "listed")]}, "known.toml"),
-                            ({"without": ["nrese-shacl"]}, "nrese-shacl"), ({"rows": [{"row": "fits", "says": "no count", "why": ["after wasn't asked"]}]}, "after wasn't asked"), ({"report": "NOT ASKED: owl2-ql/grid\n"}, "owl2-ql/grid"), ({}, "SHACL")):
+                            ({"without": ["nrese-shacl"]}, "nrese-shacl"), ({"rows": [{"row": "fits", "says": "no count", "why": ["after wasn't asked"]}]}, "after wasn't asked"), ({"report": "NOT ASKED: owl2-ql/grid\n"}, "owl2-ql/grid"), ({}, "SHACL"),
+                            ({"report": "left out, the last release disagrees with itself: a/b/c#q\n"}, "a/b/c#q"), ({"rows": [{"row": "star", "says": "a word nobody knows"}]}, "a word nobody knows"),
+                            ({"rows": [{"row": "star", "says": "no more", "doubt": ["after took another route"]}]}, "after took another route"),
+                            ({"rows": [self.FAILED | {"failed": ["before", "after"]}]}, "exit 124")):
             with self.subTest(says):
                 ended, text = self.page(**given)
                 self.assertEqual(ended, 0, text)
                 self.assertIn(says, text)
 
     def test_a_part_without_a_verdict_leaves_the_page_without_one_but_hides_no_loss(self):
-        for broken in ({"report": "NO VERDICT: last doesn't build\n"}, {"planted": "not looked for", "rows": [{"row": "star", "says": "no count", "why": ["the job is failed"]}]}):
+        refused = {"planted": "", "rows": [{"row": "star", "says": "not comparable", "why": ["the sides' tools differ"]}]}
+        for broken in ({"report": "NO VERDICT: last doesn't build\n", "last": ""}, {"planted": "not looked for", "rows": [{"row": "star", "says": "no count", "why": ["the job is failed"]}]}, refused, {"last": ""}, {"last": "0 differen"}):
             with self.subTest(broken):
                 self.assertEqual(self.page(**broken)[0], 75)
                 self.assertEqual(self.page(**broken, answers=[self.LOST])[0], 1)
+        for broken in ({"last": "DIFFERENT\n"}, {"last": "DIFFERENT\n", "none": ["differences.tsv"]}, {"none": ["differences.tsv"]}, {"none": ["report.txt"]}):
+            with self.subTest(broken):
+                self.assertEqual(self.page(**broken)[0], 75)
+
+    def test_the_lines_results_are_of_the_same_release_or_excuse_nothing(self):
+        ended, text = self.page(answers=[self.LOST], line_answers=[self.LOST], of="d" * 40)
+        self.assertEqual(ended, 1, text)
+        self.assertIn("ddddddddd", text)
+        self.assertIn("ccccccccc", self.page()[1], "the page says what the line's results are of")
 
 
 # A fleet that takes every job, keeps what it was given, and says of every job what stands in ANSWER.
@@ -431,7 +452,7 @@ class Command(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
         self.repo, self.kept = Path(self.scratch.name, "repo"), Path(self.scratch.name, "kept")
-        for file in ("benches/release-diff/run.sh", "benches/count/night.sh", "benches/count/night.py", "benches/count/night.toml", "benches/count/report.py", "scripts/lib/fleet-job.sh"):
+        for file in ("benches/release-diff/run.sh", "benches/release-diff/known.toml", "benches/count/night.sh", "benches/count/night.py", "benches/count/night.toml", "benches/count/report.py", "scripts/lib/fleet-job.sh"):
             self.repo.joinpath(file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / file, self.repo / file)
         self.git("init", "-q")
@@ -475,6 +496,18 @@ class Command(unittest.TestCase):
         done = self.run_sh(self.commit("docs/a.md", "three"), self.release)
         self.assertEqual((done.returncode, done.stdout, self.kept.exists()), (0, "", False), done.stderr)
 
+    def test_an_input_that_nobody_knows_sends_nothing(self):
+        for named, sent in (("owl2-dl/gird", False), ("owl2-dl/grid,owl2-dl/w3c", True)):
+            done = self.run_sh(self.line, self.release, named)
+            self.assertEqual((done.returncode, self.kept.exists()), (0, True) if sent else (2, False), done.stderr)
+            self.assertIn("" if sent else "owl2-dl/gird", done.stderr)
+
+    def test_a_head_that_the_count_will_refuse_is_told_so(self):
+        for file, text, told in (("rust-toolchain.toml", "another", True), ("Cargo.toml", "[profile.release]\nlto = false\n", True), ("Cargo.toml", "[dependencies]\n", False)):
+            with self.subTest(file=file, text=text):
+                self.git("checkout", "-q", self.line)
+                self.assertEqual("no verdict" in self.run_sh(self.commit(file, text), self.release).stderr, told)
+
     def test_a_release_that_is_not_in_the_heads_history_is_brought_along(self):
         self.git("checkout", "-q", "--orphan", "apart")
         apart = self.commit("crates/nrese-store/src/lib.rs", "apart")
@@ -489,3 +522,5 @@ class Command(unittest.TestCase):
         done = self.run_sh("report", "set:x")
         self.assertEqual((done.returncode, done.stdout), (3, ""), done.stderr)
         self.assertIn("x-answers hasn't ended", done.stderr)
+        done = self.run_sh("report", "set:x", "no-such-file.tsv")
+        self.assertEqual((done.returncode, done.stdout), (2, ""), "a missing file isn't a loss")
