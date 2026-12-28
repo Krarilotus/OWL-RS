@@ -7,7 +7,8 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import org.semanticweb.owlapi.apibinding.OWLManager;
@@ -21,15 +22,30 @@ import org.semanticweb.owlapi.model.OWLOntology;
  * <p>A task has two limits, each on its own work ({@link Runner#ended}): the reasoner's, until its
  * answer is there, and this runner's, for what it does beside the reasoner. No answer within the
  * limit is a timeout, however the reasoner ends; an answer within it never is, however long our
- * reading of it takes. The tasks here take known times, seconds apart, side by side.
+ * work before or after it takes. The tasks here take known times, seconds apart, side by side.
  *
- * <p>And a process of its own is asked about the ontology OWL API read, or not at all.
+ * <p>Konclude's go the way of a real task, with a stand-in for its program: {@code KONCLUDE} names
+ * the file it is written to. It does what a class in the ontology says.
  */
 public final class LimitsTest {
     private static final long LIMIT = 4000;
-    private static final long OWN = 8000;
+    private static final long OWN = 60_000;
     private static final String[] ANSWER = {"classified", "hash"};
+    private static final String ENDLESS = "7321";
+    private static final String STAND_IN = """
+        #!/bin/sh
+        for a; do [ "$before" = -i ] && in=$a; [ "$before" = -o ] && out=$a; before=$a; done
+        says() { grep -q "e:$1>" "$in"; }
+        [ -z "$out" ] || echo "Ontology(<e:o>)" > "$out"
+        if says Endless; then exec sleep %s; fi
+        if says Slow; then sleep 2.5; fi
+        if says Contradiction; then echo "{error} >> a later step failed."; echo "{info} >> Ontology is inconsistent."; exit 0; fi
+        if says Unread; then echo "{error} >> File not found."; fi
+        echo "{info} >> Ontology is consistent."
+        if says Crash; then exit 139; fi
+        """.formatted(ENDLESS);
     private static final List<CompletableFuture<Boolean>> CHECKS = new ArrayList<>();
+    private static Path dir;
 
     private interface Task {
         String[] run(Runner.Clock clock) throws Exception;
@@ -44,8 +60,8 @@ public final class LimitsTest {
         CHECKS.add(CompletableFuture.supplyAsync(check, r -> new Thread(r).start()));
     }
 
-    /** The task's status, a part of its detail, and its time in milliseconds, from and to. */
-    private static void check(String what, Task task, String status, String detail, long from, long to) {
+    /** The task's status, a part of its detail or of what stands beside it, and its time in milliseconds, from and to. */
+    private static void check(String what, long limit, long own, Task task, String status, String detail, long from, long to) {
         later(() -> {
             ExecutorService pool = Executors.newCachedThreadPool(r -> {
                 Thread t = new Thread(r);
@@ -54,10 +70,11 @@ public final class LimitsTest {
             });
             Runner.Clock clock = new Runner.Clock();
             try {
-                String[] got = Runner.ended(pool.submit(() -> task.run(clock)), clock, LIMIT, OWN).result();
+                Future<String[]> future = pool.submit(() -> task.run(clock));
+                String[] got = Runner.ended(future, clock, limit, own).result();
                 long ms = clock.millis();
-                return said(what, got[0].equals(status) && got[1].contains(detail) && ms >= from && ms <= to,
-                    got[0] + ", " + ms + " ms, " + got[1]);
+                return said(what, got[0].equals(status) && (got[1] + clock.beside()).contains(detail) && ms >= from && ms <= to,
+                    got[0] + ", " + ms + " ms, " + got[1] + " | " + clock.beside());
             } catch (InterruptedException e) {
                 return said(what, false, e.toString());
             } finally {
@@ -66,13 +83,26 @@ public final class LimitsTest {
         });
     }
 
-    /** One process of a reasoner's, as Konclude and ELK 0.4.3 run theirs. */
-    private static Process process(Runner.Clock clock, String seconds) throws Exception {
-        clock.go();
-        Process p = new ProcessBuilder("sleep", seconds).start();
-        Runner.await(p);
-        clock.answer();
-        return p;
+    /** A reasoner in this JVM: its time begins with its reading of the file. */
+    private static void reasoner(String what, Task task, String status, String detail, long from, long to) {
+        check(what, LIMIT, 8000, clock -> {
+            clock.go();
+            return task.run(clock);
+        }, status, detail, from, to);
+    }
+
+    /** Konclude's task on an ontology of {@code classes} classes, one of them named {@code says}. */
+    private static Task konclude(String task, String says, int classes) throws Exception {
+        StringBuilder text = new StringBuilder("Ontology(<e:o> Declaration(Class(<e:" + says + ">))\n");
+        for (int i = 0; i < classes; i++) {
+            text.append("SubClassOf(<e:c" + i + "> <e:c" + (i + 1) + ">)\n");
+        }
+        Path file = Files.writeString(Files.createTempFile(dir, says, ".ofn"), text.append(")\n"));
+        return clock -> Runner.run(says, "konclude", task, file.toString(), null, dir, 60, new AtomicReference<>(), clock);
+    }
+
+    private static boolean endless() {
+        return ProcessHandle.allProcesses().anyMatch(p -> p.info().arguments().map(a -> a[a.length - 1].equals(ENDLESS)).orElse(false));
     }
 
     private static OWLOntology ontology(String above) throws Exception {
@@ -88,7 +118,7 @@ public final class LimitsTest {
     private static void conversion(String what, String again, boolean taken) {
         later(() -> {
             try {
-                Path file = Files.createTempFile("conversion", ".ofn");
+                Path file = Files.createTempFile(dir, "conversion", ".ofn");
                 Runner.convert(ontology("e:b"), file, new Runner.Clock(), read -> ontology(again));
                 return said(what, taken, "taken");
             } catch (Exception e) {
@@ -98,85 +128,98 @@ public final class LimitsTest {
     }
 
     public static void main(String[] args) throws Exception {
-        check("an answer inside the limit, a slow reading after it", clock -> {
+        if (System.getenv("KONCLUDE") == null) {
+            throw new IllegalStateException("KONCLUDE names the file for the stand-in, never the real program");
+        }
+        dir = Files.createTempDirectory("limits");
+        Path program = Files.writeString(Path.of(Konclude.BINARY), STAND_IN);
+        program.toFile().setExecutable(true);
+
+        reasoner("an answer inside the limit, a slow reading after it", clock -> {
             Thread.sleep(1000);
             clock.answer();
-            Thread.sleep(4000);
+            Thread.sleep(5000);
             return ANSWER;
         }, "classified", "hash", 1000, 3900);
-        check("no answer within the limit", clock -> {
+        reasoner("no answer within the limit", clock -> {
             Thread.sleep(60_000);
             return ANSWER;
         }, "timeout", "", LIMIT, 20_000);
-        check("an answer after the limit, before anybody looked", clock -> {
+        reasoner("an answer after the limit, before anybody looked", clock -> {
             Thread.sleep(LIMIT + 1);
             clock.answer();
             return ANSWER;
         }, "timeout", "", LIMIT, 20_000);
-        check("a reasoner that ends itself just after the limit", clock -> {
+        reasoner("a reasoner that ends itself just after the limit", clock -> {
             Thread.sleep(LIMIT + 1);
             throw new IllegalStateException("its own time is over");
         }, "timeout", "", LIMIT, 20_000);
-        check("a reasoner that fails inside the limit", clock -> {
+        reasoner("a reasoner that fails inside the limit", clock -> {
             throw new IllegalStateException("broken");
         }, "error", "java.lang.IllegalStateException: broken", 0, 3900);
-        check("an answer whose reading never ends", clock -> {
+        reasoner("an answer whose reading never ends", clock -> {
             clock.answer();
             Thread.sleep(60_000);
             return ANSWER;
         }, "error", "our reading of the answer ended at its limit", 0, 3900);
-        check("an answer whose reading fails", clock -> {
+        reasoner("an answer whose reading fails", clock -> {
             clock.answer();
             throw new IllegalStateException("broken");
         }, "error", "our reading of the answer failed: java.lang.IllegalStateException: broken", 0, 3900);
-        check("a process whose file takes us long to convert", clock -> {
-            clock.reset();
-            Thread.sleep(4000);
-            process(clock, "1");
+
+        check("our work before a reasoner takes longer than its limit", LIMIT, OWN, clock -> {
+            Thread.sleep(6000);
+            clock.go();
+            Thread.sleep(1000);
+            clock.answer();
             return ANSWER;
         }, "classified", "hash", 1000, 3900);
-        check("a process whose file we never finish", clock -> {
-            clock.reset();
+        check("our work before a reasoner never ends", LIMIT, 8000, clock -> {
             Thread.sleep(60_000);
             return ANSWER;
         }, "error", "our conversion of the file ended at its limit", 0, 0);
-        check("a process whose file we can't convert", clock -> {
-            clock.reset();
+        check("our work before a reasoner fails", LIMIT, OWN, clock -> {
             throw new IllegalStateException("broken");
         }, "error", "our conversion of the file failed: java.lang.IllegalStateException: broken", 0, 0);
-        check("two processes of one task, each inside the limit, together past it", clock -> {
-            clock.reset();
-            process(clock, "2.5");
-            process(clock, "2.5");
-            return ANSWER;
-        }, "timeout", "", LIMIT, 20_000);
-        later(() -> {
-            // Given up at the limit, a process doesn't run on beside the next task.
-            Process[] started = new Process[1];
-            Thread task = new Thread(() -> {
-                try {
-                    started[0] = new ProcessBuilder("sleep", "60").start();
-                    Runner.await(started[0]);
-                } catch (Exception e) {
-                    // Interrupted, as meant.
-                }
-            });
-            try {
-                task.start();
-                Thread.sleep(1000);
-                task.interrupt();
-                return said("a process whose task is given up", started[0].waitFor(20, TimeUnit.SECONDS), "it ended");
-            } catch (Exception e) {
-                return said("a process whose task is given up", false, e.toString());
-            }
-        });
+
+        // Reading and converting this file takes far longer than the limit, and yet Konclude is asked.
+        check("Konclude, a file we load for longer than its limit", 1, OWN, konclude("consistency", "Endless", 100_000), "timeout", "convert=", 1, 20_000);
+        check("Konclude answers", LIMIT, OWN, konclude("consistency", "Plain", 1), "consistent", "", 0, 3900);
+        check("Konclude crashes after its answer", LIMIT, OWN, konclude("consistency", "Crash", 1), "error", "exit 139", 0, 3900);
+        check("Konclude finds a contradiction, and says what it can't do then", LIMIT, OWN, konclude("classify", "Contradiction", 1), "inconsistent", "", 0, 3900);
+        check("Konclude calls a file it couldn't read consistent", LIMIT, OWN, konclude("consistency", "Unread", 1), "error", "File not found", 0, 3900);
+        check("Konclude's two processes for a realisation, each inside the limit", LIMIT, OWN, konclude("realise", "Slow", 1), "timeout", "", LIMIT, 20_000);
+
         conversion("a conversion with the same axioms", "e:b", true);
         conversion("a conversion with another axiom beside a blank individual, as many as before", "e:c", false);
         long wrong = 0;
         for (var check : CHECKS) {
             wrong += check.get() ? 0 : 1;
         }
-        System.out.println("TESTS RUN: " + CHECKS.size() + ", wrong: " + wrong);
+
+        // Given up at its limit, a process doesn't run on beside the next task.
+        Task endless = konclude("consistency", "Endless", 1);
+        Runner.Clock clock = new Runner.Clock();
+        Thread task = new Thread(() -> {
+            try {
+                endless.run(clock);
+            } catch (Exception e) {
+                // Interrupted, as meant.
+            }
+        });
+        task.start();
+        boolean ran = waited(true);
+        task.interrupt();
+        wrong += said("a process whose task is given up", ran && waited(false), ran ? "it ran" : "it never ran") ? 0 : 1;
+        System.out.println("TESTS RUN: " + (CHECKS.size() + 1) + ", wrong: " + wrong);
         System.exit(wrong == 0 ? 0 : 1);
+    }
+
+    /** Whether an endless process is there, or gone, within 20 s. */
+    private static boolean waited(boolean there) throws InterruptedException {
+        for (int i = 0; i < 200 && endless() != there; i++) {
+            Thread.sleep(100);
+        }
+        return endless() == there;
     }
 }

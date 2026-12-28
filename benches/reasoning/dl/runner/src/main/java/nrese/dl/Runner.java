@@ -321,7 +321,7 @@ public final class Runner {
         return m.loadOntologyFromOntologyDocument(new File(path));
     }
 
-    private static String[] run(String id, String name, String task, String premise,
+    static String[] run(String id, String name, String task, String premise,
             String conclusion, Path dir, long timeout, AtomicReference<OWLReasoner> running, Clock clock)
             throws Exception {
         OWLOntology o;
