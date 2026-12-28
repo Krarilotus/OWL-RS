@@ -62,9 +62,33 @@ fn sha256(path: &Path) -> StoreResult<(String, u64)> {
 }
 
 /// Writes an image of `store`'s latest snapshot and its manifest into `dir`, which must
-/// not hold a backup yet. `for_replica`: refused, the image removed, where the version
-/// written is stored over representatives ([`StoreError::CompactPrimary`]).
+/// not hold a backup yet, nor one being written: the folder is claimed first, by the
+/// manifest's temporary file made new, until the manifest is in place (removed on an
+/// error). `for_replica`: refused, the image removed, where the version written is stored
+/// over representatives ([`StoreError::CompactPrimary`]).
 pub(crate) fn backup_image(
+    store: &crate::StoreService,
+    dir: &Path,
+    for_replica: bool,
+) -> StoreResult<ImageManifest> {
+    store.make_dir(dir).map_err(|e| io(e, dir))?;
+    let claim = dir.join(MANIFEST).with_extension("tmp");
+    fs::File::create_new(&claim).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => StoreError::Configuration(format!(
+            "{}: another backup is being written into this folder, or one was cut off; once no backup into it runs, delete that file and back up again",
+            claim.display()
+        )),
+        _ => io(error, &claim),
+    })?;
+    let written = write_backup(store, dir, for_replica);
+    if written.is_err() {
+        let _ = fs::remove_file(&claim);
+    }
+    written
+}
+
+/// [`backup_image`] once the folder is claimed; the manifest is placed through the claim.
+fn write_backup(
     store: &crate::StoreService,
     dir: &Path,
     for_replica: bool,
@@ -75,7 +99,6 @@ pub(crate) fn backup_image(
             dir.display()
         )));
     }
-    store.make_dir(dir).map_err(|e| io(e, dir))?;
     let image = store.engine().write_image(dir)?;
     #[cfg(test)]
     tests::between_image_and_manifest();
