@@ -1750,8 +1750,9 @@ struct Context<'a> {
     first: Cell<bool>,
     /// The graph that triple patterns match in (`GRAPH`).
     graph: RefCell<GraphScope>,
-    /// How often an `EXISTS` tested its rows in two parts.
+    /// How many `EXISTS` around this one test their rows in two parts, and whether one was too deep for it.
     parted: Cell<usize>,
+    too_deep: Cell<bool>,
     /// [`QueryOptions::as_written`].
     as_written: bool,
     /// Whether the request asks for that itself, not the query by a search it may hold.
@@ -2041,6 +2042,7 @@ impl<'a> Context<'a> {
             first: Cell::default(),
             graph: RefCell::new(scope),
             parted: Cell::default(),
+            too_deep: Cell::default(),
             synthetic: Cell::new(0),
             services: options.services.clone(),
             service_denied: options

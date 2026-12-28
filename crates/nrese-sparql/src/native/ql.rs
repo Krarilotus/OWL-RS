@@ -1474,13 +1474,14 @@ fn own_names(patterns: &[TriplePattern], free: &[bool], terms: &[TermPattern]) -
     // list there: a slot that it may leave empty, and then another name fills.
     let blank = |term: &TermPattern| matches!(term, TermPattern::BlankNode(_));
     // A list's first cell may have both its predicates from outside: a node with two such, if none of them leads to it,
-    // as to a later cell, and no search finds it, which is a literal.
+    // as to a later cell, or from it to a literal, as a call does, and no search finds it, which is a literal.
     let mut outside: HashMap<&TermPattern, usize> = HashMap::new();
     theirs()
         .filter(|t| any(t))
         .for_each(|t| *outside.entry(&t.subject).or_default() += 1);
     for t in theirs().filter(|t| any(t) || named(t, &search::finds_literal)) {
-        outside.remove(if any(t) { &t.object } else { &t.subject });
+        let call = !any(t) || matches!(t.object, TermPattern::Literal(_));
+        outside.remove(if call { &t.subject } else { &t.object });
     }
     let first = |t: &TriplePattern| outside.get(&t.subject).is_some_and(|n| *n > 1);
     let cells = theirs()

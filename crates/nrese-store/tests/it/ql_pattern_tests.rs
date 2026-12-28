@@ -1778,6 +1778,19 @@ fn a_search_further_in_has_the_node_of_the_solution_further_out() {
     let inner = "?z :p _:m ; luc:idx \"alpha\" . :a :p _:m ; luc:score ?r";
     cases.push((format!("SELECT ?z {{ VALUES ?z {{ :b UNDEF }} FILTER EXISTS {{ BIND(1 AS ?k) FILTER EXISTS {{ {inner} }} }} }}"), 0));
     cases.push((format!("SELECT ?z {{ VALUES ?z {{ :a :b }} FILTER EXISTS {{ BIND(1 AS ?k) FILTER EXISTS {{ {inner} }} }} }}"), 1));
+    // Two names from outside that only a third, without a value, holds together; one level in it takes a fourth.
+    let third =
+        "?w :p _:m ; luc:idx \"alpha\" . ?z :p _:m ; luc:idx \"alpha\" . ?y :p _:m ; luc:score ?r";
+    let fourth = "?w :p _:m ; luc:idx \"alpha\" . ?v :p _:m . ?z :p _:m ; luc:idx \"alpha\" . ?y :p _:m ; luc:score ?r";
+    for (y, right) in [(":a", 1), (":b", 0)] {
+        cases.push((format!("SELECT ?z {{ VALUES (?z ?y) {{ (:a {y}) }} FILTER EXISTS {{ VALUES ?i {{ 1 }} FILTER EXISTS {{ {third} }} }} }}"), right));
+        cases.push((
+            format!(
+                "SELECT ?z {{ VALUES (?v ?z ?y) {{ (:a :a {y}) }} FILTER EXISTS {{ {fourth} }} }}"
+            ),
+            right,
+        ));
+    }
     for depth in [2, 5, 9] {
         for (values, right) in [
             ("UNDEF", 0),
@@ -1803,8 +1816,20 @@ fn a_search_further_in_has_the_node_of_the_solution_further_out() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec (SPARQL 1.1 §18.6): so it does for each solution of a `LATERAL`'s left side, however many there are.
+#[test]
+fn a_search_in_an_exists_has_its_node_for_each_of_many_solutions() {
+    let numbers: String = (0..35).map(|i| format!("{i} ")).collect();
+    let text = format!(
+        "SELECT ?i ?j ?k {{ VALUES ?i {{ {numbers} }} VALUES ?j {{ {numbers} }} LATERAL {{
+        VALUES (?k ?z) {{ (1 :a) (2 UNDEF) }} BIND(?i * 100 + ?j AS ?n)
+        FILTER EXISTS {{ ?z :p _:m ; luc:idx \"alpha\" . :a :p _:m ; luc:score ?r }} }} }}"
+    );
+    assert_eq!(told(":a :label \"alpha\" .", &text).0, 35 * 35, "{text}");
+}
+
 /// Spec (docs/design/ql-rewriting.md §7: every path ends in a status): an `EXISTS` tests solutions with a value and without
-/// one apart, up to a bound for the query. Twelve in one another go past it, and a row may be missing, or under `NOT` one
+/// one apart, down to a bound in one another. Twelve go past it, and a row may be missing, or under `NOT` one
 /// too many: the answer is never told complete.
 #[test]
 fn an_answer_past_the_bound_on_solutions_tested_apart_is_not_told_complete() {
@@ -1823,6 +1848,30 @@ fn an_answer_past_the_bound_on_solutions_tested_apart_is_not_told_complete() {
             rows == all || told.starts_with("unsound"),
             "{rows} rows, {told}: {text}"
         );
+    }
+}
+
+/// Spec (docs/ops/config-reference.md, the query cache: it changes no answer): what such an answer may lack is not missing
+/// from the answers after it, whose patterns stand in it.
+#[test]
+fn an_answer_past_that_bound_leaves_the_ones_after_it_whole() {
+    let data = format!("{}:a a :C ; :label \"alpha\" .", restrictions(AXIOMS));
+    let inner = "?z :p _:m ; luc:idx \"alpha\" . :a :p _:m ; luc:score ?r";
+    // With `:a` put in, the score is the search's; without a value it is written for another node, so there is none.
+    for (not, only, right) in [("", "FILTER(?u = 1)", [1, 2, 2, 2]), ("NOT ", "", [1; 4])] {
+        let world = World::new(&data, AXIOMS);
+        let rows = |around: usize| {
+            let text = format!(
+                "{PREFIXES}SELECT ?z {{ {} {{ SELECT ?z ?u {{ VALUES (?z ?u) {{ (:a 1) (UNDEF 2) }}
+                FILTER {not}EXISTS {{ {inner} }} }} }} {only} {} }}",
+                "VALUES ?z { :a UNDEF } FILTER EXISTS { ".repeat(around),
+                " }".repeat(around)
+            );
+            let result = world.on.execute_query(&SparqlQueryRequest::all(text));
+            solutions(&result.unwrap().payload).1.len()
+        };
+        rows(12);
+        assert_eq!([0, 1, 2, 3].map(rows), right, "{not}EXISTS");
     }
 }
 
@@ -1852,13 +1901,24 @@ fn a_searchs_list_may_have_its_predicates_from_outside() {
             0,
         ),
         (
+            "VALUES (?call ?op) { (bds:search bds:maxRank) }",
+            "_:l ?call \"alpha\" ; ?op ?y . ?y :p _:m . :a :p _:m".to_owned(),
+            1,
+        ),
+        (
             options,
             "_:l bds:search \"alpha\" ; ?op ?y ; ?o2 _:b . ?y :p _:m . :a :p _:m".to_owned(),
             1,
         ),
     ] {
         let text = format!("SELECT * {{ {outside} LATERAL {{ {pattern} }} }}");
-        let rows = told(":s a :C .", &text).0;
+        // There the old rewriting would write `:a` for the item, so it has to be found.
+        let label = if outside == end {
+            ":a :label \"alpha\" ."
+        } else {
+            ""
+        };
+        let rows = told(&format!(":s a :C . {label}"), &text).0;
         if rows != right {
             wrong.push(format!("{rows} rows, right {right}: {text}"));
         }
@@ -1889,7 +1949,7 @@ fn a_node_given_two_levels_out_has_what_every_individual_has() {
 fn a_node_given_two_levels_out_is_the_same_under_its_other_name() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("data.trig");
-    let data = ":a a :C ; owl:sameAs :b ; :label \"alpha\" .";
+    let data = ":a a :C ; owl:sameAs :a, :b ; :label \"alpha\", \"beta\" .";
     let trig = format!("{TRIG_PREFIXES}{}{data}", restrictions(AXIOMS));
     std::fs::write(&file, trig).unwrap();
     let config = StoreConfig {
@@ -1927,6 +1987,51 @@ fn a_node_given_two_levels_out_is_the_same_under_its_other_name() {
             }
         }
     }
+    let two = "?z :p _:m ; luc:idx \"alpha\" . ?w :p _:m ; luc:score ?r";
+    let calls = "?z :p _:m ; luc:idx \"alpha\" . ?w :p _:m ; luc:idx \"beta\"";
+    let mut wrong = Vec::new();
+    for (values, right) in [
+        ("(:a :b)", 1),
+        ("(:b :a)", 1),
+        ("(:b :b)", 1),
+        ("(:a :c)", 0),
+    ] {
+        for inner in [two, calls] {
+            for test in [
+                format!("{{ {inner} }}"),
+                format!("{{ {between} EXISTS {{ {inner} }} }}"),
+            ] {
+                wrong.push((
+                    format!(
+                        "SELECT ?z ?w {{ VALUES (?z ?w) {{ {values} }} FILTER EXISTS {test} }}"
+                    ),
+                    right,
+                ));
+            }
+        }
+    }
+    // The value stays the solution's own, by its name, for whatever else reads it.
+    for (value, name, right) in [
+        (":b", ":b", 1),
+        (":b", ":a", 0),
+        (":a", ":a", 1),
+        (":a", ":b", 0),
+    ] {
+        for read in [format!("?z = {name}"), format!("STR(?z) = STR({name})")] {
+            wrong.push((format!("SELECT ?z {{ VALUES ?z {{ {value} }} FILTER EXISTS {{ {scored} FILTER({read}) }} }}"), right));
+        }
+    }
+    for value in [":a", ":b"] {
+        wrong.push((format!("SELECT ?z {{ VALUES ?z {{ {value} }} FILTER EXISTS {{ SELECT ?z {{ {scored} }} OFFSET 1 }} }}"), 0));
+    }
+    wrong.retain(|(text, right)| {
+        let request = SparqlQueryRequest::all(format!("{PREFIXES}{text}"));
+        solutions(&store.execute_query(&request).unwrap().payload)
+            .1
+            .len()
+            != *right
+    });
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Spec (docs/design/ql-rewriting.md §3): two searches whose nodes the rewriting makes one are joined on it, not hit

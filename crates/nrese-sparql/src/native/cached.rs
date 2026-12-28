@@ -295,7 +295,9 @@ impl Context<'_> {
                 // part; a pin the cache can't hold is refused by `finish`.
                 #[cfg(test)]
                 around_weighing(&scope.cache, token, &key, true);
-                let wants = |bytes| pin.is_some() || computing.wants(bytes, cost);
+                // One that may lack a row isn't kept: the part alone would have it.
+                let whole = !self.too_deep.get();
+                let wants = |bytes| pin.is_some() || whole && computing.wants(bytes, cost);
                 let held = wants(solutions.table.memory_bytes()).then(|| self.held(&solutions));
                 let held = held.filter(|held| wants(self.part_bytes(&solutions, held)));
                 #[cfg(test)]

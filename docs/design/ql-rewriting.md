@@ -178,9 +178,9 @@ constant, or to another such variable, the text has one node there with the valu
 and joined, so that text is never seen, and the query's text doesn't always show which solutions have a value. The
 solutions do, so evaluation decides (`Context::by_names`, `native/exists.rs`): where all of them have one, it writes the
 one name into the pattern, in a further `EXISTS` too, and joins the value, under each name that `owl:sameAs` gives the
-node. Where only some have one, those are tested apart. Testing apart evaluates what is inside twice, so it is done up to
-a bound for the query; past it a row may be missing, which the status says already (§7), since such a variable may be
-unbound.
+node. Where only some have one, those are tested apart. Testing apart evaluates what is inside twice, so it is done for ten
+`EXISTS` in one another; further in a row may be missing, which the status says already (§7), since such a variable may
+be unbound.
 
 A score with a blank node is no search's anywhere, but a stored statement.
 

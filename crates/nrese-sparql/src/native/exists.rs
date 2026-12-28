@@ -443,9 +443,9 @@ fn keep_compatible(
     Ok(())
 }
 
-/// How often a query's `EXISTS` test their rows in two parts ([`Context::by_names`]): what is inside is evaluated twice
-/// then, so each `EXISTS` in another would double it. Past that the rows are tested together, and one may be missing.
-const PARTED: usize = 1_000;
+/// How deep in one another `EXISTS` test their rows in two parts ([`Context::by_names`]): what is inside is evaluated twice
+/// then, so each level doubles it. Further in the rows are tested together, and one may be missing.
+const PARTED: usize = 10;
 
 impl Context<'_> {
     /// The rows of `solutions` that none of `found` is compatible with.
@@ -857,7 +857,7 @@ impl Context<'_> {
         let (mut every, mut some) = (HashSet::new(), None);
         let held = match self.as_written {
             true => super::search::held_names(pattern),
-            false => Vec::new(),
+            false => Default::default(),
         };
         for name in held {
             let Some(column) = solutions.column(&name) else {
@@ -893,9 +893,11 @@ impl Context<'_> {
         }
         let (settled, parted) = self.by_names(solutions, pattern);
         let pattern = settled.as_ref().unwrap_or(pattern);
-        if let Some(column) = parted
-            && self.parted.replace(self.parted.get() + 1) < PARTED
-        {
+        let deep = self.parted.get();
+        if parted.is_some() && deep >= PARTED {
+            self.too_deep.set(true);
+        } else if let Some(column) = parted {
+            self.parted.set(deep + 1);
             let ids = solutions.table.column(column);
             let bound: Vec<bool> = ids.iter().map(|&id| id != UNDEF).collect();
             let mut mask = vec![false; bound.len()];
@@ -915,6 +917,7 @@ impl Context<'_> {
                     mask[row] = holds.next().expect("one for each row");
                 }
             }
+            self.parted.set(deep);
             return Ok(mask);
         }
         let (conjuncts, inner) = top_filters(pattern);

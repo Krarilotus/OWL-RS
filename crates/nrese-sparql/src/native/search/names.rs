@@ -2,10 +2,10 @@
 //! rewriting leaves both in them, held together beside the pattern ([`hold`]) until the searches are read
 //! ([`one_name`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use nrese_rdf::{Datatype, Literal, NamedNode, Variable};
-use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
+use nrese_sparql_syntax::algebra::{Expression, GraphPattern, PropertyPathExpression as Path};
 use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::{Node, NodeMut};
@@ -69,15 +69,15 @@ pub(in crate::native) fn holds(expression: &Expression) -> bool {
 }
 
 /// The names that a condition of [`hold`]'s in `pattern` holds together, those in an `EXISTS` inside it too.
-pub(in crate::native) fn held_names(pattern: &GraphPattern) -> Vec<Variable> {
-    let mut names = Vec::new();
+pub(in crate::native) fn held_names(pattern: &GraphPattern) -> BTreeSet<Variable> {
+    let mut names = BTreeSet::new();
     pattern.find(&mut |node| {
         if let Node::Expression(expression) = node
             && let Some((x, term)) = held(expression)
         {
-            names.push(x.clone());
+            names.insert(x.clone());
             if let TermPattern::Variable(v) = term {
-                names.push(v);
+                names.insert(v);
             }
         }
         false
@@ -85,9 +85,8 @@ pub(in crate::native) fn held_names(pattern: &GraphPattern) -> Vec<Variable> {
     names
 }
 
-/// Writes below `node` the term for each name of `bound` that a condition of [`hold`]'s holds to one, and the name's
-/// value beside it: with values put in for all of `bound`, the text has one node there.
-/// `equal`: whether the data may have two names of a node.
+/// Writes below `node` one name for those of `bound` that conditions of [`hold`]'s hold together, and their values beside
+/// it: with values put in for all of `bound`, the text has one node there. `equal`: whether a node may have two names.
 pub(in crate::native) fn settle(node: NodeMut<'_>, bound: &HashSet<Variable>, equal: bool) {
     let pattern = match node {
         NodeMut::Pattern(pattern) => pattern,
@@ -99,41 +98,45 @@ pub(in crate::native) fn settle(node: NodeMut<'_>, bound: &HashSet<Variable>, eq
     if let GraphPattern::Filter { expr, inner } = pattern
         && holds(expr)
     {
-        let (names, mut others) = held_apart(expr);
-        let (names, open): (Vec<_>, Vec<_>) =
-            (names.into_iter()).partition(|(_, read)| read.iter().all(|name| bound.contains(name)));
-        others.extend(open.into_iter().map(|(conjunct, _)| conjunct));
-        let names: BTreeMap<_, _> = names
-            .iter()
-            .filter_map(|(conjunct, _)| held(conjunct))
-            .collect();
+        let (conditions, others) = held_apart(expr);
+        let mut others: Vec<Expression> = others.into_iter().cloned().collect();
+        // Where the term they are held to has no value, the first of them stands for the others.
+        let (mut names, mut first) = (BTreeMap::new(), HashMap::new());
+        for (conjunct, _) in conditions {
+            let (x, term) = held(conjunct).expect("one of them");
+            let stands = match &term {
+                TermPattern::Variable(v) if !bound.contains(v) => first.get(&term).cloned(),
+                _ => Some(term.clone()),
+            };
+            match stands.filter(|_| bound.contains(x)) {
+                Some(stands) => drop(names.insert(x.clone(), stands)),
+                None => {
+                    others.push(conjunct.clone());
+                    if bound.contains(x) {
+                        first.insert(term, TermPattern::from(x.clone()));
+                    }
+                }
+            }
+        }
         write(inner, &names);
-        let others = others.into_iter().cloned().collect();
         let mut settled = crate::native::one_filter(std::mem::take(&mut **inner), others);
         for (x, term) in names {
-            let value = match &term {
-                TermPattern::NamedNode(n) => Expression::NamedNode(n.clone()),
-                TermPattern::Variable(v) => Expression::Variable(v.clone()),
-                _ => unreachable!("a name is held to a variable or an IRI"),
+            settled = match (equal, term) {
+                (false, TermPattern::NamedNode(n)) => settled.extend(x, Expression::NamedNode(n)),
+                (false, TermPattern::Variable(v)) => settled.extend(x, Expression::Variable(v)),
+                // The solution may have the node under another of its names.
+                (_, object) => {
+                    let same = || Path::NamedNode(NamedNode::new_unchecked(SAME_AS));
+                    let either = Path::Alternative(vec![same(), Path::Reverse(Box::new(same()))]);
+                    let (subject, path) = (x.into(), Path::ZeroOrOne(Box::new(either)));
+                    let names = GraphPattern::Path {
+                        subject,
+                        path,
+                        object,
+                    };
+                    GraphPattern::join_all(vec![settled, names])
+                }
             };
-            if !equal || matches!(term, TermPattern::Variable(_)) {
-                settled = settled.extend(x.clone(), value);
-                continue;
-            }
-            // The solution may have the node under another of its names.
-            let same = |subject: TermPattern, object| {
-                let predicate = NamedNode::new_unchecked(SAME_AS).into();
-                let patterns = vec![TriplePattern {
-                    subject,
-                    predicate,
-                    object,
-                }];
-                GraphPattern::Bgp { patterns }
-            };
-            let other = TermPattern::from(x.clone());
-            let own = GraphPattern::default().extend(x.clone(), value);
-            let names = vec![own, same(other.clone(), term.clone()), same(term, other)];
-            settled = GraphPattern::join_all(vec![settled, GraphPattern::union_all(names)]);
         }
         *pattern = settled;
     }
@@ -146,7 +149,7 @@ pub(in crate::native) fn settle(node: NodeMut<'_>, bound: &HashSet<Variable>, eq
 }
 
 /// Writes the term for each of `names` in the triples of `pattern`.
-fn write(pattern: &mut GraphPattern, names: &BTreeMap<&Variable, TermPattern>) {
+fn write(pattern: &mut GraphPattern, names: &BTreeMap<Variable, TermPattern>) {
     if let GraphPattern::Bgp { patterns } = pattern {
         for end in (patterns.iter_mut()).flat_map(|t| [&mut t.subject, &mut t.object]) {
             if let TermPattern::Variable(v) = &*end
