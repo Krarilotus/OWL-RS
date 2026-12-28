@@ -29,7 +29,7 @@ env -u NRESE_DL_STEPS "$BIN" --include-ignored dl::outside::planted_ > "$OUT/pla
 # alone); the rows set aside, where the two references differ, to be read by hand; the writes
 # the store declined as undecided (class: HermiT's word on the data; outcome: Openllet's).
 S=$OUT/summary.tsv
-[ ! -f "$S" ] || { echo "clean: exit 0 (no FAIL, FAIL-one or control-split row, a query judged, every seed run, every key control established);"
+[ ! -f "$S" ] || { echo "clean: exit 0 (no FAIL, FAIL-one or control-split row, a reference's answer, every seed run, every key control established);"
   echo "rows set aside, reference-gap, reference-undecided, not-judged, control-undecided or unchecked are no evidence of agreement"
   awk -F'\t' '{n[$6]++} $5 ~ /^(declined|undecided)-/ {n[$5]++} END {for (k in n) print k, n[k]}' "$S" | sort
   awk -F'\t' -v want="${NRESE_FUZZ_CASES:-50}" '!c[$1]++ {all++; d += $3 ~ /,deletion$/}
@@ -55,5 +55,6 @@ S=$OUT/summary.tsv
   awk -F'\t' '$6 == "set-aside"' "$S" > "$OUT/set-aside.tsv"
   awk -F'\t' '$5 ~ /^declined/' "$S" > "$OUT/declined.tsv"; } > "$OUT/counts.txt"
 ! grep -q '^\(control not established\|seeds missing\)' "$OUT/counts.txt" || { echo "not clean: see counts.txt" >&2; exit 7; }
-[ "${rc:-0}" != 0 ] || grep -q '^cases with a query judged [1-9]' "$OUT/counts.txt" || { echo "nothing compared: no case had a query judged" >&2; exit 7; }
+[ "${rc:-0}" != 0 ] || awk -F'\t' '$5 !~ /^(reference-(undecided|gap)|not-judged|declined-no-answer)$/ {n = 1} END {exit !n}' "$S" \
+  || { echo "nothing compared: no reference answered" >&2; exit 7; }
 exit "${rc:-0}"
