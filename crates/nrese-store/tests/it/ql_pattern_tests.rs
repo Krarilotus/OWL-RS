@@ -2886,14 +2886,15 @@ fn names_of_one_node_join_where_a_predicate_from_outside_makes_no_search() {
 
 /// Spec (docs/ops/http-api.md, Full-text search: what a search binds; a limited reader's answers come from the graphs they
 /// may read): a value from outside is the node under its own name, also a property's that no statement has as subject or
-/// object. A `sameAs` statement elsewhere changes no row, one in a graph the reader may not read included.
+/// object. A `sameAs` statement elsewhere changes no row, one in a graph the reader may not read included: nor where one
+/// `EXISTS` stands in another, or two sides of a `MINUS` ask for the same node.
 #[test]
 fn a_same_as_statement_elsewhere_leaves_a_node_its_own_name() {
     let owl = "http://www.w3.org/2002/07/owl#";
     let data = format!(
         "<{owl}Thing> <http://www.w3.org/2000/01/rdf-schema#subClassOf> _:r .\n_:r {TYPE} <{owl}Restriction> .\n\
          _:r <{owl}onProperty> <http://e/p> .\n_:r <{owl}someValuesFrom> <{owl}Thing> .\n\
-         <http://e/s> <http://e/label> \"alpha\" .\n"
+         <http://e/a> <http://e/label> \"alpha\" .\n<http://e/c> <http://e/label> \"beta\" .\n"
     );
     let same = format!("<http://e/k> <{owl}sameAs> <http://e/l>");
     let limited = nrese_sparql::GraphAccess {
@@ -2905,8 +2906,24 @@ fn a_same_as_statement_elsewhere_leaves_a_node_its_own_name() {
         ..Default::default()
     };
     let limited = Some(Arc::new(limited));
-    let query = "SELECT ?x { VALUES (?x ?y) { (:label :label) } FILTER EXISTS {
-        (?s ?score ?lit ?x ?y) text:query \"alpha\" . ?x :p _:m . ?y :p _:m } }";
+    let both = |b: &str| format!("?x text:query \"alpha\" ; :p {b} . :a :p {b} .");
+    let (first, minus) = (both("_:m"), format!("MINUS {{ {} }}", both("_:n")));
+    let inner = "EXISTS { ?x text:query \"beta\" ; :p _:n . :c :p _:n }";
+    let deeper = |not: &str| format!("FILTER EXISTS {{ VALUES ?k {{ 1 }} FILTER {not} {inner} }}");
+    let queries = [
+        (
+            ":label",
+            "EXISTS",
+            "(?s ?score ?lit ?x ?x2) text:query \"alpha\" . ?x :p _:m . ?x2 :p _:m".to_owned(),
+            1,
+        ),
+        (":a", "EXISTS", format!("{first} FILTER {inner}"), 0),
+        (":a", "EXISTS", format!("{first} FILTER NOT {inner}"), 1),
+        (":a", "EXISTS", format!("{first} {}", deeper("")), 0),
+        (":a", "EXISTS", format!("{first} {}", deeper("NOT")), 1),
+        (":a", "EXISTS", format!("{first} {minus}"), 1),
+        (":a", "NOT EXISTS", format!("{first} {minus}"), 0),
+    ];
     let mut wrong = Vec::new();
     for (more, access) in [
         (String::new(), None),
@@ -2921,9 +2938,15 @@ fn a_same_as_statement_elsewhere_leaves_a_node_its_own_name() {
             ..QueryOptions::default()
         };
         let snapshot = engine(&format!("{data}{more}")).snapshot();
-        let rows = evaluate(&snapshot, &parse(query).unwrap(), &options).map(|a| a.rows.len());
-        if rows != Ok(1) {
-            wrong.push(format!("{rows:?}, limited {}: {more}", access.is_some()));
+        for (x, exists, pattern, expected) in &queries {
+            let query = format!(
+                "SELECT ?x {{ VALUES (?x ?x2) {{ ({x} {x}) }} FILTER {exists} {{ {pattern} }} }}"
+            );
+            let rows = evaluate(&snapshot, &parse(&query).unwrap(), &options).map(|a| a.rows.len());
+            if rows != Ok(*expected) {
+                let limited = access.is_some();
+                wrong.push(format!("{rows:?}, limited {limited}: {more}{query}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

@@ -131,14 +131,17 @@ pub(in crate::native) fn held_names(pattern: &GraphPattern) -> BTreeSet<Variable
     names
 }
 
+/// Where a node may have two names: makes a variable for them that no other pattern has, or a `MINUS` compares by it.
+type Made<'a> = Option<&'a dyn Fn() -> Variable>;
+
 /// Writes below `node` one name for those of `bound` that conditions of [`hold`]'s hold together, and their values beside
-/// it: with values put in for all of `bound`, the text has one node there. `equal`: whether a node may have two names.
-pub(in crate::native) fn settle(node: NodeMut<'_>, bound: &HashSet<Variable>, equal: bool) {
+/// it: with values put in for all of `bound`, the text has one node there.
+pub(in crate::native) fn settle(node: NodeMut<'_>, bound: &HashSet<Variable>, made: Made<'_>) {
     let pattern = match node {
         NodeMut::Pattern(pattern) => pattern,
         NodeMut::Expression(expression) => {
             return (expression.children_mut().into_iter())
-                .for_each(|child| settle(child, bound, equal));
+                .for_each(|child| settle(child, bound, made));
         }
     };
     if let GraphPattern::Filter { expr, inner } = pattern
@@ -172,12 +175,12 @@ pub(in crate::native) fn settle(node: NodeMut<'_>, bound: &HashSet<Variable>, eq
                 TermPattern::Variable(v) => v.clone().into(),
                 _ => unreachable!("held to a name or an IRI"),
             };
-            if equal {
+            if let Some(made) = made {
                 // The solution may have the node under another of its names in the graphs read. Under its
                 // own it always is one, also where no statement there has it as subject or object.
                 let same = || Path::NamedNode(NamedNode::new_unchecked(SAME_AS));
                 let either = Path::Alternative(vec![same(), Path::Reverse(Box::new(same()))]);
-                let name = internal::variable("name", x.as_str());
+                let name = made();
                 let names = GraphPattern::Path {
                     subject: name.clone().into(),
                     path: Path::ZeroOrOne(Box::new(either)),
@@ -199,7 +202,7 @@ pub(in crate::native) fn settle(node: NodeMut<'_>, bound: &HashSet<Variable>, eq
     if let GraphPattern::Project { variables, .. } = pattern {
         bound.retain(|v| variables.contains(v));
     }
-    (pattern.children_mut().into_iter()).for_each(|child| settle(child, &bound, equal));
+    (pattern.children_mut().into_iter()).for_each(|child| settle(child, &bound, made));
 }
 
 /// Writes the term for each of `names` in the triples of `pattern`.

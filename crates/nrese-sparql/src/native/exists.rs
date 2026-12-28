@@ -880,7 +880,9 @@ impl Context<'_> {
             // One look into the index: without a `sameAs` statement a node has one name.
             let stated = |same| self.snapshot.estimate_in(self.model, &same) > 0;
             let equal = super::equality::same_as(&self.snapshot).is_some_and(stated);
-            super::search::settle(NodeMut::Pattern(&mut settled), &every, equal);
+            let made: &dyn Fn() -> Variable = &|| self.synthetic("name");
+            let made = equal.then_some(made);
+            super::search::settle(NodeMut::Pattern(&mut settled), &every, made);
             settled
         });
         (settled, some)
