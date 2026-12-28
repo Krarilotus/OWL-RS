@@ -938,7 +938,7 @@ impl StoreService {
             let resources = Resources {
                 cancellation: cancel,
                 memory: self.envelope(None),
-                pattern_text: Some(self.config().pattern_text_bytes),
+                pattern_limits: self.config().pattern_limits,
                 ..Resources::default()
             };
             let result = compile_within(
@@ -1074,7 +1074,7 @@ impl StoreService {
         let resources = Resources {
             cancellation: Some(cancellation.clone()),
             memory: self.envelope(None),
-            pattern_text: Some(self.config().pattern_text_bytes),
+            pattern_limits: self.config().pattern_limits,
             ..Resources::default()
         };
         let stored = graph_iri(&self.config().shapes_graph)?;

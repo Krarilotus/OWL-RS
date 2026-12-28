@@ -1987,7 +1987,7 @@ impl<'a> Context<'a> {
             evaluator: Evaluator::with_base(base.cloned()).within(
                 Arc::clone(&budget),
                 options.resources.cancellation.clone(),
-                options.resources.pattern_text,
+                options.resources.pattern_limits,
             ),
             aliases: RefCell::default(),
             alias_mark: Cell::default(),

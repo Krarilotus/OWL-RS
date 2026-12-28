@@ -1709,7 +1709,7 @@
       },
       "choices": null,
       "delimiter": null,
-      "doc": "The text of a regular expression in a query, an update or a shape (0 or unlimited: none).",
+      "doc": "The text of a regular expression in a query, an update or a shape (0 or unlimited: any length).",
       "env": "NRESE_PATTERN_TEXT",
       "fallback_env": null,
       "key": "budgets.pattern_text",
@@ -1721,6 +1721,27 @@
       "unset": {
         "kind": "default",
         "value": "256KiB"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The work to compile a regular expression's character classes and alternatives, in steps, by estimate (0 or unlimited: any).",
+      "env": "NRESE_PATTERN_WORK",
+      "fallback_env": null,
+      "key": "budgets.pattern_work",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "count",
+      "unset": {
+        "kind": "default",
+        "value": 134217728
       }
     },
     {
