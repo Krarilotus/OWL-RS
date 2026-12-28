@@ -155,6 +155,7 @@ impl super::Context<'_> {
             limit: Cell::new(None),
             first: Cell::default(),
             graph: RefCell::new(self.graph.borrow().clone()),
+            parted: self.parted.clone(),
             as_written: self.as_written,
             asked_as_written: self.asked_as_written,
             draws: self.draws,

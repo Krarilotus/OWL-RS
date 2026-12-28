@@ -25,7 +25,7 @@ use nrese_rdf::NamedNodeRef;
 
 use super::{Context, GraphScope};
 
-const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
+pub(super) const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
 
 /// Each identity's representative (terms outside every class are absent).
 pub(super) type Representatives = HashMap<u64, u64>;

@@ -22,14 +22,14 @@
 //! is refused as unsupported, as is one in an ORDER BY key whose pattern has a triple term
 //! with variables.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nrese_rdf::{Literal, Term, Variable};
 use nrese_sparql_syntax::algebra::{
     AggregateExpression, Expression, GraphPattern, OrderExpression,
 };
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern};
-use nrese_sparql_syntax::visit::Node;
+use nrese_sparql_syntax::visit::{Node, NodeMut};
 
 use nrese_engine::{Seek, TermId};
 use nrese_exec::join::{
@@ -443,6 +443,10 @@ fn keep_compatible(
     Ok(())
 }
 
+/// How often a query's `EXISTS` test their rows in two parts ([`Context::by_names`]): what is inside is evaluated twice
+/// then, so each `EXISTS` in another would double it. Past that the rows are tested together, and one may be missing.
+const PARTED: usize = 1_000;
+
 impl Context<'_> {
     /// The rows of `solutions` that none of `found` is compatible with.
     pub(super) fn not_among(
@@ -518,6 +522,19 @@ impl Context<'_> {
         } else {
             "anti join"
         };
+        let (settled, parted) = self.by_names(&solutions, pattern);
+        let pattern = settled.as_ref().unwrap_or(pattern);
+        if parted.is_some() {
+            let mask = self.exists_mask(&solutions, pattern)?;
+            let kept: Vec<bool> = mask.iter().map(|m| *m == keep_matching).collect();
+            solutions.table.retain_mask(&kept);
+            note(
+                joined,
+                "EXISTS by the names a row has a value for".to_owned(),
+                solutions.table.len(),
+            );
+            return Ok(solutions);
+        }
         let (conjuncts, inner) = top_filters(pattern);
         // A pattern that draws is evaluated for each row it tests, as SPARQL's substitution
         // does: never once for all, nor once per distinct value.
@@ -829,6 +846,42 @@ impl Context<'_> {
         Ok(mask)
     }
 
+    /// Which triples are one search is what an `EXISTS` says with a row's values in it, and the rewriting leaves
+    /// names it holds together apart ([`search::hold`]). So `pattern` with one name for those that every row has a
+    /// value for, if there are any; and a column of such a name that only some have one in: those rows are tested apart.
+    fn by_names(
+        &self,
+        solutions: &Solutions,
+        pattern: &GraphPattern,
+    ) -> (Option<GraphPattern>, Option<usize>) {
+        let (mut every, mut some) = (HashSet::new(), None);
+        let held = match self.as_written {
+            true => super::search::held_names(pattern),
+            false => Vec::new(),
+        };
+        for name in held {
+            let Some(column) = solutions.column(&name) else {
+                continue;
+            };
+            let ids = solutions.table.column(column).iter();
+            match ids.filter(|&&id| id != UNDEF).count() {
+                0 => {}
+                bound if bound == solutions.table.len() => {
+                    every.insert(name);
+                }
+                _ => some = some.or(Some(column)),
+            }
+        }
+        let settled = (!every.is_empty()).then(|| {
+            let mut settled = pattern.clone();
+            let same = nrese_rdf::NamedNodeRef::new_unchecked(super::equality::SAME_AS);
+            let equal = self.snapshot.lookup(same.into()).is_some();
+            super::search::settle(NodeMut::Pattern(&mut settled), &every, equal);
+            settled
+        });
+        (settled, some)
+    }
+
     /// Per row of `solutions`, whether `EXISTS { pattern }` holds.
     pub(super) fn exists_mask(
         &self,
@@ -837,6 +890,32 @@ impl Context<'_> {
     ) -> NativeResult<Vec<bool>> {
         if solutions.table.is_empty() {
             return Ok(Vec::new());
+        }
+        let (settled, parted) = self.by_names(solutions, pattern);
+        let pattern = settled.as_ref().unwrap_or(pattern);
+        if let Some(column) = parted
+            && self.parted.replace(self.parted.get() + 1) < PARTED
+        {
+            let ids = solutions.table.column(column);
+            let bound: Vec<bool> = ids.iter().map(|&id| id != UNDEF).collect();
+            let mut mask = vec![false; bound.len()];
+            for side in [true, false] {
+                let own: Vec<bool> = bound.iter().map(|&bound| bound == side).collect();
+                let mut table = solutions.table.clone();
+                table.retain_mask(&own);
+                let vars = solutions.vars.clone();
+                let part = self.produced(Solutions {
+                    vars,
+                    table,
+                    ordered: false,
+                })?;
+                let mut holds = self.exists_mask(&part, pattern)?.into_iter();
+                self.consumed(part);
+                for (row, _) in own.iter().enumerate().filter(|(_, own)| **own) {
+                    mask[row] = holds.next().expect("one for each row");
+                }
+            }
+            return Ok(mask);
         }
         let (conjuncts, inner) = top_filters(pattern);
         let per_row = self.draws_in(pattern);

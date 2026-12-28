@@ -2,14 +2,16 @@
 //! rewriting leaves both in them, held together beside the pattern ([`hold`]) until the searches are read
 //! ([`one_name`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use nrese_rdf::{Datatype, Literal, NamedNode, Variable};
-use nrese_sparql_syntax::algebra::Expression;
+use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
 use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
+use nrese_sparql_syntax::visit::{Node, NodeMut};
 
 use super::Solutions;
+use crate::native::equality::SAME_AS;
 use crate::native::expression_variables;
 
 /// What marks a condition of the rewriting's own ([`hold`]): a literal whose datatype no query can write. It
@@ -63,6 +65,101 @@ pub(in crate::native) fn holds(expression: &Expression) -> bool {
     match expression {
         Expression::And(a, b) => holds(a) || holds(b),
         conjunct => held(conjunct).is_some(),
+    }
+}
+
+/// The names that a condition of [`hold`]'s in `pattern` holds together, those in an `EXISTS` inside it too.
+pub(in crate::native) fn held_names(pattern: &GraphPattern) -> Vec<Variable> {
+    let mut names = Vec::new();
+    pattern.find(&mut |node| {
+        if let Node::Expression(expression) = node
+            && let Some((x, term)) = held(expression)
+        {
+            names.push(x.clone());
+            if let TermPattern::Variable(v) = term {
+                names.push(v);
+            }
+        }
+        false
+    });
+    names
+}
+
+/// Writes below `node` the term for each name of `bound` that a condition of [`hold`]'s holds to one, and the name's
+/// value beside it: with values put in for all of `bound`, the text has one node there.
+/// `equal`: whether the data may have two names of a node.
+pub(in crate::native) fn settle(node: NodeMut<'_>, bound: &HashSet<Variable>, equal: bool) {
+    let pattern = match node {
+        NodeMut::Pattern(pattern) => pattern,
+        NodeMut::Expression(expression) => {
+            return (expression.children_mut().into_iter())
+                .for_each(|child| settle(child, bound, equal));
+        }
+    };
+    if let GraphPattern::Filter { expr, inner } = pattern
+        && holds(expr)
+    {
+        let (names, mut others) = held_apart(expr);
+        let (names, open): (Vec<_>, Vec<_>) =
+            (names.into_iter()).partition(|(_, read)| read.iter().all(|name| bound.contains(name)));
+        others.extend(open.into_iter().map(|(conjunct, _)| conjunct));
+        let names: BTreeMap<_, _> = names
+            .iter()
+            .filter_map(|(conjunct, _)| held(conjunct))
+            .collect();
+        write(inner, &names);
+        let others = others.into_iter().cloned().collect();
+        let mut settled = crate::native::one_filter(std::mem::take(&mut **inner), others);
+        for (x, term) in names {
+            let value = match &term {
+                TermPattern::NamedNode(n) => Expression::NamedNode(n.clone()),
+                TermPattern::Variable(v) => Expression::Variable(v.clone()),
+                _ => unreachable!("a name is held to a variable or an IRI"),
+            };
+            if !equal || matches!(term, TermPattern::Variable(_)) {
+                settled = settled.extend(x.clone(), value);
+                continue;
+            }
+            // The solution may have the node under another of its names.
+            let same = |subject: TermPattern, object| {
+                let predicate = NamedNode::new_unchecked(SAME_AS).into();
+                let patterns = vec![TriplePattern {
+                    subject,
+                    predicate,
+                    object,
+                }];
+                GraphPattern::Bgp { patterns }
+            };
+            let other = TermPattern::from(x.clone());
+            let own = GraphPattern::default().extend(x.clone(), value);
+            let names = vec![own, same(other.clone(), term.clone()), same(term, other)];
+            settled = GraphPattern::join_all(vec![settled, GraphPattern::union_all(names)]);
+        }
+        *pattern = settled;
+    }
+    // A name that a subquery doesn't hand out is its own.
+    let mut bound = bound.clone();
+    if let GraphPattern::Project { variables, .. } = pattern {
+        bound.retain(|v| variables.contains(v));
+    }
+    (pattern.children_mut().into_iter()).for_each(|child| settle(child, &bound, equal));
+}
+
+/// Writes the term for each of `names` in the triples of `pattern`.
+fn write(pattern: &mut GraphPattern, names: &BTreeMap<&Variable, TermPattern>) {
+    if let GraphPattern::Bgp { patterns } = pattern {
+        for end in (patterns.iter_mut()).flat_map(|t| [&mut t.subject, &mut t.object]) {
+            if let TermPattern::Variable(v) = &*end
+                && let Some(term) = names.get(v)
+            {
+                *end = term.clone();
+            }
+        }
+    }
+    for child in pattern.children_mut() {
+        if let NodeMut::Pattern(pattern) = child {
+            write(pattern, names);
+        }
     }
 }
 

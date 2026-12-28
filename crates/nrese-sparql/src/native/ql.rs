@@ -161,7 +161,6 @@ pub(crate) fn rewrite_query(
         named: HashSet::new(),
         searches: search || !open.is_empty(),
         open,
-        given: HashSet::new(),
         report: QlReport::default(),
     };
     let needed = match needed {
@@ -210,8 +209,6 @@ struct Rewriter<'a> {
     searches: bool,
     /// What values from outside can make a search's, or no search's ([`opened`]).
     open: HashSet<TriplePattern>,
-    /// In an `EXISTS`, the variables every solution outside binds: names for their values.
-    given: HashSet<Variable>,
     report: QlReport,
 }
 
@@ -385,11 +382,7 @@ impl Rewriter<'_> {
                     .filter(|v| needed.contains(v))
                     .cloned()
                     .collect();
-                let around = self.given.clone();
-                let out: HashSet<&Variable> = variables.iter().collect();
-                self.given.retain(|v| out.contains(v));
                 let inner = boxed(self.walk(inner, &Needed::Only(kept), set));
-                self.given = around;
                 P::Project {
                     inner,
                     variables: variables.clone(),
@@ -517,14 +510,7 @@ impl Rewriter<'_> {
             .collect();
         self.negated(polarity, "a negated EXISTS", |this| {
             let before = this.report.patterns;
-            // Those from further out too: their values are put in here as well.
-            let around = this.given.clone();
-            if this.searches {
-                this.given.extend(correlated.iter().cloned());
-                this.given.retain(|v| !outer.maybe.contains(v));
-            }
             let out = this.walk(pattern, &Needed::Only(correlated.clone()), true);
-            this.given = around;
             // Where an outer solution leaves such a variable unbound, it is free inside and
             // could be an anonymous individual, which an answer variable can't.
             let unsure = correlated.iter().find(|v| outer.maybe.contains(*v));
@@ -1233,19 +1219,12 @@ impl Rewriter<'_> {
         let free = names.free;
         // One name for all that this branch makes one: the one it uses, or that of a search, which
         // keeps its own ([`own_names`]). Another search's is held to it below.
-        // One that stands for a value from outside is that value's name, as a constant is.
-        let given = |v: u32| match names.terms.get(v as usize) {
-            Some(TermPattern::Variable(v)) => self.given.contains(v),
-            _ => false,
-        };
-        let rank = |v: u32| {
-            let own = names.own.contains(&v);
-            u32::from(own) + 2 * u32::from(own && given(v))
-        };
+        let stays = |v: u32| names.own.contains(&v);
         let mut merged = Cow::Borrowed(&branch.merged[..]);
         for n in 0..merged.len() {
             if let (v, QTerm::Var(w)) = merged[n]
-                && rank(v) > rank(w)
+                && stays(v)
+                && !stays(w)
             {
                 let merged = merged.to_mut();
                 for (_, to) in merged.iter_mut().filter(|(_, to)| *to == QTerm::Var(w)) {
@@ -1255,11 +1234,6 @@ impl Rewriter<'_> {
             }
         }
         let to = |v: u32| merged.iter().find(|(m, _)| *m == v).map(|(_, t)| *t);
-        let stays = |v: u32| match to(v) {
-            Some(QTerm::Const(_)) => rank(v) == 1,
-            Some(QTerm::Var(w)) => rank(v) > 0 && !(given(v) && given(w)),
-            None => rank(v) > 0,
-        };
         let named = |t: QTerm| match t {
             QTerm::Var(v) => to(v).unwrap_or(t),
             QTerm::Const(_) => t,
@@ -1499,7 +1473,19 @@ fn own_names(patterns: &[TriplePattern], free: &[bool], terms: &[TermPattern]) -
     // What a search gives beside its node, also in a list after the first item, unless a call begins its
     // list there: a slot that it may leave empty, and then another name fills.
     let blank = |term: &TermPattern| matches!(term, TermPattern::BlankNode(_));
-    let cells = theirs().filter(|t| item(t) || rest(t)).map(|t| &t.subject);
+    // A list's first cell may have both its predicates from outside: a node with two such, if none of them leads to it,
+    // as to a later cell, and no search finds it, which is a literal.
+    let mut outside: HashMap<&TermPattern, usize> = HashMap::new();
+    theirs()
+        .filter(|t| any(t))
+        .for_each(|t| *outside.entry(&t.subject).or_default() += 1);
+    for t in theirs().filter(|t| any(t) || named(t, &search::finds_literal)) {
+        outside.remove(if any(t) { &t.object } else { &t.subject });
+    }
+    let first = |t: &TriplePattern| outside.get(&t.subject).is_some_and(|n| *n > 1);
+    let cells = theirs()
+        .filter(|t| item(t) || rest(t) || first(t))
+        .map(|t| &t.subject);
     let cells: HashSet<&TermPattern> = cells.collect();
     let later: HashSet<&TermPattern> = theirs().filter(|t| rest(t)).map(|t| &t.object).collect();
     let calls = theirs().filter(|t| any(t) || named(t, &search::names_call));

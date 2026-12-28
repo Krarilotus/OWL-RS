@@ -166,17 +166,21 @@ here. A list's node that a search reads isn't bound, so its comparison counts on
 Beside a search, alternatives of a branch that share no name with the rest of it are asked for one solution: a
 branch's answers are taken once each, and as written they would be joined to all that the search finds.
 
-Three names are the branch's in a search's triples too:
+Two names are the branch's in a search's triples too:
 - **One subject.** Where the searches of a pattern name one subject only, another name changes nothing, and a
   constant there spares a look at every match. A blank node, which may be a list, and a literal that is found keep
   their names even so.
 - **An output.** A search may leave it empty, and then it is bound by the rest of the pattern. So is what an option
   names whose own name comes from outside, but not the first item of a list that a search begins with.
-- **A value from outside an `EXISTS`.** The `EXISTS` is evaluated once and joined, so the text with the value in it is
-  never seen. A variable that every solution outside binds, also outside a further `EXISTS`, stands for its value,
-  as a constant does: where a branch makes it one with another such variable or a constant, the search's triples get
-  that one name. A variable that isn't known to be bound there keeps its own, and the row that it would give is
-  missing.
+
+**A value from outside an `EXISTS`** makes two names one node as well: where a branch holds a variable from outside to a
+constant, or to another such variable, the text has one node there with the value in it. An `EXISTS` is evaluated once
+and joined, so that text is never seen, and the query's text doesn't always show which solutions have a value. The
+solutions do, so evaluation decides (`Context::by_names`, `native/exists.rs`): where all of them have one, it writes the
+one name into the pattern, in a further `EXISTS` too, and joins the value, under each name that `owl:sameAs` gives the
+node. Where only some have one, those are tested apart. Testing apart evaluates what is inside twice, so it is done up to
+a bound for the query; past it a row may be missing, which the status says already (§7), since such a variable may be
+unbound.
 
 A score with a blank node is no search's anywhere, but a stored statement.
 
