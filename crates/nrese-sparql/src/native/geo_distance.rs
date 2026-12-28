@@ -54,17 +54,17 @@ pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64
     }
     let mut least = f64::INFINITY;
     for (from, to) in [(a, b), (b, a)] {
+        // The place looked from last, and what the other shape is away from it at least.
         let mut last: Option<(Coord<f64>, f64)> = None;
         let mut hold = |at| {
-            // From a place this far from the last one the other shape is nearer or farther by no more.
-            let (was, way) = last.map_or((f64::INFINITY, 0.0), |(there, was)| {
-                (was, at_most(at - there))
-            });
-            if was - way <= least || was.is_infinite() {
-                let nearest = nearest(at, to, was + way);
-                least = least.min(nearest);
-                last = Some((at, nearest));
+            // From here it is nearer than that by no more than the way between the two.
+            if last.is_some_and(|(there, away)| away - at_most(at - there) > least) {
+                return;
             }
+            // Looking a little beyond the least tells how far the next places can be passed over.
+            let away = nearest(at, to, least * 1.125);
+            least = least.min(away);
+            last = Some((at, away));
         };
         from.coords_iter().for_each(&mut hold);
         each_side(from, &mut |side| {
@@ -75,7 +75,7 @@ pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64
     least.is_finite().then_some(least)
 }
 
-/// The distance from this place to the shape, known to be no more than `bound`.
+/// The distance from this place to the shape, or `bound` where it is no less.
 fn nearest(at: Coord<f64>, to: &Geometry<f64>, bound: f64) -> f64 {
     let mut corner = Corner::new(at, bound);
     if bound.is_infinite() {
