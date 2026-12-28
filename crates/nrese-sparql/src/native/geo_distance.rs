@@ -11,8 +11,8 @@
 //! be lost, else nothing that a number shows.
 
 use geo::{
-    BoundingRect, Coord, CoordsIter, Distance, Geodesic, GeodesicBearing, Geometry, Line,
-    LinesIter, MapCoords, Point, Relate,
+    BoundingRect, Coord, CoordsIter, Distance, Geodesic, GeodesicBearing, Geometry,
+    HaversineMeasure, Line, LinesIter, MapCoords, Point, Relate,
 };
 
 /// How many degrees a side is long, along or up.
@@ -55,7 +55,11 @@ pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64
     for (from, to) in [(a, b), (b, a)] {
         // Looking a little beyond the least tells how far the next places can be passed over: that
         // pays on a walk of many.
-        let ahead = if from.coords_count() > 32 { 1.125 } else { 1.0 };
+        let ahead = if from.coords_count() > 256 {
+            1.125
+        } else {
+            1.0
+        };
         // The place looked from last, and what the other shape is away from it at least.
         let mut last: Option<(Coord<f64>, f64)> = None;
         let mut hold = |at| {
@@ -118,6 +122,9 @@ fn each_side(shape: &Geometry<f64>, each: &mut dyn FnMut(Line<f64>)) {
 const RADIUS: f64 = 6_378_137.0;
 const ECCENTRICITY_SQUARED: f64 = 0.006_694_379_990_141_317;
 
+/// Nowhere is the globe bent more than this sphere: no geodesic is shorter than the way on it.
+const INNER_SPHERE: HaversineMeasure = HaversineMeasure::new(RADIUS * (1.0 - ECCENTRICITY_SQUARED));
+
 /// Metres to a degree of longitude and to one of latitude, at this latitude.
 fn per_degree(latitude: f64) -> [f64; 2] {
     let (sin, cos) = latitude.to_radians().sin_cos();
@@ -164,8 +171,8 @@ struct Corner {
     floor: [f64; 2],
     /// `least` in degrees of longitude and of latitude, by `floor`.
     reach: [f64; 2],
-    /// The place measured last, given from this corner on, the bearing from it where it is known, and
-    /// its distance.
+    /// The place looked at last, given from this corner on, the bearing from it where it was measured,
+    /// and what it is away at least.
     last: Option<(Coord<f64>, Option<f64>, f64)>,
 }
 
@@ -251,6 +258,14 @@ impl Corner {
     fn piece(&mut self, a: Coord<f64>, b: Coord<f64>) {
         if self.beyond(a, b) {
             return;
+        }
+        let long = at_most(b - a);
+        if long < self.least / 8.0 {
+            let away = INNER_SPHERE.distance(Point(self.at), Point(self.at + a));
+            if away - long >= self.least {
+                self.last = Some((a, None, away));
+                return;
+            }
         }
         let (mut t, _) = foot(a, b, self.scale);
         let mut last: Option<[f64; 2]> = None;
