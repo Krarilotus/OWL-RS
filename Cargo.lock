@@ -1157,6 +1157,7 @@ dependencies = [
  "nrese-rdf",
  "nrese-rdf-io",
  "nrese-reasoner",
+ "nrese-seed",
  "nrese-xsd",
  "rayon",
 ]
@@ -1174,6 +1175,7 @@ dependencies = [
  "nrese-exec",
  "nrese-rdf",
  "nrese-rdf-io",
+ "nrese-seed",
  "nrese-vector",
  "parking_lot",
  "rayon",
@@ -1202,6 +1204,7 @@ version = "1.5.1"
 dependencies = [
  "nrese-rdf",
  "nrese-rdf-io",
+ "nrese-seed",
  "nrese-sparql-results",
  "nrese-sparql-syntax",
 ]
@@ -1222,6 +1225,7 @@ dependencies = [
  "nrese-exec",
  "nrese-rdf",
  "nrese-rdf-io",
+ "nrese-seed",
 ]
 
 [[package]]
@@ -1259,11 +1263,16 @@ dependencies = [
  "nrese-rdf",
  "nrese-rdf-io",
  "nrese-reasoner",
+ "nrese-seed",
  "nrese-xsd",
  "rayon",
  "smallvec",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "nrese-seed"
+version = "1.5.1"
 
 [[package]]
 name = "nrese-server"
@@ -1287,6 +1296,7 @@ dependencies = [
  "nrese-rdf",
  "nrese-rdf-io",
  "nrese-reasoner",
+ "nrese-seed",
  "nrese-server",
  "nrese-sparql",
  "nrese-sparql-results",
@@ -1321,6 +1331,7 @@ dependencies = [
  "nrese-exec",
  "nrese-rdf",
  "nrese-rdf-io",
+ "nrese-seed",
  "nrese-sparql",
  "nrese-sparql-syntax",
  "nrese-xsd",
@@ -1345,6 +1356,7 @@ dependencies = [
  "nrese-rdf",
  "nrese-rdf-io",
  "nrese-reasoner",
+ "nrese-seed",
  "nrese-sparql-reference",
  "nrese-sparql-results",
  "nrese-sparql-syntax",
@@ -1414,6 +1426,7 @@ dependencies = [
  "nrese-rdf",
  "nrese-rdf-io",
  "nrese-reasoner",
+ "nrese-seed",
  "nrese-shacl",
  "nrese-sparql",
  "nrese-sparql-results",

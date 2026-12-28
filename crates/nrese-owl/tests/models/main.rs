@@ -491,10 +491,10 @@ fn automaton_transitions_need_their_role_inclusions() {
 }
 
 #[test]
-fn clauses_and_ontologies_have_the_same_models() {
+fn seeded_clauses_and_ontologies_have_the_same_models() {
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     let cases = env("NRESE_FUZZ_CASES").unwrap_or(150);
-    let mut next = rng(env("NRESE_FUZZ_SEED").unwrap_or(0x2026_1003_0222));
+    let mut next = rng(nrese_seed::seed().unwrap_or(0x2026_1003_0222));
     let (mut compared, mut models) = (0u64, 0u64);
     let covered = |models: u64, compared: u64| models > 0 && models < compared;
     // Draw on (up to ten times as many cases) until the run covers what the assertion

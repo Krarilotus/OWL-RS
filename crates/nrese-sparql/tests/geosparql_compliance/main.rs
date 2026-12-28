@@ -34,6 +34,10 @@ use nrese_sparql_results::{
 };
 use nrese_sparql_syntax::SparqlParser;
 
+#[path = "../it/same_shape.rs"]
+mod same_shape;
+use same_shape::same_shape;
+
 const DISPUTED: &str = include_str!("disputed.txt");
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 const GEO: &str = "http://www.opengis.net/ont/geosparql#";
@@ -61,15 +65,7 @@ impl PartialEq for Value {
                 a == b || (a - b).abs() <= 1e-9 * a.abs().max(b.abs()) || (a.is_nan() && b.is_nan())
             }
             (Value::Boolean(a), Value::Boolean(b)) => a == b,
-            (Value::Geometry(c, a), Value::Geometry(d, b)) => {
-                use geo::{HasDimensions, MapCoords, Relate};
-                // To a millionth of a unit: the clipping arithmetic of systems differs.
-                let snap = |g: &geo::Geometry<f64>| {
-                    g.map_coords(|c| geo::coord! { x: (c.x * 1e6).round() / 1e6, y: (c.y * 1e6).round() / 1e6 })
-                };
-                c == d
-                    && ((a.is_empty() && b.is_empty()) || snap(a).relate(&snap(b)).is_equal_topo())
-            }
+            (Value::Geometry(c, a), Value::Geometry(d, b)) => c == d && same_shape(a, b),
             (Value::Text(a), Value::Text(b)) => a == b,
             _ => false,
         }

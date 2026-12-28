@@ -74,9 +74,7 @@ fn the_enumeration_equals_a_brute_force_mus_enumerator() {
         .and_then(|v| v.parse().ok());
     // Case 5 catches a fault that stops enumeration after the first justification.
     let witnesses = [(1, 1), (3, 0), (5, 6)];
-    let pinned = !full
-        && std::env::var_os("NRESE_FUZZ_CASES").is_none()
-        && std::env::var_os("NRESE_FUZZ_SEED").is_none();
+    let pinned = !full && std::env::var_os("NRESE_FUZZ_CASES").is_none() && !nrese_seed::is_given();
     let cases = if pinned { 6 } else { count.unwrap_or(3_000u64) };
     let mut next = rng(0x2026_1003_0240);
     let mut arities = BTreeSet::new();
