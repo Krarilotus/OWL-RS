@@ -673,6 +673,27 @@ mod tests {
         assert!(holds(&store, "theirs") && !holds(&store, "ours"));
     }
 
+    /// Spec (`docs/ops/backups.md`, image backups): a folder whose manifest's name holds a link
+    /// that leads nowhere is not "no backup there": the backup is refused and leaves no claim
+    /// (on Unix).
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_manifests_name_refuses_the_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join("backup");
+        fs::create_dir(&backup).unwrap();
+        std::os::unix::fs::symlink(root.path().join("nowhere"), backup.join(MANIFEST)).unwrap();
+        let ours = store_of(&root.path().join("ours"), &["ours"]);
+        assert!(
+            ours.backup_image(&backup).is_err(),
+            "the backup reported done"
+        );
+        assert!(
+            !claim(&backup).exists(),
+            "the refused backup left its claim"
+        );
+    }
+
     /// Spec (`docs/ops/backups.md`, image backups): a backup that fails once it claimed its
     /// folder (its image gone before it is read, a test's hook) leaves no claim, so the next
     /// backup into the folder isn't refused for it.

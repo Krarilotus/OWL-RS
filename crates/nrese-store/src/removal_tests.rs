@@ -1025,3 +1025,39 @@ fn a_waiting_removal_of_a_link_without_its_target_finishes_at_the_start() {
         "the link left in the folder"
     );
 }
+
+/// Spec (`Catalog::open`; `docs/ops/server-setup.md`, what runs): a repository's folder that
+/// holds nothing at all (a volume not mounted there, a creation cut off before its settings) is
+/// no repository: listed unavailable with its path and why, nothing written into it, the
+/// repository beside it served, and a DELETE of it works.
+#[test]
+fn an_empty_folder_is_listed_unavailable_and_nothing_is_written_into_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repositories");
+    with_statement(&on_disk(dir.path()), "live");
+    let films = root.join("films");
+    std::fs::create_dir(&films).unwrap();
+    let catalog = on_disk(dir.path());
+    assert!(has_statement(&catalog, "live"), "the repository beside it");
+    let Some(why) = catalog.unavailable("films") else {
+        panic!("an empty folder opened as a repository");
+    };
+    assert!(
+        why.contains(&films.display().to_string()) && why.contains("empty"),
+        "{why}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&films).unwrap().count(),
+        0,
+        "written into the empty folder"
+    );
+    catalog.delete("films").unwrap();
+    assert!(
+        catalog.unavailable("films").is_none(),
+        "listed after its DELETE"
+    );
+    assert!(
+        std::fs::symlink_metadata(&films).is_err(),
+        "the folder left"
+    );
+}
