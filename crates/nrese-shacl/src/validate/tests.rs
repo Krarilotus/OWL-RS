@@ -13,16 +13,23 @@ thread_local! {
     static STANDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The constraints' queries asked on this thread.
     static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Cancelled by the next constraint's query on this thread, as it starts.
+    static CANCELLED: std::cell::Cell<Option<CancellationToken>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// A constraint's query on its thread, from before it starts until it is dropped: none stands
-/// there yet, in any test of this crate.
+/// there yet, and its thread's flag is set, in any test of this crate.
 pub(super) struct Query;
 
 impl Query {
     pub(super) fn starts() -> Self {
         assert!(!STANDS.replace(true), "a query on top of another");
+        assert!(super::VALIDATES.get(), "a query of no task");
         ASKED.set(ASKED.get() + 1);
+        if let Some(token) = CANCELLED.take() {
+            token.cancel();
+        }
         Self
     }
 }
@@ -33,11 +40,25 @@ impl Drop for Query {
     }
 }
 
+/// Spec: the nodes are cut into parts that hold each of them once, in order, and at least
+/// [`super::TASK_NODES`] where there are as many.
+#[test]
+fn every_node_is_in_one_part() {
+    for len in [0, 1, 31, 32, 63, 64, 65, 200, 2_000, 65_537] {
+        let (tasks, part) = super::cut(len);
+        let nodes: Vec<usize> = (0..tasks).flat_map(&part).collect();
+        assert_eq!(nodes, (0..len).collect::<Vec<_>>());
+        let least = (0..tasks).map(|i| part(i).len()).min();
+        assert!(least >= Some(len.min(super::TASK_NODES)), "{len} nodes");
+    }
+}
+
 /// Spec: tasks put aside, because nodes are being validated on their thread already, are run
-/// later: the report and its order are the same. Four tasks for each thread of the pool, each
-/// node asked for the last three of 4,200 values (ranked in parallel, from 4,096), beside
-/// another validation; then in a pool whose every thread is taken, and in a pool of one; and a
-/// stop is a stop there too.
+/// later: each node's three results are there once, in the nodes' order. Each is asked for the
+/// last three of 4,200 values (ranked in parallel, from 4,096): in a pool with a quarter as many
+/// threads as tasks; in two validations at once; in a pool of one; and where nodes are being
+/// validated on every thread but the caller's, which then runs them all. Once stopped, no other
+/// node's query is asked.
 #[test]
 fn nodes_put_aside_are_validated_later() {
     let nodes = 16 * super::TASK_NODES;
@@ -61,34 +82,58 @@ fn nodes_put_aside_are_validated_later() {
         validator.into_failures().map(|_| found)
     };
     let open = Resources::default();
+    let last = ["04199", "04198", "04197"].map(|value| {
+        let value = nrese_rdf::LiteralRef::new_simple_literal(value);
+        snapshot.lookup(value.into()).expect("a value")
+    });
+    let mut members: Vec<TermId> = (0..nodes)
+        .map(|n| id(&snapshot, &format!("http://example.com/m{n}")))
+        .collect();
+    members.sort_unstable();
+    let check = |found: Result<Vec<super::RawResult>, QueryEvaluationError>, nodes: usize| {
+        let found = found.expect("a report").into_iter().map(|result| {
+            let Some(super::ResultTerm::Stored(value)) = result.value else {
+                panic!("a stored value: {result:?}")
+            };
+            (result.focus, value)
+        });
+        let expected = members[..nodes].iter().flat_map(|&m| last.map(|v| (m, v)));
+        assert!(found.eq(expected), "{nodes} nodes");
+    };
     let pool = |threads: usize| {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
         pool.expect("a pool")
     };
-    let four = pool(4);
-    let (all, few) = std::thread::scope(|scope| {
-        let few = scope.spawn(|| four.install(|| run(&open, 100)).unwrap());
-        let all = four.install(|| run(&open, nodes)).unwrap();
-        (all, few.join().unwrap())
+    check(pool(4).install(|| run(&open, nodes)), nodes);
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| run(&open, nodes));
+        check(run(&open, 100), 100);
+        check(other.join().unwrap(), nodes);
     });
-    assert_eq!(all.len(), nodes * 3);
-    assert_eq!(few, all[..300]);
-    assert_eq!(pool(1).install(|| run(&open, 100)).unwrap(), few);
+    let one = pool(1);
+    check(one.install(|| run(&open, 100)), 100);
     let taken = pool(3);
-    taken.broadcast(|_| super::VALIDATES.set(true));
-    assert_eq!(taken.install(|| run(&open, 100)).unwrap(), few);
-    // None ran where nodes are being validated already: the caller did them all.
+    let found = taken.install(|| {
+        let caller = rayon::current_thread_index();
+        taken.broadcast(|at| super::VALIDATES.set(Some(at.index()) != caller));
+        run(&open, 100)
+    });
+    check(found, 100);
     let mut asked = taken.broadcast(|_| ASKED.get());
     asked.sort_unstable();
     assert_eq!(asked, [0, 0, 100]);
     let token = CancellationToken::new();
-    token.cancel();
-    let stopped = Resources {
-        cancellation: Some(token),
+    let stopping = Resources {
+        cancellation: Some(token.clone()),
         ..Resources::default()
     };
-    let outcome = taken.install(|| run(&stopped, 100));
+    let (outcome, asked) = one.install(|| {
+        ASKED.set(0);
+        CANCELLED.set(Some(token));
+        (run(&stopping, 100), ASKED.get())
+    });
     assert!(matches!(outcome, Err(QueryEvaluationError::Cancelled)));
+    assert_eq!(asked, 1);
 }
 
 /// Concurrent SPARQL reads of a large private transaction finish:

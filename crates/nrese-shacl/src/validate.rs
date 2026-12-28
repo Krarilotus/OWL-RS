@@ -433,6 +433,14 @@ pub(crate) struct Validator<'a, V: ReadView> {
 /// The focus nodes of a task, at least.
 const TASK_NODES: usize = 32;
 
+/// How `len` focus nodes are cut into tasks, and task `i`'s part: halved as long as each half
+/// keeps its least ([`TASK_NODES`]), as a parallel iterator halves them.
+fn cut(len: usize) -> (usize, impl Fn(usize) -> std::ops::Range<usize>) {
+    let tasks = 1_usize << (len / TASK_NODES).max(1).ilog2();
+    let begin = move |i: usize| i * (len / tasks) + i.min(len % tasks);
+    (tasks, move |i| begin(i)..begin(i + 1))
+}
+
 thread_local! {
     /// Whether focus nodes whose shapes ask queries are being validated on this thread
     /// ([`Validator::validate_all`]).
@@ -798,31 +806,26 @@ impl<'a, V: ReadView> Validator<'a, V> {
     ///
     /// Where shapes ask queries, one task at a time stands on a thread ([`nrese_exec::aside`]):
     /// a query waits for parallel loops of its own, and its thread would start other nodes'
-    /// queries on top of it.
+    /// queries on top of it. So its caller is no thread on which nodes are being validated: a
+    /// commit's writer or a request's blocking thread, outside the pool.
     pub(crate) fn validate_all(&self, work: &[(ShapeRef, TermId)]) -> Vec<RawResult>
     where
         V: Sync,
     {
         use rayon::prelude::*;
         if self.queries {
-            // Halved as long as each half keeps its least, as the loop below is.
-            let tasks = 1_usize << (work.len() / TASK_NODES).max(1).ilog2();
-            let at = |i: usize| i * work.len() / tasks;
-            let parts = nrese_exec::aside::run(tasks, &VALIDATES, &self.results_budget, |i| {
+            debug_assert!(!VALIDATES.get(), "a validation within another's task");
+            let (tasks, part) = cut(work.len());
+            let stopped = || self.stopped();
+            let parts = nrese_exec::aside::run(tasks, &VALIDATES, stopped, |i| {
                 let mut results = TaskResults::new(&self.results_budget);
                 let mut walk = nesting::Walk::new(&self.results_budget);
-                for &(shape, focus) in &work[at(i)..at(i + 1)] {
+                for &(shape, focus) in &work[part(i)] {
                     self.validate_node(shape, focus, &mut results, &mut walk);
                 }
                 self.adopt(results)
             });
-            return parts.map_or_else(
-                |refused| {
-                    let _ = self.stop.set(QueryEvaluationError::MemoryLimit(refused));
-                    Vec::new()
-                },
-                |parts| parts.into_iter().flatten().collect(),
-            );
+            return parts.into_iter().flatten().collect();
         }
         work.par_iter()
             .with_min_len(TASK_NODES)
@@ -884,11 +887,14 @@ impl<'a, V: ReadView> Validator<'a, V> {
     }
 
     /// Results at a source shape and focus, sorted for membership checks. In acyclic
-    /// shapes the validation at this pair is independent of its callers.
+    /// shapes the validation at this pair is independent of its callers. One task alone on its
+    /// thread, as [`Self::validate_all`]'s are.
     pub(crate) fn results_at(&self, shape: ShapeRef, focus: TermId) -> TaskResults {
         let mut task = TaskResults::new(&self.results_budget);
         let mut walk = nesting::Walk::new(&self.results_budget);
-        self.validate_node(shape, focus, &mut task, &mut walk);
+        nrese_exec::aside::alone(&VALIDATES, || {
+            self.validate_node(shape, focus, &mut task, &mut walk);
+        });
         task.list.sort_unstable();
         task
     }

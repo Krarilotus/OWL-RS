@@ -7,15 +7,19 @@
 //! that comes to it then is put aside for a later round. What stands beneath a task can't end
 //! before it does, so it is asked once, where the task starts.
 //!
+//! **A run is started by a thread on which no task of its kind stands.** Else what it can't give
+//! away runs on top of that one, one for each run started so.
+//!
 //! **Each kind of work has a flag of its own.** The loop inside a task is another kind: under the
 //! task's flag its parts would be put aside by the very thread they belong to.
+//!
+//! The list of results is not charged: a slot a task, small beside the work a caller cuts into
+//! tasks, and a charge could refuse what the tasks themselves have room for.
 
 use std::cell::Cell;
 use std::thread::LocalKey;
 
 use rayon::prelude::*;
-
-use crate::{Budget, BudgetExceeded, Reservation};
 
 /// Whether a task of one kind stands on this thread: a thread-local of the kind's owner, `false`
 /// at first.
@@ -27,69 +31,66 @@ struct Stands {
     before: bool,
 }
 
-impl Stands {
-    fn on(flag: &'static Standing) -> Self {
-        let before = flag.replace(true);
-        Self { flag, before }
-    }
-}
-
 impl Drop for Stands {
     fn drop(&mut self) {
         self.flag.set(self.before);
     }
 }
 
+/// `work` as a task of the kind `flag` tells, on this thread: while it stands, [`run`]'s tasks of
+/// that kind are put aside here.
+pub fn alone<R>(flag: &'static Standing, work: impl FnOnce() -> R) -> R {
+    let before = flag.replace(true);
+    let _stands = Stands { flag, before };
+    work()
+}
+
 /// `task(i)` for every `i` below `count`, in parallel, its results in order. None starts on a
 /// thread on which one of the kind `flag` tells stands, of this run or another: it is put aside,
 /// and what was put aside runs in parallel again once the others are over. Where a round ends
-/// none, the caller runs one itself, whatever stands on it, so that a run always ends. One task
-/// alone is the caller's.
+/// none, the caller runs one itself, so that a run always ends. One task alone is the caller's.
 ///
-/// The results' slots are charged to `budget` before any task runs, however many are put aside:
-/// a refusal never follows the schedule.
+/// `stopped` is asked before each round and each task. Once it says so none begins any more, and
+/// the results are those of the tasks that ran.
 pub fn run<R: Send>(
     count: usize,
     flag: &'static Standing,
-    budget: &Budget,
+    stopped: impl Fn() -> bool + Sync,
     task: impl Fn(usize) -> R + Sync,
-) -> Result<Vec<R>, BudgetExceeded> {
+) -> Vec<R> {
+    let one = |i: usize| (!stopped()).then(|| alone(flag, || task(i)));
     if count < 2 {
-        let _stands = Stands::on(flag);
-        return Ok((0..count).map(task).collect());
+        return (0..count).filter_map(one).collect();
     }
-    let mut held = Reservation::new(budget);
-    held.charge(count.saturating_mul(size_of::<Option<R>>()))?;
     let mut slots: Vec<Option<R>> = std::iter::repeat_with(|| None).take(count).collect();
-    let mut left = count;
-    while left > 0 {
+    let empty = |slots: &[Option<R>]| slots.iter().filter(|slot| slot.is_none()).count();
+    loop {
+        let left = empty(&slots);
+        if left == 0 || stopped() {
+            return slots.into_iter().flatten().collect();
+        }
         (slots.par_iter_mut().enumerate())
             .filter(|(_, slot)| slot.is_none())
             .for_each(|(i, slot)| {
                 if !flag.get() {
-                    let _stands = Stands::on(flag);
-                    *slot = Some(task(i));
+                    *slot = one(i);
                 }
             });
-        let now = slots.iter().filter(|slot| slot.is_none()).count();
-        if now == left {
+        if empty(&slots) == left {
             let i = slots.iter().position(Option::is_none).expect("one is left");
-            let _stands = Stands::on(flag);
-            slots[i] = Some(task(i));
+            slots[i] = one(i);
         }
-        left = slots.iter().filter(|slot| slot.is_none()).count();
     }
-    Ok(slots.into_iter().flatten().collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     thread_local! {
         static KIND: Cell<bool> = const { Cell::new(false) };
+        static TAKEN: Cell<bool> = const { Cell::new(false) };
         static DEPTH: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -100,16 +101,45 @@ mod tests {
             .expect("a pool")
     }
 
-    /// A task that lets its thread take on another job of the pool, as a wait does; the most of
-    /// them that stood on one thread is kept in `most`.
-    fn task(most: &AtomicUsize) -> impl Fn(usize) -> usize + Sync + '_ {
-        |i| {
+    /// Tasks that let their thread take on another job of the pool, as a wait does: how often
+    /// each ran, and the most that stood on one thread.
+    struct Tasks {
+        ran: Vec<AtomicUsize>,
+        most: AtomicUsize,
+    }
+
+    impl Tasks {
+        fn new(count: usize) -> Self {
+            Self {
+                ran: std::iter::repeat_with(Default::default)
+                    .take(count)
+                    .collect(),
+                most: AtomicUsize::new(0),
+            }
+        }
+
+        fn task(&self, i: usize, meanwhile: impl Fn()) -> usize {
+            self.ran[i].fetch_add(1, SeqCst);
             DEPTH.set(DEPTH.get() + 1);
-            most.fetch_max(DEPTH.get(), SeqCst);
-            rayon::yield_now();
+            self.most.fetch_max(DEPTH.get(), SeqCst);
+            meanwhile();
             DEPTH.set(DEPTH.get() - 1);
             i * 3
         }
+
+        /// Each ran once, none on top of another, and `found` are their results in order.
+        fn check(&self, found: &[usize]) {
+            let count = self.ran.len();
+            let ran: Vec<usize> = self.ran.iter().map(|ran| ran.load(SeqCst)).collect();
+            assert_eq!(ran, vec![1; count]);
+            assert_eq!(self.most.load(SeqCst), count.min(1), "on one thread");
+            let expected: Vec<usize> = (0..count).map(|i| i * 3).collect();
+            assert_eq!(found, expected);
+        }
+    }
+
+    fn take_on() {
+        rayon::yield_now();
     }
 
     /// Spec: every task runs once, the results keep the tasks' order, and none stands on top of
@@ -117,81 +147,90 @@ mod tests {
     /// thread takes on, each time.
     #[test]
     fn tasks_never_stand_on_each_other() {
-        let unlimited = Budget::unlimited();
         for threads in [1, 4] {
-            let pool = pool(threads);
             for count in [0, 1, 2, 97] {
-                let most = AtomicUsize::new(0);
-                let found = pool.install(|| run(count, &KIND, &unlimited, task(&most)));
-                assert_eq!(
-                    found.unwrap(),
-                    (0..count).map(|i| i * 3).collect::<Vec<_>>()
-                );
-                assert_eq!(
-                    most.load(SeqCst),
-                    count.min(1),
-                    "{threads} threads, {count}"
-                );
+                let tasks = Tasks::new(count);
+                let found = pool(threads)
+                    .install(|| run(count, &KIND, || false, |i| tasks.task(i, take_on)));
+                tasks.check(&found);
             }
         }
     }
 
-    /// Spec: the same for two runs at once of one kind, their callers outside the pool.
+    /// Spec: the same for two runs at once of one kind, their callers outside the pool: the
+    /// first's task stands, taking on what comes, until the second run has begun.
     #[test]
     fn two_runs_keep_their_tasks_apart() {
-        let most = AtomicUsize::new(0);
-        let one = || run(64, &KIND, &Budget::unlimited(), task(&most)).unwrap();
+        let (first, second) = (Tasks::new(64), Tasks::new(64));
+        let begun = || second.ran.iter().any(|ran| ran.load(SeqCst) > 0);
+        let wait = || {
+            while !begun() {
+                take_on();
+                std::thread::yield_now();
+            }
+        };
         let (a, b) = std::thread::scope(|scope| {
-            let other = scope.spawn(one);
-            (one(), other.join().unwrap())
+            let other = scope.spawn(|| {
+                while first.most.load(SeqCst) == 0 {
+                    std::thread::yield_now();
+                }
+                run(64, &KIND, || false, |i| second.task(i, take_on))
+            });
+            let a = run(64, &KIND, || false, |i| first.task(i, wait));
+            (a, other.join().unwrap())
         });
-        assert_eq!(a, (0..64).map(|i| i * 3).collect::<Vec<_>>());
-        assert_eq!(a, b);
-        assert_eq!(most.load(SeqCst), 1);
+        first.check(&a);
+        second.check(&b);
     }
 
-    /// Spec: a task that comes to a thread whose flag is set isn't run there; where every thread's
-    /// is, the caller runs them all, one a round, and the flags stay as they were.
+    /// Spec: where a task of the kind stands on every thread of the pool, none is run there: the
+    /// caller, outside it, runs them all, and the flags stay as they were.
     #[test]
     fn a_run_ends_where_every_thread_is_taken() {
-        let pool = pool(3);
-        pool.broadcast(|_| KIND.set(true));
-        let on = Mutex::new(Vec::new());
-        let (caller, found) = pool.install(|| {
-            let found = run(5, &KIND, &Budget::unlimited(), |i| {
-                on.lock().unwrap().push(rayon::current_thread_index());
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                i
-            });
-            (rayon::current_thread_index(), found.unwrap())
-        });
-        assert_eq!(found, [0, 1, 2, 3, 4]);
-        assert_eq!(on.into_inner().unwrap(), [caller; 5]);
-        assert!(pool.broadcast(|_| KIND.get()).into_iter().all(|set| set));
+        rayon::broadcast(|_| TAKEN.set(true));
+        let here = std::thread::current().id();
+        let on = run(5, &TAKEN, || false, |_| std::thread::current().id());
+        assert_eq!(on, [here; 5]);
+        assert!(!TAKEN.get());
+        assert!(rayon::broadcast(|_| TAKEN.get()).into_iter().all(|set| set));
     }
 
-    /// Spec: a panic in a task reaches the caller and leaves no thread's flag set.
+    /// Spec: work alone on its thread counts as a task there: the run it waits for is another's.
+    #[test]
+    fn work_alone_holds_its_thread() {
+        assert!(alone(&KIND, || KIND.get()));
+        assert!(!KIND.get());
+    }
+
+    /// Spec: a panic in a task reaches the caller as it is and leaves no thread's flag set.
     #[test]
     fn a_panic_leaves_no_flag_set() {
         let pool = pool(2);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pool.install(|| {
-                run(8, &KIND, &Budget::unlimited(), |i| {
-                    assert!(i != 5, "the injected panic");
-                })
-            })
+                run(
+                    8,
+                    &KIND,
+                    || false,
+                    |i| assert!(i != 5, "the injected panic"),
+                );
+            });
         }));
-        assert!(outcome.is_err());
+        let panic = outcome.expect_err("the task's panic");
+        assert_eq!(panic.downcast_ref(), Some(&"the injected panic"));
         assert!(pool.broadcast(|_| KIND.get()).into_iter().all(|set| !set));
     }
 
-    /// Spec: without room for the results' slots, no task runs and nothing stays charged.
+    /// Spec: once a run is stopped no task of it begins, in this round or a later one; before the
+    /// first, none at all.
     #[test]
-    fn a_run_without_room_runs_nothing() {
-        let budget = Budget::new(64);
-        let ran = AtomicUsize::new(0);
-        let refused = run(100, &KIND, &budget, |_| ran.fetch_add(1, SeqCst));
-        assert!(refused.is_err());
-        assert_eq!((ran.load(SeqCst), budget.used()), (0, 0));
+    fn a_stop_ends_a_run() {
+        for (stop_at, count) in [(3, 8), (0, 8), (0, 1)] {
+            let begun = AtomicUsize::new(0);
+            let stopped = || begun.load(SeqCst) >= stop_at;
+            let task = |_| begun.fetch_add(1, SeqCst);
+            let found = pool(1).install(|| run(count, &KIND, stopped, task));
+            assert_eq!((found.len(), begun.load(SeqCst)), (stop_at, stop_at));
+        }
     }
 }
