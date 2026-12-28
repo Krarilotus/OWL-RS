@@ -843,8 +843,9 @@ struct ImportReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     examples: Vec<QuarantineExample>,
     elapsed_ms: u128,
-    /// Why the stored shapes don't compile, whichever write stored them: while the SHACL gate is
-    /// on, data writes are refused until the shapes graph is repaired or cleared.
+    /// Why the stored shapes don't compile, as they are when the report is written and whichever
+    /// write stored them: while the SHACL gate is on, data writes are refused until the shapes
+    /// graph is repaired or cleared.
     #[serde(skip_serializing_if = "Option::is_none")]
     shapes_problem: Option<String>,
     /// The inferences recomputed after the load, where the repository reasons.
@@ -1179,6 +1180,11 @@ fn import_worker(
     }
 }
 
+/// Why the shapes `store` holds now don't compile, for an import's report.
+fn shapes_problem(store: &nrese_store::StoreService) -> Option<String> {
+    (store.shacl_gate_state().dont_compile()).map(str::to_owned)
+}
+
 fn import_report(
     store: &nrese_store::StoreService,
     loaded: &nrese_store::BulkLoadReport,
@@ -1211,7 +1217,7 @@ fn import_report(
             })
             .collect(),
         elapsed_ms: loaded.elapsed.as_millis(),
-        shapes_problem: store.shacl_gate_state().dont_compile().map(str::to_owned),
+        shapes_problem: shapes_problem(store),
         reasoning: reasoning.map(ReasoningRun::from),
     }
 }
@@ -1263,9 +1269,11 @@ fn start_import(
                         "the quarantine record couldn't be kept: {reason}.{} Don't {retry} it again.",
                         reason.published_note()
                     );
-                    Ok(
-                        serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load, "repaired": { "count": progress.repaired() } }),
-                    )
+                    let mut report = serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load, "repaired": { "count": progress.repaired() } });
+                    if let Some(why) = shapes_problem(&state.store()) {
+                        report["shapes_problem"] = why.into();
+                    }
+                    Ok(report)
                 }
                 None => Err(match after_load(progress, retry, Some(&error)) {
                     Some(detail) => JobFailure::Failed(detail),

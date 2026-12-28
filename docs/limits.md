@@ -707,8 +707,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   took 5 ms and 1.7 MB.
 - With the gate set to `report` or `enforce`, a write that leaves an uncompilable shapes graph
   unchanged is refused. A bulk load can store such shapes: the import's report then says why
-  they don't compile (`shapes_problem`), as do a warning of `nrese-server load` and the info's
-  `shacl`. Repair or replace the shapes graph to restore writes. A validation
+  they don't compile (`shapes_problem`; not where the import ends in an error), as do a warning
+  of `nrese-server load` and the info's `shacl`. Repair or replace the shapes graph to restore writes. A validation
   stopped by its budget fails the write in either mode.
 
 ## Memory and stopping

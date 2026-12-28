@@ -1658,6 +1658,33 @@ async fn published_import_job_warning_names_the_kept_quarantine() {
     );
 }
 
+/// Spec (docs/ops/http-api.md, the import): the report says why the stored shapes don't compile, in
+/// the info's words, also that of a job that is done although its quarantine record couldn't be
+/// kept, beside its warning of that.
+#[tokio::test]
+async fn an_import_job_whose_quarantine_record_failed_names_broken_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, store) = import_on_disk(dir.path(), |store| {
+        store.quarantine().fail_next_placement_sync();
+    });
+    let graph = urlencoding(nrese_store::DEFAULT_SHAPES_GRAPH);
+    let (_, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/repositories/nrese/import?async=true&graph={graph}"),
+        Some("application/n-triples"),
+        "<urn:S> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/shacl#PropertyShape> .\n\
+         <urn:S> <http://www.w3.org/ns/shacl#path> \"bad\" .\nthis is not a statement\n",
+    )
+    .await;
+    let started: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let job = finished(&app, started["path"].as_str().expect(&body)).await;
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(job["report"]["warning"].is_string(), "{job}");
+    let why = store.shacl_gate_state().not_counted.expect("broken shapes");
+    assert_eq!(job["report"]["shapes_problem"], why, "{job}");
+}
+
 /// An import job of the server's import directory that published, whose quarantine record
 /// couldn't be kept: done, its warning saying not to load the files again.
 #[tokio::test]
