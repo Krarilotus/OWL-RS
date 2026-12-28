@@ -591,7 +591,15 @@ fn listing(root: &std::path::Path) -> Result<Option<Vec<std::fs::DirEntry>>, Cat
 /// repair it.
 fn untold(path: &std::path::Path, error: &std::io::Error) -> String {
     format!(
-        "{}: {error}; whether it is a repository's folder can't be told, so it isn't opened. Repair: let the server's user search the folder of repositories, mount or restore what a link at that path leads to, or move it out of the way, then start again",
+        "{}: {error}; whether it is a repository's folder can't be told, so it isn't opened. Repair: mount or restore what a link at that path leads to, or move it out of the way, then start again",
+        path.display()
+    )
+}
+
+/// Why the entry `path` of `repositories/`, an empty folder, isn't opened, and how to repair it.
+fn empty(path: &std::path::Path) -> String {
+    format!(
+        "{}: the folder is empty, so it isn't opened as a repository (a volume that belongs there may not be mounted). Repair: mount the volume that belongs there and start again, or delete the repository",
         path.display()
     )
 }
@@ -713,6 +721,23 @@ impl Catalog {
                 if let Err(error) = folder {
                     unavailable(id, untold(&entry.path(), &error));
                     continue;
+                }
+                // A folder that holds nothing (a volume not mounted there, a creation cut off
+                // before its settings) is no repository: opened, writes would land in it.
+                match std::fs::read_dir(entry.path()).map(|mut inside| inside.next().is_none()) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        unavailable(id, empty(&entry.path()));
+                        continue;
+                    }
+                    Err(error) => {
+                        let why = format!(
+                            "{}: {error}; the folder can't be read, so it isn't opened",
+                            entry.path().display()
+                        );
+                        unavailable(id, why);
+                        continue;
+                    }
                 }
                 // A server's own store is left as it is.
                 if let Err(error @ crate::StoreError::OtherRole { .. }) =

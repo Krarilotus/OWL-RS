@@ -50,7 +50,10 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
   where nothing is at the path are there no other repositories. An entry with a repository's name
   of which it can't be told whether it is a folder (a link whose target is missing, or every entry
   of a folder the server's user may list but not search) is listed as unavailable, with its path
-  and the reason.
+  and the reason. So is a repository's folder that holds nothing at all, a volume not mounted there
+  for instance: nothing is written into it; mount the volume and start again, or delete the
+  repository. An empty `repositories/` can't be told from "no repositories": where that folder
+  itself is a mount point, make the server's start depend on the mount.
 - The same process serves the SPARQL endpoints, the console at `/console` (`/` redirects there)
   and the operator page at `/ops` (also at `/ui`).
 - For more queries, [read replicas](replication.md) follow a primary's log. Nothing partitions

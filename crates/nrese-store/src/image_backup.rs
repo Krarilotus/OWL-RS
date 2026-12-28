@@ -148,14 +148,14 @@ fn place_bytes(dir: &Path, name: &str, bytes: &[u8]) -> StoreResult<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        place::rename(&temporary, &path)?;
-        place::sync_dir(dir)
+        place::rename(&temporary, &path)
     })();
     if let Err(error) = placed {
         let _ = fs::remove_file(&temporary);
         return Err(io(error, &path));
     }
-    Ok(())
+    // Once renamed, the temporary name may be another backup's claim: not removed any more.
+    place::sync_dir(dir).map_err(|error| io(error, &path))
 }
 
 impl ImageManifest {

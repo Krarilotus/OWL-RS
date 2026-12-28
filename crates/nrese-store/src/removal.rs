@@ -204,7 +204,7 @@ pub(crate) fn decide(root: &Path, id: &str, synced: bool) -> Decision {
     let probed = mark(root, id).and_then(|mark| Ok((mark, present(&root.join(id))?)));
     match probed {
         Err(error) => Decision::Unavailable(format!(
-            "its removal marks {} and {} or its directory can't be read ({error}); neither opened nor deleted until a start can read them",
+            "its removal marks {} and {} or its directory can't be read ({error}); neither opened nor deleted until a start can read them. Repair: let the server's user read and search the folder of repositories, then start again",
             mark_file.display(),
             held_path(root, id).display()
         )),
