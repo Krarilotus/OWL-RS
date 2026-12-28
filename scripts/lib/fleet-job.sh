@@ -23,6 +23,11 @@
 #   fleet_job_now ID              how job ID stands: its state; `done` and `failed` only with results to read,
 #                                 else `never` (it ended at its start deadline, never started) or `lost`;
 #                                 `unknown` to the fleet; fails when the fleet doesn't answer
+#   fleet_holding COMMIT...       a commit with this checkout's files that has every COMMIT in its history: HEAD, else one of
+#                                 no branch, kept as refs/proofs/holding-ID until somebody deletes it
+#   fleet_comparison ID PURPOSE REASON EST_MIN RAM_GB REV WORD...
+#                                 the TOML of a job that compares two commits in a checkout of REV by the command WORD...:
+#                                 shareable, 4 cores, on any Linux host for tests (night.sh, release-diff/run.sh)
 #   q TEXT                        TEXT as a TOML string
 #
 # Silence is a call with no answer: no reply, a call that failed (whatever it printed), a timeout or
@@ -92,6 +97,39 @@ fleet_submit() {
   [ -n "$fleet_id" ] || fleet_say "the fleet refused it: $(tr -d '\r' < "$err" | tail -3)"
   rm -f "$err"
   [ -n "$fleet_id" ]
+}
+
+fleet_holding() {
+  local held commit parents=()
+  held=$(git rev-parse HEAD) || return 1
+  for commit; do git merge-base --is-ancestor "$commit" HEAD || parents+=(-p "$commit"); done
+  if [ ${#parents[@]} -gt 0 ]; then
+    held=$(git commit-tree "HEAD^{tree}" -p HEAD "${parents[@]}" -m "holds the commits of a comparison") \
+      && git update-ref "refs/proofs/holding-${held:0:9}" "$held" || return 1
+    fleet_say "its commits are in refs/proofs/holding-${held:0:9}: git update-ref -d it after the job"
+  fi
+  echo "$held"
+}
+
+fleet_comparison() {
+  local id=$1 purpose=$2 reason=$3 minutes=$4 gb=$5 rev=$6 words="" word
+  shift 6
+  for word; do words+="$(q "$word"), "; done
+  cat << END
+id = $(q "$id")
+group = "suite"
+kind = "owlrs.any"
+purpose = "$purpose"
+priority = 500
+priority_reason = $(q "$reason")
+est_min = $minutes
+step_deadline_min = 300
+start_deadline_min = 2880
+notify = false
+steps = [[${words%, }]]
+requires = { os = "linux", roles = ["test"], cores = 4, ram_gb = $gb }
+inputs = [{ name = "checkout", source = { git = $(q "$(fleet_repo)"), rev = "$rev" } }]
+END
 }
 
 # fleet_field NAME: the JSON answer on stdin's field NAME, `a.b` inside a (nothing: it has none).

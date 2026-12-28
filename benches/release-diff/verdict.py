@@ -1,8 +1,10 @@
-"""What the candidate answers differently from the last release (README.md): verdict.py ANSWERS ASKED RELEASE
+"""What the candidate answers differently from the last release (README.md): verdict.py ANSWERS ASKED RELEASE CANDIDATE
 
 Prints the report; writes every difference to differences.tsv beside ANSWERS. RELEASE is the last release's commit,
-whose docs a ground may quote. Exit: 1 a difference without its entry, or an entry or a control without its
+whose docs a ground may quote. Exit: 1 a loss or another answer without its entry, or an entry or a control without its
 difference; else 75 no verdict: too little was asked or answered, or the planted loss wasn't found; else 0.
+
+    verdict.py page REPORT COUNT [LINE...] [--cut]     what a head loses, answers and work, on one page: `page`
 """
 import gzip
 import hashlib
@@ -21,7 +23,12 @@ PROMISE = {"accepted": 3, "complete": 3, "explained": 3, "as asked directly": 3,
 # One of these for another, over the same rows, may stand in a group.
 GROUPED = ({"complete", "sound-only", "unsound", "not-certified"}, {"consistent", "unknown", "not-assessed"}, {"inconsistent", "unknown", "not-assessed"})
 DIRECTIONS = ("LESS", "OTHER", "MORE")
+LOSSES = ("LESS", "REFUSED", "SLOWER")
 CONTROLS = "plain/control"
+# What neither part asks: the page names it every time, as a silent gap reads as "all is well".
+UNASKED = ("time, where a count is blind: threads that wait for each other, many clients, disk, a cold start, several cores",
+           "peak and held memory, size on disk", "the number of requests to other servers", "SHACL, access rules, updates, stores on disk, upgrades")
+MOST = 12  # lines the page shows of one word; the files have them all
 
 
 def promise(word):
@@ -113,7 +120,7 @@ def unlisted(differences, entries, expected, ran, text_of):
 
 def premises(known, counts, asked, missed):
     """Why the run can't say that all is well: [] where enough was asked and answered, and the planted loss was found."""
-    why = [f"{name}: not asked" for name in known["input"] if name not in asked] + [f"the planted difference wasn't found: {name}" for name in missed]
+    why = [f"the planted difference wasn't found: {name}" for name in missed]
     for name in sorted(set(asked) - {CONTROLS}):
         want = known["input"].get(name, {})
         if asked[name] != {k: want.get(k) for k in asked[name]} or counts[name]["with rows"] < want["with_rows"]:
@@ -122,7 +129,49 @@ def premises(known, counts, asked, missed):
     return why + [f"{n} questions {what}" for what, n in many.items() if n > known["limit"][what]]
 
 
-def main(answers, asked, commit):
+def told(file):
+    """What a part says against the release: its word, the question or row, how it stands now, and what a user sees. FILE is an
+    answers job's differences.tsv, or a count's table as JSON (night.py)."""
+    text = Path(file).read_text(encoding="utf-8")
+    if str(file).endswith(".tsv"):
+        for direction, name, what, old, new, entry in (line.split("\t") for line in text.splitlines()):
+            word = "MORE" if direction == "MORE" else "REFUSED" if new.startswith("refused") else "LESS"
+            yield word if entry == "no entry" else "accepted by known.toml", name, new, f"{what}: {old} -> {new}"
+        return
+    for row in json.loads(text)["rows"]:
+        why = "; ".join(row["why"])
+        word = {"more": "SLOWER", "no longer fits": "REFUSED", "not comparable": "LESS", "unsteady": "not known",
+                "no count": "LESS" if why.startswith("after") else "not known"}.get(row["says"])
+        if not word and row["says"] != "planted" and row.get("change", 0) > 0.005:
+            word = "accepted by its bound in night.toml"
+        if word:  # a row the line has too is the head's own where it rose above the line
+            yield word, row["row"], f"{word}{' above the line' * bool(row.get('rose'))}", f"{100 * row['change']:+.2f} % instructions" if "change" in row else why
+
+
+def page(report, count, *line):
+    """The page (README.md, "One page"). LINE: the line's newest results, files as `told` reads them. Exit: 1 a loss that the line
+    doesn't have, with --cut any loss; else 75 where a part has no verdict; else 0."""
+    report, table, cut = Path(report), json.loads(Path(count).read_text(encoding="utf-8")), "--cut" in line
+    says = report.read_text(encoding="utf-8").splitlines() if report.exists() else ["NO VERDICT: the answers job left no report"]
+    mine, found = report.with_name("differences.tsv"), defaultdict(list)
+    has = {(name, new) for file in line if file != "--cut" for _, name, new, _ in told(file)}
+    for word, name, new, what in [*(told(mine) if mine.exists() else ()), *told(count)]:
+        found[word in LOSSES and (name, new) in has, word].append(f"{name}: {what}")
+    lost = {old: [(word, found[old, word]) for word in LOSSES if found[old, word]] for old in (False, True)}
+    print(f"{table['pair'] or 'no count'}: does this head lose anything against the last release?")
+    for title, some in (("New with this head", lost[False]), ("The line has it already", lost[True]),
+                        ("Fails nobody", [(word, some) for (_, word), some in found.items() if word not in LOSSES])):
+        print(f"\n{title}{':' if some else ': nothing'}")
+        for word, lines in some:
+            print("\n".join([f"{word}: {len(lines)}", *(f"    {x}" for x in lines[:MOST]), *["    ..."] * (len(lines) > MOST)]))
+    why = [x for x in says if x.startswith(("NO VERDICT", "ENTRY"))] + [f"NO VERDICT: the count: {table['planted'] or 'it has no figures'}"] * (table["planted"] != "found")
+    print("\n".join(["", *(x for x in says if x.startswith("NOT ASKED")), *(f"NOT ASKED: {crate}: no counted row runs it" for crate in table.get("without", [])),
+                     *(f"NOT ASKED: {kind}" for kind in UNASKED), "", *why]))
+    print("LESS THAN THE RELEASE" if lost[False] or cut and lost[True] else "" if why else "NOTHING LOST in what was asked")
+    return 1 if lost[False] or cut and lost[True] else 75 if why else 0
+
+
+def main(answers, asked, commit, candidate):
     known, asked = tomllib.loads(Path(__file__).with_name("known.toml").read_text(encoding="utf-8")), json.loads(Path(asked).read_text())
     counts, differences, groups = defaultdict(Counter), {}, defaultdict(list)
     with gzip.open(answers, "rt", encoding="utf-8") as lines:
@@ -148,7 +197,8 @@ def main(answers, asked, commit):
     print(f"the last release {versions[0]}, {commit[:9]}; the candidate {versions[1]}")
     for name, count in sorted(counts.items()):
         print(f"{name}: {asked[name]['questions']} questions: {dict(count)}")
-    controls = {f"{CONTROLS}/{n}#q": c for n, c in known["control"].items() if versions[0] in c.get("against", versions)}
+    controls = {f"{CONTROLS}/{n}#q": c for n, c in known["control"].items()
+                if "planted" in c or commit != candidate and versions[0] in c.get("against", versions)}
     missed = [n for n, c in controls.items() if "planted" in c and n not in differences]
     text_of = lambda path: subprocess.run(["git", "show", f"{commit}:{path}"], capture_output=True, encoding="utf-8").stdout
     left, wrong = unlisted(differences.values(), known.get("entry", []), {n: c["new"] for n, c in controls.items() if n not in missed}, asked, text_of)
@@ -157,15 +207,17 @@ def main(answers, asked, commit):
     for d in left:
         groups[DIRECTIONS.index(d["direction"]), d["input"], d["what"], d["group"]].append(d)
     print(f"\n{len(differences)} differences, {len(left)} without an entry")
+    lost = [d for d in left if d["direction"] != "MORE"]
     for (direction, name, what, group), some in sorted(groups.items()):
         print(f"{DIRECTIONS[direction]} {name}: {what}: {len(some)}" + f' (a group: number = {len(some)}, checksum = "{checksum(some)}")' * group)
         print("".join(f"    {d['id']}: {d['old']} -> {d['new']}\n" for d in some[:4]), end="")
     why = premises(known, counts, asked, missed)
-    print("\n".join([f"ENTRY {w}" for w in wrong] + [f"NO VERDICT: {w}" for w in why]))
-    print("DIFFERENT" if left or wrong else "" if why else "ALIKE OR LISTED")
-    return 1 if left or wrong else 75 if why else 0
+    print("\n".join([f"ENTRY {w}" for w in wrong] + [f"NO VERDICT: {w}" for w in why]
+                    + [f"NOT ASKED: {name}" for name in known["input"] if name not in asked]))
+    print("DIFFERENT" if lost or wrong else "" if why else "ALIKE, MORE OR LISTED")
+    return 1 if lost or wrong else 75 if why else 0
 
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
-    sys.exit(main(*sys.argv[1:]))
+    sys.exit(page(*sys.argv[2:]) if sys.argv[1] == "page" else main(*sys.argv[1:]))

@@ -1,46 +1,49 @@
 #!/usr/bin/env bash
-# What a candidate answers differently from the last release (README.md), as one fleet job.
+# Does a head lose anything against the last release: rows, completeness, an answer at all, or work (README.md)?
 #
-#   run.sh [CANDIDATE [RELEASE [INPUT,INPUT...]]]
+#   run.sh [HEAD [RELEASE [INPUT,INPUT...]]]     sends the answers job and the count job as one set; prints its name
+#   run.sh report SET [LINE...] [--cut]          one page, once both have ended; LINE: the line's newest results, an answers
+#                                                job's differences.tsv and a count's JSON (night.sh report JOB --json)
 #
-# By default this checkout's HEAD, the release night.toml names and every input (a part never ends with 0). FLEET_OWNER is
-# your own thread; RELEASE_DIFF_HOST names the hosts, comma-separated, else the private overlay's [fleet] list `night`.
+# By default this checkout's HEAD and the release night.toml names. The answers are asked whole, or by the inputs named; counted
+# are the rows of the crates that HEAD changes on the line, or all where it is on it. FLEET_OWNER is your own thread. A
+# lead's exit code follows what is new with the head; --cut, for a release, takes what the line has lost already too.
 set -uo pipefail
+from=$PWD
 cd "$(dirname "$0")/../.." || exit 2
-fleet_label=release-diff
+root=$PWD fleet_label=release-diff
 # shellcheck source=../../scripts/lib/fleet-job.sh
 . scripts/lib/fleet-job.sh
 fleet_ready || exit 2
-read -r release _ < <(python benches/count/night.py release)
-tool=$(git rev-parse HEAD) && candidate=$(git rev-parse -q --verify "${1:-HEAD}^{commit}") \
-  && release=$(git rev-parse -q --verify "${2:-$release}^{commit}") || { fleet_say "no such commit"; exit 2; }
-[ -z "$(git status --porcelain -- benches/release-diff)" ] || fleet_say "changes here that aren't committed don't run"
-# The job gets one checkout. A side that isn't in its history comes with a commit of no branch, which has this tree.
-if ! { git merge-base --is-ancestor "$candidate" "$tool" && git merge-base --is-ancestor "$release" "$tool"; }; then
-  tool=$(git commit-tree "$tool^{tree}" -p "$tool" -p "$release" -p "$candidate" -m "proof: ${candidate:0:9} against ${release:0:9}") \
-    && git update-ref "refs/proofs/release-diff-${tool:0:9}" "$tool" || exit 2
-  fleet_say "both sides are in refs/proofs/release-diff-${tool:0:9}: git update-ref -d it after the job"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "${tmp:?}"' EXIT
+if [ "${1:-}" = report ] && [ $# -ge 2 ]; then
+  set=${2#set:} best=(); shift 2
+  state=$(fleet_job_now "$set-answers")
+  case $state in done | failed | never | lost | cancelled) ;; *) fleet_say "$set-answers hasn't ended: it is ${state:-not known}"; exit 3 ;; esac
+  answers=$(timeout --kill-after=10 300 "$fleet_bin" results "$set-answers" --json 2> /dev/null | fleet_field path)
+  cd "$from" || exit 2
+  for file; do case $file in *.json) best=(--best "$file") ;; esac; done
+  bash "$root/benches/count/night.sh" report "$set-count" --json "${best[@]}" > "$tmp/count.json" || exit
+  python "$root/benches/release-diff/verdict.py" page "${answers:-$tmp}/report.txt" "$tmp/count.json" "$@"
+  exit
 fi
-IFS=', ' read -ra hosts <<< "${RELEASE_DIFF_HOST:-$(python -I benches/suite/suitekit/hosts.py fleet night 2> /dev/null | tr -d '\r')}"
-[ "${#hosts[@]}" -gt 0 ] || { fleet_say "no host: set RELEASE_DIFF_HOST or the overlay's [fleet] night"; exit 2; }
-listed=$(for host in "${hosts[@]}"; do q "$host"; echo -n ', '; done)
-job=$(mktemp)
-trap 'rm -f "$job"' EXIT
-cat > "$job" << END
-id = "release-diff-${candidate:0:9}-${release:0:9}-$(date +%s)"
-group = "suite"
-kind = "owlrs.any"
-purpose = "release"
-priority = 650
-priority_reason = "what a release candidate answers differently, before it is timed"
-est_min = 75
-step_deadline_min = 240
-notify = false
-pin_reason = "the shared Linux hosts these answers may use"
-steps = [["bash", "benches/release-diff/job.sh", "$release", "$candidate", $(q "${3:-all}")]]
-requires = { os = "linux", hosts = [${listed%, }], cores = 4, ram_gb = 12, disk_gb = 40 }
-inputs = [{ name = "checkout", source = { git = $(q "$(fleet_repo)"), rev = "$tool" } }]
-END
-fleet_submit "$job" || exit 1
-echo "$fleet_id"
-fleet_say "its report, once it has ended: report.txt in what \`fleet results $fleet_id\` names"
+read -r release _ < <(python benches/count/night.py release)
+head=$(git rev-parse -q --verify "${1:-HEAD}^{commit}") && release=$(git rev-parse -q --verify "${2:-$release}^{commit}") \
+  && line=$(git merge-base "$head" refs/remotes/origin/refactor/engine-v2) || { fleet_say "no such commit, or no line to compare with"; exit 2; }
+crates=all
+if [ "$line" != "$head" ]; then
+  crates=$(git diff --name-only "$line" "$head" -- crates | sed -nE 's#^crates/(rdf/)?(nrese-[^/]+)/(src/|Cargo).*#\2#p' | sort -u | paste -sd,)
+  [ -n "$crates" ] || { fleet_say "${head:0:9} changes no crate on the line: nothing of the product to compare"; exit 0; }
+fi
+[ -z "$(git status --porcelain -- benches/release-diff benches/count)" ] || fleet_say "changes here that aren't committed don't run"
+tool=$(fleet_holding "$release" "$head") || exit 2
+set=held-${head:0:9}-${release:0:9}-$(date +%s)
+{ printf '[set]\nid = "%s"\n\n[[job]]\n' "$set"
+  fleet_comparison "$set-answers" builder "what a head answers less than the last release" 75 7 "$tool" bash benches/release-diff/job.sh "$release" "$head" "${3:-all}"
+  printf '\n[[job]]\n'
+  fleet_comparison "$set-count" builder "what a head does more work for than the last release" 90 6 "$tool" bash benches/count/night-job.sh "$release" "$head" "$crates"
+} > "$tmp/set.toml"
+fleet_submit "$tmp/set.toml" || exit 1
+echo "$set"
+fleet_say "its page, once both have ended: bash benches/release-diff/run.sh report $set"

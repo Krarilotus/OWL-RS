@@ -82,10 +82,10 @@ def listed(crates: str = "all") -> dict[str, dict]:
     if crates == "all":
         return rows
     asked = set(crates.split(","))
-    if missing := asked - {crate for row in rows.values() for crate in row["crates"]}:
-        full = [f"nrese-{crate}" for crate in sorted(missing) if any(f"nrese-{crate}" in row["crates"] for row in rows.values())]
-        hint = f"the name is {', '.join(full)}" if full else "leave it out, and say so beside the table"
-        raise ValueError(f"no row covers {', '.join(sorted(missing))}: {hint}")
+    known = {file.parent.name for file in (HERE.parents[1] / "crates").glob("**/Cargo.toml")}
+    if unknown := asked - known:
+        full = [f"nrese-{crate}" for crate in sorted(unknown) if f"nrese-{crate}" in known]
+        raise ValueError(f"no such crate: {', '.join(sorted(unknown))}{f': the name is ' * bool(full)}{', '.join(full)}")
     planted = {x for name, row in rows.items() if "planted" in row for x in (name, row["planted"])}
     return {name: row for name, row in rows.items() if name in planted or asked & set(row["crates"])}
 
@@ -114,6 +114,8 @@ def command(name: str, row: dict, side: str, calls: int, files: dict, work: Path
     args = ["./lab", "--load", data, "--threads", "1", "--timeout-s", "800", *row.get("args", [])]
     if "rules" in row:
         args += ["--rules", f"../rules/{row['rules']}.n3"]
+    if "quarantined" in row:
+        args += ["--quarantined", str(row["quarantined"] * (2 if source == files.get(row.get("twice")) else 1))]
     if "commits" in row:
         lines = Path(f"{source}{row['commits']}").read_text(encoding="utf-8").splitlines()[:calls]
         if len(lines) != calls:
@@ -226,9 +228,14 @@ def count(key: tuple, argv: list[str], flags: list[str], hashes: dict, work: Pat
     return "\t".join(map(str, (*key, counted[1] if counted else 0, code, says)))
 
 
+def without(crates: str) -> list[str]:
+    """Those of CRATES that no row runs: the table names them, as nothing was counted for them."""
+    return [] if crates == "all" else sorted(set(crates.split(",")) - {crate for row in listed().values() for crate in row["crates"]})
+
+
 def plan(crates: str) -> dict:
     """What a job counts, for its report: the list may have changed by then."""
-    return {"start": START, "code": simulated(), "runs": RUNS, "release": release(), "first": release("first"), "crates": crates, "of": len(listed()), "rows": listed(crates)}
+    return {"start": START, "code": simulated(), "runs": RUNS, "release": release(), "first": release("first"), "crates": crates, "without": without(crates), "of": len(listed()), "rows": listed(crates)}
 
 
 def job(crates: str, work: Path, out: Path) -> None:
@@ -468,7 +475,7 @@ def labs(out: Path) -> str:
 def night(job_id: str, given: object, best: list[str] = ()) -> dict:
     """The report of JOB from the fleet's answer, as data: its pair, tools, and every row in the table's order, each held
     against its best in the files BEST, earlier reports."""
-    said = {"job": job_id, "pair": "", "itself": False, "where": "", "tool": "", "lab": "", "labs": "", "planted": "", "crates": "all", "start": "", "release": release(), "first": None, "rows": []}
+    said = {"job": job_id, "pair": "", "itself": False, "where": "", "tool": "", "lab": "", "labs": "", "planted": "", "crates": "all", "without": [], "start": "", "release": release(), "first": None, "rows": []}
     given, rows, tool = given if isinstance(given, dict) else {}, listed(), ""
     said["of"] = len(rows)
     state = (given.get("result") or {}).get("state")
@@ -481,7 +488,7 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
             ended = (out / "refused.txt").exists() or (out / "broken.txt").exists()
             plan = {"runs": RUNS, "release": release(), "rows": rows} if ended else json.loads((out / "plan.json").read_text(encoding="utf-8"))
             rows, said["release"], said["crates"] = plan["rows"], plan["release"], plan.get("crates", "all")
-            said["of"], said["start"], said["first"] = plan.get("of", len(rows)), plan.get("start", ""), plan.get("first")
+            said["of"], said["start"], said["first"], said["without"] = plan.get("of", len(rows)), plan.get("start", ""), plan.get("first"), plan.get("without", [])
             (tool, said["lab"]), said["labs"] = ((out / "tool.txt").read_text(encoding="utf-8").split() + [""])[:2], labs(out)
             said["tool"] = tool[:9]
             before, after = (out / "pair.txt").read_text(encoding="utf-8").split()
@@ -538,7 +545,7 @@ def table(said: dict) -> str:
     pair = said["pair"].replace(short, f"{said['release']['name']} ({short})")
     more, within, unknown = (sum(row["says"] in says for row in rows) for says in (MORE, ("more, within its bound",), UNKNOWN))
     astray = sum("took another route" in " ".join(row.get("why", [])) for row in rows)
-    part = "" if said["crates"] == "all" else f"Only {said['crates']}: "
+    part = "" if said["crates"] == "all" else f"Only {said['crates']}{f', no row runs ' * bool(said['without'])}{', '.join(said['without'])}: "
     of = f" of {said['of']}" if part else ""
     held = [row["rose"] for row in rows if "rose" in row]
     best = f"{sum(held)} of the {len(held)} rows with a best rose above it" if held else f"{'the tool has changed since the earlier tables, so ' if said['changed'] else ''}no row has a best to compare with"

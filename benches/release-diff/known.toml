@@ -11,6 +11,7 @@ unanswered = 3 # questions neither release answers
 # What is asked, so that a changed or lost question shows; `with_rows` is the least the last release answers with rows.
 [input]
 "plain/dump" = { questions = 9660, checksum = "20fd6bd7a452253d", with_rows = 4489 }
+"plain/witness" = { questions = 2, checksum = "f1715bd91d0f0217", with_rows = 0 }
 "plain/service" = { questions = 9660, checksum = "da183fb4ad8817ec", with_rows = 4489 }
 "union/dump" = { questions = 9660, checksum = "cd70d53ff7e1e2ed", with_rows = 4489 }
 "owl2-rl/dump" = { questions = 9660, checksum = "3ebfb3415733be5a", with_rows = 4820 }
@@ -24,6 +25,10 @@ unanswered = 3 # questions neither release answers
 "owl2-dl/random" = { questions = 2092, checksum = "9fb39e54c1809de5", with_rows = 784 }
 "owl2-rl/random" = { questions = 1492, checksum = "7a34b2c948c0fe2c", with_rows = 438 }
 "owl2-ql/random" = { questions = 1492, checksum = "7753e3cea84d6369", with_rows = 463 }
+
+# Single questions beside the drawn ones, each with its small store; `mode`: `plain`, or a regime. Asked and compared like any other.
+[witness]
+call-behind-a-filter-nobody-passes = { mode = "plain", data = "@prefix nrv: <urn:nrese:vector:> . :x :embedding '[1,0]'^^nrv:vector ; :o 1 . :y :embedding '[0,1]'^^nrv:vector ; :o 2 .", query = "PREFIX nrv: <urn:nrese:vector:> SELECT * { { SELECT * { ?x :embedding ?v . SERVICE nrv:search { ?v nrv:near '[1,0]'^^nrv:vector ; nrv:k 10 } SERVICE <http://127.0.0.1:9/query> { ?x :o ?o } } } FILTER(?x = :none) }" }
 
 # Known differences with the candidate's exact answer. `against`: the releases that show it. `planted`: what the candidate
 # is asked in place of `query`, so it shows against every release and proves that the run can see a loss.

@@ -1,21 +1,41 @@
-# What a candidate answers differently from the last release
+# Does a head lose anything against the last release?
 
-One fleet job asks the last release and a candidate the same questions over HTTP and lists every answer that differs.
-It runs once for each release candidate, before anything is timed. A lost row, a weaker word, a larger explanation or a
-new refusal stops the candidate unless [known.toml](known.toml) has it with its reason.
+One command asks whether a head answers what the last release answers, as completely, and for as little work. It sends two
+fleet jobs and makes one page of them: **the answers,** the same questions to both over HTTP, and **the count** of the
+instructions each takes for the catalogue's cases ([count](../count/README.md)).
 
     export FLEET_OWNER=t3:<your own thread>
-    bash benches/release-diff/run.sh [CANDIDATE [RELEASE [INPUT,INPUT...]]]    # prints the job's name
-    fleet results JOB                                                         # report.txt, differences.tsv, answers.jsonl.gz
+    bash benches/release-diff/run.sh [HEAD [RELEASE [INPUT,INPUT...]]]    # sends both jobs, prints the set's name
+    bash benches/release-diff/run.sh report SET [LINE...] [--cut]         # the page, once both have ended
 
-By default the candidate is this checkout's HEAD, and the release is the one [night.toml](../count/night.toml) names.
-Another release, such as one whose commits aren't on this line, is the second argument. The job is shareable: 4 cores,
-12 GB, any Linux host the private overlay lists.
+By default the head is this checkout's, and the release is the one [night.toml](../count/night.toml) names. The answers are
+asked whole, or by the inputs named. Counted are the rows of the crates that the head changes on the line, or all rows where
+the head is on it. Both jobs are shareable, on any Linux host for tests.
+
+## One page
+
+| Word | Means |
+|---|---|
+| LESS | fewer rows, a weaker word, or another answer |
+| REFUSED | an error where there was an answer, or a memory limit that no longer suffices |
+| SLOWER | a counted row beyond its bound. The count flags it; how much time it is, only a clock says |
+| MORE, accepted, not known | printed, and fail nobody: a row won, a difference that `known.toml` or a row's own bound accepts, a row whose equal runs lie too far apart |
+| NOT ASKED | the kinds that neither part asks, by name, the inputs left out, and the head's crates that no counted row runs |
+
+**Two lists: "new with this head" and "the line has it already".** The second comes from LINE, the line's newest results: an answers
+job's `differences.tsv` and a count's JSON (`night.sh report JOB --json`). The command ends with 1 for a loss in the first list,
+with `--cut`, for a release, for one in either; else with 75 where a part has no verdict, else with 0. A counted row that the line
+has lost too is the head's own again where it rose above the line.
+
+## The answers alone
+
+A lost row, a weaker word, a larger explanation or a new refusal is a loss unless [known.toml](known.toml) has it with its
+reason. `fleet results SET-answers` has its report.txt, differences.tsv and answers.jsonl.gz.
 
 | End | Means |
 |---|---|
-| 0 | alike, or every difference is listed |
-| 1 | a difference without an entry, or an entry or a control whose difference is gone; this comes before 75 |
+| 0 | alike, or every loss is listed; what the candidate answers more is printed |
+| 1 | a loss or another answer without an entry, or an entry or a control whose difference is gone; this comes before 75 |
 | 75 | no verdict: a build or the last release's server failed, other questions were asked than `known.toml` says, too few had rows, the last release disagreed with itself or neither release answered too often, or the planted loss wasn't found |
 
 ## What is asked
@@ -24,6 +44,7 @@ Another release, such as one whose commits aren't on this line, is the second ar
 |---|---|---|---|
 | `plain/dump`, `union/dump`, `owl2-rl/dump`, `owl2-ql/dump` | the random data sets of the differential tests ([the dump](../oracle/README.md)); under `union` in two named graphs; under a regime with a few schema statements | reasoning off, off with the union default graph, `owl2-rl`, `owl2-ql` | the tests' random queries |
 | `plain/service` | the same | reasoning off | each query through `SERVICE` to the server itself, held against its own direct answer |
+| `plain/witness` | a small store each, in `known.toml` | reasoning off | single questions beside the drawn ones |
 | `MODE/grid` | every datatype in up to eight small stores: named, with a value, with an impossible one, beside a class hierarchy | `owl2-dl`, `owl2-rl`, `owl2-ql` | reads, the store's consistency; under `owl2-dl` also `/classification` and `/realisation`; `/explain` in the hierarchy stores |
 | `MODE/w3c` | the W3C OWL 2 test cases' ontologies, as published, without their imports | the same | every statement, and up to 12 names of each as a class and as a property |
 | `MODE/random` | 300 random ontologies, by the generator and sizes of the DL oracle check | the same | two to four random patterns each |
@@ -37,7 +58,7 @@ The checkout that starts the job makes the cases, once for both sides. Whether a
   else, answers in two ways itself, or never answers what the last release answered once, differs.
 - **LESS:** fewer rows, a weaker word (`complete`, `sound-only`, `unsound`), a refusal, an unreadable answer or an ended server
   where there was an answer, fewer explanations or one that names more statements. **MORE** is the reverse, **OTHER** neither, such
-  as as many but other rows. All three need an entry.
+  as as many but other rows. LESS and OTHER need an entry.
 - **A server that ends right after an answer has ended on it,** or on the next question if it takes a moment. Where that is
   the next store, the store is loaded and asked all the same. A candidate that can't start, or ended or hung 20 times, isn't
   started again: every later store says "the server ended".
@@ -58,13 +79,14 @@ or consistency for another over the same rows (never `consistent` for `inconsist
 same words, with none gone. A lost row, a refusal, an ended server and a lost or larger explanation are listed one by one.
 
 The controls are known differences with the candidate's exact answer, each against the releases that show it; one that is gone
-fails like an entry. Against any other release the same question counts like the rest. One is planted: the candidate is asked
+fails like an entry. Against any other release the same question counts like the rest, and where the release
+is held against itself none is expected. One is planted: the candidate is asked
 another question, so a row lost behind `SERVICE` is there to find whatever the release. Without it there is no verdict.
 
 ## What it can't see
 
 The library's own entailment questions, a `/classification` stopped early, `/explain` beyond the hierarchy stores, speed, logs, SHACL,
-access rules, updates, stores on disk and upgrades. The W3C SPARQL cases aren't asked: they have their own suite. Ten W3C
+access rules, updates, stores on disk and upgrades. The page names these kinds each time. The W3C SPARQL cases aren't asked: they have their own suite. Ten W3C
 ontologies are left out by name in [cases.py](cases.py): the last release's server ended or stayed silent on nine of them, and one
 passes the run's memory cap of 3 GiB a server. A fault both releases have doesn't show. Some stores ask little: 131 of the 456 W3C ontologies have no name to ask about, only every
 statement and their state, and under `owl2-dl` both releases refuse 110 of them and 43 of the random ones.

@@ -43,7 +43,7 @@ for log in "$work"/run/*/*.log; do # SETTINGS/ARM.log
 done
 [ "$end" = 0 ] || no_verdict "a server or the driver failed (logs/ask.log)"
 awk '{ printf "peak %d MiB\n", $1 / 1048576 }' "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.peak" >> "$out/builds.txt"
-python3 benches/release-diff/verdict.py "$out/answers.jsonl.gz" "$out/asked.json" "$release" > "$out/report.txt" 2> "$out/logs/verdict.log"
+python3 benches/release-diff/verdict.py "$out/answers.jsonl.gz" "$out/asked.json" "$release" "$candidate" > "$out/report.txt" 2> "$out/logs/verdict.log"
 end=$?
 [ -s "$out/logs/verdict.log" ] && no_verdict "the comparison failed: $(tail -1 "$out/logs/verdict.log")"
 head -c 20000 "$out/report.txt"
