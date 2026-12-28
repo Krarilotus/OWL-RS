@@ -702,6 +702,18 @@ class Report(unittest.TestCase):
         self.asked["fits"]["before"] = {"answer": "", "error": "memory limit"}
         self.assertEqual(self.report()["fits"]["says"], "no count")
 
+    def test_a_row_that_a_side_was_not_asked_has_no_count(self):
+        # A missing answer is no answer, for a read under a limit and for a counted row alike.
+        for name in ("fits", "other", "after"):
+            for sides in (("before",), ("after",), night.SIDES):
+                with self.subTest(name, sides=sides), mock.patch.dict(self.asked, {name: {side: x for side, x in self.asked[name].items() if side not in sides}}):
+                    row = self.report()[name]
+                    self.assertEqual((row["compared"], row["says"], row["why"]), (False, "no count", [f"{side} wasn't asked" for side in sides]))
+        with mock.patch.dict(self.asked):
+            del self.asked["fits"]
+            self.assertEqual(self.report()["fits"]["says"], "no count")
+        self.assertEqual(self.report()["fits"]["says"], "fits")
+
     def test_one_program_is_compared_only_where_one_commit_was_asked_for_twice(self):
         self.sums = "1" * 64 + "  before\n" + "1" * 64 + "  after"
         self.assertEqual(self.report()["star"]["says"], "no more", "the labs aren't one program")
