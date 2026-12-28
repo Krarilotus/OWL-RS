@@ -130,7 +130,8 @@ fn a_replica_is_never_quarantined_by_an_owl2_dl_verdict() {
     crate::support::load_past_the_pipeline(&primary, &format!("{PREFIXES}\n{}", clash()));
     let manifest = primary.backup_image(image.path()).expect("image");
     let file = image.path().join(&manifest.file);
-    nrese_store::image_backup::place_image(&file, manifest, replica_dir.path()).expect("placed");
+    nrese_store::image_backup::place_image(&file, manifest, replica_dir.path(), None)
+        .expect("placed");
     drop(primary);
     let dl = pipeline_of(StoreConfig {
         replica: true,

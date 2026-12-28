@@ -1758,9 +1758,10 @@ impl StoreService {
         under_dl.then(|| PublicationBasis::dl_status(snapshot))?
     }
 
-    /// Whether a version's known OWL 2 DL `verdict` quarantines it: a clash, but on a replica.
+    /// Whether a version's known OWL 2 DL `verdict` quarantines it: a clash. Never on a replica: it
+    /// takes no write and vouches for no version, so no check records a verdict there.
     pub(crate) fn dl_holds(&self, verdict: Option<&crate::dl::Verdict>) -> bool {
-        !self.config.replica && verdict == Some(&crate::dl::Verdict::Inconsistent)
+        verdict == Some(&crate::dl::Verdict::Inconsistent)
     }
 
     /// [`Self::consistency`] of `snapshot`'s version, reusing its literal check when supplied.
