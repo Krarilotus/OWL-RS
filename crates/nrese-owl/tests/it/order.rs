@@ -316,13 +316,10 @@ fn shuffled(statements: &[Statement], rng: &mut Rng) -> Vec<Statement> {
 /// fails the test, which would state nothing of it; a kind whose set differs is shown by the
 /// fewest statements that still show it, in both orders.
 #[test]
-fn what_the_reader_leaves_out_is_the_same_in_every_order() {
+fn seeded_what_the_reader_leaves_out_is_the_same_in_every_order() {
     const GRAPHS: usize = 200;
     const ORDERS: usize = 6;
-    let seed: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
+    let seed = nrese_seed::seed().unwrap_or(0);
     let mut rng = Rng::new(seed ^ 0x006f_7264_6572);
     let mut table = Table::default();
     let (mut reached, mut twice, mut facets) = ([0usize; KINDS.len()], 0, [0usize; 4]);

@@ -59,7 +59,10 @@ fn every_default_is_pinned() {
             documents_per_probe: 10,
         },
         total_query_memory_bytes: (8 * GIB) as usize,
-        pattern_text_bytes: 256 << 10,
+        pattern_limits: nrese_sparql::value::PatternLimits {
+            text: 256 << 10,
+            work: 134_217_728,
+        },
         process_memory_bytes: ProcessMemory::Bytes(12 * GIB),
         huge_pages: nrese_store::memory::HugePages::On,
         reasoning_release: false,
@@ -336,7 +339,7 @@ fn parse_dockerfile_env(dockerfile: &str) -> Vec<(String, String)> {
 /// The example configuration files in the repository parse cleanly and keep their exact
 /// effective values; each file is read directly from the repository tree.
 #[test]
-fn repository_example_configs_are_accepted() {
+fn checkout_repository_example_configs_are_accepted() {
     // Minimal TOML example in docs/ops/config-reference.md.
     let reference = include_str!("../../../../docs/ops/config-reference.md");
     let section = reference

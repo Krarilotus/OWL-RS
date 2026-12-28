@@ -26,7 +26,7 @@ Known bypasses:
 - `crates/nrese-dl/src/tableau/engine.rs:489`: Wrapping saturation counter checks time and memory every 4096 steps.
 - `crates/nrese-sparql/src/native/mod.rs:5501`: Probe loop polls cancellation every 4096 input rows, then accounts output growth.
 - `crates/nrese-sparql/src/native/spatial.rs:1693`: Local 1024-row `Context::check` cadence.
-- `crates/nrese-sparql/src/native/wcoj.rs:488`: Private 1024-candidate poll combines sibling cancellation and caller callback.
+- `crates/nrese-sparql/src/native/wcoj.rs:1277`: Private poll each 4096 units, one count for all levels of a join, combines sibling cancellation and caller callback.
 - `crates/nrese-store/src/dl/query/gap.rs:89`: Lower-row hash construction cancellation every 1024 rows.
 - `crates/nrese-store/src/dl/query/gap.rs:108`: Upper-row term collection repeats the same cadence.
 - `crates/nrese-store/src/dl/query/gap.rs:131`: Candidate selection repeats the same cadence.

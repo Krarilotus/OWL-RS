@@ -14,7 +14,7 @@ const LIMITS: DraftLimits = DraftLimits {
     max_seconds: 30.0,
     max_results: 10,
     max_triples: 1_000,
-    pattern_text: None,
+    pattern_limits: nrese_sparql::value::PatternLimits::DEFAULT,
 };
 
 fn ex(name: &str) -> String {

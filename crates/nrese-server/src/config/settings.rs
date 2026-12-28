@@ -1267,8 +1267,16 @@ pub(super) const PATTERN_TEXT: Setting = setting(
     "budgets.pattern_text",
     "NRESE_PATTERN_TEXT",
     Limit(Some(Bytes)),
-    Unset::Bytes(nrese_sparql::value::Patterns::TEXT as u64),
-    "The text of a regular expression in a query, an update or a shape (0 or unlimited: none).",
+    Unset::Bytes(nrese_sparql::value::PatternLimits::DEFAULT.text as u64),
+    "The text of a regular expression in a query, an update or a shape (0 or unlimited: any length).",
+);
+
+pub(super) const PATTERN_WORK: Setting = setting(
+    "budgets.pattern_work",
+    "NRESE_PATTERN_WORK",
+    Limit(None),
+    Unset::Number(nrese_sparql::value::PatternLimits::DEFAULT.work as u64),
+    "The work to compile a regular expression's character classes and alternatives, in steps, by estimate (0 or unlimited: any).",
 );
 
 pub(super) const MAX_UPDATE_BYTES: Setting = setting(
@@ -1747,6 +1755,7 @@ pub const SETTINGS: &[Setting] = &[
     GRAPH_WRITE_TIMEOUT_MS,
     MAX_QUERY_BYTES,
     PATTERN_TEXT,
+    PATTERN_WORK,
     MAX_UPDATE_BYTES,
     MAX_RDF_UPLOAD_BYTES,
     QUERY_CACHE_BYTES,
@@ -2110,7 +2119,7 @@ mod tests {
     /// the full cell-by-cell bidirectional contract runs in `test_settings_reference.py`
     /// against `crates/nrese-server/src/config/registry.json`.
     #[test]
-    fn the_reference_documents_every_setting() {
+    fn checkout_the_reference_documents_every_setting() {
         let reference = include_str!("../../../../docs/ops/config-reference.md");
         let mut missing = Vec::new();
         for setting in SETTINGS {

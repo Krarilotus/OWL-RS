@@ -2031,7 +2031,7 @@ impl<'a> Context<'a> {
             evaluator: Evaluator::with_base(base.cloned()).within(
                 Arc::clone(&budget),
                 options.resources.cancellation.clone(),
-                options.resources.pattern_text,
+                options.resources.pattern_limits,
             ),
             aliases: RefCell::default(),
             alias_mark: Cell::default(),
@@ -5320,7 +5320,7 @@ impl<'a> Context<'a> {
         let width = vars.len();
         let rows = wcoj::SAMPLE_ROWS;
         let query = wcoj::Query::new(&self.snapshot, self.model, patterns, width, rows);
-        Some(query.estimate())
+        Some(query.estimate(&self.read_stop()))
     }
 
     /// A cyclic BGP by a worst-case-optimal join ([`wcoj`]); `None` if it isn't cyclic.

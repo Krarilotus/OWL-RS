@@ -332,7 +332,7 @@ fn a_delete_from_the_middle_of_a_chain_reads_in_proportion_to_the_pairs_it_takes
 /// or through a property below it, on cyclic graphs of eight nodes: the maintained pairs are
 /// a rematerialisation's.
 #[test]
-fn edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed() {
+fn seeded_edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed() {
     let mut next = rng(0x5ec1_05ed);
     let mut both = 0;
     for case in 0..test_cases(300, 5000) {
@@ -385,7 +385,7 @@ fn edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed() {
 /// A quarter of the cases are led to the third: the declaration comes back in the first round,
 /// and the edge that closes a new pair, from a node that lost none, only in the second.
 #[test]
-fn a_declaration_lost_or_given_beside_changed_edges_keeps_a_transitive_property_closed() {
+fn seeded_a_declaration_lost_or_given_beside_changed_edges_keeps_a_transitive_property_closed() {
     const WAYS: [&str; 2] = ["ex:p rdf:type owl:TransitiveProperty", "ex:p rdf:type ex:S"];
     let mut next = rng(0x7a5_1e55);
     let (mut lost, mut given, mut regained) = (0, 0, 0);
