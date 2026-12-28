@@ -557,6 +557,29 @@ fn valid(id: &str) -> bool {
         && !device
 }
 
+/// The entries of the folder of repositories `root`; `None` where it isn't there (no
+/// repositories). Any other error of the listing, whole or of one entry, ends the start: a
+/// repository whose entry can't be read would be neither served nor listed unavailable.
+fn listing(root: &std::path::Path) -> Result<Option<Vec<std::fs::DirEntry>>, CatalogError> {
+    let unlisted = |error: std::io::Error| {
+        CatalogError::Store(format!(
+            "{}: {error}; its repositories can't be listed, so the server doesn't start. Repair: let the server's user read that folder, or move what lies at its path out of the way, then start again",
+            root.display()
+        ))
+    };
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unlisted(error)),
+    };
+    #[cfg(test)]
+    let entries = entries.map(removal::tests::listed);
+    entries
+        .collect::<std::io::Result<_>>()
+        .map(Some)
+        .map_err(unlisted)
+}
+
 /// Whether a directory of `repositories/` named `id` is a repository an earlier version
 /// created: letters, digits, `-`, `_` and `.`, at most 64, not `.` or `..` (the rule
 /// before 3 October 2026). It is opened as it is, though [`valid`] refuses new ones like it
@@ -578,7 +601,8 @@ impl Catalog {
     /// ([`Effective`]: its own reasoning, and its store's modes), and on disk the others found
     /// under `repositories/` of its data directory (one that fails to open is logged and listed
     /// unavailable, with why: [`Self::unavailable`]). The default's own reasoning is the default's alone: the others keep the
-    /// server's.
+    /// server's. A folder `repositories/` that is there but can't be listed, whole or one of
+    /// its entries, is an error ([`CatalogError::Store`], naming the folder).
     pub fn open(store: StoreService, reasoner: ReasonerService) -> Result<Self, CatalogError> {
         let template = store.config().clone();
         let runtime = Arc::clone(store.runtime());
@@ -613,15 +637,12 @@ impl Catalog {
             rebuild_hold: Arc::default(),
         };
         if let Some(root) = &repositories.root
-            && let Ok(entries) = std::fs::read_dir(root)
+            && let Some(entries) = listing(root)?
         {
             // Once, before anything is cleared or swept: what earlier runs did here is durable.
             let synced = crate::metadata::sync(root)
                 .inspect_err(|error| tracing::warn!(dir = %root.display(), %error, "folder not synced: no old trash deleted and no removal mark beside no directory cleared at this start"))
                 .is_ok();
-            #[cfg(test)]
-            let entries = entries.map(removal::tests::listed);
-            let entries: Vec<_> = entries.flatten().collect();
             let name = |entry: &std::fs::DirEntry| entry.file_name().to_str().map(str::to_owned);
             // Removals that didn't finish (files still held when they ran): finished now.
             for entry in entries

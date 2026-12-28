@@ -43,7 +43,10 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
   before it changes the default repository or, as a replica, asks for an image: if one of the two is
   refused, it doesn't start, and what was refused is as it was. (Its own store may have its
   `store.role` by then.) Another repository that is refused is listed as unavailable with the
-  message, or left out where its file says `role system`, and the server runs on.
+  message, or left out where its file says `role system`, and the server runs on. A folder
+  `repositories/` that is there but can't be listed, whole or one of its entries, stops the start
+  with the folder's path and the reason: a repository that can't be seen would be neither served
+  nor listed. Without that folder there are no other repositories.
 - The same process serves the SPARQL endpoints, the console at `/console` (`/` redirects there)
   and the operator page at `/ops` (also at `/ui`).
 - For more queries, [read replicas](replication.md) follow a primary's log. Nothing partitions
