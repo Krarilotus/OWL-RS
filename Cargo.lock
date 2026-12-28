@@ -1175,6 +1175,7 @@ dependencies = [
  "nrese-rdf",
  "nrese-rdf-io",
  "nrese-vector",
+ "nrese-xsd",
  "parking_lot",
  "rayon",
  "rust-stemmers",
@@ -1222,6 +1223,7 @@ dependencies = [
  "nrese-exec",
  "nrese-rdf",
  "nrese-rdf-io",
+ "nrese-xsd",
 ]
 
 [[package]]

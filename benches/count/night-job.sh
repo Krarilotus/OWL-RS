@@ -4,7 +4,9 @@
 #
 # The tool's commit lends both sides its runner, its perf lab and its build settings. The lab is an example, so
 # it also turns on what its side's dev-dependencies name: lab-features-SIDE.txt holds that for the report.
-# Results ($FLEET_OUT): job.sh's, lab-sha256.txt, tool.txt, and night.py's asked.json and plan.json.
+# Results ($FLEET_OUT): pair.txt, host.txt, tools-SIDE.txt, sha256.txt, lab-sha256.txt, tool.txt, counts.tsv (side, row, calls,
+# run, instructions, exit, answer), refused.txt (why the sides can't be compared), broken.txt (what of the runner's own checks
+# failed), night.py's asked.json and plan.json, logs/, and last of all `complete`. Without it there is no count.
 set -euo pipefail
 before=$1 head=$2 crates=$3 out=$FLEET_OUT here=$PWD
 # Where `build` takes the runner from.

@@ -133,19 +133,27 @@ crates_told() {
 # (scripts/lib/gate-key.sh gate_covering; benches/suite/tests/test_push_tier_monotone.py).
 reaches_no_crate() { ! printf '%s\n' "$@" | grep -qE "$EVERY_CRATE|^crates/"; }
 
+# The format of the crates `files` touch (of all, where changed_crates would name all), for a commit: push and quick
+# check every crate's.
+fmt_changed() {
+  local -a which=(--all)
+  printf '%s\n' "$@" | grep -qE "$EVERY_CRATE" || mapfile -t which < <(crates_of "$@" | sed 's/^/--package=/')
+  [ ${#which[@]} -eq 0 ] || cargo fmt "${which[@]}" --check
+}
+
 # The workspace crates (directories with a Cargo.toml under crates/) that `files` touch.
 crates_of() {
   local file dir name
   declare -A seen=()
   for file in "$@"; do
-    dir=$(dirname "$file")
-    while [ "$dir" != . ] && [ "$dir" != / ]; do
-      if [ -f "$dir/Cargo.toml" ] && [[ "$dir" == crates/* ]]; then
+    dir=${file%/*}
+    while [[ "$dir" == crates/* ]]; do
+      if [ -f "$dir/Cargo.toml" ]; then
         name=$(sed -n 's/^name = "\(.*\)"/\1/p' "$dir/Cargo.toml" | head -1)
         [ -n "$name" ] && [ -z "${seen[$name]:-}" ] && { seen[$name]=1; echo "$name"; }
         break
       fi
-      dir=$(dirname "$dir")
+      dir=${dir%/*}
     done
   done
 }
@@ -1036,7 +1044,7 @@ fi
 
 case "$mode" in
   commit)
-    # Checks of a few seconds, with no build: rustfmt, and for the files changed against HEAD
+    # Checks of a few seconds, with no build, for the files changed against HEAD: their crates' format,
     # their lock files, Docker names and the bench harness's format. The compile, the lints and
     # the tests run on the fleet before anything lands: the push tier for the pushed commit's exact
     # tree, the merge check's Windows part for its Windows inputs (scripts/lib/gate-key.sh
@@ -1045,7 +1053,7 @@ case "$mode" in
     step "private terms" private_terms commit
     # A refusal ends the tier: a later step's output (rustfmt's diff) could show the line it refused.
     [ "${results[-1]%% *}" = 0 ] || exit "${results[-1]%% *}"
-    step fmt cargo fmt --all --check
+    step fmt fmt_changed "${files[@]}"
     step "message strings" message_strings
     if printf '%s\n' "${files[@]}" | grep -qE '(^|/)Cargo\.(toml|lock)$'; then
       step locks bash scripts/check-locks.sh
