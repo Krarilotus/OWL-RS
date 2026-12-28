@@ -408,8 +408,7 @@ pub(super) fn holds(pattern: &GraphPattern) -> (bool, bool, usize) {
 /// for variables after the rewriting: those of a search's vocabulary and of lists, in a basic graph
 /// pattern where one of them names such a variable. An `EXISTS` that evaluation joins gets none.
 ///
-/// Known by its text, a triple is open wherever the query writes it, and an open option may be any
-/// search's: the rewriting doesn't keep it from one that a merge gives the same subject.
+/// Known by its text, a triple is open wherever the query writes it.
 ///
 /// The parts of a group share its names: a copy for each would be the square of a long query.
 pub(super) fn opened(
