@@ -774,6 +774,26 @@ fn an_exists_starts_from_the_few_rows_it_tests() {
     }
 }
 
+/// A name the subquery doesn't hand out is its own, though the known rows have one of that name: the hub
+/// is still seen to hold most values.
+#[test]
+fn a_name_of_the_subquerys_own_is_not_the_rows() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    for i in 0..3000u32 {
+        let what = ex(&format!("n{i}"));
+        tx.insert(Quad::new(ex("hub"), ex("holds"), what, GraphName::DefaultGraph).as_ref());
+        let other = ex(&format!("n{}", i % 300));
+        let what = ex(&format!("m{}", i % 900));
+        tx.insert(Quad::new(other, ex("holds"), what, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let own = "{ SELECT DISTINCT ?s ?w WHERE { ?s e:holds ?o . ?w e:holds ?o } }";
+    let known = "VALUES (?s ?o) { (e:hub e:nothing) }";
+    let shown = steps(&engine, &format!("SELECT * WHERE {{ {known} {own} }}"));
+    assert!(shown.iter().any(|s| s.operator == "distinct"), "{shown:#?}");
+}
+
 /// Few known rows aren't few where one of them holds most of a property's values, which its average
 /// doesn't tell: the pattern is evaluated alone then, as it is beside many rows.
 #[test]
@@ -811,6 +831,28 @@ fn a_known_node_that_holds_most_values_starts_nothing() {
     }
 }
 
+/// A known node with many partners starts nothing where the pattern has a smaller start of its own: one
+/// statement here, not the thousand partners.
+#[test]
+fn a_pattern_with_a_small_start_of_its_own_starts_there() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    for i in 0..3000u32 {
+        let of = ex(if i < 1000 { "hub" } else { "other" });
+        let (what, holds) = (ex(&format!("m{i}")), ex("holds"));
+        tx.insert(Quad::new(of, holds, what, GraphName::DefaultGraph).as_ref());
+    }
+    tx.insert(Quad::new(ex("m1"), ex("rare"), ex("z"), GraphName::DefaultGraph).as_ref());
+    tx.commit().unwrap();
+    let own = "{ SELECT DISTINCT ?s ?o WHERE { ?s e:holds ?o . ?o e:rare ?h } }";
+    let shown = steps(
+        &engine,
+        &format!("SELECT * WHERE {{ VALUES ?s {{ e:hub }} {own} }}"),
+    );
+    assert_eq!(shown[0].rows, 1, "{shown:#?}");
+    assert!(shown.iter().all(|s| s.rows <= 3), "{shown:#?}");
+}
+
 /// Where only the keys of a pattern are asked for, it reads its groups, not its statements: forty here,
 /// fewer than looks for three hundred known rows.
 #[test]
@@ -846,9 +888,17 @@ fn an_exists_under_a_graph_variable_reads_the_rows_graph() {
         holds("n4".to_owned(), "a".to_owned(), graph);
         holds("n5".to_owned(), of_n5.to_owned(), graph);
     }
+    for (node, graph) in ["n4", "n5"].iter().flat_map(|n| [(n, "g1"), (n, "g2")]) {
+        let (name, graph) = (
+            Literal::new_simple_literal(*node),
+            GraphName::NamedNode(ex(graph)),
+        );
+        tx.insert(Quad::new(ex(node), ex("name"), name, graph).as_ref());
+    }
     tx.commit().unwrap();
     let both = "FILTER NOT EXISTS { ?s e:holds ?o . ?t e:holds ?o }";
-    let known = "VALUES (?s ?t) { (e:n4 e:n5) } ?s e:holds ?own";
+    // Not by a `VALUES`: that is evaluated graph by graph, this reads all graphs at once.
+    let known = "?s e:name 'n4' . ?t e:name 'n5'";
     let shown = steps(
         &engine,
         &format!("SELECT ?g {{ GRAPH ?g {{ {known} {both} }} }}"),
