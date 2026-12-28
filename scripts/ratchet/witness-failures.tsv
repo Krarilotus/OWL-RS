@@ -1,0 +1,1 @@
+large-file-lines	+111	a failure gets its key where a constraint's query fails, in validate.rs, and shapes that check nothing are told where the gate compiles them, in shacl.rs of the store; what compares failures, and findings, has modules of its own, validate/failures.rs and incremental/findings.rs
