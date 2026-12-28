@@ -388,7 +388,7 @@ fn conjuncts(expression: Expression) -> Vec<Expression> {
     }
 }
 
-fn conjunction(conjuncts: Vec<Expression>) -> Option<Expression> {
+pub(super) fn conjunction(conjuncts: Vec<Expression>) -> Option<Expression> {
     Expression::balanced(conjuncts, Expression::And)
 }
 
