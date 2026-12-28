@@ -17,7 +17,7 @@ mod texts;
 mod value;
 mod xml;
 
-pub use datatype::{Datatype, Facet};
+pub use datatype::{DATA_IRIS, Datatype, Facet, VALUED_DATATYPES};
 pub use line::{Cut, Line, Segment};
 pub use rational::{NumberError, Rational};
 pub use regular::PatternError;

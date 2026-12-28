@@ -187,6 +187,72 @@ fn a_load_whose_commit_is_uncertain_is_told_as_unknown() {
     );
 }
 
+/// Spec (docs/design/quarantine.md, sections 1 and 3): the statements a load couldn't read are
+/// kept for review with the load. A load whose checkpoint is in place but not made durable is
+/// told as unknown; where the next open finds the load in the store, its left-out statement is
+/// listed there too.
+#[test]
+fn a_load_found_after_an_unknown_outcome_keeps_its_left_out_statements() {
+    let dir = TempDir::new().expect("dir");
+    let store = open(&dir);
+    load(&store, &dir, &dog("fido"));
+    let data = format!("{}not a statement\n", dog("rex"));
+    let request = request(dir.path(), &data, InvalidStatements::Quarantine);
+
+    fail_dir_sync_of(Some((&root(&dir), ErrorKind::Other)));
+    let result = store.bulk_load(&request);
+    fail_dir_sync_of(None);
+    assert!(
+        matches!(
+            result,
+            Err(StoreError::Engine(EngineError::CommitUnsettled { .. }))
+        ),
+        "the set-up: told as unknown: {result:?}"
+    );
+    drop(store);
+
+    let store = open(&dir);
+    assert!(
+        holds(&store, REX),
+        "the set-up: the next open finds the load"
+    );
+    let listed = store.quarantine().list(&Default::default()).expect("list");
+    assert_eq!(
+        listed.len(),
+        1,
+        "the load's left-out statement after the open: {listed:#?}"
+    );
+}
+
+/// Spec (docs/design/quarantine.md, section 3): a load in the store lists what it left out. A
+/// load installed whose later step fails says so with its revision; its left-out statement is
+/// listed at once and after a restart.
+#[test]
+fn a_load_that_fails_after_its_install_keeps_its_left_out_statements() {
+    let dir = TempDir::new().expect("dir");
+    let store = open(&dir);
+    let revision = store.current_revision() + 1;
+    let data = format!("{}not a statement\n", dog("rex"));
+    let request = request(dir.path(), &data, InvalidStatements::Quarantine);
+
+    let fault = BulkInstallFailure::arm(&root(&dir));
+    let result = store.bulk_load(&request);
+    drop(fault);
+    assert!(holds(&store, REX), "the set-up: the load is installed");
+    says_installed(&result.expect_err("the load fails"), revision);
+    let listed =
+        |store: &Arc<StoreService>| store.quarantine().list(&Default::default()).expect("list");
+    assert_eq!(listed(&store).len(), 1, "at once: {:#?}", listed(&store));
+    drop(store);
+    let store = open(&dir);
+    assert_eq!(
+        listed(&store).len(),
+        1,
+        "after a restart: {:#?}",
+        listed(&store)
+    );
+}
+
 /// An I/O error before an update's commit (the marker of reasoning it doesn't maintain can't be
 /// removed durably): the store is as it was, and the error claims no install.
 #[test]

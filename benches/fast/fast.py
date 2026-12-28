@@ -52,7 +52,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "benches" / "suite"))
-from suitekit import cases as cases_registry, hosts, manifest, processes  # noqa: E402
+from suitekit import cases as cases_registry, clib, hosts, manifest, paired, processes  # noqa: E402
 from suitekit.runtime import anon_kernel_bytes, end_scope, scope_argv, stat_fields  # noqa: E402
 from suitekit.compare import (KEPT_POINTS, UNSTABLE_PEAK, bootstrap_ratio, client_throughput,  # noqa: E402,F401
                               compare_reports, counter_changes, load_report, peak_spread, pooled,
@@ -103,12 +103,20 @@ def pinned(tag: str) -> str:
     return ns.image_id(tag, ROOT)
 
 
-def pin_images(tags) -> None:
+def programs(cases) -> list[str]:
+    """The programs of a build that a run of `cases` starts: the perf lab, which makes their data too, and their tools."""
+    tools = {**paired.BINARIES, **dict.fromkeys(ENDPOINT_TOOLS, "release/nrese-server")}
+    return sorted({tools["perf_lab"], *(tools[c["tool"]] for c in cases if "tool" in c)})
+
+
+def pin_images(tags, programs=()) -> None:
     """At the start, before anything is timed: every image the run's containers use, pulled if
-    missing and resolved to its ID for the whole job (ns.pin_images); one that can't be stops it."""
+    missing and resolved to its ID for the whole job (ns.pin_images); one that can't be stops it.
+    So does a build named by the job, where one of `programs` wouldn't start in the Rust image (clib.py)."""
     try:
         ns.pin_images(tags, ROOT, run=docker)
-    except ns.ImageError as error:
+        clib.refuse_newer(programs, rust_image(), ROOT, OWNER)
+    except (ns.ImageError, clib.TooNew) as error:
         sys.exit(str(error))
 
 
@@ -2673,7 +2681,7 @@ def run(args) -> int:
     rows = hosts.evidence_path(Path(args.rows), private, ROOT) if getattr(args, "rows", None) else None
     if runtime() != "native":
         ore = any(spec.startswith("ore:") for c in cases for spec in [c["data"], *c.get("extra", [])])
-        pin_images([rust_image(), *([dl_image()] if ore else [])])
+        pin_images([rust_image(), *([dl_image()] if ore else [])], programs(cases))
     out.parent.mkdir(parents=True, exist_ok=True)
     compact_path.parent.mkdir(parents=True, exist_ok=True)
     report = {"label": label, "started": started.isoformat(timespec="seconds"), "started_ns": time.time_ns(),

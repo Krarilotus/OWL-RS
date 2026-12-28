@@ -104,9 +104,10 @@ come with. What is in is on
 - Notation3 is read in the library only (not over HTTP), and only what RDF can hold. N3
   rules go to the reasoner through `reasoner.rules`
   ([configuration](ops/config-reference.md#reasoner)).
-- Blank nodes are scoped to one write, so every request gets fresh ones
+- Blank nodes are scoped to one write by default, so every request gets fresh ones
   ([storage](spec/02-storage-and-transactions.md#data-model)). Give a node an IRI where a
-  later write must name it.
+  later write must name it, or send RDF4J statement writes with `preserveNodeId=true`, which
+  keeps the labels N-Triples can write ([RDF4J protocol](ops/http-api.md#rdf4j-protocol)).
 - <a id="triple-term-nesting"></a>A triple term nests at most 128 levels deep, and this limit
   has no unlimited value: the server walks a term by recursion, so
   [`rdf.max_triple_term_depth`](ops/config-reference.md#rdf.max_triple_term_depth) can only
@@ -764,22 +765,28 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   Over HTTP/1.0, SPARQL query, EXPLAIN, Graph Store and RDF4J statements reads return `426 Upgrade Required` for readers without access to every graph, so set the proxy's upstream protocol to HTTP/1.1 if it defaults to HTTP/1.0 (as nginx does before 1.29.7).
 - Some phases run to their end after a stop: the executor's selection and sorting (seconds at 10 M rows on a term
   key), one call of a regular expression (seconds for adversarial megabyte literals), the compilation of one (under
-  a second at the default of `budgets.pattern_text`, by measurement; longer for a longer text), and the graph
+  a second at the defaults of `budgets.pattern_text` and `budgets.pattern_work`, by measurement; longer with higher
+  limits, and without them for as long as the pattern takes), and the graph
   kernel's sorts and set-up arrays.
 - A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is refused by name where its text is longer than
   [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (by default 256 KiB, a list of about 29,000
-  words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. In a text of more than 128 bytes its
-  classes (`\W`, `\p{L}`, `[…]`) are estimated before they are expanded, rather too high, and refused past about a
-  million ranges of characters, every other case under the flag `i` counted as one, or past 134 million characters
-  looked up for another case: some 1,400 times `\W`, 280 times `\p{L}` under `i`, or 40 times `[\S&&[^,]]` under `i`.
-  Classes in nested brackets are counted again at each bracket: 6,000 times `\d` in 180 of them are refused under `i`.
-  The second limit also counts the work of joining classes: for each class with a name or in brackets, each `&&`, `--`
-  or `~~`, and each alternative at each level of alternatives it stands in, at least twice the number of different
-  characters and ranges in the whole pattern, with their other cases and the ranges of `\w` and its like. 16,000
-  characters, no two adjacent, beside 4,500 times `\s` are refused, with `i` or without. No setting changes these two.
+  words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. In a text of more than 128 bytes the
+  work for its classes (`\W`, `\p{L}`, `[…]`) and alternatives is estimated in two ways before it is done, both
+  rather too high, and it is refused where either is past
+  [`budgets.pattern_work`](ops/config-reference.md#budgets.pattern_work), by default 134 million steps:
+  - **Its ranges of characters,** every other case under the flag `i` counted as one: 128 steps for each, beyond 16
+    ranges for each byte of the text. Some 1,400 times `\W` are refused, or 400 times `\p{L}` under `i`.
+  - **The characters looked up for another case,** a step for each, again at each bracket around them: 41 times
+    `[\S&&[^,]]`, or 6,000 times `\d` in 180 nested brackets, are refused under `i`. **And the joining of classes:** for
+    each class with a name or in brackets, each `&&`, `--` or `~~`, and each alternative at each level of alternatives
+    it stands in, at least twice the number of different characters and ranges in the whole pattern, with their other
+    cases and the ranges of `\w` and its like. 16,000 characters, no two adjacent, beside 4,500 times `\s` are
+    refused, with `i` or without, and so is a plain list of some 400,000 words of 40 different letters in all, where
+    `budgets.pattern_text` allows it.
 - Compiled patterns count toward the memory of their request. While it compiles one, a request needs about 5 MiB
   free, 10 MiB for a text of more than 128 bytes or one that compiles to more than 128 KiB, and about 1 KiB for each
-  byte of its text; many large classes take up to 30 MiB more. With plenty of memory free it can take the 10 MiB for
+  byte of its text; many large classes take up to 30 MiB more, and more with a higher `budgets.pattern_work`. With
+  plenty of memory free it can take the 10 MiB for
   a short text too, until the pattern is compiled.
 - The tables that the searches of a regular expression fill don't count against the memory of their request: some 20
   to 100 KiB for an ordinary pattern and at most about 9 MiB, for each place where a pattern stands in a query or in

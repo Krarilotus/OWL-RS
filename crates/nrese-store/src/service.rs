@@ -876,7 +876,7 @@ impl StoreService {
         let settings = crate::query_executor::StoreSettings {
             union_default_graph: config.union_default_graph,
             geosparql_stated_only: config.geosparql_stated_only,
-            pattern_text: config.pattern_text_bytes,
+            pattern_limits: config.pattern_limits,
             runtime,
             services: std::sync::Arc::default(),
             equality_canonical: config.equality_canonical_answers,
@@ -1736,11 +1736,32 @@ impl StoreService {
     /// assessed the version. Under `owl2-dl` or `owl2-ql`, also for no clash where the version
     /// holds an ill-typed literal, which OWL 2 doesn't admit, or the search for one, on this
     /// first need, stopped (`Certificate::ill_typed`). A clean OWL 2 QL assessment
-    /// remains undecided until a consistency check can decide it.
+    /// remains undecided until a consistency check can decide it. `Inconsistent` where a check
+    /// under `owl2-dl` has found the version so.
     pub fn consistency(&self) -> crate::ConsistencyStatus {
-        let snapshot = self.engine.snapshot();
-        self.assess(Revision::Committed(&snapshot), Evidence::Publication(None))
+        self.publication_claim(&self.engine.snapshot())
+            .0
             .consistency()
+    }
+
+    /// The claim of `snapshot`'s publication, and the OWL 2 DL status it rests on.
+    fn publication_claim(&self, snapshot: &Snapshot) -> (Claim, Option<crate::dl::DlStatus>) {
+        let dl = self.known_dl(snapshot);
+        let verdict = dl.as_ref().map(|status| status.consistency.verdict.clone());
+        let evidence = Evidence::Publication(verdict);
+        (self.assess(Revision::Committed(snapshot), evidence), dl)
+    }
+
+    /// What a check of `snapshot`'s version under `owl2-dl` found, if one has ended; none is run.
+    fn known_dl(&self, snapshot: &Snapshot) -> Option<crate::dl::DlStatus> {
+        let under_dl = Certificate::route(snapshot, &self.dl).0;
+        under_dl.then(|| PublicationBasis::dl_status(snapshot))?
+    }
+
+    /// Whether a version's known OWL 2 DL `verdict` quarantines it: a clash. Never on a replica: it
+    /// takes no write and vouches for no version, so no check records a verdict there.
+    pub(crate) fn dl_holds(&self, verdict: Option<&crate::dl::Verdict>) -> bool {
+        verdict == Some(&crate::dl::Verdict::Inconsistent)
     }
 
     /// [`Self::consistency`] of `snapshot`'s version, reusing its literal check when supplied.
@@ -1785,7 +1806,7 @@ impl StoreService {
     /// The verdict, its OWL 2 QL explanation when available, and quarantine on one snapshot.
     pub fn undecided_report(&self) -> (crate::ConsistencyStatus, Option<UndecidedReport>, bool) {
         let snapshot = self.engine.snapshot();
-        let claim = self.assess(Revision::Committed(&snapshot), Evidence::Publication(None));
+        let (claim, _) = self.publication_claim(&snapshot);
         let (report, quarantined) = self.disposition_at(&snapshot, &claim);
         (claim.consistency(), report, quarantined)
     }
@@ -1856,7 +1877,7 @@ impl StoreService {
     fn quarantined_at(&self, snapshot: &Snapshot, claim: &Claim) -> bool {
         let held = Certificate::assessment(snapshot, self.config.replica).held;
         if claim.ql_report().is_none() {
-            return held;
+            return held || self.dl_holds(claim.dl_verdict());
         }
         let rule_held = held
             && Certificate::record(snapshot)
@@ -1914,18 +1935,19 @@ impl StoreService {
     }
 
     /// Whether the store is in quarantine, readable and repairable but not ready: the current
-    /// version's record holds a rules clash, or the consistency policy quarantines its
-    /// undecided OWL 2 QL verdict.
+    /// version's record holds a rules clash, a check of it under `owl2-dl` has found one, or the
+    /// consistency policy quarantines its undecided OWL 2 QL verdict.
     pub fn is_quarantined(&self) -> bool {
         self.is_quarantined_in(&self.engine.snapshot())
     }
 
     fn is_quarantined_in(&self, snapshot: &Snapshot) -> bool {
         if PublicationBasis::ql_at(snapshot).is_none() {
-            return Certificate::assessment(snapshot, self.config.replica).held;
+            let dl = self.known_dl(snapshot).map(|dl| dl.consistency.verdict);
+            let held = Certificate::assessment(snapshot, self.config.replica).held;
+            return held || self.dl_holds(dl.as_ref());
         }
-        let claim = self.assess(Revision::Committed(snapshot), Evidence::Publication(None));
-        self.quarantined_at(snapshot, &claim)
+        self.quarantined_at(snapshot, &self.publication_claim(snapshot).0)
     }
 
     /// The answer and metadata for repository information, from a single held publication.
@@ -1934,14 +1956,7 @@ impl StoreService {
         #[cfg(test)]
         hooks::run(&hooks::AFTER_DECIDED);
         let dl_mode = Certificate::route(&snapshot, &self.dl).0;
-        let dl = dl_mode
-            .then(|| PublicationBasis::dl_status(&snapshot))
-            .flatten();
-        let verdict = dl.as_ref().map(|status| status.consistency.verdict.clone());
-        let claim = self.assess(
-            Revision::Committed(&snapshot),
-            Evidence::Publication(verdict),
-        );
+        let (claim, dl) = self.publication_claim(&snapshot);
         let (undecided, quarantined) = self.disposition_at(&snapshot, &claim);
         let recorded = Certificate::record(&snapshot);
         let rule_policy_held = claim.ql_report().is_some()
@@ -1949,6 +1964,13 @@ impl StoreService {
                 .is_some_and(|record| record.held && record.state.ruleset.contains("+custom:"));
         let violations = match claim.ql_report() {
             Some(_) => recorded.map(|record| record.state.violations),
+            // Found by OWL 2 DL alone, before the rules have checked this version.
+            None if self.dl_holds(claim.dl_verdict())
+                && Certificate::assessment(&snapshot, false).rules
+                    == crate::ConsistencyStatus::Unknown =>
+            {
+                None
+            }
             None => match claim.consistency() {
                 crate::ConsistencyStatus::Inconsistent { violations }
                 | crate::ConsistencyStatus::Undecided { violations, .. } => Some(violations),
@@ -2211,7 +2233,7 @@ impl StoreService {
             cancellation,
             union_default_graph: self.config.union_default_graph,
             geosparql_stated_only: self.config.geosparql_stated_only,
-            pattern_text: self.config.pattern_text_bytes,
+            pattern_limits: self.config.pattern_limits,
             search_scope: self.search_scope(),
             services: self.services(),
             namespaces: self.namespaces.all(),
@@ -3065,6 +3087,20 @@ impl StoreService {
     /// query run's is [`Self::open_run`]).
     pub fn envelope(&self, limit: Option<usize>) -> nrese_exec::Envelope {
         self.settings.envelope(limit)
+    }
+
+    /// What reading and checking the store's shapes may use where no write asks for it: memory within
+    /// the catalog's budget, and the store's limits on a pattern.
+    pub(crate) fn resources(
+        &self,
+        cancellation: Option<nrese_sparql::CancellationToken>,
+    ) -> nrese_sparql::Resources {
+        nrese_sparql::Resources {
+            cancellation,
+            memory: self.envelope(None),
+            pattern_limits: self.config().pattern_limits,
+            workers: Default::default(),
+        }
     }
 
     /// Opens one run of `prepared` on this store, with an envelope of its own: its memory
@@ -4010,7 +4046,7 @@ impl StoreService {
         ));
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);
-        // A quarantine error can follow a publication. Count the shapes that are served.
+        // An error can follow a publication. Count the shapes that are served.
         self.refresh_kept_shapes(&self.engine.snapshot(), &progress.stop());
         #[cfg(feature = "fault-points")]
         if loaded.is_ok() {
@@ -4832,7 +4868,9 @@ fn adds_only(
 ) -> StoreResult<bool> {
     use nrese_sparql_syntax::GraphUpdateOperation as Op;
     let request = match op {
-        crate::StatementOp::Add { .. } => return Ok(true),
+        crate::StatementOp::Add { .. } | crate::StatementOp::AddAsWritten { .. } => {
+            return Ok(true);
+        }
         crate::StatementOp::Update(request) => request,
         _ => return Ok(false),
     };
@@ -5012,6 +5050,14 @@ pub(crate) mod hooks {
         pub(crate) static BEFORE_LOAD_READS: Hook = const { RefCell::new(None) };
         /// A bulk load has cleared the reasoning certificate and is about to publish.
         pub(crate) static AFTER_INVALIDATION: Hook = const { RefCell::new(None) };
+        /// The next bulk load's publication is refused, as the engine refuses one: its prepared
+        /// load is dropped, and the writer's place is free.
+        pub(crate) static REFUSE_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// A bulk load's publication has answered, and the load is about to release its memory.
+        pub(crate) static BEFORE_MEMORY_RELEASE: Hook = const { RefCell::new(None) };
+        /// A bulk load's publication has answered, and the records of what it left out, waiting
+        /// for its revision, are about to follow it.
+        pub(crate) static BEFORE_QUARANTINE_COMMIT: Hook = const { RefCell::new(None) };
         /// A rematerialisation has dropped the old certificate and computed its inferences, and
         /// is about to publish them.
         pub(crate) static BEFORE_PUBLICATION: Hook = const { RefCell::new(None) };

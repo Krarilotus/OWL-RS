@@ -78,6 +78,10 @@ use crate::dataset::GraphSet;
 
 use super::{Context, GraphScope, NativeResult, Solutions};
 
+mod names;
+
+pub(super) use names::{held_apart, held_names, hold, holds, settle, unmark};
+
 const BDS: &str = "http://www.bigdata.com/rdf/search#";
 const JENA_QUERY: &str = "http://jena.apache.org/text#query";
 const LUC: &str = "http://www.ontotext.com/owlim/lucene#";
@@ -190,6 +194,11 @@ pub(super) fn names_search(iri: &str) -> bool {
 pub(super) fn names_call(iri: &str) -> bool {
     let option = iri.strip_prefix(BDS).is_some_and(|name| name != "search");
     names_search(iri) && !option && iri.strip_prefix(LUC) != Some("score")
+}
+
+/// Whether `triple` is a statement's though it names an option: no search gives its score to a blank node.
+pub(super) fn is_stated(triple: &TriplePattern) -> bool {
+    luc(triple) == Some("score") && matches!(triple.object, TermPattern::BlankNode(_))
 }
 
 /// Whether a pattern with the predicate `iri` finds a literal as its subject: a text search's
@@ -589,6 +598,9 @@ impl Context<'_> {
     /// read the link before they are paired; under `GRAPH ?g` both bind the graph, but their
     /// lookups still stand between them; a search on its own has no table to meet. The
     /// patterns are stored statements, a search's lookup too, whatever its property.
+    ///
+    /// Which triples are one search is decided by now, so two names that a condition of `filters`
+    /// holds together are one here ([`names::one_name`]).
     pub(super) fn searched(
         &self,
         (searches, mut triples, private): (Vec<Search>, Vec<TriplePattern>, Vec<Variable>),
@@ -611,10 +623,36 @@ impl Context<'_> {
                 let rows = found.table.len();
                 self.note("text search", format!("{search:?}"), None, rows, start);
             }
-            tables.push(self.filter_bound(found, filters)?);
+            tables.push(found);
             triples.extend(search.lookup.clone());
         }
         tables.extend(seed);
+        // A name held to an IRI is asked for in its own table, before that meets the others.
+        let mut at = 0;
+        while let Some((conjunct, _)) = filters.get(at) {
+            let holds = |t: &Solutions| names::held_to_iri(conjunct).and_then(|x| t.column(x));
+            let Some(own) = tables.iter().position(|t| holds(t).is_some()) else {
+                at += 1;
+                continue;
+            };
+            let conjunct = filters.remove(at);
+            let table = self.filled(tables.remove(own), std::slice::from_ref(&conjunct))?;
+            tables.insert(own, self.filter(table, conjunct.0)?);
+        }
+        let full = |tables: &[Solutions]| tables.iter().all(|t| !t.table.is_empty());
+        if !full(&tables) {
+            // No row comes of it, whatever the triples hold: they aren't read, nor is a condition asked.
+            filters.clear();
+            if self.trace.is_some() {
+                let detail = format!("{} pattern(s): a table before them is empty", triples.len());
+                self.note("not read", detail, None, 0, std::time::Instant::now());
+            }
+            let mut vars: Vec<Variable> = tables.iter().flat_map(|t| t.vars.clone()).collect();
+            vars.extend(triples.iter().flat_map(super::triple_variables));
+            tables.into_iter().for_each(|table| self.consumed(table));
+            return Ok(super::none_over(vars, &private));
+        }
+        let named = names::one_name(&mut triples, &tables, filters);
         // One table meets no other: its triples are read as they stand.
         let mut rest = Vec::new();
         if tables.len() == 1 {
@@ -626,8 +664,7 @@ impl Context<'_> {
         let mut patterns: Vec<_> = (triples.into_iter())
             .map(|t| ((false, 0), super::triple_variables(&t), t))
             .collect();
-        let full = |tables: &[Solutions]| tables.iter().all(|t| !t.table.is_empty());
-        if tables.len() > 1 && full(&tables) {
+        if tables.len() > 1 {
             for (order, _, triple) in &mut patterns {
                 order.1 = self.scan_pattern(triple).map_or(0, |s| {
                     self.snapshot.estimate_in(self.model, &s.quad_pattern())
@@ -679,10 +716,10 @@ impl Context<'_> {
             let mut from = at + 1;
             while let Some(other) = (from..tables.len()).find(|&i| touches(&tables[i], &vars)) {
                 let most = tables[other].table.len();
-                from = other + usize::from(!self.meet(&mut tables, at, other, most, filters)?);
+                from = other + usize::from(!self.meet(&mut tables, at, other, most)?);
             }
             let table = tables.remove(at);
-            tables.push(self.stated_from(table, &[next], filters)?);
+            tables.push(self.stated_from(table, &[next], &mut Vec::new())?);
         }
         // An empty table first, then those that share the most variables, the fewest pairs. While
         // a third can restrict them, two are joined only for no more rows than the larger has;
@@ -704,7 +741,7 @@ impl Context<'_> {
                 let most = larger.saturating_mul(times);
                 let bound = pairs.len() > 1 && all > most;
                 let most = if bound { most } else { usize::MAX };
-                if self.meet(&mut tables, a, b, most, filters)? {
+                if self.meet(&mut tables, a, b, most)? {
                     met = true;
                     break;
                 }
@@ -713,7 +750,19 @@ impl Context<'_> {
         }
         let last = tables.pop().expect("a search's table");
         rest.extend(patterns.into_iter().map(|(_, _, triple)| triple));
-        let result = self.stated_from(last, &rest, filters)?;
+        // The conditions left wait for the whole pattern: a search may leave what they read unbound.
+        let mut result = self.stated_from(last, &rest, &mut Vec::new())?;
+        for (x, term) in named {
+            let column = match term {
+                TermPattern::Variable(v) => {
+                    let at = result.column(&v).expect("a triple binds it");
+                    result.table.column(at).to_vec()
+                }
+                TermPattern::NamedNode(n) => vec![self.id(&n.into())?; result.table.len()],
+                _ => unreachable!("a name is held to a variable or an IRI"),
+            };
+            result = self.with_column(result, &x, column)?;
+        }
         if private.is_empty() {
             return Ok(result);
         }
@@ -734,15 +783,13 @@ impl Context<'_> {
         a: usize,
         b: usize,
         most: usize,
-        filters: &mut Vec<(&Expression, Vec<Variable>)>,
     ) -> NativeResult<bool> {
         let Some(joined) = self.joined(&tables[a], &tables[b], most)? else {
             return Ok(false);
         };
         self.consumed(tables.remove(b));
         self.consumed(tables.remove(a));
-        let joined = self.filter_bound(self.produced(joined)?, filters)?;
-        tables.insert(a, joined);
+        tables.insert(a, self.produced(joined)?);
         Ok(true)
     }
 

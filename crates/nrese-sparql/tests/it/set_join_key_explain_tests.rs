@@ -594,7 +594,7 @@ fn plans() -> String {
 /// Spec: the accepted change keeps the plan of every query whose join inputs share no
 /// blank node; EXPLAIN shows the plan.
 #[test]
-fn plans_of_queries_without_a_shared_blank_node_stay_as_they_were() {
+fn checkout_plans_of_queries_without_a_shared_blank_node_stay_as_they_were() {
     let plans = plans();
     if let Some(path) = std::env::var_os("NRESE_PLANS_OUT") {
         std::fs::write(path, &plans).unwrap();

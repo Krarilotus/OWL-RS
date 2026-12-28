@@ -50,8 +50,8 @@ pub(crate) struct StoreSettings {
     pub union_default_graph: bool,
     /// [`StoreConfig::geosparql_stated_only`](crate::StoreConfig).
     pub geosparql_stated_only: bool,
-    /// [`StoreConfig::pattern_text_bytes`](crate::StoreConfig).
-    pub pattern_text: usize,
+    /// [`StoreConfig::pattern_limits`](crate::StoreConfig).
+    pub pattern_limits: nrese_sparql::value::PatternLimits,
     /// Physical workers and capacity shared across the catalog's repositories.
     pub runtime: std::sync::Arc<crate::Runtime>,
     /// Who answers `SERVICE` calls, once the application installs a client
@@ -1012,7 +1012,7 @@ fn query_options(
         resources: nrese_sparql::Resources {
             cancellation: Some(cancellation.clone()),
             memory: memory.clone(),
-            pattern_text: Some(store.pattern_text),
+            pattern_limits: store.pattern_limits,
             workers: Default::default(),
         },
         read_model: prepared.read_model,

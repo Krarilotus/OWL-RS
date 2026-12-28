@@ -3026,14 +3026,14 @@ mod tests {
     /// the statements in R (no cap).
     /// By default, this test keeps the 17-graph boundary and fixed witnesses for every reader at both caps. With `NRESE_CHECK_TIER=nightly`, it checks every one of the 30 drawn cases the witnesses are taken from; with `NRESE_FUZZ_SEED` set and no tier, 150 (`NRESE_FUZZ_CASES` sets another count).
     #[test]
-    fn support_sets_give_the_closure_of_each_set_of_graphs() {
+    fn seeded_support_sets_give_the_closure_of_each_set_of_graphs() {
         super::super::tests::support_sets_against_closures();
     }
 
     /// The update after random changes of where statements are equals a recomputation.
     /// By default, this test replays fixed additions, removals and moves of facts between graphs. With `NRESE_CHECK_TIER=nightly`, it draws 80 cases; with `NRESE_FUZZ_SEED` set and no tier, 150 (`NRESE_FUZZ_CASES` sets another count).
     #[test]
-    fn updates_equal_recomputation() {
+    fn seeded_updates_equal_recomputation() {
         super::super::tests::support_set_updates_against_recomputation();
     }
 
