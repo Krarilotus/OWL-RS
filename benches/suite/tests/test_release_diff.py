@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-READS = ("benches/release-diff/", "crates/nrese-owl/src/vocab.rs", "crates/rdf/nrese-rdf/src/vocab.rs", "scripts/verify/verifykit/",
+READS = ("benches/release-diff/", "crates/rdf/nrese-xsd/src/owl/datatype.rs", "crates/rdf/nrese-rdf/src/vocab.rs", "scripts/verify/verifykit/",
          "benches/suite/suitekit/", "benches/count/", "scripts/lib/fleet-job.sh")
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "benches/release-diff"))
@@ -76,8 +76,9 @@ class Asking(unittest.TestCase):
         self.assertGreater(seen, store, "statements that aren't the data's were there for a while")
 
     def test_the_grid_holds_every_datatype_the_product_names(self):
-        owl, rdf = (Path(ROOT, read).read_text(encoding="utf-8") for read in READS[1:3])
-        named = {f"{ns.lower()}:{n}" for ns, some in re.findall(r"^    (OWL|XSD|RDFS?) => ([^;]+);", owl, re.M) for n in re.findall(r'"(\w+)"', some)}
+        xsd, rdf = (Path(ROOT, read).read_text(encoding="utf-8") for read in READS[1:3])
+        lists = (re.search(r"^    Datatype \{\n(.*?)^    \}", xsd, re.S | re.M)[1], re.search(r"^pub const VALUED_DATATYPES: (.*?)^\];", xsd, re.S | re.M)[1])
+        named = {f"{ns.lower()}:{n}" for some in lists for ns, n in re.findall(r'(OWL|XSD|RDFS?)\)?,? "(\w+)"', some)}
         named |= {f"xsd:{n}" for n in re.findall(r'"(\w+)"', re.search(r"\{\} datatypes \{(.*?)\}", rdf, re.S)[1])}
         self.assertGreater(len(named), 40)
         self.assertLessEqual(named, set(cases.TYPES))

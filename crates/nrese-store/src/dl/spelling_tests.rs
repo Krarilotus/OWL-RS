@@ -364,3 +364,32 @@ fn only_an_answer_is_kept_and_only_for_its_own_question() {
     assert_eq!(kept.or_ask(last, || None), None);
     assert_eq!(kept.or_ask(one, || panic!("kept")), Some(true));
 }
+
+/// Spec ([`Spelled::or_ask`]: the answer to *this* question): two readers who ask different
+/// questions of the same empty record at the same moment are each given their own answer.
+#[test]
+fn two_questions_asked_at_once_each_get_their_own_answer() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let records: Vec<(Spelled, AtomicUsize)> = (0..10_000).map(|_| Default::default()).collect();
+    let wrong = |predicate: u64, answer: bool| {
+        let predicate = Some(TermId::from_raw(predicate));
+        let question = (ReadModel::Materialised, predicate, predicate);
+        let wrong = |(record, arrived): &&(Spelled, AtomicUsize)| {
+            arrived.fetch_add(1, SeqCst);
+            for waited in 0.. {
+                match arrived.load(SeqCst) {
+                    2 => break,
+                    _ if waited < 10_000 => std::hint::spin_loop(),
+                    _ => std::thread::yield_now(),
+                }
+            }
+            record.or_ask(question, || Some(answer)) != Some(answer)
+        };
+        records.iter().filter(wrong).count()
+    };
+    let wrong = std::thread::scope(|scope| {
+        let first = scope.spawn(|| wrong(1, true));
+        [wrong(2, false), first.join().unwrap()]
+    });
+    assert_eq!(wrong, [0, 0], "of {} records", records.len());
+}
