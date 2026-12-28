@@ -449,6 +449,81 @@ fn path_is_substituted_only_as_a_predicate() {
     }
 }
 
+/// `MINUS`, `VALUES`, `SERVICE` and a subquery that leaves out a pre-bound variable make a
+/// query ill-formed wherever they stand (SHACL §5.6.2): here in an `EXISTS`, in each place
+/// that takes an expression and under the patterns that hold others. The same places take an
+/// `EXISTS` without them, and one whose subquery projects `$this`.
+#[test]
+fn forbidden_forms_are_ill_formed_in_every_place_of_a_query() {
+    let places = [
+        "SELECT $this { $this ex:p ?o FILTER(EXPR) }",
+        "SELECT $this { $this ex:p ?o BIND(EXPR AS ?b) }",
+        "SELECT $this { $this ex:p ?o OPTIONAL { ?o ex:p ?z FILTER(EXPR) } }",
+        "SELECT $this (EXPR AS ?b) { $this ex:p ?o }",
+        "SELECT $this { $this ex:p ?o } GROUP BY $this (EXPR AS ?b)",
+        "SELECT $this { $this ex:p ?o } GROUP BY $this HAVING(EXPR)",
+        "SELECT $this { $this ex:p ?o } GROUP BY $this HAVING(MAX(EXPR))",
+        "SELECT $this (MAX(EXPR) AS ?b) { $this ex:p ?o } GROUP BY $this",
+        "SELECT $this { $this ex:p ?o } ORDER BY (EXPR)",
+        "SELECT $this { $this ex:p ?o } ORDER BY ?o DESC(EXPR)",
+        "SELECT $this { { SELECT $this { $this ex:p ?o } ORDER BY (EXPR) } }",
+        "SELECT $this { $this ex:p ?o FILTER((EXPR) IN (true)) }",
+        "SELECT $this { $this ex:p ?o FILTER(true IN (false, EXPR)) }",
+        "SELECT $this { $this ex:p ?o FILTER(STR(EXPR) = \"true\") }",
+        "SELECT $this { $this ex:p ?o FILTER(IF(true, EXPR, false)) }",
+        "SELECT $this { $this ex:p ?o FILTER(COALESCE(?z, EXPR)) }",
+        "SELECT $this { $this ex:p ?o FILTER(false || !(EXPR)) }",
+        "SELECT $this { $this ex:p ?o FILTER NOT EXISTS { $this ex:p ?z FILTER(EXPR) } }",
+        "SELECT $this { { $this ex:p ?o } UNION { $this ex:p ?o FILTER(EXPR) } }",
+        "SELECT $this { GRAPH ?g { $this ex:p ?o FILTER(EXPR) } }",
+        "SELECT $this { $this ex:p ?o LATERAL { ?o ex:p ?z FILTER(EXPR) } }",
+    ];
+    let forms = [
+        ("$this ex:p ?x MINUS { ?x ex:p ?y }", Some("uses MINUS")),
+        ("VALUES ?x { 1 }", Some("uses VALUES")),
+        ("SERVICE ex:s { ?x ex:p ?y }", Some("uses SERVICE")),
+        (
+            "{ SELECT ?x { ?x ex:p ?y } }",
+            Some("has a subquery that doesn't project ?this"),
+        ),
+        ("$this ex:p ?x", None),
+        ("{ SELECT $this { $this ex:p ?y } }", None),
+    ];
+    let mut wrong = Vec::new();
+    for place in places {
+        for (form, problem) in forms {
+            let query = place.replace("EXPR", &format!("EXISTS {{ {form} }}"));
+            let engine = engine(
+                "ex:a ex:p ex:b .",
+                &format!(
+                    "ex:S sh:targetNode ex:a ; sh:sparql [ sh:select
+                       '''PREFIX ex: <http://example.com/> {query}''' ] ."
+                ),
+            );
+            let snapshot = engine.snapshot();
+            let found: Vec<String> = compile(&snapshot, shapes_selection(&snapshot))
+                .err()
+                .into_iter()
+                .flatten()
+                .map(|error| error.message)
+                .collect();
+            let right = match problem {
+                Some(problem) => found.iter().any(|message| message.contains(problem)),
+                None => found.is_empty(),
+            };
+            if !right {
+                wrong.push(format!("{query}\n  expected {problem:?}, found {found:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// SHACL-SPARQL reads the statements Core reads: a shapes graph left out of the data is
 /// left out of the queries' default graph too, so the two agree on a data-like statement in
 /// it, and `GRAPH $shapesGraph` still reads the shapes (RSH-06).
