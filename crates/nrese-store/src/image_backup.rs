@@ -298,7 +298,7 @@ pub fn restore_until_within(
     // refused, the mark kept.
     if !point_in_time && revision != manifest.revision {
         return Err(StoreError::Configuration(format!(
-            "{} opens at revision {revision}, not at the image's {}: it holds more than the image. To restore it there, delete restore.pending, checkpoint-*.nck* and wal/ in that directory, and nothing else, then restore again",
+            "{} opens at revision {revision}, not at the image's {}: it holds more than the image. To restore it there, move out first what you still need, then delete restore.pending, checkpoint-*.nck, checkpoint-*.nck.placing and wal/ in that directory, and nothing else, and restore again",
             data_dir.display(),
             manifest.revision
         )));
