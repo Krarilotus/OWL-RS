@@ -19,7 +19,7 @@
 
 use geo::{
     BoundingRect, Coord, CoordsIter, Distance, Geodesic, GeodesicBearing, Geometry, Line,
-    LineString, LinesIter, MapCoords, Point, Polygon, Relate,
+    LineString, LinesIter, MapCoords, Point, Polygon, Rect, Relate,
 };
 
 const RADIUS: f64 = 6_378_137.0;
@@ -55,7 +55,7 @@ pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64
             return Some(0.0);
         }
     }
-    let metres = search(a, b);
+    let metres = search((a, &a_box), (b, &b_box));
     metres.is_finite().then_some(metres)
 }
 
@@ -66,10 +66,10 @@ pub(super) fn on_globe(shape: &Geometry<f64>) -> bool {
     shape.coords_iter().all(within)
 }
 
-/// How near two shapes are that don't meet.
-fn search(a: &Geometry<f64>, b: &Geometry<f64>) -> f64 {
+/// How near two shapes are that don't meet, each with its box.
+fn search(a: (&Geometry<f64>, &Rect<f64>), b: (&Geometry<f64>, &Rect<f64>)) -> f64 {
     let mut finalists = Finalists::new();
-    for (from, to) in [(a, b), (b, a)] {
+    for ((from, _), (to, to_box)) in [(a, b), (b, a)] {
         // The place looked from last, and what the other shape is away from it at least.
         let mut last: Option<(Coord<f64>, f64)> = None;
         let mut hold = |at, slanted_only: bool| {
@@ -79,6 +79,11 @@ fn search(a: &Geometry<f64>, b: &Geometry<f64>) -> f64 {
                 return;
             }
             let mut corner = Corner::new(at, bound);
+            let away = corner.box_away(to_box);
+            if away >= bound {
+                last = Some((at, away));
+                return;
+            }
             // The side that looks nearest goes first: most others then lie out of reach.
             let mut first = (f64::INFINITY, None);
             if bound.is_infinite() {
@@ -406,23 +411,34 @@ impl Corner {
         }
     }
 
-    /// What every place between the two is away at least, by the haversine formula on the inner sphere:
-    /// hav(way) = hav(up) + cos cos hav(across). The cosine is least at an end, and sin(x) is no less
-    /// than x - x³ / 6: so it is a distance in a plane, made a little shorter.
+    /// What every place between the two is away at least.
     fn at_least(&self, a: Coord<f64>, b: Coord<f64>) -> f64 {
+        let (_, square) = foot(a, b, [self.across(a.y, b.y), 1.0]);
+        let farthest = a.x.abs().max(b.x.abs()).max(a.y.abs()).max(b.y.abs());
+        on_inner_sphere(square, farthest)
+    }
+
+    /// What every place in the box is away at least, whichever way round the globe.
+    fn box_away(&self, there: &Rect<f64>) -> f64 {
+        let (low, high) = (there.min() - self.place.at, there.max() - self.place.at);
+        let west = low.x.rem_euclid(360.0);
+        let along = west.min(360.0 - west - there.width()).max(0.0);
+        let up = low.y.max(-high.y).max(0.0);
+        let square = (along * self.across(low.y, high.y)).powi(2) + up * up;
+        on_inner_sphere(square, along.max(up))
+    }
+
+    /// In the haversine formula, hav(way) = hav(up) + cos cos hav(along), the root of the two cosines, the
+    /// second the least of the latitudes between these two: that is at one of them.
+    fn across(&self, south: f64, north: f64) -> f64 {
         let (sin, cos) = self.place.trig;
+        // No more than the cosine there, as sin(x) is between x - x³ / 6 and x.
         let cosine = |up: f64| {
             let up = up.to_radians();
             let turned = -sin * up;
             cos * (1.0 - up * up / 2.0) + turned.min(turned * (1.0 - up * up / 6.0))
         };
-        let across = (cos * cosine(a.y).min(cosine(b.y)).max(0.0)).sqrt();
-        let farthest = [a.x, a.y, b.x, b.y]
-            .into_iter()
-            .fold(0.0, |f: f64, x| f.max(x.abs()));
-        let half = farthest.to_radians() / 2.0;
-        let (_, square) = foot(a, b, [across, 1.0]);
-        INNER_DEGREE * (1.0 - half * half / 6.0).max(0.0) * square.sqrt()
+        (cos * cosine(south).min(cosine(north)).max(0.0)).sqrt()
     }
 
     /// Whether every place between the two is at least `least` away.
@@ -513,6 +529,13 @@ impl Corner {
         });
         self.place.least = self.place.least.min(finalists.bound());
     }
+}
+
+/// The least way in metres on the inner sphere, by the haversine formula, to a place that is so many
+/// degrees away along and up at most, and whose square is that in a plane with [`Corner::across`].
+fn on_inner_sphere(square: f64, farthest: f64) -> f64 {
+    let half = farthest.to_radians() / 2.0;
+    INNER_DEGREE * (1.0 - half * half / 6.0).max(0.0) * square.sqrt()
 }
 
 /// The way from that place to the farther end of the piece, or more.
@@ -673,9 +696,9 @@ mod tests {
             ),
             (
                 "a step that is small, and still gains",
-                "LINESTRING(148 31, -1 26)",
-                "LINESTRING(32 80, 31 90)",
-                5_867_285.985,
+                "POINT(135 46)",
+                "LINESTRING(31 49, 138 -40)",
+                6_685_521.831,
             ),
             (
                 "nearly 15,000 km",
