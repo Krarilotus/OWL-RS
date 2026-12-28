@@ -58,7 +58,7 @@ fn a_class_with_an_iri_has_an_iri_representative() {
 /// taken in every case, and both ways of the key must occur: instances equated, and
 /// instances agreeing on every value kept apart by an anonymous class.
 #[test]
-fn a_named_only_key_over_representatives_answers_as_over_the_classes() {
+fn seeded_a_named_only_key_over_representatives_answers_as_over_the_classes() {
     use super::representatives::{self, RepresentativeClosure, keys_exempted, keys_over_classes};
     let mut next = rng(0x6b65_795f_2026_1116);
     let (mut equated, mut kept_apart, mut exempted) = (0, 0, 0);
@@ -566,7 +566,7 @@ fn a_reflexive_property_relates_every_individual_to_itself_under_ql() {
 /// profile.
 /// By default, this test replays fixed derivations in every profile. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it draws 60 per profile.
 #[test]
-fn every_profile_batch_equals_naive() {
+fn seeded_every_profile_batch_equals_naive() {
     let mut next = rng(0x5851_F42D_4C95_7F2D);
     let cases = test_cases(20, 60);
     let pinned = pinned_cases();
@@ -1204,9 +1204,7 @@ fn equality_gives_lists_several_member_sequences() {
 /// Whether a random test replays its pinned witnesses: only with no tier, no seed
 /// (`NRESE_FUZZ_SEED`) and no count (`NRESE_FUZZ_CASES`). Any of them gives the full draw.
 pub(super) fn pinned_cases() -> bool {
-    !nightly()
-        && std::env::var_os("NRESE_FUZZ_CASES").is_none()
-        && std::env::var_os("NRESE_FUZZ_SEED").is_none()
+    !nightly() && std::env::var_os("NRESE_FUZZ_CASES").is_none() && !nrese_seed::is_given()
 }
 
 /// A random test's count: `default` for its pinned witnesses, else the full one. A seeded
@@ -1274,7 +1272,7 @@ impl OntologyFamilies {
 /// every ruleset; classes that are consumed are never hidden.
 /// By default, this test replays fixed hidden-class witnesses in each profile. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it draws 60 per ruleset.
 #[test]
-fn hidden_unnamed_classes_leave_the_rest_of_the_closure() {
+fn seeded_hidden_unnamed_classes_leave_the_rest_of_the_closure() {
     use super::unnamed::{UnnamedVocabulary, hidden_classes_in};
     let mut next = rng(0x000D_DBA1_1C1A_55E5);
     let (mut hidden_total, mut dropped_total) = (0, 0);
@@ -1419,7 +1417,7 @@ fn hidden_unnamed_classes_leave_the_rest_of_the_closure() {
 /// the replicated closure, and the same consistency rules fire.
 /// By default, this test replays fixed witnesses in each equality profile. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it draws 120 per equality ruleset.
 #[test]
-fn representatives_expand_to_the_replicated_closure() {
+fn seeded_representatives_expand_to_the_replicated_closure() {
     use super::representatives;
     let mut next = rng(0x1234_5678_9ABC_DEF1);
     let (mut classes_seen, mut merges) = (0, 0);
@@ -1536,7 +1534,7 @@ fn representatives_expand_to_the_replicated_closure() {
 /// held fact let into a round's new facts is listed again). Varied by `NRESE_FUZZ_SEED`.
 /// By default, this test replays fixed merger witnesses in all three listing modes. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it checks 150.
 #[test]
-fn a_merge_s_rewrites_answer_the_same_scanned_or_looked_up() {
+fn seeded_a_merge_s_rewrites_answer_the_same_scanned_or_looked_up() {
     use super::eval::NEVER;
     let mut next = rng(0x5ca7_7e57_2026_1112);
     let mut merges = 0;
@@ -1978,7 +1976,7 @@ fn maintenance_keeps_what_schema_facts_alone_derive() {
 /// representative closure expanded must be that too (reasoning-semantics.md,
 /// "Maintenance").
 #[test]
-fn guarded_maintenance_equals_rematerialisation_over_representatives() {
+fn seeded_guarded_maintenance_equals_rematerialisation_over_representatives() {
     use super::delta::policy::{Plan, Policy};
     use super::delta::{MemoryBase, Rules, update_with};
     use super::representatives;
@@ -2151,7 +2149,7 @@ fn equality_module_equals_the_generic_rules() {
 /// over them).
 /// By default, this test replays 20 fixed edits under each policy. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it draws 60 per policy.
 #[test]
-fn delta_equality_equals_rematerialisation() {
+fn seeded_delta_equality_equals_rematerialisation() {
     use super::delta::policy::{Plan, Policy};
     use super::delta::{MemoryBase, Rules, update_with};
 
@@ -2261,7 +2259,7 @@ fn delta_equality_equals_rematerialisation() {
 /// A materialisation stops when asked, at any poll, and a stop that never fires
 /// changes nothing (completion plan 1.7).
 #[test]
-fn materialisation_stops_when_asked() {
+fn seeded_materialisation_stops_when_asked() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut next = rng(77);
     // An ontology whose materialisation asks often enough to be stopped at several points:
@@ -2316,7 +2314,7 @@ fn materialisation_stops_when_asked() {
 /// Random small ontologies: the batch executor equals the naive one.
 /// By default, this test checks the first 100 fixed ontologies, witnesses for eight consistency rules and every generator family. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it draws 400.
 #[test]
-fn batch_equals_naive_on_random_ontologies() {
+fn seeded_batch_equals_naive_on_random_ontologies() {
     let mut next = rng(0x9E37_79B9_7F4A_7C15);
     let (mut derived, mut violations, mut rules) =
         (0, 0, std::collections::BTreeSet::<String>::new());
@@ -2800,7 +2798,6 @@ fn check_supports(
 ///   kept and with one: the marks propagate through products, schema alternatives,
 ///   bodiless facts and recursion, and the closure decides what they leave open.
 pub(super) fn support_sets_against_closures() {
-    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     // In every form, a fixed case catches a property chain `p ∘ p ⊑ p` from a list axiom
     // that doesn't make `p` transitive, which no drawn witness catches. It counts toward no
     // coverage. The nightly checks every one of the 30 cases the witnesses come from; a
@@ -2829,7 +2826,7 @@ pub(super) fn support_sets_against_closures() {
     let pinned = pinned_cases();
     let mut families = OntologyFamilies::default();
     let witnesses = [0, 2, 5, 6, 8, 10, 15, 21, 24, 28];
-    let mut next = rng(env("NRESE_FUZZ_SEED").unwrap_or(0x6a5e_7c0d_2026_1003));
+    let mut next = rng(nrese_seed::seed().unwrap_or(0x6a5e_7c0d_2026_1003));
     let add = |counts: &mut [u64; 3], found: [u64; 3]| {
         for (count, more) in counts.iter_mut().zip(found) {
             *count += more;
@@ -2919,7 +2916,6 @@ pub(super) fn support_set_updates_against_recomputation() {
         Annotation, Change, InGraphs, Limits, Previous, Sets, closure_within, initial_sets,
         support_sets, update_support_sets,
     };
-    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     // In every form, a fixed case ([`CHAIN_UPDATE`]) comes first: it catches a property
     // chain `p ∘ p ⊑ p` from a list axiom that doesn't make `p` transitive, which no drawn
     // witness catches, and counts toward no coverage. The full draw adds breadth: 80 cases in
@@ -2931,7 +2927,7 @@ pub(super) fn support_set_updates_against_recomputation() {
     ];
     let mut kinds = HashSet::new();
     let mut families = OntologyFamilies::default();
-    let mut next = rng(env("NRESE_FUZZ_SEED").unwrap_or(0x5e75_d1ff_2026_1003));
+    let mut next = rng(nrese_seed::seed().unwrap_or(0x5e75_d1ff_2026_1003));
     let (mut updated, mut refused, mut remarked, mut decided) = (0, 0, 0, 0);
     let covered = |updated: u64, remarked: u64, decided: u64| {
         let planned = if pinned {
@@ -3446,7 +3442,7 @@ fn delta_through_changes(
 /// to its own rematerialisation.
 /// By default 12 cases; with `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, 150.
 #[test]
-fn delta_equals_rematerialisation_over_cycles_in_either_order_of_names() {
+fn pinned_delta_equals_rematerialisation_over_cycles_in_either_order_of_names() {
     for case in 0..test_cases(12, 150) {
         let seed = 0x5EC0_4D04_DE40_F1D5 ^ case;
         let mut next = rng(seed);
@@ -3501,9 +3497,8 @@ fn delta_equals_rematerialisation_over_cycles_in_either_order_of_names() {
 /// violations it reports are exactly the new ones.
 /// By default, this test replays the failing case and witnesses for each profile, policy and cache choice. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it draws 300.
 #[test]
-fn delta_equals_rematerialisation_under_random_changes() {
+fn seeded_delta_equals_rematerialisation_under_random_changes() {
     // NRESE_FUZZ_CASES and NRESE_FUZZ_SEED widen the sweep locally.
-    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     const SEED: u64 = 0x2545_F491_4F6C_DD1D;
     // Case 0 exposed stale memberships; it alone is the full form's case 0. The others
     // are re-seeded (`SEED ^ case`) to cover each profile, policy and cache recipe.
@@ -3511,7 +3506,7 @@ fn delta_equals_rematerialisation_under_random_changes() {
     let pinned = pinned_cases();
     let mut families = OntologyFamilies::default();
     let cases = fuzz_cases(witnesses.len() as u64, 300);
-    let mut next = rng(env("NRESE_FUZZ_SEED").unwrap_or(SEED));
+    let mut next = rng(nrese_seed::seed().unwrap_or(SEED));
     let mut witnessed = HashSet::new();
     let recipe = |case: u64| {
         // A third of the cases run the other rulesets in turn.
@@ -3587,7 +3582,7 @@ fn delta_equals_rematerialisation_under_random_changes() {
 /// of the same pattern and segment visits, in the same order, however the positions are
 /// split into morsels: every shape of bound positions, every segment, an open predicate.
 #[test]
-fn in_place_drivers_visit_what_a_scan_visits() {
+fn seeded_in_place_drivers_visit_what_a_scan_visits() {
     use super::eval::{Seg, Source};
     let mut next = rng(0x5eed_d21e);
     for _ in 0..40 {
@@ -4172,7 +4167,7 @@ fn owl2_ql_with_equality(v: &mut LocalVocabulary) -> Vec<super::ir::Rule> {
 /// with evaluating the rules directly, over classes that mix declared annotation properties
 /// with others.
 #[test]
-fn owl2_ql_hierarchy_over_representatives_matches_every_copy() {
+fn seeded_owl2_ql_hierarchy_over_representatives_matches_every_copy() {
     use std::fmt::Write as _;
 
     let mut next = rng(0x79cc_5162_a91d_74fe);

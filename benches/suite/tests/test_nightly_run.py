@@ -340,13 +340,12 @@ class NightlyTier(unittest.TestCase):
         (root / "bin/cargo").chmod(0o755)
         self.calls, self.fake, self.out, self.repo = root / "calls", root / "fake", root / "out", root / "repo"
         self.fake.mkdir()
-        for rel, text in {**quick.STUBS, "scripts/cargo-guarded.sh": GUARDED,
-                          "scripts/lib/fuzz-targets.txt": "alpha:lib:t1\n"}.items():
+        for rel, text in {**quick.STUBS, "scripts/cargo-guarded.sh": GUARDED}.items():
             (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / rel).write_text(text, newline="\n")
         (self.repo / "scripts/cargo-guarded.sh").chmod(0o755)
         for rel in ("scripts/check.sh", "scripts/lib/nightly-receipt.py", "scripts/lib/gate-key.sh",
-                    "scripts/lib/outside-counts.py", "scripts/lib/target_list.py"):
+                    "scripts/lib/outside-counts.py"):
             shutil.copy(ROOT / rel, self.repo / rel)
         # The suite's runner, standing in: it records what it is asked to run.
         (self.repo / "benches/suite/tests").mkdir(parents=True, exist_ok=True)
@@ -401,7 +400,7 @@ class NightlyTier(unittest.TestCase):
         # reason, and the gate's receipt fields; and the workspace's docs, as in quick: two packages that each
         # pass there can break a link together. Nothing else built, linted or tested.
         code, steps, calls, out = self.tier()
-        # Then every listed random test with push's three fixed seeds and ten new ones, one run a seed.
+        # Then every random test with push's three fixed seeds and ten new ones, one run a seed.
         crates = "-p alpha -p beta -p gamma -p nrese-server"
         seeds = [int(s) for s in re.findall(r"seed=(\d+)", "\n".join(calls))]
         self.assertEqual(seeds, [1000, 1001, 1002, *range(seeds[3], seeds[3] + 10000, 1000)], f"SPEC fresh-seeds\n{out}")
@@ -411,10 +410,8 @@ class NightlyTier(unittest.TestCase):
             f"guarded tier=nightly profile=nightly w3c-required nextest run --locked --no-fail-fast {crates}",
             "guarded tier=nightly profile=nightly w3c-required nextest run --locked --no-fail-fast --no-tests=fail"
             f" --run-ignored only -p nrese-sparql -E binary_id(nrese-sparql::it) & test(={COUNT})",
-            *(line for block in (seeds[:3], seeds[3:]) for line in (
-                "guarded w3c-required nextest list --locked --message-format json -p alpha",
-                *(f"guarded seed={s} w3c-required nextest run --locked --no-fail-fast -p alpha -E (binary_id(alpha) & test(t1))"
-                  for s in block))),
+            *(f"guarded seed={s} w3c-required nextest run --locked --no-fail-fast --no-tests=fail -p alpha -p beta -E test(seeded_)"
+              for s in seeds),
             f"guarded w3c-required {guard} --no-run -p nrese-server --test it",
             *(f"guarded tier=nightly profile=nightly w3c-required {guard} --no-fail-fast --no-tests=fail -p nrese-server"
               f" --test it -E binary_id(nrese-server::it) & test(={test})" for test in STACK),
@@ -503,14 +500,13 @@ class NightlyTier(unittest.TestCase):
     def test_the_new_seeds_are_the_commits_and_the_days_and_a_finding_is_red(self):
         # Spec (24 Dec 2026): the new seeds are drawn from the commit and the day its submitter names, so a confirming
         # run draws the same; they stay clear of the fixed ones whatever the draw; a finding fails the run, the seed
-        # named and the run's whole output kept, also for a test that ends by a signal.
+        # named above the run's whole output, also for a test that ends by a signal.
         def drawn(**env):
             code, steps, calls, out = self.tier(**env)
             return code, steps, re.findall(r"seed=(\d+)", "\n".join(calls))[3:], out
-        code, steps, first, out = drawn(NRESE_GATE_DAY="2026-12-24", SIGNAL="test(t1)")
+        code, steps, first, out = drawn(NRESE_GATE_DAY="2026-12-24", SIGNAL="test(seeded_)")
         self.assertEqual((code, steps["fixed seeds"], steps["fresh seeds"]), (1, 1, 1), f"SPEC fresh-seeds-red\n{out}")
-        self.assertRegex(out, rf"NRESE_FUZZ_SEED={first[0]}:\n +SIGABRT .* alpha t1", "SPEC fresh-seeds-red: seed and test")
-        self.assertIn("stack overflow", (self.out / f"seeds/random-tests-{first[0]}.log").read_text(), "SPEC fresh-seeds-kept")
+        self.assertRegex(out, rf"--- NRESE_FUZZ_SEED={first[0]}\n.*stack overflow\n +SIGABRT .* alpha t1", "SPEC fresh-seeds-red: seed and test")
         again, later = drawn(NRESE_GATE_DAY="2026-12-24")[2], drawn(NRESE_GATE_DAY="2026-12-25")[2]
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
                         "--allow-empty", "-m", "next"], check=True, capture_output=True, env=self.env)
@@ -520,7 +516,7 @@ class NightlyTier(unittest.TestCase):
         self.assertEqual(lowest[0], "1000000", "SPEC fresh-seeds: clear of the fixed ones")
 
     def test_a_tool_that_fails_is_never_a_run_without_its_seeds(self):
-        # Spec (24 Dec 2026): with no draw, or no list of seeds, the step fails, every later step still runs, and the
+        # Spec (24 Dec 2026): with no draw, or no seeds, the step fails, every later step still runs, and the
         # tier is red.
         for tool, step in (("sha256sum", "fresh seeds"), ("seq", "fixed seeds")):
             with self.subTest(tool):

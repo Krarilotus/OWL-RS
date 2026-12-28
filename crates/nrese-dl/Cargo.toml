@@ -23,6 +23,7 @@ hashbrown = { workspace = true }
 rayon = { workspace = true }
 
 [dev-dependencies]
+nrese-seed = { path = "../nrese-seed" }
 # The bounds' tests evaluate U1 with the rule reasoner and compare it with the RL closure.
 nrese-reasoner = { path = "../nrese-reasoner" }
 nrese-rdf = { path = "../rdf/nrese-rdf" }

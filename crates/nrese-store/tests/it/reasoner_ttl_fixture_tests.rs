@@ -5,7 +5,7 @@ use nrese_reasoner::rulesets::Ruleset;
 use nrese_store::{StoreConfig, StoreService};
 
 fn minimal_fixture_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/ontologies/minimal_services.ttl")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_services.ttl")
 }
 
 /// Reasoner v2 over a store preloaded from Turtle: the inferred stack holds the closure.

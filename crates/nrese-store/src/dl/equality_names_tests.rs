@@ -308,11 +308,9 @@ fn an_equality_is_asked_of_in_every_graph_and_inside_a_transaction() {
 /// `NRESE_FUZZ_SEED` (default 0) varies them; each run prints how many stores told a name, a
 /// blank node, and nothing.
 #[test]
-fn asking_of_the_equalities_tells_what_asking_of_every_name_tells() {
+fn seeded_asking_of_the_equalities_tells_what_asking_of_every_name_tells() {
     const STORES: usize = 75;
-    let fuzz: u64 = (std::env::var("NRESE_FUZZ_SEED").ok())
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
+    let fuzz = nrese_seed::seed().unwrap_or(0);
     let mut r = Draw(fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x6571_6e61);
     let terms = [
         ":a",
