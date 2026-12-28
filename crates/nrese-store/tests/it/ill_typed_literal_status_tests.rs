@@ -353,15 +353,20 @@ fn a_literal_a_transaction_deleted_is_not_named_inside_it() {
 
 /// Spec (contract A §6.5: a status pays per read only for what depends on that read): whether the
 /// store still holds the literal is read off its first statement. A version's second read counts
-/// no more deletions beside 12,800 statements with it than beside 64, where their commit deleted
-/// another.
+/// no more deletions beside 3,200 statements with it than beside 64, where their commit deleted
+/// another. (The 16,000 before it keep that commit a run of its own in the index: a run at most
+/// four times as long as the next is merged with it, and the deletion goes.)
 #[cfg(debug_assertions)]
 #[test]
 fn a_second_read_seeks_the_ill_typed_literal_to_its_first_statement() {
     use nrese_engine::witness::{Site, get};
-    let counted = [64, 12_800].map(|n| {
+    let before: String = (0..16_000).map(|i| format!(":o{i} :p :o . ")).collect();
+    let counted = [64, 3_200].map(|n| {
         let pipeline = open("owl2-dl", None);
-        update(&pipeline, "INSERT DATA { :a :d \"well\" . :b :d \"well\" }");
+        update(
+            &pipeline,
+            &format!("INSERT DATA {{ :a :d \"well\" . {before} }}"),
+        );
         let held: String = (0..n)
             .map(|i| format!(":s{i} :d \"abc\"^^xsd:integer . "))
             .collect();
