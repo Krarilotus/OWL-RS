@@ -378,7 +378,7 @@
         },
         "pattern_text": {
           "default": "256KiB",
-          "description": "The text of a regular expression in a query, an update or a shape (0 or unlimited: none).",
+          "description": "The text of a regular expression in a query, an update or a shape (0 or unlimited: any length).",
           "minimum": 0,
           "type": [
             "integer",
@@ -386,6 +386,21 @@
           ],
           "x-env": "NRESE_PATTERN_TEXT",
           "x-unit": "bytes",
+          "x-unlimited": [
+            "0",
+            "unlimited"
+          ]
+        },
+        "pattern_work": {
+          "default": 134217728,
+          "description": "The work to compile a regular expression's character classes and alternatives, in steps, by estimate (0 or unlimited: any).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "string"
+          ],
+          "x-env": "NRESE_PATTERN_WORK",
+          "x-unit": "count",
           "x-unlimited": [
             "0",
             "unlimited"

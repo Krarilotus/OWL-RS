@@ -20,6 +20,7 @@ nrese-rdf = { path = "../rdf/nrese-rdf" }
 nrese-xsd = { path = "../rdf/nrese-xsd" }
 nrese-rdf-io = { path = "../rdf/nrese-rdf-io" }
 hashbrown = { workspace = true }
+memchr = { workspace = true }
 # A request's body, shared with the transport rather than copied (D16-039 S12).
 bytes = "1.11.1"
 rayon = { workspace = true }
@@ -40,9 +41,10 @@ url = "2.5.7"
 # Schemas of the types the engine API returns, for its OpenAPI description.
 openapi = ["dep:utoipa"]
 # Test hooks for callers in other crates.
-fault-points = []
+fault-points = ["nrese-engine/fault-points"]
 
 [dev-dependencies]
+nrese-seed = { path = "../nrese-seed" }
 # Enable the integration tests' private diagnostic helpers only in dev builds.
 nrese-store = { path = ".", features = ["fault-points"] }
 libmimalloc-sys = { workspace = true }

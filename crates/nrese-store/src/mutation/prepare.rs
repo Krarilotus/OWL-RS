@@ -66,8 +66,9 @@ pub(super) struct Preparation {
     pub(super) commit_groundings: AtomicU64,
     pub(super) builds: BuildCell<(), Built>,
     retired: AtomicBool,
-    // Keep retiring and installing prepared work mutually exclusive.
-    installation: Mutex<()>,
+    // Keep retiring exclusive with installing prepared work, and with a commit from its
+    // claim until it is published. True once the store is removed: no commit is claimed.
+    pub(super) installation: Mutex<bool>,
     // Only this thread defers its own commit notification until its entry is tagged.
     pub(super) tagging: ReentrantMutex<()>,
 }
@@ -98,8 +99,9 @@ impl Preparation {
         *self.store.lock() = Weak::new();
     }
 
-    pub(super) fn retire(&self) {
-        let _installation = self.installation.lock();
+    pub(super) fn retire(&self, removed: bool) {
+        let mut installation = self.installation.lock();
+        *installation |= removed;
         self.retired.store(true, Ordering::Release);
     }
 

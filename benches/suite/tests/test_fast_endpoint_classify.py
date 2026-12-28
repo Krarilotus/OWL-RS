@@ -187,7 +187,8 @@ class Questions(unittest.TestCase):
 
     def test_a_reference_reasoner_is_asked_the_same_question(self):
         for tool, task in (("endpoint-consistency", "consistency"), ("tableau", "consistency"), ("endpoint-classify", "classify")):
-            with self.subTest(tool), patch.object(compete, "nrese_reading", return_value={"status": "ok", "answer": None, "ms": 1.0, "detail": ""}), \
+            with self.subTest(tool), patch.object(fast, "ensure_data"), \
+                    patch.object(compete, "nrese_reading", return_value={"status": "ok", "answer": None, "ms": 1.0, "detail": ""}), \
                     patch.object(compete, "dl_reading", return_value={"status": "failed", "answer": None, "ms": None, "detail": ""}) as reading:
                 self.assertEqual(compete.runner({"tool": tool}, "konclude", "dl"), ("dl", ""))
                 compete.dl_run({"name": "c", "data": "none", "cap_gb": 4, "tool": tool}, ["konclude"], 1)

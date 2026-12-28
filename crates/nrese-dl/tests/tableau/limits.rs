@@ -148,6 +148,11 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "atoms per rule of U1, folded exactly",
     ),
     (
+        "bounds/tables.rs",
+        "ROWS",
+        "pairs of one role worth a table in U1, a route threshold",
+    ),
+    (
         "bounds/upper.rs",
         "MAX_HEAD",
         "atoms per rule head of U1, split exactly",
@@ -343,7 +348,7 @@ fn literal_budget(line: &str) -> bool {
 }
 
 #[test]
-fn no_literal_budget_hides_in_the_dl_sources() {
+fn checkout_no_literal_budget_hides_in_the_dl_sources() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     for dir in ["src", "examples", "../nrese-store/src/dl"] {

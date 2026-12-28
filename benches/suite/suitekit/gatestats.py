@@ -190,12 +190,6 @@ def holm(pvalues: dict, alpha: float = ALPHA) -> set:
     return rejected
 
 
-def rejectable(p: float, m: int, alpha: float = ALPHA) -> bool:
-    """Whether a hypothesis with this p-value could still be rejected by Holm in a family of m
-    (the most lenient threshold is alpha itself, the last step)."""
-    return p <= alpha
-
-
 # --- after-landing timing ----------------------------------------------------------------------
 
 LANDING_SCREEN = 0.10

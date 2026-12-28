@@ -824,14 +824,8 @@ w3c)
     || { log "w3c: the earlier result $OUT/w3c.json can't be removed: no run"; exit 1; }
   mkdir -p "$OUT/w3c"
   bash scripts/fetch-w3c-tests.sh > "$OUT/w3c/fetch.log" 2>&1 || { tail -20 "$OUT/w3c/fetch.log"; exit 1; }
-  # The OWL 2 test cases (the DL suites' data), pinned.
-  f=.cache/owl-test/all.rdf sum=5383f1ddf4cf2f03703a2f886f41d4e5bc375633a1cfa94a03254fd89330f8bb
-  mkdir -p .cache/owl-test
-  if ! echo "$sum  $f" | sha256sum -c --quiet - 2>/dev/null; then
-    curl -sSfL -o "$f.partial" https://www.w3.org/2009/11/owl-test/all.rdf && echo "$sum  $f.partial" | sha256sum -c --quiet - \
-      && mv "$f.partial" "$f" || { log "the OWL 2 test cases don't match their pin"; exit 1; }
-  fi
-  export NRESE_W3C_OWL_TESTS=$PWD/$f
+  # The OWL 2 test cases (the DL suites' data), which the fetch checks against their pin.
+  export NRESE_W3C_OWL_TESTS=$PWD/.cache/owl-test/all.rdf
   # The kits w3c-expected.toml declares, each launched and its outcome recorded by the checker
   # (release_gate.py w3c --run), with the receipt that binds them to this checkout's tree and build
   # identity (scripts/lib/gate-key.sh). A kit that didn't run whole, or a count short of its

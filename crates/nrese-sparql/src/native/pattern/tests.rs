@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 fn patterns(limit: usize) -> (Envelope, Patterns) {
     let envelope = Envelope::new(Some(limit), None);
-    let patterns = Patterns::within(Arc::new(envelope.part()), None, None);
+    let patterns = Patterns::within(Arc::new(envelope.part()), None, PatternLimits::DEFAULT);
     (envelope, patterns)
 }
 
@@ -369,8 +369,8 @@ fn a_text_past_the_limit_is_refused_before_it_takes_memory() {
     let peak = envelope.peak();
     // The second is as long once each `.` is escaped.
     for (text, flags) in [
-        ("a".repeat(Patterns::TEXT + 1), ""),
-        (".".repeat(Patterns::TEXT / 2 + 1), "q"),
+        ("a".repeat(PatternLimits::DEFAULT.text + 1), ""),
+        (".".repeat(PatternLimits::DEFAULT.text / 2 + 1), "q"),
     ] {
         let refused = patterns.get(&text, flags, false).unwrap_err();
         assert!(
@@ -388,7 +388,11 @@ fn a_text_past_the_limit_is_refused_before_it_takes_memory() {
 fn a_stopped_request_gets_no_pattern() {
     let token = CancellationToken::new();
     let envelope = Envelope::new(Some(64 << 20), None);
-    let patterns = Patterns::within(Arc::new(envelope.part()), Some(token.clone()), None);
+    let patterns = Patterns::within(
+        Arc::new(envelope.part()),
+        Some(token.clone()),
+        PatternLimits::DEFAULT,
+    );
     drop(patterns.get("a", "", false).expect("compiles"));
     let charged = (envelope.used(), envelope.peak());
     token.cancel();
@@ -433,7 +437,7 @@ fn a_filter_matches_no_text_after_the_stop() {
         let evaluator = Evaluator::with_base(None).with_patterns(Arc::new(Patterns::within(
             budget,
             Some(token.clone()),
-            None,
+            PatternLimits::DEFAULT,
         )));
         let compiled = fast::compile(&expression, &snapshot, &evaluator).expect("compiles");
         let mask = FilterMask {
@@ -521,50 +525,50 @@ fn each_limit_refuses_by_its_name() {
     let nested = |inner: &str| format!("{}{inner}{}", "(?:".repeat(60), "|c)".repeat(60));
     for (text, flags, limit) in [
         (
-            "a".repeat(Patterns::TEXT + 1),
+            "a".repeat(PatternLimits::DEFAULT.text + 1),
             "",
-            PatternLimit::Text(Patterns::TEXT),
+            PatternLimit::Text(PatternLimits::DEFAULT.text),
         ),
         (
             format!("{}a{}", "(".repeat(251), ")".repeat(251)),
             "",
             PatternLimit::Nesting,
         ),
-        (r"\W".repeat(2000), "", PatternLimit::Classes),
-        (r"\p{Any}".repeat(200), "i", PatternLimit::Classes),
-        ("[[:^digit:]0&&0]".repeat(256), "i", PatternLimit::Classes),
-        (scattered(16_000, r"\s", 4_500), "", PatternLimit::Classes),
-        (scattered(16_000, "[a]", 4_500), "", PatternLimit::Classes),
+        (r"\W".repeat(2000), "", PatternLimit::Work),
+        (r"\p{Any}".repeat(200), "i", PatternLimit::Work),
+        ("[[:^digit:]0&&0]".repeat(256), "i", PatternLimit::Work),
+        (scattered(16_000, r"\s", 4_500), "", PatternLimit::Work),
+        (scattered(16_000, "[a]", 4_500), "", PatternLimit::Work),
         (
             scattered(16_000, r"\p{age=16.0}", 300),
             "",
-            PatternLimit::Classes,
+            PatternLimit::Work,
         ),
         (
             scattered(16_000, "", 0) + &r"|\s".repeat(4_500),
             "",
-            PatternLimit::Classes,
+            PatternLimit::Work,
         ),
         (
             scattered(16_000, "", 0) + &"|(?:b|a)".repeat(4_500),
             "",
-            PatternLimit::Classes,
+            PatternLimit::Work,
         ),
         (
             scattered(16_000, "", 0) + &"|a".repeat(4_500),
             "i",
-            PatternLimit::Classes,
+            PatternLimit::Work,
         ),
         // What all begin with is taken off, and inner alternatives are joined again in each around them.
         (
             format!("a{}{}", scattered(16_000, "", 0), r"|a\s".repeat(4_500)),
             "",
-            PatternLimit::Classes,
+            PatternLimit::Work,
         ),
         (
             nested(&(scattered(16_000, "", 0) + &r"|\s".repeat(100) + "|ab")),
             "",
-            PatternLimit::Classes,
+            PatternLimit::Work,
         ),
         (r"\w{1,30}".to_owned(), "", PatternLimit::Program),
     ] {
@@ -578,6 +582,45 @@ fn each_limit_refuses_by_its_name() {
     assert!(matches!(refused("a", "z"), PatternError::Invalid));
 }
 
+/// Spec (`docs/ops/config-reference.md`, `budgets.pattern_text` and `budgets.pattern_work`): each limit holds
+/// by itself, and 0 is none.
+#[test]
+fn each_limit_has_its_setting_and_zero_is_none() {
+    // The library joins alternatives that are all classes to one.
+    let classes = r"\W|".repeat(1_600) + "[ab]";
+    let PatternLimits { text, work } = PatternLimits::DEFAULT;
+    // As it is built, `(?x)` is in front.
+    let long = "-".to_owned() + &" ".repeat(text);
+    // Little work, but more than a lower limit.
+    let small = "-".to_owned() + &"[ab]?".repeat(40);
+    for (pattern, limits, refused) in [
+        (&classes, (text, work), Some(PatternLimit::Work)),
+        (&classes, (0, work), Some(PatternLimit::Work)),
+        (&classes, (text, 0), None),
+        (&classes, (text, 2 * work), None),
+        (&long, (text, 0), Some(PatternLimit::Text(text))),
+        (&long, (0, work), None),
+        (&long, (text + 5, work), None),
+        (&small, (text, work), None),
+        (&small, (text, 1_000), Some(PatternLimit::Work)),
+    ] {
+        let limits = PatternLimits {
+            text: limits.0,
+            work: limits.1,
+        };
+        let patterns = Patterns::within(Arc::new(Budget::unlimited()), None, limits);
+        let got = match patterns.get(pattern, "x", false) {
+            Ok(pattern) => {
+                assert!(pattern.is_match("-b"));
+                None
+            }
+            Err(PatternError::Limit(limit)) => Some(limit),
+            Err(error) => panic!("{limits:?}: {error:?}"),
+        };
+        assert_eq!(got, refused, "{limits:?}, {} bytes", pattern.len());
+    }
+}
+
 /// Spec (`docs/limits.md`): classes are estimated, rather too high: one ASCII digit, written as
 /// 6,000 classes in 180 brackets, is refused under the flag `i`, as a limit of the engine and no
 /// error in the expression.
@@ -589,11 +632,8 @@ fn one_class_repeated_in_many_brackets_is_refused_as_a_limit() {
     let plain = patterns.get(&text, "", false);
     assert!(plain.is_ok_and(|p| p.is_match("7") && !p.is_match("a")));
     let refused = patterns.get(&text, "i", false).unwrap_err();
-    assert_eq!(
-        refused.to_string(),
-        "is a regular expression with too many large character classes (such as \\W or \\p{L}): a \
-         limit of this engine, not an error in the expression"
-    );
+    assert!(matches!(refused, PatternError::Limit(PatternLimit::Work)));
+    assert!(refused.to_string().contains("(budgets.pattern_work)"));
 }
 
 /// Spec: a list of dates or fields is no list of large classes under the flag `i` either: a digit,
@@ -708,10 +748,9 @@ fn shortened(patterns: &Patterns, pattern: &str, flags: &str) -> Matcher {
 /// Spec: a pattern matches a text where the library says so, for drawn patterns whose fixed text
 /// stands at the end, in the middle or in a group, and texts that hold it or don't.
 #[test]
-fn a_matcher_answers_as_the_library() {
+fn seeded_a_matcher_answers_as_the_library() {
     let (_, patterns) = patterns(1 << 30);
-    let seed = std::env::var("NRESE_FUZZ_SEED").ok();
-    let mut x = seed.and_then(|s| s.trim().parse().ok()).unwrap_or(0_u64) | 1 << 40;
+    let mut x = nrese_seed::seed().unwrap_or(0) | 1 << 40;
     let mut draw = |from: &[&str], most: usize| {
         let mut text = String::new();
         x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
@@ -871,7 +910,7 @@ fn a_pattern_is_shortened_once_it_is_worth_it() {
         r"(?s)(?m)\w+ing\s[a-z]+"
     );
     assert!(flagged.is_match("a painting of"));
-    let flags = patterns.matcher("a", &"i".repeat(Patterns::TEXT + 1));
+    let flags = patterns.matcher("a", &"i".repeat(PatternLimits::DEFAULT.text + 1));
     assert!(matches!(
         flags,
         Err(PatternError::Limit(PatternLimit::Text(_)))
@@ -1001,10 +1040,17 @@ fn many_names_of_a_joined_class_are_refused_early() {
         joined.set(joined.get() + 1);
         false
     };
-    let built = build::build(&text, false, build::PROGRAM, &mut |_| Ok(()), &asked);
+    let built = build::build(
+        &text,
+        false,
+        build::PROGRAM,
+        PatternLimits::DEFAULT.work,
+        &mut |_| Ok(()),
+        &asked,
+    );
     let refused = built.err();
     assert!(
-        matches!(refused, Some(PatternError::Limit(PatternLimit::Classes))),
+        matches!(refused, Some(PatternError::Limit(PatternLimit::Work))),
         "{refused:?}"
     );
     assert!(

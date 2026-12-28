@@ -26,7 +26,7 @@ Known bypasses:
 - `crates/nrese-dl/src/tableau/engine.rs:489`: Wrapping saturation counter checks time and memory every 4096 steps.
 - `crates/nrese-sparql/src/native/mod.rs:5501`: Probe loop polls cancellation every 4096 input rows, then accounts output growth.
 - `crates/nrese-sparql/src/native/spatial.rs:1693`: Local 1024-row `Context::check` cadence.
-- `crates/nrese-sparql/src/native/wcoj.rs:488`: Private 1024-candidate poll combines sibling cancellation and caller callback.
+- `crates/nrese-sparql/src/native/wcoj.rs:1277`: Private poll each 4096 units, one count for all levels of a join, combines sibling cancellation and caller callback.
 - `crates/nrese-store/src/dl/query/gap.rs:89`: Lower-row hash construction cancellation every 1024 rows.
 - `crates/nrese-store/src/dl/query/gap.rs:108`: Upper-row term collection repeats the same cadence.
 - `crates/nrese-store/src/dl/query/gap.rs:131`: Candidate selection repeats the same cadence.
@@ -120,6 +120,7 @@ Known bypasses:
 - `crates/nrese-engine/src/term/vectors.rs:136`: Vector-space growth parses literals and pushes persistent vectors without a budget parameter; :287 only reports bytes.
 - `crates/nrese-shacl/src/compile.rs`: `compile_with` builds the shapes and uses a walk stack, both linear in the compiled shapes graph and uncharged; their regular expressions are charged.
 - `crates/nrese-shacl/src/validate.rs:143`: Validator precomputes class/subclass lists into a plain map at :159 without reserving this container there.
+- `crates/nrese-sparql/src/native/mod.rs:999`: a query's whole pattern is copied, uncharged, before its filters are pushed down, and every leaf of it for the other two rewritings (`crates/nrese-sparql/src/plan/mod.rs:112`): as long as the query's text, whatever the data.
 - `crates/nrese-sparql/src/native/mod.rs:1173`: `Solutions` owns a plain IdTable without carrying its charge; manual produced/consumed accounting elsewhere must stay synchronized.
 - `crates/nrese-exec/src/graph.rs:118`: Plain closure produces a growing IdTable with no budget argument.
 - `crates/nrese-exec/src/graph.rs:148`: Transitive closure produces a plain Vec of potentially quadratic pairs without reservation; :155 constructs the output.
@@ -141,8 +142,12 @@ What stays outside a request's envelope in v1.5, by design (users read the short
   request's, and a count stops when its query does. What a characteristic-set build holds isn't charged, a view of
   the data builds sets of its own that no budget limits, and closing the store doesn't stop a rebuild.
 - A join's cap, half the room left at its start, is checked every 1,024 rows, and the capacity of its vectors and
-  the joining of its parts can exceed it.
-- A cached decoding near the limit can refuse while the cache holds memory it could give back.
+  the joining of its parts can exceed it. A join that its cap stops has the cache of decoded terms let go, and is
+  made once more where its cap is larger then.
+- The query's tables, sorts and joins have the cache of decoded terms let go before they are refused. A charge made
+  elsewhere still can be refused while the cache holds memory it could give back: an index scan's, one key's matches
+  and the later chunks' tables in an index join, the texts of an `ORDER BY` key, a `LATERAL`'s results,
+  `CONSTRUCT`'s triples.
 
 DL documents sampled accounting in `crates/nrese-dl/src/memory.rs:1`; it is not exact pre-allocation admission.
 
@@ -163,8 +168,11 @@ State that changes only between commits takes a
 `WriterHeld` proof (the store's reasoning certificate: `StoreService::invalidate_held`, `record_reasoning` under `Rematerialisation::finish_held`).
 
 A write publishes only with the rights it was evaluated with (`RightsCheck::hold`, `crates/nrese-store/src/access/control.rs`): the pipeline holds the access
-state's read lock from before quarantine clears its assessment until `commit()` returns. Order: dataset writer slot, ground cache → access state → engine
-commit locks. `AccessControl::apply` waits for the write lock holding only its `writer` mutex, its system-store commit done; the holder takes nothing of
+state's read lock from before quarantine clears its assessment until `commit()` returns. Order: dataset writer slot, ground cache → the pipeline's
+`installation` (`crates/nrese-store/src/mutation/prepare.rs`), held from the commit's claim until `commit()` returns, so that a repository's removal comes
+before the claim, and refuses the write, or after the publication → access state → engine commit locks. The removal waits for that one
+commit holding the id's reservation, the repository's lifecycle lock and a read guard of its pipeline slot, and a claimed commit waits for none of them.
+`AccessControl::apply` waits for the write lock holding only its `writer` mutex, its system-store commit done; the holder takes nothing of
 access control's and never reads the state again (a read queued behind `apply` would wait for itself), and no Rayon task reads it. One measured wait:
 39 ms behind a commit merging the full inline window (32 Ki entries; in-memory, debug build, `access::tests::publication`); a larger delta, a layout
 conversion and a durable store's WAL sync add to it.
@@ -183,7 +191,7 @@ carries and so with no answers, is a leaf taken under the writer slot.
 The `owl2-dl` bounds (U1) are `Bounds` in `crates/nrese-store/src/dl/bounds.rs:145`. Its `state` and `view` mutexes guard
 serial work only: taking what a read or a commit needs, a revision check, publishing, applying a computed change. The engine's writer slot and
 the mutation pipeline's ground cache (`crates/nrese-store/src/mutation/pipeline.rs:227`) come before the mutation-side `state`, which `install`
-takes after the commit returns (:363). A build cell's `building` mutex (`crates/nrese-exec/src/cell.rs:382`) comes before the `state`/`view`
+takes after the commit returns (:363). A build cell's `building` mutex (`crates/nrese-exec/src/cell.rs:269`) comes before the `state`/`view`
 check its `kept` closure makes. Inside a build cell, the end of a build nests the cell's `building` mutex → the build's `state` mutex → its
 terminal's lock; nothing takes an outer one of these while holding an inner one.
 No path that holds a bounds guard enters the Rayon pool or the dictionary, nor the engine but for the one check below: U1's change, its

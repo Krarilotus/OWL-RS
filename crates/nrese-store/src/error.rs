@@ -78,7 +78,7 @@ pub enum StoreError {
     MaterialisationCancelled,
     /// A write installed `revision`, and a later step of it failed: the store holds the change.
     /// Told from the route's install record, whatever the kind of `cause`.
-    #[error("{}", installed_message(*.revision, .cause))]
+    #[error("published at revision {revision}, then failed: {cause}")]
     Installed {
         revision: u64,
         cause: Box<StoreError>,
@@ -111,9 +111,9 @@ pub enum StoreError {
     /// be taken back, or a file in place whose directory's sync failed.
     #[error("whether it was recorded is unknown until the store is opened again: {0}")]
     Unsettled(#[source] std::io::Error),
-    /// The quarantine record could not be kept and the load published no changes; for a load
-    /// that did, the cause in [`Self::Installed`].
-    #[error("{}", .0.unpublished_message("send", None))]
+    /// The quarantine record could not be made durable before the load published: it published
+    /// nothing.
+    #[error("{}", .0.unpublished_message("send"))]
     LoadQuarantineNotRecorded(#[source] crate::quarantine::QuarantineCommitError),
     /// A classification or realisation request gave up waiting for the computation under
     /// way for its revision, which runs on and is kept.
@@ -274,17 +274,6 @@ impl StoreError {
         )
     }
 
-    /// The revision of an installed load whose quarantine record couldn't be kept, and why.
-    pub fn unkept_quarantine(&self) -> Option<(u64, &crate::quarantine::QuarantineCommitError)> {
-        match self {
-            Self::Installed { revision, cause } => match &**cause {
-                Self::LoadQuarantineNotRecorded(reason) => Some((*revision, reason)),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     /// This error with a memory refusal's bytes held and asked for left out (for a reader
     /// of some graphs: a scan of graphs it may not read can size them); any other as it is.
     /// A refusal is told `told`, the request's limit from configuration and whether it is
@@ -348,8 +337,8 @@ impl StoreError {
     }
 
     /// The evaluation error, of a query or of an update's pattern: both are classified
-    /// alike (the review of 3 October 2026, A6).
-    fn evaluation(&self) -> Option<&QueryEvaluationError> {
+    /// alike.
+    pub fn evaluation(&self) -> Option<&QueryEvaluationError> {
         match self {
             Self::SparqlEvaluation(error)
             | Self::SparqlUpdate(nrese_sparql::UpdateError::Evaluation(error)) => Some(error),
@@ -441,6 +430,8 @@ impl StoreError {
                     | QueryEvaluationError::MemoryLimit(_)
                     | QueryEvaluationError::Unexpected(_)
                     | QueryEvaluationError::ScopedInferenceUnavailable(_)
+                    | QueryEvaluationError::Service(_)
+                    | QueryEvaluationError::ServiceTimedOut(_)
                     | QueryEvaluationError::Cancelled
             );
         }
@@ -487,16 +478,6 @@ impl StoreError {
             // can't be proven complete).
             | Self::Incomplete(_) => false,
         }
-    }
-}
-
-/// What an error after an install says: the revision, then what failed.
-fn installed_message(revision: u64, cause: &StoreError) -> String {
-    match cause {
-        StoreError::LoadQuarantineNotRecorded(reason) => {
-            reason.published_message(revision, "", "send")
-        }
-        cause => format!("published at revision {revision}, then failed: {cause}"),
     }
 }
 

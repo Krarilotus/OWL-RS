@@ -218,15 +218,6 @@ fn compact_equality_survives_a_restart() {
     );
 }
 
-/// `seed` varied by `NRESE_FUZZ_SEED` (a number) for bug hunts over many seeds; without
-/// it, the same cases on every run.
-fn fuzz(seed: u64) -> u64 {
-    let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-}
 /// A small deterministic generator (the tests need no randomness crate).
 struct Lcg(u64);
 
@@ -244,9 +235,9 @@ impl Lcg {
 /// property, a `sameAs` between properties, named graphs), random commits, and queries of
 /// every shape over random constants: the compact store answers as the replicated one.
 #[test]
-fn compact_equality_answers_as_replication_on_random_data() {
+fn seeded_compact_equality_answers_as_replication_on_random_data() {
     for seed in 1..=12u64 {
-        let mut random = Lcg(fuzz(seed));
+        let mut random = Lcg(nrese_seed::varied(seed));
         let entity = |i: usize| format!("ex:e{i}");
         let predicates = ["ex:p", "ex:q", "ex:r", "ex:f", "ex:i"];
         let fact = |random: &mut Lcg| {
@@ -369,7 +360,7 @@ fn pipeline_with(config: StoreConfig) -> MutationPipeline {
 /// operators that stay expanded early (FILTER, MINUS, paths, DISTINCT, groups, LIMIT).
 /// Canonical answers (`equality.answers = "canonical"`) name one identity per class.
 #[test]
-fn late_expansion_answers_as_early_expansion_and_replication() {
+fn seeded_late_expansion_answers_as_early_expansion_and_replication() {
     let compact = |early: bool, canonical: bool| StoreConfig {
         equality_by_representatives: true,
         equality_compact: true,
@@ -378,7 +369,7 @@ fn late_expansion_answers_as_early_expansion_and_replication() {
         ..in_memory_store_config()
     };
     for seed in 1..=16u64 {
-        let mut random = Lcg(fuzz(seed ^ 0x5eed));
+        let mut random = Lcg(nrese_seed::varied(seed ^ 0x5eed));
         let entity = |i: usize| format!("ex:e{i}");
         let predicates = ["ex:p", "ex:q", "ex:r", "ex:f"];
         let fact = |random: &mut Lcg| {
@@ -669,6 +660,27 @@ fn a_split_keeps_what_schema_facts_alone_derive() {
             assert_eq!(plan, Plan::Recompute, "{mode:?}: the path under test");
         }
     }
+}
+
+/// Spec (`nrese_reasoner::delta::policy::Plan`, the plan an update took: `Rebuild` where the
+/// state after the change is materialised in the commit): a commit over representatives that
+/// splits a class is rebuilt, and its run says so, also where it inserts beside the split. A
+/// commit that only inserts is not rebuilt.
+#[test]
+fn a_split_beside_an_insertion_is_reported_as_the_rebuild_it_is() {
+    use nrese_reasoner::delta::policy::Plan;
+    let pipeline = pipeline(Mode::Compact);
+    let plan_of = |text: &str| {
+        update(&pipeline, text);
+        let run = pipeline.last_reasoning_run().expect("recorded");
+        run.work.plan
+    };
+    plan_of("INSERT DATA { ex:a owl:sameAs ex:b . ex:b ex:knows ex:c }");
+    let inserted = plan_of("INSERT DATA { ex:c ex:knows ex:d }");
+    assert_ne!(inserted, Plan::Rebuild);
+    let split = "DELETE DATA { ex:a owl:sameAs ex:b } ; INSERT DATA { ex:d ex:knows ex:a }";
+    assert_eq!(plan_of(split), Plan::Rebuild);
+    assert!(answer(&pipeline, "ASK { ex:a ex:knows ex:c }").contains("false"));
 }
 
 /// A custom program with the equality rules and no axioms.

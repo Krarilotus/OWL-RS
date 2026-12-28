@@ -688,6 +688,7 @@ fn load_and_settle(
         bulk_load(store, load, &progress)
     }));
     let load_effect = progress.load_effect();
+    let defect = loaded.is_err();
     let load = loaded.unwrap_or_else(|_| match load_effect.revision() {
         Some(revision) => Err(anyhow::anyhow!(
             "the bulk load stopped on a defect after publishing revision {revision}. Don't load it again.{}",
@@ -696,7 +697,7 @@ fn load_and_settle(
         None => Err(anyhow::anyhow!("the bulk load stopped on a defect")),
     });
     log_publication(load_effect);
-    load.and_then(|()| {
+    let settle = || -> Result<()> {
         let Some(program) = program else {
             return Ok(());
         };
@@ -738,7 +739,15 @@ fn load_and_settle(
             println!("consistency: not-assessed");
         }
         Ok(())
-    })
+    };
+    match load {
+        // A load that is installed needs its inferences, whatever failed after it.
+        Err(load) if load_effect.revision().is_some() && !defect => match settle() {
+            Ok(()) => Err(load),
+            Err(settling) => Err(anyhow::anyhow!("{load:#}\n{settling:#}")),
+        },
+        load => load.and_then(|()| settle()),
+    }
 }
 
 fn log_publication(effect: WriteEffect) {
@@ -762,18 +771,10 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
     if std::env::var_os("NRESE_TEST_FAIL_QUARANTINE_COMMIT").is_some() {
         store.quarantine().fail_next_commit();
     }
-    // The load's quarantine file is placed and its directory's sync fails.
+    // The load is installed, then the engine reports a failure.
     #[cfg(feature = "fault-points")]
-    if std::env::var_os("NRESE_TEST_FAIL_QUARANTINE_SYNC").is_some() {
-        store.quarantine().fail_next_placement_sync();
-    }
-    // The load's quarantine file is placed, its directory's sync fails, and so does taking
-    // the file back.
-    #[cfg(feature = "fault-points")]
-    if std::env::var_os("NRESE_TEST_FAIL_QUARANTINE_REMOVAL").is_some() {
-        store.quarantine().fail_next_placement_sync();
-        store.quarantine().fail_next_record_removal();
-    }
+    let _install_fails = std::env::var_os("NRESE_TEST_FAIL_BULK_INSTALL")
+        .map(|_| nrese_store::fault_points::BulkInstallFailure::arm(&store.config().data_dir));
     let request = BulkLoadRequest {
         files: load.files,
         replace: load.replace,
@@ -782,28 +783,21 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
             .map_or(GraphTarget::DefaultGraph, GraphTarget::NamedGraph),
         invalid: load.invalid,
     };
-    let report = store.bulk_load_with(&request, progress).map_err(|error| match error {
+    let report = store.bulk_load_with(&request, progress);
+    let report = report.map_err(|error| match error {
         nrese_store::StoreError::LoadQuarantineNotRecorded(error) => {
-            let data_dir = &store.config().data_dir;
-            anyhow::Error::msg(error.unpublished_message("load", Some(data_dir)))
+            anyhow::Error::msg(error.unpublished_message("load"))
         }
         error @ nrese_store::StoreError::ShaclImportRefused => anyhow::Error::new(error),
-        error => match (error.unkept_quarantine(), progress.load_effect().revision()) {
-            (Some((revision, reason)), _) => anyhow::anyhow!(
-                "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.{}",
-                reason.published_note(),
+        error => match progress.load_effect().revision() {
+            Some(revision) => anyhow::Error::new(error).context(format!(
+                "the load was published at revision {revision}. Don't load it again.{}",
                 progress.repaired_note()
-            ),
-            (None, Some(revision)) => anyhow::Error::new(error).context(
-                format!(
-                    "the load was published at revision {revision}. Don't load it again.{}",
-                    progress.repaired_note()
-                ),
-            ),
-            (None, None) if error.is_unsettled() => anyhow::Error::new(error).context(
+            )),
+            None if error.is_unsettled() => anyhow::Error::new(error).context(
                 "whether the load was applied is unknown: read the data before loading it again",
             ),
-            (None, None) => anyhow::Error::new(error).context("bulk load failed"),
+            None => anyhow::Error::new(error).context("bulk load failed"),
         },
     })?;
     let seconds = report.elapsed.as_secs_f64();

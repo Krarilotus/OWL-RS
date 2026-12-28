@@ -1056,6 +1056,7 @@ version = "1.5.1"
 dependencies = [
  "foldhash 0.2.0",
  "nrese-exec",
+ "nrese-xsd",
 ]
 
 [[package]]
@@ -1167,6 +1168,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.2",
  "hashbrown 0.16.1",
+ "memchr",
  "nrese-dl",
  "nrese-engine",
  "nrese-exec",

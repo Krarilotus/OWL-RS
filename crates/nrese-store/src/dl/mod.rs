@@ -134,8 +134,15 @@ impl Dl {
             .clone()
     }
 
+    /// Records the current version's `status`. A clash, which takes a primary out of service, is
+    /// told in the log, unless the status recorded last was one.
     pub(crate) fn record(&self, status: DlStatus) {
-        *self.status.lock().unwrap_or_else(|p| p.into_inner()) = Some(status);
+        let clash = |s: &DlStatus| s.consistency.verdict == Verdict::Inconsistent;
+        let (found, revision) = (clash(&status), status.revision);
+        let before = (self.status.lock().unwrap_or_else(|p| p.into_inner())).replace(status);
+        if found && !before.as_ref().is_some_and(clash) {
+            tracing::error!(revision, "{}", query::DL_CLASH);
+        }
     }
 
     /// Why `owl2-dl` wouldn't decide the OWL 2 RL rules' violations in `snapshot`, where it

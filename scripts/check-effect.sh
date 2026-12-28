@@ -19,7 +19,9 @@ BEGIN {
     allow["http/access_api.rs|let opened = tokio::task::spawn_blocking(move || {"] = "v1.6 login session"
     allow["http/admin_dataset.rs|let written = tokio::task::spawn_blocking(move || {"] = "v1.6 image backup"
     allow["http/api_v1.rs|tokio::task::spawn_blocking(move || repositories.repositories().create(&created, settings))"] = "v1.6 repository creation"
+    allow["http/api_v1.rs|tokio::task::spawn_blocking(move || state.repositories().delete(&id))"] = "v1.6 repository removal"
     allow["http/rdf4j.rs|tokio::task::spawn_blocking(move || repositories.repositories().create(&id, settings))"] = "v1.6 RDF4J repository creation"
+    allow["http/rdf4j.rs|tokio::task::spawn_blocking(move || state.repositories().delete(&id))"] = "v1.6 RDF4J repository removal"
     allow["http/rest_repositories.rs|let created = tokio::task::spawn_blocking(move || catalog.repositories().create(&id, settings))"] = "v1.6 GraphDB repository creation"
     allow["http/api_v1.rs|let file = tokio::task::spawn_blocking(move || {"] = "v1.6 import upload staging"
     allow["http/api_v1.rs|tokio::task::spawn_blocking(move || {"] = "v1.6 async import"
@@ -100,7 +102,7 @@ awk '
 BEGIN {
     allow["main.rs|let settled = rebuilding(store, || store.settle_inferences(reasoning));"] = "CLI store startup"
     allow["main.rs|let report = rebuilding(store, || store.rematerialise(program)).with_context(|| {"] = "CLI import"
-    allow["main.rs|let report = store.bulk_load_with(&request, progress).map_err(|error| match error {"] = "CLI import"
+    allow["main.rs|let report = store.bulk_load_with(&request, progress);"] = "CLI import"
     allow["replication.rs|let applied = store.apply_replication_log(&frames, &expected, &stop);"] = "v1.6 replication apply"
     allow["http/api_v1.rs|let loaded = store.bulk_load_with(request, progress);"] = "import worker"
     allow["http/api_v1.rs|.rebuild_registered(state.repository_id(), Some(publication))"] = "explicit rebuild"

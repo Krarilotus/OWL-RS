@@ -53,22 +53,24 @@ only what is wrong in it. The count is exact only where that is certain; elsewhe
 
 - **N-Triples, N-Quads:** a line is one statement. That is exact where the line reads as a single
   one once what its IRIs can't hold is percent-encoded. If it doesn't, is longer than 1 MiB, or has
-  `%3C` or, in an IRI, `<`, it is "at least" one: there may be a second one on it, as where files are
+  a `<` in an IRI, it is "at least" one: there may be a second one on it, as where files are
   joined without a line end. A line that doesn't start with `<` or `_`, a byte order mark aside,
   counts as none, "at least": `VERSION`, or the rest of a statement with a line break in a string.
-- **RDF/XML, Turtle, TriG:** the skipped text is read once more, as it stands but with its IRIs and
-  language tags unchecked. If it reads to its end, only such a term was wrong and the count is
-  exact. If not, it is what that reading gave, or one; for Turtle and TriG the text is read again
-  with its IRIs percent-encoded, which finds more. A text longer than 64 KiB is counted by its
-  first 64 KiB, "at least". A Turtle or TriG statement that starts with a directive counts as none, "at
-  least", since it may have taken a statement with it. RDF/XML's statements before the error were
-  loaded and don't count.
+- **RDF/XML, Turtle, TriG:** a term that is refused, an IRI, a language tag or the datatype of a
+  language string without a tag, doesn't stop the reader: it reads the statement or element on,
+  gives nothing more of it, and counts what it would have given; so it does with the block of a TriG
+  graph whose name is refused. Read to its end, only such terms were wrong and the count is exact,
+  but where a Turtle or TriG IRI holds a character that none can: its `>` may be missing. What can't
+  be read ends the count, as do an escape that is none and a prefix that isn't declared: it is what
+  was read until there, or one, "at least". A Turtle or TriG directive counts as none, "at least",
+  since it may have taken a statement with it. RDF/XML's statements before the error were loaded and
+  don't count.
 - **JSON-LD:** never exact. A skipped element counts as one.
 
-What can't be read to its end counts as one at least, though it may hold none. So does what can't
-be read again because its file was changed or is gone (section 2). A load that quarantined anything
-reports one statement at least, also where its records count as none. How much of a text is kept
-changes nothing of the count.
+The count is made in the pass that reads the document, never by a second one. What can't be read to
+its end counts as one at least, though it may hold none. A load that quarantined anything reports
+one statement at least, also where its records count as none. How much of a text is kept, or whether
+the file is still there for it (section 2), changes nothing of the count.
 
 ## 2. What is kept
 
@@ -77,9 +79,10 @@ the document, from its first character to where parsing resumed after it, the `@
 `@prefix` directives in effect, and its TriG block's graph. The line formats give the
 line; Turtle and TriG the statement up to its `.` (the recovery's own unit); RDF/XML the
 outermost node element and JSON-LD the element of the document's array, by their byte
-offsets. The loader reads the span's bytes back from the file, and counts the lines before
-an RDF/XML or JSON-LD one there, once over the file for all of a load's errors: built on the
-error path only.
+offsets. The loader reads the span's bytes back from the file. An RDF/XML or JSON-LD file is
+parsed in its order, so it is read back in that order too, 64 KiB at a time, and a piece gives the
+line of every bad element in it and the text of each that lies whole in it; another is read alone.
+Built on the error path only.
 
 **A file mustn't be changed while it is loaded.** What is read back is only of the file the parser
 itself opened: its length and the time it was written are the same before and after the reading,
@@ -136,33 +139,32 @@ text is a whole document.
 `quarantine/` of the repository's data directory, beside `namespaces.json`:
 
 - `load-<id>.jsonl`: one file per load that quarantined something, written as the load
-  goes (`load-<id>.partial`) and renamed once the load committed. A load that fails or is
-  cancelled removes its file, and `quarantine/` if that leaves it empty; a `.partial`
-  found at a start is from a load that didn't
-  commit (a crash between the engine's commit and the rename loses that load's
-  quarantine, not its data) and is removed.
-  The rename is made durable by syncing the directory. If the rename or that sync fails
-  with the file under its name (a failed rename may still have moved it), the name isn't
-  durable. A load that published nothing then takes its file back: it removes the file
-  and syncs the directory again, so that sending it again doesn't quarantine its
-  statements twice. Only when both hold does its error call sending it again safe;
-  otherwise the error names the file the load's quarantine may have been kept as: if
-  that file is there, the load isn't sent again; if it isn't, sending it again is safe,
-  and a restart before it is sent again calls for a second check. A file removed whose
-  removal wasn't made durable can come back after a power loss, which restarts the
-  server; a check after the restart sees what the disk kept, and the load sent again
-  syncs the directory, which makes the removal durable.
-  A load that published keeps its file, listed and counted, so that its statements can
-  still be reviewed; its error names the load, and a power loss may lose the file.
-
-  If a rename reports an error and looking for the file under its name then fails too,
-  the file was never seen there: its records are not counted, and the error says they
-  may be listed. Counting them would over-count whenever the rename didn't move the
-  file. The limit: if the rename did move it, the listing shows the records while the
-  open count leaves them out, until the next start counts the files again; resolving one
-  of them meanwhile lowers no count. The same can
-  happen to a load that published nothing when that check fails and taking the file
-  back then fails with an error other than the file not being there.
+  goes (`load-<id>.partial`). Before the load publishes (or, changing nothing, is done),
+  the file is synced and renamed to `load-<id>.<revision>.waiting`, with the revision the
+  load will have, and the directory synced: the two syncs a load with invalid statements
+  pays, and one without pays none. Once the load is in the store, the file is renamed to
+  its listed name; if that rename reports an error and the file isn't under that name, it
+  stays waiting and is listed from the next start on (the log says so). A load that fails
+  or is cancelled before that removes its file, and
+  `quarantine/` if that leaves it empty; a `.partial` found at a start is from such a load
+  and is removed. If the file can't be made durable under its waiting name, the load is
+  refused and publishes nothing.
+  A refused load takes its waiting file away at once: the next commit takes the revision
+  it waited for. It empties the file and syncs it, then removes it (an empty `quarantine/`
+  may stay); an empty waiting file is a withdrawn one. If neither works, the refusal is
+  told as it is and the log names the file at error level: after a restart, its statements
+  may be listed although the load never was. The same holds for a crash in the moment
+  between a refusal by the engine and the withdrawal, where another commit took the
+  writer's place first.
+  Where the load's outcome is unknown, the file waits, and so does the store, which takes
+  no commit until it opens again. Each start decides about every waiting file before
+  anything commits: where the store holds its revision the file is renamed to its listed
+  name, otherwise, or where it is empty, it is removed; then the directory is synced,
+  whether anything waited or not, so that a decision whose sync failed is made durable by
+  the next start. A rename or removal that fails there fails the start; the next one
+  decides.
+  Decided once: a file under its listed name is never decided again. Under `OsBuffered`, a
+  load acknowledged and lost in a power loss can leave its file listed.
 - `resolutions.jsonl`: append-only, one record per resolved statement (`outcome`
   `readmitted` with the commit's revision, or `discarded`; when; the repairs; the text
   admitted where it isn't the quarantined one; a note). On open, an incomplete final
@@ -223,9 +225,9 @@ Repairs (`Repair`), on request only:
 Blank nodes: the load gave its labels a prefix (`blank_nodes`), so the statement's
 `_:b1` is the store's `_:<prefix>b1`. The pipeline's payloads get fresh blank nodes
 (`RdfPayload`, like `INSERT DATA`); a statement with blank nodes is refused unless the
-request accepts fresh ones (`fresh_blank_nodes`). To keep them the load's, the pipeline's
-statements payload would need RDF4J's `preserveNodeId` for adds (the v2.0 core thread's
-gated write path; proposed, not done).
+request accepts fresh ones (`fresh_blank_nodes`). An add can keep its payload's labels
+(`StatementOp::add`, RDF4J's `preserveNodeId`), but a re-admission doesn't use it: to name
+the load's nodes, its labels would need the load's prefix first.
 
 ## 5. The API proposed
 

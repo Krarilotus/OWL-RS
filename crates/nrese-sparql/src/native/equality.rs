@@ -25,7 +25,7 @@ use nrese_rdf::NamedNodeRef;
 
 use super::{Context, GraphScope};
 
-const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
+pub(super) const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
 
 /// Each identity's representative (terms outside every class are absent).
 pub(super) type Representatives = HashMap<u64, u64>;
@@ -101,7 +101,7 @@ pub(super) fn kept_is_published() -> bool {
 }
 
 /// The statements that state `sameAs`, where the dictionary has it.
-fn same_as(snapshot: &Snapshot) -> Option<QuadPattern> {
+pub(super) fn same_as(snapshot: &Snapshot) -> Option<QuadPattern> {
     let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(SAME_AS).into())?;
     Some(QuadPattern {
         subject: None,

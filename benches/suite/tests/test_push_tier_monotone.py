@@ -27,7 +27,7 @@ import unittest
 
 import isolation  # the suite's git environment policy (inherit())
 
-READS = ("scripts/check.sh", "scripts/lib/target_list.py")
+READS = ("scripts/check.sh",)
 
 ROOT = Path(__file__).resolve().parents[3]
 BASH = shutil.which("bash")
@@ -58,20 +58,21 @@ STUBS = {
     "scripts/check-locks.sh": RECORD.format(name="locks"),
     "scripts/check-features.sh": RECORD.format(name="features"),
     "scripts/check-names.sh": RECORD.format(name="names"),
+    "scripts/check-doc-paths.py": "",  # every path the documents name exists (check.sh guards)
     "scripts/miri.sh": RECORD.format(name="miri"),
     "scripts/check-python-names.py": 'import os, sys\nopen(os.environ["CALLS"], "a")'
                                      '.write("python-names " + " ".join(sys.argv[1:]) + "\\n")\n',
     "scripts/lib/test-targets.py": 'import sys\nprint("-p " + sys.argv[2] + " --lib")\n',
-    "scripts/lib/fuzz-targets.txt": "alpha:lib:random\nbeta:lib:random\n",
     "scripts/lib/gate-tools.txt": "cargo-deny 0.20.2\n",  # the dependency checks' pin (check.sh deny_version)
-    "scripts/lib/source-scans.txt": "",  # no test reads a file outside its crate (check.sh source_scans)
     "benches/suite/tests/isolation.py": 'import os\nopen(os.environ["CALLS"], "a").write("suite\\n")\n',
     # Contracts the tier selects by what they read (benches/suite/tests/contracts.py, copied in as it
     # is): one of the gate's scripts, and the crate scan, which a crate's sources reach.
     "benches/suite/tests/test_gate.py": 'READS = ("scripts/",)\n',
     "benches/suite/tests/crate_scan.py": 'READS = ("crates/**/src/**/*.rs",)\n',
     "crates/alpha/Cargo.toml": '[package]\nname = "alpha"\n',
+    "crates/alpha/src/lib.rs": "fn seeded_walk() {}\n",
     "crates/beta/Cargo.toml": '[package]\nname = "beta"\n',
+    "crates/beta/src/lib.rs": "fn seeded_walk() {}\nfn checkout_read() {}\n",  # check.sh named_tests
     "apps/nrese-console/package.json": "{}\n",
 }
 TOOLS = {"cargo": CARGO, "npm": RECORD.format(name="npm"), "npx": RECORD.format(name="npx")}
@@ -111,7 +112,7 @@ def side_checks(stdout, calls):
 
 def facts(stdout, calls):
     """What one run of the tier did, as a set: each step of its summary; each crate linted; each crate
-    tested, fully or fast (fully includes fast); each crate whose random tests ran; each crate compiled
+    tested, fully or fast (fully includes fast); each crate whose random tests ran, or whose source scans; each crate compiled
     alone; each Python file whose names were checked."""
     done = {("step", m) for m in re.findall(r"(?m)^ +\d+  (.+) \(\d+ s\)$", stdout)}
     for line in calls:
@@ -125,6 +126,8 @@ def facts(stdout, calls):
             done |= {("seeds", c) for c in crates}
         elif words[1] == "clippy":
             done |= {("clippy", c) for c in crates}
+        elif words[1] == "test" and "checkout_" in words:
+            done |= {("scans", c) for c in crates}
         elif words[1] == "test":
             fully = "--tests" in words
             done |= {("test", c, "fast") for c in crates} | {("test", c, "full") for c in crates if fully}
@@ -163,7 +166,6 @@ class PushTierMonotone(unittest.TestCase):
             (cls.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (cls.repo / rel).write_text(text, newline="\n")
         shutil.copy(ROOT / "benches/suite/tests/contracts.py", cls.repo / "benches/suite/tests/contracts.py")
-        shutil.copy(ROOT / "scripts/lib/target_list.py", cls.repo / "scripts/lib/target_list.py")
         (cls.repo / "scripts/cargo-guarded.sh").chmod(0o755)  # check.sh runs it, as the tree's is
         for args in (["add", "-A"], ["commit", "-q", "-m", "base"],
                      ["update-ref", "refs/remotes/origin/refactor/engine-v2", "HEAD"]):
@@ -191,15 +193,15 @@ class PushTierMonotone(unittest.TestCase):
                 self.assertEqual(code, 0, out)
 
     def test_one_crates_file_runs_its_checks_and_its_dependents_fast_tests(self):
-        # Worked by hand from the push tier's description (scripts/check.sh's header): alpha changed,
+        # Worked by hand from the push tier's case (scripts/check.sh): alpha changed,
         # beta depends on it; a crate's sources reach the crate scan (its own step); the source scans run
-        # on every push (none listed here). The fixture's reading of a run, checked once.
+        # on every push (beta's). The fixture's reading of a run, checked once.
         _, stdout, calls, out = self.runs[frozenset({"crates/alpha/src/lib.rs"})]
-        steps = {"fmt", "clippy", "docs", "W3C data", "test", "seeds", "locks", "features", "crates alone",
-                 "source scans", "crate scan"}
+        steps = {"fmt", "clippy", "docs", "W3C data", "test", "seeds", "crates alone",
+                 "source scans", "crate scan", "document paths"}
         expected = {("step", s) for s in steps} | {("clippy", "alpha"), ("test", "alpha", "full"),
                                                    ("test", "alpha", "fast"), ("test", "beta", "fast"),
-                                                   ("seeds", "alpha"), ("alone", "alpha"), ("alone", "beta")}
+                                                   ("seeds", "alpha"), ("scans", "beta"), ("alone", "alpha"), ("alone", "beta")}
         self.assertEqual(facts(stdout, calls), expected, f"SPEC push-tier-selection: the run as read\n{out}")
 
     def test_a_crate_that_fails_to_compile_alone_fails_the_tier(self):

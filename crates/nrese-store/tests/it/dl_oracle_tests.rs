@@ -1084,11 +1084,10 @@ fn pinned_oracle_witnesses(expiry: &Expiry) {
 ///   check: a slow shared host has taken about 320 s for the 100 cases beside the rest of
 ///   the suite, and the default leaves room for one five times slower than that.
 #[test]
-fn generated_cases_answer_as_the_dl_oracle() {
-    let pinned = !nightly()
-        && std::env::var_os("NRESE_FUZZ_SEED").is_none()
-        && std::env::var_os("NRESE_FUZZ_CASES").is_none();
-    let base = env_setting("NRESE_FUZZ_SEED", 0, 0);
+fn seeded_generated_cases_answer_as_the_dl_oracle() {
+    let pinned =
+        !nightly() && !nrese_seed::is_given() && std::env::var_os("NRESE_FUZZ_CASES").is_none();
+    let base = nrese_seed::seed().unwrap_or(0);
     let cases = env_setting("NRESE_FUZZ_CASES", 100, 1);
     let deadline_s = env_setting("NRESE_FUZZ_DEADLINE_S", 1800, 1);
     let expiry = Expiry::at(std::time::Instant::now() + std::time::Duration::from_secs(deadline_s));
@@ -1103,7 +1102,7 @@ fn generated_cases_answer_as_the_dl_oracle() {
         format!(
             "NRESE_FUZZ_SEED={base} NRESE_FUZZ_CASES={} NRESE_FUZZ_DEADLINE_S={deadline_s} \
              cargo test --locked -p nrese-store --test it -- \
-             generated_cases_answer_as_the_dl_oracle --nocapture --test-threads 1",
+             seeded_generated_cases_answer_as_the_dl_oracle --nocapture --test-threads 1",
             i + 1
         )
     };

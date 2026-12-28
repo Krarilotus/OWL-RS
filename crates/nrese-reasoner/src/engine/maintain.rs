@@ -505,7 +505,7 @@ pub fn maintain_with(
         let mut republished = BTreeSet::new();
         for fact in tx.deleted().map(triple) {
             let asserted = base.is_asserted(fact, &prep);
-            if !asserted.map_err(|Stopped| delta::Interrupted::default())? {
+            if !asserted.map_err(interrupted)? {
                 deleted.push(fact);
             } else if program.axioms.binary_search(&fact).is_ok()
                 && !base.contains(fact, &prep).map_err(interrupted)?
@@ -549,17 +549,16 @@ pub fn maintain_with(
             // The new inferred facts, as the delta executor reports them (its `insert`): the
             // state tells which storable ones it held before, and none it can't hold (above).
             let inserted_set: HashSet<Triple> = inserted.iter().copied().collect();
-            let stopped = |Stopped| delta::Interrupted::default();
             let mut derived: Vec<Triple> = Vec::new();
             for f in closure
                 .inferred
                 .iter()
                 .map(|t| triple(t.in_default_graph()))
             {
-                if base.is_asserted(f, &prep).map_err(stopped)? {
+                if base.is_asserted(f, &prep).map_err(interrupted)? {
                     continue;
                 }
-                if !(base.contains(f, &prep).map_err(stopped)? && !inserted_set.contains(&f)) {
+                if !(base.contains(f, &prep).map_err(interrupted)? && !inserted_set.contains(&f)) {
                     derived.push(f);
                 }
             }
@@ -758,8 +757,8 @@ pub fn maintain_with(
             return Err(operation.interrupted());
         }
     }
-    // The delta ran (its violations and diagnostics stand), and the closure is a rebuild's.
-    if unkept || relisted {
+    // Also where a delta ran (its violations and diagnostics stand), the closure is a rebuild's.
+    if rebuild {
         update.policy.plan = delta::policy::Plan::Rebuild;
     }
     Ok(Maintenance {
@@ -1453,7 +1452,7 @@ mod tests {
     /// fresh closure, under each plan of the maintenance policy forced and the cheapest, in
     /// both store modes (every copy, or over representatives). Varied by `NRESE_FUZZ_SEED`.
     #[test]
-    fn every_maintenance_plan_keeps_the_stack_equal_to_recomputation() {
+    fn seeded_every_maintenance_plan_keeps_the_stack_equal_to_recomputation() {
         let (_, failures) = plans_keep_the_stack(false, false, (6, 12));
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
@@ -1463,7 +1462,7 @@ mod tests {
     /// By default one history of 4 commits for each plan and store mode; with
     /// `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, 6 of 12.
     #[test]
-    fn every_maintenance_plan_keeps_the_stack_over_graphs_in_either_order_of_names() {
+    fn pinned_every_maintenance_plan_keeps_the_stack_over_graphs_in_either_order_of_names() {
         let size = match crate::tests::test_cases(1, 6) {
             1 => (1, 4),
             histories => (histories, 12),
@@ -1495,10 +1494,7 @@ mod tests {
         (histories, commits): (u64, usize),
     ) -> (BTreeMap<String, BTreeSet<String>>, Vec<String>) {
         use crate::delta::policy::Plan;
-        let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(0);
+        let fuzz = nrese_seed::seed().unwrap_or(0);
         let plans = [
             None,
             Some(Plan::Dred),
@@ -1624,7 +1620,11 @@ mod tests {
                             maintain(&program, Some(&ground), &mut tx, crate::eval::NEVER).unwrap();
                         assert!(done.violations.consistent(), "no inconsistency is possible");
                         let took = done.work.plan;
-                        taken.insert(took);
+                        // A region recomputed before the rebuild of a split counts too.
+                        taken.insert(match done.work.region_terms {
+                            0 => took,
+                            _ => Plan::Recompute,
+                        });
                         tx.commit().unwrap();
                         let snapshot = engine.snapshot();
                         if let Some(program) = done.program {
@@ -1964,6 +1964,99 @@ mod tests {
             maintained.is_err(),
             "a stopped commit's maintenance is interrupted"
         );
+    }
+
+    /// Spec (`OperationStop`: the operation keeps the cause of the moment it fired;
+    /// `Interrupted::memory`: why the process's memory limit stopped it, if that is what did):
+    /// maintenance the memory limit stops at one of its look-ups in the state before says so, so
+    /// that its caller reports a refusal for memory and not a cancellation. A commit that deletes
+    /// more assertions than one poll interval, and a first load that infers as many facts, each
+    /// stopped at every ask that follows a point read on the maintaining thread.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_look_up_the_memory_limit_stops_says_so() {
+        use nrese_engine::witness::{Site, get};
+        use nrese_exec::memory::MemoryStopCause;
+        use std::sync::Mutex;
+        let n = nrese_exec::POLL_UNITS as usize + 1;
+        // The maintenance of one change, its memory limit passed once `at` point reads are made:
+        // its answer, and the reads made at each ask that followed some.
+        let run = |deletes: bool, at: u64| {
+            let engine = Engine::new(EngineConfig {
+                background_maintenance: false,
+                ..EngineConfig::default()
+            })
+            .unwrap();
+            let mut tx = engine.transaction();
+            let program =
+                Program::compile(&crate::rulesets::Ruleset::Owl2Rl.into(), &|t| tx.intern(t));
+            let iri = |s: &str| tx.intern(NamedNodeRef::new_unchecked(s).into()).raw();
+            let rdf_type = iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+            let subclass = iri("http://www.w3.org/2000/01/rdf-schema#subClassOf");
+            let (c0, c1) = (iri("http://example.com/C0"), iri("http://example.com/C1"));
+            let members: Vec<_> = (0..n)
+                .map(|i| [iri(&format!("http://example.com/i{i}")), rdf_type, c1])
+                .map(|fact| encode(fact).in_default_graph())
+                .collect();
+            tx.insert_encoded(encode([c1, subclass, c0]).in_default_graph());
+            for &member in &members {
+                tx.insert_encoded(member);
+            }
+            let mut ground = None;
+            if deletes {
+                let loaded = maintain(&program, None, &mut tx, crate::eval::NEVER).unwrap();
+                ground = loaded.program;
+                tx.commit().unwrap();
+                tx = engine.transaction();
+                for &member in &members {
+                    tx.remove_encoded(member);
+                }
+            }
+            let (thread, before) = (std::thread::current().id(), get(Site::PointReads));
+            let asks: Mutex<Vec<u64>> = Mutex::default();
+            let limit = || {
+                if std::thread::current().id() != thread {
+                    return None;
+                }
+                let reads = get(Site::PointReads) - before;
+                let mut asks = asks.lock().unwrap();
+                if reads > asks.last().copied().unwrap_or(0) {
+                    asks.push(reads);
+                }
+                (reads >= at).then_some(MemoryStopCause::OverLimit)
+            };
+            let operation = OperationStop::with_poll(crate::eval::NEVER, &limit);
+            let memory = crate::violations::unlimited();
+            let done = maintain_with(
+                &program,
+                ground.as_ref(),
+                &mut tx,
+                &operation,
+                &memory,
+                false,
+            );
+            (done.map(|done| done.work.plan), asks.into_inner().unwrap())
+        };
+        let mut wrong = Vec::new();
+        for (what, deletes) in [("deletion", true), ("first load", false)] {
+            let (plan, asks) = run(deletes, u64::MAX);
+            let plan = plan.expect("never stopped");
+            assert!(
+                deletes || plan == delta::policy::Plan::Rebuild,
+                "setup: a first load is materialised"
+            );
+            assert!(
+                !asks.is_empty(),
+                "setup: {what}: the look-ups ask the limit"
+            );
+            for &at in &asks {
+                let cause = run(deletes, at).0.map_err(|stopped| stopped.memory);
+                if cause != Err(Some(MemoryStopCause::OverLimit)) {
+                    wrong.push(format!("{what}, stopped after {at} point reads: {cause:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

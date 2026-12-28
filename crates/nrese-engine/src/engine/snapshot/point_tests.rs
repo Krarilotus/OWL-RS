@@ -22,15 +22,6 @@ const TERMS: u64 = 3;
 const GRAPHS: u64 = 3; // the default graph and two named ones
 const COMMITS: usize = 24;
 
-/// `seed` varied by `NRESE_FUZZ_SEED` (a number); without it, the same cases on every run.
-fn fuzz(seed: u64) -> u64 {
-    let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-}
-
 /// SplitMix64.
 struct Rng(u64);
 
@@ -62,9 +53,9 @@ fn engine(seed: u64) -> Engine {
 }
 
 #[test]
-fn a_point_read_answers_the_quads_a_pattern_read_answers() {
+fn seeded_a_point_read_answers_the_quads_a_pattern_read_answers() {
     for seed in 0..4 {
-        let mut rng = Rng(fuzz(seed));
+        let mut rng = Rng(nrese_seed::varied(seed));
         let engine = engine(seed);
         let tx = engine.transaction();
         let iri = |name: String| tx.intern(NamedNode::new_unchecked(name).as_ref().into());
@@ -129,7 +120,7 @@ fn a_point_read_answers_the_quads_a_pattern_read_answers() {
 /// first commit on, the inferred one default-graph throughout. After each commit, every point
 /// read answers as the pattern read does ([`same_answers`]).
 fn both_layouts(seed: u64) {
-    let mut rng = Rng(fuzz(seed + 4));
+    let mut rng = Rng(nrese_seed::varied(seed + 4));
     let engine = engine(seed);
     let tx = engine.transaction();
     let iri = |name: String| tx.intern(NamedNode::new_unchecked(name).as_ref().into());

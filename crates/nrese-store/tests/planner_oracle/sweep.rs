@@ -379,7 +379,7 @@ fn named_cells_red() {
 // instead requires each pair from a red witness. NRESE_PLANNER_ORACLE_RECORD
 // only records: for typing on another tree.
 #[test]
-fn seeded_queries() {
+fn queries_of_the_seeds_given() {
     let red = std::env::var(EXPECT_RED).ok();
     let record = std::env::var(RECORD).is_ok();
     let Some(seeds) = seeds() else {

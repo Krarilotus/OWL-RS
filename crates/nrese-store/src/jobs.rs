@@ -39,15 +39,11 @@ impl JobFailure {
     /// How a load's error ends its job. Only a load that stopped for its cancellation ends
     /// cancelled. Every other error is a failure with its message, and an unpublished load
     /// whose quarantine record couldn't be kept says how to `retry_action` it again.
-    pub fn of_load(
-        error: crate::StoreError,
-        retry_action: &str,
-        data_dir: Option<&std::path::Path>,
-    ) -> Self {
+    pub fn of_load(error: crate::StoreError, retry_action: &str) -> Self {
         match error {
             crate::StoreError::LoadCancelled => Self::Cancelled,
             crate::StoreError::LoadQuarantineNotRecorded(error) => {
-                Self::Failed(error.unpublished_message(retry_action, data_dir))
+                Self::Failed(error.unpublished_message(retry_action))
             }
             error => Self::Failed(error.to_string()),
         }
@@ -395,7 +391,7 @@ mod tests {
         let id = job.id();
         let error =
             crate::StoreError::Engine(nrese_engine::EngineError::CommitUnsettled { revision: 7 });
-        job.finish(Err(JobFailure::of_load(error, "send", None)));
+        job.finish(Err(JobFailure::of_load(error, "send")));
 
         let view = jobs.get(id).unwrap();
         assert_eq!(view.state, JobState::Failed, "{view:?}");
@@ -433,7 +429,7 @@ mod tests {
             "expected an unpublished quarantine error, got {error}"
         );
         jobs.cancel(id);
-        job.finish(Err(JobFailure::of_load(error, "send", None)));
+        job.finish(Err(JobFailure::of_load(error, "send")));
 
         let view = serde_json::to_value(jobs.get(id).unwrap()).unwrap();
         assert_eq!(view["state"], "failed", "GET job body: {view}");
@@ -467,7 +463,7 @@ mod tests {
         let id = job.id();
         assert!(jobs.cancel(id));
         let error = store.bulk_load_with(&request, job.progress()).unwrap_err();
-        let failure = JobFailure::of_load(error, "send", None);
+        let failure = JobFailure::of_load(error, "send");
         assert_eq!(failure, JobFailure::Cancelled);
         job.finish(Err(failure));
 
