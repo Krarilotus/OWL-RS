@@ -13,7 +13,7 @@
 # and `data` (a perf_lab generator; below, people=5000), `rows` of the answer and `value` of a one-row answer,
 # `route` (the operators the plan must have), `args` for the perf lab, `beside` (the ending of the file to
 # take beside the data's own), `bound` (else 0.005: more than that is worse; below 0, a gain that has to stay).
-# A load with `quarantined` has so many statements in `data` that can't be read, and twice as many in `twice`; any other number is an error.
+# A load with `quarantined` has at least so many statements in `data` that can't be read, and twice as many in `twice`; `rows` says how many are read.
 # A row with `rules`, a file of benches/fast/rules, loads its data under them, and `inferred` is how many facts they derive from it (derive's 1,538: the generator's own count):
 # a head that derives none has no count, where it would else read as fewer.
 # `compare` says what of a query's answer both sides must share:

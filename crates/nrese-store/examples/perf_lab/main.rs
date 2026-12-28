@@ -19,7 +19,7 @@
 //! ```
 //!
 //! - **Data:** `--load` bulk-loads files (a statement it can't read ends the run, but for the
-//!   `--quarantined N` that a file is known to have), into memory or, with `--store`, into an on-disk
+//!   `--quarantined N` or more that a file is known to have), into memory or, with `--store`, into an on-disk
 //!   store. `--store` alone reopens a store loaded earlier, which skips the load on reruns.
 //!   After a load (and its reasoning) the planner's statistics are prepared before the
 //!   queries, as the server's load command does, timed apart (`statistics_ms`).
@@ -1508,13 +1508,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// An error if `loaded` quarantined statements it couldn't read: a measurement over input
 /// that wasn't read is none. The lab loads as the store does by default (quarantine), and
 /// stops after such a load (D16-546: N-Quads named `.nt` "loaded 0 quads", no error).
-/// The lab is also built over older releases: only fields that v1.5.0 has. `bad` is how many the file
-/// is known to have (`--quarantined`): any other number is an error too.
+/// The lab is also built over older releases: only fields that v1.5.0 has. `bad` is how many the file is
+/// known to have at the least (`--quarantined`): releases count the statements of one bad element
+/// differently, so who asks checks how many were loaded.
 fn all_read(
     loaded: &nrese_store::BulkLoadReport,
     bad: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if loaded.quarantined == bad {
+    if loaded.quarantined == bad || (bad > 0 && loaded.quarantined > bad) {
         return Ok(());
     }
     let first: String = loaded
