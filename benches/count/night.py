@@ -28,6 +28,9 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import report  # noqa: E402
 
+sys.path.insert(1, str(HERE.parent / "suite"))
+from suitekit.workloads import fast_data_name  # noqa: E402
+
 FAST = HERE.parent / "fast"
 SIDES = ("before", "after")
 RUNS = 5
@@ -98,7 +101,7 @@ def generate(rows: dict, work: Path) -> dict[str, Path]:
     for spec in dict.fromkeys(x for row in rows.values() if "landing" not in row for x in (row["data"], row.get("twice")) if x):
         kind, *settings = spec.split()
         # One character each: a name's length is a part of what a process sees at its start.
-        files[spec] = work / f"data-{(string.digits + string.ascii_lowercase)[len(files)]}.{'ttl' if 'turtle' in kind else 'nq' if kind == 'listed' else 'nt'}"
+        files[spec] = work / f"data-{(string.digits + string.ascii_lowercase)[len(files)]}{Path(fast_data_name(spec)).suffix}"
         subprocess.run([work / "bin/lab-after", "generate", kind, files[spec], *settings], check=True, timeout=900, stdout=subprocess.DEVNULL)
     return files
 

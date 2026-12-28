@@ -2475,14 +2475,14 @@ est_min = 1
 [[case]]
 name = "listed-graphs"
 area = "query"
-what = "two of 512 named graphs listed by FROM: a join of two patterns over them, 200 rows, and the first ten rows of a pattern that has 51,000 in the other graphs. What the graphs that aren't listed cost"
+what = "two of 512 named graphs listed by FROM: a join of two patterns over them, 200 rows, and the first ten rows of a pattern that has 51,000 in the other graphs, of which only the number is checked. What the graphs that aren't listed cost"
 semantics = "none"
 data = "listed graphs=512 things=100"
 args = ["--runs", "50", "--batch", "5"]
 queries = "listed-graphs"
 metric = "sum_p50_ms"
 check = { "q.join.rows" = "expect.in_two", "q.limit.rows" = 10, "loaded" = "expect.statements" }
-route = {  }
+route = {}
 cap_gb = 4
 systems = []
 est_min = 1
@@ -2497,7 +2497,8 @@ data = "vectors items=1000 dim=4 kinds=10"
 args = ["--runs", "50", "--batch", "20"]
 queries = "vector-first"
 metric = "sum_p50_ms"
-check = { "q.nearest.rows" = 10 }
+check = { "bag.nearest" = "8c86a6d4e6419faf" }
+pinned = "the ten nearest by the cosine, calculated from the generator without the store; the eleventh is clearly further"
 route = { "q.nearest.operators" = "has vector search first" }
 cap_gb = 4
 systems = []
@@ -3033,7 +3034,7 @@ args = ["--runs", "50", "--batch", "10"]
 queries = "filter-arithmetic"
 metric = "sum_p50_ms"
 check = { "q.older.value" = "expect.older_than_60" }
-route = {  }
+route = { "q.older.operators" = "has filter" }
 cap_gb = 4
 systems = []
 est_min = 1
