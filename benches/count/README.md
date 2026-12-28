@@ -22,6 +22,7 @@ Seven rows run a program of their own (`src/`), not the perf lab:
 | rebuild | a full OWL 2 RL closure over a chain of 32 classes with 64 members | the same number inferred on both sides |
 | classify-horn | the classification of 1,500 Horn classes (the suite's timed case has 3,000) | context-core, 284,399 subsumptions |
 | classify-tableau | the classification of number restrictions over a union | tableau, 2 subsumptions |
+| classify-values | the classification beside 2,000 individuals with five texts of their own each | tableau, 2 subsumptions |
 
 HTTP and loading are outside all of them. Of a query's answers the first and the last are checked row by row, those
 between by their length. No row reads under compact equality: a landing that changes those reads gets a count by hand.
