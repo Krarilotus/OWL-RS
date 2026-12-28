@@ -1162,7 +1162,7 @@
         "description": "The justifications of a statement (`explain?justifications=...`).",
         "properties": {
           "complete": {
-            "description": "Whether the answer is exact (no budget or limit cut it short).",
+            "description": "Whether the answer is exact (no budget or limit cut it short; under `owl2-dl` only\n`one` can be).",
             "type": "boolean"
           },
           "justifications": {
@@ -1181,6 +1181,17 @@
           "mode": {
             "description": "`one`, `core`, `union`, `top-k` or `all`.",
             "type": "string"
+          },
+          "owl2_dl": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DlJustified",
+                "description": "Under `owl2-dl`, for a statement the rules don't derive but OWL 2 DL entails: one\njustification, in place of `justifications` or `statements`."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "statements": {
             "description": "`core`: the statements in every set; `union`: those in some set.",
@@ -6358,7 +6369,7 @@
                 }
               }
             },
-            "description": "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`",
+            "description": "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`, or `{\"mode\", \"complete\", \"owl2_dl\"}` where only OWL 2 DL derives the statement",
             "headers": {
               "NRESE-Completeness": {
                 "$ref": "#/components/headers/NRESE-Completeness"

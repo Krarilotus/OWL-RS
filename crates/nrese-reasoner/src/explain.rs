@@ -38,12 +38,14 @@ pub struct Explanation {
 }
 
 /// The fact holds, and the search for its derivation reached one of its limits (`budget`
-/// inferred facts examined, or `BRANCHES` ordinary derivations kept of one fact, beside
+/// inferred facts examined, or `branches` ordinary derivations kept of one fact, beside
 /// any axiom candidate) without finding one: the fact may still have one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Exhausted {
     /// The inferred facts the search examined at most.
     pub budget: usize,
+    /// The ordinary derivations it kept of each at most.
+    pub branches: usize,
 }
 
 impl std::fmt::Display for Exhausted {
@@ -51,9 +53,9 @@ impl std::fmt::Display for Exhausted {
         write!(
             f,
             "the search found no derivation within its limits: {} inferred statements \
-             examined, up to {BRANCHES} ordinary derivations kept of each, plus any axiom \
+             examined, up to {} ordinary derivations kept of each, plus any axiom \
              candidate",
-            self.budget
+            self.budget, self.branches
         )
     }
 }
@@ -195,7 +197,10 @@ pub(crate) fn explain_with_until<B: Base + ?Sized>(
         return None;
     }
     if !proved.contains_key(&fact) && !base.is_asserted(fact, poll).ok()? {
-        return cut.then_some(Err(Exhausted { budget }));
+        return cut.then_some(Err(Exhausted {
+            budget,
+            branches: BRANCHES,
+        }));
     }
     // The proof of `fact`, each fact once.
     let mut steps: Vec<Step> = Vec::new();
@@ -247,7 +252,7 @@ pub(crate) fn explain_with_until<B: Base + ?Sized>(
 
 /// One-step derivations collected per fact for a proof graph: enough for every
 /// justification of ordinary ontologies; past it the graph says it isn't complete.
-const DERIVATIONS: usize = 256;
+pub(crate) const DERIVATIONS: usize = 256;
 
 /// The derivation hypergraph of `fact` over the materialised state `base` (the proof IR of
 /// docs/design/owl2-dl.md §10): every one-step derivation of every fact reachable

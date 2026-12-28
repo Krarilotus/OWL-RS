@@ -26,6 +26,7 @@ use nrese_owl::{Axiom, Ontology, ProofGraph};
 
 use super::consistency::{self, Budget, Verdict};
 use super::entailment::{self, Entailed};
+use crate::reasoning::JustificationMode;
 
 /// What is explained: an axiom the ontology entails, or its inconsistency.
 #[derive(Debug, Clone)]
@@ -232,11 +233,17 @@ pub struct DlExplanation {
 pub enum HeldBecause {
     /// The rules' derivation from asserted statements, the statement first.
     Rules(Vec<crate::reasoning::InferenceStep>),
+    /// The rules' justifications, where they were asked for.
+    Justified(Box<crate::service::StatementJustification>),
     /// Under `owl2-dl`, for a statement without a derivation from the rules: a set of the
     /// ontology's axioms OWL 2 DL entails it from, minimal unless its `minimal` says the
     /// minimisation stopped first.
     Dl(Box<DlExplanation>),
 }
+
+/// Why an answer about every justification isn't complete under `owl2-dl`: the rules know their
+/// own only, and the engines look for one.
+pub(crate) const MORE: &str = "OWL 2 DL may have justifications beyond those given";
 
 /// The justification's axioms with their sources, decoded: each triple of an axiom's RDF
 /// form under every graph of `snapshot` (its ontology's) that asserts it.
@@ -268,9 +275,11 @@ pub(crate) fn explained(
 
 impl crate::StoreService {
     /// Why the statement holds under `program`: the rules' derivation
-    /// ([`Self::explain_statement`]); under `owl2-dl`, for a statement the rules don't derive
+    /// ([`Self::explain_statement`]), or their justifications as `justify` asks
+    /// ([`Self::justify_statement`]); under `owl2-dl`, for a statement the rules don't derive
     /// or whose derivation their search didn't reach, OWL 2 DL's justification
-    /// ([`Self::explain_dl`]). `None` if it doesn't hold. A statement the rules hold stays
+    /// ([`Self::explain_dl`]), complete only where one was asked for. `None` if it doesn't
+    /// hold. A statement the rules hold stays
     /// [`crate::StoreError::Incomplete`] when their search didn't reach its derivation and
     /// OWL 2 DL gives none: the rules hold more than OWL 2 DL reads (user rules), so OWL 2
     /// DL's "doesn't hold" or "undecided" doesn't decide it.
@@ -279,17 +288,25 @@ impl crate::StoreService {
         program: impl Into<nrese_reasoner::RuleProgram>,
         scope: &crate::ReadScope,
         statement: [nrese_rdf::TermRef<'_>; 3],
+        justify: Option<JustificationMode>,
     ) -> crate::StoreResult<Option<HeldBecause>> {
         use crate::StoreError::Incomplete;
         let [s, p, o] = statement;
-        let under_dl = self.dl().active();
-        let held = match self.explain_statement(program, scope, s, p, o) {
-            Ok(Some(steps)) => return Ok(Some(HeldBecause::Rules(steps))),
+        let program = program.into();
+        let (under_dl, _) = self.dl().mode_of(&program);
+        let by_rules = match justify {
+            Some(mode) => (self.justify_statement(program, scope, statement, mode))
+                .map(|found| found.map(|sets| HeldBecause::Justified(Box::new(sets)))),
+            None => (self.explain_statement(program, scope, s, p, o))
+                .map(|found| found.map(HeldBecause::Rules)),
+        };
+        let held = match by_rules {
             Ok(None) if under_dl => None,
             Err(Incomplete(held)) if under_dl => Some(held),
-            other => return other.map(|_| None),
+            decided => return decided,
         };
-        match (self.explain_dl(scope, statement), held) {
+        let every = justify.is_some_and(|mode| mode != JustificationMode::One);
+        match (self.entailed_because(scope, statement, every), held) {
             (Ok(Some(dl)), _) => Ok(Some(HeldBecause::Dl(Box::new(dl)))),
             (Ok(None) | Err(Incomplete(_)), Some(held)) => Err(Incomplete(held)),
             (dl, _) => dl.map(|_| None),
@@ -307,6 +324,17 @@ impl crate::StoreService {
         &self,
         scope: &crate::ReadScope,
         statement: [nrese_rdf::TermRef<'_>; 3],
+    ) -> crate::StoreResult<Option<DlExplanation>> {
+        self.entailed_because(scope, statement, false)
+    }
+
+    /// [`Self::explain_dl`]; where `every` justification is asked for, the one found isn't
+    /// told complete.
+    fn entailed_because(
+        &self,
+        scope: &crate::ReadScope,
+        statement: [nrese_rdf::TermRef<'_>; 3],
+        every: bool,
     ) -> crate::StoreResult<Option<DlExplanation>> {
         use nrese_rdf::NamedNodeRef;
         // Before any term is looked up: the refusal is the same whatever the statement, so
@@ -411,6 +439,9 @@ impl crate::StoreService {
         let minimal = justification.minimal && doubt.is_none();
         if let Some(why) = doubt {
             status.incomplete("dl", why);
+        }
+        if every {
+            status.incomplete("dl", MORE.to_owned());
         }
         let claim = self.assess(
             super::query::Revision::Committed(&snapshot),
