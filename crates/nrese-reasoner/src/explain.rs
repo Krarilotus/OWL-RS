@@ -38,12 +38,15 @@ pub struct Explanation {
 }
 
 /// The fact holds, and the search for its derivation reached one of its limits (`budget`
-/// inferred facts examined, or `branches` ordinary derivations kept of one fact, beside
-/// any axiom candidate) without finding one: the fact may still have one.
+/// facts examined, or `branches` ordinary derivations kept of one fact, beside any axiom
+/// candidate) without finding one: the fact may still have one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Exhausted {
-    /// The inferred facts the search examined at most.
+    /// The facts the search examined at most.
     pub budget: usize,
+    /// Which facts count: a derivation's search leaves the asserted ones out, a proof
+    /// graph's doesn't.
+    pub counted: &'static str,
     /// The ordinary derivations it kept of each at most.
     pub branches: usize,
 }
@@ -52,10 +55,10 @@ impl std::fmt::Display for Exhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the search found no derivation within its limits: {} inferred statements \
+            "the search found no derivation within its limits: {} {} \
              examined, up to {} ordinary derivations kept of each, plus any axiom \
              candidate",
-            self.budget, self.branches
+            self.budget, self.counted, self.branches
         )
     }
 }
@@ -199,6 +202,7 @@ pub(crate) fn explain_with_until<B: Base + ?Sized>(
     if !proved.contains_key(&fact) && !base.is_asserted(fact, poll).ok()? {
         return cut.then_some(Err(Exhausted {
             budget,
+            counted: "inferred statements",
             branches: BRANCHES,
         }));
     }

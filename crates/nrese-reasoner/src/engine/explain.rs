@@ -409,6 +409,7 @@ pub fn justify_fact_until(
     if !graph.derivable(&|_| true) {
         return Some(Err(Exhausted {
             budget: EXPLANATION_BUDGET,
+            counted: "distinct statements",
             branches: DERIVATIONS,
         }));
     }
@@ -425,9 +426,9 @@ pub fn justify_fact_until(
                 _ => JUSTIFICATIONS_AT_MOST,
             };
             let found = graph.justifications(limit, JUSTIFICATION_BUDGET);
-            // Top-k asks for k: having them is the whole answer.
+            // Top-k asks for the k smallest: having them is the whole answer.
             let complete = found.complete
-                || matches!(mode, JustificationMode::Top(k) if found.found.len() == k && graph.complete);
+                || matches!(mode, JustificationMode::Top(k) if found.found.len() == k && found.ranked);
             (found.found, complete)
         }
     };

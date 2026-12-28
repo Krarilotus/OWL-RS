@@ -216,6 +216,22 @@ fn budgets_and_limits_report_incompleteness() {
     underived.add("from what nothing derives", &[1], &[0u32], 0);
     let none = underived.justifications(usize::MAX, 0);
     assert_eq!((none.found.len(), none.complete), (0, false));
+    // The one listed for want of budget needn't be the smallest, and the list says so: the
+    // shallowest proof of the goal takes four axioms, a deeper one three.
+    let mut deep = ProofGraph::new(0u32);
+    deep.add("shallow", &[], &[1u32, 2, 3, 4], 0);
+    deep.add("deep", &[10], &[5, 6], 0);
+    deep.add("deeper", &[], &[7], 10);
+    let smallest = deep.justifications(1, usize::MAX);
+    assert_eq!(
+        (smallest.found, smallest.ranked),
+        (vec![vec![5, 6, 7]], true)
+    );
+    let listed = deep.justifications(1, 0);
+    assert_eq!(
+        (listed.found, listed.ranked),
+        (vec![vec![1, 2, 3, 4]], false)
+    );
     // A graph its engine didn't finish collecting is never complete.
     g.complete = false;
     assert!(!g.justifications(usize::MAX, usize::MAX).complete);
