@@ -1,78 +1,95 @@
 //! The datatypes and facets of the OWL 2 datatype map (Structural Specification §4), by
-//! IRI.
+//! IRI: the one table the other crates' lists are views of.
 
-const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
-const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
-const OWL: &str = "http://www.w3.org/2002/07/owl#";
+/// A namespace's IRI as a literal, so `concat!` joins IRIs at compile time.
+macro_rules! namespace {
+    (RDF) => {
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    };
+    (RDFS) => {
+        "http://www.w3.org/2000/01/rdf-schema#"
+    };
+    (OWL) => {
+        "http://www.w3.org/2002/07/owl#"
+    };
+    (XSD) => {
+        "http://www.w3.org/2001/XMLSchema#"
+    };
+}
 
-macro_rules! datatypes {
-    ($($variant:ident = $ns:ident $local:literal),* $(,)?) => {
-        /// A datatype of the OWL 2 datatype map, `rdfs:Literal`, or `rdf:langString`
-        /// (RDF 1.1's datatype of language-tagged literals, read as the language-tagged
-        /// part of `rdf:PlainLiteral`).
+/// An enum of terms named by IRI, each IRI joined at compile time.
+macro_rules! named {
+    ($(#[$doc:meta])* $name:ident { $($variant:ident = $ns:ident $local:literal),* $(,)? }) => {
+        $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub enum Datatype {
+        pub enum $name {
             $($variant,)*
         }
 
-        impl Datatype {
-            /// Every datatype.
-            pub const ALL: &'static [Datatype] = &[$(Datatype::$variant,)*];
+        impl $name {
+            /// Every one.
+            pub const ALL: &'static [$name] = &[$($name::$variant,)*];
 
-            /// The datatype of an IRI, if it is one of these.
+            /// Their IRIs, in [`Self::ALL`]'s order.
+            pub const IRIS: &'static [&'static str] = &[$(concat!(namespace!($ns), $local),)*];
+
+            /// The one an IRI names, if it is one of these.
             pub fn from_iri(iri: &str) -> Option<Self> {
-                $(if let Some(local) = iri.strip_prefix($ns) && local == $local {
-                    return Some(Self::$variant);
-                })*
-                None
+                Self::IRIS.iter().position(|&i| i == iri).map(|k| Self::ALL[k])
+            }
+
+            pub const fn as_iri(self) -> &'static str {
+                Self::IRIS[self as usize]
             }
 
             pub fn iri(self) -> String {
-                match self {
-                    $(Self::$variant => format!("{}{}", $ns, $local),)*
-                }
+                self.as_iri().to_owned()
             }
         }
     };
 }
 
-datatypes! {
-    Literal = RDFS "Literal",
-    Real = OWL "real",
-    Rational = OWL "rational",
-    Decimal = XSD "decimal",
-    Integer = XSD "integer",
-    NonNegativeInteger = XSD "nonNegativeInteger",
-    NonPositiveInteger = XSD "nonPositiveInteger",
-    PositiveInteger = XSD "positiveInteger",
-    NegativeInteger = XSD "negativeInteger",
-    Long = XSD "long",
-    Int = XSD "int",
-    Short = XSD "short",
-    Byte = XSD "byte",
-    UnsignedLong = XSD "unsignedLong",
-    UnsignedInt = XSD "unsignedInt",
-    UnsignedShort = XSD "unsignedShort",
-    UnsignedByte = XSD "unsignedByte",
-    Float = XSD "float",
-    Double = XSD "double",
-    String = XSD "string",
-    NormalizedString = XSD "normalizedString",
-    Token = XSD "token",
-    Language = XSD "language",
-    Name = XSD "Name",
-    NcName = XSD "NCName",
-    NmToken = XSD "NMTOKEN",
-    PlainLiteral = RDF "PlainLiteral",
-    LangString = RDF "langString",
-    Boolean = XSD "boolean",
-    HexBinary = XSD "hexBinary",
-    Base64Binary = XSD "base64Binary",
-    AnyUri = XSD "anyURI",
-    DateTime = XSD "dateTime",
-    DateTimeStamp = XSD "dateTimeStamp",
-    XmlLiteral = RDF "XMLLiteral",
+named! {
+    /// A datatype of the OWL 2 datatype map, `rdfs:Literal`, or `rdf:langString`
+    /// (RDF 1.1's datatype of language-tagged literals, read as the language-tagged
+    /// part of `rdf:PlainLiteral`).
+    Datatype {
+        Literal = RDFS "Literal",
+        Real = OWL "real",
+        Rational = OWL "rational",
+        Decimal = XSD "decimal",
+        Integer = XSD "integer",
+        NonNegativeInteger = XSD "nonNegativeInteger",
+        NonPositiveInteger = XSD "nonPositiveInteger",
+        PositiveInteger = XSD "positiveInteger",
+        NegativeInteger = XSD "negativeInteger",
+        Long = XSD "long",
+        Int = XSD "int",
+        Short = XSD "short",
+        Byte = XSD "byte",
+        UnsignedLong = XSD "unsignedLong",
+        UnsignedInt = XSD "unsignedInt",
+        UnsignedShort = XSD "unsignedShort",
+        UnsignedByte = XSD "unsignedByte",
+        Float = XSD "float",
+        Double = XSD "double",
+        String = XSD "string",
+        NormalizedString = XSD "normalizedString",
+        Token = XSD "token",
+        Language = XSD "language",
+        Name = XSD "Name",
+        NcName = XSD "NCName",
+        NmToken = XSD "NMTOKEN",
+        PlainLiteral = RDF "PlainLiteral",
+        LangString = RDF "langString",
+        Boolean = XSD "boolean",
+        HexBinary = XSD "hexBinary",
+        Base64Binary = XSD "base64Binary",
+        AnyUri = XSD "anyURI",
+        DateTime = XSD "dateTime",
+        DateTimeStamp = XSD "dateTimeStamp",
+        XmlLiteral = RDF "XMLLiteral",
+    }
 }
 
 impl Datatype {
@@ -119,71 +136,106 @@ impl Datatype {
     }
 }
 
-/// A constraining facet of the datatype map.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Facet {
-    MinInclusive,
-    MaxInclusive,
-    MinExclusive,
-    MaxExclusive,
-    Length,
-    MinLength,
-    MaxLength,
-    Pattern,
-    LangRange,
+named! {
+    /// A constraining facet of the datatype map.
+    Facet {
+        MinInclusive = XSD "minInclusive",
+        MaxInclusive = XSD "maxInclusive",
+        MinExclusive = XSD "minExclusive",
+        MaxExclusive = XSD "maxExclusive",
+        Length = XSD "length",
+        MinLength = XSD "minLength",
+        MaxLength = XSD "maxLength",
+        Pattern = XSD "pattern",
+        LangRange = RDF "langRange",
+    }
 }
 
-impl Facet {
-    pub fn from_iri(iri: &str) -> Option<Self> {
-        if iri == format!("{RDF}langRange") {
-            return Some(Self::LangRange);
-        }
-        Some(match iri.strip_prefix(XSD)? {
-            "minInclusive" => Self::MinInclusive,
-            "maxInclusive" => Self::MaxInclusive,
-            "minExclusive" => Self::MinExclusive,
-            "maxExclusive" => Self::MaxExclusive,
-            "length" => Self::Length,
-            "minLength" => Self::MinLength,
-            "maxLength" => Self::MaxLength,
-            "pattern" => Self::Pattern,
-            _ => return None,
-        })
-    }
-
-    pub fn iri(self) -> String {
-        let local = match self {
-            Self::MinInclusive => "minInclusive",
-            Self::MaxInclusive => "maxInclusive",
-            Self::MinExclusive => "minExclusive",
-            Self::MaxExclusive => "maxExclusive",
-            Self::Length => "length",
-            Self::MinLength => "minLength",
-            Self::MaxLength => "maxLength",
-            Self::Pattern => "pattern",
-            Self::LangRange => return format!("{RDF}langRange"),
+/// The IRIs of the datatypes and the facets: those a source's ids are looked up by when it
+/// can't give an IRI's text, joined at compile time.
+pub const DATA_IRIS: [&str; Datatype::ALL.len() + Facet::ALL.len()] = {
+    let mut out = [""; Datatype::ALL.len() + Facet::ALL.len()];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = match i.checked_sub(Datatype::IRIS.len()) {
+            None => Datatype::IRIS[i],
+            Some(k) => Facet::IRIS[k],
         };
-        format!("{XSD}{local}")
+        i += 1;
     }
-}
+    out
+};
+
+/// The datatypes of XML Schema 1.1 and RDF outside the map whose values XML Schema or RDF fix,
+/// so each has a value under every reading: the one list of them. An impossible literal of the
+/// XML Schema ones is noticed ([`super::is_ill_typed_outside_map`]).
+/// `rdf:langString` is here too: as a datatype of its own it is outside the map, which reads it
+/// as part of `rdf:PlainLiteral`.
+pub const VALUED_DATATYPES: &[&str] = &[
+    concat!(namespace!(XSD), "date"),
+    concat!(namespace!(XSD), "time"),
+    concat!(namespace!(XSD), "gYearMonth"),
+    concat!(namespace!(XSD), "gYear"),
+    concat!(namespace!(XSD), "gMonthDay"),
+    concat!(namespace!(XSD), "gDay"),
+    concat!(namespace!(XSD), "gMonth"),
+    concat!(namespace!(XSD), "QName"),
+    concat!(namespace!(XSD), "duration"),
+    concat!(namespace!(XSD), "yearMonthDuration"),
+    concat!(namespace!(XSD), "dayTimeDuration"),
+    concat!(namespace!(XSD), "ID"),
+    concat!(namespace!(XSD), "IDREF"),
+    concat!(namespace!(XSD), "IDREFS"),
+    concat!(namespace!(XSD), "NMTOKENS"),
+    concat!(namespace!(RDF), "HTML"),
+    concat!(namespace!(RDF), "langString"),
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Each XML Schema name of the list is judged: a form no datatype of them has is told
+    /// ill-typed. A name of XML Schema not on it, and a user's own, are not judged.
+    #[test]
+    fn every_valued_xml_schema_datatype_is_judged() {
+        let judged = |iri: &str| super::super::is_ill_typed_outside_map(iri, "@@");
+        for &iri in VALUED_DATATYPES {
+            assert_eq!(judged(iri), iri.starts_with(namespace!(XSD)), "{iri}");
+        }
+        assert!(judged(concat!(namespace!(XSD), "error")));
+        assert!(!judged(concat!(namespace!(XSD), "NOTATION")));
+        assert!(!judged("http://example.com/T"));
+    }
+
     #[test]
     fn iris_round_trip() {
         for &d in Datatype::ALL {
-            assert_eq!(Datatype::from_iri(&d.iri()), Some(d));
+            assert_eq!(Datatype::from_iri(d.as_iri()), Some(d));
         }
-        assert_eq!(Datatype::from_iri(&format!("{XSD}date")), None);
+        for &f in Facet::ALL {
+            assert_eq!(Facet::from_iri(f.as_iri()), Some(f));
+        }
+        assert_eq!(Datatype::from_iri(concat!(namespace!(XSD), "date")), None);
         assert_eq!(
-            Facet::from_iri(&Facet::LangRange.iri()),
-            Some(Facet::LangRange)
+            Facet::LangRange.as_iri(),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#langRange"
         );
         assert_eq!(
-            Facet::from_iri(&Facet::MaxLength.iri()),
-            Some(Facet::MaxLength)
+            Datatype::Integer.as_iri(),
+            "http://www.w3.org/2001/XMLSchema#integer"
         );
+    }
+
+    /// The data IRIs are every datatype's and every facet's, each once, and nothing else.
+    #[test]
+    fn the_data_iris_are_each_datatype_and_facet_once() {
+        let mut want: Vec<&str> = Datatype::IRIS.iter().chain(Facet::IRIS).copied().collect();
+        let mut got = DATA_IRIS.to_vec();
+        want.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(got, want);
+        assert!(got.windows(2).all(|w| w[0] != w[1]), "{got:?}");
+        assert_eq!(got.len(), 44);
     }
 }

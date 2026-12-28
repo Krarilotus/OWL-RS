@@ -349,13 +349,14 @@ fn data_values_agree_with_brute_force_and_the_theorys_clashes_suffice() {
 }
 
 /// Spec (*Structural Specification* §4: the facets are the datatype map's): the facets the
-/// reader accepts in a facet restriction ([`nrese_owl::mapping::FACETS`]) are exactly those the
+/// reader accepts in a facet restriction ([`nrese_xsd::owl::Facet::IRIS`]) are exactly those the
 /// theory reads ([`Facet`]), each a data IRI of the reader's crate
 /// ([`nrese_owl::vocab::DATA_IRIS`]). A tenth facet fails to compile `position` here.
 #[test]
 fn the_reader_accepts_exactly_the_facets_the_theory_reads() {
-    use nrese_owl::{mapping::FACETS, vocab::DATA_IRIS};
+    use nrese_owl::vocab::DATA_IRIS;
     use nrese_xsd::owl::Facet;
+    const FACETS: &[&str] = Facet::IRIS;
     const EVERY: [Facet; 9] = [
         Facet::MinInclusive,
         Facet::MaxInclusive,
@@ -388,7 +389,7 @@ fn the_reader_accepts_exactly_the_facets_the_theory_reads() {
         assert!(FACETS.contains(&facet.iri().as_str()), "{facet:?} not read");
     }
     for iri in FACETS {
-        assert!(DATA_IRIS.contains(&iri), "{iri} not among the data IRIs");
+        assert!(DATA_IRIS.contains(iri), "{iri} not among the data IRIs");
     }
 }
 

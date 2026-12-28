@@ -5,50 +5,17 @@ use std::str::FromStr;
 
 use nrese_xsd::owl::{Datatype as OwlDatatype, LiteralError, Value};
 use nrese_xsd::{
-    Boolean, Date, DateTime, DayTimeDuration, Double, Duration, Float, GDay, GMonth, GMonthDay,
-    GYear, GYearMonth, Time, YearMonthDuration,
+    Date, DateTime, DayTimeDuration, Duration, GDay, GMonth, GMonthDay, GYear, GYearMonth, Time,
+    YearMonthDuration,
 };
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
-const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
-
-/// `[+-]?[0-9]+`
-fn is_integer(lexical: &str) -> bool {
-    let digits = lexical.strip_prefix(['+', '-']).unwrap_or(lexical);
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// `[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)`
-fn is_decimal(lexical: &str) -> bool {
-    let unsigned = lexical.strip_prefix(['+', '-']).unwrap_or(lexical);
-    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    digits(whole) && digits(fraction) && !(whole.is_empty() && fraction.is_empty())
-}
-
-/// An integer within `min..=max` (`None`: unbounded on that side).
-fn integer_within(lexical: &str, min: Option<i128>, max: Option<i128>) -> bool {
-    if !is_integer(lexical) {
-        return false;
-    }
-    match i128::from_str(lexical.strip_prefix('+').unwrap_or(lexical)) {
-        Ok(value) => min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max),
-        // Beyond 128 bits: outside every bounded type, inside an unbounded side.
-        Err(_) => {
-            if lexical.starts_with('-') {
-                min.is_none()
-            } else {
-                max.is_none()
-            }
-        }
-    }
-}
 
 /// Whether the literal with `lexical` (and `language`, a language-tagged one's tag) is a
-/// literal of `datatype`, not ill-typed. The XSD types SPARQL compares are checked here; every
-/// other datatype of the engine's datatype map (nrese-xsd's, which OWL reads too: binaries,
-/// `dateTimeStamp`, `anyURI`, the string types, `rdf:XMLLiteral`, …) by that map's lexical
-/// facts: what it calls ill-typed is ill-typed here. A form the map can't represent but
+/// literal of `datatype`, not ill-typed. Every datatype of the engine's datatype map
+/// (nrese-xsd's, which OWL reads too) is checked by that map's lexical facts: what it calls
+/// ill-typed is ill-typed here; `xsd:dateTime` and the XSD types outside the map that SPARQL
+/// compares (dates, times, durations) by their own parsers. A form the map can't represent but
 /// doesn't reject (a number past 128 bits, more digits of a second than it keeps) is
 /// well-typed. Datatypes outside the map accept everything.
 ///
@@ -56,7 +23,7 @@ fn integer_within(lexical: &str, min: Option<i128>, max: Option<i128>) -> bool {
 /// map's text model holds XML's Char only, while RDF 1.1 Concepts §3.3 gives language strings
 /// all of Unicode, so the map would call some valid ones ill-typed.
 pub(crate) fn well_formed(datatype: &str, lexical: &str, language: Option<&str>) -> bool {
-    if datatype == RDF_LANG_STRING {
+    if datatype == OwlDatatype::LangString.as_iri() {
         return true;
     }
     if language.is_none()
@@ -74,27 +41,11 @@ pub(crate) fn well_formed(datatype: &str, lexical: &str, language: Option<&str>)
     }
 }
 
-/// Whether `lexical` is a lexical form of the XSD type `local`, for the types checked here;
-/// `None` for the others.
+/// Whether `lexical` is a lexical form of the XSD type `local`, for the types checked by their
+/// own parsers; `None` for the others. `dateTime`'s takes no year past 64 bits, where the map
+/// calls such a form unrepresented.
 fn xsd_lexical(local: &str, lexical: &str) -> Option<bool> {
     Some(match local {
-        "boolean" => Boolean::from_str(lexical).is_ok(),
-        "integer" => is_integer(lexical),
-        "decimal" => is_decimal(lexical),
-        "float" => Float::from_str(lexical).is_ok(),
-        "double" => Double::from_str(lexical).is_ok(),
-        "long" => integer_within(lexical, Some(i64::MIN.into()), Some(i64::MAX.into())),
-        "int" => integer_within(lexical, Some(i32::MIN.into()), Some(i32::MAX.into())),
-        "short" => integer_within(lexical, Some(i16::MIN.into()), Some(i16::MAX.into())),
-        "byte" => integer_within(lexical, Some(i8::MIN.into()), Some(i8::MAX.into())),
-        "unsignedLong" => integer_within(lexical, Some(0), Some(u64::MAX.into())),
-        "unsignedInt" => integer_within(lexical, Some(0), Some(u32::MAX.into())),
-        "unsignedShort" => integer_within(lexical, Some(0), Some(u16::MAX.into())),
-        "unsignedByte" => integer_within(lexical, Some(0), Some(u8::MAX.into())),
-        "nonNegativeInteger" => integer_within(lexical, Some(0), None),
-        "positiveInteger" => integer_within(lexical, Some(1), None),
-        "nonPositiveInteger" => integer_within(lexical, None, Some(0)),
-        "negativeInteger" => integer_within(lexical, None, Some(-1)),
         "date" => Date::from_str(lexical).is_ok(),
         "dateTime" => DateTime::from_str(lexical).is_ok(),
         "time" => Time::from_str(lexical).is_ok(),
@@ -154,6 +105,17 @@ mod tests {
             ("date", "2026-13-01", false),
             ("dateTime", "2026-09-30T10:00:00Z", true),
             ("dateTime", "2026-09-30", false),
+            ("integer", "-", false),
+            ("decimal", "-0", true),
+            ("float", "NaN", true),
+            ("float", "1e", false),
+            (
+                "long",
+                "99999999999999999999999999999999999999999999",
+                false,
+            ),
+            ("unsignedLong", "18446744073709551615", true),
+            ("unsignedLong", "18446744073709551616", false),
             ("string", "anything", true),
         ] {
             assert_eq!(
