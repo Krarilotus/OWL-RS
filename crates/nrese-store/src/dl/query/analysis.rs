@@ -1,3 +1,4 @@
+use super::names::{Atom, End, Names, atoms_of};
 use super::*;
 
 /// What a query reads and whether it is monotone.
@@ -13,12 +14,12 @@ pub(crate) struct Analysis {
     pub(super) shape: Option<Shape>,
     /// Each triple pattern and path step with its ends.
     atoms: Vec<Atom>,
+    /// A `SELECT` or an `ASK` of this store's facts alone: no `GRAPH`, whose graph holds no
+    /// inferred fact, and no `SERVICE`, whose answer nothing here bounds.
+    solutions: bool,
     /// The answer variables: a `SELECT`'s projection, none for `ASK`; `None` for the
     /// other forms.
     answers: Option<HashSet<String>>,
-    /// Variables an expression computes from (`BIND`, `SELECT (… AS ?v)`): a value
-    /// derived from one may be no term of its own.
-    computed: HashSet<String>,
     /// The variables at which a name may reach the answer or decide a row though no
     /// answer variable stands there ([`reaching`]).
     reaching: HashSet<String>,
@@ -38,47 +39,6 @@ fn can_be_reflexive(t: &TriplePattern) -> bool {
     let constant =
         |term: &TermPattern| matches!(term, TermPattern::NamedNode(_) | TermPattern::Literal(_));
     !(constant(&t.subject) && constant(&t.object) && t.subject != t.object)
-}
-
-/// A triple pattern or path step: what it reads and what stands at its ends.
-#[derive(Debug, Clone)]
-struct Atom {
-    predicate: Option<String>,
-    class: Option<String>,
-    ends: [End; 2],
-}
-
-/// One end of an [`Atom`], as the gap's Skolem constants see it.
-#[derive(Debug, Clone)]
-enum End {
-    /// A term the query names, with its IRI (`None`: a literal): never a Skolem constant.
-    Term(Option<String>),
-    Var(String),
-    /// A blank node, a quoted triple, or one of U1's own terms.
-    Hidden,
-    /// A path step's: an inner node, or the path's own end, which a step of a sequence, a
-    /// reverse or a repetition may meet either way round. [`every_name`] takes it as a
-    /// name's: a path never stands for the exact services' basic graph pattern.
-    Step,
-}
-
-fn end_of(term: &TermPattern) -> End {
-    match term {
-        TermPattern::NamedNode(n) if nrese_dl::internal::is_made(n.as_str()) => End::Hidden,
-        TermPattern::NamedNode(n) => End::Term(Some(n.as_str().to_owned())),
-        TermPattern::Literal(_) => End::Term(None),
-        TermPattern::Variable(v) => End::Var(v.as_str().to_owned()),
-        _ => End::Hidden,
-    }
-}
-
-fn atom_of(t: &TriplePattern) -> Atom {
-    let (predicate, class) = pattern_reads(t);
-    Atom {
-        predicate,
-        class,
-        ends: [end_of(&t.subject), end_of(&t.object)],
-    }
 }
 
 /// The answer variables of a `SELECT` (none for `ASK`).
@@ -113,7 +73,10 @@ pub(super) struct Shape {
     pub(super) filter: bool,
 }
 
-fn path_reads(path: &PropertyPathExpression, out: &mut Vec<(Option<String>, Option<String>)>) {
+pub(super) fn path_reads(
+    path: &PropertyPathExpression,
+    out: &mut Vec<(Option<String>, Option<String>)>,
+) {
     match path {
         PropertyPathExpression::NamedNode(n) => out.push((Some(n.as_str().to_owned()), None)),
         PropertyPathExpression::Reverse(p)
@@ -129,7 +92,7 @@ fn path_reads(path: &PropertyPathExpression, out: &mut Vec<(Option<String>, Opti
     }
 }
 
-fn pattern_reads(t: &TriplePattern) -> (Option<String>, Option<String>) {
+pub(super) fn pattern_reads(t: &TriplePattern) -> (Option<String>, Option<String>) {
     let predicate = match &t.predicate {
         NamedNodePattern::NamedNode(n) => Some(n.as_str().to_owned()),
         NamedNodePattern::Variable(_) => None,
@@ -251,6 +214,7 @@ pub(crate) fn analyse(query: &Query) -> Analysis {
     let mut analysis = Analysis {
         shape: shape_of(query),
         answers: answer_variables(query),
+        solutions: matches!(query, Query::Select { .. } | Query::Ask { .. }),
         ..Analysis::default()
     };
     if matches!(query, Query::Describe { .. }) {
@@ -260,9 +224,21 @@ pub(crate) fn analyse(query: &Query) -> Analysis {
     // has no `DISTINCT`), returns no variable ([`answer_variables`]): the walk passes it to
     // `reaching` by no other name than its address, as one starting under it would skip the
     // slice above it.
-    let mut ask = matches!(query, Query::Ask { .. }).then_some(pattern);
-    while let Some(GraphPattern::Slice { inner, .. }) = ask {
-        ask = Some(inner);
+    let mut own = pattern;
+    while let GraphPattern::Slice { inner, .. } = own {
+        own = inner;
+    }
+    let ask = matches!(query, Query::Ask { .. }).then_some(own);
+    if ask.is_some() {
+        // It returns no value.
+        atoms_of(pattern, &Names::new(), &mut analysis.atoms);
+    } else {
+        // What the query returns is needed, and its own `LIMIT` counts answers.
+        let mut returned = Names::new();
+        own.on_in_scope_variable(|v| {
+            returned.insert(v.as_str());
+        });
+        atoms_of(own, &returned, &mut analysis.atoms);
     }
     pattern.find(&mut |node| {
         match node {
@@ -278,34 +254,21 @@ pub(crate) fn analyse(query: &Query) -> Analysis {
                             same_as && can_be_reflexive(t)
                         });
                         analysis.reads.extend(patterns.iter().map(pattern_reads));
-                        analysis.atoms.extend(patterns.iter().map(atom_of));
                         None
                     }
                     GraphPattern::Path { path, .. } => {
                         let from = analysis.reads.len();
                         path_reads(path, &mut analysis.reads);
-                        // A step's ends are nodes the query doesn't fix: any can be one.
-                        // A negated property set (no predicate) can read owl:sameAs.
+                        // A step's ends can be one node, and a negated property set (no
+                        // predicate) can read owl:sameAs.
                         analysis.reflexive_same_as |= analysis.reads[from..]
                             .iter()
                             .any(|(p, _)| p.as_deref().is_none_or(|p| p == OWL_SAME_AS));
-                        // A path's steps meet at nodes the query doesn't see.
-                        let steps = analysis.reads[from..]
-                            .iter()
-                            .map(|(predicate, class)| Atom {
-                                predicate: predicate.clone(),
-                                class: class.clone(),
-                                ends: [End::Step, End::Step],
-                            });
-                        let steps: Vec<Atom> = steps.collect();
-                        analysis.atoms.extend(steps);
                         None
                     }
-                    GraphPattern::Extend { bindings, .. } => {
-                        for (_, expression) in bindings {
-                            variables_of(expression, &mut analysis.computed);
-                        }
-                        None
+                    GraphPattern::Graph { .. } | GraphPattern::Service { .. } => {
+                        analysis.solutions = false;
+                        not_monotone(p)
                     }
                     _ => not_monotone(p),
                 };
@@ -1262,29 +1225,22 @@ pub(super) fn no_gap(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> b
     })
 }
 
-/// Whether U1's facts beyond L on what a monotone query reads all put a Skolem constant
-/// where the query has a term or an answer variable. Then an answer over U1 that L lacks
-/// has a Skolem constant in it, which is never an answer: L's answers are the certain
-/// ones (U1 contains them all where the data is consistent). The predicates are open,
-/// but only through individuals no answer names (LUBM's existentials).
+/// Whether U1's facts beyond L on what the query reads all put a Skolem constant where the
+/// query has a term or a variable whose value a row needs ([`atoms_of`]). Then a solution of a
+/// pattern over U1 that L lacks has a Skolem constant there, and is none: L gives each
+/// pattern its certain solutions (U1 contains them all where the data is consistent), and
+/// whatever operator stands above computes from those. The predicates are open, but only
+/// through individuals without a name (LUBM's existentials).
 pub(super) fn closed_for_answers(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> bool {
     view.unavailable.is_none() && no_named_gap(analysis, view, snapshot)
 }
 
-/// Whether every answer over U1 that L lacks has a Skolem constant in it: no candidate,
+/// Whether every solution over U1 that L lacks has a Skolem constant for a name: no candidate,
 /// whether or not U1 bounds the answers ([`closed_for_answers`] says where it does).
 pub(super) fn no_named_gap(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> bool {
-    if !view.has_upper() || analysis.not_monotone.is_some() {
+    if !view.has_upper() || !analysis.solutions {
         return false;
     }
-    let Some(answers) = &analysis.answers else {
-        return false;
-    };
-    let safe = |end: &End| match end {
-        End::Term(_) => true,
-        End::Var(v) => answers.contains(v) && !analysis.computed.contains(v),
-        End::Hidden | End::Step => false,
-    };
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     analysis.atoms.iter().all(|atom| {
         let Some(predicate) = &atom.predicate else {
@@ -1309,14 +1265,16 @@ pub(super) fn no_named_gap(analysis: &Analysis, view: &View, snapshot: &Snapshot
                 )
             })
         };
-        !gap || (!named && atom.ends.iter().all(safe))
+        !gap || (!named && atom.named)
     })
 }
 
-/// In debug builds, what [`closed_for_answers`] claims: U1's answers without a Skolem
-/// constant are L's.
+/// In debug builds, what [`closed_for_answers`] claims, where U1's rows show it (a monotone query
+/// that computes nothing, whose filters read what it returns, and that has no subquery: else a
+/// row can hang on a Skolem constant it doesn't show): those without a Skolem constant are L's.
 #[cfg(debug_assertions)]
 pub(super) fn check_closed_for_answers(
+    analysis: &Analysis,
     view: &View,
     prepared: &PreparedQuery,
     settings: &crate::query_executor::StoreSettings,
@@ -1325,6 +1283,24 @@ pub(super) fn check_closed_for_answers(
 ) -> StoreResult<Answers> {
     use crate::query_executor::evaluate_bound;
     let lower = evaluate_bound(&view.lower, prepared, settings, cancellation, memory)?;
+    let mut projections = 0;
+    let hides = pattern_of(prepared.query()).find(&mut |n| match n {
+        Node::Pattern(GraphPattern::Project { .. }) => {
+            projections += 1;
+            projections > 1
+        }
+        Node::Pattern(GraphPattern::Extend { .. }) => true,
+        Node::Pattern(GraphPattern::Filter { expr, .. }) => {
+            let mut read = HashSet::new();
+            variables_of(expr, &mut read);
+            let returned = analysis.answers.as_ref();
+            !returned.is_some_and(|returned| read.is_subset(returned))
+        }
+        _ => false,
+    });
+    if analysis.not_monotone.is_some() || hides {
+        return Ok(lower);
+    }
     let stop = || cancellation.is_cancelled();
     let upper = match view
         .upper_snapshot_until(prepared.deadline(), Some(&stop))
