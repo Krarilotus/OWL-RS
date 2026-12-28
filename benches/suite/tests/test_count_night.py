@@ -36,11 +36,11 @@ class List(unittest.TestCase):
         cases = {case["name"]: case for file in (ROOT / "benches/cases").glob("*.toml")
                  for case in tomllib.loads(file.read_text(encoding="utf-8"))["case"]}
         crates = {file.parent.name for file in (ROOT / "crates").glob("**/Cargo.toml")}
+        self.assertEqual({row["landing"] for row in night.listed().values() if "landing" in row}, set(report.CASES))
         for name, row in night.listed().items():
             with self.subTest(name):
                 self.assertLessEqual(set(row["crates"]), crates)
                 if "landing" in row:
-                    self.assertIn(row["landing"], report.CASES)
                     continue
                 case = cases[row["case"]]
                 if "query" in row:
@@ -143,7 +143,7 @@ class Job(unittest.TestCase):
             self.assertEqual([place for *_, place in started], [work / side for side in night.SIDES for _ in range(2)])
             for argv, env, _ in started:
                 self.assertEqual(set(env), {"RAYON_NUM_THREADS", "VALGRIND_LIB", "GLIBC_TUNABLES"})
-                # As in a landing's count (job.sh): a block that the library copies by the byte counts ten times as much.
+                # A block that the library copies by the byte counts ten times as much.
                 self.assertEqual(env["GLIBC_TUNABLES"], report.COPIES)
                 # And a table tells by its START that another setting was there.
                 self.assertIn(report.COPIES, night.START)
@@ -701,6 +701,18 @@ class Report(unittest.TestCase):
         self.assertEqual(self.report()["fits"]["says"], "no longer fits")
         self.asked["fits"]["before"] = {"answer": "", "error": "memory limit"}
         self.assertEqual(self.report()["fits"]["says"], "no count")
+
+    def test_a_row_that_a_side_was_not_asked_has_no_count(self):
+        # A missing answer is no answer, for a read under a limit and for a counted row alike.
+        for name in ("fits", "other", "after"):
+            for sides in (("before",), ("after",), night.SIDES):
+                with self.subTest(name, sides=sides), mock.patch.dict(self.asked, {name: {side: x for side, x in self.asked[name].items() if side not in sides}}):
+                    row = self.report()[name]
+                    self.assertEqual((row["compared"], row["says"], row["why"]), (False, "no count", [f"{side} wasn't asked" for side in sides]))
+        with mock.patch.dict(self.asked):
+            del self.asked["fits"]
+            self.assertEqual(self.report()["fits"]["says"], "no count")
+        self.assertEqual(self.report()["fits"]["says"], "fits")
 
     def test_one_program_is_compared_only_where_one_commit_was_asked_for_twice(self):
         self.sums = "1" * 64 + "  before\n" + "1" * 64 + "  after"
