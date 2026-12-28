@@ -27,7 +27,7 @@ use nrese_dl::limits::{Deadline, Limit};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, Snapshot, TermId, TermKind};
+use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId, TermKind};
 use nrese_owl::{Axiom, ClassExpr, ExprId, Literal, ObjProp, Ontology, Poll, ReadView};
 use nrese_rdf::{NamedNodeRef, Term};
 use nrese_sparql::CancellationToken;
@@ -829,8 +829,6 @@ struct Equalities<'s> {
     snapshot: &'s Snapshot,
     same_as: TermId,
     classes: Option<Arc<nrese_engine::EqualityClasses>>,
-    /// Whether any statement is read beside the classes, once asked.
-    beside: std::cell::OnceCell<bool>,
 }
 
 impl<'s> Equalities<'s> {
@@ -841,44 +839,68 @@ impl<'s> Equalities<'s> {
             snapshot,
             same_as,
             classes: snapshot.equality_classes(),
-            beside: std::cell::OnceCell::new(),
         })
     }
 
-    /// The statements read as stored, of `subject` or of any; a reflexive one may be among them.
-    fn stated(&self, subject: Option<TermId>) -> impl Iterator<Item = EncodedQuad> + '_ {
+    /// The pattern of the statements read as stored, of `subject` or of any; a reflexive one may
+    /// be among them.
+    fn stated(&self, subject: Option<TermId>) -> QuadPattern {
         let mut pattern = any_graph(subject, Some(self.same_as), None);
         if self.classes.is_some() {
             pattern.graph = nrese_engine::GraphSelector::AnyNamed;
         }
-        (self.snapshot).quads_for_pattern_in(ReadModel::Materialised, &pattern)
+        pattern
+    }
+
+    fn unequal(&self, subject: Option<TermId>) -> bool {
+        let stated = self.stated(subject);
+        let mut quads = (self.snapshot).quads_for_pattern_in(ReadModel::Materialised, &stated);
+        quads.any(|q| q.object != q.subject)
+    }
+
+    /// Whether any statement has to be read beside the classes, by the index's counts: a scan
+    /// for the named graphs' passes the default graph's too.
+    fn beside(&self, poll: &mut Poll<'_>) -> Result<bool, nrese_exec::Stop> {
+        if self.classes.is_none() {
+            return Ok(true);
+        }
+        let mut visit = |units: u64| {
+            poll.tick(usize::try_from(units).unwrap_or(usize::MAX))
+                .is_ok()
+        };
+        let (model, stated) = (ReadModel::Materialised, self.stated(None));
+        let count = (self.snapshot).count_in_visiting(model, &stated, &mut visit);
+        Ok(count.ok_or(nrese_exec::Stop::Cancelled)?.at_least() > 0)
     }
 
     fn any(&self) -> bool {
         #[cfg(test)]
         kept_annotation_tests::probed(false);
-        (self.classes.as_ref()).is_some_and(|classes| !classes.is_empty())
-            || self.stated(None).any(|q| q.object != q.subject)
+        match &self.classes {
+            Some(classes) if !classes.is_empty() => true,
+            Some(_) if !(self.snapshot).exists_in(ReadModel::Materialised, &self.stated(None)) => {
+                false
+            }
+            _ => self.unequal(None),
+        }
     }
 
-    /// Whether `term` equals another.
-    fn holds(&self, term: TermId) -> bool {
+    /// Whether `term` equals another, `beside` as [`Self::beside`] says.
+    fn holds(&self, term: TermId, beside: bool) -> bool {
         #[cfg(test)]
         equality_names_tests::asked_of_a_term();
-        let beside = match &self.classes {
-            Some(classes) if classes.class_of(term).is_some() => return true,
-            Some(_) => *(self.beside).get_or_init(|| self.stated(None).next().is_some()),
-            None => true,
-        };
-        beside && self.stated(Some(term)).any(|q| q.object != term)
+        let of_a_class =
+            (self.classes.as_ref()).is_some_and(|classes| classes.class_of(term).is_some());
+        of_a_class || beside && self.unequal(Some(term))
     }
 
     /// The terms that equal another, by their ids, and whether a blank node is among them;
-    /// `None` where the classes' terms and the statements read are `most` or more. A class's
-    /// size is known before its terms are read.
+    /// `None` where the classes' terms and the statements read (`beside`: [`Self::beside`]) are
+    /// `most` or more. A class's size is known before its terms are read.
     fn fewer_than(
         &self,
         most: usize,
+        beside: bool,
         poll: &mut Poll<'_>,
     ) -> Result<Option<(Vec<u64>, bool)>, nrese_exec::Stop> {
         #[cfg(test)]
@@ -902,16 +924,24 @@ impl<'s> Equalities<'s> {
                 take(TermId::from_raw(member));
             }
         }
-        for quad in self.stated(None) {
-            poll.tick(1)?;
-            #[cfg(test)]
-            equality_names_tests::walked_an_equality();
-            read += 1;
-            if read >= most {
-                return Ok(None);
-            }
-            if quad.object != quad.subject {
-                take(quad.subject);
+        if beside {
+            // Counted by the keys the scan passes, not by the statements it gives.
+            let (counted, keys) = (self.snapshot.counted(), std::cell::RefCell::new(&mut *poll));
+            let visit = |units: u64| {
+                let units = usize::try_from(units).unwrap_or(usize::MAX);
+                keys.borrow_mut().tick(units).is_ok()
+            };
+            for quad in counted.quads(ReadModel::Materialised, &self.stated(None), &visit) {
+                let quad = quad.map_err(|_| nrese_exec::Stop::Cancelled)?;
+                #[cfg(test)]
+                equality_names_tests::walked_an_equality();
+                read += 1;
+                if read >= most {
+                    return Ok(None);
+                }
+                if quad.object != quad.subject {
+                    take(quad.subject);
+                }
             }
         }
         poll.canonical(&mut terms)?;
@@ -1000,10 +1030,11 @@ fn by_ontology_within(
     // Asked from the smaller side: of each term that equals another, where they are fewer than
     // the names, else of each name.
     let most = names.names.len() + names.datatypes.len() + datas.len() + own().count();
-    let few = equalities.fewer_than(most, &mut poll).ok()?;
+    let beside = equalities.beside(&mut poll).ok()?;
+    let few = equalities.fewer_than(most, beside, &mut poll).ok()?;
     let equated = |t: TermId| match &few {
         Some((terms, _)) => terms.binary_search(&t.raw()).is_ok(),
-        None => equalities.holds(t),
+        None => equalities.holds(t, beside),
     };
     let describes = few.as_ref().is_none_or(|&(_, blank)| blank);
     for predicate in describes
@@ -1049,8 +1080,7 @@ fn by_ontology_within(
             .copied())
         .chain(own.map(TermId::raw));
         let mut all: Vec<u64> = poll.collect(all).ok()?;
-        poll.sort(&mut all).ok()?;
-        all.dedup();
+        poll.canonical(&mut all).ok()?;
         for t in all {
             poll.tick(1).ok()?;
             if equated(TermId::from_raw(t)) {
