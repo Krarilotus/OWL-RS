@@ -35,7 +35,11 @@ repository, `repositories/films/backups/films-1794787200/` for the repository `f
 the data it protects, so copy it elsewhere.
 
 Offline, with `store.mode = "on-disk"`, `nrese-server backup DIR` writes the default
-repository's image into `DIR`.
+repository's image into `DIR`. A backup claims its directory first with the file `manifest.tmp`,
+which becomes `manifest.json` when it is done: a second backup into that directory meanwhile is
+refused, the first kept whole. A backup that was cut off (a crash) can leave `manifest.tmp` there,
+which refuses the next one until it is deleted; the refusal names it. Give each backup a directory
+of its own, as `POST …/image` does.
 
 To restore, stop the server ([a repository that was deleted](#put-back) needs a step first) and run
 `nrese-server restore DIR` with the target's configuration.
