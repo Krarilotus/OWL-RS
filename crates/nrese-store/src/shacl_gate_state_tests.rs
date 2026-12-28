@@ -15,7 +15,8 @@ use crate::{
     WriteEffect,
 };
 
-const SHAPE: &str = "<urn:shape> a <http://www.w3.org/ns/shacl#NodeShape> .";
+const SHAPE: &str = "<urn:shape> a <http://www.w3.org/ns/shacl#NodeShape> ; \
+                     <http://www.w3.org/ns/shacl#targetNode> <urn:s> .";
 const DATA: &str = "<urn:s> <urn:p> <urn:o> .";
 
 fn shapes_insert() -> SparqlUpdateRequest {

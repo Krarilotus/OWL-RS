@@ -88,8 +88,8 @@ fn install_shape(pipeline: &MutationPipeline, shape: &str) {
     .expect("install shapes on conforming data");
 }
 
-/// Enforcing with refusal still admits a shapes edit that removes the last shape
-/// and marks the publication as unchecked.
+/// Enforcing with refusal still admits a shapes edit that removes the last shape where it
+/// has no target, so it checked nothing, and marks the publication as unchecked.
 #[test]
 fn shacl_receipt_removing_the_last_shape_is_admitted_under_refuse() {
     use nrese_store::{ReceiptKind, ShaclCause, UndecidedPolicy, WriteEffect};

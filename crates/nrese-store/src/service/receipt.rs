@@ -278,9 +278,7 @@ impl StoreService {
                     error => compile_error(error, true),
                 }
             })?;
-        let count = candidate
-            .as_ref()
-            .map(|shapes| crate::shacl::ShapesCounted(Ok((shapes.len(), shapes.is_vacuous()))));
+        let count = candidate.as_ref().map(crate::shacl::ShapesCounted::of);
         if gate == ShaclGate::Off {
             return Ok((self.make_receipt(ReceiptKind::Off), count));
         }

@@ -22,6 +22,8 @@ pub struct Shapes {
     /// The `sh:entailment` values of the shapes graph (SHACL §1.5): regimes the data must be
     /// validated under. None is supported, so each is a failure of every validation.
     pub(crate) entailments: Vec<TermId>,
+    /// [`Self::has_active_obligations`], found while the shapes are compiled.
+    pub(crate) active_obligations: bool,
     /// A cycle reachable from an active target through active shape references.
     pub(crate) has_cycles: bool,
     /// What its patterns are of: other shapes of the request share them.
@@ -44,6 +46,14 @@ impl Shapes {
         self.shapes.is_empty() && self.entailments.is_empty()
     }
 
+    /// Whether validating against these shapes checks anything: an active shape with a
+    /// target, where every validation starts (SHACL §2.1), or an `sh:entailment`, a failure
+    /// of every validation. Deactivated shapes and shapes without a target don't count: they
+    /// are reached only from these.
+    pub fn has_active_obligations(&self) -> bool {
+        self.active_obligations
+    }
+
     /// Whether any shape, nested ones included, has a SHACL-SPARQL constraint (`sh:sparql`
     /// or a SPARQL-based constraint component): validating it evaluates queries over the
     /// view's [`nrese_sparql::ReadView::evaluation_snapshot`], not through its quad reads,
@@ -60,9 +70,7 @@ impl Shapes {
 
     /// The shapes validation starts from: active ones with a target.
     pub(crate) fn targeted(&self) -> impl Iterator<Item = ShapeRef> + '_ {
-        (0..self.shapes.len()).filter(|&shape| {
-            !self.shapes[shape].deactivated && !self.shapes[shape].targets.is_empty()
-        })
+        (0..self.shapes.len()).filter(|&shape| self.shapes[shape].is_targeted())
     }
 
     /// The shape compiled from `node`, if it is one.
@@ -86,6 +94,13 @@ pub(crate) struct Shape {
     /// The `sh:message` literals.
     pub(crate) messages: Vec<TermId>,
     pub(crate) deactivated: bool,
+}
+
+impl Shape {
+    /// Whether validation starts from it: active, with a target.
+    pub(crate) fn is_targeted(&self) -> bool {
+        !self.deactivated && !self.targets.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

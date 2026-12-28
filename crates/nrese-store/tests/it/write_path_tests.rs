@@ -408,6 +408,8 @@ fn writes_past_the_gates(name: &str, text: &str) -> Vec<String> {
         "nrese-store/src/query_executor_tests.rs",
         // Shapes written without the gate, to follow the shapes count through each writer.
         "nrese-store/src/shacl_gate_state_tests.rs",
+        // Shapes stored without the gate, so that a gate under `refuse` starts from them.
+        "nrese-store/src/shacl_obligations_tests.rs",
         // An access state from before ids, as an upgraded store holds it (SYN-64).
         "nrese-store/src/access/tests/identity.rs",
     ];
