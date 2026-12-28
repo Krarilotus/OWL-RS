@@ -735,18 +735,20 @@ fn exists_runs_once_as_a_set() {
 #[test]
 fn a_distinct_subquery_starts_from_the_few_rows_it_joins() {
     let engine = engine();
-    let friends = "{ SELECT DISTINCT ?s ?f WHERE { ?s e:knows ?o . ?o e:knows ?f } }";
+    let friends = "{ SELECT DISTINCT ?s ?f WHERE { ?s e:knows ?f } }";
     let few = steps(
         &engine,
         &format!("SELECT * WHERE {{ ?s e:label \"label number 5\" {friends} }}"),
     );
-    assert_eq!(few[0].rows, 6, "{few:#?}");
-    assert!(few.iter().all(|s| s.rows <= 9), "{few:#?}");
+    assert_eq!(few[0].rows, 3, "{few:#?}");
+    assert!(few.iter().all(|s| s.rows <= 3), "{few:#?}");
+    // A hundred rows aren't few beside nine thousand statements.
+    let hundred: String = (0..100).map(|i| format!("e:n{i} ")).collect();
     let many = steps(
         &engine,
-        &format!("SELECT * WHERE {{ ?s e:kind ?k {friends} }}"),
+        &format!("SELECT * WHERE {{ VALUES ?s {{ {hundred}}} {friends} }}"),
     );
-    assert_eq!(many[0].rows, 18_000, "{many:#?}");
+    assert_eq!(many[0].rows, 300, "{many:#?}");
     assert!(many.iter().any(|s| s.operator == "distinct"), "{many:#?}");
     // Each variable nobody reads by itself: together they would multiply the copies.
     let star = "?s e:knows ?a . ?s e:knows ?b . ?s e:knows ?c";
@@ -772,26 +774,6 @@ fn an_exists_starts_from_the_few_rows_it_tests() {
         assert_eq!(steps[0].rows, rows, "{steps:#?}");
         assert!(steps.iter().all(|s| s.rows <= 9), "{steps:#?}");
     }
-}
-
-/// A name the subquery doesn't hand out is its own, though the known rows have one of that name: the hub
-/// is still seen to hold most values.
-#[test]
-fn a_name_of_the_subquerys_own_is_not_the_rows() {
-    let engine = engine();
-    let mut tx = engine.transaction();
-    for i in 0..3000u32 {
-        let what = ex(&format!("n{i}"));
-        tx.insert(Quad::new(ex("hub"), ex("holds"), what, GraphName::DefaultGraph).as_ref());
-        let other = ex(&format!("n{}", i % 300));
-        let what = ex(&format!("m{}", i % 900));
-        tx.insert(Quad::new(other, ex("holds"), what, GraphName::DefaultGraph).as_ref());
-    }
-    tx.commit().unwrap();
-    let own = "{ SELECT DISTINCT ?s ?w WHERE { ?s e:holds ?o . ?w e:holds ?o } }";
-    let known = "VALUES (?s ?o) { (e:hub e:nothing) }";
-    let shown = steps(&engine, &format!("SELECT * WHERE {{ {known} {own} }}"));
-    assert!(shown.iter().any(|s| s.operator == "distinct"), "{shown:#?}");
 }
 
 /// Few known rows aren't few where one of them holds most of a property's values, which its average
@@ -853,38 +835,84 @@ fn a_pattern_with_a_small_start_of_its_own_starts_there() {
     assert!(shown.iter().all(|s| s.rows <= 3), "{shown:#?}");
 }
 
-/// A node of thousands one step behind the known rows is met by them first: where the pattern has a
-/// smaller start of its own, which they don't touch, it starts there.
+/// A pattern starts from known rows only where what is read after its first triple is the answer or a check
+/// for each row. Else it may read thousands where the pattern alone reads few: of a node of thousands, whose
+/// values two groups would reject; where one arm of a union alone hands out the name that says so; of two
+/// names that multiply before a third triple ties them; behind a tie of two known names; and for a name
+/// twice in one triple, which the index can't look for.
 #[test]
-fn a_node_of_thousands_behind_the_first_step_is_not_read_from_the_rows() {
+fn a_pattern_starts_from_the_rows_only_where_nothing_multiplies() {
     let engine = engine();
     let mut tx = engine.transaction();
     let mut put = |s: String, p: &str, o: String| {
         tx.insert(Quad::new(ex(&s), ex(p), ex(&o), GraphName::DefaultGraph).as_ref());
     };
+    put("a".to_owned(), "holds", "z".to_owned());
+    (0..3000).for_each(|i| put("a".to_owned(), "holds", format!("leaf{i}")));
+    (0..3100).for_each(|i| put("z".to_owned(), "holds", format!("other{i}")));
+    put("a".to_owned(), "near", "b".to_owned());
+    (0..200).for_each(|i| put(format!("b{i}"), "near", format!("b{}", i + 1)));
     for i in 0..3000u32 {
-        put(format!("s{i}"), "capital", format!("c{i}"));
-        put(format!("t{i}"), "visited", "c1".to_owned());
+        put(format!("s{i}"), "mail", format!("m{i}"));
+        put(format!("s{i}"), "phone", format!("f{i}"));
+        put(format!("s{i}"), "likes", format!("f{i}"));
+        put(format!("s{i}"), "met", format!("t{i}"));
     }
-    for i in 0..100u32 {
-        put(format!("r{i}"), "rare", "yes".to_owned());
-        put(format!("r{i}"), "visited", format!("c{}", i + 1));
+    for i in 0..200u32 {
+        put(format!("z{i}"), "likes", format!("ff{i}"));
+        put(format!("z{i}"), "pals", format!("z{}", i + 1));
+        if i < 100 {
+            put("s1".to_owned(), "mail", format!("mm{i}"));
+            put("s2".to_owned(), "phone", format!("ff{i}"));
+        }
     }
+    put("s1".to_owned(), "likes", "ff0".to_owned());
+    put("s1".to_owned(), "pals", "s2".to_owned());
+    put("near".to_owned(), "near", "b5".to_owned());
+    (0..10_000).for_each(|i| put("s1".to_owned(), "met", format!("t{i}")));
+    (0..14_000).for_each(|i| put(format!("s{i}"), "seen", format!("t{i}")));
+    (0..3400).for_each(|i| put(format!("f{i}"), "is", "used".to_owned()));
     tx.commit().unwrap();
-    let own =
-        "{ SELECT DISTINCT ?s ?t WHERE { ?s e:capital ?o . ?t e:visited ?o . ?t e:rare ?h } }";
-    let shown = steps(
-        &engine,
-        &format!("SELECT * WHERE {{ VALUES ?s {{ e:s1 }} {own} }}"),
-    );
-    assert_eq!(shown[0].rows, 1, "{shown:#?}");
-    assert!(shown.iter().all(|s| s.rows <= 1000), "{shown:#?}");
+    let hub = "?s e:holds ?t . ?t e:holds ?h";
+    let arms = format!("{{ {hub} }} UNION {{ ?s e:near ?k }}");
+    let two = "?s e:mail ?x . ?t e:phone ?y . ?s e:likes ?y";
+    let tie = "?s e:met ?x . ?t e:seen ?x . ?s e:pals ?t";
+    let checked = "?s e:phone ?x . ?t e:likes ?x . ?x e:is e:used";
+    for (known, out, own, rows, most) in [
+        ("?s { e:a }", "?s ?t", hub, 1, 2),
+        ("(?s ?t) { (e:a e:z) }", "?s ?t", &*arms, 2, 400),
+        ("(?s ?t) { (e:s5 e:s5) }", "?s ?t ?x", checked, 1, 1),
+    ] {
+        let own = format!("{{ SELECT DISTINCT {out} WHERE {{ {own} }} }}");
+        let shown = steps(
+            &engine,
+            &format!("SELECT * WHERE {{ VALUES {known} {own} }}"),
+        );
+        assert_eq!(shown[0].rows, rows, "{shown:#?}");
+        assert!(shown.iter().all(|s| s.rows <= most), "{shown:#?}");
+    }
+    let pair = "(?s ?t) { (e:s1 e:s2) }";
+    for (known, out, own, rows) in [
+        (pair, "?s ?t ?x ?y", two, 101),
+        (pair, "?s ?t ?x", tie, 1),
+        ("?s { e:b5 }", "?s ?x", "?x ?x ?s", 1),
+    ] {
+        let own = format!("{{ SELECT DISTINCT {out} WHERE {{ {own} }} }}");
+        let shown = steps(
+            &engine,
+            &format!("SELECT * WHERE {{ VALUES {known} {own} }}"),
+        );
+        assert_eq!(shown[0].rows, rows, "{shown:#?}");
+        // Alone.
+        assert!(shown.iter().any(|s| s.operator == "distinct"), "{shown:#?}");
+    }
 }
 
-/// Over a merge of some graphs nothing starts from known rows: the counts that decide it are of all
-/// graphs, and statements that a reader can't see would choose the order of the rows.
+/// Over a merge of graphs nothing starts from known rows. Of some graphs the counts that decide it are of
+/// all, and statements that a reader can't see would choose the order of the rows; and in no merge is a
+/// value looked up, so what only rejects would be read whole.
 #[test]
-fn a_merge_of_some_graphs_starts_nothing_from_the_rows() {
+fn a_merge_of_graphs_starts_nothing_from_the_rows() {
     let engine = engine();
     let mut tx = engine.transaction();
     for i in 0..3000u32 {
@@ -900,62 +928,42 @@ fn a_merge_of_some_graphs_starts_nothing_from_the_rows() {
         let whole = shown.iter().any(|s| s.rows >= 1500);
         assert_eq!((shown[0].rows, whole), (1, alone), "{shown:#?}");
     }
+    let text = format!("PREFIX e: <{EX}> SELECT * WHERE {{ VALUES ?s {{ e:n4 }} {own} }}");
+    let options = QueryOptions {
+        union_default_graph: true,
+        ..QueryOptions::default()
+    };
+    let query = SparqlParser::new().parse_query(&text).unwrap();
+    let shown = explain_query(&engine.snapshot(), &query, &options)
+        .unwrap()
+        .steps;
+    let whole = shown.iter().any(|s| s.rows == 3000);
+    assert_eq!((shown[0].rows, whole), (1, true), "{shown:#?}");
 }
 
-/// A part of the pattern that can only reject a known row is asked before the others multiply it: nothing
-/// holds `e:s` here, which reaches thirty-two values twice over.
+/// A part of the pattern that can only reject a known row is asked before the other is read: nothing holds
+/// `e:s` here, which holds forty.
 #[test]
 fn what_can_only_reject_a_known_row_is_asked_first() {
     let engine = engine();
     let mut tx = engine.transaction();
-    let mut put = |s: &str, o: &str| {
-        tx.insert(Quad::new(ex(s), ex("holds"), ex(o), GraphName::DefaultGraph).as_ref());
-    };
-    put("s", "o");
-    (0..32).for_each(|i| put("o", &format!("c{i}")));
+    for i in 0..240u32 {
+        let of = ex(&if i < 40 {
+            "s".to_owned()
+        } else {
+            format!("n{i}")
+        });
+        let (holds, what) = (ex("holds"), ex(&format!("c{i}")));
+        tx.insert(Quad::new(of, holds, what, GraphName::DefaultGraph).as_ref());
+    }
     tx.commit().unwrap();
-    let own = "{ SELECT DISTINCT ?s ?o ?x ?y WHERE {
-        ?s e:holds ?o . ?o e:holds ?x . ?o e:holds ?y . ?h e:holds ?s } }";
+    let own = "{ SELECT DISTINCT ?s ?x WHERE { ?s e:holds ?x . ?h e:holds ?s } }";
     let shown = steps(
         &engine,
         &format!("SELECT * WHERE {{ VALUES ?s {{ e:s }} {own} }}"),
     );
     assert_eq!(shown[0].rows, 0, "{shown:#?}");
-    assert!(shown.iter().all(|s| s.rows <= 33), "{shown:#?}");
-}
-
-/// What rejects a node that the pattern itself finds is asked as soon as that node is there, before two
-/// hundred values of one property multiply two hundred of another. Where something holds the node, the
-/// product is the answer.
-#[test]
-fn what_rejects_a_node_the_pattern_finds_comes_before_its_values_multiply() {
-    let engine = engine();
-    let mut tx = engine.transaction();
-    let mut put = |s: String, p: &str, o: String| {
-        tx.insert(Quad::new(ex(&s), ex(p), ex(&o), GraphName::DefaultGraph).as_ref());
-    };
-    for i in 0..1000u32 {
-        put(format!("s{i}"), "capital", format!("c{i}"));
-        for n in 0..if i == 1 { 200 } else { 2 } {
-            put(format!("t{i}x{n}"), "visited", format!("c{i}"));
-            put(format!("u{i}x{n}"), "seen", format!("c{i}"));
-        }
-        if i > 2 {
-            (0..3).for_each(|n| put(format!("h{i}x{n}"), "guards", format!("c{i}")));
-        }
-    }
-    put("h".to_owned(), "guards", "c2".to_owned());
-    tx.commit().unwrap();
-    for (s, right) in [("s1", 0), ("s2", 4)] {
-        let own = "{ SELECT DISTINCT ?s ?o ?t ?u WHERE {
-            ?s e:capital ?o . ?t e:visited ?o . ?u e:seen ?o . ?h e:guards ?o } }";
-        let shown = steps(
-            &engine,
-            &format!("SELECT * WHERE {{ VALUES ?s {{ e:{s} }} {own} }}"),
-        );
-        assert_eq!(shown[0].rows, right, "{shown:#?}");
-        assert!(shown.iter().all(|s| s.rows <= 3000), "{shown:#?}");
-    }
+    assert!(shown.iter().all(|s| s.rows <= 1), "{shown:#?}");
 }
 
 /// A part that hands out no name is tied to nothing, though it may empty the answer alone: such a pattern
@@ -1005,6 +1013,48 @@ fn an_exists_with_few_groups_is_evaluated_once() {
         shown.iter().any(|s| s.detail.starts_with("EXISTS once")),
         "{shown:#?}"
     );
+}
+
+/// Where a subquery for distinct solutions hands out known names only, each value is looked for, however
+/// many statements it has. A name it doesn't hand out is its own, though the rows have one of that name.
+#[test]
+fn a_subquery_of_known_names_reads_none_of_their_statements() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    for i in 0..6000u32 {
+        let (of, what) = (ex(&format!("h{i}")), ex(&format!("c{}", i % 19)));
+        tx.insert(Quad::new(of, ex("country"), what, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let known = "VALUES (?c ?h) { (e:c3 e:nobody) (e:c19 e:h1) }";
+    let own = "{ SELECT DISTINCT ?c WHERE { ?h e:country ?c } }";
+    let shown = steps(&engine, &format!("SELECT * WHERE {{ {known} {own} }}"));
+    assert_eq!(shown[0].rows, 1, "{shown:#?}");
+    assert!(shown.iter().all(|s| s.rows <= 2), "{shown:#?}");
+}
+
+/// An `EXISTS` asks no more than whether each known row holds: also for many rows it reads none of their
+/// statements where these are more than the looks cost.
+#[test]
+fn an_exists_looks_many_rows_up_where_they_have_many_statements() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    let mut put = |s: u32, p: &str, o: u32| {
+        let (s, o) = (ex(&format!("x{s}")), ex(&format!("m{o}")));
+        tx.insert(Quad::new(s, ex(p), o, GraphName::DefaultGraph).as_ref());
+    };
+    for i in 0..400u32 {
+        (0..40).for_each(|o| put(i, "likes", o));
+        if i < 130 {
+            put(i + 300, "size", 1);
+        }
+    }
+    tx.commit().unwrap();
+    let query = "SELECT ?x WHERE { ?x e:size e:m1 FILTER EXISTS { ?x e:likes ?m } }";
+    let shown = steps(&engine, query);
+    assert_eq!(shown[0].rows, 100, "{shown:#?}");
+    let looked = |s: &PlanStep| s.detail.starts_with("EXISTS by index looks");
+    assert!(shown.iter().any(looked), "{shown:#?}");
 }
 
 /// Spec (SPARQL 1.1 §13.3): under `GRAPH ?g` an `EXISTS` is asked of the row's own graph, also where few

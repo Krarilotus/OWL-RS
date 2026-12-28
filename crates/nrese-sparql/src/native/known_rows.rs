@@ -1,7 +1,7 @@
 //! A `DISTINCT` and an `EXISTS` started from the few rows they stand beside: whether these reach little
 //! of what the pattern reads alone, and the pattern in parts, so that names nobody reads don't multiply.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use nrese_engine::TermId;
 use nrese_rdf::Variable;
@@ -9,27 +9,18 @@ use nrese_sparql_syntax::algebra::GraphPattern;
 use nrese_sparql_syntax::term::TriplePattern;
 use nrese_sparql_syntax::visit::Node;
 
-use super::{Context, NativeResult, PROBE_FACTOR, ScanPattern, Slot, Solutions, pushdown};
+use super::{Context, GraphScope, NativeResult, ScanPattern, Slot, Solutions, pushdown};
 
-/// The most known rows of which each is looked up in the index: to see how much they reach
-/// ([`Context::reach_little`]), or to answer an `EXISTS` ([`Context::looked_up`]). Evaluated, a pattern
-/// is often a group walk: over few groups that costs less than reading more rows' values.
+/// The most known rows a pattern starts from: the index is asked for each of them what it reaches.
 pub(super) const ASKED_ROWS: usize = 128;
 
 impl Context<'_> {
     /// `pattern`, triples or `BIND`s over them, for a consumer that reads only `out` and takes copies
     /// out: the triples of each variable it doesn't read as a `SELECT DISTINCT` of their own, so that no
-    /// two such variables multiply the rows, and each other triple by itself. In this order: what adds no
-    /// name to the `keys` and the parts before it, for it can only reject a row before others multiply
-    /// it; then the smallest; what nothing ties last. `None` for other patterns, where one triple has two
-    /// such variables or a part hands out no name, so that nothing ties it, for a search, whose triples
-    /// belong together, and once the request is stopped.
-    fn apart(
-        &self,
-        pattern: &GraphPattern,
-        out: &[Variable],
-        keys: &[Variable],
-    ) -> Option<GraphPattern> {
+    /// two such variables multiply the rows. These first, while the rows are the known ones: there each is
+    /// looked up. `None` for other patterns, where one triple has two such variables, for a search, whose
+    /// triples belong together, and once the request is stopped.
+    fn apart(&self, pattern: &GraphPattern, out: &[Variable]) -> Option<GraphPattern> {
         match pattern {
             GraphPattern::Bgp { patterns } if !super::search::may_hold(pattern) => {
                 let mut parts: BTreeMap<Vec<Variable>, Vec<TriplePattern>> = BTreeMap::new();
@@ -45,36 +36,16 @@ impl Context<'_> {
                     return Some(pattern.clone());
                 }
                 let part = |(hidden, patterns): (Vec<Variable>, Vec<TriplePattern>)| {
-                    let inner = GraphPattern::Bgp { patterns };
+                    let inner = Box::new(GraphPattern::Bgp { patterns });
+                    if hidden.is_empty() {
+                        return *inner;
+                    }
                     let mut variables = super::sets::scope_with_blank_nodes(&inner);
                     variables.retain(|v| out.contains(v));
-                    if hidden.is_empty() {
-                        return (variables, inner);
-                    }
-                    let (inner, names) = (Box::new(inner), variables.clone());
                     let inner = Box::new(GraphPattern::Project { inner, variables });
-                    (names, GraphPattern::Distinct { inner })
+                    GraphPattern::Distinct { inner }
                 };
-                let free = parts.remove(&Vec::new()).unwrap_or_default();
-                let free = free.into_iter().map(|t| (Vec::new(), vec![t]));
-                let mut waiting: Vec<_> = free.chain(parts).map(part).collect();
-                let named = |(names, _): &(Vec<Variable>, _)| !names.is_empty();
-                waiting.iter().all(named).then_some(())?;
-                waiting.sort_by(|a, b| self.estimate(&a.1).total_cmp(&self.estimate(&b.1)));
-                let mut bound: HashSet<Variable> = keys.iter().cloned().collect();
-                let mut inputs = Vec::with_capacity(waiting.len());
-                while !waiting.is_empty() {
-                    let order = |i: &usize| {
-                        let names = &waiting[*i].0;
-                        let new = names.iter().filter(|v| !bound.contains(v)).count();
-                        (new == names.len(), new > 0)
-                    };
-                    let left = (0..waiting.len()).filter(|_| !self.cancelled_now());
-                    let next = left.min_by_key(order)?;
-                    let (names, part) = waiting.remove(next);
-                    bound.extend(names);
-                    inputs.push(part);
-                }
+                let inputs = parts.into_iter().rev().map(part).collect();
                 Some(GraphPattern::Join { inputs })
             }
             GraphPattern::Extend { inner, bindings }
@@ -84,14 +55,14 @@ impl Context<'_> {
                     .iter()
                     .flat_map(|(_, e)| super::expression_variables(e));
                 let out: Vec<Variable> = out.iter().cloned().chain(read).collect();
-                let (inner, bindings) = (self.apart(inner, &out, keys)?, bindings.clone());
+                let (inner, bindings) = (self.apart(inner, &out)?, bindings.clone());
                 let inner = Box::new(inner);
                 Some(GraphPattern::Extend { inner, bindings })
             }
             GraphPattern::Union { inputs } => {
                 let inputs = inputs
                     .iter()
-                    .map(|p| self.apart(p, out, keys))
+                    .map(|p| self.apart(p, out))
                     .collect::<Option<_>>()?;
                 Some(GraphPattern::Union { inputs })
             }
@@ -102,8 +73,8 @@ impl Context<'_> {
     /// The distinct rows of `pattern` over `out` for a consumer that joins them with the `known` rows,
     /// a `DISTINCT` or an `EXISTS`: from these rows' values, where they reach little of what the pattern
     /// reads alone ([`Self::reach_little`]). `None` where they don't, or it can't start from them
-    /// ([`Self::apart`]). And not over a merge of some graphs, whose statements the counts don't tell from the
-    /// others': what a reader can't see would choose the order of the rows.
+    /// ([`Self::apart`]). And not over a merge of graphs: there no value can be looked up, and of some
+    /// graphs the counts don't tell a reader's statements from the others'.
     pub(super) fn set_from(
         &self,
         known: &Solutions,
@@ -116,11 +87,15 @@ impl Context<'_> {
             own = inner;
         }
         let taken_apart = matches!(own, GraphPattern::Bgp { .. } | GraphPattern::Union { .. });
-        if !taken_apart || self.merge_set.is_some() || !self.reach_little(known, pattern, out) {
+        let merged = matches!(*self.graph.borrow(), GraphScope::Union);
+        if !taken_apart || merged || known.table.len() > ASKED_ROWS {
             return Ok(None);
         }
         let mut shared = pushdown::certain(own);
-        shared.retain(|v| out.contains(v) && known.column(v).is_some());
+        shared.retain(|v| known.column(v).is_some() && out.contains(v));
+        if !self.reach_little(known, pattern, &shared) {
+            return Ok(None);
+        }
         // A copy of the pattern in parts, charged before it is made: every node in full. Without room for
         // it the pattern is evaluated alone. The keys are charged too, so they are made last.
         let mut held = super::Reservation::new(&*self.budget);
@@ -132,7 +107,7 @@ impl Context<'_> {
         if held.charge_unrecorded(bytes).is_err() {
             return Ok(None);
         }
-        let Some(parts) = self.apart(pattern, out, &shared) else {
+        let Some(parts) = self.apart(pattern, out) else {
             return Ok(None);
         };
         let Some(keys) = self.keys(known, &shared) else {
@@ -145,72 +120,67 @@ impl Context<'_> {
     }
 
     /// Whether the `known` rows reach little of what `pattern` reads alone, in each of its basic graph
-    /// patterns. Alone it starts at its smallest triple, whichever that is. They are few beside the
-    /// statements of that one, as for triples ([`Self::probes_pay`]), and beside the groups of the triple
-    /// joined to them, where only their keys are read (`sets`); and they have less than half as many
-    /// statements themselves, for a node may have nearly all values of a property, which its average
-    /// doesn't tell. The index is asked for each row, so of many rows the average is believed. A name that
-    /// isn't among `out` is the pattern's own, though the rows may have one of that name. Only the first
-    /// step from the rows is seen: beyond it a node may have thousands of values, so where a triple they
-    /// don't touch is the smallest of three or more, the pattern starts there.
-    fn reach_little(&self, known: &Solutions, pattern: &GraphPattern, out: &[Variable]) -> bool {
+    /// patterns: they are few beside the statements of each triple, as for a look ([`Self::looked_up`]), and
+    /// have less than half of the smallest one's, for a node may have nearly all values of a property. What
+    /// is read after that one is the pattern's solutions for these rows, or a check of each, where every
+    /// triple brings one name at most that isn't `shared` with them, and of three or more all bring the
+    /// same: two would multiply before a third ties them.
+    fn reach_little(&self, known: &Solutions, pattern: &GraphPattern, shared: &[Variable]) -> bool {
         let count = |s: &ScanPattern| self.snapshot.estimate_in(self.model, &s.quad_pattern());
         let rows = known.table.len();
-        let few = (rows as u64).saturating_mul(PROBE_FACTOR);
-        let column = |v: &Variable| known.column(v).filter(|_| out.contains(v));
         let mut much = |node: Node<'_>| {
             let Node::Pattern(GraphPattern::Bgp { patterns }) = node else {
                 return false;
             };
-            let mentions = |v: &Variable| {
-                let of = |t: &&TriplePattern| super::triple_variables(t).contains(v);
-                patterns.iter().filter(of).count()
-            };
-            let mut least = u64::MAX;
-            let mut first: Option<(u64, Variable, ScanPattern)> = None;
+            let mut new: Option<Variable> = None;
+            let mut first: Option<(u64, ScanPattern)> = None;
             for triple in patterns {
                 // A constant nobody knows: nothing to read alone. And a relation that is computed.
                 let Some(scan) = self.scan_pattern(triple) else {
                     return true;
                 };
-                if self.cancelled_now() || self.is_spatial(triple) {
-                    return true;
-                }
+                let mut own = scan.vars();
+                own.retain(|v| !shared.contains(v));
+                let another = |v: &Variable| new.get_or_insert_with(|| v.clone()) != v;
+                let multiply = match patterns.len() {
+                    1 => false,
+                    2 => own.len() > 1,
+                    _ => own.len() != 1 || own.iter().any(another),
+                };
                 let all = count(&scan);
-                least = least.min(all);
-                if least <= few {
+                // A name twice in a triple narrows no read of the index.
+                if multiply
+                    || scan.repeats_variable()
+                    || !self.index_join(rows.saturating_mul(3), all)
+                    || self.is_spatial(triple)
+                    || self.cancelled_now()
+                {
                     return true;
                 }
-                let key = scan.vars().into_iter().find(|v| column(v).is_some());
-                if let Some(key) = key
-                    && first.as_ref().is_none_or(|(n, ..)| all < *n)
-                {
-                    first = Some((all, key, scan));
+                if first.as_ref().is_none_or(|(least, _)| all < *least) {
+                    first = Some((all, scan));
                 }
             }
-            // No triple touches the rows: there is nothing to start from.
-            let Some((all, key, scan)) = first else {
+            let Some((least, scan)) = first else {
                 return true;
             };
-            if all > least && patterns.len() > 2 {
-                return true;
-            }
-            let unread = |v: &Variable| *v == key || !out.contains(v) && mentions(v) == 1;
-            let groups = || scan.vars().iter().all(unread);
             let of = |row: usize| {
                 let mut scan = scan.clone();
                 for slot in &mut scan.slots {
                     if let Slot::Var(v) = slot
-                        && let Some(column) = column(v)
+                        && shared.contains(v)
+                        && let Some(column) = known.column(v)
                     {
                         *slot = Slot::Const(TermId::from_raw(known.table.get(row, column)));
                     }
                 }
                 count(&scan)
             };
-            let reached = || (0..rows).take_while(|_| !self.cancelled_now()).map(of);
-            groups() && few >= self.distinct(&scan, &key, all)
-                || rows <= ASKED_ROWS && reached().sum::<u64>().saturating_mul(2) >= least
+            let mut reached = 0u64;
+            (0..rows).any(|row| {
+                reached = reached.saturating_add(of(row));
+                self.cancelled_now() || reached.saturating_mul(2) >= least
+            })
         };
         !pattern.find(&mut much)
     }
@@ -228,8 +198,8 @@ mod tests {
     use nrese_rdf::{GraphName, NamedNode, Quad};
     use nrese_sparql_syntax::{Query, SparqlParser};
 
-    /// What can't start from the known rows holds nothing for having been asked: the last triple has two
-    /// names that nobody reads.
+    /// What can't start from the known rows holds nothing for having been asked: here for two names
+    /// that nobody reads.
     #[test]
     fn a_pattern_that_cannot_start_from_the_rows_holds_no_charge() {
         let engine = nrese_engine::Engine::new(Default::default()).unwrap();
@@ -245,7 +215,7 @@ mod tests {
         let snapshot = engine.snapshot();
         let ctx = Context::new(&snapshot, &QueryOptions::default(), None, None);
         let known = "SELECT * { VALUES ?s { <http://e/s1> } }";
-        let own = "SELECT ?s ?o { ?s <http://e/p> ?o . ?u <http://e/q> ?v }";
+        let own = "SELECT ?s { ?s ?u ?v }";
         let [known, own] = [known, own].map(|text| match SparqlParser::new().parse_query(text) {
             Ok(Query::Select { pattern, .. }) => pattern,
             other => panic!("{other:?}"),
@@ -256,7 +226,7 @@ mod tests {
         let known = ctx.eval(&known).ok().unwrap();
         let before = ctx.budget.used();
         assert!(
-            ctx.reach_little(&known, &inner, &variables),
+            ctx.reach_little(&known, &inner, &variables[..1]),
             "asked further"
         );
         assert!(

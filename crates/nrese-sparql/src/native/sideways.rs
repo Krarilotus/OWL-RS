@@ -514,7 +514,14 @@ impl Context<'_> {
             GraphPattern::Distinct { inner: projected }
                 if let GraphPattern::Project { inner, variables } = &**projected =>
             {
-                match self.set_from(&seed, inner, variables)? {
+                // Where every name it hands out is known, all that is asked is which values hold.
+                let known = variables.iter().all(|v| seed.column(v).is_some());
+                let looked = known.then(|| self.looked_up(&seed, projected));
+                let found = match looked.transpose()?.flatten() {
+                    None => self.set_from(&seed, inner, variables)?,
+                    looked => looked,
+                };
+                match found {
                     Some(rows) => self.join(seed, rows),
                     None => self.join_alone(seed, pattern),
                 }
