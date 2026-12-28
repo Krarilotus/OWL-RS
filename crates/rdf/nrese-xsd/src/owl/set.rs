@@ -1669,4 +1669,32 @@ mod tests {
         let set = only(Datatype::Rational, &half).intersection(&not_decimal);
         assert_eq!(set.values(10), Some(Vec::new()));
     }
+
+    /// NaN is one value, whatever its bits (OWL 2 Structural Specification §4.2), so a sample holds
+    /// it once at most. Of an infinity, NaN and the two booleans, three values are the infinity and
+    /// two others.
+    #[test]
+    fn a_sample_holds_nan_once() {
+        let nan = |v: &Value| match v {
+            Value::Float(b) => f32::from_bits(*b).is_nan(),
+            Value::Double(b) => f64::from_bits(*b).is_nan(),
+            _ => false,
+        };
+        for d in [Datatype::Float, Datatype::Double] {
+            for infinity in ["INF", "-INF"] {
+                let set = [lit(infinity, d), lit("NaN", d)]
+                    .iter()
+                    .fold(ValueSet::of(Datatype::Boolean), |s, v| {
+                        s.union(&ValueSet::single(v))
+                    });
+                let sample = set.sample(3);
+                assert!(
+                    sample.iter().filter(|v| nan(v)).count() <= 1,
+                    "{d:?} {infinity}: {sample:?}"
+                );
+                assert_eq!(sample.len(), 3, "{d:?} {infinity}: {sample:?}");
+                assert!(sample.iter().all(|v| set.contains(v)), "{sample:?}");
+            }
+        }
+    }
 }

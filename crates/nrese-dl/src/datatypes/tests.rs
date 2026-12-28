@@ -475,3 +475,31 @@ fn variables_take_only_values_their_ranges_hold() {
     let verdict = theory.check_until(&vars, &ranges, &mut deps, &|| false);
     assert_eq!(verdict, Verdict::Clash(DepSetId::EMPTY));
 }
+
+/// A language range too long for the automaton (32,768 letters) is undecided, as a pattern
+/// too large is: the range left out, a superset, never a panic.
+#[test]
+fn a_language_range_past_the_automaton_is_undecided() {
+    let mut f = Fixture::new();
+    let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    f.data.iris.insert(7, format!("{rdf}PlainLiteral"));
+    f.data.iris.insert(8, format!("{rdf}langRange"));
+    let range = f.literal(&"a".repeat(32_768), "string");
+    let r = f.r(DataRange::Restriction(7, vec![(8, range)]));
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+    ranges.finish();
+    let (mut deps, mut theory) = (DepSets::default(), DatatypeTheory::default());
+    let x = theory.var();
+    theory.add_range(x, r, true, DepSetId::EMPTY);
+    let verdict = theory.check_until(&[x], &ranges, &mut deps, &|| false);
+    assert!(
+        matches!(
+            verdict,
+            Verdict::Sat {
+                approximate: Some(_),
+                ..
+            }
+        ),
+        "the range left out, a superset: {verdict:?}"
+    );
+}
