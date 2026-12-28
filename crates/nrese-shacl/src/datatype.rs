@@ -3,11 +3,8 @@
 
 use std::str::FromStr;
 
-use nrese_xsd::owl::{Datatype as OwlDatatype, LiteralError, Value};
-use nrese_xsd::{
-    Boolean, Date, DateTime, DayTimeDuration, Double, Duration, Float, GDay, GMonth, GMonthDay,
-    GYear, GYearMonth, Time, YearMonthDuration,
-};
+use nrese_xsd::owl::{Datatype as OwlDatatype, LiteralError, Value, is_ill_typed_outside_map};
+use nrese_xsd::{Boolean, Double, Float};
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
@@ -45,12 +42,13 @@ fn integer_within(lexical: &str, min: Option<i128>, max: Option<i128>) -> bool {
 }
 
 /// Whether the literal with `lexical` (and `language`, a language-tagged one's tag) is a
-/// literal of `datatype`, not ill-typed. The XSD types SPARQL compares are checked here; every
-/// other datatype of the engine's datatype map (nrese-xsd's, which OWL reads too: binaries,
-/// `dateTimeStamp`, `anyURI`, the string types, `rdf:XMLLiteral`, …) by that map's lexical
-/// facts: what it calls ill-typed is ill-typed here. A form the map can't represent but
-/// doesn't reject (a number past 128 bits, more digits of a second than it keeps) is
-/// well-typed. Datatypes outside the map accept everything.
+/// literal of `datatype`, not ill-typed. The numbers and booleans SPARQL compares are checked
+/// here; every other datatype of the engine's datatype map (nrese-xsd's, which OWL reads too:
+/// binaries, `dateTime`, `dateTimeStamp`, `anyURI`, the string types, `rdf:XMLLiteral`, …) by
+/// that map's lexical facts: what it calls ill-typed is ill-typed here. A form the map can't
+/// represent but doesn't reject (a number past 128 bits, a year past 10^11, more digits of a
+/// second than it keeps) is well-typed. Of the datatypes outside the map, nrese-xsd tells the
+/// forms of dates, times and durations; the others accept everything.
 ///
 /// `rdf:langString` is matched by its datatype IRI alone, as before the map was read: the
 /// map's text model holds XML's Char only, while RDF 1.1 Concepts §3.3 gives language strings
@@ -60,8 +58,7 @@ pub(crate) fn well_formed(datatype: &str, lexical: &str, language: Option<&str>)
         return true;
     }
     if language.is_none()
-        && let Some(local) = datatype.strip_prefix(XSD)
-        && let Some(checked) = xsd_lexical(local, lexical)
+        && let Some(checked) = xsd_lexical(datatype, lexical)
     {
         return checked;
     }
@@ -74,10 +71,10 @@ pub(crate) fn well_formed(datatype: &str, lexical: &str, language: Option<&str>)
     }
 }
 
-/// Whether `lexical` is a lexical form of the XSD type `local`, for the types checked here;
-/// `None` for the others.
-fn xsd_lexical(local: &str, lexical: &str) -> Option<bool> {
-    Some(match local {
+/// Whether `lexical` is a lexical form of the XSD type `datatype`, for the types SPARQL compares
+/// but `dateTime`; `None` for the others.
+fn xsd_lexical(datatype: &str, lexical: &str) -> Option<bool> {
+    Some(match datatype.strip_prefix(XSD)? {
         "boolean" => Boolean::from_str(lexical).is_ok(),
         "integer" => is_integer(lexical),
         "decimal" => is_decimal(lexical),
@@ -95,17 +92,8 @@ fn xsd_lexical(local: &str, lexical: &str) -> Option<bool> {
         "positiveInteger" => integer_within(lexical, Some(1), None),
         "nonPositiveInteger" => integer_within(lexical, None, Some(0)),
         "negativeInteger" => integer_within(lexical, None, Some(-1)),
-        "date" => Date::from_str(lexical).is_ok(),
-        "dateTime" => DateTime::from_str(lexical).is_ok(),
-        "time" => Time::from_str(lexical).is_ok(),
-        "gYear" => GYear::from_str(lexical).is_ok(),
-        "gYearMonth" => GYearMonth::from_str(lexical).is_ok(),
-        "gMonth" => GMonth::from_str(lexical).is_ok(),
-        "gMonthDay" => GMonthDay::from_str(lexical).is_ok(),
-        "gDay" => GDay::from_str(lexical).is_ok(),
-        "duration" => Duration::from_str(lexical).is_ok(),
-        "dayTimeDuration" => DayTimeDuration::from_str(lexical).is_ok(),
-        "yearMonthDuration" => YearMonthDuration::from_str(lexical).is_ok(),
+        "date" | "time" | "gYear" | "gYearMonth" | "gMonth" | "gMonthDay" | "gDay" | "duration"
+        | "dayTimeDuration" | "yearMonthDuration" => !is_ill_typed_outside_map(datatype, lexical),
         _ => return None,
     })
 }
