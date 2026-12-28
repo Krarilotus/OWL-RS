@@ -35,6 +35,7 @@ exit 0
 STUBS = {
     "scripts/cargo-guarded.sh": '#!/bin/sh\necho "guarded $*" >> "$FAKE/calls"\nexit 0\n',
     "scripts/fetch-w3c-tests.sh": '#!/bin/sh\necho "w3c" >> "$FAKE/calls"\nexit 0\n',
+    "scripts/check-doc-paths.py": "",  # every path the documents name exists (check.sh guards)
     "scripts/lib/source-scans.txt": "",  # no test reads a file outside its crate (check.sh source_scans)
     "benches/suite/tests/isolation.py": 'import os\nopen(os.environ["FAKE"] + "/calls", "a").write("suite\\n")\n',
 }

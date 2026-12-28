@@ -304,7 +304,7 @@ impl Context<'_> {
         }
         let mut wanted = variables.to_vec();
         wanted.extend(aggregates.iter().map(|(target, _)| target.clone()));
-        // Charged already (each final is `produced`, the merge `reshaped`): the projection
+        // Charged already (the merge and each final are `reshaped`): the projection
         // keeps that charge and charges only the columns it makes.
         self.project(solutions, &wanted)
     }
@@ -328,18 +328,7 @@ impl Context<'_> {
 
     /// No rows, with the columns of `patterns`' variables.
     pub(super) fn empty_of(&self, patterns: &[TriplePattern]) -> Solutions {
-        let mut vars = Vec::new();
-        for triple in patterns {
-            for v in triple_variables(triple) {
-                if !vars.contains(&v) {
-                    vars.push(v);
-                }
-            }
-        }
-        Solutions {
-            table: IdTable::new(vars.len()),
-            vars,
-            ordered: false,
-        }
+        let vars = patterns.iter().flat_map(triple_variables);
+        super::none_over(vars, &[])
     }
 }

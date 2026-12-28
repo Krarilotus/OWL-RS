@@ -690,10 +690,12 @@ systems = []
         reasoning = abba.select(catalog, [], ["reasoning"])
         self.assertIn("rl-sameas", reasoning)
         self.assertTrue(all(c["check"] and c.get("outcome", "ok") == "ok" for c in catalog if c["name"] in reasoning))
-        self.assertNotIn("rl-single-thread", reasoning)  # no content check: not timed
+        # A case that nothing would keep from the timing but its missing content check, whichever the catalogue has.
+        unchecked = [c["name"] for c in catalog if c["area"] == "reasoning" and not c["check"] and c.get("outcome", "ok") == "ok"]
+        self.assertTrue(unchecked, "no reasoning case without a check: this rule needs another example")
         for cases, areas, why in ((["no-such-case"], [], "no case 'no-such-case'"),
                                   ([], ["no-such-area"], "no area 'no-such-area'"),
-                                  (["rl-single-thread"], [], "rl-single-thread: no content check"),
+                                  (unchecked[:1], [], f"{unchecked[0]}: no content check"),
                                   (["dl-transitive-400"], [], "a declared outcome (gave-up)"),
                                   ([], [], "no case: name --cases or --areas")):
             with self.subTest(why), self.assertRaises(abba.Invalid) as refused:

@@ -430,8 +430,6 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
         n
     }
 
-    // Limits ---------------------------------------------------------------------------
-
     /// Counts `units` of work: false once the task is stopped (the stop kept for the
     /// result), and every walk then ends at its next step.
     fn work(&mut self, units: usize) -> bool {
@@ -474,8 +472,6 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
             self.out.unsupported.push((index, why));
         }
     }
-
-    // Expressions ----------------------------------------------------------------------
 
     /// `expr` interned: hashed (and, new, cloned) as one unit per element.
     fn e(&mut self, expr: ClassExpr) -> ExprId {
@@ -783,8 +779,6 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
         };
         Some(Step::Done(self.e(out)))
     }
-
-    // Axioms ---------------------------------------------------------------------------
 
     fn gci(&mut self, body: Vec<BodyAtom>, items: Vec<Item>, source: usize) {
         self.queue.push(Gci {
@@ -1274,8 +1268,6 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
         );
     }
 
-    // Fresh names ----------------------------------------------------------------------
-
     fn new_fresh(&mut self, of: FreshOf) -> u32 {
         let name = self.out.fresh.len() as u32;
         self.put(|o| &mut o.fresh, of);
@@ -1360,8 +1352,6 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
             _ => false,
         }
     }
-
-    // Clausification -------------------------------------------------------------------
 
     fn drain(&mut self) {
         while self.work(1)
@@ -1852,8 +1842,6 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
             }
         }
     }
-
-    // Role inclusions and automata -----------------------------------------------------
 
     /// The role inclusions of the RBox, each over a named superrole, and the non-simple
     /// roles.
