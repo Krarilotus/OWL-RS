@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::hash::{BuildHasher, RandomState};
 
-use hashbrown::HashTable;
+use hashbrown::hash_table::{Entry, HashTable};
 use nrese_exec::{POLL_UNITS, Stop};
 
 /// What a read asks before it goes on: the units of work done since it last asked (a byte read
@@ -41,7 +41,7 @@ fn room<T>(list: &mut Vec<T>, ask: &mut Ask<'_>) -> Result<(), Stop> {
 }
 
 /// The names an object holds before its next ones are looked up in the table.
-const FEW: usize = 8;
+const FEW: usize = 16;
 
 /// The member names of the open objects, each a piece of the form, its escapes unread: an inner
 /// object's stand after those of the objects around it and go when it closes, so the names of
@@ -64,13 +64,16 @@ struct Names<'a> {
 }
 
 impl<'a> Names<'a> {
+    /// The hash of `name` in the object that begins at `begin`. The place is mixed in after the
+    /// name was hashed under the secret key, which is as good and shorter.
     fn hash(&self, begin: usize, name: &str) -> u64 {
+        let place = (begin as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         if self.escaped && name.contains('\\') {
             let mut read = String::with_capacity(name.len());
             read.extend(characters(name));
-            return self.key.hash_one((begin, read.as_str()));
+            return self.key.hash_one(read.as_str()) ^ place;
         }
-        self.key.hash_one((begin, name))
+        self.key.hash_one(name) ^ place
     }
 
     /// The hash of the name at place `i`.
@@ -81,7 +84,8 @@ impl<'a> Names<'a> {
 
     fn same(&self, a: &str, b: &str) -> bool {
         let count = |bytes| self.compared.set(self.compared.get() + bytes);
-        if a.len() == b.len() {
+        // Most names of one length end otherwise: told apart without a comparison.
+        if a.len() == b.len() && a.as_bytes().last() == b.as_bytes().last() {
             count(a.len());
             if a == b {
                 return true;
@@ -102,43 +106,55 @@ impl<'a> Names<'a> {
         }
         let begin = *self.begins.last().expect("a member's object is open");
         let held = self.all.len() - begin;
-        let repeated = if held <= FEW {
-            self.all[begin..].iter().any(|old| self.same(old, name))
+        let new = if held < FEW {
+            !self.all[begin..].iter().any(|old| self.same(old, name))
         } else {
-            let same = |&i: &usize| i >= begin && self.same(self.all[i], name);
-            self.table.find(self.hash(begin, name), same).is_some()
+            if held == FEW {
+                // The first that goes into the table takes the few before it along.
+                for i in begin..self.all.len() {
+                    self.enter(begin, i, self.all[i], ask)?;
+                }
+            }
+            self.enter(begin, self.all.len(), name, ask)?
         };
         if self.compared.get() >= POLL_UNITS as usize {
             ask(self.compared.take(), 0)?;
         }
-        if repeated {
-            return Ok(false);
+        if new {
+            room(&mut self.all, ask)?;
+            self.all.push(name);
         }
-        room(&mut self.all, ask)?;
-        self.all.push(name);
-        if held >= FEW {
-            // The first that go into the table take the few before them along.
-            let from = if held == FEW { begin } else { begin + held };
-            for i in from..self.all.len() {
-                self.enter(i, ask)?;
-            }
-        }
-        Ok(true)
+        Ok(new)
     }
 
-    fn enter(&mut self, i: usize, ask: &mut Ask<'_>) -> Result<(), Stop> {
-        let full = self.table.len() == self.table.capacity();
-        if full {
-            // At most twice the table: hashbrown doubles it, or clears what was removed.
-            ask(self.table.len(), 2 * self.table.allocation_size())?;
-        }
+    /// Puts `name`, for place `i` in `all`, in the table: false where the object that begins at
+    /// `begin` has it there already. One hash for both.
+    fn enter(
+        &mut self,
+        begin: usize,
+        i: usize,
+        name: &str,
+        ask: &mut Ask<'_>,
+    ) -> Result<bool, Stop> {
         let mut table = std::mem::take(&mut self.table);
-        if full {
-            table.reserve(1, |&i| self.hash_at(i));
+        if table.len() == table.capacity() {
+            // At most twice the table: hashbrown doubles it, or clears what was removed. The
+            // first has room for a usual object's names, so that they are hashed once.
+            ask(table.len(), (2 * table.allocation_size()).max(1024))?;
+            let more = if table.capacity() == 0 { 2 * FEW } else { 1 };
+            table.reserve(more, |&at| self.hash_at(at));
         }
-        table.insert_unique(self.hash_at(i), i, |&i| self.hash_at(i));
+        let same = |&at: &usize| at >= begin && self.same(self.all[at], name);
+        let hash = self.hash(begin, name);
+        let new = match table.entry(hash, same, |&at| self.hash_at(at)) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(free) => {
+                free.insert(i);
+                true
+            }
+        };
         self.table = table;
-        Ok(())
+        Ok(new)
     }
 
     /// The innermost object closes: its names go, out of the table too, where a later object's
@@ -148,10 +164,16 @@ impl<'a> Names<'a> {
         let held = self.all.len() - begin;
         if held > FEW {
             ask(held, 0)?;
-            for i in begin..self.all.len() {
-                let hash = self.hash(begin, self.all[i]);
-                let entry = self.table.find_entry(hash, |&at| at == i);
-                entry.expect("a name of the table").remove();
+            // Emptied at once where it holds these names alone and isn't much larger than they
+            // need; else each is taken out, so that a small object never pays for a large table.
+            if self.table.len() == held && self.table.capacity() <= 4 * held {
+                self.table.clear();
+            } else {
+                for i in begin..self.all.len() {
+                    let hash = self.hash(begin, self.all[i]);
+                    let entry = self.table.find_entry(hash, |&at| at == i);
+                    entry.expect("a name of the table").remove();
+                }
             }
         }
         self.all.truncate(begin);
@@ -370,7 +392,7 @@ impl<'a> Read<'a, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FEW, Stop, json_lexical_space};
+    use super::{FEW, Names, Stop, json_lexical_space};
 
     fn in_space(form: &str) -> bool {
         json_lexical_space(form, &mut |_, _| Ok(())).expect("nothing stops it")
@@ -475,6 +497,35 @@ mod tests {
         }
     }
 
+    /// Spec: a closed object's names are gone, whichever way they leave the table: at once where
+    /// it is theirs alone and small, one by one where an object before them left it large. The
+    /// next object may have them again, each once.
+    #[test]
+    fn a_closed_objects_names_leave_the_table() {
+        let names_of = |count: usize| (0..count).map(|n| format!("n{n}")).collect::<Vec<_>>();
+        let (large, usual) = (names_of(1_000), names_of(FEW + 4));
+        for after_large in [false, true] {
+            let ask = &mut |_: usize, _: usize| Ok::<(), Stop>(());
+            let mut names = Names::default();
+            if after_large {
+                names.begins.push(0);
+                assert!(large.iter().all(|name| names.put(name, ask) == Ok(true)));
+                names.close(ask).unwrap();
+            }
+            for _ in 0..2 {
+                names.begins.push(0);
+                assert!(usual.iter().all(|name| names.put(name, ask) == Ok(true)));
+                let small = names.table.capacity() <= 4 * usual.len();
+                assert_eq!(small, !after_large, "premise: the way they leave");
+                names.close(ask).unwrap();
+                assert!(names.table.is_empty() && names.all.is_empty());
+            }
+            names.begins.push(0);
+            assert!(usual.iter().all(|name| names.put(name, ask) == Ok(true)));
+            assert!(usual.iter().all(|name| names.put(name, ask) == Ok(false)));
+        }
+    }
+
     /// Spec: a read asks at least once for every [`super::POLL_UNITS`] units of its work, up to
     /// one step past them, whatever it reads; the answer that stops it ends it there, and is told
     /// as the stop it is, never as a verdict.
@@ -514,15 +565,19 @@ mod tests {
                 assert_eq!(read, Err(Stop::Cancelled), "{what}, stopped at {stop_at}");
             }
         }
-        // Names alike but for their last byte: each is compared with those before it, 28 pairs.
+        // Names of one length that end alike: each is compared with all before it.
         let long = "x".repeat(bytes);
-        let names: Vec<String> = (0..FEW).map(|n| format!(r#""{long}{n}":0"#)).collect();
+        let names: Vec<String> = (0..FEW).map(|n| format!(r#""{n:02}{long}":0"#)).collect();
         let mut units = 0;
         let read = json_lexical_space(&format!("{{{}}}", names.join(",")), &mut |work, _| {
             units += work;
             Ok(())
         });
         assert_eq!(read, Ok(true));
-        assert!(units >= (FEW + 28) * bytes, "{units} for names of {bytes}");
+        let pairs = FEW * (FEW - 1) / 2;
+        assert!(
+            units >= (FEW + pairs) * bytes,
+            "{units} for names of {bytes}"
+        );
     }
 }

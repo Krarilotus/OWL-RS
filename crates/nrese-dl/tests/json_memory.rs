@@ -36,6 +36,8 @@ fn a_reader_holds_what_it_asked_for() {
     // What the read may hold for each byte of the form, right after a list has doubled.
     for (what, form, most) in [
         ("names", names(1 << 20), 5),
+        // More than a few names: the first table is made, and asked for.
+        ("a usual object", names(300), 5),
         ("open objects", open(1 << 20), 9),
     ] {
         let before = live();
