@@ -317,15 +317,16 @@ impl Context<'_> {
     /// As written for a search the query may hold, not because the request asks for it, the basic
     /// graph patterns the join starts with, up to one with a relation computed from geometries,
     /// are joined in one go: their searches first, each with the options and lists of its own
-    /// pattern, then all their other triples ([`Self::searched`]). `filters` loses what is applied.
+    /// pattern, then all their other triples ([`Self::searched`]). Where the request asks for it, the first
+    /// alone, for the names held together in it. `filters` loses what is applied.
     pub(super) fn join_inputs(
         &self,
         inputs: &[GraphPattern],
         filters: &mut Vec<(&Expression, Vec<Variable>)>,
     ) -> NativeResult<Solutions> {
-        let for_search = self.as_written && !self.asked_as_written;
-        let run: Vec<_> = (inputs.iter())
-            .map_while(|p| triples(p).filter(|_| for_search))
+        let most = [inputs.len(), 1][usize::from(self.asked_as_written)];
+        let run: Vec<_> = (inputs.iter().take(most))
+            .map_while(|p| triples(p).filter(|_| self.as_written))
             .take_while(|triples| !triples.iter().any(|t| self.is_spatial(t)))
             .collect();
         let one = run.len() == 1 && !filters.is_empty();

@@ -161,26 +161,23 @@ decides, as it does without the rewriting. What the branch makes one is held tog
 `sameTerm`, under a mark that no query can write (`search::hold`): a `sameTerm` of the query's own is asked as it
 stands. Once evaluation has read the searches, it writes one name for two that are held so, or the constant, in all
 they look up (`native/search.rs`), so nothing is compared pair by pair. All other triples get the branch's one name
-here. A list's node that a search reads isn't bound, so its comparison counts only where it is.
+here. A constant is asked for in the search's own rows before they are joined to others.
 
 Beside a search, alternatives of a branch that share no name with the rest of it are asked for one solution: a
 branch's answers are taken once each, and as written they would be joined to all that the search finds.
 
-Two names are the branch's in a search's triples too:
-- **One subject.** Where the searches of a pattern name one subject only, another name changes nothing, and a
-  constant there spares a look at every match. A blank node, which may be a list, and a literal that is found keep
-  their names even so.
-- **An output.** A search may leave it empty, and then it is bound by the rest of the pattern. So is what an option
-  names whose own name comes from outside, but not the first item of a list that a search begins with.
+**A name that a search leaves empty** gets the value of the one it is held to, and the other way round
+(`Context::filled`, `native/search/names.rs`): an output it has no value for, what an option names, a list's node. Which
+place that is, only the evaluated search shows, since the call, the option and the word may all come from outside.
 
 **A value from outside an `EXISTS`** makes two names one node as well: where a branch holds a variable from outside to a
 constant, or to another such variable, the text has one node there with the value in it. An `EXISTS` is evaluated once
 and joined, so that text is never seen, and the query's text doesn't always show which solutions have a value. The
 solutions do, so evaluation decides (`Context::by_names`, `native/exists.rs`): where all of them have one, it writes the
 one name into the pattern, in a further `EXISTS` too, and joins the value, under each name that `owl:sameAs` gives the
-node. Where only some have one, those are tested apart. Testing apart evaluates what is inside twice, so it is done for ten
-`EXISTS` in one another; further in a row may be missing, which the status says already (§7), since such a variable may
-be unbound.
+node. Where only some have one, those are tested apart. Testing apart evaluates what is inside twice, so it is done ten
+times in one another, for each such name of an `EXISTS` and in those inside it; further in a row may be missing, which
+the status says already (§7), since such a variable may be unbound.
 
 A score with a blank node is no search's anywhere, but a stored statement.
 

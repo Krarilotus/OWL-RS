@@ -627,6 +627,18 @@ impl Context<'_> {
             triples.extend(search.lookup.clone());
         }
         tables.extend(seed);
+        // A name held to an IRI is asked for in its own table, before that meets the others.
+        let mut at = 0;
+        while let Some((conjunct, _)) = filters.get(at) {
+            let holds = |t: &Solutions| names::held_to_iri(conjunct).and_then(|x| t.column(x));
+            let Some(own) = tables.iter().position(|t| holds(t).is_some()) else {
+                at += 1;
+                continue;
+            };
+            let conjunct = filters.remove(at);
+            let table = self.filled(tables.remove(own), std::slice::from_ref(&conjunct))?;
+            tables.insert(own, self.filter(table, conjunct.0)?);
+        }
         let full = |tables: &[Solutions]| tables.iter().all(|t| !t.table.is_empty());
         if !full(&tables) {
             // No row comes of it, whatever the triples hold: they aren't read, nor is a condition asked.

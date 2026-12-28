@@ -3035,6 +3035,7 @@ impl<'a> Context<'a> {
                     GraphPattern::Join { inputs } => self.join_inputs(inputs, &mut held)?,
                     other => self.eval(other)?,
                 };
+                solutions = self.filled(solutions, &held)?;
                 for conjunct in held.into_iter().map(|(c, _)| c).chain(rest) {
                     solutions = self.filter(solutions, conjunct)?;
                 }
@@ -3414,7 +3415,7 @@ impl<'a> Context<'a> {
             values.dedup();
             (values.last() != Some(&UNDEF)).then_some(values)
         };
-        if self.as_written {
+        if self.asked_as_written {
             return self.filtered_path(path, None, start);
         }
         let (Ok(s), Ok(o)) = (self.path_end(path.subject)?, self.path_end(path.object)?) else {
@@ -4604,7 +4605,9 @@ impl<'a> Context<'a> {
     ) -> NativeResult<Solutions> {
         let mut index = 0;
         while index < filters.len() {
-            if !filters[index].1.iter().all(|v| bound.contains(v)) {
+            // Names held together wait for their values ([`Self::filled`]).
+            let (conjunct, names) = &filters[index];
+            if !names.iter().all(|v| bound.contains(v)) || search::holds(conjunct) {
                 index += 1;
                 continue;
             }

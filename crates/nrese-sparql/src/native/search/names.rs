@@ -10,7 +10,9 @@ use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::{Node, NodeMut};
 
-use super::Solutions;
+use nrese_exec::{IdTable, UNDEF};
+
+use super::{Context, NativeResult, Solutions};
 use crate::native::equality::SAME_AS;
 use crate::native::expression_variables;
 
@@ -22,41 +24,85 @@ fn mark() -> Expression {
     Expression::Literal(Literal::new_typed_literal("", datatype))
 }
 
-/// The condition that `x` is `term`; if `unbound`, only where `x` is bound. Evaluation knows it by its mark, never
-/// by its form.
-pub(in crate::native) fn hold(x: &Variable, term: Expression, unbound: bool) -> Expression {
-    let or = |a, b| Expression::Or(Box::new(a), Box::new(b));
+/// The condition that `x` is `term`. Where a search leaves one of them empty, it gets the other's value
+/// ([`Context::filled`]): which place that is, the query's text doesn't always show. Evaluation knows it by its mark,
+/// never by its form.
+pub(in crate::native) fn hold(x: &Variable, term: Expression) -> Expression {
     let named = Box::new(Expression::Variable(x.clone()));
-    let mut same = Expression::SameTerm(named, Box::new(term));
-    if unbound {
-        let bound = Box::new(Expression::Bound(x.clone()));
-        same = or(Expression::Not(bound), same);
+    let same = Expression::SameTerm(named, Box::new(term));
+    Expression::Or(Box::new(mark()), Box::new(same))
+}
+
+/// What `conjunct` holds together, if it is one of [`hold`]'s.
+fn both(conjunct: &Expression) -> Option<(&Expression, &Expression)> {
+    match conjunct {
+        Expression::Or(marked, same) => match (&**marked, &**same) {
+            (Expression::Literal(l), Expression::SameTerm(x, term)) => {
+                (l.datatype().as_str() == MARK).then_some((&**x, &**term))
+            }
+            _ => None,
+        },
+        _ => None,
     }
-    or(mark(), same)
 }
 
 /// The name and the term that `conjunct` holds together, if it is one of [`hold`]'s.
 fn held(conjunct: &Expression) -> Option<(&Variable, TermPattern)> {
-    let Expression::Or(marked, same) = conjunct else {
-        return None;
-    };
-    matches!(&**marked, Expression::Literal(l) if l.datatype().as_str() == MARK).then_some(())?;
-    let same = match &**same {
-        Expression::Or(_, same) => same,
-        _ => same,
-    };
     // A value put in for the name since is no name: the condition is asked as it stands.
-    let Expression::SameTerm(x, term) = &**same else {
-        return None;
-    };
-    let term = match &**term {
+    let (x, term) = both(conjunct)?;
+    let term = match term {
         Expression::Variable(v) => v.clone().into(),
         Expression::NamedNode(n) if !internal::is_constant(n.as_str()) => n.clone().into(),
         _ => return None,
     };
-    match &**x {
+    match x {
         Expression::Variable(x) => Some((x, term)),
         _ => None,
+    }
+}
+
+/// The name that `conjunct` holds to an IRI, if it is one of [`hold`]'s.
+pub(super) fn held_to_iri(conjunct: &Expression) -> Option<&Variable> {
+    held(conjunct).and_then(|(x, term)| matches!(term, TermPattern::NamedNode(_)).then_some(x))
+}
+
+impl Context<'_> {
+    /// `solutions` where of two names that `held` holds together ([`hold`]) one that the searches left empty has the
+    /// other's value: first those that others are held to.
+    pub(in crate::native) fn filled(
+        &self,
+        mut solutions: Solutions,
+        held: &[(&Expression, Vec<Variable>)],
+    ) -> NativeResult<Solutions> {
+        let sides = held.iter().filter_map(|(conjunct, _)| both(conjunct));
+        for (name, value) in (sides.clone().map(|(x, term)| (term, x))).chain(sides) {
+            let Expression::Variable(name) = name else {
+                continue;
+            };
+            let at = solutions.column(name);
+            if at.is_some_and(|at| !solutions.table.column(at).contains(&UNDEF)) {
+                continue;
+            }
+            solutions = self.extend(solutions, name, value, 0)?;
+            let Some(at) = at else {
+                continue;
+            };
+            solutions = self.reshaped(solutions, 0, |solutions| {
+                let (mut vars, ordered) = (solutions.vars, solutions.ordered);
+                let mut columns = solutions.table.into_columns();
+                let (_, values) = (vars.pop(), columns.pop().expect("the values"));
+                for (id, value) in columns[at].iter_mut().zip(values) {
+                    *id = if *id == UNDEF { value } else { *id };
+                }
+                let table = IdTable::from_columns(columns);
+                Solutions {
+                    vars,
+                    table,
+                    ordered,
+                }
+            })?;
+        }
+        Ok(solutions)
     }
 }
 

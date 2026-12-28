@@ -67,7 +67,9 @@ pub(super) fn supported_expression(expression: &Expression, outer: &[Variable]) 
 fn top_filters(pattern: &GraphPattern) -> (Vec<&Expression>, &GraphPattern) {
     let mut conjuncts = Vec::new();
     let mut inner = pattern;
-    while let GraphPattern::Filter { expr, inner: next } = inner {
+    while let GraphPattern::Filter { expr, inner: next } = inner
+        && !super::search::holds(expr)
+    {
         pushdown::conjuncts_of(expr, &mut conjuncts);
         inner = next;
     }
@@ -443,8 +445,9 @@ fn keep_compatible(
     Ok(())
 }
 
-/// How deep in one another `EXISTS` test their rows in two parts ([`Context::by_names`]): what is inside is evaluated twice
-/// then, so each level doubles it. Further in the rows are tested together, and one may be missing.
+/// How deep in one another rows are tested in two parts ([`Context::by_names`]), for each name that only some of them have:
+/// what is inside is evaluated twice then, so each level doubles it. Further in the rows are tested together, and one may
+/// be missing.
 const PARTED: usize = 10;
 
 impl Context<'_> {

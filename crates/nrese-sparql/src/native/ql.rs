@@ -24,7 +24,7 @@ use nrese_owl::diagnostics::reserved_vocabulary;
 use nrese_owl::ql::{
     Atom, Basic, Branch, Budget, Cq, Limits, Outcome, Part, Probe, QTerm, Tbox, rewrite_with,
 };
-use nrese_rdf::{Literal, NamedNode, Term, Variable, vocab::rdf};
+use nrese_rdf::{Literal, NamedNode, Term, Variable};
 use nrese_sparql_syntax::algebra::{Expression, Function, GraphPattern};
 use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
@@ -1357,8 +1357,8 @@ impl Rewriter<'_> {
             }
         }
         triples.extend(beside);
-        // The variables this branch made one with another term: a search's own is held to it where it is
-        // bound, which a list's node that the search reads isn't, and one that the context reads gets it.
+        // The variables this branch made one with another term: a search's own is held to it, and one that the
+        // context reads gets it.
         let mut given = Vec::new();
         for &(v, to) in merged.iter() {
             let own = stays(v);
@@ -1379,8 +1379,7 @@ impl Rewriter<'_> {
                 given.push((variable.clone(), expression));
                 continue;
             }
-            let unbound = internal::is_variable(variable);
-            individuals.push(search::hold(variable, expression, unbound));
+            individuals.push(search::hold(variable, expression));
         }
         // Alternatives that share no name only ask whether there is one, where a branch's answers are taken once
         // each. As written, they would be joined to all that a search finds. In the pattern's place the stated
@@ -1451,58 +1450,9 @@ impl Rewriter<'_> {
     }
 }
 
-/// The variables of a pattern that stay as they are written in every branch, by their places in `terms`: evaluation
-/// says which triples are one search, by the names in them with the values put in. Where the searches name one
-/// subject only, any name will do, but for a blank node's, which may be a list, and a literal's that is found.
+/// The names in a pattern's searches, by their places in `terms`: they stay as they are written in every branch, since
+/// evaluation says which triples are one search, by the names in them with the values put in.
 fn own_names(patterns: &[TriplePattern], free: &[bool], terms: &[TermPattern]) -> HashSet<u32> {
-    let theirs = || (patterns.iter().zip(free)).filter_map(|(t, free)| (!free).then_some(t));
-    let named = |t: &TriplePattern, which: &dyn Fn(&str) -> bool| match &t.predicate {
-        NamedNodePattern::NamedNode(p) => which(p.as_str()),
-        NamedNodePattern::Variable(_) => false,
-    };
-    let item = |t: &TriplePattern| named(t, &|p| p == rdf::FIRST.as_str());
-    let rest = |t: &TriplePattern| named(t, &|p| p == rdf::REST.as_str());
-    let mut subjects = theirs()
-        .filter(|t| !item(t) && !rest(t))
-        .map(|t| &t.subject);
-    let first = subjects.next();
-    // Which one a predicate from outside is isn't known: it may find a literal, or be an option.
-    let any = |t: &TriplePattern| matches!(t.predicate, NamedNodePattern::Variable(_));
-    let one = subjects.all(|s| Some(s) == first)
-        && !theirs().any(|t| any(t) || named(t, &search::finds_literal));
-    // What a search gives beside its node, also in a list after the first item, unless a call begins its
-    // list there: a slot that it may leave empty, and then another name fills.
-    let blank = |term: &TermPattern| matches!(term, TermPattern::BlankNode(_));
-    // A list's first cell may have both its predicates from outside: a node with two such, if none of them leads to it,
-    // as to a later cell, or from it to a literal, as a call does, and no search finds it, which is a literal.
-    let mut outside: HashMap<&TermPattern, usize> = HashMap::new();
-    theirs()
-        .filter(|t| any(t))
-        .for_each(|t| *outside.entry(&t.subject).or_default() += 1);
-    for t in theirs().filter(|t| any(t) || named(t, &search::finds_literal)) {
-        let call = !any(t) || matches!(t.object, TermPattern::Literal(_));
-        outside.remove(if call { &t.subject } else { &t.object });
-    }
-    let first = |t: &TriplePattern| outside.get(&t.subject).is_some_and(|n| *n > 1);
-    let cells = theirs()
-        .filter(|t| item(t) || rest(t) || first(t))
-        .map(|t| &t.subject);
-    let cells: HashSet<&TermPattern> = cells.collect();
-    let later: HashSet<&TermPattern> = theirs().filter(|t| rest(t)).map(|t| &t.object).collect();
-    let calls = theirs().filter(|t| any(t) || named(t, &search::names_call));
-    let heads: HashSet<&TermPattern> = calls.flat_map(|t| [&t.subject, &t.object]).collect();
-    let slot = |t: &TriplePattern| {
-        named(t, &search::names_search)
-            || any(t) && !(blank(&t.subject) && cells.contains(&t.subject))
-            || item(t) && later.contains(&t.subject) && !heads.contains(&t.subject)
-    };
-    let ends = theirs().flat_map(|t| match one {
-        true => [Some(&t.subject).filter(|s| blank(s)), None],
-        false => [
-            Some(&t.subject),
-            Some(&t.object).filter(|o| blank(o) || !slot(t)),
-        ],
-    });
     let places: HashMap<&TermPattern, u32> = terms.iter().zip(0..).collect();
     // A blank node stands there as itself or, where a search joins on it, as its variable.
     let at = |term: &TermPattern| {
@@ -1514,7 +1464,11 @@ fn own_names(patterns: &[TriplePattern], free: &[bool], terms: &[TermPattern]) -
         };
         places.get(term).or_else(variable).copied()
     };
-    ends.flatten().filter_map(at).collect()
+    let theirs = (patterns.iter().zip(free)).filter_map(|(t, free)| (!free).then_some(t));
+    theirs
+        .flat_map(|t| [&t.subject, &t.object])
+        .filter_map(at)
+        .collect()
 }
 
 /// `triple` as a read of stored statements where the rewriting put a search vocabulary's

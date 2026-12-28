@@ -1778,6 +1778,9 @@ fn a_search_further_in_has_the_node_of_the_solution_further_out() {
     let inner = "?z :p _:m ; luc:idx \"alpha\" . :a :p _:m ; luc:score ?r";
     cases.push((format!("SELECT ?z {{ VALUES ?z {{ :b UNDEF }} FILTER EXISTS {{ BIND(1 AS ?k) FILTER EXISTS {{ {inner} }} }} }}"), 0));
     cases.push((format!("SELECT ?z {{ VALUES ?z {{ :a :b }} FILTER EXISTS {{ BIND(1 AS ?k) FILTER EXISTS {{ {inner} }} }} }}"), 1));
+    // The search names one subject only, and the pattern holds it to `:a`.
+    let one = "?z :p _:m ; luc:idx \"alpha\" ; luc:score ?r . :a :p _:m";
+    cases.push((format!("SELECT ?z {{ VALUES ?z {{ :a :b }} FILTER EXISTS {{ BIND(1 AS ?k) FILTER EXISTS {{ {one} }} }} }}"), 1));
     // Two names from outside that only a third, without a value, holds together; one level in it takes a fourth.
     let third =
         "?w :p _:m ; luc:idx \"alpha\" . ?z :p _:m ; luc:idx \"alpha\" . ?y :p _:m ; luc:score ?r";
@@ -1903,6 +1906,11 @@ fn a_searchs_list_may_have_its_predicates_from_outside() {
         (
             "VALUES (?call ?op) { (bds:search bds:maxRank) }",
             "_:l ?call \"alpha\" ; ?op ?y . ?y :p _:m . :a :p _:m".to_owned(),
+            1,
+        ),
+        (
+            "VALUES (?call ?op ?word) { (bds:search bds:maxRank \"alpha\") }",
+            "_:l ?call ?word ; ?op ?y . ?y :p _:m . :a :p _:m".to_owned(),
             1,
         ),
         (
@@ -2733,6 +2741,55 @@ fn a_node_made_one_with_a_constant_leaves_the_other_triples_with_the_search() {
         let answer = evaluate(&engine.snapshot(), &query, &options)
             .unwrap_or_else(|e| panic!("as_written={as_written}: {e}: {text}"));
         assert_eq!(answer.rows.len(), rows, "as_written={as_written}: {text}");
+    }
+}
+
+/// Spec: SPARQL 1.1 §18.6 (an `EXISTS` has the solution's values), within a query's memory: two names from outside for
+/// a search's node are compared from the nodes found, however many others the store holds; each of those paired with
+/// itself takes more than the query has. Also where the search finds nothing.
+#[test]
+fn two_names_from_outside_are_compared_from_the_nodes_found() {
+    let e = |name: &str| format!("<http://e/{name}>");
+    let owl = "http://www.w3.org/2002/07/owl#";
+    let mut nquads = format!(
+        "{c} <http://www.w3.org/2000/01/rdf-schema#subClassOf> _:r .\n\
+         _:r {TYPE} <{owl}Restriction> .\n_:r <{owl}onProperty> {p} .\n\
+         _:r <{owl}someValuesFrom> <{owl}Thing> .\n{a} {TYPE} {c} .\n{a} {label} \"alpha\" .\n\
+         {b} <{owl}sameAs> {d} .\n{d} {author} {a} .\n{d} {editor} {a} .\n",
+        c = e("C"),
+        p = e("p"),
+        a = e("a"),
+        b = e("b"),
+        d = e("d"),
+        label = e("label"),
+        author = e("author"),
+        editor = e("editor"),
+    );
+    for i in 0..60_000 {
+        nquads.push_str(&format!(
+            "{} {} {} .\n",
+            e(&format!("n{i}")),
+            e("next"),
+            e(&format!("n{}", i + 1))
+        ));
+    }
+    let engine = engine(&nquads);
+    for (word, rows) in [("alpha", 1), ("nowhere", 0)] {
+        let text = format!(
+            "SELECT ?d {{ ?d :author ?z ; :editor ?y
+            FILTER EXISTS {{ ?z :p _:m ; luc:idx \"{word}\" . ?y :p _:m ; luc:score ?r }} }}"
+        );
+        let options = QueryOptions {
+            ql: ql(true),
+            resources: nrese_sparql::Resources {
+                memory: nrese_exec::Envelope::new(Some(2 << 20), None),
+                ..Default::default()
+            },
+            ..QueryOptions::default()
+        };
+        let answer = evaluate(&engine.snapshot(), &parse(&text).unwrap(), &options)
+            .unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(answer.rows.len(), rows, "{text}");
     }
 }
 
