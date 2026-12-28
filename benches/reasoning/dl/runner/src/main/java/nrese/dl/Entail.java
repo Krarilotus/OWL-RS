@@ -51,7 +51,7 @@ public final class Entail {
         OWLOntology o = m.loadOntologyFromOntologyDocument(new StringDocumentSource(
             request[1], IRI.create("urn:nrese:outside-check"), new TurtleDocumentFormat(), null));
         OWLDataFactory df = m.getOWLDataFactory();
-        OWLReasoner r = Runner.factory(request[0]).createReasoner(o);
+        OWLReasoner r = Runner.reasoner(request[0], o);
         try {
             if (!r.isConsistent()) {
                 return "i";

@@ -316,6 +316,15 @@ public final class Runner {
         };
     }
 
+    /**
+     * A reasoner on the ontology, held to no limit by itself: Openllet would keep one by the wall clock,
+     * which a host may set, and give up early. It is told so, since without a configuration HermiT
+     * passes over the datatypes it doesn't support, and answers.
+     */
+    static OWLReasoner reasoner(String name, OWLOntology o) {
+        return factory(name).createReasoner(o, new SimpleConfiguration(0));
+    }
+
     private static OWLOntology load(String path) throws Exception {
         OWLOntologyManager m = OWLManager.createOWLOntologyManager();
         m.setOntologyLoaderConfiguration(new OWLOntologyLoaderConfiguration()
@@ -354,8 +363,7 @@ public final class Runner {
         if (process != null) {
             return process.run(id, task, o, dir, clock);
         }
-        // It isn't told the limit: Openllet would keep it by the wall clock, which a host may set, and give up early.
-        OWLReasoner r = factory(name).createReasoner(o, new SimpleConfiguration(0));  // without one HermiT ignores unsupported datatypes
+        OWLReasoner r = reasoner(name, o);
         running.set(r);
         try {
             switch (task) {
