@@ -8,7 +8,9 @@ One program that answers a file of questions, so that a new question needs no ne
 
 Over a head, build it in the head's own job:
 
-    cp -r benches/ask ask && cp Cargo.lock ask && echo '[workspace]' >> ask/Cargo.toml && (cd ask && cargo build --release)
+    cp -r benches/ask ask && cp Cargo.lock ask && echo '[workspace]' >> ask/Cargo.toml && (cd ask && cargo test --release)
+
+Its tests run first, as the keeper has them run, and the program is `ask/target/release/ask`.
 
 ## A question, one a line
 
@@ -18,10 +20,10 @@ Over a head, build it in the head's own job:
 |---|---|
 | `id`, `query` | its name and the SPARQL text |
 | `data` | a file beside the questions, in any RDF format, by its extension; loaded once for all questions that name it and `then` alike |
-| `then` | a list of updates after the data, each a commit of its own |
+| `then` | a list of updates after the data, each a commit of its own; `SERVICE` in one has no endpoint |
 | `mode` | `none` (the default), `owl2-ql`, `owl2-rl`, `owl2-dl`, and `owl2-ql+lists`: OWL 2 QL's rewriting over a closure under OWL 2 RL, with its list rules and equality |
 | `reader` | who asks, at the store's level: a role as an access policy has it, `{"read": ["urn:g:1", "urn:h:*"], "deny": [], "default_graph": "read", "inferred": "supported"}`. What it leaves out is the policy's default: no graph, not the default graph, `inferred` `hidden`. Without a reader everything is read |
-| `endpoints` | who answers `SERVICE`, at the store's level: `{"http://a/sparql": "other.ttl", "http://b/sparql": "down"}`. Each answers the request it gets from its file, which it reads each time; the requests come back as `requests`. A reader calls them only with `"service": true` in its role |
+| `endpoints` | who answers `SERVICE`, at the store's level: `{"http://a/sparql": "other.ttl", "http://b/sparql": "down"}`. Each answers the request it gets from its file, which it reads each time; the requests come back as `requests`. An IRI that isn't named here and a file that doesn't answer are the question's error, under `SERVICE SILENT` too. A reader calls them only with `"service": true` in its role |
 | `settings` | `{"memory": BYTES}`: the query's memory limit |
 | `want` | `rows`: the answer itself; `count`: instructions, through `count.sh` |
 | `rounds` | how often a count runs the query (5) |
@@ -38,13 +40,15 @@ Over a head, build it in the head's own job:
   rewriting's. `null` where nobody vouches for it. A store here doesn't assess its data's consistency, the server's default too:
   from v1.5.1 on it therefore says `sound-only` with `consistency: consistency-not-assessed` where v1.5.0 said `complete`.
 - A question that can't be answered has an `error` instead, and the others go on: `question:` (a field or value this program
-  doesn't have), `data:`, `refused:` (the query's text), `memory:`, `failed:`, `panicked:`, `count:`.
-- Each question runs on one thread, so an answer doesn't depend on `--threads`.
+  doesn't have), `data:`, `refused:` (the query's text), `memory:`, `endpoint:`, `failed:`, `panicked:`, `count:`.
+- Each question runs on one thread, so an answer doesn't depend on `--threads`. But with more than one, two questions over one
+  store can run at once, and one may be served what the other just cached: ask with `--threads 1` where the cache is in question.
 
 ## Counts
 
 `bash benches/ask/count.sh "$ask" questions.jsonl` runs the file under callgrind. `count` is the instructions of one round, from the
 query's text to its last row (at the store's level, to its last byte as TSV), after as many rounds that aren't counted. One thread; split a long file.
+Of `ask` itself it holds a call for each row and, at the store's level, emptying the result cache and a scan of the TSV for its line ends.
 It takes one exact valgrind, as `benches/count` does, and refuses on a host whose Ubuntu doesn't offer it (24.04 does).
 
 **Compare counts of `ask` with counts of `ask` only.** They lie a little off those of a program with one query in it, over v1.5.1 up

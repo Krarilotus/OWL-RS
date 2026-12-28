@@ -327,7 +327,8 @@ fn a_reader_sees_the_graphs_of_its_role_and_the_inferences_the_policy_lets_it_se
 #[test]
 fn an_endpoint_answers_the_request_it_gets_from_its_own_file_or_is_down() {
     let line = |query: &str, more: &str| {
-        let endpoints = r#"{"http://a/": "names.ttl", "http://b/": "down"}"#;
+        let endpoints =
+            r#"{"http://a/": "names.ttl", "http://b/": "down", "http://d/": "nmes.ttl"}"#;
         format!(
             r#"{{"data": "data.ttl", "level": "store", "endpoints": {endpoints}, "query": "PREFIX : <urn:e:> {query}"{more}}}"#
         )
@@ -404,4 +405,29 @@ fn an_endpoint_answers_the_request_it_gets_from_its_own_file_or_is_down() {
     );
     assert!(error(5).contains("may not call"), "{}", error(5));
     assert_eq!(got[6]["rows"], 1, "a role with the right to call");
+    // A slip of the asker's is no endpoint that is down: SILENT doesn't hide it, nor does an update.
+    let slips = [
+        line(&served("SERVICE SILENT <http://d/>"), ""),
+        line(&served("SERVICE SILENT <http://c/>"), ""),
+        line(&served("SERVICE <http://d/>"), ""),
+        line(
+            "SELECT * { ?x :n ?n }",
+            r#", "then": ["INSERT { ?x a ?name } WHERE { SERVICE SILENT <http://a/> { ?x ?p ?name } }"]"#,
+        ),
+    ];
+    let got = ask("slips", &slips.join("\n"), &[]);
+    let wanted = [
+        "endpoint: <http://d/>: ",
+        "endpoint: <http://c/>: not an endpoint",
+        "endpoint: <http://d/>: ",
+        "data: endpoint: <http://a/>: not an endpoint",
+    ];
+    for (answer, wanted) in got.iter().zip(wanted) {
+        assert!(
+            answer["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with(wanted)),
+            "{wanted}: {answer}"
+        );
+    }
 }

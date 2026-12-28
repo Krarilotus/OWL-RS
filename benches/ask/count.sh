@@ -16,4 +16,4 @@ valgrind_at "$work/valgrind" > "$work/log" 2>&1 || { cat "$work/log" >&2; exit 1
 copies=$(cd "$root/benches/count" && python3 -B -c 'import report; print(report.COPIES)')
 GLIBC_TUNABLES=$copies VALGRIND_LIB=$work/valgrind/usr/libexec/valgrind \
   "$work/valgrind/usr/bin/valgrind" --tool=callgrind --instr-atstart=no --compress-strings=no --compress-pos=no \
-  --toggle-collect='*measured*' --callgrind-out-file="$work/counted" "$1" "$2" --counts "$work/counted"
+  --toggle-collect='*callgrind*measured*' --callgrind-out-file="$work/counted" "$1" "$2" --counts "$work/counted"

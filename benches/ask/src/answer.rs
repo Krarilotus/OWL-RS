@@ -1,5 +1,7 @@
 //! A question's line, whatever level it is asked at.
 
+use std::sync::OnceLock;
+
 use nrese_rdf::{Term, Variable};
 use nrese_sparql::Completeness;
 use nrese_sparql::completeness::Regime;
@@ -55,7 +57,7 @@ pub fn answer(
 ) -> Result<Value, String> {
     let wanted = question.want.contains(&Want::Rows);
     let (mut rows, mut hashed) = (Vec::new(), Vec::new());
-    let (variables, mut line) = level.ask(question, &mut |row| {
+    let asked = level.ask(question, &mut |row| {
         let written = row
             .iter()
             .map(|term| term.as_ref().map(ToString::to_string));
@@ -68,7 +70,9 @@ pub fn answer(
         if wanted {
             rows.push(written.collect::<Vec<_>>());
         }
-    })?;
+    });
+    service::mistake()?;
+    let (variables, mut line) = asked?;
     let variables: Vec<&str> = variables.iter().map(Variable::as_str).collect();
     line["rows"] = hashed.len().into();
     hashed.sort_unstable();
@@ -90,9 +94,16 @@ pub fn answer(
     if question.want.contains(&Want::Count) {
         let counter = counter.ok_or("count: only through benches/ask/count.sh")?;
         level.round(question)?;
-        line["count"] = json!(counter.count(question.rounds.map_or(5, u64::from), &|| {
-            let _ = std::hint::black_box(level.round(question));
-        })?);
+        let failed = OnceLock::new();
+        let count = counter.count(question.rounds.map_or(5, u64::from), &|| {
+            if let Err(e) = level.round(question) {
+                let _ = failed.set(e);
+            }
+        })?;
+        failed
+            .into_inner()
+            .map_or(Ok(()), |e| Err(format!("count: {e}")))?;
+        line["count"] = count.into();
     }
     Ok(line)
 }

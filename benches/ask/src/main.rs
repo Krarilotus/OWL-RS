@@ -105,13 +105,17 @@ fn answer(
 ) -> Result<Value, String> {
     let file = q.data.as_ref().map(|file| beside.join(file));
     let load = || -> Result<Box<dyn Level>, engine::Failed> {
-        Ok(match q.level {
+        // Updates have no endpoints: every question that names the data alike gets it, whatever its own.
+        service::expect(beside, &question::Endpoints::new());
+        let data: Box<dyn Level> = match q.level {
             question::Level::Engine => Box::new(engine::Data::load(file.as_deref(), &q.then)?),
             question::Level::Store => Box::new(store::Store::load(file.as_deref(), q)?),
-        })
+        };
+        service::mistake()?;
+        Ok(data)
     };
-    service::expect(beside, &q.endpoints);
     let data = data.get_or_init(|| load().map_err(|e| format!("data: {e}")));
+    service::expect(beside, &q.endpoints);
     answer::answer(&**data.as_ref().map_err(String::clone)?, q, counter)
 }
 
