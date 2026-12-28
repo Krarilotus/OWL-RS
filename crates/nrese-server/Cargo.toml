@@ -67,6 +67,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 
 [dev-dependencies]
+nrese-seed = { path = "../nrese-seed" }
 # Enable the server's own hooks in test builds via the dev-dependency resolver.
 nrese-server = { path = ".", features = ["fault-points"] }
 # The maintenance integration tests panic at a named step of one on-disk engine.

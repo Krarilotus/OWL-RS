@@ -1000,7 +1000,7 @@ const DEFAULT_SEEDS: [u64; 8] = [0, 1, 26, 51, 44, 141, 414, 7];
 /// ([`Settled::Unresolved`], [`Settled::PairNotNamed`]); the rest of the step is, and the line
 /// counts these steps.
 #[test]
-fn maintained_histories_equal_a_rebuild() {
+fn pinned_maintained_histories_equal_a_rebuild() {
     let range = std::env::var("NRESE_HISTORY_SEEDS").ok().map(|range| {
         let (first, end) = range.split_once("..").expect("seed range first..end");
         first.parse::<u64>().unwrap()..end.parse::<u64>().unwrap()
@@ -1058,10 +1058,10 @@ fn maintained_histories_equal_a_rebuild() {
 }
 
 /// Spec: as above, for the histories of
-/// [`prepared_writes_replay_seeded_histories_against_rematerialisation`] in a drawn order of names,
+/// [`seeded_prepared_writes_replay_seeded_histories_against_rematerialisation`] in a drawn order of names,
 /// and against their own order: by default one of them, with `NRESE_CHECK_TIER=nightly` all three.
 #[test]
-fn the_seeded_replay_agrees_in_a_drawn_order_of_names() {
+fn pinned_the_replay_agrees_in_a_drawn_order_of_names() {
     let case = Case {
         mode: ReasoningMode::Owl2Rl,
         equality: Equality::Representatives,

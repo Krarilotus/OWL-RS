@@ -15,3 +15,6 @@ nrese-sparql-syntax = { path = "../rdf/nrese-sparql-syntax" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+nrese-seed = { path = "../nrese-seed" }
