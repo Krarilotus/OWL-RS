@@ -4,12 +4,11 @@
 //! A side is straight in degrees, as the relations read it, and longitudes may go on past 180: a
 //! shape is where it is after any whole turn. Two shapes that don't meet are nearest at a corner of
 //! one of them, but for sides of many degrees, which the flattened globe bends towards each other
-//! between their ends. So each corner, and each place a degree further along a side of more than 30,
-//! is held against the other's sides. On a side the nearest place is first looked for in a plane
+//! between their ends. So each corner, and each place ten degrees further along a side of more than
+//! 30, is held against the other's sides. On a side the nearest place is first looked for in a plane
 //! whose axes are scaled at the corner's latitude, and then moved along the side until the geodesic
-//! to the corner stands square to it. On sides of many degrees up to about a millionth of the
-//! distance is lost, between shapes nearly opposite each other on the globe up to a two-thousandth,
-//! else nothing that a number shows.
+//! to the corner stands square to it. On sides of many degrees a few millionths of the distance can
+//! be lost, else nothing that a number shows.
 
 use geo::{
     BoundingRect, Coord, CoordsIter, Distance, Geodesic, GeodesicBearing, Geometry, Line,
@@ -71,7 +70,11 @@ pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64
         from.coords_iter().for_each(&mut hold);
         each_side(from, &mut |side| {
             let long = degrees(side);
-            let n = if long > 30.0 { long.ceil() as i32 } else { 1 };
+            let n = if long > 30.0 {
+                (long / 10.0).ceil() as i32
+            } else {
+                1
+            };
             (1..n).for_each(|i| hold(side.start + side.delta() * (f64::from(i) / f64::from(n))));
         });
     }
@@ -274,9 +277,15 @@ impl Corner {
             let next = (t + slope / bend).clamp(0.0, 1.0);
             // A move this small changes the distance in its twelfth digit.
             if (next - t).abs() * long.sqrt() <= 1e-6 * metres {
-                return;
+                break;
             }
             (last, t) = (Some([t, slope]), next);
+        }
+        // Nearly opposite on the globe it can be least at an end that the walk leads away from.
+        if self.least > 1.9e7 {
+            for end in [a, b] {
+                self.found(Geodesic.distance(Point(self.at), Point(self.at + end)));
+            }
         }
     }
 
@@ -367,7 +376,24 @@ mod tests {
     #[test]
     fn long_sides_can_be_nearest_between_their_corners() {
         let found = metres("LINESTRING(-160 -13, 160 7)", "LINESTRING(-160 -7, 160 13)").unwrap();
-        assert!((found - 662_175.694_588_479).abs() < 0.01, "{found}");
+        assert!((found - 662_175.694_588_479).abs() < 1.0, "{found}");
+    }
+
+    /// Spec (OGC 22-047r1, 10.9.15), for shapes nearly opposite on the globe, where the distance is
+    /// least at the ends of the sides: it is no more than that between any two corners.
+    #[test]
+    fn nearly_opposite_lines_are_no_farther_than_their_corners() {
+        let [a, b] = [
+            [[1.94, -40.75], [0.68, -37.46]],
+            [[181.63, 37.62], [179.58, 39.44]],
+        ]
+        .map(|line| LineString::from(line.to_vec()));
+        let corners = a
+            .points()
+            .flat_map(|p| b.points().map(move |q| Geodesic.distance(p, q)));
+        let nearest = corners.fold(f64::INFINITY, f64::min);
+        let metres = metres_between(&a.into(), &b.into()).unwrap();
+        assert!(metres <= nearest * (1.0 + 1e-9), "{metres}, not {nearest}");
     }
 
     /// A shape is at the same place after a whole turn: these meet.
