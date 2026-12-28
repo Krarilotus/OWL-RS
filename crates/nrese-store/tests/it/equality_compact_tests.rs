@@ -218,15 +218,6 @@ fn compact_equality_survives_a_restart() {
     );
 }
 
-/// `seed` varied by `NRESE_FUZZ_SEED` (a number) for bug hunts over many seeds; without
-/// it, the same cases on every run.
-fn fuzz(seed: u64) -> u64 {
-    let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-}
 /// A small deterministic generator (the tests need no randomness crate).
 struct Lcg(u64);
 
@@ -244,9 +235,9 @@ impl Lcg {
 /// property, a `sameAs` between properties, named graphs), random commits, and queries of
 /// every shape over random constants: the compact store answers as the replicated one.
 #[test]
-fn compact_equality_answers_as_replication_on_random_data() {
+fn seeded_compact_equality_answers_as_replication_on_random_data() {
     for seed in 1..=12u64 {
-        let mut random = Lcg(fuzz(seed));
+        let mut random = Lcg(nrese_seed::varied(seed));
         let entity = |i: usize| format!("ex:e{i}");
         let predicates = ["ex:p", "ex:q", "ex:r", "ex:f", "ex:i"];
         let fact = |random: &mut Lcg| {
@@ -369,7 +360,7 @@ fn pipeline_with(config: StoreConfig) -> MutationPipeline {
 /// operators that stay expanded early (FILTER, MINUS, paths, DISTINCT, groups, LIMIT).
 /// Canonical answers (`equality.answers = "canonical"`) name one identity per class.
 #[test]
-fn late_expansion_answers_as_early_expansion_and_replication() {
+fn seeded_late_expansion_answers_as_early_expansion_and_replication() {
     let compact = |early: bool, canonical: bool| StoreConfig {
         equality_by_representatives: true,
         equality_compact: true,
@@ -378,7 +369,7 @@ fn late_expansion_answers_as_early_expansion_and_replication() {
         ..in_memory_store_config()
     };
     for seed in 1..=16u64 {
-        let mut random = Lcg(fuzz(seed ^ 0x5eed));
+        let mut random = Lcg(nrese_seed::varied(seed ^ 0x5eed));
         let entity = |i: usize| format!("ex:e{i}");
         let predicates = ["ex:p", "ex:q", "ex:r", "ex:f"];
         let fact = |random: &mut Lcg| {
