@@ -929,3 +929,73 @@ fn a_start_whose_listing_cant_read_an_entry_stops_and_says_so() {
         "{error}"
     );
 }
+
+/// Spec (`Catalog::open`): a folder of repositories that is a link whose target is missing (a
+/// share not mounted) is not "no repositories": the start ends, its error naming the folder and
+/// why (on Unix).
+#[cfg(unix)]
+#[test]
+fn a_start_whose_folder_of_repositories_is_a_link_without_its_target_stops_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repositories");
+    std::os::unix::fs::symlink(dir.path().join("not-mounted"), &root).unwrap();
+    let reason = std::fs::read_dir(&root).unwrap_err().to_string();
+    let Err(error) = started(dir.path()) else {
+        panic!("a start whose {} leads nowhere opened", root.display());
+    };
+    let told = error.to_string();
+    assert!(
+        told.contains(&root.display().to_string()) && told.contains(&reason),
+        "{told}"
+    );
+}
+
+/// Spec (`Catalog::open`): a repository that is a link whose target is missing is listed
+/// unavailable, with its path and why, and the repository beside it is served (on Unix).
+#[cfg(unix)]
+#[test]
+fn a_repository_that_is_a_link_without_its_target_is_listed_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repositories");
+    with_statement(&on_disk(dir.path()), "live");
+    let link = root.join("gone");
+    std::os::unix::fs::symlink(dir.path().join("not-mounted"), &link).unwrap();
+    let reason = std::fs::metadata(&link).unwrap_err().to_string();
+    let catalog = on_disk(dir.path());
+    assert!(has_statement(&catalog, "live"), "the repository beside it");
+    let Some(why) = catalog.unavailable("gone") else {
+        panic!("a repository at a link without its target isn't listed unavailable");
+    };
+    assert!(
+        why.contains(&link.display().to_string()) && why.contains(&reason),
+        "{why}"
+    );
+}
+
+/// Spec (`Catalog::open`): in a folder of repositories that can be listed but not searched,
+/// every repository is listed unavailable, with its path and why, none skipped without a word
+/// (on Unix, by a user other than root, whom no mode stops).
+#[cfg(unix)]
+#[test]
+fn a_repository_in_a_folder_that_cant_be_searched_is_listed_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repositories");
+    with_statement(&on_disk(dir.path()), "live");
+    let mode = |bits| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(bits));
+    mode(0o644).unwrap();
+    let reason = std::fs::metadata(root.join("live")).map_err(|e| e.to_string());
+    let opened = started(dir.path());
+    mode(0o755).unwrap();
+    let Err(reason) = reason else {
+        panic!("the set-up: the folder could be searched (run as root?)");
+    };
+    let catalog = opened.unwrap();
+    let Some(why) = catalog.unavailable("live") else {
+        panic!("a repository in a folder that can't be searched isn't listed unavailable");
+    };
+    assert!(
+        why.contains(&root.join("live").display().to_string()) && why.contains(&reason),
+        "{why}"
+    );
+}
