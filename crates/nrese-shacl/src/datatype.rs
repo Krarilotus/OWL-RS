@@ -4,7 +4,7 @@
 use std::str::FromStr;
 
 use nrese_xsd::owl::{Datatype as OwlDatatype, LiteralError, Value, is_ill_typed_outside_map};
-use nrese_xsd::{Boolean, Double, Float};
+use nrese_xsd::{Boolean, DateTime, Double, Float};
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
@@ -71,8 +71,9 @@ pub(crate) fn well_formed(datatype: &str, lexical: &str, language: Option<&str>)
     }
 }
 
-/// Whether `lexical` is a lexical form of the XSD type `datatype`, for the types SPARQL compares
-/// but `dateTime`; `None` for the others.
+/// Whether `lexical` is a lexical form of the XSD type `datatype`, for the types SPARQL compares;
+/// `None` for the others, and for a `dateTime` its parser refuses: the map tells whether that is
+/// ill-typed or only past what is represented.
 fn xsd_lexical(datatype: &str, lexical: &str) -> Option<bool> {
     Some(match datatype.strip_prefix(XSD)? {
         "boolean" => Boolean::from_str(lexical).is_ok(),
@@ -92,6 +93,7 @@ fn xsd_lexical(datatype: &str, lexical: &str) -> Option<bool> {
         "positiveInteger" => integer_within(lexical, Some(1), None),
         "nonPositiveInteger" => integer_within(lexical, None, Some(0)),
         "negativeInteger" => integer_within(lexical, None, Some(-1)),
+        "dateTime" if DateTime::from_str(lexical).is_ok() => true,
         "date" | "time" | "gYear" | "gYearMonth" | "gMonth" | "gMonthDay" | "gDay" | "duration"
         | "dayTimeDuration" | "yearMonthDuration" => !is_ill_typed_outside_map(datatype, lexical),
         _ => return None,
