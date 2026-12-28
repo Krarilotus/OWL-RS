@@ -8,7 +8,7 @@
 #   load      a bulk load of `data`, against one of `twice`, twice its size
 #   read      the perf lab's option that reads `data` and stores nothing, `calls` times
 #   fits      a memory limit in bytes under which the `query` has to be answered, once: not counted
-#   landing   a case of the landing plan, by its own calls
+#   landing   a case of the runner (src/), by its own calls
 #   planted   the row whose query this one runs too, 2 % more often on the head than it says
 # and `data` (a perf_lab generator; below, people=5000), `rows` of the answer and `value` of a one-row answer,
 # `route` (the operators the plan must have), `args` for the perf lab, `beside` (the ending of the file to
