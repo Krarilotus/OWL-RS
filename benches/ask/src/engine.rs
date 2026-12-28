@@ -13,11 +13,10 @@ use nrese_sparql::ql::{Closure, QlRewriting};
 use nrese_sparql::{QueryEvaluationError, QueryOptions, QueryResults, UpdateOptions};
 use nrese_sparql::{apply_update, evaluate_query, ql_report};
 use nrese_sparql_syntax::{Query, SparqlParser};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use serde_json::Value;
 
-use crate::callgrind::Counter;
-use crate::question::{Mode, Question, Want};
+use crate::answer::{Level, status};
+use crate::question::{Mode, Question};
 
 pub struct Data {
     snapshot: Snapshot,
@@ -26,7 +25,7 @@ pub struct Data {
     _engine: Engine,
 }
 
-type Failed = Box<dyn std::error::Error + Send + Sync>;
+pub type Failed = Box<dyn std::error::Error + Send + Sync>;
 
 impl Data {
     /// The file's statements in one commit, compacted; then each update in a commit of its own.
@@ -77,6 +76,8 @@ impl Data {
             Mode::None => None,
             Mode::Ql => Some(Arc::clone(&self.ql[0])),
             Mode::QlLists => Some(Arc::clone(&self.ql[1])),
+            // The store's (`question::read`).
+            Mode::Rl | Mode::Dl => None,
         };
         Ok((query, options))
     }
@@ -119,63 +120,35 @@ impl Data {
             }
         }
     }
+}
 
-    /// The question's answer, as the fields of its line.
-    pub fn answer(&self, question: &Question, counter: Option<&Counter>) -> Result<Value, String> {
-        let wanted = question.want.contains(&Want::Rows);
-        let (mut rows, mut hashed) = (Vec::new(), Vec::new());
-        let variables = self.run(question, |row| {
-            let written = row
-                .iter()
-                .map(|term| term.as_ref().map(ToString::to_string));
-            // A blank node has another label in each version.
-            let alike = written.clone().map(|term| match term {
-                Some(term) if term.starts_with("_:") => "_:".to_owned(),
-                term => term.unwrap_or_default(),
-            });
-            hashed.push(alike.collect::<Vec<_>>().join("\u{1f}"));
-            if wanted {
-                rows.push(written.collect::<Vec<_>>());
-            }
-        })?;
-        let number = hashed.len();
-        hashed.sort_unstable();
-        hashed.push(variables.join("\u{1f}"));
-        let hash: String = Sha256::digest(hashed.join("\n"))
-            .iter()
-            .take(8)
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let mut line = json!({"rows": number, "hash": hash, "status": null});
-        if question.mode != Mode::None {
-            let (query, options) = self.prepared(question)?;
-            if let Some(report) = ql_report(&self.snapshot, &query, &options).map_err(failure)? {
-                line["status"] = report.completeness.as_str().into();
-                line["reasons"] = report
-                    .completeness
-                    .reasons
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect();
-            }
+impl Level for Data {
+    fn ask(
+        &self,
+        question: &Question,
+        row: &mut dyn FnMut(&[Option<Term>]),
+    ) -> Result<(Vec<String>, Value), String> {
+        let variables = self.run(question, row)?;
+        if question.mode == Mode::None {
+            return Ok((variables, status(None)));
         }
-        if wanted {
-            line["variables"] = json!(variables);
-            line["answer"] = json!(rows);
-        }
-        if question.want.contains(&Want::Count) {
-            let counter = counter.ok_or("count: only through benches/ask/count.sh")?;
-            line["count"] = json!(counter.count(question.rounds.map_or(5, u64::from), &|| {
-                let mut rows = 0usize;
-                let done = self.run(question, |_| rows += 1);
-                std::hint::black_box((rows, done.is_ok()));
-            })?);
-        }
-        Ok(line)
+        let (query, options) = self.prepared(question)?;
+        let report = ql_report(&self.snapshot, &query, &options).map_err(failure)?;
+        Ok((
+            variables,
+            status(report.as_ref().map(|report| &report.completeness)),
+        ))
+    }
+
+    fn round(&self, question: &Question) -> Result<(), String> {
+        let mut rows = 0usize;
+        self.run(question, |_| rows += 1)?;
+        std::hint::black_box(rows);
+        Ok(())
     }
 }
 
-fn failure(error: QueryEvaluationError) -> String {
+pub fn failure(error: QueryEvaluationError) -> String {
     match error {
         QueryEvaluationError::MemoryLimit(e) => format!("memory: {e}"),
         e => format!("failed: {e}"),

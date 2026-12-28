@@ -15,7 +15,11 @@ nrese-exec = { path = "../crates/nrese-exec" }
 nrese-rdf = { path = "../crates/rdf/nrese-rdf" }
 nrese-rdf-io = { path = "../crates/rdf/nrese-rdf-io" }
 nrese-sparql = { path = "../crates/nrese-sparql" }
+nrese-reasoner = { path = "../crates/nrese-reasoner" }
+nrese-sparql-results = { path = "../crates/rdf/nrese-sparql-results" }
 nrese-sparql-syntax = { path = "../crates/rdf/nrese-sparql-syntax" }
+# With the features of the server's build.
+nrese-store = { path = "../crates/nrese-store", features = ["openapi"] }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

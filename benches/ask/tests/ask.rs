@@ -106,11 +106,11 @@ fn a_question_that_fails_says_why_and_the_others_are_answered() {
             r#"{NAMED", "reeder": 1}"#,
         ),
         (
-            "question: unknown variant `store`",
-            r#"{NAMED", "level": "store"}"#,
+            "question: unknown variant `shelf`",
+            r#"{NAMED", "level": "shelf"}"#,
         ),
         (
-            "question: unknown variant `owl2-rl`",
+            "question: this mode needs the level `store`",
             r#"{NAMED", "mode": "owl2-rl"}"#,
         ),
         (
@@ -181,5 +181,76 @@ fn under_owl2_ql_an_answer_comes_through_an_implied_individual_with_its_status()
             (1, Some("complete")),
             (0, Some("complete"))
         ]
+    );
+}
+
+#[test]
+fn the_store_closes_its_data_under_each_mode_and_answers_as_the_engine_does_where_there_is_none() {
+    let some_p = r#""data": "data.ttl", "query": "PREFIX : <urn:e:> SELECT ?x { ?x :p _:m }""#;
+    let some_a = r#""data": "data.ttl", "query": "PREFIX : <urn:e:> SELECT ?x { ?x a :A }""#;
+    let mut questions = String::new();
+    let mut wanted = Vec::new();
+    // A partner that only an axiom implies is OWL 2 QL's and DL's, a class by an intersection is RL's and DL's too.
+    for (mode, p, a, regime) in [
+        ("none", 1, 0, None),
+        ("owl2-ql", 2, 1, Some("owl2-ql")),
+        ("owl2-rl", 1, 1, Some("owl2-rl")),
+        ("owl2-ql+lists", 2, 1, Some("owl2-rl")),
+        ("owl2-dl", 2, 1, Some("owl2-dl")),
+    ] {
+        for (query, rows) in [(some_p, p), (some_a, a)] {
+            questions += &format!("{{{query}, \"level\": \"store\", \"mode\": \"{mode}\"}}\n");
+            wanted.push((mode, rows, regime));
+        }
+    }
+    let got = ask("modes", &questions, &[]);
+    for ((mode, rows, regime), answer) in wanted.iter().zip(&got) {
+        assert_eq!(answer["rows"], *rows, "{mode}: {answer}");
+        assert_eq!(answer["regime"].as_str(), *regime, "{mode}: {answer}");
+        // From v1.5.1 on a store that doesn't assess its consistency caps the status and says so (docs/design/ql-rewriting.md).
+        let capped = answer["reasons"] == json!(["consistency: consistency-not-assessed"]);
+        let said = answer["status"].as_str();
+        let right = said == Some("complete") || said == Some("sound-only") && capped;
+        assert!(
+            right || !["owl2-ql", "owl2-dl"].contains(mode),
+            "{mode}: {answer}"
+        );
+    }
+    let forms = [
+        r#"{NAMED", "want": ["rows"]LEVEL}"#,
+        r#"{"data": "data.ttl", "query": "PREFIX : <urn:e:> ASK { :y :p :z }"LEVEL}"#,
+        r#"{"data": "data.ttl", "query": "PREFIX : <urn:e:> CONSTRUCT { :a :b ?z } { :y :p ?z }"LEVEL}"#,
+        r#"{"data": "data.ttl", "query": "SELECT {"LEVEL}"#,
+        r#"{NAMED", "then": ["PREFIX : <urn:e:> DELETE WHERE { :x :n ?n }"]LEVEL}"#,
+    ];
+    let at = |level: &str| {
+        ask(
+            level,
+            &forms
+                .join("\n")
+                .replace("LEVEL", &format!(", \"level\": \"{level}\"")),
+            &[],
+        )
+    };
+    let (engine, store) = (at("engine"), at("store"));
+    for (engine, store) in engine.iter().zip(&store) {
+        for field in ["rows", "hash", "error"] {
+            assert_eq!(
+                engine.get(field),
+                store.get(field),
+                "{field}: {engine} {store}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_store_searches_its_text_and_keeps_its_closure_through_an_update() {
+    let questions = r#"{"data": "data.ttl", "level": "store", "query": "PREFIX : <urn:e:> PREFIX bds: <http://www.bigdata.com/rdf/search#> SELECT ?x { ?n bds:search '2' . ?x :n ?n }", "want": ["rows"]}
+        {"data": "data.ttl", "level": "store", "mode": "owl2-rl", "query": "PREFIX : <urn:e:> SELECT ?x { ?x a :A }", "want": ["rows"], "then": ["PREFIX : <urn:e:> INSERT DATA { :e a :D }", "PREFIX : <urn:e:> DELETE DATA { :d a :D }"]}"#;
+    let got = ask("search", questions, &[]);
+    assert_eq!(
+        (&got[0]["answer"], &got[1]["answer"]),
+        (&json!([["<urn:e:y>"]]), &json!([["<urn:e:e>"]]))
     );
 }

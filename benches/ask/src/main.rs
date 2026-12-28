@@ -4,9 +4,11 @@
 //!
 //! `--counts FILE` is count.sh's: callgrind's output file, on one thread.
 
+mod answer;
 mod callgrind;
 mod engine;
 mod question;
+mod store;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufWriter, Write};
@@ -14,8 +16,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
+use answer::Level;
 use callgrind::Counter;
-use engine::Data;
 use question::Question;
 use serde_json::{Value, json};
 
@@ -23,7 +25,7 @@ use serde_json::{Value, json};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Data that several questions name alike: loaded by the first that comes to it, freed with the last.
-type Shared = Arc<OnceLock<Result<Data, String>>>;
+type Shared = Arc<OnceLock<Result<Box<dyn Level>, String>>>;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut file, mut threads, mut counter) = (None, 4, None);
@@ -48,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             asked.map(|q| {
                 (
                     loaded
-                        .entry((q.data.clone(), q.then.clone()))
+                        .entry((q.data.clone(), q.then.clone(), q.level, q.mode))
                         .or_default()
                         .clone(),
                     q,
@@ -108,9 +110,14 @@ fn answer(
     counter: Option<&Counter>,
 ) -> Result<Value, String> {
     let file = q.data.as_ref().map(|file| beside.join(file));
-    let data =
-        data.get_or_init(|| Data::load(file.as_deref(), &q.then).map_err(|e| format!("data: {e}")));
-    data.as_ref().map_err(String::clone)?.answer(q, counter)
+    let load = || -> Result<Box<dyn Level>, engine::Failed> {
+        Ok(match q.level {
+            question::Level::Engine => Box::new(engine::Data::load(file.as_deref(), &q.then)?),
+            question::Level::Store => Box::new(store::Store::load(file.as_deref(), q)?),
+        })
+    };
+    let data = data.get_or_init(|| load().map_err(|e| format!("data: {e}")));
+    answer::answer(&**data.as_ref().map_err(String::clone)?, q, counter)
 }
 
 fn said(panic: &(dyn std::any::Any + Send)) -> &str {

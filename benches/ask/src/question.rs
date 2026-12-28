@@ -13,8 +13,8 @@ pub struct Question {
     /// Updates after the data, each a commit of its own.
     #[serde(default)]
     pub then: Vec<String>,
-    #[serde(default, rename = "level")]
-    _level: Level,
+    #[serde(default)]
+    pub level: Level,
     #[serde(default)]
     pub mode: Mode,
     #[serde(default)]
@@ -25,23 +25,29 @@ pub struct Question {
     pub rounds: Option<NonZeroU64>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
-enum Level {
+pub enum Level {
     #[default]
     Engine,
+    Store,
 }
 
-/// The rewriting's, over data that is closed as it is: `Lists`, under OWL 2 RL's list rules and equality too.
-#[derive(Deserialize, Default, Clone, Copy, PartialEq)]
+/// The store closes its data under the mode; at the engine's level the rewriting runs over data that is closed as it is.
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mode {
     #[default]
     #[serde(rename = "none")]
     None,
     #[serde(rename = "owl2-ql")]
     Ql,
+    /// The rewriting over a closure under OWL 2 RL, with its list rules and equality.
     #[serde(rename = "owl2-ql+lists")]
     QlLists,
+    #[serde(rename = "owl2-rl")]
+    Rl,
+    #[serde(rename = "owl2-dl")]
+    Dl,
 }
 
 #[derive(Deserialize, Default)]
@@ -58,13 +64,24 @@ pub enum Want {
     Count,
 }
 
+fn at_its_level(question: Question) -> Result<Question, String> {
+    match (question.level, question.mode) {
+        (Level::Engine, Mode::Rl | Mode::Dl) => {
+            Err("question: this mode needs the level `store`".to_owned())
+        }
+        _ => Ok(question),
+    }
+}
+
 /// The id of the line numbered `at`, and its question.
 pub fn read(at: usize, line: &str) -> (String, Result<Question, String>) {
     let mut line: Value = serde_json::from_str(line).unwrap_or_default();
     match line.as_object_mut().and_then(|fields| fields.remove("id")) {
         Some(Value::String(id)) => (
             id,
-            serde_json::from_value(line).map_err(|e| format!("question: {e}")),
+            serde_json::from_value(line)
+                .map_err(|e| format!("question: {e}"))
+                .and_then(at_its_level),
         ),
         _ => (
             format!("line {at}"),

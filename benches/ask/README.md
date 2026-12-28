@@ -19,11 +19,11 @@ Over a head, build it in the head's own job:
 | `id`, `query` | its name and the SPARQL text |
 | `data` | a file beside the questions, in any RDF format, by its extension; loaded once for all questions that name it and `then` alike |
 | `then` | a list of updates after the data, each a commit of its own |
-| `mode` | `none` (the default); `owl2-ql`: the rewriting, over data that is closed as it is; `owl2-ql+lists`: the same where the closure has OWL 2 RL's list rules and equality |
+| `mode` | `none` (the default), `owl2-ql`, `owl2-rl`, `owl2-dl`, and `owl2-ql+lists`: OWL 2 QL's rewriting over a closure under OWL 2 RL, with its list rules and equality |
 | `settings` | `{"memory": BYTES}`: the query's memory limit |
 | `want` | `rows`: the answer itself; `count`: instructions, through `count.sh` |
 | `rounds` | how often a count runs the query (5) |
-| `level` | `engine`, the only one yet: `evaluate_query` without a store, so without its text index and result cache |
+| `level` | `engine` (the default): `evaluate_query` without a store, so without a text index or a result cache. It closes nothing: its two modes, `owl2-ql` and `owl2-ql+lists`, are the rewriting over data that is closed as it is. `store`: a store in memory that closes its data under the mode, as the server does, with its text index; its result cache is emptied before each query |
 
 ## An answer, one a line, in the questions' order
 
@@ -32,7 +32,9 @@ Over a head, build it in the head's own job:
 - `hash` is of the rows in any order. **It can't see which blank node stands in a row:** one counts as any other, as its
   label isn't the same in two versions. So two answers that differ only in that hash alike; compare the `rows` where it
   matters. A blank node inside a triple term keeps its label, so there equal answers can hash apart.
-- `status` and `reasons` are the rewriting's; `null` where it has no part in the answer.
+- `status`, `regime` and `reasons` say whether the answer is complete, of what and why not; at the engine's level they are the
+  rewriting's. `null` where nobody vouches for it. A store here doesn't assess its data's consistency, the server's default too:
+  from v1.5.1 on it therefore says `sound-only` with `consistency: consistency-not-assessed` where v1.5.0 said `complete`.
 - A question that can't be answered has an `error` instead, and the others go on: `question:` (a field or value this program
   doesn't have), `data:`, `refused:` (the query's text), `memory:`, `failed:`, `panicked:`, `count:`.
 - Each question runs on one thread, so an answer doesn't depend on `--threads`.
@@ -40,7 +42,7 @@ Over a head, build it in the head's own job:
 ## Counts
 
 `bash benches/ask/count.sh "$ask" questions.jsonl` runs the file under callgrind. `count` is the instructions of one round, from the
-query's text to its last row, after as many rounds that aren't counted. One thread; split a long file.
+query's text to its last row (at the store's level, to its last byte as TSV), after as many rounds that aren't counted. One thread; split a long file.
 
 **Compare counts of `ask` with counts of `ask` only.** It holds more callers of the engine than a program with one query in it, so
 the compiler folds fewer functions into each other: over v1.5.1 small queries counted some 1,350 to 2,030 instructions more than in
