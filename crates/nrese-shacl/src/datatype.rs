@@ -3,7 +3,7 @@
 
 use std::str::FromStr;
 
-use nrese_xsd::owl::{Datatype as OwlDatatype, LiteralError, Value};
+use nrese_xsd::owl::{Datatype as OwlDatatype, Value};
 use nrese_xsd::{
     Date, DateTime, DayTimeDuration, Duration, GDay, GMonth, GMonthDay, GYear, GYearMonth, Time,
     YearMonthDuration,
@@ -33,10 +33,7 @@ pub(crate) fn well_formed(datatype: &str, lexical: &str, language: Option<&str>)
         return checked;
     }
     match OwlDatatype::from_iri(datatype) {
-        Some(datatype) => !matches!(
-            Value::parse(lexical, datatype, language),
-            Err(LiteralError::IllTyped(_))
-        ),
+        Some(datatype) => Value::is_form(lexical, datatype, language),
         None => true,
     }
 }
