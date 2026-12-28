@@ -501,23 +501,17 @@ class Repeats(unittest.TestCase):
             with self.subTest(tool), patch.object(fast, "run_case", return_value=record):
                 self.assertEqual(compete.nrese_reading({"name": "c", "tool": tool}, 1)["ms"], ms)
 
-    def test_the_limit_holds_until_nrese_s_answer_and_its_writing_has_room_after_it(self):
-        """As for a reference: an answer inside the limit counts with its time, however long our tool writes it afterwards; one after
-        the limit is a timeout, although the process was given longer."""
-        given = []
-        for tool in ("classify-el", "classify-horn"):
+    def test_the_limit_holds_until_nrese_s_answer_whatever_tool_gives_it(self):
+        """As for a reference: an answer inside the limit counts with its time, one after it is a timeout, though the process was given
+        longer. The classifiers write their result after the answer and have room for it; the tableau's own limit starts late."""
+        for tool, given in (("classify-el", 120 + compete.BESIDE_S), ("classify-horn", 120 + compete.BESIDE_S), ("tableau", 120), ("endpoint-consistency", 120)):
             for metric, ends in ((119_000.0, ("ok", 119_000.0)), (121_000.0, ("timeout", None))):
                 record = {"status": "ok", "metric": metric, "result": {"read": 0.0, "write": 0.0, "hash": "h"}}
-                with self.subTest(tool=tool, metric=metric), \
-                        patch.object(fast, "run_case", side_effect=lambda case, *_, r=record: given.append(case["timeout_s"]) or r):
+                with self.subTest(tool=tool, metric=metric), patch.object(fast, "run_case", return_value=record) as run:
                     found = compete.nrese_reading({"name": "c", "tool": tool, "timeout_s": 120}, 1)
                     self.assertEqual((found["status"], found["ms"]), ends)
                     self.assertEqual(found["answer"] is None, ends[1] is None)
-        self.assertEqual(set(given), {120 + compete.BESIDE_S})
-        # The others write nothing after their answer: their limit is the case's.
-        with patch.object(fast, "run_case", side_effect=lambda case, *_: given.append(case["timeout_s"]) or {"status": "timeout"}):
-            compete.nrese_reading({"name": "c", "tool": "tableau", "timeout_s": 120}, 1)
-        self.assertEqual(given[-1], 120)
+                    self.assertEqual(run.call_args.args[0]["timeout_s"], given)
 
     def test_an_answer_we_could_not_read_is_no_timeout_and_the_runner_has_room_to_say_so(self):
         """The runner's words stand in the record, without a time; it is waited for past the reasoner's limit and its own."""
