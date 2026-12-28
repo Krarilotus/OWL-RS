@@ -11,6 +11,7 @@ mod cli_output_tests;
 mod client_compat_tests;
 mod compact_start_tests;
 mod connection_tests;
+mod consistency_readiness_tests;
 mod console_ai_api_tests;
 mod cut_body_wire_tests;
 mod dl_api_tests;
