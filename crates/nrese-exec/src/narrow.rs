@@ -43,7 +43,7 @@ pub fn row_index(index: usize) -> Result<u32, RepresentationLimit> {
 
 /// A group id as it is issued: every value up to `u32::MAX`, no sentinel, so up to
 /// `u32::MAX + 1` groups fit.
-pub fn group_id(id: usize) -> Result<u32, RepresentationLimit> {
+pub(crate) fn group_id(id: usize) -> Result<u32, RepresentationLimit> {
     narrow(id, "a group id", u32::MAX)
 }
 

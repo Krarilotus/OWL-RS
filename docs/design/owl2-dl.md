@@ -132,7 +132,7 @@ Graphs*, §3), as a pass over the store's triples by predicate:
 **Diagnostics**, as typed values with the triples involved, never a silent drop:
 - ill-formed structures (missing `owl:onProperty`, broken lists, a blank node shared between expressions);
 - untyped entities;
-- violations of the global restrictions: non-simple roles in cardinalities, `Self`, `owl:disjointWith` of properties, irreflexive and asymmetric; and an RBox that isn't regular. `owl:topObjectProperty` is composite (*OWL 2 Structural Specification* §11.1), so a property above it is non-simple (12 October); `owl:bottomObjectProperty`, composite too, adds no pair to what is above it and isn't counted.
+- violations of the global restrictions: non-simple roles in cardinalities, `Self`, `owl:disjointWith` of properties, irreflexive and asymmetric; and an RBox that isn't regular. `owl:topObjectProperty` and `owl:bottomObjectProperty` are composite (*OWL 2 Structural Specification* §11.1), so a property above either is non-simple. The check of a stored ontology counts both, though the bottom property adds no pair to what is above it: a functional property above it is reported.
 
 An ontology with violations is still loaded for the parts that are well-formed, and its
 answers are `unsupported` for the tasks the violations touch (A: `unsupported` is a result

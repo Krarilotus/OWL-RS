@@ -88,6 +88,7 @@ fn holds(writer: &MutationPipeline, pattern: &str) -> bool {
 /// Spec: the same asserted statements give the same inferred statements after
 /// removing a union's last consumer, whether maintained or rematerialised.
 #[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn removing_the_last_consumer_keeps_the_rematerialised_closure() {
     with_store(History::Warm, &owl_rl(), UNION, |writer| {
         assert!(holds(writer, "ex:k ex:consumer ?u . ?u owl:unionOf ?l"));
@@ -120,6 +121,7 @@ fn removing_the_last_consumer_keeps_the_rematerialised_closure() {
 /// Spec: a union that loses its last consumer loses the inferred memberships
 /// it already held, for each history of opening the writer.
 #[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn removing_the_last_consumer_withdraws_existing_memberships() {
     let answers = HISTORIES.map(|history| {
         with_store(
@@ -140,6 +142,7 @@ fn removing_the_last_consumer_withdraws_existing_memberships() {
 /// Spec: declaring an already-used anonymous domain a hidden union withdraws
 /// its old memberships and keeps subsequent memberships hidden.
 #[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn naming_an_existing_domain_as_a_union_withdraws_memberships() {
     let answers = HISTORIES.map(|history| {
         with_store(
@@ -170,6 +173,7 @@ fn naming_an_existing_domain_as_a_union_withdraws_memberships() {
 /// Spec: declaring a used anonymous domain a hidden union through a fresh
 /// blank-node list withdraws its old memberships at publication.
 #[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn defining_a_union_with_a_fresh_list_withdraws_memberships() {
     let answers = HISTORIES.map(|history| {
         with_store(
@@ -229,6 +233,7 @@ fn repair_answers(reasoner: &ReasonerConfig, data: &str, repair: &str, effect: &
 /// Spec: a repair that hides a used union in quarantine is judged by the settled
 /// closure, where a custom consistency rule cannot see the withdrawn membership.
 #[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn repair_with_a_custom_consistency_rule_uses_the_settled_closure() {
     let rules = UserRules::pie(
         "repair.pie",
@@ -270,6 +275,7 @@ Consistency: transient
 /// Spec: a repair that hides a used union in quarantine is judged by the settled
 /// closure, where an OWL disjointness axiom inferred by a user rule holds.
 #[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn repair_with_an_inferred_disjointness_axiom_uses_the_settled_closure() {
     let rules = UserRules::n3(
         "repair.n3",
@@ -291,4 +297,32 @@ fn repair_with_an_inferred_disjointness_axiom_uses_the_settled_closure() {
          INSERT { ?u owl:unionOf ex:l } WHERE { ex:p rdfs:domain ?u }",
         "ex:p rdfs:domain ?u . ?u owl:disjointWith ex:C",
     );
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, consistency on commit: a write that brings a new
+/// violation is refused, in a store already inconsistent too): declaring a hidden union an
+/// `owl:Class` makes its members things (scm-cls, cax-sco). `ex:x` is one, and is in a class
+/// disjoint from `owl:Thing`, so the write brings a clash on it, beside an old one or not.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn declaring_a_hidden_union_a_class_is_refused_for_the_clash_of_its_members() {
+    let mut accepted = Vec::new();
+    for old in ["", "ex:old a owl:Nothing ."] {
+        for history in HISTORIES {
+            let data = format!(
+                "{old} _:u owl:unionOf (ex:A ex:B) . ex:x a ex:R ; ex:p ex:x .
+                 ex:R owl:onProperty ex:p ; owl:allValuesFrom _:u ; owl:disjointWith owl:Thing ."
+            );
+            with_store(history, &owl_rl(), &data, |writer| {
+                assert_eq!(writer.store().is_quarantined(), !old.is_empty(), "base");
+                let verdict = writer.execute_update_str(&format!(
+                    "{PREFIXES}INSERT {{ ?u a owl:Class }} WHERE {{ ex:R owl:allValuesFrom ?u }}"
+                ));
+                if verdict.is_ok() {
+                    accepted.push(format!("{old:?} {history:?}"));
+                }
+            });
+        }
+    }
+    assert!(accepted.is_empty(), "accepted: {accepted:?}");
 }

@@ -176,7 +176,7 @@ pub(crate) fn store_error(error: nrese_store::StoreError) -> ApiError {
         return ApiError::bad_request(error.to_string());
     }
     if error.is_unsettled() {
-        return crate::access::unsettled(&error.to_string());
+        return crate::access::unsettled(None, &error.to_string());
     }
     crate::http::sparql::memory_stopped(&error)
         .unwrap_or_else(|| ApiError::internal(error.to_string()))
@@ -345,7 +345,9 @@ pub async fn repository_delete(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
-    state.repositories().delete(&id)?;
+    tokio::task::spawn_blocking(move || state.repositories().delete(&id))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))??;
     Ok(StatusCode::NO_CONTENT)
 }
 

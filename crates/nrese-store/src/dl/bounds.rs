@@ -1087,6 +1087,8 @@ pub(crate) enum UpperError {
 struct LazyUpper {
     snapshot: Snapshot,
     upper: UpperVersion,
+    /// Whether U1's only gaps are data values ([`View::invents_only`]), read once.
+    invents_only: bool,
     /// L's taxonomy memberships beyond the RL closure, kept charged to `kept` until dropped.
     lower: ChargedVec<Triple>,
     kept: Arc<nrese_exec::Budget>,
@@ -1278,6 +1280,15 @@ impl View {
     /// materialised).
     pub(crate) fn has_upper(&self) -> bool {
         self.upper.is_some()
+    }
+
+    /// Whether U1's only gaps are data values, one it invents
+    /// ([`nrese_dl::bounds::INVENTED_VALUE`]) or one it can't read ([`UNREAD_VALUE`]): then it
+    /// bounds no answer, but a candidate of it the exact engines prove is one. Not where they
+    /// could prove one from a value outside the datatype map being impossible
+    /// ([`nrese_dl::bounds::Program::leaves_room`]).
+    pub(crate) fn invents_only(&self) -> bool {
+        self.upper.as_ref().is_some_and(|lazy| lazy.invents_only)
     }
 
     /// Whether a fact matching `(subject, predicate, object)` exists in L ∪ U1, answering
@@ -1534,7 +1545,7 @@ pub(crate) fn prepare_with_memory(
                         });
                 match change {
                     Ok(Some((version, change))) => {
-                        let proves_consistency = version.proves_consistency();
+                        let proves_consistency = version.proves_consistency(&pending);
                         let mut published = PublicationBasis::upper(before)
                             .expect("the delta advances the base publication's upper bound");
                         published.upper = Ok(version);
@@ -1634,7 +1645,7 @@ pub(crate) fn prepare_with_memory(
     Preparation {
         base,
         decided_by: "upper-bound",
-        proves_consistency: upper.as_ref().is_ok_and(|u| u.proves_consistency()),
+        proves_consistency: upper.as_ref().is_ok_and(|u| u.proves_consistency(&pending)),
         prepared: Prepared::Rebuilt(Box::new(upper)),
         anonymous,
         left_out: Some(left_out),
@@ -2447,15 +2458,17 @@ fn parts(
     for &t in lower.iter() {
         lower_triples.push(encode(t)).ok()?;
     }
+    let (incomplete, invented) = (&upper.program.incomplete, nrese_dl::bounds::INVENTED_VALUE);
+    let invents_only = (!incomplete.is_empty() || upper.values_unread())
+        && incomplete.iter().all(|&(_, w)| w == invented)
+        && upper.program.leaves_room;
     let mut view = View {
         revision,
         lower: snapshot.clone(),
         lower_facts: lower.len(),
         upper: None,
         unavailable: {
-            let incomplete = &upper.program.incomplete;
             let uncovered = (!incomplete.is_empty()).then(|| {
-                let invented = nrese_dl::bounds::INVENTED_VALUE;
                 // An invented data value is named beside whichever gap comes first.
                 let also = match incomplete.iter().any(|&(_, why)| why == invented) {
                     true if incomplete[0].1 != invented => format!("; {invented}"),
@@ -2477,7 +2490,7 @@ fn parts(
         named_gap_classes: HashSet::new(),
         named_gap_predicates: HashSet::new(),
         facts: upper.stack.len(),
-        proves_consistency: upper.proves_consistency(),
+        proves_consistency: upper.proves_consistency(snapshot),
         rules: false,
     };
     let classes = upper.classes();
@@ -2546,6 +2559,7 @@ fn parts(
     view.upper = Some(LazyUpper {
         snapshot: snapshot.clone(),
         upper: upper.clone(),
+        invents_only,
         lower,
         kept: Arc::clone(kept),
         builds: BuildCell::default(),

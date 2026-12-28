@@ -25,6 +25,7 @@
 #                                its holder dies (flock; else suitekit/lock.py)
 #   ns_serialize NAME "$0" "$@"  the calling script, run again under the host lock NAME unless it
 #                                holds it (shared dataset preparation: one at a time per host)
+#   ns_quiet_wait                waits while a timed measurement holds the host's quiet slot
 #   ns_clean ROOT [OWNER] [all]  removes this namespace's containers, volumes and networks: the
 #                                checkout's own (or `all`: the whole job's), of OWNER or of all
 #   ns_docker ARGS...            Docker (NRESE_DOCKER names another executable: the tests' stub)
@@ -130,6 +131,13 @@ $(printf '%q ' "$@")"
   code=$?
   rm -f "$tmp"
   return $code
+}
+
+ns_quiet_wait() {
+  local lock=${NRESE_QUIET_DIR:-$HOME/.nrese-quiet-slot}
+  while [ -d "$lock" ] && kill -0 "$(cat "$lock/pid" 2>/dev/null || echo 0)" 2>/dev/null; do
+    echo "quiet slot held by $(cat "$lock/who" 2>/dev/null): waiting"; sleep 60
+  done
 }
 
 ns_serialize() {

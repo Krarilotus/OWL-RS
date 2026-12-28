@@ -99,7 +99,7 @@ fn operations(doc: &mut utoipa::openapi::OpenApi) -> impl Iterator<Item = &mut O
 }
 
 /// The answers that don't depend on what an operation does, and [`gives`] which have them.
-const SHARED: [(&str, &str, &str); 8] = [
+const SHARED: [(&str, &str, &str); 10] = [
     ("401", "NotAuthenticated", "No valid credentials"),
     ("403", "NotAllowed", "The requester may not do this"),
     ("404", "NotFound", "No such repository or surface"),
@@ -107,7 +107,9 @@ const SHARED: [(&str, &str, &str); 8] = [
     ("413", "TooLarge", "Past a size or memory budget"),
     ("429", "TooManyRequests", "Rate limited"),
     ("500", "ServerFault", "The server's fault; see `detail`"),
+    ("502", "ServiceFailed", "A `SERVICE` endpoint failed"),
     ("503", "Unavailable", "Not ready, or full; try again"),
+    ("504", "ServiceLate", "A `SERVICE` endpoint was late"),
 ];
 
 /// Whether `operation` can answer `status`, one of [`SHARED`], whatever it does.
@@ -116,7 +118,8 @@ const SHARED: [(&str, &str, &str); 8] = [
 /// own answers besides. Any other passes the login (`super::authentication`), then the access
 /// check and the rate limit (`AppState::authorize`), and can meet a full server. The parameter
 /// `id` names a repository, which may not exist. A body may come too slowly
-/// (`super::authentication`), or be too large (`policy.limits`, `crate::app`).
+/// (`super::authentication`), or be too large (`policy.limits`, `crate::app`). What runs a
+/// query, which a format or an incomplete answer can refuse, or an update can call a `SERVICE`.
 fn gives(operation: &Operation, status: &str) -> bool {
     let login = operation.security.is_none();
     let body = operation.request_body.is_some();
@@ -126,6 +129,12 @@ fn gives(operation: &Operation, status: &str) -> bool {
         "408" => login && body,
         "413" => body,
         "500" => true,
+        "502" | "504" => {
+            let answers = &operation.responses.responses;
+            let query = answers.contains_key("406") && answers.contains_key("422");
+            let name = operation.operation_id.as_deref();
+            query || matches!(name, Some("update" | "session_commit"))
+        }
         _ => login,
     }
 }

@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf::{BlankNode, GraphName, Literal, NamedNode, Quad, Term, Triple, Variable};
 use nrese_sparql::{
-    QueryEvaluationError, QueryOptions, QueryResults, ServiceCall, ServiceClient, ServiceResults,
-    Services, evaluate_query, explain_query,
+    CancellationToken, QueryEvaluationError, QueryOptions, QueryResults, ServiceCall,
+    ServiceClient, ServiceResults, Services, evaluate_query, explain_query,
 };
 use nrese_sparql_syntax::SparqlParser;
 
@@ -200,6 +200,52 @@ fn service_answers_equal_the_same_data_read_locally() {
                 .executor,
             "native"
         );
+    }
+}
+
+/// Spec: SPARQL 1.1 Federated Query §2: the endpoint evaluates the block, so its rows are the
+/// ones the endpoint's data gives. Here the block's two triples share no variable, only a path
+/// links them (`a/:partOf*`, then a pattern on the path's end).
+#[test]
+fn a_service_block_with_a_pattern_after_a_path_gives_its_rows() {
+    let quad = |s: &str, p: NamedNode, o: Term| Quad::new(ex(s), p, o, GraphName::DefaultGraph);
+    let a = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let label = |l: &str| Term::from(Literal::new_simple_literal(l));
+    let options = QueryOptions {
+        services: Some(Services(Arc::new(Endpoint {
+            engine: engine(&[
+                quad("rex", a.clone(), ex("Dog").into()),
+                quad("tom", a, ex("Cat").into()),
+                quad("Dog", ex("partOf"), ex("Mammal").into()),
+                quad("Cat", ex("partOf"), ex("Mammal").into()),
+                quad("Dog", ex("label"), label("dog")),
+                quad("Cat", ex("label"), label("cat")),
+                quad("Mammal", ex("label"), label("mammal")),
+            ]),
+            queries: Mutex::default(),
+            fail: false,
+        }))),
+        ..QueryOptions::default()
+    };
+    let local = engine(&[
+        quad("rex", ex("owner"), ex("ann").into()),
+        quad("tom", ex("owner"), ex("bob").into()),
+    ]);
+    let expected = Ok(vec![
+        format!("<{EX}rex> \"dog\""),
+        format!("<{EX}rex> \"mammal\""),
+        format!("<{EX}tom> \"cat\""),
+        format!("<{EX}tom> \"mammal\""),
+    ]);
+    for beside in [String::new(), format!("?x <{EX}owner> ?o .")] {
+        let answers = ["", "SILENT"].map(|silent| {
+            let query = format!(
+                "SELECT ?x ?l WHERE {{ {beside} SERVICE {silent} <{REMOTE}> \
+                 {{ ?x a/<{EX}partOf>* ?c . ?c <{EX}label> ?l }} }}"
+            );
+            rows(&local, &query, &options)
+        });
+        assert_eq!(answers, [expected.clone(), expected.clone()], "{beside}");
     }
 }
 
@@ -505,6 +551,56 @@ fn service_sends_the_same_iris_under_base() {
     }
 }
 
+/// Spec: `ServiceClient::select`: SILENT ignores a failed call, whosever fault it is. It doesn't
+/// ignore the query's cancellation, and a call that fails once the query is cancelled is that.
+#[test]
+fn every_failed_call_is_silenced_alike_but_none_that_a_cancellation_stopped() {
+    type Kind = fn(Box<dyn std::error::Error + Send + Sync>) -> QueryEvaluationError;
+    /// Fails each call as `.0`, after it cancelled the query if told so.
+    struct Failing(Kind, Option<CancellationToken>);
+    impl ServiceClient for Failing {
+        fn select(
+            &self,
+            _: &str,
+            _: &str,
+            _: ServiceCall<'_>,
+        ) -> Result<ServiceResults, QueryEvaluationError> {
+            self.1.iter().for_each(CancellationToken::cancel);
+            Err(self.0("down".into()))
+        }
+    }
+    let kinds: [Kind; 3] = [
+        QueryEvaluationError::Service,
+        QueryEvaluationError::ServiceTimedOut,
+        QueryEvaluationError::ServiceRefused,
+    ];
+    let local = engine(&[]);
+    for kind in kinds {
+        for cancels in [false, true] {
+            let token = CancellationToken::new();
+            let client = Failing(kind, cancels.then(|| token.clone()));
+            let options = QueryOptions {
+                services: Some(Services(Arc::new(client))),
+                resources: nrese_sparql::Resources {
+                    cancellation: Some(token),
+                    ..Default::default()
+                },
+                ..QueryOptions::default()
+            };
+            let told = |service: &str| {
+                let query = format!("SELECT * WHERE {{ {service} <{REMOTE}> {{ ?s ?p ?o }} }}");
+                rows(&local, &query, &options).map(|rows| rows.len())
+            };
+            let cancelled = Err(QueryEvaluationError::Cancelled.to_string());
+            let failed = Err(kind("down".into()).to_string());
+            // SILENT first: the first call cancels the query for good.
+            let silent = if cancels { cancelled.clone() } else { Ok(1) };
+            assert_eq!(told("SERVICE SILENT"), silent, "{failed:?}, {cancels}");
+            assert_eq!(told("SERVICE"), if cancels { cancelled } else { failed });
+        }
+    }
+}
+
 /// `SERVICE ?e` joined to no solutions: no solution names an endpoint, so nothing is
 /// called and the join has no solutions, SILENT or not (SPARQL 1.1 Federated Query §4: the
 /// endpoint is each solution's value of ?e).
@@ -621,16 +717,26 @@ fn asked(
     endpoints: &Arc<Asked>,
     text: &str,
 ) -> (Result<Vec<String>, String>, Vec<usize>) {
-    endpoints.calls.lock().unwrap().clear();
     let options = QueryOptions {
         services: Some(Services(endpoints.clone())),
         ..QueryOptions::default()
     };
+    answered(local, endpoints, text, &options)
+}
+
+/// [`asked`] with `options`.
+fn answered(
+    local: &Engine,
+    endpoints: &Arc<Asked>,
+    text: &str,
+    options: &QueryOptions,
+) -> (Result<Vec<String>, String>, Vec<usize>) {
+    endpoints.calls.lock().unwrap().clear();
     let query = SparqlParser::new()
         .parse_query(&format!("PREFIX : <{EX}> {text}"))
         .unwrap_or_else(|error| panic!("{error}: {text}"));
     let snapshot = local.snapshot();
-    let answer = evaluate_query(&snapshot, &query, &options).and_then(|results| match results {
+    let answer = evaluate_query(&snapshot, &query, options).and_then(|results| match results {
         QueryResults::Solutions(solutions) => {
             let variables = solutions.variables().to_vec();
             let value = |term: Option<&Term>| term.map_or("-".to_owned(), ToString::to_string);
@@ -717,9 +823,9 @@ fn a_limit_keeps_the_rows_a_silent_call_has_no_endpoint_for() {
     );
 }
 
-/// Spec: SPARQL 1.1 Federated Query §3.2: a SERVICE with a written IRI is evaluated by itself,
-/// an error where the call fails, so the query fails, under a LIMIT and as an ASK too, with rows
-/// before the OPTIONAL and with none.
+/// Spec: SPARQL 1.1 Federated Query §2.3: a call that is made and fails fails the query. A LIMIT
+/// asks the endpoint of an OPTIONAL for the rows it needs, and where there are none on its own
+/// ([`a_named_endpoint_beside_no_rows_is_sent_no_values`]); so does an ASK.
 #[test]
 fn a_limit_over_an_optional_call_that_fails_fails_the_query() {
     let (local, endpoints) = items_and_endpoints();
@@ -727,6 +833,7 @@ fn a_limit_over_an_optional_call_that_fails_fails_the_query() {
         let group =
             format!("{left} OPTIONAL {{ SERVICE <http://down.example/> {{ ?x :type ?c }} }}");
         for query in [
+            format!("SELECT * {{ {group} }} LIMIT 0"),
             format!("SELECT * {{ {group} }} LIMIT 5"),
             format!("ASK {{ {group} }}"),
         ] {
@@ -736,43 +843,87 @@ fn a_limit_over_an_optional_call_that_fails_fails_the_query() {
     }
 }
 
-/// Spec: SPARQL 1.1 Federated Query §2.3: a query with a SERVICE that fails fails as a whole. A
-/// LIMIT takes rows of the answer there would be (SPARQL 1.1 §18.6), so it fails too where the
-/// call is in an EXISTS of an OPTIONAL that a row beyond the LIMIT needs: here the first row
-/// matches nothing. Under SILENT no call fails, and the LIMIT gives its rows. A predicate that is a
-/// variable takes the query another way there, which evaluates it as written.
+/// Spec: docs/ops/config-reference.md, Federation: for an OPTIONAL call under a LIMIT up to 200 values go
+/// with the request, and beyond that the block goes once, without them. A vector search in a later
+/// OPTIONAL ranks all rows, so there the LIMIT cuts none. So it goes where it may leave a value
+/// unbound, which would join each of its rows. The endpoint has a type for each of the 1,000 items.
 #[test]
-fn a_limit_keeps_the_failure_of_a_call_in_an_exists_of_an_optional() {
-    let (local, endpoints) = items_and_endpoints();
-    let mut groups = Vec::new();
+fn a_limit_over_an_optional_call_sends_one_request() {
+    let quads = |p: &str, o: &str| -> Vec<Quad> {
+        let quad = |i| {
+            Quad::new(
+                ex(&format!("item{i}")),
+                ex(p),
+                ex(o),
+                GraphName::DefaultGraph,
+            )
+        };
+        (0..1_000).map(quad).collect()
+    };
+    let local = engine(&quads("in", "list"));
+    let endpoints = Arc::new(Asked {
+        data: engine(&quads("type", "T")),
+        calls: Mutex::default(),
+    });
+    let search = "OPTIONAL { SERVICE <urn:nrese:vector:search> { ?y <urn:nrese:vector:near> \"[1, 0]\"^^<urn:nrese:vector:vector> } }";
+    let mut wrong = Vec::new();
     for silent in ["", "SILENT "] {
-        for asks in ["?u :type ?w", "?u ?v ?w"] {
-            let matched = format!(
-                "?x :endpoint <http://remote4.example/> FILTER EXISTS {{ SERVICE {silent}<http://down.example/> {{ {asks} }} }}"
-            );
-            for bind in ["", "BIND(1 AS ?k)"] {
-                for right in [matched.clone(), format!("{{ {matched} }}")] {
-                    let group = format!("?x :in :list {bind} OPTIONAL {{ {right} }}");
-                    groups.push((group, silent.is_empty()));
-                }
+        let call = format!("OPTIONAL {{ SERVICE {silent}<http://up.example/> {{ ?x :type ?c }} }}");
+        for (group, limit, answered) in [
+            (call.clone(), 200, 200),
+            (call.clone(), 201, 1_000),
+            (call.clone(), 1_000, 1_000),
+            (format!("{call} {search}"), 1, 1_000),
+            (
+                call.replace("?x :type ?c", "?s :type ?c OPTIONAL { ?s :none ?x }"),
+                3,
+                1_000,
+            ),
+        ] {
+            let query = format!("SELECT ?x ?c {{ ?x :in :list {group} }} LIMIT {limit}");
+            let (answer, calls) = asked(&local, &endpoints, &query);
+            let rows = answer.map(|rows| rows.iter().filter(|row| row.ends_with("<T>")).count());
+            if rows != Ok(limit) || calls != [answered] {
+                wrong.push(format!("{query}: {rows:?}, asked for {calls:?}"));
             }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §15.5: a LIMIT gives at most so many of the solutions. The call in an EXISTS of
+/// an OPTIONAL is made for a row of the left side: here not for the first one, which matches
+/// nothing, so a LIMIT that reads that row alone makes no call, and an endpoint that is down fails
+/// nothing. After a BIND it reads all rows, as without the LIMIT: then the row that needs the call
+/// has it made, and its failure fails the query (Federated Query §2.3), unless SILENT.
+#[test]
+fn a_limit_makes_no_call_in_an_exists_of_an_optional_for_a_row_it_leaves_out() {
+    let (local, endpoints) = items_and_endpoints();
     let mut wrong = Vec::new();
-    for (group, fails) in groups {
-        for (query, rows) in [
-            (format!("SELECT * {{ {group} }}"), 50),
-            (format!("SELECT * {{ {group} }} LIMIT 0"), 0),
-            (format!("SELECT * {{ {group} }} LIMIT 1"), 1),
-            (format!("ASK {{ {group} }}"), 1),
-        ] {
-            let (answer, _) = asked(&local, &endpoints, &query);
-            let right = match &answer {
-                Err(error) => fails && error.contains("down"),
-                Ok(given) => !fails && given.len() == rows,
-            };
-            if !right {
-                wrong.push(format!("{query}: {:?}", answer.map(|given| given.len())));
+    for silent in ["", "SILENT "] {
+        let matched = format!(
+            "?x :endpoint <http://remote4.example/> FILTER EXISTS {{ SERVICE {silent}<http://down.example/> {{ ?u :type ?w }} }}"
+        );
+        for bind in ["", "BIND(1 AS ?k)"] {
+            for right in [matched.clone(), format!("{{ {matched} }}")] {
+                let group = format!("?x :in :list {bind} OPTIONAL {{ {right} }}");
+                for (query, rows, whole) in [
+                    (format!("SELECT * {{ {group} }}"), 50, true),
+                    (format!("SELECT * {{ {group} }} LIMIT 0"), 0, false),
+                    (format!("SELECT * {{ {group} }} LIMIT 1"), 1, false),
+                    (format!("ASK {{ {group} }}"), 1, false),
+                ] {
+                    let made = whole || !bind.is_empty();
+                    let (answer, calls) = asked(&local, &endpoints, &query);
+                    let right = match &answer {
+                        Err(error) => made && silent.is_empty() && error.contains("down"),
+                        Ok(given) => given.len() == rows && !(made && silent.is_empty()),
+                    };
+                    if !right || calls.is_empty() == made {
+                        let answer = answer.map(|given| given.len());
+                        wrong.push(format!("{query}: {answer:?}, asked for {calls:?}"));
+                    }
+                }
             }
         }
     }
@@ -781,56 +932,55 @@ fn a_limit_keeps_the_failure_of_a_call_in_an_exists_of_an_optional() {
 
 /// Spec: SPARQL 1.1 Federated Query §2.3: a query with a SERVICE that fails fails as a whole, and
 /// §18.6 of SPARQL 1.1 takes a LIMIT's rows of all arms. So where the first arm of a UNION brings
-/// enough, a call to a written IRI in another is made still, for its failure: one request. Where
-/// it can fail nothing (SILENT) none is, nor for the endpoint of a row the LIMIT doesn't need.
+/// enough, a call in another is made as without the LIMIT: once, or not at all where no row stands
+/// before it to send ([`a_named_endpoint_beside_no_rows_is_sent_no_values`]).
 #[test]
-fn a_limit_makes_the_calls_that_must_be_made_in_arms_it_does_not_read() {
+fn a_limit_makes_the_calls_of_a_unions_arms_as_without_it() {
     let (local, endpoints) = items_and_endpoints();
-    let down = "<http://down.example/>";
-    let up = "<http://up.example/>";
+    let call = |silent: &str, name: &str, block: &str| {
+        format!("SERVICE {silent}<http://{name}.example/> {{ {block} }}")
+    };
     let mut wrong = Vec::new();
-    for (arm, fails, requests) in [
-        (format!("SERVICE {down} {{ ?x :type ?c }}"), true, vec![0]),
-        (format!("SERVICE {up} {{ ?x :type ?c }}"), false, vec![1]),
-        (
-            format!("?x :in :list . SERVICE {down} {{ ?x :type ?c }}"),
-            true,
-            vec![0],
-        ),
-        (
-            format!("?x :in :list FILTER EXISTS {{ SERVICE {down} {{ ?u :type ?w }} }}"),
-            true,
-            vec![0],
-        ),
-        (
-            format!("SERVICE SILENT {down} {{ ?x :type ?c }}"),
-            false,
-            vec![],
-        ),
-        (
-            format!("SERVICE SILENT {up} {{ ?x :type ?c }}"),
-            false,
-            vec![],
-        ),
-        (
-            "?x :endpoint ?e . SERVICE ?e { ?x :type ?c }".to_owned(),
-            false,
-            vec![],
-        ),
-    ] {
-        let group = format!("{{ ?x :in :list }} UNION {{ {arm} }}");
-        for (query, given) in [
-            (format!("SELECT ?x {{ {group} }} LIMIT 0"), vec![]),
-            (format!("SELECT ?x {{ {group} }} LIMIT 1"), vec!["<item0>"]),
-            (format!("ASK {{ {group} }}"), vec!["true"]),
+    for silent in ["", "SILENT "] {
+        let down = call(silent, "down", "?x :type ?c");
+        let tested = call(silent, "down", "?u :type ?w");
+        for (arm, requests) in [
+            (down.clone(), vec![0]),
+            (call(silent, "up", "?x :type ?c"), vec![500]),
+            (format!("?x :in :list . {down}"), vec![0]),
+            (
+                format!("?x :in :list FILTER EXISTS {{ {tested} }}"),
+                vec![0],
+            ),
+            (
+                format!(
+                    "?x :in :list OPTIONAL {{ ?x :endpoint <http://remote4.example/> FILTER EXISTS {{ {tested} }} }}"
+                ),
+                vec![0],
+            ),
+            (format!("?x :none ?y . {down}"), vec![]),
+            (format!("?x :none ?y OPTIONAL {{ {down} }}"), vec![]),
+            (
+                format!(
+                    "VALUES ?e {{ <http://up.example/> }} SERVICE {silent}?e {{ ?x :type ?c }}"
+                ),
+                vec![500],
+            ),
         ] {
-            let (answer, calls) = asked(&local, &endpoints, &query);
-            let right = match &answer {
-                Err(error) => fails && error.contains("down"),
-                Ok(answer) => !fails && *answer == given,
-            };
-            if !right || calls != requests {
-                wrong.push(format!("{query}: {answer:?}, asked for {calls:?}"));
+            let fails = silent.is_empty() && requests == [0];
+            let group = format!("{{ ?x :in :list }} UNION {{ {arm} }}");
+            for (query, given) in [
+                (format!("SELECT ?x {{ {group} }} LIMIT 1"), "<item0>"),
+                (format!("ASK {{ {group} }}"), "true"),
+            ] {
+                let (answer, calls) = asked(&local, &endpoints, &query);
+                let right = match &answer {
+                    Err(error) => fails && error.contains("down"),
+                    Ok(answer) => !fails && *answer == [given],
+                };
+                if !right || calls != requests {
+                    wrong.push(format!("{query}: {answer:?}, asked for {calls:?}"));
+                }
             }
         }
     }
@@ -1027,14 +1177,34 @@ fn a_run_with_a_label_in_a_service_is_sent_with_its_comparison() {
     assert_eq!(answer, Ok(vec!["<item1>".to_owned()]));
 }
 
-/// Spec: SPARQL 1.1 Federated Query §3.2: a SERVICE with a written IRI is evaluated by itself,
-/// `eval(D(G), Service(IRI, P, false))`, an error where the call fails, so the query fails though
-/// no row stands beside the call; §2.3: under SILENT a failure is none, so there is nothing to
-/// ask for. One request, for one row at most: its answer joins nothing.
-#[test]
-fn a_named_endpoint_beside_no_rows_is_asked_once_for_one_row() {
-    let (local, endpoints) = items_and_endpoints();
+/// The groups in which a call to a written IRI stands beside no rows, `shared` or `apart` as its
+/// block shares a variable with them or not, and whether it is made: alone, and under a LIMIT.
+fn beside_no_rows(shared: &str, apart: &str, draws: &str) -> Vec<(String, bool, bool)> {
     let search = "OPTIONAL { SERVICE <urn:nrese:vector:search> { ?y <urn:nrese:vector:near> \"[1, 0]\"^^<urn:nrese:vector:vector> } }";
+    vec![
+        (format!("?x :none ?y . {shared}"), false, false),
+        (format!("VALUES ?x {{ }} {shared}"), false, false),
+        (format!("?x :none ?y . {apart}"), true, true),
+        (format!("?x :none ?y . {draws}"), true, true),
+        (format!("?x :none ?y OPTIONAL {{ {shared} }}"), false, true),
+        (format!("?x :none ?y OPTIONAL {{ {apart} }}"), true, true),
+        (
+            format!("?x :none ?y OPTIONAL {{ {shared} }} {search}"),
+            false,
+            true,
+        ),
+    ]
+}
+
+/// Spec: docs/ops/config-reference.md, Federation: a SERVICE joined to a pattern is sent the values
+/// the pattern binds, so where it binds none one that would be sent some isn't asked, and an
+/// endpoint that is down fails nothing. One that is made and fails fails the query (Federated Query
+/// §2.3), unless SILENT: the call that is sent no values, as it shares no variable or draws one,
+/// and the one in an OPTIONAL under a LIMIT or in an ASK, where the standard leaves open whether it
+/// is made: it was, once, in each release so far.
+#[test]
+fn a_named_endpoint_beside_no_rows_is_sent_no_values() {
+    let (local, endpoints) = items_and_endpoints();
     let mut wrong = Vec::new();
     for (name, silent) in [
         ("down", ""),
@@ -1043,30 +1213,77 @@ fn a_named_endpoint_beside_no_rows_is_asked_once_for_one_row() {
         ("up", "SILENT "),
     ] {
         let call = |block: &str| format!("SERVICE {silent}<http://{name}.example/> {{ {block} }}");
-        let (shared, apart) = (call("?x :type ?c"), call("?a :type ?c"));
-        for group in [
-            format!("?x :none ?y . {shared}"),
-            format!("?x :none ?y . {apart}"),
-            format!("VALUES ?x {{ }} {shared}"),
-            format!("?x :none ?y OPTIONAL {{ {shared} }}"),
-            format!("?x :none ?y OPTIONAL {{ {apart} }}"),
-            format!("?x :none ?y OPTIONAL {{ {shared} }} {search}"),
-        ] {
-            for query in [
-                format!("SELECT * {{ {group} }}"),
-                format!("SELECT * {{ {group} }} LIMIT 1"),
-                format!("ASK {{ {group} }}"),
+        let calls = [
+            "?x :type ?c",
+            "?a :type ?c",
+            "?x :type ?c BIND(RAND() AS ?r)",
+        ]
+        .map(call);
+        for (group, made, limited) in beside_no_rows(&calls[0], &calls[1], &calls[2]) {
+            for (query, made) in [
+                (format!("SELECT * {{ {group} }}"), made),
+                (format!("SELECT * {{ {group} }} LIMIT 1"), limited),
+                (format!("ASK {{ {group} }}"), limited),
             ] {
                 let (answer, calls) = asked(&local, &endpoints, &query);
                 let (right, asks) = match (name, silent) {
+                    _ if !made => (none(&answer), vec![]),
                     ("down", "") => (answer.as_ref().is_err_and(|e| e.contains("down")), vec![0]),
-                    (_, "") => (none(&answer), vec![1]),
-                    _ => (none(&answer), vec![]),
+                    ("down", _) => (none(&answer), vec![0]),
+                    _ => (none(&answer), vec![500]),
                 };
                 if !right || calls != asks {
                     wrong.push(format!(
                         "{query}: {answer:?}, asked for {calls:?}, not {asks:?}"
                     ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: docs/ops/config-reference.md, Federation: without `federation.allow` a SERVICE is an error,
+/// and so it is for a user none of whose roles says `service = true`; SERVICE SILENT is one solution
+/// without bindings. So also beside no rows, where the call would send nothing.
+#[test]
+fn a_service_that_may_not_call_is_an_error_beside_no_rows_too() {
+    let (local, endpoints) = items_and_endpoints();
+    let off = QueryOptions::default();
+    let reader = nrese_sparql::GraphAccess {
+        patterns: nrese_sparql::GraphPatterns {
+            default_graph: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let denied = QueryOptions {
+        services: Some(Services(endpoints.clone())),
+        access: Some(Arc::new(reader)),
+        ..QueryOptions::default()
+    };
+    let mut wrong = Vec::new();
+    for (options, why) in [
+        (&off, "federation is not enabled"),
+        (&denied, "may not call other endpoints"),
+    ] {
+        for silent in ["", "SILENT "] {
+            let call = |block| format!("SERVICE {silent}<http://up.example/> {{ {block} }}");
+            let (shared, apart) = (call("?x :type ?c"), call("?a :type ?c"));
+            for (group, ..) in beside_no_rows(&shared, &apart, &shared) {
+                for query in [
+                    format!("SELECT * {{ {group} }}"),
+                    format!("SELECT * {{ {group} }} LIMIT 1"),
+                    format!("ASK {{ {group} }}"),
+                ] {
+                    let (answer, calls) = answered(&local, &endpoints, &query, options);
+                    let right = match silent {
+                        "" => answer.as_ref().is_err_and(|e| e.contains(why)),
+                        _ => none(&answer),
+                    };
+                    if !right || !calls.is_empty() {
+                        wrong.push(format!("{query}: {answer:?}, not {why}, asked {calls:?}"));
+                    }
                 }
             }
         }
@@ -1107,17 +1324,25 @@ fn an_exists_that_tests_no_row_makes_the_calls_of_the_one_inside_it_alone() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Spec: SEP-0006: LATERAL evaluates its right side for each solution of its left. So a call in it
-/// is made for a solution, though no row stands beside the call in there, and for none it is not
-/// made: its endpoint may be down.
+/// Spec: SEP-0006: LATERAL evaluates its right side for each solution of its left, with that
+/// solution's values: for none, a call that reads them isn't made. A right side that reads none of
+/// them is the same for each solution and is evaluated once. After no solution SEP-0006 asks for no
+/// evaluation, and each release so far makes the call there all the same: the row without a left
+/// solution whose call shares nothing (`?y`) holds that, not the specification.
 #[test]
-fn a_call_in_a_lateral_is_made_for_the_solutions_on_its_left_alone() {
+fn a_call_in_a_lateral_is_made_once_if_it_reads_nothing_of_the_left() {
     let (local, endpoints) = items_and_endpoints();
     let mut wrong = Vec::new();
-    for (left, made) in [("", false), ("1", true)] {
-        for (name, answers) in [("down", 0), ("up", 1)] {
-            let call = format!("SERVICE <http://{name}.example/> {{ ?x :type ?c }}");
-            let group = format!("VALUES ?a {{ {left} }} LATERAL {{ VALUES ?x {{ }} {call} }}");
+    for (left, before, block, made) in [
+        ("", "", "?a :type ?c", false),
+        ("", "VALUES ?x { }", "?x :type ?c", false),
+        ("1", "VALUES ?x { }", "?x :type ?c", false),
+        ("", "VALUES ?x { }", "?y :type ?c", true),
+        ("1", "VALUES ?x { }", "?y :type ?c", true),
+    ] {
+        for (name, answers) in [("down", 0), ("up", 500)] {
+            let call = format!("SERVICE <http://{name}.example/> {{ {block} }}");
+            let group = format!("VALUES ?a {{ {left} }} LATERAL {{ {before} {call} }}");
             for query in [
                 format!("SELECT * {{ {group} }}"),
                 format!("SELECT ?a ?c {{ {group} }} LIMIT 1"),

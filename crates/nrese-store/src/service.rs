@@ -46,7 +46,7 @@ pub use system_store::SystemStore;
 /// nothing else hands a query an envelope. The first, on the preparing runtime, shares its
 /// parse's.
 pub struct QueryRun {
-    store: StoreService,
+    store: std::sync::Arc<StoreService>,
     prepared: PreparedQuery,
     memory: nrese_exec::Envelope,
 }
@@ -362,9 +362,16 @@ impl PublicationBasis {
         upper
     }
 
+    /// Records `status` where the version has none, or an undecided one and `status` is
+    /// decided; never back, whichever check (a read's, a write's) ends first.
     pub(crate) fn record_dl(snapshot: &Snapshot, status: crate::dl::DlStatus) {
+        let decided = |s: &crate::dl::DlStatus| s.consistency.verdict.decided().is_some();
         if let Some(basis) = Self::of(snapshot) {
-            *basis.dl_status.lock().unwrap_or_else(|p| p.into_inner()) = Some(status);
+            let mut recorded = basis.dl_status.lock().unwrap_or_else(|p| p.into_inner());
+            match &*recorded {
+                Some(old) if decided(old) || !decided(&status) => {}
+                _ => *recorded = Some(status),
+            }
         }
     }
 }
@@ -3063,9 +3070,9 @@ impl StoreService {
     /// Opens one run of `prepared` on this store, with an envelope of its own: its memory
     /// limit within this catalog's budget, which the run draws on and so does what its
     /// transport holds of its output ([`QueryRun::memory`]).
-    pub fn open_run(&self, prepared: &PreparedQuery) -> QueryRun {
+    pub fn open_run(self: &std::sync::Arc<Self>, prepared: &PreparedQuery) -> QueryRun {
         QueryRun {
-            store: self.clone(),
+            store: std::sync::Arc::clone(self),
             prepared: prepared.clone(),
             memory: self.settings.query_envelope(prepared),
         }
@@ -3234,7 +3241,7 @@ impl StoreService {
             plan_prepared(&snapshot, prepared, &self.settings, cancellation, &memory)?;
         self.certify_ql(planned.ql.as_mut(), prepared, &snapshot);
         let claim = match self.dl_mode(prepared, &base) {
-            Some(_) => plan_status(self, at, prepared, cancellation)?,
+            Some(mode) => plan_status(self, at, prepared, mode, cancellation)?,
             None => self.status_outside_dl(prepared, planned.ql.as_ref(), at, None),
         };
         let ql = planned

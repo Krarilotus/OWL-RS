@@ -161,7 +161,8 @@ pub fn compile_within<A>(
         top_object,
         top_data,
     };
-    c.program.left_out = (ontology.diagnostics.iter()).any(|d| d.is_fatal() || d.joins_kinds());
+    c.program.left_out = (ontology.diagnostics.iter()).any(|d| d.denies_model() || d.joins_kinds());
+    c.program.leaves_room = c.ranges.leave_room();
     // Datatype definitions only refine data ranges, which `ranges` evaluates; keys are
     // rules here (`axiom`), which the clauses leave to the engines that apply them.
     c.program.incomplete = normalised
@@ -632,14 +633,15 @@ impl<A> Compiler<'_, A> {
         let ranged = std::mem::take(&mut self.range_carriers);
         // One entry a clause, in clause order, as the clauses' compile lists them.
         let unchecked = &mut self.program.unchecked;
-        let mut mark = |clause: usize, why: &'static str| {
-            if let Err(at) = unchecked.binary_search_by_key(&clause, |&(c, _)| c) {
-                unchecked.insert(at, (clause, why));
+        let mut mark = |clause: usize, why: &'static str, read: Option<Term>| {
+            if let Err(at) = unchecked.binary_search_by_key(&clause, |&(c, ..)| c) {
+                unchecked.insert(at, (clause, why, read));
             }
         };
         for &(clause, property) in &self.skolem_data {
             if read.contains(&property) {
-                mark(clause, "a data existential's value a comparison reads");
+                let why = "a data existential's value a comparison reads";
+                mark(clause, why, None);
             }
         }
         // A range of every value of the map fails only for a value outside it. The values its
@@ -663,7 +665,11 @@ impl<A> Compiler<'_, A> {
         let mut tested = HashSet::new();
         for (clause, carriers) in ranged {
             if carriers.iter().any(|p| reached.contains(p)) {
-                mark(clause, "data values tested against a data range");
+                mark(
+                    clause,
+                    "data values tested against a data range",
+                    Some(carriers[0]),
+                );
             } else {
                 tested.extend(carriers);
             }

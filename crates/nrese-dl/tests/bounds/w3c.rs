@@ -194,7 +194,7 @@ fn w3c_inconsistencies_clash_and_entailed_assertions_are_in_u1() {
     let path = suite_path();
     let Ok(text) = std::fs::read_to_string(&path) else {
         assert!(
-            std::env::var_os("NRESE_W3C_REQUIRED").is_none(),
+            std::env::var_os("NRESE_W3C_REQUIRED").is_none_or(|v| v.is_empty()),
             "the W3C OWL 2 test cases are required: {}",
             path.display()
         );
@@ -249,7 +249,7 @@ fn w3c_inconsistencies_clash_and_entailed_assertions_are_in_u1() {
         }
         let bounds = Bounds::new(&program, &table, lower.facts.clone(), upper.facts.clone());
         let incomplete = !program.incomplete.is_empty();
-        let proves = program.proves_consistency();
+        let proves = program.proves_consistency(|_| true);
         let missing = bounds.lower_not_in_upper();
         // Where axioms are left out (`program.incomplete`), U1 bounds only what the rest
         // gives: New-Feature-TopObjectProperty-001's one axiom is over the universal

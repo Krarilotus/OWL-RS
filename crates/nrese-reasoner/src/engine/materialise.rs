@@ -69,17 +69,7 @@ pub fn materialise_with(
     stop: &OperationStop<'_>,
     memory: &Arc<Budget>,
 ) -> Result<Closure, delta::Interrupted> {
-    closure_with(program, snapshot, stop, memory, Output::Stored(None))
-}
-
-/// The rebuild's consistency report by itself, under the same stop and report budget.
-pub(super) fn violations_with(
-    program: &Program,
-    snapshot: &Snapshot,
-    operation: &OperationStop<'_>,
-    memory: &Arc<Budget>,
-) -> Result<Violations, delta::Interrupted> {
-    Ok(closure_with(program, snapshot, operation, memory, Output::Report)?.violations)
+    closure_with(program, snapshot, stop, memory, None)
 }
 
 /// [`materialise_with`], with the derived facts no store can hold (a literal subject, a
@@ -93,13 +83,7 @@ pub(super) fn materialise_with_unstorable(
     memory: &Arc<Budget>,
     unstorable: &mut Vec<Triple>,
 ) -> Result<Closure, delta::Interrupted> {
-    closure_with(
-        program,
-        snapshot,
-        operation,
-        memory,
-        Output::Stored(Some(unstorable)),
-    )
+    closure_with(program, snapshot, operation, memory, Some(unstorable))
 }
 
 impl Program {
@@ -125,12 +109,7 @@ impl Program {
     }
 }
 
-enum Output<'a> {
-    Stored(Option<&'a mut Vec<Triple>>),
-    Report,
-}
-
-/// [`materialise_with`]'s work, encoding facts for installation only where requested.
+/// [`materialise_with`]'s work, the facts no store can hold appended to `unstorable` where given.
 /// Every full closure is a bulk phase ([`nrese_exec::memory::HugePages::Bulk`]): a store's
 /// rematerialisation and a commit's or first load's rebuild ([`super::maintain`]) alike.
 fn closure_with(
@@ -138,7 +117,7 @@ fn closure_with(
     snapshot: &Snapshot,
     stop: &OperationStop<'_>,
     memory: &Arc<Budget>,
-    output: Output<'_>,
+    mut unstorable: Option<&mut Vec<Triple>>,
 ) -> Result<Closure, delta::Interrupted> {
     #[cfg(test)]
     crate::witness::add(crate::witness::Site::FullMaterialisation, 1);
@@ -236,26 +215,22 @@ fn closure_with(
             violations.append(clashes.map_err(|_| stop.interrupted())?);
         }
     }
-    let mut inferred = Vec::new();
-    // Only a closure stored has a reader of the flag (the report's has none).
     let mut literal_equality = false;
-    if let Output::Stored(mut unstorable) = output {
-        nrese_exec::heap::phase("store: encode");
-        // At its exact size: collected by doubling, the list held up to twice the facts, and
-        // at a doubling three times beside them (LUBM 1000: 6.6 GB at this step's peak).
-        inferred = Vec::with_capacity(result.derived.len() + axioms.len());
-        for t in result.derived.into_iter().chain(axioms) {
-            if let Some(crate::lists::TableKind::Internal) = crate::lists::table_kind(t) {
-                continue;
-            }
-            if storable(t) {
-                inferred.push(encode(t));
-                continue;
-            }
-            literal_equality |= super::equates_literal(t, program.same_as);
-            if let Some(unstorable) = unstorable.as_deref_mut() {
-                unstorable.push(t);
-            }
+    nrese_exec::heap::phase("store: encode");
+    // At its exact size: collected by doubling, the list held up to twice the facts, and
+    // at a doubling three times beside them (LUBM 1000: 6.6 GB at this step's peak).
+    let mut inferred = Vec::with_capacity(result.derived.len() + axioms.len());
+    for t in result.derived.into_iter().chain(axioms) {
+        if let Some(crate::lists::TableKind::Internal) = crate::lists::table_kind(t) {
+            continue;
+        }
+        if storable(t) {
+            inferred.push(encode(t));
+            continue;
+        }
+        literal_equality |= super::equates_literal(t, program.same_as);
+        if let Some(unstorable) = unstorable.as_deref_mut() {
+            unstorable.push(t);
         }
     }
     Ok(Closure {
