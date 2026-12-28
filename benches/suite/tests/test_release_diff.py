@@ -54,6 +54,8 @@ class Asking(unittest.TestCase):
                 self.assertTrue(case["asks"], case["id"])
                 self.assertEqual([d[0] for d in case["data"]], ["graph=urn:g:1", "graph=urn:g:2"] if mode == "union" else ["default"] + ["update"] * 3 * (source == "replayed"))
                 self.assertEqual(case["settings"], {"reasoning": mode if mode in cases.STORES else "disabled", "graph": "union" if mode == "union" else "default"} | ({"shipped": True} if source == "shipped" else {}))
+                if source == "replayed":  # beside literals its facts have no place in a store, so writes and a load may differ (docs/limits.md)
+                    self.assertNotIn("inverseOf", json.dumps(case))
                 seen.add(verdict.source(case["id"]))
         known = verdict.tomllib.loads((ROOT / "benches/release-diff/known.toml").read_text(encoding="utf-8"))
         self.assertEqual(seen, {*known["input"], verdict.CONTROLS})
@@ -242,7 +244,9 @@ class Judge(unittest.TestCase):
                 ("LESS", TWO, said("sound-only", "<a>", "<b>", "<c>")), ("LESS", TWO, said("a word nobody knows", "<a>", "<b>")),
                 ("OTHER", TWO, said("complete", "<a>", "<c>")), ("OTHER", said("consistent"), said("inconsistent")),
                 ("MORE", TWO, said("complete", "<a>", "<b>", "<b>")), ("MORE", NO, TWO),
-                ("MORE", said("does not hold"), said("unsound", "e", size=4))]:
+                ("MORE", said("does not hold"), said("unsound", "e", size=4)),
+                # A row more is no gain where the answer says itself that its rows may be wrong; it is one where it no longer says so.
+                ("OTHER", said("unsound", "<a>"), said("unsound", "<a>", "<b>")), ("MORE", said("unsound", "<a>"), said("sound-only", "<a>", "<b>"))]:
             with self.subTest(old=old, new=new):
                 self.assertEqual(judged(old, new)["direction"], direction)
 
