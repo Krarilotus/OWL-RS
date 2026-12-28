@@ -32,6 +32,7 @@ import org.semanticweb.owlapi.reasoner.InferenceType;
 import org.semanticweb.owlapi.reasoner.Node;
 import org.semanticweb.owlapi.reasoner.OWLReasoner;
 import org.semanticweb.owlapi.reasoner.OWLReasonerFactory;
+import org.semanticweb.owlapi.reasoner.SimpleConfiguration;
 
 /**
  * NRESE's runner for the reference reasoners (docs/design/owl2-dl.md §11): one JVM runs a
@@ -354,7 +355,7 @@ public final class Runner {
             return process.run(id, task, o, dir, clock);
         }
         // It isn't told the limit: Openllet would keep it by the wall clock, which a host may set, and give up early.
-        OWLReasoner r = factory(name).createReasoner(o);
+        OWLReasoner r = factory(name).createReasoner(o, new SimpleConfiguration(0));  // without one HermiT ignores unsupported datatypes
         running.set(r);
         try {
             switch (task) {
