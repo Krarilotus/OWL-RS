@@ -9,7 +9,7 @@ use nrese_rdf::NamedNodeRef;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 
 use super::seam::{self, Point};
-use super::{Kinds, lock, route_kept, routed_to_rules_within, transaction_keeps_record};
+use super::{Kinds, keeps_record, lock, route_kept, routed_to_rules_within};
 use crate::{
     MutationCommand, MutationPipeline, MutationTicket, Requester, SparqlUpdateRequest, StoreConfig,
     StoreService,
@@ -589,6 +589,14 @@ fn an_undecided_row_of_reifiers_declines_a_plain_change() {
         [false, true],
         "about the row's subject, about another"
     );
+}
+
+/// [`keeps_record`] of what `tx` has changed so far, never stopped.
+pub(crate) fn transaction_keeps_record(tx: &impl nrese_engine::PendingView) -> bool {
+    let unlimited = std::sync::Arc::new(nrese_exec::Budget::unlimited());
+    let after = tx.pending_snapshot_within(&unlimited).unwrap();
+    let changed: Vec<_> = tx.inserted().chain(tx.deleted()).collect();
+    keeps_record(tx.base(), &after, &changed, &|| false)
 }
 
 /// An engine that merges no runs, `:p` declared an object property, the roles of a reifier

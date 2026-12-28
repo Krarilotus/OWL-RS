@@ -57,9 +57,9 @@ mod carry;
 
 #[path = "bounds_plain.rs"]
 mod plain;
-pub(crate) use plain::keeps_record;
 #[cfg(test)]
-pub(crate) use plain::transaction_keeps_record;
+pub(crate) use carry_tests::transaction_keeps_record;
+pub(crate) use plain::keeps_record;
 
 #[cfg(test)]
 #[path = "bounds_carry_tests.rs"]

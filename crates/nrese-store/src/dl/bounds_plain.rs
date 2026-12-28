@@ -130,15 +130,6 @@ impl nrese_owl::Stated for Pending<'_> {
     }
 }
 
-/// [`keeps_record`] of what `tx` has changed so far, never stopped.
-#[cfg(test)]
-pub(crate) fn transaction_keeps_record(tx: &impl nrese_engine::PendingView) -> bool {
-    let unlimited = std::sync::Arc::new(nrese_exec::Budget::unlimited());
-    let after = tx.pending_snapshot_within(&unlimited).unwrap();
-    let changed: Vec<_> = tx.inserted().chain(tx.deleted()).collect();
-    keeps_record(tx.base(), &after, &changed, &|| false)
-}
-
 fn spo(quads: Vec<EncodedQuad>) -> Vec<[TermId; 3]> {
     (quads.into_iter())
         .map(|q| [q.subject, q.predicate, q.object])
