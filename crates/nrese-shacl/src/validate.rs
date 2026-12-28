@@ -806,15 +806,14 @@ impl<'a, V: ReadView> Validator<'a, V> {
     ///
     /// Where shapes ask queries, one task at a time stands on a thread ([`nrese_exec::aside`]):
     /// a query waits for parallel loops of its own, and its thread would start other nodes'
-    /// queries on top of it. So its caller is no thread on which nodes are being validated: a
-    /// commit's writer or a request's blocking thread, outside the pool.
+    /// queries on top of it. A validation that an embedding program starts as a job of its own
+    /// pool can come to such a thread whole; it runs there, on top.
     pub(crate) fn validate_all(&self, work: &[(ShapeRef, TermId)]) -> Vec<RawResult>
     where
         V: Sync,
     {
         use rayon::prelude::*;
         if self.queries {
-            debug_assert!(!VALIDATES.get(), "a validation within another's task");
             let (tasks, part) = cut(work.len());
             let stopped = || self.stopped();
             let parts = nrese_exec::aside::run(tasks, &VALIDATES, stopped, |i| {

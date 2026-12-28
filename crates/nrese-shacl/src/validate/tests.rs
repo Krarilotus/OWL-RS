@@ -51,6 +51,14 @@ fn every_node_is_in_one_part() {
         let least = (0..tasks).map(|i| part(i).len()).min();
         assert!(least >= Some(len.min(super::TASK_NODES)), "{len} nodes");
     }
+    assert_eq!((super::cut(63).0, super::cut(64).0), (1, 2));
+    // The longest list there could be, at its first, middle and last boundary.
+    let (tasks, part) = super::cut(usize::MAX);
+    for i in [1, tasks / 2, tasks - 1] {
+        assert_eq!(part(i - 1).end, part(i).start);
+        assert!((part(0).len() - 1..=part(0).len()).contains(&part(i).len()));
+    }
+    assert_eq!((part(0).start, part(tasks - 1).end), (0, usize::MAX));
 }
 
 /// Spec: tasks put aside, because nodes are being validated on their thread already, are run

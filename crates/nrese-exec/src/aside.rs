@@ -7,8 +7,8 @@
 //! that comes to it then is put aside for a later round. What stands beneath a task can't end
 //! before it does, so it is asked once, where the task starts.
 //!
-//! **A run is started by a thread on which no task of its kind stands.** Else what it can't give
-//! away runs on top of that one, one for each run started so.
+//! **Tasks are put aside, whole runs are not.** A run that comes to a thread on which a task of
+//! the kind stands, as a job of a pool that an embedding program starts it in, runs there, on top.
 //!
 //! **Each kind of work has a flag of its own.** The loop inside a task is another kind: under the
 //! task's flag its parts would be put aside by the very thread they belong to.
@@ -50,8 +50,9 @@ pub fn alone<R>(flag: &'static Standing, work: impl FnOnce() -> R) -> R {
 /// and what was put aside runs in parallel again once the others are over. Where a round ends
 /// none, the caller runs one itself, so that a run always ends. One task alone is the caller's.
 ///
-/// `stopped` is asked before each round and each task. Once it says so none begins any more, and
-/// the results are those of the tasks that ran.
+/// `stopped` is asked before each round and each task, and stays true once it is: none is begun
+/// then, but one that was asked for just before may still begin. The results are those of the
+/// tasks that ran.
 pub fn run<R: Send>(
     count: usize,
     flag: &'static Standing,
@@ -142,6 +143,19 @@ mod tests {
         rayon::yield_now();
     }
 
+    /// Waits until `begun`, taking on what comes, for a bounded number of turns: where the other
+    /// run fails before it begins, this one ends too.
+    fn until(begun: impl Fn() -> bool) {
+        for _ in 0..10_000 {
+            if begun() {
+                return;
+            }
+            take_on();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("the other run doesn't begin");
+    }
+
     /// Spec: every task runs once, the results keep the tasks' order, and none stands on top of
     /// another. In a pool of one thread the tasks of the second half are what the first task's
     /// thread takes on, each time.
@@ -163,24 +177,40 @@ mod tests {
     fn two_runs_keep_their_tasks_apart() {
         let (first, second) = (Tasks::new(64), Tasks::new(64));
         let begun = || second.ran.iter().any(|ran| ran.load(SeqCst) > 0);
-        let wait = || {
-            while !begun() {
-                take_on();
-                std::thread::yield_now();
-            }
-        };
         let (a, b) = std::thread::scope(|scope| {
             let other = scope.spawn(|| {
-                while first.most.load(SeqCst) == 0 {
-                    std::thread::yield_now();
-                }
+                until(|| first.most.load(SeqCst) > 0);
                 run(64, &KIND, || false, |i| second.task(i, take_on))
             });
-            let a = run(64, &KIND, || false, |i| first.task(i, wait));
+            let a = run(64, &KIND, || false, |i| first.task(i, || until(begun)));
             (a, other.join().unwrap())
         });
         first.check(&a);
         second.check(&b);
+    }
+
+    /// Spec: a run that comes to a thread on which a task of the kind stands, as a job which the
+    /// thread takes on, ends there and has all its results.
+    #[test]
+    fn a_run_that_comes_to_a_busy_thread_ends() {
+        for count in [1, 2] {
+            let found = std::sync::Mutex::new(None);
+            pool(1).install(|| {
+                rayon::scope(|scope| {
+                    scope.spawn(|_| {
+                        let results = run(count, &KIND, || false, |i| i * 3);
+                        *found.lock().unwrap() = Some(results);
+                    });
+                    let came = alone(&KIND, || {
+                        take_on();
+                        found.lock().unwrap().is_some()
+                    });
+                    assert!(came, "the run came while the task stood");
+                });
+            });
+            let expected: Vec<usize> = (0..count).map(|i| i * 3).collect();
+            assert_eq!(found.into_inner().unwrap(), Some(expected));
+        }
     }
 
     /// Spec: where a task of the kind stands on every thread of the pool, none is run there: the

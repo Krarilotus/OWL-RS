@@ -63,7 +63,8 @@ This section owns the execution policy; there is no setting for it besides `dl.t
 - **One task at a time on a thread, where tasks hold parallel work of their own.** A pool
   thread that waits takes on other jobs of its pool. SHACL validates focus nodes whose
   shapes ask SPARQL through `nrese_exec::aside`: a task that comes to a thread on which one
-  stands is put aside and run once the others are over. Its caller is never such a thread.
+  stands is put aside and run once the others are over. A whole validation that comes to
+  one, as a job of an embedding program's pool, runs there on top.
 - **The store's `Runtime` owns the catalog's budget.** A catalog and its system store
   share one (`budgets.total_query_memory`).
 - **One envelope per request.** Each request (a query, an update, a DL entailment check or
