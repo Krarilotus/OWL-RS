@@ -167,22 +167,30 @@ pub(in crate::native) fn settle(node: NodeMut<'_>, bound: &HashSet<Variable>, eq
         write(inner, &names);
         let mut settled = crate::native::one_filter(std::mem::take(&mut **inner), others);
         for (x, term) in names {
-            settled = match (equal, term) {
-                (false, TermPattern::NamedNode(n)) => settled.extend(x, Expression::NamedNode(n)),
-                (false, TermPattern::Variable(v)) => settled.extend(x, Expression::Variable(v)),
-                // The solution may have the node under another of its names.
-                (_, object) => {
-                    let same = || Path::NamedNode(NamedNode::new_unchecked(SAME_AS));
-                    let either = Path::Alternative(vec![same(), Path::Reverse(Box::new(same()))]);
-                    let (subject, path) = (x.into(), Path::ZeroOrOne(Box::new(either)));
-                    let names = GraphPattern::Path {
-                        subject,
-                        path,
-                        object,
-                    };
-                    GraphPattern::join_all(vec![settled, names])
-                }
+            let mut value: Expression = match &term {
+                TermPattern::NamedNode(n) => n.clone().into(),
+                TermPattern::Variable(v) => v.clone().into(),
+                _ => unreachable!("held to a name or an IRI"),
             };
+            if equal {
+                // The solution may have the node under another of its names in the graphs read. Under its
+                // own it always is one, also where no statement there has it as subject or object.
+                let same = || Path::NamedNode(NamedNode::new_unchecked(SAME_AS));
+                let either = Path::Alternative(vec![same(), Path::Reverse(Box::new(same()))]);
+                let name = internal::variable("name", x.as_str());
+                let names = GraphPattern::Path {
+                    subject: name.clone().into(),
+                    path: Path::ZeroOrOne(Box::new(either)),
+                    object: term,
+                };
+                settled = GraphPattern::LeftJoin {
+                    left: Box::new(settled),
+                    right: Box::new(names),
+                    expression: None,
+                };
+                value = Expression::Coalesce(vec![name.into(), value]);
+            }
+            settled = settled.extend(x, value);
         }
         *pattern = settled;
     }

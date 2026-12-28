@@ -2884,6 +2884,51 @@ fn names_of_one_node_join_where_a_predicate_from_outside_makes_no_search() {
     }
 }
 
+/// Spec (docs/ops/http-api.md, Full-text search: what a search binds; a limited reader's answers come from the graphs they
+/// may read): a value from outside is the node under its own name, also a property's that no statement has as subject or
+/// object. A `sameAs` statement elsewhere changes no row, one in a graph the reader may not read included.
+#[test]
+fn a_same_as_statement_elsewhere_leaves_a_node_its_own_name() {
+    let owl = "http://www.w3.org/2002/07/owl#";
+    let data = format!(
+        "<{owl}Thing> <http://www.w3.org/2000/01/rdf-schema#subClassOf> _:r .\n_:r {TYPE} <{owl}Restriction> .\n\
+         _:r <{owl}onProperty> <http://e/p> .\n_:r <{owl}someValuesFrom> <{owl}Thing> .\n\
+         <http://e/s> <http://e/label> \"alpha\" .\n"
+    );
+    let same = format!("<http://e/k> <{owl}sameAs> <http://e/l>");
+    let limited = nrese_sparql::GraphAccess {
+        patterns: nrese_sparql::GraphPatterns {
+            default_graph: true,
+            ..Default::default()
+        },
+        inferred: true,
+        ..Default::default()
+    };
+    let limited = Some(Arc::new(limited));
+    let query = "SELECT ?x { VALUES (?x ?y) { (:label :label) } FILTER EXISTS {
+        (?s ?score ?lit ?x ?y) text:query \"alpha\" . ?x :p _:m . ?y :p _:m } }";
+    let mut wrong = Vec::new();
+    for (more, access) in [
+        (String::new(), None),
+        (String::new(), limited.clone()),
+        (format!("{same} .\n"), None),
+        (format!("{same} <http://e/closed> .\n"), None),
+        (format!("{same} <http://e/closed> .\n"), limited),
+    ] {
+        let options = QueryOptions {
+            ql: ql(true),
+            access: access.clone(),
+            ..QueryOptions::default()
+        };
+        let snapshot = engine(&format!("{data}{more}")).snapshot();
+        let rows = evaluate(&snapshot, &parse(query).unwrap(), &options).map(|a| a.rows.len());
+        if rows != Ok(1) {
+            wrong.push(format!("{rows:?}, limited {}: {more}", access.is_some()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 const RECORDS: &str = include_str!("ql_pattern/records.txt");
 
 /// Spec: the settings differential's QL records answer their oracle's rows, each on its
