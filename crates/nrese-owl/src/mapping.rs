@@ -21,6 +21,7 @@ use crate::model::{
 use crate::poll::Poll;
 use crate::vocab::Vocabulary;
 use nrese_exec::Stop;
+use nrese_xsd::owl::Facet;
 
 /// What a term of the source is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1027,20 +1028,6 @@ fn data_terms(o: &ReadView, terms: &dyn Terms, poll: &mut Poll<'_>) -> Result<Da
     Ok(out)
 }
 
-/// The facets of the OWL 2 datatype map (*Structural Specification* §4): what a facet
-/// restriction's one statement may say.
-pub const FACETS: [&str; 9] = [
-    "http://www.w3.org/2001/XMLSchema#minInclusive",
-    "http://www.w3.org/2001/XMLSchema#maxInclusive",
-    "http://www.w3.org/2001/XMLSchema#minExclusive",
-    "http://www.w3.org/2001/XMLSchema#maxExclusive",
-    "http://www.w3.org/2001/XMLSchema#length",
-    "http://www.w3.org/2001/XMLSchema#minLength",
-    "http://www.w3.org/2001/XMLSchema#maxLength",
-    "http://www.w3.org/2001/XMLSchema#pattern",
-    "http://www.w3.org/1999/02/22-rdf-syntax-ns#langRange",
-];
-
 /// A class expression whose RDF form has been read, with class operands still to resolve.
 enum ClassRead {
     Known(ExprId),
@@ -1257,8 +1244,9 @@ struct Reader<'a> {
     disjoint_reading: DisjointReading,
     /// [`DECLARATION_KINDS`] by the source's ids.
     declaration_kinds: [(Option<Term>, EntityKind); 9],
-    /// [`FACETS`] by the source's ids.
-    facets: [Option<Term>; 9],
+    /// The datatype map's facets (*Structural Specification* §4), what a facet
+    /// restriction's one statement may say, by the source's ids.
+    facets: [Option<Term>; Facet::ALL.len()],
     /// [`BUILTIN_ANNOTATIONS`] and `owl:versionIRI` by the source's ids, looked up once per
     /// read: [`Self::is_builtin_annotation`] meets them on every assertion.
     builtin_annotations: ([Option<Term>; 9], Option<Term>),
@@ -1473,7 +1461,7 @@ impl<'a> Reader<'a> {
             v,
             disjoint_reading: DisjointReading::Canonical,
             declaration_kinds: DECLARATION_KINDS.map(|(iri, kind)| (terms.iri(iri), kind)),
-            facets: FACETS.map(|iri| terms.iri(iri)),
+            facets: std::array::from_fn(|k| terms.iri(Facet::IRIS[k])),
             builtin_annotations: (
                 BUILTIN_ANNOTATIONS.map(|iri| terms.iri(iri)),
                 terms.iri("http://www.w3.org/2002/07/owl#versionIRI"),

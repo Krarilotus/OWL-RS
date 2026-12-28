@@ -896,7 +896,12 @@ impl<'a, V: ReadView> Validator<'a, V> {
         }
     }
 
-    fn has_datatype(&self, node: TermId, datatype: &str) -> bool {
+    fn has_datatype(
+        &self,
+        node: TermId,
+        datatype: &str,
+        of_the_map: Option<nrese_xsd::owl::Datatype>,
+    ) -> bool {
         if !node.kind().is_literal() {
             return false;
         }
@@ -907,7 +912,8 @@ impl<'a, V: ReadView> Validator<'a, V> {
                 } else {
                     literal.datatype().as_str()
                 };
-                actual == datatype && well_formed(datatype, literal.value(), literal.language())
+                actual == datatype
+                    && well_formed(datatype, of_the_map, literal.value(), literal.language())
             }
             _ => false,
         }
@@ -935,8 +941,10 @@ impl<'a, V: ReadView> Validator<'a, V> {
             Constraint::Class(class) => {
                 each(Component::Class, &mut |v| self.is_instance(v, *class));
             }
-            Constraint::Datatype(datatype) => {
-                each(Component::Datatype, &mut |v| self.has_datatype(v, datatype));
+            Constraint::Datatype(datatype, of_the_map) => {
+                each(Component::Datatype, &mut |v| {
+                    self.has_datatype(v, datatype, *of_the_map)
+                });
             }
             Constraint::NodeKind(kind) => each(Component::NodeKind, &mut |v| {
                 let (iri, blank) = (v.kind() == TermKind::Iri, v.kind() == TermKind::BlankNode);
