@@ -17,18 +17,23 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 # How much a word promises: 1 for one that isn't here, 0 for a refusal, less for no answer at all.
-PROMISE = {"accepted": 3, "complete": 3, "explained": 3, "as asked directly": 3, "consistent": 3, "inconsistent": 3,
+PROMISE = {"accepted": 3, "complete": 3, "explained": 3, "consistent": 3, "inconsistent": 3,
            "sound-only": 2, "not as asked directly": 2, "unknown": 2, "not-assessed": 2, "does not hold": 0.5,
            "no answer in time": -1, "the server ended": -1, "the connection was lost": -1, "unreadable": -1, "not asked": -1}
 # One of these for another, over the same rows, may stand in a group.
 GROUPED = ({"complete", "sound-only", "unsound", "not-certified"}, {"consistent", "unknown", "not-assessed"}, {"inconsistent", "unknown", "not-assessed"})
 DIRECTIONS = ("LESS", "OTHER", "MORE")
 LOSSES = ("LESS", "REFUSED", "SLOWER")
+# What a count's row says (night.py), as the page's word; and what says that nothing is lost. Any other is not known.
+SAYS = {"more": "SLOWER", "gain shrank": "SLOWER", "no longer fits": "REFUSED", "not comparable": "LESS"}
+LEVEL = ("fits", "fewer", "no more", "more, within its bound", "planted")
 CONTROLS = "plain/control"
 # What neither part asks: the page names it every time, as a silent gap reads as "all is well".
 UNASKED = ("time, where a count is blind: threads that wait for each other, many clients, disk, a cold start, several cores",
            "peak and held memory, size on disk", "the number of requests to other servers", "SHACL, access rules, what a write answers",
-           "a store on disk, and one that the last release wrote and the head opens", "long runs")
+           "a store on disk, and one that the last release wrote and the head opens", "long runs",
+           "the library's entailment questions, a /classification stopped early, /explain beyond the hierarchy stores, logs",
+           "a change of .cargo/config.toml by count: it takes its own checkout's for both sides")
 MOST = 12  # lines the page shows of one word; the files have them all
 
 
@@ -132,42 +137,59 @@ def premises(known, counts, asked, missed):
 
 
 def told(file):
-    """What a part says against the release: its word, the question or row, how it stands now, and what a user sees. FILE is an
-    answers job's differences.tsv, or a count's table as JSON (night.py)."""
+    """What a part is of, the release and the head by nine letters, and what it says: a list of the word, the question or row, how
+    it stands now, what a user sees and, of a counted row, the row. FILE: an answers job's differences.tsv, or a count's JSON (night.py)."""
     text = Path(file).read_text(encoding="utf-8")
     if str(file).endswith(".tsv"):
-        for direction, name, what, old, new, entry in (line.split("\t") for line in text.splitlines()):
-            word = "MORE" if direction == "MORE" else "REFUSED" if new.startswith("refused") else "LESS"
-            yield word if entry == "no entry" else "accepted by known.toml", name, new, f"{what}: {old} -> {new}"
-        return
-    for row in json.loads(text)["rows"]:
-        why = "; ".join(row["why"])
-        word = {"more": "SLOWER", "no longer fits": "REFUSED", "not comparable": "LESS", "unsteady": "not known",
-                "no count": "LESS" if why.startswith(("after answered", "after: ")) else "not known"}.get(row["says"])
-        if not word and row["says"] != "planted" and row.get("change", 0) > 0.005:
-            word = "accepted by its bound in night.toml"
-        if word:  # a row the line has too is the head's own where it rose above the line
-            yield word, row["row"], f"{word}{' above the line' * bool(row.get('rose'))}", f"{100 * row['change']:+.2f} % instructions" if "change" in row else why
+        lines = [line.split("\t") for line in text.splitlines()]
+        of = lines.pop(0)[1:] if lines and lines[0][0] == "of" else ["", ""]
+        words = ("MORE" if direction == "MORE" else "REFUSED" if new.startswith("refused") else "LESS" for direction, _, _, _, new, _ in lines)
+        return [x[:9] for x in of], [(word if entry == "no entry" else "accepted by known.toml", name, new, f"{what}: {old} -> {new}", None)
+                                     for word, (_, name, what, old, new, entry) in zip(words, lines)]
+    table, found = json.loads(text), []
+    for row in table["rows"] if table["planted"] == "found" else []:  # else nothing was compared
+        word = SAYS.get(row["says"]) or ("LESS" if row.get("failed") == ["after"] else "not known" if row["says"] not in LEVEL else
+                                         "accepted by its bound in night.toml" if row["says"] != "planted" and row.get("change", 0) > table.get("bound", 0) else
+                                         "not known" if row.get("doubt") else "")
+        sees = "; ".join(dict.fromkeys([*([f"{100 * row['change']:+.2f} % instructions"] if "change" in row else [row["says"], *row["why"]]), *row.get("doubt", [])]))
+        if word:
+            found.append((word, row["row"], word if word == "SLOWER" else f"{sees}, {row.get('answered')}", sees, row))
+    return table["pair"].split(" to ") if table["pair"] else ["", ""], found
+
+
+def rose(row, then, bound):
+    """Whether a slower row stands above the line's by more than its bound, both spreads taken off."""
+    return (1 + row["change"]) / (1 + then["change"]) - 1 - row["spread"] - then["spread"] > (row["bound"] if row["bound"] > 0 else bound)
 
 
 def page(report, count, *line):
     """The page (README.md, "One page"). LINE: the line's newest results, files as `told` reads them. Exit: 1 a loss that the line
     doesn't have, with --cut any loss; else 75 where a part has no verdict; else 0."""
     report, table, cut = Path(report), json.loads(Path(count).read_text(encoding="utf-8")), "--cut" in line
-    says = report.read_text(encoding="utf-8").splitlines() if report.exists() else ["NO VERDICT: the answers job left no report"]
-    mine, found = report.with_name("differences.tsv"), defaultdict(list)
-    has = {(name, new) for file in line if file != "--cut" for _, name, new, _ in told(file)}
-    for word, name, new, what in [*(told(mine) if mine.exists() else ()), *told(count)]:
-        found[word in LOSSES and (name, new) in has, word].append(f"{name}: {what}")
+    says = report.read_text(encoding="utf-8").splitlines() if report.exists() else []
+    mine, found, has, others = report.with_name("differences.tsv"), defaultdict(list), {}, []
+    (of, asked), (pair, counted) = told(mine) if mine.exists() else (["", ""], []), told(count)
+    for file in (file for file in line if file != "--cut"):
+        (release, head), some = told(file)
+        same = release != "" and release in (of[0], pair[0])
+        others.append(f"The line's {'count' if str(file).endswith('.json') else 'answers'}: {head or 'not told'} against {release or 'not told'}{'' if same else ', another release: it excuses nothing'}")
+        has |= {(name, new): row for _, name, new, _, row in some} if same else {}
+    for word, name, new, sees, row in asked + counted:
+        old = word in LOSSES and (name, new) in has and not (word == "SLOWER" and rose(row, has[name, new], table["bound"]))
+        found[old, word].append(f"{name}: {sees}")
     lost = {old: [(word, found[old, word]) for word in LOSSES if found[old, word]] for old in (False, True)}
-    print(f"{table['pair'] or 'no count'}: does this head lose anything against the last release?")
+    print("\n".join([f"{table['pair'] or 'no count'}: does this head lose anything against the last release?", *others]))
     for title, some in (("New with this head", lost[False]), ("The line has it already", lost[True]),
                         ("Fails nobody", [(word, some) for (_, word), some in found.items() if word not in LOSSES])):
         print(f"\n{title}{':' if some else ': nothing'}")
         for word, lines in some:
             print("\n".join([f"{word}: {len(lines)}", *(f"    {x}" for x in lines[:MOST]), *["    ..."] * (len(lines) > MOST)]))
-    why = [x for x in says if x.startswith(("NO VERDICT", "ENTRY"))] + [f"NO VERDICT: the count: {table['planted'] or 'it has no figures'}"] * (table["planted"] != "found")
-    print("\n".join(["", *(x for x in says if x.startswith("NOT ASKED")), *(f"NOT ASKED: {crate}: no counted row runs it" for crate in table.get("without", [])),
+    why = [x for x in says if x.startswith(("NO VERDICT", "ENTRY"))]
+    # A report that was cut off, or that says more than its list, must not read as "nothing lost".
+    if not why and (not mine.exists() or says[-1:] not in (["DIFFERENT"], ["ALIKE, MORE OR LISTED"]) or says[-1] == "DIFFERENT" and not any(x[0] in LOSSES for x in asked)):
+        why = ["NO VERDICT: the answers' report isn't whole"]
+    why += [f"NO VERDICT: the count: {table['planted'] or 'it has no figures'}"] * (table["planted"] != "found")
+    print("\n".join(["", *(x for x in says if x.startswith(("NOT ASKED", "left out", "answered by neither"))), *(f"NOT ASKED: {crate}: no counted row runs it" for crate in table.get("without", [])),
                      *(f"NOT ASKED: {kind}" for kind in UNASKED), "", *why]))
     print("LESS THAN THE RELEASE" if lost[False] or cut and lost[True] else "" if why else "NOTHING LOST in what was asked")
     return 1 if lost[False] or cut and lost[True] else 75 if why else 0
@@ -204,7 +226,7 @@ def main(answers, asked, commit, candidate):
     missed = [n for n, c in controls.items() if "planted" in c and n not in differences]
     text_of = lambda path: subprocess.run(["git", "show", f"{commit}:{path}"], capture_output=True, encoding="utf-8").stdout
     left, wrong = unlisted(differences.values(), known.get("entry", []), {n: c["new"] for n, c in controls.items() if n not in missed}, asked, text_of)
-    Path(answers).with_name("differences.tsv").write_text("".join("\t".join(
+    Path(answers).with_name("differences.tsv").write_text(f"of\t{commit}\t{candidate}\n" + "".join("\t".join(
         [d["direction"], d["id"], d["what"], d["old"], d["new"], "no entry" if d in left else "listed"]) + "\n" for d in differences.values()), encoding="utf-8")
     for d in left:
         groups[DIRECTIONS.index(d["direction"]), d["input"], d["what"], d["group"]].append(d)

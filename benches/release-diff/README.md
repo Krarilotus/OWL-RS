@@ -10,7 +10,8 @@ instructions each takes for the catalogue's cases ([count](../count/README.md)).
 
 By default the head is this checkout's, and the release is the one [night.toml](../count/night.toml) names. The answers are
 asked whole, or by the inputs named. Counted are the rows of the crates that the head changes on the line, or all rows where
-the head is on it or changes a dependency, a build setting or the compiler. Both jobs are shareable, on any Linux host for tests.
+the head is on it or changes a dependency (a new version number is one), a build setting or the compiler. Another compiler or release
+profile than the release's gives no count, only the answers: the two sides would differ by more than their code. Both jobs are shareable, on any Linux host for tests.
 A head that changes nothing on the line that the product is built from sends no job: the command says so, prints no name, and
 ends with 0, which then means "nothing to compare" and not "nothing lost".
 
@@ -18,16 +19,17 @@ ends with 0, which then means "nothing to compare" and not "nothing lost".
 
 | Word | Means |
 |---|---|
-| LESS | fewer rows, a weaker word, or another answer |
+| LESS | fewer rows, a weaker word, or another answer; a counted row that has no count on the head alone |
 | REFUSED | an error where there was an answer, or a memory limit that no longer suffices |
 | SLOWER | a counted row beyond its bound. The count flags it; how much time it is, only a clock says |
-| MORE, accepted, not known | printed, and fail nobody: a row won, a difference that `known.toml` or a row's own bound accepts, a row whose equal runs lie too far apart |
+| MORE, accepted, not known | printed, and fail nobody: a row won, a difference that `known.toml` or a row's own bound accepts; a row whose equal runs lie too far apart, that has no count on the release, that took another route than its own, or that only a time can judge |
 | NOT ASKED | the kinds that neither part asks, by name, the inputs left out, and the head's crates that no counted row runs |
 
 **Two lists: "new with this head" and "the line has it already".** The second comes from LINE, the line's newest results: an answers
-job's `differences.tsv` and a count's JSON (`night.sh report JOB --json`). The command ends with 1 for a loss in the first list,
-with `--cut`, for a release, for one in either; else with 75 where a part has no verdict, else with 0. A counted row that the line
-has lost too is the head's own again where it rose above the line.
+job's `differences.tsv` and a count's JSON (`night.sh report JOB --json`). The page says which commit each is of; one against another
+release excuses nothing. The command ends with 1 for a loss in the first list, with `--cut`, for a release, for one in either; else
+with 75 where a part has no verdict or an entry of `known.toml` no longer holds, else with 0. A counted row that the line has lost too
+is the head's own again where it stands above the line's figure by more than its bound.
 
 ## The answers alone
 
@@ -45,10 +47,10 @@ reason. `fleet results SET-answers` has its report.txt, differences.tsv and answ
 | Input | Data | Settings | Questions |
 |---|---|---|---|
 | `plain/dump`, `union/dump`, `owl2-rl/dump`, `owl2-ql/dump` | the random data sets of the differential tests ([the dump](../oracle/README.md)); under `union` in two named graphs; under a regime with a few schema statements | reasoning off, off with the union default graph, `owl2-rl`, `owl2-ql` | the tests' random queries |
-| `plain/service` | the same | reasoning off | each query through `SERVICE` to the server itself, held against its own direct answer |
+| `plain/service` | the same | reasoning off | each query through `SERVICE` to the server itself, held against its own direct answer; its word is compared too |
 | `plain/witness`, `owl2-ql/witness` | a small store each, in `known.toml` | reasoning off, `owl2-ql` | single questions beside the drawn ones |
 | `plain/replayed`, `owl2-rl/replayed` | the same by writes: some loaded, the rest inserted, other statements put in and taken out again; no `owl:inverseOf`, as OWL 2 has none for literals | reasoning off, `owl2-rl` | the same, also held against the same data loaded at once |
-| `plain/shipped` | the same as `plain/dump` | as shipped: only the port, the folder and the reasoning are given | the same |
+| `plain/shipped` | the same as `plain/dump` | as shipped, in memory: only the port, the folder and the reasoning are given beside that | the same |
 | `MODE/grid` | every datatype in up to eight small stores: named, with a value, with an impossible one, beside a class hierarchy | `owl2-dl`, `owl2-rl`, `owl2-ql` | reads, the store's consistency; under `owl2-dl` also `/classification` and `/realisation`; `/explain` in the hierarchy stores |
 | `MODE/w3c` | the W3C OWL 2 test cases' ontologies, as published, without their imports | the same | every statement, and up to 12 names of each as a class and as a property |
 | `MODE/random` | 300 random ontologies, by the generator and sizes of the DL oracle check | the same | two to four random patterns each |
@@ -91,8 +93,7 @@ another question, so a row lost behind `SERVICE` is there to find whatever the r
 
 ## What it can't see
 
-The library's own entailment questions, a `/classification` stopped early, `/explain` beyond the hierarchy stores, speed, logs, SHACL,
-access rules, what a write answers, stores on disk, upgrades and long runs. The page names these kinds each time. The W3C SPARQL cases aren't asked: they have their own suite. Ten W3C
+The page names every time what neither part asks (`UNASKED` in [verdict.py](verdict.py)). The W3C SPARQL cases aren't asked: they have their own suite. Ten W3C
 ontologies are left out by name in [cases.py](cases.py): the last release's server ended or stayed silent on nine of them, and one
 passes the run's memory cap of 3 GiB a server. A fault both releases have doesn't show. Some stores ask little: 131 of the 456 W3C ontologies have no name to ask about, only every
 statement and their state, and under `owl2-dl` both releases refuse 110 of them and 43 of the random ones.

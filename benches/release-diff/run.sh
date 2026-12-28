@@ -18,19 +18,24 @@ fleet_ready || exit 2
 tmp=$(mktemp -d)
 trap 'rm -rf -- "${tmp:?}"' EXIT
 if [ "${1:-}" = report ] && [ $# -ge 2 ]; then
-  set=${2#set:} best=(); shift 2
+  set=${2#set:}; shift 2
+  for file; do [ "$file" = --cut ] || (cd "$from" && [ -f "$file" ]) || { fleet_say "no such file: $file"; exit 2; }; done
   state=$(fleet_job_now "$set-answers")
   case $state in done | failed | never | lost | cancelled) ;; *) fleet_say "$set-answers hasn't ended: it is ${state:-not known}"; exit 3 ;; esac
   answers=$(timeout --kill-after=10 300 "$fleet_bin" results "$set-answers" --json 2> /dev/null | fleet_field path)
   cd "$from" || exit 2
-  for file; do case $file in *.json) best=(--best "$file") ;; esac; done
-  bash "$root/benches/count/night.sh" report "$set-count" --json "${best[@]}" > "$tmp/count.json" || exit
+  bash "$root/benches/count/night.sh" report "$set-count" --json > "$tmp/count.json" || exit
   python "$root/benches/release-diff/verdict.py" page "${answers:-$tmp}/report.txt" "$tmp/count.json" "$@"
   exit
 fi
 read -r release _ < <(python benches/count/night.py release)
 head=$(git rev-parse -q --verify "${1:-HEAD}^{commit}") && release=$(git rev-parse -q --verify "${2:-$release}^{commit}") \
   && line=$(git merge-base "$head" refs/remotes/origin/refactor/engine-v2) || { fleet_say "no such commit, or no line to compare with"; exit 2; }
+for input in ${3:+${3//,/ }}; do
+  [ "$input" = all ] || grep -q "^\"$input\" = " benches/release-diff/known.toml || { fleet_say "no such input: $input (known.toml has them)"; exit 2; }
+done
+made() { { git show "$1:rust-toolchain.toml"; git show "$1:Cargo.toml" | awk '/^\[/ { on = /^\[profile\.release/ } on && !/^(#|$)/'; } 2> /dev/null; }
+[ "$(made "$release")" = "$(made "$head")" ] || fleet_say "another compiler or release profile than the release's: the count refuses such a pair, so there will be no verdict on it"
 crates=all
 if [ "$line" != "$head" ]; then
   crates=$(git diff --name-only "$line" "$head" -- crates | sed -nE 's#^crates/(rdf/)?(nrese-[^/]+)/(src/|Cargo).*#\2#p' | sort -u | paste -sd,)

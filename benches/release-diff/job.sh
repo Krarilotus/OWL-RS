@@ -47,5 +47,6 @@ awk '{ printf "peak %d MiB\n", $1 / 1048576 }' "/sys/fs/cgroup$(cut -d: -f3 /pro
 python3 benches/release-diff/verdict.py "$out/answers.jsonl.gz" "$out/asked.json" "$release" "$candidate" > "$out/report.txt" 2> "$out/logs/verdict.log"
 end=$?
 [ -s "$out/logs/verdict.log" ] && no_verdict "the comparison failed: $(tail -1 "$out/logs/verdict.log")"
+case $end in 0 | 1 | 75) ;; *) no_verdict "the comparison ended with $end" ;; esac
 head -c 20000 "$out/report.txt"
 exit $end

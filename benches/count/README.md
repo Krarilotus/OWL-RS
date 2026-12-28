@@ -126,7 +126,7 @@ which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh 
 - **The route:** where a side's plan lacks an operator the row names, the row says so beside its figure, which
   may then show nothing of what the row is there for.
 - **What both sides share:** the perf lab, the runner and `.cargo/config.toml` come from the commit you
-  submit from. So a head without this tool can be counted, if it is in your history.
+  submit from. So a head without this tool can be counted too, also one that isn't in your history.
 - **One commit against itself** (`COUNT_BEFORE=X night.sh X`) checks the tool and shows the spread.
 - **Hosts:** any Linux host on x86-64; the job brings valgrind exactly as `job-parts.sh` pins it. Shown on Ubuntu
   24.04, with 6 and with 16 cores; a job takes an hour to an hour and a half. A table's last line names the host: leave it out

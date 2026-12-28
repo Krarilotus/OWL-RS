@@ -126,14 +126,16 @@ class Server(server.Server):
                 break
             planted = ask.get("planted") if self.arm.startswith("candidate") else None
             told[ask["id"]] = answer = self.ask(ask, planted or ask.get("query"))
-            if "direct" in ask and not answer["word"].startswith(("refused", "the ", "no answer", "unreadable")):
-                alike = sorted(map(repr, answer["rows"])) == sorted(map(repr, self.ask(ask, ask["direct"])["rows"]))
-                answer["word"] = "as asked directly" if alike else "not as asked directly"
-            if self.beside and not answer["word"].startswith(("refused", "the ", "no answer", "unreadable")):
-                here, self.api = self.api, self.beside
-                once, self.api = self.ask(ask, ask["query"]), here
-                if (once["word"], sorted(map(repr, once["rows"]))) != (answer["word"], sorted(map(repr, answer["rows"]))):
-                    answer["word"] = "not as loaded at once"
+            here, held = self.api, [(self.api, ask["direct"], "not as asked directly")] if "direct" in ask else []
+            for api, text, apart in held + ([(self.beside, ask["query"], "not as loaded at once")] if self.beside else []):
+                if answer["word"].startswith(("refused", "the ", "no answer", "unreadable")):
+                    break
+                self.api = api
+                other, self.api = self.ask(ask, text), here
+                if other["word"] == LATE:  # nothing to hold it against: asked again as any late one is
+                    told[ask["id"]] = answer = other
+                elif sorted(map(repr, other["rows"])) != sorted(map(repr, answer["rows"])) or api != here and other["word"] != answer["word"]:
+                    answer["word"] = apart
         for api in filter(None, (self.api, self.beside)):
             self.send("DELETE", api)
         self.revived(case, told)

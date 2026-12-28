@@ -315,11 +315,12 @@ def judge(counts: dict, name: str, plan: dict, asked: dict, last: bool = False) 
     apart = ["as many rows on both sides, but not the same ones"] if row.get("compare") != "rows" and len({once.get("digest") for once in answered.values()}) > 1 else []
     if "fits" in row and not wrong and not apart:
         says = {(): "fits", ("after",): "no longer fits"}.get(tuple(refused), "no count")
-        return says != "no count", {"says": says, "why": [f"{side} at {row['fits']:,} bytes: {why}" for side, why in refused.items()] + off_route(row, answered)}
+        doubt = off_route(row, answered)
+        return says != "no count", {"says": says, "doubt": doubt, "why": [f"{side} at {row['fits']:,} bytes: {why}" for side, why in refused.items()] + doubt}
     wrong += [f"{side}: {why}" for side, why in refused.items()]
     sides = [] if wrong or "fits" in row else [per_call(counts, side, name, row, plan["runs"]) for side in SIDES]
     if wrong := wrong + [why for why in sides if isinstance(why, str)]:
-        return False, {"says": "no count", "why": wrong}
+        return False, {"says": "no count", "why": wrong, "failed": [side for side in SIDES if any(one.startswith(side) for one in wrong)]}
     if not sides:
         return False, {"says": "not comparable", "why": apart}
     (old, old_apart, before), (new, new_apart, after) = sides
@@ -330,7 +331,8 @@ def judge(counts: dict, name: str, plan: dict, asked: dict, last: bool = False) 
     counted = {"ratio": new / old, "spread": spread, "answered": after + whole}
     if apart:
         return False, {"says": "not comparable", "why": apart, **counted}
-    return says != "unsteady", {**counted, "says": says, "change": change, "before": old, "after": new, "why": [why] * bool(why) + off_route(row, found)}
+    doubt = off_route(row, found)
+    return says != "unsteady", {**counted, "says": says, "change": change, "before": old, "after": new, "doubt": doubt, "why": [why] * bool(why) + doubt}
 
 
 def plant(rows: dict, found: dict) -> str | None:
@@ -477,7 +479,7 @@ def labs(out: Path) -> str:
 def night(job_id: str, given: object, best: list[str] = ()) -> dict:
     """The report of JOB from the fleet's answer, as data: its pair, tools, and every row in the table's order, each held
     against its best in the files BEST, earlier reports."""
-    said = {"job": job_id, "pair": "", "itself": False, "where": "", "tool": "", "lab": "", "labs": "", "planted": "", "crates": "all", "without": [], "start": "", "release": release(), "first": None, "rows": []}
+    said = {"job": job_id, "pair": "", "itself": False, "where": "", "tool": "", "lab": "", "labs": "", "planted": "", "crates": "all", "without": [], "bound": BOUND, "start": "", "release": release(), "first": None, "rows": []}
     given, rows, tool = given if isinstance(given, dict) else {}, listed(), ""
     said["of"] = len(rows)
     state = (given.get("result") or {}).get("state")
@@ -532,6 +534,7 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
         row = {"row": name, "case": rows[name].get("case", "landing"), "crates": rows[name]["crates"], "bound": rows[name]["bound"],
                "definition": {x: y for x, y in rows[name].items() if x not in BESIDE} | {"texts": made_of(rows[name], files)}, "time": "no time here", "compared": compared, **row}
         row |= {"first": against_first(row, tag, nights)} if said["first"] else {}
+        row["doubt"] = row.get("doubt", []) + [TIMED] * (row["time"] == TIMED)  # why a level figure may say nothing
         said["rows"].append(row | above_best(row, nights, said["lab"]))
     said["changed"] = not nights and any(why.endswith(OTHERWISE) for why in left) and any("ratio" in row for row in said["rows"])
     said["best"] = "; ".join([f"{sum('best' in row for row in said['rows'])} of {len(rows)} rows have a best to compare with, from {len(nights)} earlier tables",
@@ -546,7 +549,7 @@ def table(said: dict) -> str:
     short, rows = said["release"]["commit"][:9], said["rows"]
     pair = said["pair"].replace(short, f"{said['release']['name']} ({short})")
     more, within, unknown = (sum(row["says"] in says for row in rows) for says in (MORE, ("more, within its bound",), UNKNOWN))
-    astray = sum("took another route" in " ".join(row.get("why", [])) for row in rows)
+    astray = sum("took another route" in " ".join(row["doubt"]) for row in rows)
     part = "" if said["crates"] == "all" else f"Only {said['crates']}{f', no row runs ' * bool(said['without'])}{', '.join(said['without'])}: "
     of = f" of {said['of']}" if part else ""
     held = [row["rose"] for row in rows if "rose" in row]
