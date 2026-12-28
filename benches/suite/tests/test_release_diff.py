@@ -391,6 +391,7 @@ class Page(unittest.TestCase):
     LOST = ("LESS", "plain/dump/d1#q1", "complete; 1 rows gone, 0 rows new", "complete, 2 rows aa", "complete, 1 rows bb", "no entry")
     DEARER = {"row": "star", "says": "more", "change": 0.02}
     FAILED = {"row": "star", "says": "no count", "why": ["after, 200 calls, run 1: exit 124, 0 instructions"], "failed": ["after"]}
+    OTHER = {"row": "star", "says": "not comparable", "why": ["as many rows on both sides, but not the same ones"], "answered": ["rows 7", "d"]}
 
     def test_a_loss_is_the_heads_own_unless_the_line_has_the_same_one(self):
         other = (*self.LOST[:4], "complete, 0 rows cc", "no entry")
@@ -400,6 +401,9 @@ class Page(unittest.TestCase):
                                       ("SLOWER", {"rows": [self.DEARER | {"change": 0.03, "spread": 0.004}]}, {"line_rows": [self.DEARER | {"spread": 0.003}]}, 0),
                                       ("SLOWER", {"rows": [self.DEARER | {"says": "gain shrank", "bound": -0.95}]}, {}, 1), ("LESS", {"rows": [self.FAILED]}, {}, 1),
                                       ("LESS", {"rows": [self.FAILED]}, {"line_rows": [self.FAILED]}, 0), ("LESS", {"rows": [self.FAILED]}, {"line_rows": [self.FAILED | {"why": ["after answered rows 5, not 7"]}]}, 1),
+                                      # The same loss, whatever figures its sentence has this time.
+                                      ("LESS", {"rows": [self.FAILED]}, {"line_rows": [self.FAILED | {"why": ["after, 200 calls, run 3: exit 1, 812345 instructions"], "doubt": ["to be timed"]}]}, 0),
+                                      ("LESS", {"rows": [self.OTHER]}, {"line_rows": [self.OTHER | {"doubt": ["to be timed"]}]}, 0), ("LESS", {"rows": [self.OTHER]}, {"line_rows": [self.OTHER | {"answered": ["rows 7", "e"]}]}, 1),
                                       ("SLOWER", {"rows": [self.DEARER]}, {}, 1), ("REFUSED", {"rows": [{"row": "fits", "says": "no longer fits"}]}, {}, 1),
                                       ("LESS", {"rows": [self.FAILED | {"why": ["after answered rows 5, not 7"]}]}, {}, 1)):
             with self.subTest(word=word, line=line):
@@ -434,7 +438,8 @@ class Page(unittest.TestCase):
     def test_the_lines_results_are_of_the_same_release_or_excuse_nothing(self):
         ended, text = self.page(answers=[self.LOST], line_answers=[self.LOST], of="d" * 40)
         self.assertEqual(ended, 1, text)
-        self.assertIn("ddddddddd", text)
+        self.assertIn("ddddddddd, another release", text)
+        self.assertIn("doesn't tell", self.page(of="")[1])
         self.assertIn("ccccccccc", self.page()[1], "the page says what the line's results are of")
 
 
@@ -497,10 +502,10 @@ class Command(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout, self.kept.exists()), (0, "", False), done.stderr)
 
     def test_an_input_that_nobody_knows_sends_nothing(self):
-        for named, sent in (("owl2-dl/gird", False), ("owl2-dl/grid,owl2-dl/w3c", True)):
+        for named, sent in (("owl2-dl/gird", False), ("owl2-dl/g.*", False), ("owl2-dl/grid,owl2-dl/w3c", True)):
             done = self.run_sh(self.line, self.release, named)
             self.assertEqual((done.returncode, self.kept.exists()), (0, True) if sent else (2, False), done.stderr)
-            self.assertIn("" if sent else "owl2-dl/gird", done.stderr)
+            self.assertIn("" if sent else named, done.stderr)
 
     def test_a_head_that_the_count_will_refuse_is_told_so(self):
         for file, text, told in (("rust-toolchain.toml", "another", True), ("Cargo.toml", "[profile.release]\nlto = false\n", True), ("Cargo.toml", "[dependencies]\n", False)):
