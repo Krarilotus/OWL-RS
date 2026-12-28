@@ -824,8 +824,8 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     // pending state's own.
     let indexed = by_index(snapshot);
     let equal = indexed.is_none();
-    let recorded = left_out && (!pending || PendingAnswers::plain(store, at));
-    if let Some(why) = indexed.filter(|why| why.is_some() || recorded) {
+    let recorded = || left_out && (!pending || PendingAnswers::plain(store, at));
+    if let Some(why) = indexed.filter(|why| why.is_some() || recorded()) {
         keep(&why);
         return why;
     }

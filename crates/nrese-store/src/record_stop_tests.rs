@@ -91,7 +91,8 @@ fn after_a_read_stopped_in_its_record_check_the_sessions_next_read_takes_the_rec
 /// Spec: whether pending changes keep their base's record matters to a status under `owl2-dl`
 /// alone, so a read inside a transaction asks it there and under no other mode; not for a
 /// reader of some graphs, who is told no such status and would learn from the time it takes
-/// what a graph it can't read says; and not for a read of the asserted statements, which has none.
+/// what a graph it can't read says; not for a read of the asserted statements, which has none;
+/// and not beside an equality, where the ontology alone decides that status.
 #[test]
 fn only_a_read_told_a_status_under_owl2_dl_asks_whether_its_changes_keep_the_record() {
     let some = ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
@@ -104,27 +105,27 @@ fn only_a_read_told_a_status_under_owl2_dl_asks_whether_its_changes_keep_the_rec
         ..nrese_sparql::GraphAccess::default()
     }));
     let reads = [
+        (ReasoningMode::Owl2Dl, ReadScope::All, "", true),
+        (ReasoningMode::Owl2Rl, ReadScope::All, "", true),
+        (ReasoningMode::Owl2Dl, some, "", true),
+        (ReasoningMode::Owl2Dl, ReadScope::All, "", false),
         (
             ReasoningMode::Owl2Dl,
             ReadScope::All,
-            ReadModel::Materialised,
+            ":a owl:sameAs :b .",
+            true,
         ),
-        (
-            ReasoningMode::Owl2Rl,
-            ReadScope::All,
-            ReadModel::Materialised,
-        ),
-        (ReasoningMode::Owl2Dl, some, ReadModel::Materialised),
-        (ReasoningMode::Owl2Dl, ReadScope::All, ReadModel::Asserted),
     ];
-    let asked = reads.map(|(mode, scope, model)| {
+    let asked = reads.map(|(mode, scope, beside, inferences)| {
         let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
         let reasoner = ReasonerService::new(ReasonerConfig::for_mode(mode));
         let pipeline = MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
         let update = |text: &str| SparqlUpdateRequest::new(format!("{PREFIXES}{text}"));
         pipeline
             .apply(
-                MutationCommand::Update(update("INSERT DATA { :rex a :Pet . }")),
+                MutationCommand::Update(update(&format!(
+                    "INSERT DATA {{ :rex a :Pet . {beside} }}"
+                ))),
                 &Requester::all(),
                 &MutationTicket::new(),
             )
@@ -136,7 +137,10 @@ fn only_a_read_told_a_status_under_owl2_dl_asks_whether_its_changes_keep_the_rec
         });
         let text = format!("{PREFIXES}ASK {{ :fido a :Pet }}");
         let mut request = crate::SparqlQueryRequest::new(text, scope);
-        request.read_model = Some(model);
+        request.read_model = Some(match inferences {
+            true => ReadModel::Materialised,
+            false => ReadModel::Asserted,
+        });
         let prepared = store.prepare_query(&request).unwrap();
         let ops = vec![StatementOp::Update(update(
             "INSERT DATA { :fido a :Pet . }",
@@ -157,8 +161,8 @@ fn only_a_read_told_a_status_under_owl2_dl_asks_whether_its_changes_keep_the_rec
     });
     assert_eq!(
         asked,
-        [true, false, false, false],
-        "under owl2-dl, under owl2-rl, under owl2-dl for a reader of some graphs and without \
-         inferences"
+        [true, false, false, false, false],
+        "under owl2-dl, under owl2-rl, under owl2-dl for a reader of some graphs, without \
+         inferences and beside an equality"
     );
 }
