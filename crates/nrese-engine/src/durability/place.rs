@@ -670,7 +670,7 @@ pub fn sync_file(path: &Path) -> std::io::Result<()> {
         super::fault::SYNCED.with_borrow_mut(|synced| synced.push(path.to_path_buf()));
     }
     #[cfg(feature = "fault-points")]
-    crate::fault_points::file_sync(path);
+    crate::fault_points::file_step(path);
     OpenOptions::new().write(true).open(path)?.sync_all()
 }
 
@@ -692,6 +692,8 @@ pub fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
+    #[cfg(feature = "fault-points")]
+    crate::fault_points::file_step(to);
     sync_dir(to.parent().unwrap_or_else(|| Path::new(".")))
 }
 

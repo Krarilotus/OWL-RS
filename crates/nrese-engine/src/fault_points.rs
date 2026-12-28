@@ -320,25 +320,26 @@ pub(crate) fn counted_dir_sync_fails(dir: &Path) -> bool {
 }
 
 thread_local! {
-    /// The file before whose next sync a test's step runs.
-    static BEFORE_FILE_SYNC: RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> =
+    /// The file at whose next durable step a test's step runs.
+    static AT_FILE_STEP: RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> =
         const { RefCell::new(None) };
 }
 
-/// Runs `step` once on this thread, just before the next sync through [`crate::place`] of the
-/// file `file` (compared by name in its directory's canonical path; it need not exist yet).
-pub fn before_file_sync(file: &Path, step: impl FnOnce() + 'static) {
-    BEFORE_FILE_SYNC.set(Some((file.to_path_buf(), Box::new(step))));
+/// Runs `step` once on this thread at the next durable step through [`crate::place`] on the
+/// file `file`: just before its sync, or just after a copy placed it under that name (compared
+/// by name in its directory's canonical path; it need not exist yet).
+pub fn at_file_step(file: &Path, step: impl FnOnce() + 'static) {
+    AT_FILE_STEP.set(Some((file.to_path_buf(), Box::new(step))));
 }
 
-/// The step [`before_file_sync`] set for the sync of `file`, run.
+/// The step [`at_file_step`] set for a durable step on `file`, run.
 #[cfg(feature = "fault-points")]
-pub(crate) fn file_sync(file: &Path) {
+pub(crate) fn file_step(file: &Path) {
     let canonical = |path: &Path| {
         let dir = path.parent()?.canonicalize().ok()?;
         Some(dir.join(path.file_name()?))
     };
-    let step = BEFORE_FILE_SYNC.with_borrow_mut(|armed| {
+    let step = AT_FILE_STEP.with_borrow_mut(|armed| {
         let (armed_file, _) = armed.as_ref()?;
         (canonical(armed_file)? == canonical(file)?).then(|| armed.take())?
     });

@@ -1,6 +1,6 @@
-//! A restore an operator starts, stopped during the copy of its image (a second process of this
-//! test binary that ends there): never opened as an empty store, and the same restore again goes
-//! on (`docs/ops/backups.md`, restoring).
+//! A restore an operator starts, stopped during the copy of its image or once the image has its
+//! name (a second process of this test binary that ends there): never opened as an empty store,
+//! and the same restore again goes on (`docs/ops/backups.md`, restoring).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,15 +10,16 @@ use nrese_engine::EngineError;
 use nrese_store::{StoreConfig, StoreError, StoreService, restore_image, restore_until};
 use tempfile::tempdir;
 
-/// The restore a second process runs and ends in: `<kind>\n<backup>\n<target>`.
+/// The restore a second process runs and ends in: `<kind>\n<stop>\n<backup>\n<target>`.
 const STOPPED: &str = "NRESE_TEST_STOPPED_RESTORE";
 
-/// The second process's exit where its restore was stopped during the image's copy.
+/// The second process's exit where its restore was stopped.
 const STOPPED_CODE: i32 = 7;
 
 /// In a second process ([`stopped`]): runs the restore [`STOPPED`] names and exits with
-/// [`STOPPED_CODE`] just before the copy of its image is synced, with 4 where the restore ends
-/// otherwise. In a test run (no variable) it does nothing.
+/// [`STOPPED_CODE`] at its stop: `copy`, just before the copy of its image is synced, or
+/// `named`, just after the image has its name; with 4 where the restore ends otherwise. In a
+/// test run (no variable) it does nothing.
 #[test]
 fn a_restore_this_process_stops() {
     let Ok(job) = std::env::var(STOPPED) else {
@@ -26,11 +27,15 @@ fn a_restore_this_process_stops() {
     };
     let mut lines = job.lines();
     let kind = lines.next().unwrap_or_default().to_owned();
+    let stop = lines.next().unwrap_or_default().to_owned();
     let backup = PathBuf::from(lines.next().unwrap_or_default());
     let target = PathBuf::from(lines.next().unwrap_or_default());
     let manifest = nrese_store::read_manifest(&backup).unwrap();
-    let copying = target.join(format!("{}.placing", manifest.file));
-    nrese_engine::fault_points::before_file_sync(&copying, || std::process::exit(STOPPED_CODE));
+    let at = match stop.as_str() {
+        "copy" => target.join(format!("{}.placing", manifest.file)),
+        _ => target.join(&manifest.file),
+    };
+    nrese_engine::fault_points::at_file_step(&at, || std::process::exit(STOPPED_CODE));
     let ended = match kind.as_str() {
         "image" => restore_image(&backup, &target).map(|_| ()),
         "until" => restore_until(&backup, &target, &[], None, None).map(|_| ()),
@@ -41,8 +46,9 @@ fn a_restore_this_process_stops() {
 }
 
 /// How a second process of this test binary ended, which ran a restore of `kind` (`image`,
-/// `until` without logs, `point` with a revision to stop at) from `backup` into `target`.
-fn stopped(kind: &str, backup: &Path, target: &Path) -> Option<i32> {
+/// `until` without logs, `point` with a revision to stop at) from `backup` into `target` and was
+/// to end at `stop` ([`a_restore_this_process_stops`]).
+fn stopped(kind: &str, stop: &str, backup: &Path, target: &Path) -> Option<i32> {
     std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -53,7 +59,7 @@ fn stopped(kind: &str, backup: &Path, target: &Path) -> Option<i32> {
         ])
         .env(
             STOPPED,
-            format!("{kind}\n{}\n{}", backup.display(), target.display()),
+            format!("{kind}\n{stop}\n{}\n{}", backup.display(), target.display()),
         )
         .status()
         .unwrap()
@@ -89,37 +95,40 @@ fn restore(kind: &str, backup: &Path, target: &Path) -> Result<(), StoreError> {
 }
 
 /// Spec (`docs/ops/backups.md`, restoring): a restore of an image alone, by `restore_image` and
-/// by `restore_until` without logs, stopped during its image's copy (its process ends there),
-/// leaves its directory refused by the next open as an unfinished restore, not opened as an
-/// empty store; the same restore again succeeds, and the store holds the image's statement.
+/// by `restore_until` without logs, stopped (its process ends) during its image's copy or once
+/// the image has its name and before the restore is done, leaves its directory refused by the
+/// next open as an unfinished restore, not opened as an empty store; the same restore again
+/// succeeds, and the store holds the image's statement. Every row is checked.
 #[test]
 fn a_plain_restore_stopped_during_its_copy_is_refused_and_the_same_again_goes_on() {
     let root = tempdir().unwrap();
     let backup = image(root.path());
     let mut wrong = Vec::new();
-    for kind in ["image", "until"] {
-        let target = root.path().join(kind);
-        let code = stopped(kind, &backup, &target);
-        assert_eq!(
-            code,
-            Some(STOPPED_CODE),
-            "{kind}: the set-up: stopped in the copy"
-        );
+    for (kind, stop) in [
+        ("image", "copy"),
+        ("until", "copy"),
+        ("image", "named"),
+        ("until", "named"),
+    ] {
+        let row = format!("{kind} stopped at {stop}");
+        let target = root.path().join(format!("{kind}-{stop}"));
+        let code = stopped(kind, stop, &backup, &target);
+        assert_eq!(code, Some(STOPPED_CODE), "{row}: the set-up: stopped");
         match StoreService::new(StoreConfig::on_disk(&target)) {
             Err(StoreError::Engine(EngineError::UnfinishedRestore)) => {}
-            Err(error) => wrong.push(format!("{kind}: the open: {error}")),
+            Err(error) => wrong.push(format!("{row}: the open: {error}")),
             Ok(store) => wrong.push(format!(
-                "{kind}: opened, {} quads",
+                "{row}: opened, {} quads",
                 store.stats().unwrap().quad_count
             )),
         }
         if let Err(error) = restore(kind, &backup, &target) {
-            wrong.push(format!("{kind}: the same restore again: {error}"));
+            wrong.push(format!("{row}: the same restore again: {error}"));
             continue;
         }
         if !holds(&target) {
             wrong.push(format!(
-                "{kind}: the restored store lacks the image's statement"
+                "{row}: the restored store lacks the image's statement"
             ));
         }
     }
@@ -134,7 +143,7 @@ fn a_plain_restore_doesnt_take_over_a_point_in_time_restores_mark() {
     let root = tempdir().unwrap();
     let backup = image(root.path());
     let target = root.path().join("point");
-    let code = stopped("point", &backup, &target);
+    let code = stopped("point", "copy", &backup, &target);
     assert_eq!(code, Some(STOPPED_CODE), "the set-up: stopped in the copy");
     for kind in ["image", "until"] {
         assert!(
