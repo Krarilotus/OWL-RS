@@ -784,8 +784,14 @@ async fn removing_repository_during_import_rebuild_ends_not_found_unserved_and_r
     .await;
 
     // `true`: the rebuild was held until now, so the DELETE was answered without waiting for
-    // it. A DELETE that waits is answered only once the hold ends by itself (after 60 s).
-    let held_until_release = hold.release(DEADLINE);
+    // it. A DELETE that waits for the rebuild to end is answered only once the hold ends by
+    // itself (after 60 s).
+    assert!(
+        hold.release(DEADLINE),
+        "the rebuild must still be held when the DELETE has been answered: it isn't if the \
+         DELETE waited for the rebuild (or if this machine took more than 60 s from the hold to \
+         here)"
+    );
 
     let finished_job = wait_for_job_end(&app, &job_path, DEADLINE).await;
     let job_state = finished_job["state"].as_str().unwrap_or("none");
@@ -847,7 +853,7 @@ async fn removing_repository_during_import_rebuild_ends_not_found_unserved_and_r
     .await;
 
     println!(
-        "RETIRED_REBUILD route=import_removed held_until_release={held_until_release} \
+        "RETIRED_REBUILD route=import_removed \
          load_rev={load_rev} \
          after_delete={}/{} after_job={}/{} job_state={job_state:?} job_error={job_error:?} \
          recreated_status={} recreated_has_any={} recreated_size={:?}",
@@ -860,11 +866,6 @@ async fn removing_repository_during_import_rebuild_ends_not_found_unserved_and_r
         recreated_size.body.trim(),
     );
 
-    assert!(
-        held_until_release,
-        "repository removal must not wait for an in-flight import rebuild: the DELETE must be \
-         answered while the rebuild is still held"
-    );
     assert_eq!(
         get_after_delete.status,
         StatusCode::NOT_FOUND,
@@ -997,7 +998,15 @@ async fn removing_on_disk_repository_during_import_refuses_recreate_until_old_st
         "bulk load must have published before rebuild hold"
     );
 
-    let deleted = send(&app, None, Method::DELETE, &repo_uri, None, None, "").await;
+    // Only ends a hang, never judges a healthy run: this test holds `held_store` itself, so a
+    // removal that waited until the old store's handles close would wait for ever. Above the
+    // hold's own 60 s, which the release below judges.
+    let deleted = tokio::time::timeout(
+        Duration::from_secs(90),
+        send(&app, None, Method::DELETE, &repo_uri, None, None, ""),
+    )
+    .await
+    .expect("DELETE hung: it waits for something this test never lets go of");
     assert_eq!(
         deleted.status,
         StatusCode::NO_CONTENT,
@@ -1028,8 +1037,14 @@ async fn removing_on_disk_repository_during_import_refuses_recreate_until_old_st
     .await;
 
     // `true`: the rebuild was held until now, so the DELETE was answered without waiting for
-    // it. A DELETE that waits is answered only once the hold ends by itself (after 60 s).
-    let held_until_release = hold.release(DEADLINE);
+    // it. A DELETE that waits for the rebuild to end is answered only once the hold ends by
+    // itself (after 60 s).
+    assert!(
+        hold.release(DEADLINE),
+        "the rebuild must still be held when the DELETE has been answered: it isn't if the \
+         DELETE waited for the rebuild (or if this machine took more than 60 s from the hold to \
+         here)"
+    );
 
     let finished_job = wait_for_job_end(&app, &job_path, DEADLINE).await;
     let job_state = finished_job["state"].as_str().unwrap_or("none");
@@ -1106,7 +1121,7 @@ async fn removing_on_disk_repository_during_import_refuses_recreate_until_old_st
     .await;
 
     println!(
-        "RETIRED_REBUILD route=import_removed_on_disk held_until_release={held_until_release} \
+        "RETIRED_REBUILD route=import_removed_on_disk \
          load_rev={load_rev} after_delete={}/{} job_state={job_state:?} \
          recreate_while_held={} get_while_held={} recreated={} recreated_has_any={} \
          recreated_size={:?}",
@@ -1119,11 +1134,6 @@ async fn removing_on_disk_repository_during_import_refuses_recreate_until_old_st
         recreated_size.body.trim(),
     );
 
-    assert!(
-        held_until_release,
-        "on-disk repository removal must not wait for an in-flight import rebuild: the DELETE \
-         must be answered while the rebuild is still held"
-    );
     assert_eq!(
         get_after_delete.status,
         StatusCode::NOT_FOUND,
