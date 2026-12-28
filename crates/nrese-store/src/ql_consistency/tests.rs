@@ -198,7 +198,7 @@ fn maintenance_keeps_the_last_asserted_support() {
         let mut tx = store.engine().transaction();
         assert!(tx.remove(quad.as_ref()));
         let next = assessment
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap()
             .expect("a fixed-schema edit");
         assert_eq!(next.verdict(), expected);
@@ -239,7 +239,7 @@ fn maintenance_keeps_the_abstraction_at_the_touched_source() {
         .unwrap();
     tx.insert(quad.as_ref());
     let after = before
-        .maintain(&tx, tx.asserted_identity_after(), &|| false)
+        .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
         .unwrap()
         .expect("a fixed-schema edit");
     assert_eq!(after.verdict(), Verdict::Inconsistent);
@@ -291,7 +291,7 @@ fn maintenance_keeps_the_value_reading_before_helper_axioms() {
         let fresh = decide(&tx.pending_snapshot(), binding(), &|| false).unwrap();
         assert_eq!(fresh.verdict(), expected, "{constraint}");
         let after = before
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap();
         if target == ":a" {
             after
@@ -349,7 +349,7 @@ fn maintenance_keeps_an_annotation_write_local() {
             tx.insert(changes[1].as_ref());
         }
         let next = assessment
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap()
             .expect("an annotation leaves W(S) unchanged");
         assert_eq!(next.verdict(), want);
@@ -395,14 +395,14 @@ fn check_shacl_reading(base: &str, delta: &str, expected: &[bool]) {
             undeclared
         );
         let kept = before
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap();
-        let next = if before.unchanged(&tx, &|| false).unwrap() {
+        let next = if before.unchanged(&tx, &|| false, None).unwrap() {
             &before
         } else if let Some(kept) = &kept {
             kept
         } else {
-            let invalid = before.invalid_after(&tx, &|| false).unwrap().unwrap();
+            let invalid = before.invalid_after(&tx, &|| false, None).unwrap().unwrap();
             let next = decide_from_witness(&snapshot, binding(), &|| false, invalid).unwrap();
             next.assert_fresh(&fresh);
             tx.commit().unwrap();
@@ -469,7 +469,7 @@ fn maintenance_recompiles_the_helper_schema_in_both_directions() {
         }
         assert!(
             assessment
-                .maintain(&tx, tx.asserted_identity_after(), &|| false)
+                .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
                 .unwrap()
                 .is_none()
         );
@@ -707,13 +707,13 @@ fn a_guarded_write_reports_assessment_memory() {
     }
     let identity = tx.asserted_identity_after();
     assert!(matches!(
-        assessment.maintain(&tx, identity, &|| true),
+        assessment.maintain(&tx, identity, &|| true, None),
         Err(StoreError::MaterialisationCancelled)
     ));
     let mut held = Reservation::new(Arc::clone(&kept));
     held.charge(kept.limit() - kept.used()).unwrap();
     let assessment = assessment
-        .maintain(&tx, identity, &|| false)
+        .maintain(&tx, identity, &|| false, None)
         .unwrap()
         .expect("the guarded path decided its resource failure");
     assert_eq!(assessment.verdict(), Verdict::Undecided);

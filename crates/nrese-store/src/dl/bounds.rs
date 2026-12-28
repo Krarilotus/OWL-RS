@@ -2077,7 +2077,7 @@ pub(crate) fn holds_ill_typed(
 ) -> Option<bool> {
     let memory = store.memory_stop();
     let certificate = crate::service::Certificate::of(snapshot)?;
-    let found = certificate.ill_typed(snapshot, &|| stopped() || memory.exceeded())?;
+    let found = certificate.ill_typed(snapshot, stopped, &memory)?;
     Some(found.is_some())
 }
 
@@ -2090,8 +2090,8 @@ pub(crate) fn find_ill_typed_after(
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::BEFORE_ILL_TYPED_SEARCH);
     let stop = || stopped() || memory.exceeded();
-    let base = crate::service::Certificate::of(tx.base())?.ill_typed(tx.base(), &stop)?;
-    super::query::ill_typed_after(tx, base, &stop)
+    let base = crate::service::Certificate::of(tx.base())?.ill_typed(tx.base(), stopped, memory)?;
+    super::query::ill_typed_after(tx, base, &stop, memory.watch()).ok()
 }
 
 fn anonymous_report(ontology: &ReadView) -> Option<String> {

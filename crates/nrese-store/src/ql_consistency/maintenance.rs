@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nrese_engine::{EncodedQuad, Snapshot, TermId, TermKind, Transaction};
+use nrese_exec::memory::MemoryWatch;
 use nrese_exec::{Budget, Reservation};
 use nrese_owl::mapping::ReadView;
 use nrese_owl::{Axiom, EntityKind, Statement, Term};
@@ -24,9 +25,10 @@ use super::sources::Sources;
 use super::witness::{DataAssertion, DataChecks, Evidence, Premise, ValueRead};
 use super::{
     Assessment, CertificateEvidence, ClashCertificate, Decision, ExactBasis, Omissions,
-    QlAssessment, Refutation, StoreReading, UndecidedBasis, check_stop,
+    QlAssessment, Refutation, StoreReading, UndecidedBasis, check_stop, stopped,
 };
 use crate::StoreResult;
+use crate::dl::query::{Polled, is_ill_typed, polled};
 
 type Decode<'a> = dyn Fn(TermId) -> Option<RdfTerm> + 'a;
 
@@ -271,12 +273,18 @@ impl Guard {
     /// The RDF mapper reads declared and built-in annotations past the
     /// logical view. A conflicting use or a structural footprint needs its
     /// full read, as does a change to the lexical witness.
-    fn inert_annotation(&self, q: EncodedQuad, decode: &Decode<'_>) -> bool {
+    fn inert_annotation(
+        &self,
+        q: EncodedQuad,
+        decode: &Decode<'_>,
+        poll: &Polled<'_>,
+    ) -> StoreResult<bool> {
         let [s, p, o] = statement(q).triple;
         let Some(predicate) = iri(decode, p) else {
-            return false;
+            return Ok(false);
         };
-        nrese_owl::may_name_annotation(&predicate)
+        let mut ask = |units, bytes| poll.want(units, bytes);
+        Ok(nrese_owl::may_name_annotation(&predicate)
             && (self.annotations.contains(&p)
                 || nrese_owl::BUILTIN_ANNOTATIONS.contains(&predicate.as_str()))
             && !self.logical_properties.contains(&p)
@@ -284,7 +292,7 @@ impl Guard {
             && [s, p, o].into_iter().all(|term| self.term_is_clear(term))
             && q.subject.kind() != TermKind::Triple
             && q.object.kind() != TermKind::Triple
-            && !crate::dl::query::is_ill_typed(q.object, decode)
+            && !is_ill_typed(q.object, decode, &mut ask).map_err(stopped)?)
     }
 }
 
@@ -512,11 +520,13 @@ impl State {
         &self,
         tx: &Transaction<'_>,
         stop: &dyn Fn() -> bool,
+        room: Option<&MemoryWatch>,
     ) -> StoreResult<bool> {
         let decode = |id| tx.decode(id);
+        let poll = polled(stop).within(room);
         for q in tx.deleted().chain(tx.inserted()) {
             check_stop(stop)?;
-            if !self.schema.guard.inert_annotation(q, &decode)
+            if !self.schema.guard.inert_annotation(q, &decode, &poll)?
                 || self.schema.guard.changes_mapping(q, &decode)
             {
                 return Ok(false);
@@ -908,10 +918,12 @@ impl State {
         tx: &Transaction<'_>,
         publication: nrese_engine::AssertedIdentity,
         stop: &dyn Fn() -> bool,
+        room: Option<&MemoryWatch>,
     ) -> StoreResult<Option<QlAssessment>> {
         // Imports are bound by the ontology header and version-IRI statements.
         // Those statements cannot pass the fact guard.
         let decode = |id| tx.decode(id);
+        let poll = polled(stop).within(room);
         let mut touched = BTreeMap::<String, Source>::new();
         let mut pairs = BTreeMap::new();
         let mut changed_data = BTreeSet::new();
@@ -929,7 +941,7 @@ impl State {
             if self.schema.guard.changes_mapping(quad, &decode) {
                 return Ok(None);
             }
-            if self.schema.guard.inert_annotation(quad, &decode) {
+            if self.schema.guard.inert_annotation(quad, &decode, &poll)? {
                 continue;
             }
             let stmt = statement(quad);

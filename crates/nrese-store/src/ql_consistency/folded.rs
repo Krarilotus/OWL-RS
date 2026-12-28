@@ -71,12 +71,8 @@ pub(super) fn decide_with_witness(
     tests::note_build();
     check_stop(stop)?;
     let (read, context) =
-        source::fold_snapshot_with_context(snapshot, &Treatments::default(), stop).map_err(
-            |stop| match stop {
-                nrese_exec::Stop::Memory(error) => error.into(),
-                _ => StoreError::MaterialisationCancelled,
-            },
-        )?;
+        source::fold_snapshot_with_context(snapshot, &Treatments::default(), stop)
+            .map_err(stopped)?;
     let (context_bytes, summary_bytes) = if binding.budget.is_bounded() {
         let context_bytes = context.allocated_bytes();
         let summary_bytes = folded_assertion_bytes(&read.ontology.assertions);

@@ -23,7 +23,10 @@
 //! an open gap, a reflexive `owl:sameAs` read (eq-ref is in neither bound), U1 not available, consistency not proven, a reader who sees part of the
 //! data. Bag semantics: L's rows keep their multiplicities; a proved row is added once.
 
+use nrese_dl::datatypes::{Ask, json_lexical_space};
 use nrese_dl::limits::{Deadline, Limit};
+use nrese_exec::Stop;
+use nrese_exec::memory::MemoryWatch;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1534,7 +1537,7 @@ fn conditions(
     let ill_typed = certificate.filter(|_| completeness.regime == Some(Owl2Dl));
     let found = ill_typed.map(|c| {
         let memory = store.memory_stop();
-        c.ill_typed(snapshot, &|| memory.exceeded())
+        c.ill_typed(snapshot, &|| false, &memory)
     });
     match found {
         Some(Some(None)) | None => {}
@@ -1567,44 +1570,74 @@ pub(crate) const UNCHECKED: &str = "the data are not yet checked for an ill-type
 /// or one of XML Schema's others, such as `xsd:date` (`is_ill_typed_outside_map`); or an
 /// `rdf:JSON` literal outside its lexical space (`nrese_dl::datatypes::json_lexical_space`).
 /// An inline literal is a canonical form of its datatype, so only the dictionary's are read.
-pub(crate) fn is_ill_typed(id: TermId, decode: &dyn Fn(TermId) -> Option<Term>) -> bool {
+/// An `rdf:JSON` form is as long as its writer made it: its read asks `ask` as it goes, and a
+/// stop within it is no verdict.
+pub(crate) fn is_ill_typed(
+    id: TermId,
+    decode: &dyn Fn(TermId) -> Option<Term>,
+    ask: &mut Ask<'_>,
+) -> Result<bool, Stop> {
     use nrese_xsd::owl::{Datatype, LiteralError, Value, is_ill_typed_outside_map};
     if !id.kind().is_dictionary_literal() {
-        return false;
+        return Ok(false);
     }
     let Some(Term::Literal(literal)) = decode(id) else {
-        return false;
+        return Ok(false);
     };
     let iri = literal.datatype().as_str();
-    match Datatype::from_iri(iri) {
+    Ok(match Datatype::from_iri(iri) {
         Some(datatype) => matches!(
             Value::parse(literal.value(), datatype, literal.language()),
             Err(LiteralError::IllTyped(_))
         ),
-        None => {
-            iri == "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON"
-                && !nrese_dl::datatypes::json_lexical_space(literal.value())
-                || is_ill_typed_outside_map(iri, literal.value())
+        None if iri == nrese_rdf::vocab::rdf::JSON.as_str() => {
+            !json_lexical_space(literal.value(), ask)?
         }
-    }
+        None => is_ill_typed_outside_map(iri, literal.value()),
+    })
+}
+
+/// The first of `objects` that is an ill-typed literal, one that comes again and again judged
+/// once; the walk and each literal's read ask `poll`.
+pub(crate) fn first_ill_typed(
+    mut objects: impl Iterator<Item = TermId>,
+    decode: &dyn Fn(TermId) -> Option<Term>,
+    poll: &Polled<'_>,
+) -> Result<Option<TermId>, Stop> {
+    let mut last = None;
+    objects
+        .find_map(|o| {
+            if poll.ask() {
+                return Some(Err(Stop::Cancelled));
+            }
+            if last.replace(o) == Some(o) {
+                return None;
+            }
+            match is_ill_typed(o, decode, &mut |units, bytes| poll.want(units, bytes)) {
+                Ok(ill_typed) => ill_typed.then_some(Ok(o)),
+                Err(stop) => Some(Err(stop)),
+            }
+        })
+        .transpose()
 }
 
 /// The ill-typed literal ([`is_ill_typed`]) of what the commit `tx` publishes, its base's being
 /// `base`: the base's while `tx` still holds it, else one `tx` inserts, else, where `tx`
-/// deleted the base's, one a scan of what `tx` commits finds ([`ill_typed`]); `None` where
-/// `stop`, asked before each walk and during it ([`polled`]), ended it.
+/// deleted the base's, one a scan of what `tx` commits finds ([`ill_typed`]). Unknown where
+/// `stop`, asked before each walk and during it ([`polled`]), or `room` ended it.
 pub(crate) fn ill_typed_after(
     tx: &nrese_engine::Transaction<'_>,
     base: Option<TermId>,
     stop: &dyn Fn() -> bool,
-) -> Option<Option<TermId>> {
+    room: Option<&MemoryWatch>,
+) -> Result<Option<TermId>, Stop> {
     #[cfg(test)]
     ILL_TYPED_AFTER_CALLS.set(ILL_TYPED_AFTER_CALLS.get() + 1);
     let decode = |id: TermId| tx.decode(id);
-    let poll = polled(stop);
+    let poll = polled(stop).within(room);
     let stopped = || poll.ask();
     if stopped() {
-        return None;
+        return Err(Stop::Cancelled);
     }
     // The base's occurrences through its counted scan, which counts the keys it passes,
     // deleted ones too (`nrese_engine::visit`); then those `tx` inserts.
@@ -1617,13 +1650,15 @@ pub(crate) fn ill_typed_after(
         stored.any(|q| tx.contains_in(ReadModel::Asserted, &q))
             || (tx.inserted().take_while(|_| !stopped())).any(|q| q.object == witness)
     });
-    let mut judged = |o: &TermId| stopped() || is_ill_typed(*o, &decode);
-    let found = kept.or_else(|| (tx.inserted().map(|q| q.object)).find(&mut judged));
+    let found = match kept {
+        Some(witness) => Some(witness),
+        None => first_ill_typed(tx.inserted().map(|q| q.object), &decode, &poll)?,
+    };
     match (found, base) {
-        _ if stopped() => None,
-        (None, Some(_)) if stop() => None,
-        (None, Some(_)) => ill_typed(&tx.pending_snapshot(), stop),
-        _ => Some(found),
+        _ if stopped() => Err(Stop::Cancelled),
+        (None, Some(_)) if stop() => Err(Stop::Cancelled),
+        (None, Some(_)) => ill_typed(&tx.pending_snapshot(), stop, room),
+        _ => Ok(found),
     }
 }
 
@@ -1634,26 +1669,39 @@ thread_local! {
 
 /// `stop` asked at the first unit of work and then once 4096 more are spent, and kept once it
 /// says stop: the poll of a walk, which a refusal ends with nothing kept. A walk's step spends
-/// one ([`Polled::ask`]); an engine's counted read, what it counts ([`Polled::spend`]). Asked
-/// by shared reference, so one poll serves the walks and the reads of one search.
-pub(super) struct Polled<'a> {
+/// one ([`Polled::ask`]); an engine's counted read, what it counts ([`Polled::spend`]); a
+/// literal's, its work and the bytes it wants ([`Polled::want`]), which the process watch the
+/// poll is [`within`](Self::within) admits. Asked by shared reference, so one poll serves the
+/// walks and the reads of one search.
+pub(crate) struct Polled<'a> {
     stop: &'a dyn Fn() -> bool,
+    room: Option<&'a MemoryWatch>,
     spent: std::cell::Cell<u64>,
     due: std::cell::Cell<u64>,
     stopped: std::cell::Cell<bool>,
 }
-pub(super) fn polled(stop: &dyn Fn() -> bool) -> Polled<'_> {
+pub(crate) fn polled(stop: &dyn Fn() -> bool) -> Polled<'_> {
     let (spent, due, stopped) = Default::default();
     Polled {
         stop,
+        room: None,
         spent,
         due,
         stopped,
     }
 }
-impl Polled<'_> {
+impl<'a> Polled<'a> {
+    pub(crate) fn within(self, room: Option<&'a MemoryWatch>) -> Self {
+        Self { room, ..self }
+    }
     fn ask(&self) -> bool {
         self.spend(1)
+    }
+    pub(crate) fn want(&self, units: usize, bytes: usize) -> Result<(), Stop> {
+        if self.spend(units as u64) {
+            return Err(Stop::Cancelled);
+        }
+        Ok(self.room.map_or(Ok(()), |watch| watch.admit(bytes))?)
     }
     pub(super) fn spend(&self, units: u64) -> bool {
         if !self.stopped.get() && self.spent.get() >= self.due.get() {
@@ -1667,19 +1715,20 @@ impl Polled<'_> {
 
 /// An ill-typed literal ([`is_ill_typed`]) an asserted statement of `snapshot` holds as its
 /// object, in any graph: one walk of the object-first index over the dictionary's literals,
-/// each judged once (every asserted statement, where the index can't answer by range); `None`
-/// where `stop`, asked before the walk and during it ([`polled`]), ended it. One thread.
-pub(crate) fn ill_typed(snapshot: &Snapshot, stop: &dyn Fn() -> bool) -> Option<Option<TermId>> {
+/// each judged once (every asserted statement, where the index can't answer by range). Unknown
+/// where `stop`, asked before the walk and during it ([`polled`]), or `room` ended it. One
+/// thread.
+pub(crate) fn ill_typed(
+    snapshot: &Snapshot,
+    stop: &dyn Fn() -> bool,
+    room: Option<&MemoryWatch>,
+) -> Result<Option<TermId>, Stop> {
     use nrese_engine::{TermKind, quad::Permutation};
-    let poll = polled(stop);
-    let stopped = || poll.ask();
-    if stopped() {
-        return None;
+    let poll = polled(stop).within(room);
+    if poll.ask() {
+        return Err(Stop::Cancelled);
     }
     let decode = |id: TermId| snapshot.decode(id);
-    let mut last = None;
-    let mut judged =
-        |o: &TermId| stopped() || (last.replace(*o) != Some(*o) && is_ill_typed(*o, &decode));
     let all = QuadPattern::all();
     let kinds = [
         TermKind::String,
@@ -1691,14 +1740,20 @@ pub(crate) fn ill_typed(snapshot: &Snapshot, stop: &dyn Fn() -> bool) -> Option<
         snapshot.scan_range_in(ReadModel::Asserted, &all, Permutation::Ospg, low, high)
     });
     let found = match ranges {
-        [Some(a), Some(b), Some(c)] => a.chain(b).chain(c).map(|q| q.object).find(&mut judged),
-        _ => (snapshot.quads_for_pattern_in(ReadModel::Asserted, &all))
-            .map(|q| q.object)
-            .find(&mut judged),
+        [Some(a), Some(b), Some(c)] => {
+            first_ill_typed(a.chain(b).chain(c).map(|q| q.object), &decode, &poll)?
+        }
+        _ => {
+            let all = snapshot.quads_for_pattern_in(ReadModel::Asserted, &all);
+            first_ill_typed(all.map(|q| q.object), &decode, &poll)?
+        }
     };
     // The stop asked again at the end, whatever the poll's count: the range scan can pass
     // deleted keys within one step uncounted, and a stop it ran past leaves nothing found.
-    (!(stopped() || stop())).then_some(found)
+    match poll.ask() || stop() {
+        true => Err(Stop::Cancelled),
+        false => Ok(found),
+    }
 }
 
 /// The W3C vocabulary documents, whose meaning is built in: an import of one counts as read.

@@ -173,6 +173,11 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "variables per clause body, numbered by a u8",
     ),
     (
+        "datatypes/json.rs",
+        "FEW",
+        "a JSON object's names compared without a table",
+    ),
+    (
         "datatypes/theory.rs",
         "STOP_EVERY",
         "how often the theory checks its stop",

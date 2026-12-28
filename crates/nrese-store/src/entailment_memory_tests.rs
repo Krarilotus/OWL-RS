@@ -82,3 +82,26 @@ fn a_dl_entailment_the_process_memory_stops_is_refused_for_it() {
         }
     }
 }
+
+/// Spec: a conclusion whose valid literal the process has no room to judge ends the check as the
+/// store's memory refusal, not as an answer; with room it is answered.
+#[test]
+fn a_dl_conclusion_without_room_to_judge_is_refused_for_it() {
+    use crate::service::test_memory_watch::{long_json, with_little_room};
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    store
+        .update_str_ungated("INSERT DATA { <urn:test:a> a <urn:test:A> }")
+        .unwrap();
+    let conclusion = [Triple::new(
+        nrese_rdf::NamedNode::new_unchecked("urn:test:a"),
+        nrese_rdf::vocab::rdfs::COMMENT,
+        long_json().1,
+    )];
+    let refused = with_little_room(|| store.entails_dl(&conclusion));
+    assert!(
+        matches!(refused, Err(StoreError::ProcessMemoryLimit { .. })),
+        "{:?}",
+        refused.map(|r| r.answer)
+    );
+    assert!(store.entails_dl(&conclusion).is_ok());
+}

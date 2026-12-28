@@ -618,7 +618,8 @@ impl StoreService {
         cancel: nrese_dl::tableau::Cancel,
     ) -> StoreResult<DlEvidence> {
         use crate::dl::entailment::{Entailed, admit_and_prepare, entails_prepared_within};
-        use crate::dl::{Verdict, consistency, gate, source};
+        use crate::dl::{Verdict, consistency, gate, query, source};
+        use nrese_exec::{Stop, memory::MemoryStopCause};
         use nrese_rdf::{NamedNodeRef, NamedOrBlankNode};
         if self.dl().replica() {
             // Reading a conclusion interns its terms, which a replica must not.
@@ -798,17 +799,35 @@ impl StoreService {
                 premise: checked.verdict,
             });
         }
-        if let Some(bad) = statements.iter().find_map(|s| {
-            let obj = nrese_engine::TermId::from_raw(s.triple[2]);
-            crate::dl::query::is_ill_typed(obj, &decode).then_some(s.triple[2])
-        }) {
-            return Ok(DlEvidence {
-                answer: Entailed::Unknown(format!(
+        let objects = statements
+            .iter()
+            .map(|s| nrese_engine::TermId::from_raw(s.triple[2]));
+        let late = || task.reached();
+        let poll = query::polled(&late).within(task.memory.watch());
+        match query::first_ill_typed(objects, &decode, &poll) {
+            Ok(None) => {}
+            Ok(Some(bad)) => {
+                let why = format!(
                     "the conclusion isn't well-formed OWL 2 DL: ill-typed literal: {}",
-                    name(bad)
-                )),
-                premise: checked.verdict,
-            });
+                    name(bad.raw())
+                );
+                return reply(checked.verdict, Entailed::Unknown(why));
+            }
+            // As the memory watch's own stop: the store's refusal, not an answer.
+            Err(Stop::Memory(refused)) => {
+                let memory = Some(match refused.unread {
+                    true => MemoryStopCause::Unread,
+                    false => MemoryStopCause::OverLimit,
+                });
+                let error = task
+                    .memory
+                    .error(nrese_reasoner::delta::Interrupted { memory });
+                return Err(error.expect("a refusal's cause is its error"));
+            }
+            Err(_) => {
+                let why = source::stopped("the conclusion", &task);
+                return reply(checked.verdict, Entailed::Unknown(why));
+            }
         }
         let prepared = match admit_and_prepare(&premise, &read, &terms, &name, &budget, deadline) {
             Ok(prepared) => prepared,

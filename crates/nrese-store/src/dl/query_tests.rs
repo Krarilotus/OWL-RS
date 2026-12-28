@@ -3484,12 +3484,16 @@ fn a_read_that_ends_undecided_never_undoes_a_writes_decided_check() {
 }
 
 /// What a search for an ill-typed literal answers ([`ill_typed`]).
-type Found = Option<Option<TermId>>;
+type Found = Result<Option<TermId>, Stop>;
 
 /// One valid `rdf:JSON` literal of a megabyte, an object whose members each have a name of their
 /// own, searched as what a commit brings and then as stored data, under a stop that says yes from
-/// its question `from` on: what each search found and how often it asked; and the literal's bytes.
-fn searched_a_long_json_literal(from: usize) -> ([(Found, usize); 2], usize) {
+/// its question `from` on and the process watch `room`: what each search found and how often it
+/// asked; and the literal's bytes.
+fn searched_a_long_json_literal(
+    from: usize,
+    room: Option<&MemoryWatch>,
+) -> ([(Found, usize); 2], usize) {
     fn search(from: usize, search: impl Fn(&dyn Fn() -> bool) -> Found) -> (Found, usize) {
         let asked = std::cell::Cell::new(0);
         let found = search(&|| {
@@ -3498,32 +3502,30 @@ fn searched_a_long_json_literal(from: usize) -> ([(Found, usize); 2], usize) {
         });
         (found, asked.get())
     }
-    let members: Vec<String> = (0..65_000).map(|n| format!("\"n{n:06}\":{n}")).collect();
-    let text = format!("{{{}}}", members.join(","));
-    let literal = nrese_rdf::LiteralRef::new_typed_literal(&text, nrese_rdf::vocab::rdf::JSON);
+    let (_, literal) = crate::service::test_memory_watch::long_json();
     let name = NamedNodeRef::new_unchecked("urn:test:a");
     let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
     tx.insert(nrese_rdf::QuadRef::new(
         name,
         name,
-        literal,
+        &literal,
         nrese_rdf::GraphNameRef::DefaultGraph,
     ));
-    let brought = search(from, |stop| ill_typed_after(&tx, None, stop));
+    let brought = search(from, |stop| ill_typed_after(&tx, None, stop, room));
     tx.commit().unwrap();
-    let stored = search(from, |stop| ill_typed(&engine.snapshot(), stop));
-    ([brought, stored], text.len())
+    let stored = search(from, |stop| ill_typed(&engine.snapshot(), stop, room));
+    ([brought, stored], literal.value().len())
 }
 
 /// Spec: the search asks its stop about once for each 4,096 units of work ([`polled`]), and the
 /// bytes of a long literal are work: within one literal as well.
 #[test]
 fn an_ill_typed_search_asks_its_stop_within_a_long_json_literal() {
-    let (searches, bytes) = searched_a_long_json_literal(usize::MAX);
+    let (searches, bytes) = searched_a_long_json_literal(usize::MAX, None);
     let about = bytes / 4096 / 2..=bytes / 4096 * 2;
     let asked = searches.map(|(found, asked)| {
-        assert_eq!(found, Some(None), "the literal is well-typed");
+        assert_eq!(found, Ok(None), "the literal is well-typed");
         asked
     });
     assert!(
@@ -3536,6 +3538,26 @@ fn an_ill_typed_search_asks_its_stop_within_a_long_json_literal() {
 /// ill-typed literal isn't known.
 #[test]
 fn a_stop_within_a_long_json_literal_leaves_the_search_unknown() {
-    let (searches, _) = searched_a_long_json_literal(4);
-    assert_eq!(searches.map(|(found, _)| found), [None, None]);
+    let (searches, _) = searched_a_long_json_literal(4, None);
+    let stopped = Err(Stop::Cancelled);
+    assert_eq!(searches, [(stopped, 4), (stopped, 4)]);
+}
+
+/// Spec: a list a literal's read has no room for ends the search as a refusal, with its amounts,
+/// though no stop fires; with room the same literal is judged.
+#[test]
+fn a_long_json_literal_without_room_leaves_the_search_unknown() {
+    const LIMIT: u64 = 1 << 30;
+    let little = MemoryWatch::with_reader(LIMIT, || Ok(LIMIT - (1 << 20) + 1));
+    let (searches, _) = searched_a_long_json_literal(usize::MAX, Some(&little));
+    for (found, _) in searches {
+        assert!(
+            matches!(found, Err(Stop::Memory(refused)) if refused.requested >= 1 << 20),
+            "{found:?}"
+        );
+    }
+    assert!(!little.exceeded(), "the watch goes on");
+    let ample = MemoryWatch::with_reader(LIMIT, || Ok(0));
+    let (searches, _) = searched_a_long_json_literal(usize::MAX, Some(&ample));
+    assert_eq!(searches.map(|(found, _)| found), [Ok(None), Ok(None)]);
 }

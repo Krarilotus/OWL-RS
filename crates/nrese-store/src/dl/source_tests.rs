@@ -99,11 +99,13 @@ fn folded_evidence_agrees_with_the_stored_ontology() {
         let folded = super::fold_snapshot(
             &snapshot,
             &treatments,
-            Some(super::super::query::is_ill_typed),
+            Some(|id, decode| {
+                super::super::query::is_ill_typed(id, decode, &mut |_, _| Ok(())).expect("no stop")
+            }),
             &|| false,
         )
         .unwrap();
-        let expected = super::super::query::ill_typed(&snapshot, &|| false)
+        let expected = super::super::query::ill_typed(&snapshot, &|| false, None)
             .unwrap()
             .map(nrese_engine::TermId::raw);
         assert_eq!(folded.ill_typed, expected, "{label}");

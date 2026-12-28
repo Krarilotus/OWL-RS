@@ -1989,6 +1989,34 @@ fn an_ill_typed_search_stopped_at_an_upper_bound_commit_leaves_the_verdict_for_t
     );
 }
 
+/// Spec: a commit of a valid literal the process has no room to judge is applied, its
+/// consistency not known, and the store goes on answering and writing; with room again, the next
+/// read judges it.
+#[test]
+fn a_literal_without_room_to_judge_is_committed_and_its_consistency_unknown() {
+    use crate::service::test_memory_watch::{long_json, with_little_room};
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    commit(&dl, DATA);
+    let before = store.current_revision();
+    let told = with_little_room(|| {
+        commit(&dl, &format!(":fido rdfs:comment {} .", long_json().0));
+        let told = (status(&store, READ), store.consistency());
+        commit(&dl, ":fido a :Dog .");
+        told
+    });
+    assert_eq!(store.current_revision(), before + 2);
+    assert!(
+        !told.0.starts_with("complete") && told.1 == crate::ConsistencyStatus::Unknown,
+        "without room: {told:?}"
+    );
+    let read = (status(&store, READ), store.consistency());
+    assert!(
+        read.0.starts_with("complete") && read.1 == crate::ConsistencyStatus::Consistent,
+        "with room again: {read:?}"
+    );
+}
+
 /// Let the reasoning and bounds finish, then stop the commit's witness search. The revision
 /// has no verdict. Once memory is readable, its next read searches and is complete and consistent.
 fn check_stopped_dl_commit(data: &str, route: &str) {
@@ -2047,7 +2075,7 @@ fn a_dl_read_does_not_record_consistency_for_an_ill_typed_literal() {
     let snapshot = store.engine().snapshot();
     let witness = super::Certificate::of(&snapshot)
         .expect("the read has a certified revision")
-        .ill_typed(&snapshot, &|| false)
+        .ill_typed(&snapshot, &|| false, &store.memory_stop())
         .flatten();
     assert!(
         witness.is_some(),
@@ -2240,7 +2268,7 @@ fn an_ill_typed_search_past_deleted_occurrences_stops_within_its_poll() {
         asked.set(asked.get() + 1);
         asked.get() > 1
     };
-    let found = crate::dl::query::ill_typed_after(&tx, Some(any.object), &stop);
+    let found = crate::dl::query::ill_typed_after(&tx, Some(any.object), &stop, None).ok();
     assert_eq!((found, asked.get()), (None, 2), "found, and the stop asked");
 }
 
