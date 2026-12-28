@@ -1198,7 +1198,7 @@ fn number(name: &str) -> Option<u64> {
 
 /// The generator of dataset `case` under the seed.
 fn random(case: u64) -> Rng {
-    let seed = number("NRESE_FUZZ_SEED").unwrap_or(0);
+    let seed = nrese_seed::seed().unwrap_or(0);
     let mut r = Rng(0x9e37_79b9_7f4a_7c15 ^ ((seed << 20) + case + 1).wrapping_mul(0x1_0000_01b3));
     (0..20).for_each(|_| {
         r.below(2);
@@ -1209,7 +1209,7 @@ fn random(case: u64) -> Rng {
 /// Spec: every drawn query's answer keeps what its status promises (module docs), by every route,
 /// with the rewriting off and on.
 #[test]
-fn random_groups_answer_as_their_status_says() {
+fn seeded_random_groups_answer_as_their_status_says() {
     let datasets = number("NRESE_FUZZ_CASES").unwrap_or(DATASETS);
     let (mut judged, mut faults) = (0, Vec::new());
     let (mut refused, mut large, mut unprinted, mut short) = (0, 0, 0, 0);

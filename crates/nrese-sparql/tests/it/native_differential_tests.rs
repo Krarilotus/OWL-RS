@@ -85,11 +85,7 @@ impl Rng {
     /// The generator of a test's base seed, varied by `NRESE_FUZZ_SEED` (a number) for bug
     /// hunts over many seeds; without it, the same cases on every run.
     pub(crate) fn seeded(base: u64) -> Self {
-        let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-            .ok()
-            .and_then(|seed| seed.trim().parse().ok())
-            .unwrap_or(0);
-        Self(base ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        Self(nrese_seed::varied(base))
     }
 
     pub(crate) fn next(&mut self) -> u64 {
@@ -1007,7 +1003,7 @@ fn plan_round_trips(query: &nrese_sparql_syntax::Query) {
 }
 
 #[test]
-fn native_results_equal_the_reference_on_random_queries() {
+fn seeded_native_results_equal_the_reference_on_random_queries() {
     let mut rng = Rng::seeded(20_260_927);
     let (mut checked, mut fallbacks) = (0, Vec::new());
     let mut with_solutions = 0;
@@ -1215,7 +1211,7 @@ fn filtered_group(rng: &mut Rng) -> String {
 /// MINUS and BINDs, and into subqueries. Each rule of the pushdown was mutation-checked
 /// against this test.
 #[test]
-fn pushed_filters_equal_the_reference() {
+fn seeded_pushed_filters_equal_the_reference() {
     let mut rng = Rng::seeded(20_260_930);
     let (mut checked, mut with_solutions, mut fallbacks) = (0, 0, 0);
     let oracle = QueryOptions {
@@ -1356,7 +1352,7 @@ fn rows_agree(native: &[String], expected: &[String], context: &str) -> bool {
 /// variable at both ends, under OPTIONAL, with a filter of its own, from values the store
 /// doesn't know, and over the merge of all graphs. Mutation-checked.
 #[test]
-fn paths_from_bound_values_equal_the_reference() {
+fn seeded_paths_from_bound_values_equal_the_reference() {
     const PATHS: [&str; 14] = [
         "<P0>*",
         "<P1>+",
@@ -2140,7 +2136,7 @@ fn year_bounds_equal_the_reference() {
 /// ends: as many solutions as the open path's bag holds the pair, and for `p*` the reference's
 /// own answer from a term to itself, which the graph may not have.
 #[test]
-fn open_closures_and_their_counts_equal_the_reference() {
+fn seeded_open_closures_and_their_counts_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_001);
     // The ends' own draws: the graphs stay as they were.
     let mut ends = Rng::seeded(20_261_222);
@@ -2284,7 +2280,7 @@ fn open_closures_and_their_counts_equal_the_reference() {
 /// sequence, an alternative with an inverse, a negated set, and an open closure with its
 /// zero-length pairs.
 #[test]
-fn paths_over_a_merge_of_graphs_answer_as_over_one_graph() {
+fn seeded_paths_over_a_merge_of_graphs_answer_as_over_one_graph() {
     let answer = |snapshot: &nrese_engine::Snapshot, text: &str, union: bool| {
         let query = SparqlParser::new()
             .parse_query(text)
@@ -2498,7 +2494,7 @@ pub(crate) fn computed_query(rng: &mut Rng) -> (String, bool) {
 
 /// Queries over computed values give the reference evaluator's results: see [`computed_query`].
 #[test]
-fn computed_values_equal_the_reference() {
+fn seeded_computed_values_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_002);
     let (mut checked, mut with_solutions, mut fallbacks) = (0, 0, 0);
     let oracle = QueryOptions {
@@ -3066,15 +3062,16 @@ fn dump_alias_case(
 /// thread as large as the long chains' test gives them: what the server's stack holds is
 /// the depth tests' to show.
 #[test]
-fn grouped_queries_with_aliases_answer_as_the_reference() {
+fn seeded_grouped_queries_with_aliases_answer_as_the_reference() {
     let stack = if cfg!(debug_assertions) {
         16 << 20
     } else {
         2 << 20
     };
+    let rng = Rng::seeded(20_261_206);
     let run = std::thread::Builder::new()
         .stack_size(stack)
-        .spawn(grouped_queries_with_aliases)
+        .spawn(move || grouped_queries_with_aliases(rng))
         .expect("a thread")
         .join();
     if let Err(panic) = run {
@@ -3082,11 +3079,10 @@ fn grouped_queries_with_aliases_answer_as_the_reference() {
     }
 }
 
-/// [`grouped_queries_with_aliases_answer_as_the_reference`], on its thread.
-fn grouped_queries_with_aliases() {
+/// [`seeded_grouped_queries_with_aliases_answer_as_the_reference`], on its thread.
+fn grouped_queries_with_aliases(mut rng: Rng) {
     use nrese_engine::vector::{DATATYPE, lexical};
     let parser = SparqlParser::new();
-    let mut rng = Rng::seeded(20_261_206);
     let dump = std::env::var_os("NRESE_ALIAS_DUMP").map(PathBuf::from);
     let mut written = String::new();
     let (mut answered, mut compared, mut drawing, mut with_solutions, mut fallbacks) =
@@ -3349,7 +3345,7 @@ fn cases(default: usize, full: usize) -> usize {
 fn pinned_cases() -> bool {
     !crate::support::nightly()
         && std::env::var_os("NRESE_FUZZ_CASES").is_none()
-        && std::env::var_os("NRESE_FUZZ_SEED").is_none()
+        && !nrese_seed::is_given()
 }
 
 /// Set evaluation (`native/sets.rs`): queries whose consumers ignore duplicates give the
@@ -3359,7 +3355,7 @@ fn pinned_cases() -> bool {
 /// another order than as written, and SPARQL leaves the order of concatenation open; seed
 /// 2051 of the fuzz campaign). Mutation-checked.
 #[test]
-fn duplicate_insensitive_queries_equal_both_evaluations() {
+fn seeded_duplicate_insensitive_queries_equal_both_evaluations() {
     let mut rng = Rng::seeded(20_261_003);
     let (mut checked, mut with_solutions) = (0, 0);
     let as_written = QueryOptions {
@@ -3436,7 +3432,7 @@ fn duplicate_insensitive_queries_equal_both_evaluations() {
     );
 }
 
-/// A query of [`mixed_sequence_paths_equal_three_evaluations`] and how its rows compare.
+/// A query of [`seeded_mixed_sequence_paths_equal_three_evaluations`] and how its rows compare.
 #[derive(Clone)]
 struct Drawn {
     text: String,
@@ -4150,16 +4146,16 @@ impl Setting {
 /// [`random_query_in`] and [`set_query_in`] with the mixed shapes, from [`mixed_query`], and
 /// from [`optional_query`] (the group under OPTIONAL).
 #[test]
-fn mixed_sequence_paths_equal_three_evaluations() {
+fn seeded_mixed_sequence_paths_equal_three_evaluations() {
     mixed_differential(20_261_208, &[Setting::Plain]);
 }
 
-/// [`mixed_sequence_paths_equal_three_evaluations`] over data and options that change how a
+/// [`seeded_mixed_sequence_paths_equal_three_evaluations`] over data and options that change how a
 /// pattern is answered ([`Setting`]): GeoSPARQL relations computed from geometries (twice as
 /// often as the others) and stated only, the merged default graph, and data closed under
 /// `owl:sameAs`.
 #[test]
-fn mixed_sequence_paths_under_store_settings_equal_as_written() {
+fn seeded_mixed_sequence_paths_under_store_settings_equal_as_written() {
     mixed_differential(
         20_261_209,
         &[
@@ -4186,7 +4182,7 @@ fn mixed_sequence_paths_under_store_settings_equal_as_written() {
 fn mixed_differential(base: u64, settings: &[Setting]) {
     let mut rng = Rng::seeded(base);
     let collect = std::env::var_os("NRESE_DIFF_COLLECT").map(PathBuf::from);
-    let seed = std::env::var("NRESE_FUZZ_SEED").unwrap_or_default();
+    let seed = nrese_seed::seed().map_or_else(String::new, |seed| seed.to_string());
     let recheck: Option<usize> = std::env::var("NRESE_KNOWN_RECHECK_MIB").ok().map(|mib| {
         mib.trim()
             .parse()
@@ -4779,7 +4775,7 @@ fn mixed_sequence_paths_cross_product_witness_710137() {
 /// evaluator while running) and give the reference evaluator's results. Wiring mutation-checked; the
 /// kernels have their own test against the definitions.
 #[test]
-fn joins_on_unbound_variables_equal_the_reference() {
+fn seeded_joins_on_unbound_variables_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_004);
     let (mut checked, mut with_solutions) = (0, 0);
     let oracle = QueryOptions {
@@ -4932,7 +4928,7 @@ fn count_star_of_one_pattern_reads_the_index() {
 /// variable predicate) over dense graphs: the worst-case-optimal join equals the reference evaluator.
 /// By default (tier unset or `landing`, with no seed or count), this test compares pinned queries for each cycle shape with and without a type. With `NRESE_CHECK_TIER=nightly`, `NRESE_FUZZ_SEED` or `NRESE_FUZZ_CASES`, it draws 40 datasets.
 #[test]
-fn cyclic_bgps_equal_the_reference() {
+fn seeded_cyclic_bgps_equal_the_reference() {
     let witnesses = [
         (0, 0),
         (0, 1),
@@ -5550,7 +5546,7 @@ fn graph(results: QueryResults<'_>) -> Vec<String> {
 /// CONSTRUCT over the random generator's patterns (with a template of variables, bound or
 /// not, constants, a blank node and a literal in subject position) equals the reference evaluator.
 #[test]
-fn construct_equals_the_reference() {
+fn seeded_construct_equals_the_reference() {
     use nrese_sparql_syntax::term::{BlankNode, NamedNodePattern, TermPattern, TriplePattern};
     use nrese_sparql_syntax::{Query, algebra::GraphPattern};
 
@@ -5629,7 +5625,7 @@ fn construct_equals_the_reference() {
 /// GRAPH patterns (a graph variable or constant, mixed with default-graph patterns, the
 /// graph variable shared across GRAPH blocks and grouped on) equal the reference evaluator.
 #[test]
-fn graph_patterns_equal_the_reference() {
+fn seeded_graph_patterns_equal_the_reference() {
     let mut rng = Rng::seeded(20_260_930);
     let (mut checked, mut fallbacks) = (0, 0);
     let covered = |checked: usize, fallbacks: usize| checked > 1500 && fallbacks * 4 < checked;
@@ -5704,7 +5700,7 @@ fn graph_patterns_equal_the_reference() {
 /// (dates with timezones, non-canonical integers, language strings) equal the reference evaluator.
 /// GROUP_CONCAT joins in row order, which SPARQL leaves open: its parts are compared sorted.
 #[test]
-fn string_functions_casts_and_group_concat_equal_the_reference() {
+fn seeded_string_functions_casts_and_group_concat_equal_the_reference() {
     let expressions = [
         "SUBSTR(STR(?b), 2)",
         "SUBSTR(STR(?b), 2, 3)",
@@ -5839,7 +5835,7 @@ fn contents(engine: &Engine) -> Vec<String> {
 /// blank nodes, graph variables and named graphs in the templates) changes the store
 /// exactly as with the WHERE on the reference evaluator.
 #[test]
-fn native_updates_equal_the_reference() {
+fn seeded_native_updates_equal_the_reference() {
     use nrese_sparql::UpdateOptions;
     let mut rng = Rng::seeded(20_260_932);
     let templates = [
@@ -5928,7 +5924,7 @@ fn deletions_precede_insertions() {
 /// results serialiser writes from the decoded solutions, over random queries and data with
 /// every term kind, number forms and every character the formats escape.
 #[test]
-fn direct_results_equal_the_results_serialiser() {
+fn seeded_direct_results_equal_the_results_serialiser() {
     use nrese_sparql::{ResultsFormat, write_results};
     use nrese_sparql_results::{QueryResultsFormat, QueryResultsSerializer};
 
@@ -6168,7 +6164,7 @@ fn load_spread_over_graphs(engine: &Engine, rng: &mut Rng) {
 /// queries that mix `GRAPH` blocks with merged patterns, under every read model. A
 /// statement held by several graphs counts once in both.
 #[test]
-fn the_merged_default_graph_equals_the_reference() {
+fn seeded_the_merged_default_graph_equals_the_reference() {
     let mut rng = Rng::seeded(20_260_933);
     let (mut checked, mut fallbacks, mut native_runs, mut native_runs_plain) = (0, 0, 0, 0);
     let covered =
@@ -6413,7 +6409,7 @@ fn merged_default_graph_shortcuts_count_statements_once() {
 /// Updates whose `WHERE` reads the merged default graph change the store the same way on
 /// both executors. What an update writes or deletes without `GRAPH` is the default graph.
 #[test]
-fn updates_over_the_merged_default_graph_equal_the_reference() {
+fn seeded_updates_over_the_merged_default_graph_equal_the_reference() {
     use nrese_sparql::UpdateOptions;
     let mut rng = Rng::seeded(20_260_934);
     let templates = [
@@ -6651,7 +6647,7 @@ fn protocol_dataset(rng: &mut Rng) -> Option<nrese_sparql::QueryDatasetSpecifica
 /// pattern run on the native executor and equal the reference evaluator, under every read model and
 /// with the store's default graph plain or merged.
 #[test]
-fn datasets_and_graph_patterns_equal_the_reference() {
+fn seeded_datasets_and_graph_patterns_equal_the_reference() {
     let mut rng = Rng::seeded(20_260_935);
     let (mut checked, mut with_solutions, mut with_dataset, mut fallbacks) = (0, 0, 0, 0);
     let covered = |checked: usize, with_solutions: usize, with_dataset: usize, fallbacks: usize| {
@@ -6983,7 +6979,7 @@ fn a_dataset_is_what_the_query_names() {
 /// Updates with a dataset of their own (`WITH`, `USING`, `USING NAMED`, the protocol's
 /// parameters) change the store the same way on both executors.
 #[test]
-fn updates_with_a_dataset_equal_the_reference() {
+fn seeded_updates_with_a_dataset_equal_the_reference() {
     use nrese_sparql::UpdateOptions;
     let mut rng = Rng::seeded(20_260_936);
     let (mut checked, mut changed) = (0, 0);
@@ -7131,7 +7127,7 @@ fn a_merge_of_listed_graphs_takes_no_shortcut_through_other_graphs() {
 /// statements are in a second graph too: a probe skips the graphs outside the set and
 /// gives a statement once.
 #[test]
-fn joins_over_graph_sets_by_probes_and_by_scans_equal_the_reference() {
+fn seeded_joins_over_graph_sets_by_probes_and_by_scans_equal_the_reference() {
     use nrese_rdf::NamedOrBlankNode;
     use nrese_sparql::{GraphAccess, GraphPatterns, QueryDatasetSpecification};
     let mut rng = Rng::seeded(20_261_019);
@@ -7273,7 +7269,7 @@ fn joins_over_graph_sets_by_probes_and_by_scans_equal_the_reference() {
     );
 }
 
-/// An `EXISTS` for [`exists_equal_the_reference`]: over any pattern, correlated with the outer
+/// An `EXISTS` for [`seeded_exists_equal_the_reference`]: over any pattern, correlated with the outer
 /// solution through the variables it binds, through filters at its top, or deeper (inside
 /// an OPTIONAL, MINUS or BIND, where the native executor hands the query back).
 fn exists_pattern(rng: &mut Rng) -> String {
@@ -7341,7 +7337,7 @@ fn exists_pattern(rng: &mut Rng) -> String {
 /// too. Each query runs by the estimates, and with index joins forced and switched off, so
 /// that the pattern is looked up at the rows' values wherever it can be.
 #[test]
-fn exists_equal_the_reference() {
+fn seeded_exists_equal_the_reference() {
     let mut rng = Rng::seeded(20_260_937);
     let (mut checked, mut native_runs, mut with_solutions, mut looked) = (0, 0, 0, 0);
     let covered = |checked: usize, native_runs: usize, with_solutions: usize| {
@@ -7457,7 +7453,7 @@ fn exists_equal_the_reference() {
 /// a dataset's, with blank node objects (described in turn, chains and a cycle among them):
 /// the native executor answers it, as the reference evaluator does.
 #[test]
-fn describe_equals_the_reference() {
+fn seeded_describe_equals_the_reference() {
     use nrese_rdf::BlankNode;
     let mut rng = Rng::seeded(20_260_938);
     let mut checked = 0;
@@ -8642,7 +8638,7 @@ fn order_by_an_exists_sorts_by_its_value_for_each_solution() {
 /// the query's BASE equal the reference evaluator; RAND, UUID, STRUUID, BNODE() and NOW() have the
 /// properties SPARQL gives them (fresh per call, or one value per query).
 #[test]
-fn the_remaining_functions_run_natively() {
+fn seeded_the_remaining_functions_run_natively() {
     let mut rng = Rng::seeded(20_260_939);
     let engine = Engine::new(EngineConfig::default()).unwrap();
     load_spread_over_graphs(&engine, &mut rng);
@@ -8779,7 +8775,7 @@ fn skewed_dataset(rng: &mut Rng) -> Vec<Quad> {
 /// evaluating one part from another's rows equals the reference evaluator, and the rare side does seed
 /// index probes into the common patterns.
 #[test]
-fn sideways_joins_equal_the_reference() {
+fn seeded_sideways_joins_equal_the_reference() {
     let mut rng = Rng::seeded(20_260_940);
     let (mut checked, mut probed) = (0, 0);
     let covered = |checked: usize, probed: usize| probed * 3 > checked;
@@ -8861,7 +8857,7 @@ fn sideways_joins_equal_the_reference() {
 /// Requests of several operations, where later WHERE clauses read what earlier ones
 /// inserted and deleted (on the pending state's snapshot): the store ends as with the reference evaluator.
 #[test]
-fn multi_operation_updates_equal_the_reference() {
+fn seeded_multi_operation_updates_equal_the_reference() {
     use nrese_sparql::UpdateOptions;
     let mut rng = Rng::seeded(20_260_941);
     let mut changed = 0;
@@ -8931,7 +8927,7 @@ fn multi_operation_updates_equal_the_reference() {
 /// feed `COUNT(DISTINCT …)`, MIN, MAX or SAMPLE join on one representative per class;
 /// the answers equal the reference evaluator's, and the OPTIONAL's join is smaller.
 #[test]
-fn identity_classes_shrink_detached_optionals() {
+fn seeded_identity_classes_shrink_detached_optionals() {
     let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
     let mut rng = Rng::seeded(20_260_942);
     let (mut checked, mut shrunk) = (0, 0);
@@ -9180,7 +9176,7 @@ fn rdf12_pattern(rng: &mut Rng, depth: u32) -> String {
 /// triple terms in `VALUES`, and the functions on triple terms and base directions in
 /// `FILTER`, `BIND` and `ORDER BY`.
 #[test]
-fn triple_terms_and_base_directions_equal_the_reference() {
+fn seeded_triple_terms_and_base_directions_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_001);
     let reifies = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>";
     let mut checked = 0;
@@ -9299,7 +9295,7 @@ fn triple_terms_and_base_directions_equal_the_reference() {
 /// included), `OPTIONAL` and `EXISTS`, and `SUBJECT`/`OBJECT`/`TRIPLE` on ids in `BIND`
 /// and `FILTER`. Enough queries must join through a triple term to say so.
 #[test]
-fn reified_edges_hop_through_triple_terms_as_the_reference() {
+fn seeded_reified_edges_hop_through_triple_terms_as_the_reference() {
     let mut rng = Rng::seeded(20_261_013);
     let reifies = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>";
     let reifies_node = NamedNode::new_unchecked(&reifies[1..reifies.len() - 1]);
@@ -9442,7 +9438,7 @@ fn reified_edges_hop_through_triple_terms_as_the_reference() {
 /// aggregates of the one-pass totals (`numeric_pass`) and of the general path. Equal to the
 /// reference evaluator.
 #[test]
-fn grouped_cross_products_equal_the_reference() {
+fn seeded_grouped_cross_products_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_002);
     let (mut checked, mut with_solutions) = (0, 0);
     let covered = |checked: usize, with_solutions: usize| with_solutions * 2 > checked;
@@ -9540,7 +9536,7 @@ fn grouped_cross_products_equal_the_reference() {
 /// terms by value against the other side's (equal numbers with different ids: `1`,
 /// `"01"^^xsd:integer`, `"1"^^xsd:int`). Equal to the reference evaluator.
 #[test]
-fn equalities_across_patterns_equal_the_reference() {
+fn seeded_equalities_across_patterns_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_005);
     let (mut checked, mut with_solutions) = (0, 0);
     let covered = |checked: usize, with_solutions: usize| with_solutions * 2 > checked;
@@ -9606,7 +9602,7 @@ fn equalities_across_patterns_equal_the_reference() {
 /// averages merged across morsels, with filters (EXISTS too) and without keys. Equal to the
 /// reference evaluator.
 #[test]
-fn streamed_groups_equal_the_reference() {
+fn seeded_streamed_groups_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_006);
     let (mut checked, mut with_solutions) = (0, 0);
     let covered = |checked: usize, with_solutions: usize| with_solutions * 2 > checked;
@@ -10076,7 +10072,7 @@ fn groups_over_joins_stay_where_the_early_group_reduces_nothing() {
     assert_eq!(native.len(), 9);
 }
 
-/// A value of an offer for [`eager_aggregation_equals_the_reference_on_random_groups`]:
+/// A value of an offer for [`seeded_eager_aggregation_equals_the_reference_on_random_groups`]:
 /// numbers of each type (exact in binary, so sums don't depend on their order), a
 /// non-canonical integer and a derived one, durations of both summable types, and terms
 /// that are no numbers. `kinds` narrows the draw, so that many groups are all numbers or
@@ -10122,7 +10118,7 @@ fn eager_value(rng: &mut Rng, kinds: u64) -> Term {
 /// are compared term for term; extremes by value (`MIN` of `"07"` and `"7"` may give
 /// either).
 #[test]
-fn eager_aggregation_equals_the_reference_on_random_groups() {
+fn seeded_eager_aggregation_equals_the_reference_on_random_groups() {
     let mut rng = Rng::seeded(20_261_005);
     let (mut checked, mut rewritten, mut bound) = (0, 0, 0);
     let covered = |checked: usize, rewritten: usize, bound: usize| {
@@ -10263,7 +10259,7 @@ fn eager_aggregation_equals_the_reference_on_random_groups() {
 /// evaluator. Most queries must take the planned route (EXPLAIN's "paths ordered with
 /// patterns"), with the path first in some and later in others.
 #[test]
-fn paths_ordered_with_patterns_equal_the_reference() {
+fn seeded_paths_ordered_with_patterns_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_006);
     let (mut checked, mut planned, mut path_first) = (0, 0, 0);
     let covered = |checked: usize, planned: usize, path_first: usize| {

@@ -307,10 +307,10 @@ fn signature(case: u64, rng: &mut Rng) -> (Ontology, Signature) {
 }
 
 #[test]
-fn taxonomies_equal_brute_force() {
+fn seeded_taxonomies_equal_brute_force() {
     let started = Instant::now();
     let cases = env("NRESE_FUZZ_CASES").unwrap_or(120);
-    let seed = env("NRESE_FUZZ_SEED").unwrap_or(0x0020_2610_0534);
+    let seed = nrese_seed::seed().unwrap_or(0x0020_2610_0534);
     let mut rng = Rng::new(seed);
     let mut tally = Tally::default();
     let covered = |t: &Tally| {
@@ -455,10 +455,10 @@ fn taxonomies_equal_brute_force() {
 }
 
 #[test]
-fn types_equal_brute_force() {
+fn seeded_types_equal_brute_force() {
     let started = Instant::now();
     let cases = env("NRESE_FUZZ_CASES").unwrap_or(120);
-    let seed = env("NRESE_FUZZ_SEED").unwrap_or(0x0020_2610_0535);
+    let seed = nrese_seed::seed().unwrap_or(0x0020_2610_0535);
     let mut rng = Rng::new(seed);
     let mut tally = Tally::default();
     let covered = |t: &Tally| t.realised > 0 && t.with_types > 0;
