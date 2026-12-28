@@ -2020,7 +2020,7 @@ impl<'a> Context<'a> {
             evaluator: Evaluator::with_base(base.cloned()).within(
                 Arc::clone(&budget),
                 options.resources.cancellation.clone(),
-                options.resources.pattern_text,
+                options.resources.pattern_limits,
             ),
             aliases: RefCell::default(),
             alias_mark: Cell::default(),
@@ -3108,12 +3108,17 @@ impl<'a> Context<'a> {
             GraphPattern::Union { inputs } => {
                 let limit = self.limit.take();
                 let mut united: Option<Solutions> = None;
-                for input in inputs {
+                for (at, input) in inputs.iter().enumerate() {
                     let missing = limit.map(|limit| {
                         limit.saturating_sub(united.as_ref().map_or(0, |u| u.table.len()))
                     });
+                    let first = united.as_ref().filter(|_| at == 1 && self.as_written);
                     let rows = match (missing, input) {
-                        (None, _) => self.eval(input)?,
+                        (None, _) => match first.zip(exists::new_beside(input, &inputs[0])) {
+                            // Only what the first arm hasn't, whose rows are there.
+                            Some((first, inner)) => self.not_among(self.eval(inner)?, first)?,
+                            None => self.eval(input)?,
+                        },
                         // Enough: the arm adds its columns alone. It holds no call to an endpoint
                         // ([`Context::reads_whole`]).
                         (Some(0), _) => {

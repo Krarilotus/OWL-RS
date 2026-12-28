@@ -135,7 +135,10 @@ async fn a_draft_follows_the_servers_limit_on_patterns() -> TestResult {
     for (limit, completes) in [(1, false), (2, true)] {
         let app = test_app_with_store_config(
             nrese_store::StoreConfig {
-                pattern_text_bytes: limit,
+                pattern_limits: nrese_sparql::value::PatternLimits {
+                    text: limit,
+                    ..Default::default()
+                },
                 ..nrese_store::StoreConfig::in_memory()
             },
             PolicyConfig::default(),
