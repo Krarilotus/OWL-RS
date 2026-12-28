@@ -35,8 +35,8 @@ from collections.abc import Mapping
 from functools import cached_property
 from pathlib import Path
 
-from .adapters import ADAPTERS, Context, Endpoint, Nrese, adapter, count_all, post, timed_out
-from . import hosts, ns
+from .adapters import ADAPTERS, Context, Endpoint, Nrese, NreseOxigraph, adapter, count_all, timed_out
+from . import clib, hosts, ns
 from .answers import Recorder, capped_post
 from .runtime import (KINDS, ApptainerRuntime, DockerRuntime, DryRuntime, Mount, ProcessRuntime, RootfsRuntime,
                       run_quiet, shell)
@@ -45,6 +45,7 @@ from .datasets import Store
 from .manifest import OPERATIONAL_SETTINGS, Manifest, ManifestError, append_attempts, image_ids
 from .manifest import git as checkout_state
 from .schema import FIELDS, Result, Writer, problems, read
+from .status import verdict
 from .summary import adjudications, summarise
 from .workloads import plans
 
@@ -120,15 +121,6 @@ def bash() -> str:
             if (parent / "usr/bin/bash.exe").exists():
                 return str(parent / "usr/bin/bash.exe")
     sys.exit("no Git Bash found: set NRESE_BASH to its bash.exe")
-
-
-def verdict(system: dict, workload: dict) -> str | None:
-    have = set(system.get("capabilities", []))
-    missing = [c for c in workload.get("needs", []) if c not in have]
-    alternatives = workload.get("any", [])
-    if alternatives and not have & set(alternatives):
-        missing.append(" or ".join(alternatives))
-    return ", ".join(missing) or None
 
 
 def slug(text: str) -> str:
@@ -320,7 +312,9 @@ class Suite:
             # A warm-up that timed out had nothing to receive.
             sent = (sum(len(q.get("latencies_ms") or []) for q in mix["queries"]) + int(command[command.index("--warmup") + 1])
                     * sum(q.get("first_ms") is not None for q in mix["queries"]) + ((mix.get("throughput") or {}).get("completed") or 0))
-            received = int(told.read_text(encoding="utf-8") or 0) if told.exists() else 0
+            if not told.exists():  # the library writes it at the client's end, for no receive too
+                raise ValueError("the client left no count of its receives: it didn't run with the library that acknowledges at once")
+            received = int(told.read_text(encoding="utf-8"))
             if received < sent:
                 raise ValueError(f"the client acknowledged {received} receives at once for {sent} queries")
 
@@ -831,6 +825,8 @@ class Suite:
             # than allowing a failed launcher to reuse it as this run's success.
             if not self.args.dry_run and report.exists():
                 raise ValueError(f"report already exists: {report}")
+            if address is None:
+                raise ValueError("the server can't be reached at its own address")
             self.client(command, ctx.logs / f"queries{suffix}.txt", prompt)
             if self.args.dry_run:
                 return
@@ -853,7 +849,7 @@ class Suite:
         for clients in plan.clients:
             # Concurrent clients, one level at a time: the slowest query's p99 as the time,
             # completed queries as rows, queries per second in the note.
-            level = ctx.logs / f"clients-{clients}{suffix}.json"
+            level, why = ctx.logs / f"clients-{clients}{suffix}.json", ""
             try:
                 self.client([self.harness(), "query-mix", "--endpoint", str(address), "--queries",
                              str(plan.queries), "--label", key, "--warmup", "0", "--runs", "1",
@@ -861,10 +857,10 @@ class Suite:
                              "--duration-s", str(plan.duration_s), "--report-json", str(level)],
                             ctx.logs / f"clients-{clients}{suffix}.txt", prompt)
                 throughput = json.loads(level.read_text(encoding="utf-8")).get("throughput")
-            except (OSError, ValueError):
-                throughput = None
+            except (OSError, ValueError) as error:
+                throughput, why = None, f": {error}"
             if not throughput:
-                self.emit(base, task="query", item=f"clients-{clients}", status="failed", note="no throughput report")
+                self.emit(base, task="query", item=f"clients-{clients}", status="failed", note=f"no throughput report{why}")
                 continue
             p99 = max((q["p99_ms"] for q in throughput["per_query"] if q.get("p99_ms") is not None), default=None)
             self.emit(base, task="query", item=f"clients-{clients}", repeat=1,
@@ -962,7 +958,9 @@ class Suite:
         """A kit's own driver (Plan.driver) for `keys` on one tier: its steps in order, then
         every results.csv they wrote below {results} into the run's results.csv. {results} is
         this run's own (its stamp): kits append, and an earlier run into the same results
-        directory would be imported again."""
+        directory would be imported again. Of a qualifying run ({results}/qualify) only its counts
+        and its failures count: it ran untimed, and the kit may have failed it for two engines'
+        counts, which no single row says."""
         out = self.results / "driver" / slug(f"{self.stamp}-{plan.workload}-{plan.tier}")
         logs = self.results / "logs" / slug(f"{self.stamp}-driver-{plan.workload}-{plan.tier}")
         values = {"results": str(out), "systems": ",".join(keys), "tier": plan.tier, "runs": str(self.args.runs)}
@@ -977,7 +975,10 @@ class Suite:
             return
         imported = 0
         for path in sorted(out.rglob("results.csv")) if out.exists() else []:
+            qualifying = "qualify" in path.relative_to(out).parts
             for row in read(path):
+                if qualifying and (row["task"] == "reason" or row["task"] == "load" and row["status"] == "ok"):
+                    continue
                 result = Result(**{k: row.get(k, "") for k in FIELDS})
                 if problems(result):
                     self.say(f"    {path}: a row the schema refuses ({'; '.join(problems(result))}): left out")
@@ -1079,11 +1080,16 @@ class Suite:
         if not self.ensure_images(images):
             return 1
         # Every image the run's containers use, resolved to its ID now, before anything is timed
-        # (ns.pin_images): one that can't be stops the run; none is pulled or re-resolved later.
+        # (ns.pin_images): one that can't be stops the run; none is pulled or re-resolved later. So does
+        # a build named by the job whose server wouldn't start in NRESE's image (clib.py).
         if self.args.runtime == "docker" and not self.args.dry_run:
             try:
                 ns.pin_images(list(images), self.root)
-            except ns.ImageError as error:
+                # nrese-oxigraph is an Nrese too, on a build of its own.
+                if nrese := next((system for _, _, system, _ in chosen
+                                  if isinstance(system, Nrese) and not isinstance(system, NreseOxigraph)), None):
+                    clib.refuse_newer(["release/nrese-server"], nrese.rust_image(ctx), self.root, "suite")
+            except (ns.ImageError, clib.TooNew) as error:
                 self.say(f"images: {error}")
                 return 1
         if self.manifest and self.args.runtime == "docker":

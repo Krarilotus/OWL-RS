@@ -61,7 +61,7 @@ WRITES = {
     ("benches/reasoning/datalog/datalog.py", "prepare_triples", "rename", "trident"),
     # Datalog engine rules and configuration in the per-run work directory.
     ("benches/reasoning/datalog/datalog.py", "Run.run_nrese", "write_text", "self.work / 'program.n3'"),
-    ("benches/reasoning/datalog/datalog.py", "Run.run_souffle", "write_text", "self.work / 'program.dl'"),
+    ("benches/reasoning/datalog/datalog.py", "Run.run_compiled", "write_text", "self.work / 'program.dl'"),
     ("benches/reasoning/datalog/datalog.py", "Run.run_nemo", "write_text", "self.work / 'program.rls'"),
     ("benches/reasoning/datalog/datalog.py", "Run.run_karma", "write_text", "self.work / 'program.dlog'"),
     ("benches/reasoning/datalog/datalog.py", "Run.run_karma", "write_text", "self.work / 'edb.conf'"),
@@ -87,7 +87,6 @@ WRITES = {
     ("benches/suite/suitekit/adapters.py", "Jena.load", "write_text", "ctx.work / 'fuseki.ttl'"),
     ("benches/suite/suitekit/adapters.py", "Jena.serve", "write_text", "ctx.work / 'fuseki.ttl'"),
     ("benches/suite/suitekit/adapters.py", "Graphdb.load", "write_text", "path"),
-    ("benches/suite/suitekit/adapters.py", "Rdfox.load", "write_text", "ctx.work / 'load.rdfox'"),
     ("benches/suite/suitekit/adapters.py", "ClosureAdapter.serve", "open", "ctx.work / 'closure.rdf.nt'"),
     # Public dataset catalogue from source URLs and hashes.
     ("benches/suite/suitekit/datasets.py", "save", "write_text", "root / 'benches/datasets.toml'"),

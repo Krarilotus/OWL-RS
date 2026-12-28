@@ -72,6 +72,55 @@ fn ontology_preload_requires_existing_file() -> Result<(), Box<dyn std::error::E
     }
 }
 
+/// Spec (docs/ops/server-setup.md, "Each file's format comes from its extension"): a file a bulk
+/// load reads by its extension is read as the configured ontology too, to the same statement.
+#[test]
+fn the_ontology_file_takes_every_extension_a_load_takes() {
+    let temp = tempdir().unwrap();
+    let triple = "<http://example.com/s> <http://example.com/p> <http://example.com/o> .\n";
+    let xml = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' \
+               xmlns:ex='http://example.com/'><rdf:Description \
+               rdf:about='http://example.com/s'><ex:p rdf:resource='http://example.com/o'/>\
+               </rdf:Description></rdf:RDF>";
+    let json =
+        r#"{"@id":"http://example.com/s","http://example.com/p":{"@id":"http://example.com/o"}}"#;
+    let files = [
+        (["nt", "ntriples", "nq", "nquads"].as_slice(), triple),
+        (&["ttl", "turtle", "trig", "n3"], triple),
+        (&["rdf", "xml", "owl", "rdfxml", "OWL"], xml),
+        (&["jsonld", "json"], json),
+        (&["brf"], triple),
+    ];
+    let holds = |service: &StoreService| {
+        let ask = "ASK { <http://example.com/s> <http://example.com/p> <http://example.com/o> }";
+        let answer = service.execute_query_str(ask).unwrap().payload;
+        String::from_utf8(answer).unwrap().contains("true")
+            && service.stats().unwrap().quad_count == 1
+    };
+    for (extensions, text) in files {
+        for extension in extensions {
+            let path = temp.path().join(format!("ontology.{extension}"));
+            fs::write(&path, text).unwrap();
+            if *extension == "brf" {
+                let triples = temp.path().join("ontology.nt");
+                nrese_store::convert_file(&triples, &path).unwrap();
+            }
+            let loaded = new_in_memory_service().unwrap();
+            let request = nrese_store::BulkLoadRequest {
+                files: vec![path.clone()],
+                replace: false,
+                graph: GraphTarget::DefaultGraph,
+                invalid: Some(nrese_store::InvalidStatements::Strict),
+            };
+            loaded.bulk_load(&request).unwrap();
+            assert!(holds(&loaded), ".{extension}: the load");
+            let preloaded = StoreService::new(StoreConfig::in_memory().with_ontology(path))
+                .unwrap_or_else(|error| panic!(".{extension}: {error}"));
+            assert!(holds(&preloaded), ".{extension}: the ontology file");
+        }
+    }
+}
+
 #[test]
 fn graph_store_named_graph_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
     let config = StoreConfig::in_memory();

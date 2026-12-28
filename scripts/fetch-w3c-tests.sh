@@ -4,7 +4,8 @@
 # - RDF/SPARQL (w3c/rdf-tests) into .cache/rdf-tests (override: NRESE_W3C_TESTS): the
 #   SPARQL 1.1 and 1.2 suites, and the RDF 1.1 and 1.2 syntax suites (N-Triples, N-Quads, Turtle,
 #   TriG, RDF/XML) for nrese-rdf-io
-# - JSON-LD 1.1 (w3c/json-ld-api) into .cache/json-ld-api (override: NRESE_W3C_JSONLD_TESTS)
+# - JSON-LD 1.1 (w3c/json-ld-api) into .cache/json-ld-api (the runner's override,
+#   NRESE_JSONLD_TESTS, names the suite's `tests` directory)
 # - SHACL (w3c/data-shapes) into .cache/data-shapes (the runner's override,
 #   NRESE_W3C_SHACL_TESTS, names the suite's `tests` directory)
 # - Notation3 (w3c/N3) into .cache/n3
@@ -51,7 +52,7 @@ fetch() {
 fetch w3c/rdf-tests 56076c0efec4c353efcae2971be8f6005294ac64 \
   "${NRESE_W3C_TESTS:-$CACHE/rdf-tests}" sparql/sparql10 sparql/sparql11 sparql/sparql12 rdf/rdf11 rdf/rdf12
 fetch w3c/json-ld-api ffdb326121ea89b7b8280e76a5caea923834bcef \
-  "${NRESE_W3C_JSONLD_TESTS:-$CACHE/json-ld-api}" tests
+  "$CACHE/json-ld-api" tests
 fetch w3c/data-shapes d556a1fc90c5d5ffdf388124cbb687cf43c5a35e \
   "$CACHE/data-shapes" data-shapes-test-suite/tests
 # Notation3 (W3C N3 Community Group, w3c/N3) into .cache/n3: the parser and reasoner

@@ -38,7 +38,7 @@ REFUSALS = (
     "of some graphs)",
     "the server's query memory is in use: limit 4608 MiB (what the query held and asked for is not reported to a "
     "reader of some graphs)",
-    "stopped at the process's memory limit (3072 MiB); nothing was applied",
+    "stopped at the process's memory limit (3072 MiB)",
     # A join past its row limit, its rows counted or only past the room; sizes past counting.
     "SPARQL evaluation error: query memory budget exceeded: 3000000 rows of 4 columns asked for, room for 1048576 "
     "rows (0 MiB in use, limit 64 MiB)",

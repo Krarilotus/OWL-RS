@@ -3,6 +3,7 @@
 //! and inline data.
 
 use std::collections::HashSet;
+use std::iter::once;
 use std::mem::take;
 
 use nrese_rdf::vocab::rdf;
@@ -499,21 +500,31 @@ impl<'a> Parser<'a> {
             out.extend(subject.patterns);
             return Ok(());
         }
-        self.add_properties(subject, properties, out)
+        self.add_properties(subject, properties, None, out)
     }
 
     /// The triples of `subject` and its properties; the last one takes the subject and
-    /// each verb's last object its verb, without a copy. What the ends add stands directly
-    /// before the step that holds them, in their order. Where one step holds both ends, the
-    /// triples after the last path of either stand next to it: a path ends a basic graph pattern
-    /// ([`block`]), and a search reads the lists of both ends in its own.
+    /// each verb's last object its verb, without a copy. A path ends a basic graph pattern
+    /// ([`block`]), so what an end adds stands before all of them up to its last path, or
+    /// `aside` for the caller to put there: a search keeps its options after an object with a
+    /// path in its `[ … ]`. The rest stands directly before the step that holds the end, where a
+    /// search reads its lists.
     fn add_properties(
         &mut self,
         subject: Focused<TermPattern>,
-        properties: PropertyList,
+        mut properties: PropertyList,
+        mut aside: Option<&mut Vec<TripleOrPath>>,
         out: &mut Vec<TripleOrPath>,
     ) -> ParseResult<()> {
         let mut added = subject.patterns;
+        let objects = properties.iter_mut().flat_map(|(_, objects)| objects);
+        for end in once(&mut added).chain(objects.map(|object| &mut object.patterns)) {
+            let path = |p: &TripleOrPath| matches!(p, TripleOrPath::Path { .. });
+            if let Some(last) = end.iter().rposition(path) {
+                let before = aside.as_deref_mut().unwrap_or(&mut *out);
+                before.extend(end.drain(..=last));
+            }
+        }
         let mut subject = Some(subject.focus);
         let verbs = properties.len();
         for (i, (verb, objects)) in properties.into_iter().enumerate() {
@@ -534,12 +545,10 @@ impl<'a> Parser<'a> {
                     verb.clone()
                 };
                 if let (Some(s), Some(v)) = (s, v) {
-                    let path = |p: &TripleOrPath| matches!(p, TripleOrPath::Path { .. });
                     let none = added.is_empty() && object.patterns.is_empty();
-                    // One triple that holds both ends, and no path in what they add.
+                    // One triple that holds both ends.
                     let one = matches!(&v, Verb::Path(PropertyPathExpression::NamedNode(_)))
-                        && object.focus.reifiers.is_empty()
-                        && !added.iter().chain(&object.patterns).any(path);
+                        && object.focus.reifiers.is_empty();
                     if none || one {
                         out.append(&mut added);
                         out.extend(object.patterns);
@@ -551,8 +560,8 @@ impl<'a> Parser<'a> {
                         (!patterns.is_empty()).then(|| (term.clone(), patterns))
                     };
                     let ends = [
-                        some(&s, take(&mut added)),
                         some(&object.focus.term, object.patterns),
+                        some(&s, take(&mut added)),
                     ];
                     self.add_triple_or_path(s, v, object.focus, out)?;
                     // Always found: a triple or path holds both ends, a sequence's first step
@@ -563,17 +572,7 @@ impl<'a> Parser<'a> {
                     let mut added: Vec<(usize, Vec<TripleOrPath>)> = (ends.into_iter().flatten())
                         .map(|(term, patterns)| (step(&term), patterns))
                         .collect();
-                    if let [(first, one), (second, other)] = &mut added[..]
-                        && first == second
-                    {
-                        let near = |end: &mut Vec<_>| {
-                            end.split_off(end.iter().rposition(path).map_or(0, |last| last + 1))
-                        };
-                        let near = [near(one), near(other)];
-                        one.append(other);
-                        one.extend(near.into_iter().flatten());
-                    }
-                    // The later step first: the earlier one's place holds.
+                    // The later step first, on one step the object's: the earlier ones' place holds.
                     added.sort_by_key(|(step, _)| std::cmp::Reverse(*step));
                     for (step, patterns) in added {
                         out.splice(step..step, patterns);
@@ -705,7 +704,7 @@ impl<'a> Parser<'a> {
                 focus: node.clone(),
                 patterns: Vec::new(),
             };
-            self.add_properties(subject, properties, &mut patterns)?;
+            self.add_properties(subject, properties, None, &mut patterns)?;
             Focused {
                 focus: node,
                 patterns,
@@ -901,6 +900,8 @@ impl<'a> Parser<'a> {
             focus: Vec::new(),
             patterns: Vec::new(),
         };
+        // One reifier may have several blocks: no path in a later one's brackets parts them.
+        let mut aside = Vec::new();
         loop {
             let reifier = if self.looking_at("~") {
                 self.reifier()?
@@ -908,6 +909,8 @@ impl<'a> Parser<'a> {
                 self.require_sparql_12("annotations")?;
                 self.fresh_blank_node()?.into()
             } else {
+                aside.append(&mut out.patterns);
+                out.patterns = aside;
                 return Ok(out);
             };
             if self.eat("{|") {
@@ -921,7 +924,7 @@ impl<'a> Parser<'a> {
                     focus: reifier.clone(),
                     patterns: Vec::new(),
                 };
-                self.add_properties(subject, properties, &mut out.patterns)?;
+                self.add_properties(subject, properties, Some(&mut aside), &mut out.patterns)?;
             }
             out.focus.push(reifier);
         }

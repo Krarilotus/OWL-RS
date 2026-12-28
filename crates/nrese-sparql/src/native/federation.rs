@@ -34,16 +34,6 @@ struct Uncalled {
     values: HashSet<u64>,
 }
 
-/// `inner`, a SERVICE block, asked for one row: where only the endpoint's word counts, that it
-/// answers or fails, not its data.
-pub(super) fn one_row(inner: &GraphPattern) -> GraphPattern {
-    GraphPattern::Slice {
-        inner: Box::new(inner.clone()),
-        start: 0,
-        length: Some(1),
-    }
-}
-
 impl Context<'_> {
     /// The join of `inputs`, some of them SERVICE clauses, in one pass however many there
     /// are. It is the join of the last SERVICE with the rest beside it, that rest the join
@@ -280,22 +270,10 @@ impl Context<'_> {
                 if silent {
                     return Ok((self.unit()?, None));
                 }
-                return Err(QueryEvaluationError::Service(
+                return Err(QueryEvaluationError::ServiceRefused(
                     "SERVICE: an endpoint must be an IRI".into(),
                 )
                 .into());
-            }
-            // Beside no rows its answer joins nothing, but its failure fails the query. Not in
-            // an EXISTS, which may stand where its value isn't asked for.
-            NamedNodePattern::NamedNode(endpoint)
-                if bound.is_some_and(|b| b.table.is_empty())
-                    && (silent || !self.in_exists.get()) =>
-            {
-                if !silent {
-                    let found = self.call_service(endpoint.as_str(), &one_row(inner), None)?;
-                    self.consumed(found);
-                }
-                return Ok((self.unit()?, None));
             }
             NamedNodePattern::NamedNode(endpoint) => {
                 let found = self.call_silently(endpoint.as_str(), inner, bound, silent)?;
@@ -312,7 +290,7 @@ impl Context<'_> {
             if silent {
                 self.unit()
             } else {
-                Err(QueryEvaluationError::Service(
+                Err(QueryEvaluationError::ServiceRefused(
                     format!("SERVICE {variable}: the variable has no value").into(),
                 )
                 .into())
@@ -340,7 +318,7 @@ impl Context<'_> {
                     continue;
                 }
                 _ => {
-                    return Err(QueryEvaluationError::Service(
+                    return Err(QueryEvaluationError::ServiceRefused(
                         format!("SERVICE {variable}: an endpoint must be an IRI").into(),
                     )
                     .into());
@@ -399,7 +377,7 @@ impl Context<'_> {
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled);
         match error {
-            QueryEvaluationError::Service(_) if cancelled => QueryEvaluationError::Cancelled,
+            error if cancelled && error.is_service_failure() => QueryEvaluationError::Cancelled,
             error => error,
         }
     }
@@ -415,7 +393,9 @@ impl Context<'_> {
         silent: bool,
     ) -> NativeResult<Solutions> {
         match self.call_service(endpoint, inner, bound) {
-            Err(NativeError::Evaluation(QueryEvaluationError::Service(_))) if silent => self.unit(),
+            Err(NativeError::Evaluation(error)) if silent && error.is_service_failure() => {
+                self.unit()
+            }
             other => other,
         }
     }
@@ -427,13 +407,13 @@ impl Context<'_> {
         bound: Option<&Solutions>,
     ) -> NativeResult<Solutions> {
         if self.service_denied {
-            return Err(QueryEvaluationError::Service(
+            return Err(QueryEvaluationError::ServiceRefused(
                 format!("SERVICE <{endpoint}>: the requester may not call other endpoints").into(),
             )
             .into());
         }
         let Some(services) = &self.services else {
-            return Err(QueryEvaluationError::Service(
+            return Err(QueryEvaluationError::ServiceRefused(
                 format!("SERVICE <{endpoint}>: federation is not enabled on this server").into(),
             )
             .into());

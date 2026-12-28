@@ -1,0 +1,3 @@
+PREFIX e: <http://example.org/fast/>
+PREFIX luc: <http://www.ontotext.com/owlim/lucene#>
+SELECT ?x ?y WHERE { ?x luc:idx "rare" . ?y e:p _:m ; e:few 1 }

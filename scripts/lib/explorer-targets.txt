@@ -3,5 +3,5 @@
 # tier of scripts/check.sh runs a target when its crate changed or depends on a crate that changed;
 # the push tier runs them as its crate's tests. Their deeper settings are not the quick tier's.
 #
-# None yet. Once the session-step explorer is on the line, nrese-store's line is:
-#   nrese-store:lib:session_step_tests::
+# The transaction sessions' lifecycle (crates/nrese-store/src/session_step_tests.rs).
+nrese-store:lib:session_step_tests::
