@@ -9,6 +9,7 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
@@ -158,14 +159,21 @@ public final class Runner {
         }
     }
 
-    /** Waits for a reasoner that is a process of its own; it is ended when its task is given up. */
-    static void await(Process p) throws InterruptedException {
+    /**
+     * Runs a reasoner that is a process of its own. Its time is the process's, from its start to its end;
+     * it is ended when its task is given up.
+     */
+    static Process process(ProcessBuilder command, Clock clock) throws Exception {
+        clock.go();
+        Process p = command.start();
         try {
             p.waitFor();
         } catch (InterruptedException e) {
             p.destroyForcibly();
             throw e;
         }
+        clock.answer();
+        return p;
     }
 
     private static String[] ours(Clock clock, String how) {
@@ -175,17 +183,17 @@ public final class Runner {
     }
 
     /**
-     * A task's time: from the reading of its file to the reasoner's answer. It stops when the answer
-     * is there; what this runner then asks and writes for the canonical form isn't the reasoner's. A
-     * reasoner that is a process of its own is timed from its start to its end alone, and what this
-     * runner did for it stands {@code beside}: {@code convert=12ms axioms=7 sha256=...}. Every row says
-     * there which clock it has, since a row's time once held this runner's work too.
+     * A reasoner's time, until its answer is there; what this runner then asks and writes for the
+     * canonical form isn't the reasoner's. It doesn't run before the reasoner's own time begins: with the
+     * reading of the file ({@link #run}), or with the start of its process ({@link #process}). What this
+     * runner did for a process before that stands {@code beside}: {@code convert=12ms axioms=7 sha256=...}.
+     * Every row says there which clock it has, since a row's time once held this runner's work too.
      */
     static final class Clock {
         private final long made = System.nanoTime();
-        private long since = made;
+        private long since;
         private long total;
-        private boolean runs = true;
+        private boolean runs;
         private boolean answered;
         private final StringBuilder beside = new StringBuilder("clock=answer");
 
@@ -220,12 +228,7 @@ public final class Runner {
             return sinceMade() - reasonerMillis();
         }
 
-        /** Forgets what ran so far: the process it is for hasn't started. */
-        synchronized void reset() {
-            total = 0;
-            runs = false;
-        }
-
+        /** The reasoner's own time begins, or goes on with its next process. */
         synchronized void go() {
             since = System.nanoTime();
             runs = true;
@@ -265,7 +268,6 @@ public final class Runner {
      * every reading, so of the axioms with one only the number is held.
      */
     static void convert(OWLOntology o, Path input, Clock clock, Reader reader) throws Exception {
-        clock.reset();
         try (var out = Files.newOutputStream(input)) {
             o.getOWLOntologyManager().saveOntology(o,
                 new org.semanticweb.owlapi.formats.FunctionalSyntaxDocumentFormat(), out);
@@ -321,9 +323,20 @@ public final class Runner {
         return m.loadOntologyFromOntologyDocument(new File(path));
     }
 
+    /** A reasoner that is a process of its own: this runner reads the file and converts it for it. */
+    private interface Outside {
+        String[] run(String id, String task, OWLOntology o, Path dir, Clock clock) throws Exception;
+    }
+
+    private static final Map<String, Outside> PROCESSES = Map.of("konclude", Konclude::run, "elk-0.4.3", Elk043::run);
+
     static String[] run(String id, String name, String task, String premise,
             String conclusion, Path dir, long timeout, AtomicReference<OWLReasoner> running, Clock clock)
             throws Exception {
+        Outside process = PROCESSES.get(name);
+        if (process == null) {
+            clock.go();
+        }
         OWLOntology o;
         try {
             o = load(premise);
@@ -338,11 +351,8 @@ public final class Runner {
             }
             return new String[] {"converted", id + ".nt"};
         }
-        if (name.equals("konclude")) {
-            return Konclude.run(id, task, o, dir, clock);
-        }
-        if (name.equals("elk-0.4.3")) {
-            return Elk043.run(id, task, o, dir, clock);
+        if (process != null) {
+            return process.run(id, task, o, dir, clock);
         }
         OWLReasoner r = factory(name).createReasoner(o, new SimpleConfiguration(timeout * 1000));
         running.set(r);

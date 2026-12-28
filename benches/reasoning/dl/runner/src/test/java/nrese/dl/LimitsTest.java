@@ -207,8 +207,9 @@ public final class LimitsTest {
                 // Interrupted, as meant.
             }
         });
+        boolean gone = waited(false);  // the one of the check above
         task.start();
-        boolean ran = waited(true);
+        boolean ran = gone && waited(true);
         task.interrupt();
         wrong += said("a process whose task is given up", ran && waited(false), ran ? "it ran" : "it never ran") ? 0 : 1;
         System.out.println("TESTS RUN: " + (CHECKS.size() + 1) + ", wrong: " + wrong);

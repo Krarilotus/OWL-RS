@@ -85,32 +85,31 @@ final class Konclude {
         List<String> line = command.equals("consistency")
             ? List.of(BINARY, "consistency", "-w", workers, "-i", input.toString())
             : List.of(BINARY, command, "-w", workers, "-i", input.toString(), "-o", output.toString());
-        clock.go();
-        Process p = new ProcessBuilder(line).redirectErrorStream(true).redirectOutput(logFile.toFile()).start();
-        Runner.await(p);
-        clock.answer();
+        Process p = Runner.process(
+            new ProcessBuilder(line).redirectErrorStream(true).redirectOutput(logFile.toFile()), clock);
         String log = Files.readString(logFile, StandardCharsets.UTF_8);
-        // Konclude reports an ontology it couldn't read (even a missing file) as
-        // consistent, with an {error} line: such a run is no answer.
+        if (p.exitValue() != 0) {
+            return new Outcome(new String[] {"error", "exit " + p.exitValue() + ": " + tail(log)}, null);
+        }
+        // Of a contradiction it says so, and then in {error} lines which steps it can't do any more.
+        String lower = log.toLowerCase();
+        if (lower.contains("is inconsistent")) {
+            return new Outcome(new String[] {"inconsistent", ""}, null);
+        }
+        // An ontology it couldn't read (even a missing file) it reports as consistent, with an
+        // {error} line: such a run is no answer.
         String errors = log.lines().filter(l -> l.startsWith("{error}"))
             .reduce((a, b) -> a + " | " + b).orElse("");
         if (!errors.isEmpty()) {
             return new Outcome(new String[] {"error", errors}, null);
         }
-        if (p.exitValue() != 0) {
-            return new Outcome(new String[] {"error", "exit " + p.exitValue() + ": " + tail(log)}, null);
-        }
-        String lower = log.toLowerCase();
         if (command.equals("consistency")) {
-            if (lower.contains("is inconsistent")) {
-                return new Outcome(new String[] {"inconsistent", ""}, null);
-            }
             if (lower.contains("is consistent")) {
                 return new Outcome(new String[] {"consistent", ""}, null);
             }
             return new Outcome(new String[] {"error", "exit " + p.exitValue() + ": " + tail(log)}, null);
         }
-        if (lower.contains("is inconsistent") || lower.contains("inconsistent ontology")) {
+        if (lower.contains("inconsistent ontology")) {
             return new Outcome(new String[] {"inconsistent", ""}, null);
         }
         if (!Files.exists(output)) {

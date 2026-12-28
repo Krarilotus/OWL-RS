@@ -51,10 +51,8 @@ final class Elk043 {
             if (!WORKERS.isEmpty()) {
                 line.addAll(List.of("-w", WORKERS));
             }
-            clock.go();
-            Process p = new ProcessBuilder(line).redirectErrorStream(true).redirectOutput(logFile.toFile()).start();
-            Runner.await(p);
-            clock.answer();
+            Process p = Runner.process(
+                new ProcessBuilder(line).redirectErrorStream(true).redirectOutput(logFile.toFile()), clock);
             String log = Files.readString(logFile, StandardCharsets.UTF_8);
             if (p.exitValue() != 0 || !Files.exists(output)) {
                 String t = log.strip();
