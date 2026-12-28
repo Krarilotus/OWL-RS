@@ -2547,7 +2547,7 @@ fn drawn(rng: &mut Rng, tie: Tie, round: usize) -> Drawn {
 /// part. So no two searches' matches are paired whole while something still ties them. Its
 /// rows are those the drawing knows, and those of the evaluation without a limit.
 #[test]
-fn searches_need_memory_in_proportion_to_their_matches_and_answers() {
+fn seeded_searches_need_memory_in_proportion_to_their_matches_and_answers() {
     const PER_ROW: usize = 256;
     const FIXED: usize = 64 << 10;
     let ties = [

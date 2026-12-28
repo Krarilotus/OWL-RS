@@ -240,7 +240,7 @@ fn stopped_at_its_patterns<T>(
 }
 
 #[test]
-fn answers_with_the_cache_equal_answers_without_it_over_random_commits() {
+fn seeded_answers_with_the_cache_equal_answers_without_it_over_random_commits() {
     let mut rng = Rng::seeded(20_261_006);
     let (mut checked, mut with_solutions) = (0, 0);
     let mut hits = 0;
@@ -614,7 +614,7 @@ fn serialised_answers_are_kept_per_format_form_and_snapshot() {
 }
 
 #[test]
-fn serialised_answers_equal_fresh_ones_over_random_commits() {
+fn seeded_serialised_answers_equal_fresh_ones_over_random_commits() {
     use nrese_sparql::{CachedOutput, cached_output};
     let mut rng = Rng::seeded(20_261_007);
     let (mut checked, mut from_bytes) = (0, 0);

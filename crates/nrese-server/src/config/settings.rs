@@ -2110,7 +2110,7 @@ mod tests {
     /// the full cell-by-cell bidirectional contract runs in `test_settings_reference.py`
     /// against `crates/nrese-server/src/config/registry.json`.
     #[test]
-    fn the_reference_documents_every_setting() {
+    fn checkout_the_reference_documents_every_setting() {
         let reference = include_str!("../../../../docs/ops/config-reference.md");
         let mut missing = Vec::new();
         for setting in SETTINGS {

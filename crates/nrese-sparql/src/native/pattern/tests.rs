@@ -708,10 +708,9 @@ fn shortened(patterns: &Patterns, pattern: &str, flags: &str) -> Matcher {
 /// Spec: a pattern matches a text where the library says so, for drawn patterns whose fixed text
 /// stands at the end, in the middle or in a group, and texts that hold it or don't.
 #[test]
-fn a_matcher_answers_as_the_library() {
+fn seeded_a_matcher_answers_as_the_library() {
     let (_, patterns) = patterns(1 << 30);
-    let seed = std::env::var("NRESE_FUZZ_SEED").ok();
-    let mut x = seed.and_then(|s| s.trim().parse().ok()).unwrap_or(0_u64) | 1 << 40;
+    let mut x = nrese_seed::seed().unwrap_or(0) | 1 << 40;
     let mut draw = |from: &[&str], most: usize| {
         let mut text = String::new();
         x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);

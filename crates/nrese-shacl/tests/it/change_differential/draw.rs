@@ -5,7 +5,7 @@ use nrese_rdf::Quad;
 use super::case::{Case, Evaluation, Step, quads};
 use super::gaps::EntryPoint;
 use super::observe::{Count, Deviation};
-use crate::incremental_tests::{Rng, fuzz};
+use crate::incremental_tests::Rng;
 
 const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
 const OBJECTS: [&str; 5] = ["\"a\"", "\"a\"@en", "\"a\"@de", "1", "\"1\"^^xsd:decimal"];
@@ -15,7 +15,8 @@ const TEMPLATES: [&str; 2] = [
 ];
 
 fn seed(index: u64) -> u64 {
-    let mut value = (fuzz(0x312d_7368_6163_6c00) ^ index).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut value =
+        (nrese_seed::varied(0x312d_7368_6163_6c00) ^ index).wrapping_add(0x9e37_79b9_7f4a_7c15);
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     value ^ (value >> 31)

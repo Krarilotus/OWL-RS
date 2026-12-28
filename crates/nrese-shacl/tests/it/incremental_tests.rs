@@ -35,15 +35,6 @@ ex:S5 a sh:NodeShape ; sh:targetNode ex:n0 , ex:n1 ;
   sh:not [ sh:class ex:C1 ] .
 "#;
 
-/// `seed` varied by `NRESE_FUZZ_SEED` (a number) for bug hunts over many seeds; without
-/// it, the same cases on every run.
-pub(super) fn fuzz(seed: u64) -> u64 {
-    let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-}
 pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
@@ -91,17 +82,17 @@ const CYCLIC_SHAPES: &str = include_str!("fixtures/cyclic.ttl");
 const SHARED_SHAPES: &str = include_str!("fixtures/shared.ttl");
 
 #[test]
-fn incremental_validation_equals_the_difference_of_full_validations() {
+fn seeded_incremental_validation_equals_the_difference_of_full_validations() {
     differences_agree(SHAPES, 20_261_002);
 }
 
 #[test]
-fn incremental_validation_equals_the_difference_under_shapes_that_refer_back() {
+fn seeded_incremental_validation_equals_the_difference_under_shapes_that_refer_back() {
     differences_agree(CYCLIC_SHAPES, 20_261_122);
 }
 
 #[test]
-fn incremental_validation_equals_the_difference_under_shapes_reached_from_several_targets() {
+fn seeded_incremental_validation_equals_the_difference_under_shapes_reached_from_several_targets() {
     differences_agree(SHARED_SHAPES, 20_261_152);
 }
 
@@ -238,7 +229,7 @@ fn load_quads(engine: &Engine, quads: &[Quad]) -> (Snapshot, Shapes) {
 /// given a second order of the fresh names: every report is the same in both, copy for copy
 /// (SHACL section 3.4: a report is a function of the data graph and the shapes graph).
 fn differences_agree(shapes_turtle: &str, seed: u64) {
-    let mut rng = Rng(fuzz(seed));
+    let mut rng = Rng(nrese_seed::varied(seed));
     let shapes = shape_quads(shapes_turtle);
     let mut checked = 0;
     let covered = |checked: usize| checked > 20;

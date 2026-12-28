@@ -336,7 +336,7 @@ fn parse_dockerfile_env(dockerfile: &str) -> Vec<(String, String)> {
 /// The example configuration files in the repository parse cleanly and keep their exact
 /// effective values; each file is read directly from the repository tree.
 #[test]
-fn repository_example_configs_are_accepted() {
+fn checkout_repository_example_configs_are_accepted() {
     // Minimal TOML example in docs/ops/config-reference.md.
     let reference = include_str!("../../../../docs/ops/config-reference.md");
     let section = reference
