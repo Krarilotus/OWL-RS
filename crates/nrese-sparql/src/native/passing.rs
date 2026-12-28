@@ -173,7 +173,11 @@ impl Context<'_> {
         };
         let inner = Box::new(GraphPattern::join_all(read));
         let under = GraphPattern::Filter { expr, inner };
-        let under = pushdown::push_filters(under, &|bytes| charge(bytes).is_ok());
+        let under = pushdown::push_filters(
+            under,
+            &|bytes| charge(bytes).is_ok(),
+            self.cancellation.as_ref(),
+        );
         let found = self.slice(&under, 0, Some(1))?;
         let none = found.table.is_empty();
         self.consumed(found);

@@ -25,13 +25,13 @@
 # gate jobs give no verdict without it (NRESE_NEXTEST_REQUIRED). A run without it elsewhere
 # uses cargo test, crate by crate. So the push tier checks that each crate it tests compiles
 # alone, with its own features (crates_alone).
-# Builds go through scripts/cargo-guarded.sh. Every step runs; the summary lists
-# each one's exit code.
+# Builds go through scripts/cargo-guarded.sh. Every step runs, but none after a 75 in the Windows
+# part; the summary lists each one's exit code.
 #
 # Exit: 0 passed, 1 failed; 75 no verdict: the fleet gave none (push, windows), or the PC's
-# guard held or stopped a build (scripts/cargo-guarded.sh's 75), which isn't the tree's
-# failure; 2 a usage error, or nothing to check; 3 no verdict: cargo didn't run the required
-# cargo-nextest.
+# guard held or stopped a build (scripts/cargo-guarded.sh's 75), or the Windows part's compiler ran
+# out of memory twice (windows_compile), which isn't the tree's failure; 2 a usage error, or nothing to
+# check; 3 no verdict: cargo didn't run the required cargo-nextest.
 #
 # The W3C suites run with their test data required (NRESE_W3C_REQUIRED=1, the data fetched
 # first by scripts/fetch-w3c-tests.sh): a suite without its data fails instead of passing by
@@ -58,6 +58,24 @@ step() {
   local code=$?
   results+=("$code  $name ($((SECONDS - start)) s)")
   echo "=== $name: exit $code"
+  # No later step can make a verdict of it, and other checks wait for the Windows host.
+  [ "$mode:$code" != windows:75 ] || summary
+}
+# The steps' exit codes, and the run's own: how it ends.
+summary() {
+  local failed=0 result
+  echo
+  echo "=== summary"
+  for result in "${results[@]}"; do
+    echo "  $result"
+    case ${result%% *} in
+      0) ;;
+      75) failed=75 ;;
+      *) [ $failed -eq 75 ] || failed=1 ;;
+    esac
+  done
+  [ $failed -ne 75 ] || echo "the host held, stopped or starved a build (exit 75): no verdict, not the tree's failure"
+  exit $failed
 }
 # Where the run's job requires a version (NRESE_NEXTEST_REQUIRED, scripts/lib/gate-job.sh and
 # scripts/lib/windows-job.sh), cargo
@@ -115,19 +133,27 @@ crates_told() {
 # (scripts/lib/gate-key.sh gate_covering; benches/suite/tests/test_push_tier_monotone.py).
 reaches_no_crate() { ! printf '%s\n' "$@" | grep -qE "$EVERY_CRATE|^crates/"; }
 
+# The format of the crates `files` touch (of all, where changed_crates would name all), for a commit: push and quick
+# check every crate's.
+fmt_changed() {
+  local -a which=(--all)
+  printf '%s\n' "$@" | grep -qE "$EVERY_CRATE" || mapfile -t which < <(crates_of "$@" | sed 's/^/--package=/')
+  [ ${#which[@]} -eq 0 ] || cargo fmt "${which[@]}" --check
+}
+
 # The workspace crates (directories with a Cargo.toml under crates/) that `files` touch.
 crates_of() {
   local file dir name
   declare -A seen=()
   for file in "$@"; do
-    dir=$(dirname "$file")
-    while [ "$dir" != . ] && [ "$dir" != / ]; do
-      if [ -f "$dir/Cargo.toml" ] && [[ "$dir" == crates/* ]]; then
+    dir=${file%/*}
+    while [[ "$dir" == crates/* ]]; do
+      if [ -f "$dir/Cargo.toml" ]; then
         name=$(sed -n 's/^name = "\(.*\)"/\1/p' "$dir/Cargo.toml" | head -1)
         [ -n "$name" ] && [ -z "${seen[$name]:-}" ] && { seen[$name]=1; echo "$name"; }
         break
       fi
-      dir=$(dirname "$dir")
+      dir=${dir%/*}
     done
   done
 }
@@ -580,6 +606,22 @@ side_steps() {
 # What can break the counting programs' build over the release: their own files, the release they name and this
 # tree's build settings, which the count lays over it. Never a crate's or the toolchain's: the release has its own.
 OVER_RELEASE='^(crates/nrese-store/examples/perf_lab/|benches/count/(src/|Cargo\.toml$|night\.toml$)|\.cargo/|scripts/lib/over-release\.sh$)'
+# The Windows part's build and clippy, cargo's arguments given. A compiler that runs out of memory (its own words, the
+# linker's, or Windows' for a full paging file; never a line of source it quotes) tells of the host or the job's memory
+# cap, not of the tree: cargo goes on once more, with half the compiler jobs; out of memory again, 75. Not the doc
+# tests, whose output is also the tests' own.
+windows_compile() {
+  local jobs=${CARGO_BUILD_JOBS:-4} log=$FLEET_OUT/$1.log code
+  for jobs in "$jobs" $((jobs > 1 ? jobs / 2 : 1)); do
+    CARGO_BUILD_JOBS=$jobs "$guarded" "$@" > "$log" 2>&1
+    code=$?
+    cat "$log"
+    [ $code -ne 0 ] && [ $code -ne 75 ] && grep -qE "$OUT_OF_MEMORY" "$log" || return $code
+    echo "the compiler ran out of memory with $jobs compiler jobs"
+  done
+  return 75
+}
+OUT_OF_MEMORY='^memory allocation of [0-9]+ bytes failed|^(rustc-)?LLVM ERROR: out of memory|^[^|]*(fatal error LNK1102|os error 1455)'
 # The suite contracts of the given module names, the crate scan (crate_scan) its own step: every
 # contract when none is given, none for `none` (benches/suite/tests/contracts.py select's answers). As many test
 # classes at a time as a gate's job tells its Rust tests; one by one elsewhere.
@@ -1002,7 +1044,7 @@ fi
 
 case "$mode" in
   commit)
-    # Checks of a few seconds, with no build: rustfmt, and for the files changed against HEAD
+    # Checks of a few seconds, with no build, for the files changed against HEAD: their crates' format,
     # their lock files, Docker names and the bench harness's format. The compile, the lints and
     # the tests run on the fleet before anything lands: the push tier for the pushed commit's exact
     # tree, the merge check's Windows part for its Windows inputs (scripts/lib/gate-key.sh
@@ -1011,7 +1053,7 @@ case "$mode" in
     step "private terms" private_terms commit
     # A refusal ends the tier: a later step's output (rustfmt's diff) could show the line it refused.
     [ "${results[-1]%% *}" = 0 ] || exit "${results[-1]%% *}"
-    step fmt cargo fmt --all --check
+    step fmt fmt_changed "${files[@]}"
     step "message strings" message_strings
     if printf '%s\n' "${files[@]}" | grep -qE '(^|/)Cargo\.(toml|lock)$'; then
       step locks bash scripts/check-locks.sh
@@ -1118,10 +1160,10 @@ case "$mode" in
     mapfile -t everything < <(workspace_packages)
     [ ${#everything[@]} -gt 0 ] || { echo "no workspace packages found" >&2; exit 2; }
     w3c_data
-    step build "$guarded" build --locked --workspace --all-targets
+    step build windows_compile build --locked --workspace --all-targets
     # Lints of the code only Windows compiles (cfg(windows)), which no Linux tier sees: the push
     # tier lints the changed crates on Linux alone (PR #68).
-    step clippy "$guarded" clippy --locked --workspace --all-targets
+    step clippy windows_compile clippy --locked --workspace --all-targets
     step test run_tests "${everything[@]}"
     step "doc tests" "$guarded" test --locked --workspace --doc --no-fail-fast
     # The suite contracts its range reaches, as its gate sent them (NRESE_CONTRACTS, from
@@ -1256,16 +1298,4 @@ case "$mode" in
     ;;
 esac
 
-echo
-echo "=== summary"
-failed=0
-for result in "${results[@]}"; do
-  echo "  $result"
-  case ${result%% *} in
-    0) ;;
-    75) failed=75 ;;
-    *) [ $failed -eq 75 ] || failed=1 ;;
-  esac
-done
-[ $failed -ne 75 ] || echo "the PC's guard held or stopped a build (exit 75): no verdict, not the tree's failure"
-exit $failed
+summary
