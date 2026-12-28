@@ -9,8 +9,8 @@
 //!
 //! Along a parallel the way to a corner grows with the difference in longitude, on every globe that is
 //! the same all round: the place nearest in longitude is the nearest. Along a meridian there is one
-//! nearest place. So the sides of a box take one search each, however wide it is; a slanted side
-//! takes one every ten degrees.
+//! nearest place, but for one about 90 degrees away. So the sides of a box take one search each,
+//! however wide it is; a slanted side takes one every five degrees.
 //!
 //! A geodesic costs as much as a dozen looks by a formula that is off by less than [`OFF`]. So the
 //! shapes are searched by the formula, and only the places that can still be the nearest are
@@ -31,6 +31,7 @@ const OFF: f64 = 5e-5;
 
 /// Nowhere is the globe bent more than a sphere of this radius: no geodesic is shorter than the way on it.
 const INNER_RADIUS: f64 = RADIUS * (1.0 - ECCENTRICITY_SQUARED);
+const INNER_DEGREE: f64 = INNER_RADIUS * std::f64::consts::PI / 180.0;
 
 pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64> {
     let points = matches!((a, b), (Geometry::Point(_), Geometry::Point(_)));
@@ -69,9 +70,6 @@ pub(super) fn on_globe(shape: &Geometry<f64>) -> bool {
 fn search(a: &Geometry<f64>, b: &Geometry<f64>) -> f64 {
     let mut finalists = Finalists::new();
     for (from, to) in [(a, b), (b, a)] {
-        // Looking a little beyond the least tells how far the next places can be passed over: that
-        // pays on a walk of many.
-        let ahead = if from.coords_count() > 64 { 1.125 } else { 1.0 };
         // The place looked from last, and what the other shape is away from it at least.
         let mut last: Option<(Coord<f64>, f64)> = None;
         let mut hold = |at, slanted_only: bool| {
@@ -80,7 +78,7 @@ fn search(a: &Geometry<f64>, b: &Geometry<f64>) -> f64 {
             if last.is_some_and(|(there, away)| away - at_most(at - there) >= bound) {
                 return;
             }
-            let mut corner = Corner::new(at, bound, ahead);
+            let mut corner = Corner::new(at, bound);
             // The side that looks nearest goes first: most others then lie out of reach.
             let mut first = (f64::INFINITY, None);
             if bound.is_infinite() {
@@ -100,7 +98,7 @@ fn search(a: &Geometry<f64>, b: &Geometry<f64>) -> f64 {
                 }
             });
             if !slanted_only {
-                last = Some((at, corner.away.min(corner.place.least)));
+                last = Some((at, corner.away));
             }
         };
         each_corner(from, &mut |at| hold(at, false));
@@ -391,75 +389,60 @@ struct Corner {
     place: Place,
     /// Metres to a degree here.
     scale: [f64; 2],
-    /// How many times the finalists' bound the place's `least` is.
-    ahead: f64,
-    /// No way shorter than `least` has fewer metres to a degree than these: it doesn't reach a
-    /// latitude where a degree of longitude is shorter.
-    floor: [f64; 2],
-    /// `least` in degrees of longitude and of latitude, by `floor`.
-    reach: [f64; 2],
     /// The place looked at last, and what it is away at least.
     last: Option<(Coord<f64>, f64)>,
-    /// What the nearest place looked at is away at least.
+    /// What the other shape is away at least, by the sides taken in so far.
     away: f64,
 }
 
 impl Corner {
-    fn new(at: Coord<f64>, bound: f64, ahead: f64) -> Self {
+    fn new(at: Coord<f64>, least: f64) -> Self {
         let trig = at.y.to_radians().sin_cos();
-        let mut corner = Corner {
-            place: Place {
-                at,
-                trig,
-                least: f64::INFINITY,
-            },
+        Corner {
+            place: Place { at, trig, least },
             scale: per_degree(trig),
-            ahead,
-            floor: [0.0; 2],
-            reach: [f64::INFINITY; 2],
             last: None,
             away: f64::INFINITY,
-        };
-        corner.set(bound * ahead);
-        corner
+        }
     }
 
-    fn set(&mut self, least: f64) {
-        // A degree of latitude is shortest at the equator.
-        let latitude = (RADIUS * (1.0 - ECCENTRICITY_SQUARED)).to_radians();
-        let farthest = self.place.at.y.abs() + least / latitude;
-        let longitude = if farthest < 90.0 {
-            per_degree(farthest.to_radians().sin_cos())[0]
-        } else {
-            0.0
+    /// What every place between the two is away at least, by the haversine formula on the inner sphere:
+    /// hav(way) = hav(up) + cos cos hav(across). The cosine is least at an end, and sin(x) is no less
+    /// than x - x³ / 6: so it is a distance in a plane, made a little shorter.
+    fn at_least(&self, a: Coord<f64>, b: Coord<f64>) -> f64 {
+        let (sin, cos) = self.place.trig;
+        let cosine = |up: f64| {
+            let up = up.to_radians();
+            let turned = -sin * up;
+            cos * (1.0 - up * up / 2.0) + turned.min(turned * (1.0 - up * up / 6.0))
         };
-        self.place.least = least;
-        self.floor = [longitude, latitude];
-        self.reach = [least / longitude, least / latitude];
-    }
-
-    /// Whether the line between the two stays out of the box that `reach` spans, on every way round
-    /// the globe.
-    fn out_of_reach(&self, a: Coord<f64>, b: Coord<f64>) -> bool {
-        let [x, y] = self.reach;
-        let (west, east) = (a.x.min(b.x), a.x.max(b.x));
-        a.y.min(b.y) > y
-            || a.y.max(b.y) < -y
-            || (west > x && east < 360.0 - x)
-            || (east < -x && west > x - 360.0)
+        let across = (cos * cosine(a.y).min(cosine(b.y)).max(0.0)).sqrt();
+        let farthest = [a.x, a.y, b.x, b.y]
+            .into_iter()
+            .fold(0.0, |f: f64, x| f.max(x.abs()));
+        let half = farthest.to_radians() / 2.0;
+        let (_, square) = foot(a, b, [across, 1.0]);
+        INNER_DEGREE * (1.0 - half * half / 6.0).max(0.0) * square.sqrt()
     }
 
     /// Whether every place between the two is at least `least` away.
-    fn beyond(&self, a: Coord<f64>, b: Coord<f64>) -> bool {
-        self.last
-            .is_some_and(|(there, away)| away - farther_end(a, b, there) >= self.place.least)
-            || foot(a, b, self.floor).1 >= self.place.least * self.place.least
+    fn beyond(&mut self, a: Coord<f64>, b: Coord<f64>) -> bool {
+        let near_last = |(there, away)| away - farther_end(a, b, there);
+        let away = self.at_least(a, b).max(self.last.map_or(0.0, near_last));
+        let beyond = away >= self.place.least;
+        if beyond {
+            self.away = self.away.min(away);
+        }
+        beyond
     }
 
     /// Takes the side in, each way round the globe on which it comes within 180 degrees.
     fn side(&mut self, side: Line<f64>, finalists: &mut Finalists) {
         let (a, b) = (side.start - self.place.at, side.end - self.place.at);
-        if self.out_of_reach(a, b) {
+        // Well beyond by the latitude alone; if only just, the whole bound tells how far it is.
+        let up = a.y.min(b.y).max(-a.y.max(b.y)) * INNER_DEGREE;
+        if up >= 1.5 * self.place.least {
+            self.away = self.away.min(up);
             return;
         }
         let (west, east) = (a.x.min(b.x), a.x.max(b.x));
@@ -479,11 +462,13 @@ impl Corner {
             return;
         }
         let long = degrees(a, b);
-        if long <= 10.0 || !slanted(Line::new(a, b)) {
+        // Along a meridian about 90 degrees away the distance hardly changes, and the flattening decides.
+        let flat = a.x == b.x && (a.x.abs() - 90.0).abs() <= 2.0;
+        if long <= 5.0 || !(flat || slanted(Line::new(a, b))) {
             return self.piece(a, b, finalists);
         }
         // From far away a longer piece can have more than one nearest place.
-        let pieces = (long / 10.0).ceil();
+        let pieces = (long / 5.0).ceil();
         for n in 0..pieces as i32 {
             let [a, b] = [n, n + 1].map(|n| along(a, b, f64::from(n) / pieces));
             if !self.beyond(a, b) {
@@ -526,10 +511,7 @@ impl Corner {
             about,
             off,
         });
-        let least = finalists.bound() * self.ahead;
-        if least < self.place.least {
-            self.set(least);
-        }
+        self.place.least = self.place.least.min(finalists.bound());
     }
 }
 
@@ -606,7 +588,7 @@ mod tests {
     }
 
     /// Spec (OGC 22-047r1, 10.9.15), for boxes from a street to a continent, some of them up to a pole,
-    /// others flat or thin enough to be one line: their sides are not cut in pieces.
+    /// for one parallel or two sides of such a box: their sides are not cut in pieces.
     #[test]
     fn no_two_points_of_wide_boxes_are_nearer_than_the_distance() {
         let mut random = randoms();
@@ -664,14 +646,57 @@ mod tests {
         metres_between(&a, &b)
     }
 
-    /// Spec (OGC 22-047r1, 10.9.15): the shortest distance is between any two points, so also between
-    /// two inside their sides. A degree of latitude is shortest at the equator (WGS 84), where these
-    /// two sides are nearest: 160 m less than from any corner. The least of GeographicLib's distances
-    /// between points of the two.
+    /// Spec (OGC 22-047r1, 10.9.15), for pairs in which another place looks nearest at first. The metres
+    /// are the least of GeographicLib's distances between points of the two.
     #[test]
-    fn long_sides_can_be_nearest_between_their_corners() {
-        let found = metres("LINESTRING(-160 -13, 160 7)", "LINESTRING(-160 -7, 160 13)").unwrap();
-        assert!((found - 662_175.694_588_479).abs() < 1.0, "{found}");
+    fn the_nearest_place_is_not_where_it_looks() {
+        for (what, a, b, least) in [
+            // A degree of latitude is shortest at the equator (WGS 84): 160 m less than from any corner.
+            (
+                "between the corners",
+                "LINESTRING(-160 -13, 160 7)",
+                "LINESTRING(-160 -7, 160 13)",
+                662_175.694,
+            ),
+            // All along it is nearly as far; on the equator, where the look begins, it is farthest.
+            (
+                "a meridian 89.8 degrees away",
+                "POINT(0 0)",
+                "LINESTRING(89.8 0, 89.8 90)",
+                9_994_582.708,
+            ),
+            (
+                "a side that goes far round",
+                "POINT(-101 3)",
+                "LINESTRING(53 6, 217 -90)",
+                9_692_704.748,
+            ),
+            (
+                "a step that is small, and still gains",
+                "LINESTRING(148 31, -1 26)",
+                "LINESTRING(32 80, 31 90)",
+                5_867_285.985,
+            ),
+            (
+                "nearly 15,000 km",
+                "LINESTRING(-2 26, 25 32)",
+                "LINESTRING(200 13, 213 5)",
+                14_919_312.553,
+            ),
+            (
+                "in a hole",
+                "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 5 4, 8 2, 8 8, 2 8, 2 2))",
+                "LINESTRING(4 4.5, 6 4.5)",
+                55_290.191,
+            ),
+        ] {
+            for found in [metres(a, b), metres(b, a)] {
+                assert!(
+                    (found.unwrap() - least).abs() < 1.0,
+                    "{what}: {found:?}, not {least}"
+                );
+            }
+        }
     }
 
     /// Spec (OGC 22-047r1, 10.9.15), for shapes of many points, where the walk passes over places:
