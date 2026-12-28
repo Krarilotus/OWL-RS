@@ -164,9 +164,9 @@ impl Finalists {
         } in self.held.drain(..)
         {
             let ends = [corner.at, corner.plus(along(a, b, share))];
-            // Not what can't be the nearest any more, nor the nearest pair from its other end.
+            // Not what can't be the nearest any more, nor the nearest pair again from its other end.
             if about * (1.0 - OFF) >= self.metres.min(self.about * (1.0 + 2.0 * OFF))
-                || self.nearest == Some([ends[1], ends[0]])
+                || (off && self.nearest == Some([ends[1], ends[0]]))
             {
                 continue;
             }
