@@ -973,7 +973,7 @@ fn a_repository_that_is_a_link_without_its_target_is_listed_unavailable() {
 }
 
 /// Spec (`Catalog::open`): in a folder of repositories that can be listed but not searched,
-/// every repository is listed unavailable, with its path and why, none skipped without a word
+/// every repository is listed unavailable, with the folder and why, none skipped without a word
 /// (on Unix, by a user other than root, whom no mode stops).
 #[cfg(unix)]
 #[test]
@@ -995,7 +995,33 @@ fn a_repository_in_a_folder_that_cant_be_searched_is_listed_unavailable() {
         panic!("a repository in a folder that can't be searched isn't listed unavailable");
     };
     assert!(
-        why.contains(&root.join("live").display().to_string()) && why.contains(&reason),
+        why.contains(&root.display().to_string()) && why.contains(&reason),
         "{why}"
+    );
+}
+
+/// Spec (`Catalog::open`): a removal that waits for a start (its mark there) finishes also for a
+/// repository that is a link whose target is gone: the start doesn't list it, and the link is
+/// out of the folder (on Unix).
+#[cfg(unix)]
+#[test]
+fn a_waiting_removal_of_a_link_without_its_target_finishes_at_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    with_statement(&on_disk(dir.path()), "linked");
+    let root = dir.path().join("repositories");
+    let target = dir.path().join("elsewhere");
+    std::fs::rename(root.join("linked"), &target).unwrap();
+    std::os::unix::fs::symlink(&target, root.join("linked")).unwrap();
+    std::fs::write(mark_path(&root, "linked"), b"").unwrap();
+    std::fs::remove_dir_all(&target).unwrap();
+    let catalog = on_disk(dir.path());
+    assert!(
+        catalog.get("linked").is_none() && catalog.unavailable("linked").is_none(),
+        "listed: {:?}",
+        catalog.unavailable("linked")
+    );
+    assert!(
+        std::fs::symlink_metadata(root.join("linked")).is_err(),
+        "the link left in the folder"
     );
 }
