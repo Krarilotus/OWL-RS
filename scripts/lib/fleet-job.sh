@@ -125,7 +125,7 @@ priority_reason = $(q "$reason")
 est_min = $minutes
 step_deadline_min = 300
 start_deadline_min = 2880
-notify = false
+notify = true
 steps = [[${words%, }]]
 requires = { os = "linux", roles = ["test"], cores = 4, ram_gb = $gb }
 inputs = [{ name = "checkout", source = { git = $(q "$(fleet_repo)"), rev = "$rev" } }]

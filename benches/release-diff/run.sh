@@ -44,7 +44,7 @@ set=held-${head:0:9}-${release:0:9}-$(date +%s)
 { printf '[set]\nid = "%s"\n\n[[job]]\n' "$set"
   fleet_comparison "$set-answers" builder "what a head answers less than the last release" 75 7 "$tool" bash benches/release-diff/job.sh "$release" "$head" "${3:-all}"
   printf '\n[[job]]\n'
-  fleet_comparison "$set-count" builder "what a head does more work for than the last release" 90 6 "$tool" bash benches/count/night-job.sh "$release" "$head" "$crates"
+  fleet_comparison "$set-count" builder "what a head does more work for than the last release" 90 7 "$tool" bash benches/count/night-job.sh "$release" "$head" "$crates"
 } > "$tmp/set.toml"
 fleet_submit "$tmp/set.toml" || exit 1
 echo "$set"

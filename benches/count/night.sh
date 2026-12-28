@@ -52,7 +52,7 @@ trap 'rm -f "$job"' EXIT
 # A package waits for its rows, nobody for a night's.
 if [ "$crates" = all ]; then purpose=background; else purpose=builder; fi
 fleet_comparison "night-count-${before:0:9}-${head:0:9}-$(date +%s)" "$purpose" "instruction counts of the catalogue against the release" \
-  90 6 "$tool" bash benches/count/night-job.sh "$before" "$head" "$crates" > "$job"
+  90 7 "$tool" bash benches/count/night-job.sh "$before" "$head" "$crates" > "$job"
 fleet_submit "$job" || { echo "count: the fleet refused the job"; exit 1; }
 echo "$fleet_id"
 echo "count: its table, once it has ended: bash $0 report $fleet_id" >&2
