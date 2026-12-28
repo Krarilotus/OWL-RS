@@ -20,7 +20,7 @@ import fast  # noqa: E402
 from suitekit import clib, driver, ns  # noqa: E402
 from suitekit.workloads import Plan  # noqa: E402
 
-READS = ("benches/fast/compete.py", "benches/fast/fast.py", "benches/fast/release_gate.py", "benches/hosts.toml",
+READS = ("benches/cases/", "benches/fast/compete.py", "benches/fast/fast.py", "benches/fast/release_gate.py", "benches/hosts.toml",
          "benches/suite/suitekit/*", "rust-toolchain.toml")
 SERVER, LAB, TABLEAU = "release/nrese-server", "release/examples/perf_lab", "release/examples/tableau_consistency"
 IMAGE = "rust:test-bookworm"
@@ -130,6 +130,9 @@ class BeforeTheRun(Asked):
     def test_fast_py_asks_about_the_perf_lab_and_its_cases_tools(self):
         fast.pin_images([IMAGE], fast.programs([{"name": "a"}, {"name": "b", "tool": "tableau"}]))
         self.assertEqual(self.programs(), {LAB, TABLEAU})
+
+    def test_every_tool_in_the_catalogue_has_a_program_to_ask_about(self):
+        self.assertLessEqual({LAB, TABLEAU, SERVER}, set(fast.programs(fast.load_cases())))
 
     def test_a_build_of_the_checkout_s_own_isn_t_asked_about(self):
         # Made in the image itself (fast.py build), in the checkout's own volume.
