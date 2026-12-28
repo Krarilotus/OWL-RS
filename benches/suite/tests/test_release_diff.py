@@ -50,13 +50,28 @@ class Asking(unittest.TestCase):
                 Path(out, name).write_text(text)
             cases.main(*(Path(out, name) for name in ("dump", "all", "ontologies", "")))
             for case in map(json.loads, Path(out, "cases.jsonl").read_text(encoding="utf-8").splitlines()):
-                mode = case["id"].split("/")[0]
+                mode, source = case["id"].split("/")[:2]
                 self.assertTrue(case["asks"], case["id"])
-                self.assertEqual([d[0] for d in case["data"]], ["graph=urn:g:1", "graph=urn:g:2"] if mode == "union" else ["default"])
-                self.assertEqual(case["settings"], {"reasoning": mode if mode in cases.STORES else "disabled", "graph": "union" if mode == "union" else "default"})
+                self.assertEqual([d[0] for d in case["data"]], ["graph=urn:g:1", "graph=urn:g:2"] if mode == "union" else ["default"] + ["update"] * 3 * (source == "replayed"))
+                self.assertEqual(case["settings"], {"reasoning": mode if mode in cases.STORES else "disabled", "graph": "union" if mode == "union" else "default"} | ({"shipped": True} if source == "shipped" else {}))
                 seen.add(verdict.source(case["id"]))
         known = verdict.tomllib.loads((ROOT / "benches/release-diff/known.toml").read_text(encoding="utf-8"))
         self.assertEqual(seen, {*known["input"], verdict.CONTROLS})
+
+    def test_the_writes_of_a_replay_end_at_the_same_data(self):
+        """README.md: "some loaded, the rest inserted, other statements put in and taken out again"."""
+        text = "".join(f"<e:s{i}> <e:p{i % 3}> <e:o{i % 5}> .\n" for i in range(20))
+        (_, _, loaded), *updates = cases.writes(text)
+        store, seen = set(loaded.splitlines()), set()
+        self.assertLess(store, set(text.splitlines()))
+        for target, kind, update in updates:
+            self.assertEqual((target, kind), ("update", "application/sparql-update"))
+            some = set(re.search(r"\{\n(.*)\}", update, re.S)[1].splitlines())
+            self.assertTrue(some <= store if update.startswith("DELETE DATA") else some.isdisjoint(store), update)
+            store = store - some if update.startswith("DELETE DATA") else store | some
+            seen |= store
+        self.assertEqual(store, set(text.splitlines()))
+        self.assertGreater(seen, store, "statements that aren't the data's were there for a while")
 
     def test_the_grid_holds_every_datatype_the_product_names(self):
         owl, rdf = (Path(ROOT, read).read_text(encoding="utf-8") for read in READS[1:3])
@@ -131,6 +146,22 @@ class Answers(unittest.TestCase):
         asks = {"query": "SERVICE", "direct": "ALIKE"}, {"query": "SERVICE", "direct": "DIRECT"}, {"query": "SERVICE", "planted": "DIRECT"}
         for arm, last in (("candidate again", []), ("last again", [["yes"]])):
             self.assertEqual(self.told(says, *asks, arm=arm)[1], [("as asked directly", [["yes"]]), ("not as asked directly", [["yes"]]), ("sound-only", last)])
+
+    def test_a_replayed_store_is_held_against_the_same_data_loaded_at_once(self):
+        ask.ENDS.clear()
+        for beside, word in (({"boolean": True}, "sound-only"), ({"boolean": False}, "not as loaded at once")):
+            with self.subTest(word), mock.patch("builtins.print"):
+                server = Stand("candidate", {"/r1/query": (200, beside), "/r2/query": (200, {"boolean": True})})
+                told = server.tell({"id": "a/b/c", "settings": {"reasoning": "owl2-dl"}, "data": [["default", "t", "part"], ["update", "u", "rest"]], "once": [["default", "t", "whole"]], "asks": [{"id": "q", "query": "ASK"}]})
+                self.assertEqual((told["q"]["word"], told["q"]["rows"]), (word, [["yes"]]))
+                self.assertIn("/api/v1/repositories/r1/data?defaultwhole", server.asked)
+                self.assertIn("/api/v1/repositories/r2/updaterest", server.asked)
+
+    def test_a_server_as_shipped_is_given_nothing_but_what_a_test_needs(self):
+        with mock.patch.object(ask.Server, "launch"):
+            shipped, ours = (ask.Server("last", "b", Path("."), {"reasoning": "owl2-rl", "graph": "default", **more}).settings for more in ({"shipped": True}, {}))
+        self.assertEqual(shipped, {"store.mode": "in-memory", "reasoner.mode": "owl2-rl"})
+        self.assertGreater(set(ours), set(shipped))
 
     def test_a_server_that_ends_after_an_answer_has_ended_on_it(self):
         says, one, bad, end = {"GOOD": (200, {"boolean": True}), "BAD": (200, {"boolean": True}), "DELETE": (204, {})}, {"query": "GOOD"}, {"query": "BAD"}, ("the server ended", [])
@@ -367,7 +398,7 @@ class Page(unittest.TestCase):
     def test_what_fails_nobody_is_printed_all_the_same(self):
         more = ("MORE", *self.LOST[1:5], "no entry")
         for given, says in (({"answers": [more]}, "MORE"), ({"rows": [{"row": "rebuild", "says": "unsteady"}]}, "rebuild"), ({"answers": [(*self.LOST[:5], "listed")]}, "known.toml"),
-                            ({"without": ["nrese-shacl"]}, "nrese-shacl"), ({"report": "NOT ASKED: owl2-ql/grid\n"}, "owl2-ql/grid"), ({}, "SHACL")):
+                            ({"without": ["nrese-shacl"]}, "nrese-shacl"), ({"rows": [{"row": "fits", "says": "no count", "why": ["after wasn't asked"]}]}, "after wasn't asked"), ({"report": "NOT ASKED: owl2-ql/grid\n"}, "owl2-ql/grid"), ({}, "SHACL")):
             with self.subTest(says):
                 ended, text = self.page(**given)
                 self.assertEqual(ended, 0, text)
