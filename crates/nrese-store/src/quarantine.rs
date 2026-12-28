@@ -2684,13 +2684,13 @@ mod tests {
     /// Spec: docs/design/quarantine.md section 2: a record has its element verbatim, and the line and
     /// column it starts at, wherever a piece of the file that is read back ends.
     ///
-    /// - Input: bad elements one after another over some four pieces, of many lengths, one of them
+    /// - Input: bad elements one after another over some ten pieces, of many lengths, one of them
     ///   longer than a piece, with characters of two bytes. More than may wait for their records, which
     ///   are made on the parser's thread or beside it, where the first takes long enough for the parser
     ///   to come and wait: one after another in either case.
     #[test]
     fn a_text_and_its_place_are_right_wherever_a_piece_ends() {
-        let elements: Vec<String> = (0..400)
+        let elements: Vec<String> = (0..1_200)
             .map(|i| {
                 let long = if i == 200 { WINDOW } else { i * 7 % 1000 };
                 format!(
@@ -2721,8 +2721,8 @@ mod tests {
                 }
             };
             let (loaded, listed) = load_on(threads, &path, Box::new(slow));
-            assert_eq!(loaded.unwrap().quarantined_records, 400);
-            assert_eq!(listed.len(), 400);
+            assert_eq!(loaded.unwrap().quarantined_records, 1_200);
+            assert_eq!(listed.len(), 1_200);
             let kept = (listed.into_iter()).map(|s| (s.line, s.column, s.text.unwrap()));
             for (kept, right) in kept.zip(&right) {
                 assert_eq!(kept, *right, "{threads} threads");
@@ -2747,7 +2747,7 @@ mod tests {
     fn malformed_xml_behind_many_bad_elements_keeps_none_of_them() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.rdf");
-        fs::write(&path, elements(100, "<r:Description></e:other>")).unwrap();
+        fs::write(&path, elements(300, "<r:Description></e:other>")).unwrap();
         for threads in [1, 4] {
             let (loaded, listed) = load_on(threads, &path, Box::new(|_| ()));
             assert!(
@@ -2783,22 +2783,22 @@ mod tests {
         for threads in [1, 4] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("a.rdf");
-            fs::write(&path, elements(40, "</r:RDF>")).unwrap();
+            fs::write(&path, elements(300, "</r:RDF>")).unwrap();
             let read = path.clone();
             let before = move |n| {
-                if n == 20 {
+                if n == 100 {
                     // The clock of a file system can be coarse.
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     fs::remove_file(&read).unwrap();
                 }
             };
             let (loaded, listed) = load_on(threads, &path, Box::new(before));
-            assert_eq!(loaded.unwrap().quarantined_records, 40);
+            assert_eq!(loaded.unwrap().quarantined_records, 300);
             let kept: Vec<_> = (listed.iter())
                 .map(|s| (s.text.is_some(), s.line > 0))
                 .collect();
-            let right: Vec<_> = (0..40)
-                .map(|i| (i < 20 || cfg!(windows), i < 20 || cfg!(windows)))
+            let right: Vec<_> = (0..300)
+                .map(|i| (i < 100 || cfg!(windows), i < 100 || cfg!(windows)))
                 .collect();
             assert_eq!(kept, right, "{threads} threads");
         }

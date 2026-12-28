@@ -8,11 +8,12 @@ use parking_lot::{Mutex, MutexGuard};
 
 use crate::error::{StoreError, StoreResult};
 
-/// How many bad statements a task of the pool is started for: one for each would cost the parser a
-/// thread's waking each.
-const TOGETHER: usize = 16;
+/// How many bad statements a task of the pool is started for. A start wakes threads that then look
+/// for more work: about 130 microseconds of their time, measured with sixteen threads, where a
+/// record takes a few.
+const TOGETHER: usize = 128;
 /// How many may wait: then the parser records them itself.
-const MOST: usize = 64;
+const MOST: usize = 512;
 /// The bytes of messages and contexts that may wait: past them, too.
 const BYTES: usize = 1 << 20;
 
