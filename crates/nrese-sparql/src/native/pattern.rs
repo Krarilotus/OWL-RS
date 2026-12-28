@@ -25,6 +25,31 @@ use regex_syntax::hir::HirKind;
 use self::fixed::Told;
 use crate::{CancellationToken, Resources};
 
+/// How large one regular expression may be; 0 is no limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PatternLimits {
+    /// The bytes of its text.
+    pub text: usize,
+    /// The steps that expanding and joining its character classes and alternatives takes, by an estimate
+    /// that is rather too high (`budgets.pattern_work` in the configuration reference).
+    pub work: usize,
+}
+
+impl PatternLimits {
+    /// A list of some 29,000 words, whose build reserves 265 MiB; and what takes under a second, by
+    /// measurement of the slowest found.
+    pub const DEFAULT: Self = Self {
+        text: 1 << 18,
+        work: 1 << 27,
+    };
+}
+
+impl Default for PatternLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// A limit of this engine on one pattern: no error in the pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PatternLimit {
@@ -37,9 +62,9 @@ pub enum PatternLimit {
     )]
     Nesting,
     #[error(
-        "is a regular expression with too many large character classes (such as \\W or \\p{{L}}): a limit of this engine, not an error in the expression"
+        "is a regular expression whose character classes (such as \\W or \\p{{L}}) and alternatives take too much work to compile (budgets.pattern_work): a limit of this engine, not an error in the expression"
     )]
-    Classes,
+    Work,
     #[error("is a regular expression that compiles to more than {} MiB: a limit of this engine, not an error in the expression", build::PROGRAM >> 20)]
     Program,
 }
@@ -213,8 +238,7 @@ pub struct Patterns {
     /// For what a search can do without: a refusal isn't the request's.
     beside: OnceLock<Option<Arc<Budget>>>,
     cancellation: Option<CancellationToken>,
-    /// The longest text, in bytes.
-    text: usize,
+    limits: PatternLimits,
     known: Mutex<KnownPatterns>,
     /// How many have tables of their own.
     shared: AtomicUsize,
@@ -223,36 +247,29 @@ pub struct Patterns {
 impl Default for Patterns {
     /// Nobody pays: an evaluator outside a request.
     fn default() -> Self {
-        Self::within(Arc::new(Budget::unlimited()), None, None)
+        Self::within(Arc::new(Budget::unlimited()), None, PatternLimits::DEFAULT)
     }
 }
 
 impl Patterns {
-    /// The longest text where a request doesn't say ([`Resources::pattern_text`]): a list of some
-    /// 29,000 words. A build at this length reserves 265 MiB; the longest measured of any took 0.8 s.
-    pub const TEXT: usize = 1 << 18;
-
     pub fn of(resources: &Resources) -> Self {
         Self::within(
             Arc::new(resources.memory.part()),
             resources.cancellation.clone(),
-            resources.pattern_text,
+            resources.pattern_limits,
         )
     }
 
     pub(super) fn within(
         budget: Arc<Budget>,
         cancellation: Option<CancellationToken>,
-        text: Option<usize>,
+        limits: PatternLimits,
     ) -> Self {
         Self {
             budget,
             beside: OnceLock::new(),
             cancellation,
-            text: match text {
-                Some(0) => usize::MAX,
-                text => text.unwrap_or(Self::TEXT),
-            },
+            limits,
             known: Mutex::default(),
             shared: AtomicUsize::new(0),
         }
@@ -336,8 +353,9 @@ impl Patterns {
         let literal = flags.contains('q');
         let escaped = |&c: &char| literal && regex_syntax::is_meta_character(c);
         let built = text.len() + 4 * applied(flags).count() + text.chars().filter(escaped).count();
-        if built.max(flags.len()) > self.text {
-            return Err(PatternError::Limit(PatternLimit::Text(self.text)));
+        let most = self.limits.text;
+        if most > 0 && built.max(flags.len()) > most {
+            return Err(PatternError::Limit(PatternLimit::Text(most)));
         }
         // Those nobody uses leave half of the memory to a sort that comes after them, if they are of like
         // size: from a quarter on they are looked for whenever the map is full, not for each pattern.
@@ -420,7 +438,10 @@ impl Patterns {
             let bytes = held.bytes() + bytes;
             room(&mut held, bytes)
         };
-        let built = build::build(&written, capture, program, &mut more, &|| self.stopped());
+        let work = self.limits.work;
+        let built = build::build(&written, capture, program, work, &mut more, &|| {
+            self.stopped()
+        });
         let build::Built { regex, hir } = match built {
             Ok(built) => built,
             Err(error) => return Err((error, held)),
