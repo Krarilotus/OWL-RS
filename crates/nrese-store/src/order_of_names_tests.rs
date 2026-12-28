@@ -137,7 +137,7 @@ fn read(store: &StoreService, scope: ReadScope) -> BTreeSet<String> {
 /// reads what a reader of every graph reads of a store that holds only `R`, in two orders of
 /// the fresh names.
 #[test]
-fn a_restricted_reader_reads_the_closure_of_its_own_graphs_in_either_order() {
+fn seeded_a_restricted_reader_reads_the_closure_of_its_own_graphs_in_either_order() {
     let mut next = rng(0x0dde_7ead_2026_1222);
     let hidden = GraphName::NamedNode(iri("g2"));
     let reader = ReadScope::Graphs(Arc::new(GraphAccess {
@@ -296,7 +296,7 @@ fn reports(compact: bool, first: &[Term], start: &[Quad], edits: &[Edit]) -> Vec
 /// section 3.4: a report is a function of the data graph and the shapes graph, so every report
 /// is the same in a second order of the fresh names, copy for copy.
 #[test]
-fn changes_under_the_rules_validate_alike_in_either_order() {
+fn seeded_changes_under_the_rules_validate_alike_in_either_order() {
     let mut next = rng(0x5ac1_0dde_2026_1222);
     let (cases, mut introducing, mut wrong) = (cases(), 0, Vec::new());
     for case in 0..10 * cases {

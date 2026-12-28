@@ -180,6 +180,26 @@ fn enforce_rejects_a_violation_a_write_brings_to_an_alias() {
     );
 }
 
+/// Spec (docs/design/shacl.md, commit gate; SHACL section 2.3.1.5): under `sh:zeroOrMorePath`
+/// a node is its own value node. A write two steps away that ends its conformance to the nested
+/// shape introduces a result at it, so the enforcing gate refuses the write.
+#[test]
+fn enforce_rejects_a_violation_at_the_node_a_path_of_length_zero_starts_from() {
+    let pipeline = pipeline(ShaclGate::Enforce(GateSeverity::Violation));
+    update(&pipeline, "INSERT DATA { ex:n ex:q ex:o . ex:o a ex:C }").expect("store data");
+    install_shape(
+        &pipeline,
+        "ex:S sh:targetNode ex:n ; sh:path [ sh:zeroOrMorePath ex:p ] ; sh:node ex:N .
+         ex:N sh:property [ sh:path ex:q ; sh:class ex:C ] .",
+    );
+    let result = update(&pipeline, "DELETE DATA { ex:o a ex:C }");
+    assert!(
+        refused_with(&result, "n", "NodeConstraintComponent"),
+        "{result:?}"
+    );
+    assert!(holds(&pipeline, "ex:o a ex:C"));
+}
+
 // The write adds or removes the last premise joining m1 and m2.
 const EQUALITY_SUPPORTS: [(&str, &str, &str); 2] = [
     (

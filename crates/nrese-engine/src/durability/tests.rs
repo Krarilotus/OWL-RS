@@ -1849,7 +1849,7 @@ fn a_directory_is_made_only_where_its_name_can_be_made_durable() {
 /// place through it too (the quarantine's, and the reasoning marker). A source scan
 /// of those callers, their test modules left out.
 #[test]
-fn store_directories_are_made_through_the_placement_owner() {
+fn checkout_store_directories_are_made_through_the_placement_owner() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let files = [
         "nrese-engine/src/durability/mod.rs",
@@ -1907,7 +1907,7 @@ fn store_directories_are_made_through_the_placement_owner() {
 /// with `create_dir_all`; what an open store writes uses `place::create_last_levels`. Of the image
 /// backup's file the restores do: three calls.
 #[test]
-fn only_what_begins_a_store_makes_its_directory() {
+fn checkout_only_what_begins_a_store_makes_its_directory() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     for (file, begins) in [
         ("nrese-engine/src/engine/spill.rs", 0),

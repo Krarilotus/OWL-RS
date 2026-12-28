@@ -210,7 +210,7 @@ fn random_sat_through_nominals() {
     ];
     // Replay the fixed rounds with the tier unset or `landing`, with no seed or count.
     let pinned = !crate::support::nightly()
-        && std::env::var_os("NRESE_FUZZ_SEED").is_none()
+        && !nrese_seed::is_given()
         && std::env::var_os("NRESE_FUZZ_CASES").is_none();
     let cases = 25;
     let mut state = 0x9e37_79b9_7f4a_7c15u64;

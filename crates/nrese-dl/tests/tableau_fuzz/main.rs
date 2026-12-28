@@ -376,10 +376,11 @@ fn check_case(
     }
 }
 
+/// Seed 600026 needs 6,062 MiB (14 Oct 2026, every answer right).
 #[test]
-fn answers_agree_with_the_semantics() {
+fn seeded_answers_agree_with_the_semantics() {
     let cases = env("NRESE_FUZZ_CASES").unwrap_or(150);
-    let seed = env("NRESE_FUZZ_SEED").unwrap_or(0x0020_2610_0333);
+    let seed = nrese_seed::seed().unwrap_or(0x0020_2610_0333);
     let only = env("NRESE_FUZZ_ONLY");
     // Both kinds of answer; a single case asked for alone can't have both.
     let covered = |t: &Tally| only.is_some() || (t.inconsistent > 0 && t.consistent > 0);
@@ -616,9 +617,9 @@ fn campaign(seed: u64, cases: u64, only: Option<u64>, covered: &dyn Fn(&Tally) -
 /// the inverse at it, chains of blockable nodes. A fixed set here; the long runs and the
 /// differential runs on HermiT are the `tableau_fuzz` example's `--profile ni --switches`.
 #[test]
-fn ni_pattern_answers_agree_with_the_semantics() {
+fn seeded_ni_pattern_answers_agree_with_the_semantics() {
     let cases = env("NRESE_FUZZ_NI_CASES").unwrap_or(60);
-    let seed = env("NRESE_FUZZ_SEED").unwrap_or(0x0020_2610_0444);
+    let seed = nrese_seed::seed().unwrap_or(0x0020_2610_0444);
     let mut rng = Rng::new(seed);
     let mut check = Rng::new(seed ^ 0x5A5A);
     let mut tally = Tally::default();
