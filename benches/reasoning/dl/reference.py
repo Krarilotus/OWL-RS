@@ -25,6 +25,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]  # the checkout: the containe
 
 GRACE = 30
 BESIDE_S = 300  # what the runner may take for its own work on a task (Runner.java, BESIDE_SECONDS)
+CLOCK = "clock=answer"  # in the last column of every row of this runner's: its time ends with the answer (Runner.java, Clock)
 MEMORY, CPUS = "12g", "8"
 
 
@@ -63,6 +64,8 @@ def run(cases, timeout, cpus, memory, name=None):
     manifest = [l for l in lines(cases / "manifest.tsv") if not l.startswith("#")]
     results = cases / "results.tsv"
     part = cases / "results.part.tsv"
+    if old := sum(CLOCK not in l and not l.split("\t")[1].startswith("nrese") for l in lines(results)):
+        raise SystemExit(f"{results}: {old} rows are timed by an older clock, which held the runner's own work too; start a new folder")
     while True:
         done = {key(l) for l in lines(results)}
         rest = [l for l in manifest if key(l) not in done]
@@ -101,7 +104,7 @@ def run(cases, timeout, cpus, memory, name=None):
             if len(finished) < len(rest) and (stalled or code != "3"):
                 f_ = rest[len(finished)].split("\t")
                 detail = "the runner wrote no row past both its limits" if stalled else "the JVM exited"
-                f.write("\t".join([f_[0], f_[1], f_[2], "error", str(timeout * 1000), detail]) + "\n")
+                f.write("\t".join([f_[0], f_[1], f_[2], "error", str(timeout * 1000), detail, CLOCK]) + "\n")
         print(f"{len(done) + len(finished) + (len(finished) < len(rest))} of {len(manifest)}",
               file=sys.stderr)
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)

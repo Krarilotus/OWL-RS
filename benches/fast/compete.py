@@ -438,11 +438,12 @@ def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dic
 
 
 # What a time of each route covers, on both sides (the record states it).
-DL_SPAN = ("from reading the file to the reasoner's answer; NRESE's at its endpoint is the load, which decides a consistency, and for "
-           "a classification the request after it, its answer in JSON included. Outside every time: a server's and a JVM's start, our "
-           "conversion of the file for Konclude and our reading and writing of a reference's result. Inside Konclude's alone: "
-           "the start of its process (`start_ms`: its whole time on an ontology of one class) and the writing of its hierarchy. "
-           "The limit holds for the same span")
+DL_SPAN = ("from reading the file to the reasoner's answer; for NRESE's classifiers the sum of their phases between the two; at NRESE's endpoint "
+           "the load, which decides a consistency, and for a classification the request after it, its answer in JSON included. Outside every "
+           "time: a server's and a JVM's start, and our reading and writing of a reference's result. Outside Konclude's alone: OWL API's reading "
+           "of the RDF into axioms and their conversion to its syntax (`beside`), which HermiT, Openllet, ELK and NRESE do inside theirs. Inside "
+           "Konclude's alone: the start of its process (`start_ms`: its whole time on an ontology of one class) and the writing of its "
+           "hierarchy. The limit holds for the same span, but for NRESE's endpoint, whose limit also holds its server's start")
 START = "el classes=1 roles=3"  # that ontology, by the generator
 RULES_SPAN = "the rules alone, as each engine reports them: loading and process start left out"
 
@@ -519,10 +520,11 @@ def stated(case: dict, nrese: dict, others: dict[str, dict]) -> str:
 
 def nrese_reading(case: dict, run: int) -> dict:
     """NRESE's own reading of the case, one fresh process of the fast suite's (perf lab or DL tool). A classifier writes its
-    result after its answer: it has room for that, and its answer is held against the case's limit."""
-    limit = case.get("timeout_s") if case.get("tool") in ("classify-el", "classify-horn") else None
+    result after its answer and has room for that; every tool's answer is held against the case's limit."""
+    limit = case.get("timeout_s")
+    room = BESIDE_S if limit and case.get("tool") in ("classify-el", "classify-horn") else 0
     try:
-        record = fast.run_case(once({**case, "timeout_s": limit + BESIDE_S} if limit else case), "compete", run)
+        record = fast.run_case(once({**case, "timeout_s": limit + room} if room else case), "compete", run)
     except fast.OldAnswers as error:  # this case's alone: the comparison goes on
         return {"status": "failed", "answer": None, "ms": None, "detail": str(error)}
     result = record.get("result", {})

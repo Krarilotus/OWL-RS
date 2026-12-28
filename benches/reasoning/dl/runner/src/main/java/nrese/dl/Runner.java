@@ -2,8 +2,6 @@ package nrese.dl;
 
 import java.io.BufferedWriter;
 import java.io.File;
-import java.io.PrintWriter;
-import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -91,10 +89,9 @@ public final class Runner {
                 String premise = f[3], conclusion = f.length > 4 ? f[4] : null;
                 AtomicReference<OWLReasoner> running = new AtomicReference<>();
                 Clock clock = new Clock();
-                boolean process = reasoner.equals("konclude") || reasoner.equals("elk-0.4.3");
                 Future<String[]> future = pool.submit(
                     () -> run(id, reasoner, task, premise, conclusion, dir, timeout, running, clock));
-                End end = ended(future, clock, process, timeout * 1000, BESIDE_SECONDS * 1000);
+                End end = ended(future, clock, timeout * 1000, BESIDE_SECONDS * 1000);
                 String[] result = end.result();
                 if (end.abandoned()) {
                     OWLReasoner r = running.get();
@@ -113,7 +110,9 @@ public final class Runner {
                 w.flush();
                 if (end.abandoned() || result[0].equals("timeout")) {
                     // The task may still be running: a fresh JVM for the rest (the driver
-                    // resumes; exit 3 asks for that).
+                    // resumes; exit 3 asks for that). A process of it is ended first.
+                    pool.shutdownNow();
+                    pool.awaitTermination(5, TimeUnit.SECONDS);
                     System.exit(3);
                 }
             }
@@ -133,33 +132,40 @@ public final class Runner {
     record End(String[] result, boolean abandoned) {}
 
     /**
-     * Waits for a task under two limits, each on its own work. The reasoner's holds until its answer is
-     * there: none within it is a timeout. What this runner does beside the reasoner has {@code beside}:
-     * past that, or failing, it is an error of ours that says so, never a timeout of the reasoner.
-     * A {@code process} is stopped at its limit by whoever started it.
+     * Waits for a task under two limits, each on its own work; nothing else decides one. The reasoner's
+     * holds until its answer is there: none within it is a timeout, however the reasoner ends then. What
+     * this runner does beside the reasoner has {@code beside}: past that, or failing, it is an error of
+     * ours that says so, never a timeout of the reasoner.
      */
-    static End ended(Future<String[]> future, Clock clock, boolean process, long limit, long beside)
-            throws InterruptedException {
-        String[] result = null;
-        while (result == null) {
+    static End ended(Future<String[]> future, Clock clock, long limit, long beside) throws InterruptedException {
+        String[] timeout = {"timeout", ""};
+        while (true) {
             try {
-                result = future.get(50, TimeUnit.MILLISECONDS);
+                String[] result = future.get(50, TimeUnit.MILLISECONDS);
+                return new End(clock.reasonerMillis() > limit ? timeout : result, false);
             } catch (TimeoutException e) {
                 if (clock.besideMillis() > beside) {
                     return new End(ours(clock, "ended at its limit"), true);
                 }
-                if (!process && clock.running() && clock.reasonerMillis() > limit) {
-                    return new End(new String[] {"timeout", ""}, true);
+                if (clock.running() && clock.reasonerMillis() > limit) {
+                    return new End(timeout, true);
                 }
             } catch (java.util.concurrent.ExecutionException e) {
-                result = failure(e.getCause());
-                if (clock.answered()) {
-                    result = ours(clock, "failed: " + result[1]);
-                }
+                String[] failed = failure(e.getCause());
+                return new End(clock.reasonerMillis() > limit ? timeout
+                    : clock.running() ? failed : ours(clock, "failed: " + failed[1]), false);
             }
         }
-        // An answer that came after the limit, before this loop looked.
-        return new End(clock.answered() && clock.reasonerMillis() > limit ? new String[] {"timeout", ""} : result, false);
+    }
+
+    /** Waits for a reasoner that is a process of its own; it is ended when its task is given up. */
+    static void await(Process p) throws InterruptedException {
+        try {
+            p.waitFor();
+        } catch (InterruptedException e) {
+            p.destroyForcibly();
+            throw e;
+        }
     }
 
     private static String[] ours(Clock clock, String how) {
@@ -172,7 +178,8 @@ public final class Runner {
      * A task's time: from the reading of its file to the reasoner's answer. It stops when the answer
      * is there; what this runner then asks and writes for the canonical form isn't the reasoner's. A
      * reasoner that is a process of its own is timed from its start to its end alone, and what this
-     * runner did for it stands {@code beside}: {@code convert=12ms axioms=7 sha256=...}.
+     * runner did for it stands {@code beside}: {@code convert=12ms axioms=7 sha256=...}. Every row says
+     * there which clock it has, since a row's time once held this runner's work too.
      */
     static final class Clock {
         private final long made = System.nanoTime();
@@ -180,7 +187,7 @@ public final class Runner {
         private long total;
         private boolean runs = true;
         private boolean answered;
-        private final StringBuilder beside = new StringBuilder();
+        private final StringBuilder beside = new StringBuilder("clock=answer");
 
         synchronized void stop() {
             if (runs) {
@@ -231,7 +238,7 @@ public final class Runner {
         }
 
         synchronized void beside(String what) {
-            beside.append(beside.length() == 0 ? "" : " ").append(what);
+            beside.append(' ').append(what);
         }
 
         synchronized String beside() {
@@ -243,12 +250,21 @@ public final class Runner {
         }
     }
 
-    /**
-     * The ontology in functional syntax for a process of its own, outside the clock, and read again:
-     * its axioms are the same, or there is no comparison. Blank individuals have other names in every
-     * reading, so with those only the axioms' number is held.
-     */
+    /** Reads an ontology's file. */
+    interface Reader {
+        OWLOntology read(Path file) throws Exception;
+    }
+
     static void convert(OWLOntology o, Path input, Clock clock) throws Exception {
+        convert(o, input, clock, Runner::loadFile);
+    }
+
+    /**
+     * The ontology in functional syntax for a process of its own, outside the clock, and read again: it
+     * has the axioms OWL API read, or there is no comparison. Blank individuals have other names in
+     * every reading, so of the axioms with one only the number is held.
+     */
+    static void convert(OWLOntology o, Path input, Clock clock, Reader reader) throws Exception {
         clock.reset();
         try (var out = Files.newOutputStream(input)) {
             o.getOWLOntologyManager().saveOntology(o,
@@ -257,14 +273,18 @@ public final class Runner {
         clock.beside("convert=" + clock.sinceMade() + "ms axioms=" + o.getLogicalAxiomCount()
             + " sha256=" + HexFormat.of().formatHex(
                 MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(input))).substring(0, 16));
-        OWLOntology again = loadFile(input);
-        boolean same = o.getAnonymousIndividuals().isEmpty()
-            ? Set.copyOf(o.getLogicalAxioms()).equals(Set.copyOf(again.getLogicalAxioms()))
-            : o.getLogicalAxiomCount() == again.getLogicalAxiomCount();
-        if (!same) {
+        OWLOntology again = reader.read(input);
+        if (o.getLogicalAxiomCount() != again.getLogicalAxiomCount() || !named(o).equals(named(again))) {
             throw new IllegalStateException("the conversion changes the ontology: " + o.getLogicalAxiomCount()
                 + " logical axioms before, " + again.getLogicalAxiomCount() + " after");
         }
+    }
+
+    /** The logical axioms without a blank individual. */
+    private static Set<OWLAxiom> named(OWLOntology o) {
+        Set<OWLAxiom> axioms = new java.util.HashSet<>(o.getLogicalAxioms());
+        axioms.removeIf(a -> !a.getAnonymousIndividuals().isEmpty());
+        return axioms;
     }
 
     static String clean(String s) {
@@ -282,8 +302,6 @@ public final class Runner {
         if (name.contains("OWLOntologyCreation") || name.contains("Parser")) {
             return new String[] {"parse-error", name + ": " + e.getMessage()};
         }
-        StringWriter trace = new StringWriter();
-        e.printStackTrace(new PrintWriter(trace));
         return new String[] {"error", name + ": " + e.getMessage()};
     }
 
@@ -320,19 +338,11 @@ public final class Runner {
             }
             return new String[] {"converted", id + ".nt"};
         }
-        if (task.equals("functional")) {
-            // The ontology in functional syntax, as Konclude gets it: OUT_DIR/id.ofn.
-            try (var out = Files.newOutputStream(dir.resolve(id + ".ofn"))) {
-                o.getOWLOntologyManager().saveOntology(o,
-                    new org.semanticweb.owlapi.formats.FunctionalSyntaxDocumentFormat(), out);
-            }
-            return new String[] {"converted", id + ".ofn"};
-        }
         if (name.equals("konclude")) {
-            return Konclude.run(id, task, o, dir, timeout, clock);
+            return Konclude.run(id, task, o, dir, clock);
         }
         if (name.equals("elk-0.4.3")) {
-            return Elk043.run(id, task, o, dir, timeout, clock);
+            return Elk043.run(id, task, o, dir, clock);
         }
         OWLReasoner r = factory(name).createReasoner(o, new SimpleConfiguration(timeout * 1000));
         running.set(r);

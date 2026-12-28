@@ -5,7 +5,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -37,8 +36,7 @@ final class Elk043 {
 
     private Elk043() {}
 
-    static String[] run(String id, String task, OWLOntology o, Path dir, long timeout, Runner.Clock clock)
-            throws Exception {
+    static String[] run(String id, String task, OWLOntology o, Path dir, Runner.Clock clock) throws Exception {
         if (!task.equals("classify")) {
             return new String[] {"unsupported", "ELK 0.4.3's command line: classification only here"};
         }
@@ -55,12 +53,7 @@ final class Elk043 {
             }
             clock.go();
             Process p = new ProcessBuilder(line).redirectErrorStream(true).redirectOutput(logFile.toFile()).start();
-            boolean ended = p.waitFor(timeout * 1000 - clock.reasonerMillis(), TimeUnit.MILLISECONDS);
-            clock.stop();
-            if (!ended) {
-                p.destroyForcibly().waitFor();
-                return new String[] {"timeout", ""};
-            }
+            Runner.await(p);
             clock.answer();
             String log = Files.readString(logFile, StandardCharsets.UTF_8);
             if (p.exitValue() != 0 || !Files.exists(output)) {
