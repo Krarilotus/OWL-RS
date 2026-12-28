@@ -46,7 +46,7 @@ public final class Entail {
         Runtime.getRuntime().halt(0);
     }
 
-    private static String answer(String[] request) throws Exception {
+    static String answer(String[] request) throws Exception {
         OWLOntologyManager m = OWLManager.createOWLOntologyManager();
         OWLOntology o = m.loadOntologyFromOntologyDocument(new StringDocumentSource(
             request[1], IRI.create("urn:nrese:outside-check"), new TurtleDocumentFormat(), null));
