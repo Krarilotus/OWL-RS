@@ -4138,47 +4138,63 @@ impl StoreService {
         object: nrese_rdf::TermRef<'_>,
     ) -> StoreResult<Option<Vec<crate::reasoning::InferenceStep>>> {
         scope.require_explanation_access()?;
-        self.explain_statement_whole(program.into(), [subject, predicate, object])
+        let snapshot = self.explanation_snapshot();
+        self.explain_statement_at(&snapshot, program.into(), [subject, predicate, object])
     }
 
-    fn explain_statement_whole(
+    /// [`Self::explain_statement`] at `snapshot`, for a reader of every graph.
+    pub(crate) fn explain_statement_at(
         &self,
+        snapshot: &Snapshot,
         program: nrese_reasoner::RuleProgram,
         statement: [nrese_rdf::TermRef<'_>; 3],
     ) -> StoreResult<Option<Vec<crate::reasoning::InferenceStep>>> {
-        let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
-        self.view_of(&snapshot, None, || envelope.clone(), None)?;
+        self.view_of(snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
-        let program = self.bound_program(&snapshot, self.program(program))?;
-        let Some(fact) = Self::fact_of(&snapshot, statement) else {
+        let program = self.bound_program(snapshot, self.program(program))?;
+        let Some(fact) = Self::fact_of(snapshot, statement) else {
             return Ok(None);
         };
         let found = self.proof_within(|stop| {
-            nrese_reasoner::engine::explain_fact_until(&program, &snapshot, fact, None, stop)
+            nrese_reasoner::engine::explain_fact_until(&program, snapshot, fact, None, stop)
         })?;
-        let Some(Err(exhausted)) = found else {
-            return Ok(found.and_then(Result::ok));
-        };
+        (found.transpose()).map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))
+    }
+
+    /// The answer for a statement the rules hold and whose search, for a derivation or for
+    /// justifications, was `exhausted`: found none within its limits.
+    fn unexplained(
+        &self,
+        snapshot: &Snapshot,
+        regime: nrese_sparql::Regime,
+        exhausted: impl fmt::Display,
+    ) -> StoreError {
         let mut status = nrese_sparql::Completeness::under(regime);
         status.incomplete("rules", exhausted.to_string());
         let claim = self.assess(
-            Revision::Committed(&snapshot),
+            Revision::Committed(snapshot),
             Evidence::Service {
                 status,
                 verdict: None,
             },
         );
-        Err(StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
+        StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
             status: claim,
             unresolved: Vec::new(),
-        })))
+        }))
     }
 
     /// The justifications of the statement `subject predicate object` under `program`:
     /// minimal sets of asserted statements it follows from, as `mode` asks
-    /// ([`crate::reasoning::justify_fact`]). `None` if it doesn't hold.
+    /// ([`crate::reasoning::justify_fact`]). `None` if the rules don't hold it;
+    /// [`StoreError::Incomplete`] if they do and the search found none within its limits. Under
+    /// `owl2-dl` OWL 2 DL may have justifications the rules don't know, so only [`One`] can be
+    /// complete. `Core` and `Union` aren't sound there, nor where a limit cut the search. Whether
+    /// OWL 2 DL entails the statement is [`Self::explain_held`]'s to say.
     /// Requires a grant to read every graph.
+    ///
+    /// [`One`]: crate::reasoning::JustificationMode::One
     pub fn justify_statement(
         &self,
         program: impl Into<nrese_reasoner::RuleProgram>,
@@ -4187,36 +4203,38 @@ impl StoreService {
         mode: crate::reasoning::JustificationMode,
     ) -> StoreResult<Option<StatementJustification>> {
         scope.require_explanation_access()?;
-        self.justify_statement_whole(program.into(), statement, mode)
+        let program = program.into();
+        let (under_dl, _) = self.dl().mode_of(&program);
+        let snapshot = self.explanation_snapshot();
+        self.justify_statement_at(&snapshot, under_dl, program, statement, mode)
     }
 
-    fn justify_statement_whole(
+    /// [`Self::justify_statement`] at `snapshot`, for a reader of every graph.
+    pub(crate) fn justify_statement_at(
         &self,
+        snapshot: &Snapshot,
+        under_dl: bool,
         program: nrese_reasoner::RuleProgram,
         statement: [nrese_rdf::TermRef<'_>; 3],
         mode: crate::reasoning::JustificationMode,
     ) -> StoreResult<Option<StatementJustification>> {
-        let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
-        self.view_of(&snapshot, None, || envelope.clone(), None)?;
+        self.view_of(snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
-        let program = self.bound_program(&snapshot, self.program(program))?;
-        let Some(fact) = Self::fact_of(&snapshot, statement) else {
+        let program = self.bound_program(snapshot, self.program(program))?;
+        let Some(fact) = Self::fact_of(snapshot, statement) else {
             return Ok(None);
         };
         let found = self.proof_within(|stop| {
-            nrese_reasoner::engine::justify_fact_until(&program, &snapshot, fact, mode, None, stop)
+            nrese_reasoner::engine::justify_fact_until(&program, snapshot, fact, mode, None, stop)
         })?;
+        let found = (found.transpose())
+            .map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))?;
         Ok(found.map(|answer| {
             let mut status = nrese_sparql::Completeness::under(regime);
-            if !answer.complete {
-                status.incomplete(
-                    "rules",
-                    "the search could not finish enumerating justifications".to_owned(),
-                );
-            }
+            crate::dl::explain::limit_claim(&mut status, mode, !answer.complete, under_dl);
             let claim = self.assess(
-                Revision::Committed(&snapshot),
+                Revision::Committed(snapshot),
                 Evidence::Service {
                     status,
                     verdict: None,

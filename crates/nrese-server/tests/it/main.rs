@@ -19,6 +19,7 @@ mod dl_status_tests;
 mod draft_check_tests;
 mod engine_api_tests;
 mod explanation_limit_tests;
+mod explanation_modes_tests;
 mod explanation_refusal_tests;
 mod fault_log_tests;
 mod federation_tests;
