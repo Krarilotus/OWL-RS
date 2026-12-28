@@ -20,6 +20,7 @@ use nrese_engine::quad::Permutation;
 use nrese_engine::{
     GraphSelector, HeavyGroups, ProbeCursor, QuadPattern, ReadModel, Seek, Snapshot, TermId,
 };
+use nrese_exec::POLL_UNITS;
 use nrese_exec::search::partition_point_from;
 use rayon::prelude::*;
 
@@ -93,6 +94,17 @@ struct Shared<'t> {
     cancelled: AtomicBool,
     rows: AtomicUsize,
     token: &'t (dyn Fn() -> bool + Sync),
+}
+
+impl Shared<'_> {
+    /// Asks the stop: once it says so, every thread's next question ends its share.
+    fn check(&self) -> Result<(), Stop> {
+        if self.cancelled.load(Ordering::Relaxed) || (self.token)() {
+            self.cancelled.store(true, Ordering::Relaxed);
+            return Err(Stop::Cancelled);
+        }
+        Ok(())
+    }
 }
 
 /// What a join did, for EXPLAIN.
@@ -320,7 +332,7 @@ impl<'a> Query<'a> {
         &self,
         var: usize,
         depth: usize,
-        work: &mut Work<'a>,
+        work: &mut Work<'a, '_>,
     ) -> Option<(Vec<u64>, Vec<bool>)> {
         let mut counts: Vec<Option<u64>> = vec![None; self.patterns.len()];
         let mut best: Option<(u64, usize)> = None;
@@ -359,6 +371,7 @@ impl<'a> Query<'a> {
                         values.push(value);
                     }
                 }
+                work.read(values.len());
                 values.sort_unstable();
                 values.dedup();
                 values
@@ -392,7 +405,7 @@ impl<'a> Query<'a> {
         index: usize,
         var: usize,
         depth: usize,
-        work: &mut Work<'a>,
+        work: &mut Work<'a, '_>,
     ) -> Option<Cow<'_, [u64]>> {
         self.sorted_values_by(index, var, depth, Use::Values, work)
     }
@@ -405,7 +418,7 @@ impl<'a> Query<'a> {
         var: usize,
         depth: usize,
         what: Use,
-        work: &mut Work<'a>,
+        work: &mut Work<'a, '_>,
     ) -> Option<Cow<'_, [u64]>> {
         let pattern = &self.patterns[index];
         let only_var = pattern
@@ -424,9 +437,12 @@ impl<'a> Query<'a> {
             .cursor(depth, index, what, self)
             .values(&quad, position, &mut values)
         {
+            work.read(values.len());
             return Some(Cow::Owned(values));
         }
-        self.read_values(index, var, &work.bindings).map(Cow::Owned)
+        let values = self.read_values(index, var, &work.bindings)?;
+        work.read(values.len());
+        Some(Cow::Owned(values))
     }
 
     /// The position of `var` in pattern `index` if it is its only unbound position.
@@ -475,22 +491,14 @@ impl<'a> Query<'a> {
         depth: usize,
         values: &[u64],
         enforced: &[bool],
-        work: &mut Work<'a>,
+        work: &mut Work<'a, '_>,
         sink: &mut Sink<'_>,
-        shared: &Shared<'_>,
         stats: &Stats,
     ) -> Result<(), Stop> {
         let var = order[depth];
         let mut i = 0;
-        let mut seen = 0usize;
         while i < values.len() {
-            seen += 1;
-            if seen.is_multiple_of(1024)
-                && (shared.cancelled.load(Ordering::Relaxed) || (shared.token)())
-            {
-                shared.cancelled.store(true, Ordering::Relaxed);
-                return Err(Stop::Cancelled);
-            }
+            work.ask()?;
             let value = values[i];
             work.bindings[var] = Some(value);
             let mut skip_to = 0u64;
@@ -542,7 +550,7 @@ impl<'a> Query<'a> {
                 break;
             }
             if passed {
-                self.extend(order, depth + 1, work, sink, shared, stats)?;
+                self.extend(order, depth + 1, work, sink, stats)?;
                 i += 1;
             } else if skip_to > value {
                 let next = i + 1 + values[i + 1..].partition_point(|&v| v < skip_to);
@@ -560,9 +568,8 @@ impl<'a> Query<'a> {
         &self,
         order: &[usize],
         depth: usize,
-        work: &mut Work<'a>,
+        work: &mut Work<'a, '_>,
         sink: &mut Sink<'_>,
-        shared: &Shared<'_>,
         stats: &Stats,
     ) -> Result<(), Stop> {
         if let Sink::Count {
@@ -573,13 +580,14 @@ impl<'a> Query<'a> {
         {
             match self.count_forest(forest, work) {
                 Some(n) => *total = total.saturating_add(n),
-                // A list the index couldn't give: the rest enumerated instead.
+                // Stopped, or a list the index couldn't give: the rest enumerated instead.
                 None => {
+                    work.shared.check()?;
                     let mut rest = Sink::Count {
                         forest: None,
                         total: 0,
                     };
-                    self.extend(order, depth, work, &mut rest, shared, stats)?;
+                    self.extend(order, depth, work, &mut rest, stats)?;
                     if let Sink::Count { total: n, .. } = rest {
                         *total = total.saturating_add(n);
                     }
@@ -596,7 +604,8 @@ impl<'a> Query<'a> {
                             .map(|b| b.expect("every variable is bound")),
                     );
                     if (rows.len() / self.variables.max(1)).is_multiple_of(ROW_STEP) {
-                        let total = shared.rows.fetch_add(ROW_STEP, Ordering::Relaxed) + ROW_STEP;
+                        let total =
+                            work.shared.rows.fetch_add(ROW_STEP, Ordering::Relaxed) + ROW_STEP;
                         if total > self.max_rows {
                             return Err(Stop::TooManyRows);
                         }
@@ -610,7 +619,7 @@ impl<'a> Query<'a> {
             return Ok(());
         };
         stats.candidates[depth].fetch_add(values.len(), Ordering::Relaxed);
-        self.extend_values(order, depth, &values, &enforced, work, sink, shared, stats)
+        self.extend_values(order, depth, &values, &enforced, work, sink, stats)
     }
 
     /// The forest the variables after `depth` of `order` form, if they do ([`Forest`]).
@@ -721,8 +730,8 @@ impl<'a> Query<'a> {
 
     /// The solutions of the forest's variables under the bindings of the order's prefix:
     /// the product over its trees of each root's weights. `None` if a list the counting
-    /// reads isn't an index range.
-    fn count_forest(&self, forest: &Forest, work: &mut Work<'a>) -> Option<u64> {
+    /// reads isn't an index range, or the join is stopped.
+    fn count_forest(&self, forest: &Forest, work: &mut Work<'a, '_>) -> Option<u64> {
         if forest.budgeted {
             self.forest_total::<true>(forest, work)
         } else {
@@ -734,7 +743,7 @@ impl<'a> Query<'a> {
     fn forest_total<const BUDGETED: bool>(
         &self,
         forest: &Forest,
-        work: &mut Work<'a>,
+        work: &mut Work<'a, '_>,
     ) -> Option<u64> {
         let mut total = 1u64;
         for &root in &forest.roots {
@@ -762,7 +771,7 @@ impl<'a> Query<'a> {
         &self,
         forest: &Forest,
         var: usize,
-        work: &mut Work<'a>,
+        work: &mut Work<'a, '_>,
     ) -> Option<Vec<(u64, u64)>> {
         // The cursors' depth past the order's: a count's work has one more.
         let slot = self.variables;
@@ -806,6 +815,7 @@ impl<'a> Query<'a> {
             let mut budget = budget;
             let mut per_parent = None;
             for (at, &(value, weight)) in sent.iter().enumerate() {
+                work.ask().ok()?;
                 work.bindings[child] = Some(value);
                 if let Some(limit) = budget {
                     // This value's matches where its heavy count passes the budget: that count
@@ -864,6 +874,7 @@ impl<'a> Query<'a> {
                     if matches == 0 {
                         continue;
                     }
+                    work.ask().ok()?;
                     work.bindings[var] = Some(value);
                     let weight = if bound && matches <= sent.len() as u64 {
                         // The other order of the pattern: the cursor otherwise kept for
@@ -882,6 +893,7 @@ impl<'a> Query<'a> {
                         work.messages += sent.len();
                         let mut weight = 0u64;
                         for &(c, w) in &sent {
+                            work.ask().ok()?;
                             work.bindings[child] = Some(c);
                             let quad = self.quad_pattern(&self.patterns[pattern], &work.bindings);
                             // Whether the read shows a match: a count is for planning, and
@@ -916,6 +928,7 @@ impl<'a> Query<'a> {
         for (child, pattern) in lazy {
             let mut kept = Vec::with_capacity(weights.len());
             for (value, weight) in weights {
+                work.ask().ok()?;
                 work.bindings[var] = Some(value);
                 let n = self
                     .sorted_values(pattern, child, slot, work)
@@ -934,10 +947,15 @@ impl<'a> Query<'a> {
     /// The solutions estimated by sampling (index-based join sampling, Leis et al., CIDR
     /// 2017): the join run for up to [`SAMPLES`] candidates of the first variable, evenly
     /// spaced over them, scaled by their number. Deterministic; stops early past
-    /// [`SAMPLE_LOOKUPS`] lookups or the query's `max_rows`, scaling what it has.
-    pub(super) fn estimate(&self) -> f64 {
+    /// [`SAMPLE_LOOKUPS`] lookups, the query's `max_rows` or a stop, scaling what it has.
+    pub(super) fn estimate(&self, token: &(dyn Fn() -> bool + Sync)) -> f64 {
         let order = self.order();
-        let mut work = Work::new(self, order.len());
+        let shared = Shared {
+            cancelled: AtomicBool::new(false),
+            rows: AtomicUsize::new(0),
+            token,
+        };
+        let mut work = Work::new(self, order.len(), &shared);
         let Some((first, enforced)) = self.candidates(order[0], 0, &mut work) else {
             return 0.0;
         };
@@ -948,20 +966,13 @@ impl<'a> Query<'a> {
             candidates: (0..order.len()).map(|_| AtomicUsize::new(0)).collect(),
             ..Stats::default()
         };
-        let never = || false;
-        let shared = Shared {
-            cancelled: AtomicBool::new(false),
-            rows: AtomicUsize::new(0),
-            token: &never,
-        };
         let picked = first.len().min(SAMPLES);
         let (mut sink, mut sampled) = (Sink::Rows(Vec::new()), 0);
         for k in 0..picked {
             let value = [first[k * first.len() / picked]];
             sampled += 1;
-            let done = self.extend_values(
-                &order, 0, &value, &enforced, &mut work, &mut sink, &shared, &stats,
-            );
+            let done =
+                self.extend_values(&order, 0, &value, &enforced, &mut work, &mut sink, &stats);
             if done.is_err() || stats.lookups.load(Ordering::Relaxed) > SAMPLE_LOOKUPS {
                 break;
             }
@@ -1053,18 +1064,18 @@ impl<'a> Query<'a> {
         stats.order = order.to_vec();
         stats.candidates = (0..order.len()).map(|_| AtomicUsize::new(0)).collect();
         let stats = &*stats;
-        let mut work = Work::new(self, depths);
+        let shared = Shared {
+            cancelled: AtomicBool::new(false),
+            rows: AtomicUsize::new(0),
+            token,
+        };
+        let mut work = Work::new(self, depths, &shared);
         let first = self.candidates(order[0], 0, &mut work);
         work.finish(stats);
         let Some((first, enforced)) = first else {
             return Ok(Vec::new());
         };
         stats.candidates[0].fetch_add(first.len(), Ordering::Relaxed);
-        let shared = Shared {
-            cancelled: AtomicBool::new(false),
-            rows: AtomicUsize::new(0),
-            token,
-        };
         // A few chunks per thread, at most 256 values each: 1000 universities (LUBM q2) in
         // chunks of 256 kept 4 of 32 threads busy.
         let chunk = first
@@ -1074,11 +1085,11 @@ impl<'a> Query<'a> {
         first
             .par_chunks(chunk)
             .map(|chunk| {
-                let mut work = Work::new(self, depths);
+                shared.check()?;
+                let mut work = Work::new(self, depths, &shared);
                 let mut sink = sink();
-                let done = self.extend_values(
-                    order, 0, chunk, &enforced, &mut work, &mut sink, &shared, stats,
-                );
+                let done =
+                    self.extend_values(order, 0, chunk, &enforced, &mut work, &mut sink, stats);
                 work.finish(stats);
                 done.map(|()| sink)
             })
@@ -1106,7 +1117,7 @@ impl<'a> Query<'a> {
         sent: &[(u64, u64)],
         at: usize,
         next: Option<usize>,
-        work: &mut Work<'a>,
+        work: &mut Work<'a, '_>,
     ) -> Option<Vec<u64>> {
         let slot = self.variables;
         let bound = self.counts_bound_reads();
@@ -1150,7 +1161,7 @@ impl<'a> Query<'a> {
 
     /// The matches of pattern `index` under `work`'s bindings, where they are what reading
     /// them gives ([`Self::counts_bound_reads`]); `None` where the count is no bound.
-    fn read_count(&self, index: usize, slot: usize, work: &mut Work<'a>) -> Option<usize> {
+    fn read_count(&self, index: usize, slot: usize, work: &mut Work<'a, '_>) -> Option<usize> {
         if !self.counts_bound_reads() {
             return None;
         }
@@ -1211,7 +1222,11 @@ fn join_weighted(mut lists: Vec<Vec<(u64, u64)>>) -> Vec<(u64, u64)> {
 /// A thread's state in a join: its bindings, and a probe cursor per depth and pattern,
 /// kept across all the candidates it checks (each reads its runs forward from where the
 /// last check of the same pattern at the same depth landed).
-struct Work<'a> {
+struct Work<'a, 's> {
+    shared: &'s Shared<'s>,
+    /// The units left until the stop is asked, one count for all the join's levels: each of them
+    /// may be short, however long the join is.
+    left: usize,
     bindings: Vec<Option<u64>>,
     /// Per depth, pattern and use: counting, listing and checking read different
     /// orders and ranges, each ascending in its own sequence.
@@ -1229,9 +1244,11 @@ enum Use {
     Seek = 2,
 }
 
-impl<'a> Work<'a> {
-    fn new(query: &Query<'a>, depths: usize) -> Self {
+impl<'a, 's> Work<'a, 's> {
+    fn new(query: &Query<'a>, depths: usize, shared: &'s Shared<'s>) -> Self {
         Self {
+            shared,
+            left: POLL_UNITS as usize,
             bindings: vec![None; query.variables],
             cursors: (0..depths * query.patterns.len())
                 .map(|_| [None, None, None])
@@ -1239,6 +1256,23 @@ impl<'a> Work<'a> {
             patterns: query.patterns.len(),
             messages: 0,
         }
+    }
+
+    /// Counts `entries` read, a unit each.
+    fn read(&mut self, entries: usize) {
+        self.left = self.left.saturating_sub(entries);
+    }
+
+    /// Before a value is looked at, four units for its lookups: asks the stop each
+    /// [`POLL_UNITS`].
+    #[inline]
+    fn ask(&mut self) -> Result<(), Stop> {
+        self.read(4);
+        if self.left == 0 {
+            self.left = POLL_UNITS as usize;
+            self.shared.check()?;
+        }
+        Ok(())
     }
 
     fn cursor(
@@ -1720,5 +1754,74 @@ mod tests {
         assert_eq!(intersect(&[1, 1, 3], &[1, 2, 3, 3]), [1, 1, 3]);
         assert_eq!(intersect(&[1, 2, 3, 3], &[1, 1, 3]), [1, 1, 3]);
         assert_eq!(intersect(&[0, u64::MAX], &[0, 1, u64::MAX]), [0, u64::MAX]);
+    }
+
+    /// Spec: a join asks its stop at least once in 1,024 candidates of all its levels together,
+    /// and ends at the first yes, whether it gives rows or counts them. Over the complete graph of
+    /// 40 nodes no level has more than 40 candidates.
+    #[test]
+    fn a_join_asks_its_stop_on_one_count_for_all_its_levels() {
+        use super::{Pos, Query, Stats, Stop};
+        use nrese_engine::ReadModel;
+        use nrese_rdf::{GraphName, NamedNode, Quad};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const NODES: usize = 40;
+        let node = |i: usize| NamedNode::new_unchecked(format!("http://e/n{i}"));
+        let edge = NamedNode::new_unchecked("http://e/p");
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        for (i, j) in (0..NODES * NODES).map(|n| (n / NODES, n % NODES)) {
+            if i != j {
+                let quad = Quad::new(node(i), edge.clone(), node(j), GraphName::DefaultGraph);
+                tx.insert(quad.as_ref());
+            }
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let p = Pos::Const(snapshot.lookup(edge.as_ref().into()).unwrap().raw());
+        let (a, b, c) = (Pos::Var(0), Pos::Var(1), Pos::Var(2));
+        let query = Query::new(
+            &snapshot,
+            ReadModel::Asserted,
+            vec![[a, p, b], [b, p, c], [c, p, a]],
+            3,
+            usize::MAX,
+        );
+        // Whether it was stopped, how often it asked and the candidates it had: the stop says yes
+        // from question `yes` on. One thread, so the questions come in one order.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let asked = |counts: bool, yes: usize| {
+            let (questions, mut stats) = (AtomicUsize::new(0), Stats::default());
+            let stop = || questions.fetch_add(1, Ordering::Relaxed) + 1 >= yes;
+            let ended = pool.install(|| match counts {
+                true => query.count_solutions(&stop, &mut stats).map(|_| ()),
+                false => query.run(&stop, &mut stats).map(|_| ()),
+            });
+            let candidates = stats.candidates.iter().map(|n| n.load(Ordering::Relaxed));
+            let read = stats.messages.load(Ordering::Relaxed) + candidates.sum::<usize>();
+            (
+                matches!(ended, Err(Stop::Cancelled)),
+                questions.into_inner(),
+                read,
+            )
+        };
+        for counts in [false, true] {
+            let (stopped, questions, whole) = asked(counts, usize::MAX);
+            assert!(!stopped && whole >= NODES * NODES * (NODES - 2), "{whole}");
+            // A message's entries are a quarter of a candidate each.
+            let interval = if counts { 4096 } else { 1024 };
+            assert!(questions >= whole / interval, "{questions} for {whole}");
+            for yes in [1, questions / 2] {
+                let (stopped, questions, read) = asked(counts, yes);
+                assert!(
+                    stopped && questions == yes,
+                    "asked {questions}, yes at {yes}"
+                );
+                assert!(read < whole, "{read} of {whole}");
+            }
+        }
     }
 }
