@@ -128,8 +128,9 @@ fn sh_pattern_matches_under_its_flags() {
 /// 56), 29 February needs a leap year (the day-of-month constraint, §3.3.7.2), 24:00:00 takes
 /// only zeros after its point (`endOfDayFrag`, 62), an offset ends at 14:00 (`timezoneFrag`,
 /// 63); a duration's numbers are any digits (6 to 11), its seconds need one (11), they stand
-/// after a `T` (13), and a yearMonthDuration has no days (42). The year 10^11 is the largest
-/// represented.
+/// after a `T` (13), and a yearMonthDuration has no days (42). The seconds' digits may stand on
+/// one side of the point only (49): where the productions and the regular expressions printed
+/// beside them differ, the productions decide. The year 10^11 is the largest represented.
 #[test]
 fn sh_datatype_rejects_what_the_datatype_map_calls_ill_typed() {
     let huge = "9".repeat(200);
@@ -232,6 +233,7 @@ fn sh_datatype_rejects_what_the_datatype_map_calls_ill_typed() {
         ("xsd:date", "100000000400-02-29", false),
         ("xsd:date", "-100000000400-02-29+14:00", false),
         ("xsd:dateTime", "100000000100-02-29T00:00:00Z", true),
+        ("xsd:dateTime", "2001-02-29T00:00:00", true),
         ("xsd:date", "100000000100-02-29", true),
         ("xsd:dateTime", "100000000000-12-31T24:00:00Z", false),
         ("xsd:dateTime", "2026-01-01T24:00:00", false),
@@ -251,6 +253,8 @@ fn sh_datatype_rejects_what_the_datatype_map_calls_ill_typed() {
         ("xsd:yearMonthDuration", "P9223372036854775808M", false),
         ("xsd:duration", "PT200000000000000000000S", false),
         ("xsd:dayTimeDuration", "PT200000000000000000000S", false),
+        ("xsd:duration", "PT.5S", false),
+        ("xsd:duration", "PT1.S", false),
         ("xsd:duration", "PT.S", true),
         ("xsd:duration", "P1S", true),
         ("xsd:yearMonthDuration", "P1M1D", true),
