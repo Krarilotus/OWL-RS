@@ -26,7 +26,11 @@ fn seed(index: u64) -> u64 {
 pub(super) fn case(index: u64) -> Case {
     let (draw, equality) = (index / 2, index.is_multiple_of(2));
     if !equality {
-        return drawn_case(&mut Rng(seed(!draw)), false);
+        let rng = &mut Rng(seed(!draw));
+        if draw.is_multiple_of(4) {
+            return nested_case(rng);
+        }
+        return drawn_case(rng, false);
     }
     let rng = &mut Rng(seed(draw));
     if draw.is_multiple_of(4) {
@@ -87,6 +91,51 @@ fn drawn_case(rng: &mut Rng, equality: bool) -> Case {
                 .flat_map(|step| step.add.iter().chain(&step.infer)),
         )
         .any(|quad| quad.predicate.as_str() == SAME_AS);
+    case
+}
+
+/// Spec (docs/design/shacl.md, commit gate): a change that only a nested shape reads shows at
+/// the focus nodes its parent's path leads from. A free draw all but never holds one: its shapes
+/// mostly refer back, which compares both full reports, and its few statements seldom lie on both
+/// paths. Here the one reference leads on, and the statements join four nodes.
+fn nested_case(rng: &mut Rng) -> Case {
+    let statement = |rng: &mut Rng| {
+        let subject = rng.below(4);
+        let text = if rng.below(3) == 0 {
+            format!("ex:n{subject} a ex:C{} .", rng.below(2))
+        } else {
+            format!("ex:n{subject} ex:p{} ex:n{} .", rng.below(4), rng.below(4))
+        };
+        quads(&text).pop().expect("one statement")
+    };
+    let (nested, own) = (7 + rng.below(7) as usize, rng.below(3) as usize);
+    let shapes = format!(
+        "ex:S0 sh:targetNode ex:n0 ; sh:path {} ; {} .\nex:S1 sh:path {} ; {} .",
+        path(rng, 2),
+        constraint(rng, &["ex:S1".to_owned()], nested),
+        path(rng, 1),
+        constraint(rng, &[], own),
+    );
+    let mut data = Vec::new();
+    for _ in 0..4 + rng.below(8) {
+        add(&mut data, statement(rng));
+    }
+    let mut case = Case::new(shapes, "", Step::default());
+    case.asserted = data.clone();
+    case.steps.clear();
+    for _ in 0..4 {
+        let old = data.clone();
+        if rng.below(2) == 0 {
+            add(&mut data, statement(rng));
+        } else {
+            remove(&mut data, rng);
+        }
+        case.steps.push(Step {
+            add: difference(&data, &old),
+            remove: difference(&old, &data),
+            ..Step::default()
+        });
+    }
     case
 }
 
