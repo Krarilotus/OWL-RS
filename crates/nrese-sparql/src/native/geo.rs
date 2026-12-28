@@ -42,7 +42,6 @@ const WKT_LITERAL: &str = geosparql::WKT_LITERAL.as_str();
 const GEOJSON_LITERAL: &str = geosparql::GEO_JSON_LITERAL.as_str();
 const GML_LITERAL: &str = geosparql::GML_LITERAL.as_str();
 const CRS84: &str = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
-const EPSG_4326: &str = "http://www.opengis.net/def/crs/EPSG/0/4326";
 const UOM: &str = "http://www.opengis.net/def/uom/OGC/1.0/";
 
 /// How a geometry literal is written.
@@ -57,8 +56,9 @@ pub(super) enum Serialisation {
 pub(super) struct Shape {
     pub(super) geometry: Geometry<f64>,
     pub(super) crs: String,
-    /// Its literal names EPSG:4326: it is in CRS84 here, and is written latitude first.
-    latitude_first: bool,
+    /// What its literal calls EPSG:4326, if that is its system ([`epsg_code`]): it is in CRS84
+    /// here, and is written in that system, latitude first.
+    latitude_first: Option<String>,
     pub(super) format: Serialisation,
 }
 
@@ -67,18 +67,19 @@ impl Shape {
         self.crs == CRS84
     }
 
+    /// The bytes its systems' names hold.
+    pub(super) fn names(&self) -> usize {
+        self.crs.capacity() + self.latitude_first.as_ref().map_or(0, String::capacity)
+    }
+
     /// The system its literal names.
     fn system(&self) -> &str {
-        if self.latitude_first {
-            EPSG_4326
-        } else {
-            &self.crs
-        }
+        self.latitude_first.as_deref().unwrap_or(&self.crs)
     }
 
     /// `geometry`, which is in its `crs`, with the axes as [`Self::system`] has them.
     fn written<'g>(&self, geometry: &'g Geometry<f64>) -> Cow<'g, Geometry<f64>> {
-        if self.latitude_first {
+        if self.latitude_first.is_some() {
             Cow::Owned(swapped(geometry))
         } else {
             Cow::Borrowed(geometry)
@@ -261,11 +262,10 @@ pub(super) fn parse_literal(value: &str, datatype: &str) -> Option<Shape> {
         _ => return None,
     };
     let geometry = tight(geometry);
-    let latitude_first = crs == EPSG_4326;
-    let (geometry, crs) = if latitude_first {
-        (swapped(&geometry), CRS84.to_owned())
+    let (geometry, crs, latitude_first) = if epsg_code(&crs) == Some(4326) {
+        (swapped(&geometry), CRS84.to_owned(), Some(crs))
     } else {
-        (geometry, crs)
+        (geometry, crs, None)
     };
     Some(Shape {
         geometry,
@@ -877,7 +877,12 @@ pub(crate) fn call(name: &str, args: &[Term]) -> Option<Term> {
             // Of a collection with lines and areas, the longer kind (GeoSPARQL 1.1, 10.9.25).
             let length = |metric: &dyn Fn(&LineString<f64>) -> f64| {
                 let [lines, areas] = lengths(&a.geometry, metric);
-                lines.max(areas)
+                // What isn't a number stays so: `max` would drop it.
+                if areas <= lines || lines.is_nan() {
+                    lines
+                } else {
+                    areas
+                }
             };
             match (a.units(), planar_factor(unit)) {
                 (Units::Geographic, Some(None)) => double(length(&|l| Geodesic.length(l))),

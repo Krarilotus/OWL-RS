@@ -46,7 +46,7 @@ come with. What is in is on
   where SPARQL's RDF merge keeps them apart ([why](ops/http-api.md#sparql)). No setting
   gives the standard merge. Where it matters, read with `GRAPH ?g { … }` and keep `?g` in
   the answer.
-- GeoSPARQL measures in metres only in CRS84 and a listed set of projected systems, and reads
+- GeoSPARQL measures in metres only in CRS84, EPSG:4326 and a listed set of projected systems, and reads
   no GML arcs or 3D solids: such a measure or literal gives no value. Convert coordinates and
   approximate arcs before loading ([GeoSPARQL](ops/http-api.md#sparql)).
 - Full-text query strings drop Lucene's `OR`, `+`, field names and boosts

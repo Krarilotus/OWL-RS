@@ -44,6 +44,7 @@
 10.9.25	geof:length({32632:POLYGON((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 2 4, 4 4, 4 2, 2 2))}, uom:metre)	number	48	1e-12	the boundary (10.9.24) has both rings (OGC 06-103r4, 6.1.11): 40 and 8
 10.9.25	geof:length({32632:MULTIPOLYGON(((0 0, 1 0, 1 1, 0 1, 0 0)), ((5 5, 7 5, 7 7, 5 7, 5 5)))}, uom:metre)	number	12	1e-12	the boundaries of both parts: 4 and 8; our reading, the standard's example is one polygon
 10.9.25	geof:length({32632:GEOMETRYCOLLECTION(LINESTRING(0 0, 5 0), POLYGON((0 0, 2 0, 2 2, 0 2, 0 0)))}, uom:metre)	number	8	1e-12	the longest length from any one dimension: 8 along the boundary, 5 along the line
+10.9.25	geof:length({32632:GEOMETRYCOLLECTION(LINESTRING(0 0, 9 0), POLYGON((0 0, 2 0, 2 2, 0 2, 0 0)))}, uom:metre)	number	9	1e-12	the longest length from any one dimension: 9 along the line, 8 along the boundary
 #
 # Constructions.
 10.9.8	geof:centroid({POLYGON((0 0, 3 0, 0 3, 0 0))})	shape	{POINT(1 1)}		the mean of a triangle's corners

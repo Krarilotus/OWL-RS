@@ -1,26 +1,54 @@
 //! The distance in metres between two shapes whose coordinates are degrees (CRS84): the shortest
 //! geodesic between any two of their points (OGC 22-047r1, 10.9.15), on the WGS 84 ellipsoid.
 //!
-//! A side is straight in degrees, as the relations read it. Two shapes that don't meet are nearest
-//! at a corner of one of them, so each corner is held against the other's sides. On a side the
-//! nearest place is first looked for in a plane whose axes are scaled at the corner's latitude, and
-//! then moved along the side until the geodesic to the corner stands square to it.
+//! A side is straight in degrees, as the relations read it, and longitudes may go on past 180: a
+//! shape is where it is after any whole turn. Two shapes that don't meet are nearest at a corner of
+//! one of them, but for sides of many degrees, which the flattened globe bends towards each other
+//! between their ends. So each corner, and each place a degree further along a longer side, is held
+//! against the other's sides. On a side the nearest place is first looked for in a plane whose axes
+//! are scaled at the corner's latitude, and then moved along the side until the geodesic to the
+//! corner stands square to it. On sides of many degrees up to about a millionth of the distance is
+//! lost, else nothing that a number shows.
 
 use geo::{
-    Coord, CoordsIter, Distance, Geodesic, GeodesicBearing, Geometry, Line, LinesIter, Point,
-    Relate,
+    BoundingRect, Coord, CoordsIter, Distance, Geodesic, GeodesicBearing, Geometry, Line,
+    LinesIter, MapCoords, Point, Relate,
 };
 
-/// The longest piece of a side, in degrees, that is looked at in one go: from far away a longer one
-/// can have more than one nearest place.
-const PIECE: f64 = 1.0;
+/// How many pieces of at most a degree a side has: from far away a longer piece can have more than one
+/// nearest place.
+fn pieces(side: Line<f64>) -> i32 {
+    side.dx().abs().max(side.dy().abs()).ceil().max(1.0) as i32
+}
+
+/// Whether each coordinate is a place on the globe, within ten turns of it (so that no side has more
+/// than 7,200 pieces).
+fn on_globe(shape: &Geometry<f64>) -> bool {
+    let within = |c: Coord<f64>| c.x.abs() <= 3_600.0 && c.y.abs() <= 90.0;
+    shape.coords_iter().all(within)
+}
 
 pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64> {
+    if !(on_globe(a) && on_globe(b)) {
+        return None;
+    }
     if let (Geometry::Point(a), Geometry::Point(b)) = (a, b) {
         return Some(Geodesic.distance(*a, *b));
     }
-    if a.relate(b).is_intersects() {
-        return Some(0.0);
+    // They meet if they do so after a whole turn that brings their boxes together.
+    let (a_box, b_box) = (a.bounding_rect()?, b.bounding_rect()?);
+    let first = ((a_box.min().x - b_box.max().x) / 360.0).ceil() as i32;
+    let last = ((a_box.max().x - b_box.min().x) / 360.0).floor() as i32;
+    for turn in first..=last {
+        let meet = if turn == 0 {
+            a.relate(b)
+        } else {
+            let by = 360.0 * f64::from(turn);
+            a.relate(&b.map_coords(|c| geo::coord! { x: c.x + by, y: c.y }))
+        };
+        if meet.is_intersects() {
+            return Some(0.0);
+        }
     }
     let mut least = f64::INFINITY;
     if let Some(at) = a.coords_iter().next() {
@@ -37,11 +65,16 @@ pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64
         least = corner.least;
     }
     for (from, to) in [(a, b), (b, a)] {
-        for at in from.coords_iter() {
+        let mut hold = |at| {
             let mut corner = Corner::new(at, least);
             each_side(to, &mut |side| corner.side(side));
             least = corner.least;
-        }
+        };
+        from.coords_iter().for_each(&mut hold);
+        each_side(from, &mut |side| {
+            let n = pieces(side);
+            (1..n).for_each(|i| hold(side.start + side.delta() * (f64::from(i) / f64::from(n))));
+        });
     }
     least.is_finite().then_some(least)
 }
@@ -149,20 +182,18 @@ impl Corner {
         if self.out_of_reach(a, b) {
             return;
         }
-        let first = ((-180.0 - a.x.max(b.x)) / 360.0).ceil().max(-3.0);
-        let last = ((180.0 - a.x.min(b.x)) / 360.0).floor().min(3.0);
+        let first = ((-180.0 - a.x.max(b.x)) / 360.0).ceil();
+        let last = ((180.0 - a.x.min(b.x)) / 360.0).floor();
         for turn in first as i32..=last as i32 {
             let turn = geo::coord! { x: 360.0 * f64::from(turn), y: 0.0 };
             let (a, b) = (a + turn, b + turn);
-            if self.beyond(a, b) {
-                continue;
-            }
             if side.start == side.end {
-                self.found(Geodesic.distance(Point(self.at), Point(side.start)));
+                if !self.beyond(a, b) {
+                    self.found(Geodesic.distance(Point(self.at), Point(side.start)));
+                }
                 continue;
             }
-            let long = (b.x - a.x).abs().max((b.y - a.y).abs());
-            let pieces = (long / PIECE).ceil().clamp(1.0, 1024.0) as i32;
+            let pieces = pieces(side);
             let end = |n: i32| a + (b - a) * (f64::from(n) / f64::from(pieces));
             for n in 0..pieces {
                 self.piece(end(n), end(n + 1));
@@ -255,6 +286,15 @@ mod tests {
                 .iter()
                 .flat_map(|p| q.iter().map(|q| Geodesic.distance(*p, *q)));
             let nearest = pairs.fold(f64::INFINITY, f64::min);
+            // Nor is it nearer than the gaps between those points allow.
+            let gap = |spread: &[Point<f64>]| {
+                let gaps = spread.windows(2).map(|w| Geodesic.distance(w[0], w[1]));
+                gaps.fold(0.0, f64::max)
+            };
+            assert!(
+                metres >= nearest - gap(&p) - gap(&q),
+                "case {case}: {metres}, not {nearest}"
+            );
             assert!(
                 metres <= nearest * (1.0 + 1e-9),
                 "case {case}: {metres}, not {nearest}"
@@ -262,5 +302,49 @@ mod tests {
             apart += u32::from(metres > 0.0);
         }
         assert!(apart > 50, "{apart} pairs lie apart");
+    }
+
+    fn metres(a: &str, b: &str) -> Option<f64> {
+        use wkt::TryFromWkt;
+        let [a, b] = [a, b].map(|text| Geometry::try_from_wkt_str(text).unwrap());
+        metres_between(&a, &b)
+    }
+
+    /// Spec (OGC 22-047r1, 10.9.15): the shortest distance is between any two points, so also between
+    /// two inside their sides. A degree of latitude is shortest at the equator (WGS 84), where these
+    /// two sides are nearest: 160 m less than from any corner. The least of GeographicLib's distances
+    /// between points of the two.
+    #[test]
+    fn long_sides_can_be_nearest_between_their_corners() {
+        let found = metres("LINESTRING(-160 -13, 160 7)", "LINESTRING(-160 -7, 160 13)").unwrap();
+        assert!((found - 662_175.694_588_479).abs() < 0.01, "{found}");
+    }
+
+    /// A shape is at the same place after a whole turn: these meet.
+    #[test]
+    fn longitudes_go_on_past_a_turn() {
+        for (a, b) in [
+            (
+                "POINT(-179 0)",
+                "POLYGON((180 -1, 182 -1, 182 1, 180 1, 180 -1))",
+            ),
+            ("LINESTRING(179 0, 181 0)", "LINESTRING(-180 -1, -180 1)"),
+            ("POINT(0 0)", "MULTIPOINT((1440 0), (1 0))"),
+        ] {
+            assert_eq!(metres(a, b), Some(0.0), "{a} and {b}");
+            assert_eq!(metres(b, a), Some(0.0), "{b} and {a}");
+        }
+    }
+
+    /// There is no place past a pole, and none at a coordinate that isn't a number.
+    #[test]
+    fn a_place_off_the_globe_has_no_distance() {
+        assert_eq!(metres("POINT(0 0)", "POINT(1 91)"), None);
+        assert_eq!(
+            metres("LINESTRING(0 0, 1 1)", "LINESTRING(5 5, 6 -90.5)"),
+            None
+        );
+        let nowhere = Point::new(f64::NAN, 1.0).into();
+        assert_eq!(metres_between(&Point::new(0.0, 0.0).into(), &nowhere), None);
     }
 }

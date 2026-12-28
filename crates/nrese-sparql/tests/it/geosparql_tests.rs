@@ -957,6 +957,34 @@ fn filter_functions_use_the_index() {
     assert!(largest < 50, "{:#?}", plan.steps);
 }
 
+/// Spec (OGC 22-047r1, 10.8.1.1 and 10.9.39): EPSG:4326 is latitude first under each of its names,
+/// and a shape keeps the name its literal uses.
+#[test]
+fn epsg_4326_is_latitude_first_under_each_of_its_names() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    for name in [
+        "http://www.opengis.net/def/crs/EPSG/0/4326",
+        "http://www.opengis.net/def/crs/EPSG/8.9.2/4326",
+        "urn:ogc:def:crs:EPSG::4326",
+    ] {
+        let there = format!("'<{name}> POINT(52 13)'^^geo:wktLiteral");
+        let rows = select(
+            &engine,
+            &format!(
+                "SELECT (geof:sfEquals({there}, 'POINT(13 52)'^^geo:wktLiteral) AS ?same) \
+                 (STR(geof:getSRID({there})) AS ?system) (STR(geof:asWKT({there})) AS ?text) WHERE {{}}"
+            ),
+        );
+        let found: Vec<_> = rows[0].iter().flatten().map(ToString::to_string).collect();
+        let text = |t: &str| Literal::from(t).to_string();
+        let same = Literal::from(true).to_string();
+        assert_eq!(
+            found,
+            [same, text(name), text(&format!("<{name}> POINT(52 13)"))]
+        );
+    }
+}
+
 /// GeoJSON and GML literals take part like WKT ones: in relations as triple patterns, in
 /// filters (index-seeded), with GML's EPSG:4326 read latitude first.
 #[test]
