@@ -56,13 +56,19 @@ fn without_services(pattern: &GraphPattern) -> Option<GraphPattern> {
             name: name.clone(),
             inner: Box::new(without_services(inner)?),
         }),
-        GraphPattern::Union { inputs } => Some(GraphPattern::Union {
-            inputs: (inputs.iter().map(without_services)).collect::<Option<_>>()?,
-        }),
-        GraphPattern::Project { inner, variables } => Some(GraphPattern::Project {
-            inner: Box::new(without_services(inner)?),
-            variables: variables.clone(),
-        }),
+        // Only names that each solution binds: one that a call alone would give joins to every row.
+        GraphPattern::Union { inputs } => {
+            let inputs = inputs.iter().map(without_services).collect::<Option<_>>()?;
+            let inner = Box::new(GraphPattern::Union { inputs });
+            let variables = pushdown::certain(&inner);
+            Some(GraphPattern::Project { inner, variables })
+        }
+        GraphPattern::Project { inner, variables } => {
+            let (kept, inner) = (variables, Box::new(without_services(inner)?));
+            let mut variables = pushdown::certain(&inner);
+            variables.retain(|v| kept.contains(v));
+            Some(GraphPattern::Project { inner, variables })
+        }
         _ => None,
     }
 }
@@ -357,6 +363,35 @@ mod tests {
             );
             let made = ctx.budget.peak() - own;
             assert!(made < 90_000 * 8, "{parts}: {made} bytes");
+        }
+    }
+
+    /// Spec: SPARQL 1.1 §18.3: solutions are compatible where a name has no value in one of them, so a name
+    /// that only the call would give joins each row read ahead to every row beside it.
+    #[test]
+    fn a_name_that_only_a_call_gives_is_not_among_those_read_ahead() {
+        let called = "?a <urn:is> ?k . SERVICE <urn:e> { ?a <urn:code> ?n }";
+        for (part, names) in [
+            (format!("{{ SELECT ?a ?n {{ {called} }} }}"), vec!["a"]),
+            (
+                format!("{{ SELECT ?n ?k {{ {called} }} ORDER BY ?a }}"),
+                vec!["k"],
+            ),
+            (
+                format!("{{ {called} }} UNION {{ ?a <urn:no> ?n }}"),
+                vec!["a"],
+            ),
+            (
+                format!("{{ {called} }} UNION {{ {called} }}"),
+                vec!["a", "k"],
+            ),
+        ] {
+            let (group, _) = filtered(&format!("{part} FILTER(?a = <urn:none>)"));
+            let mut found = Vec::new();
+            bound_variables(&without_services(&group).unwrap(), &mut found);
+            let mut found: Vec<_> = found.iter().map(Variable::as_str).collect();
+            found.sort_unstable();
+            assert_eq!(found, names, "{part}");
         }
     }
 
