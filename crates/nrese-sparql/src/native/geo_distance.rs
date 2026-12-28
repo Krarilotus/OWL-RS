@@ -66,7 +66,7 @@ fn search(a: &Geometry<f64>, b: &Geometry<f64>) -> f64 {
     for (from, to) in [(a, b), (b, a)] {
         // Looking a little beyond the least tells how far the next places can be passed over: that
         // pays on a walk of many.
-        let ahead = if from.coords_count() > 32 { 1.125 } else { 1.0 };
+        let ahead = if from.coords_count() > 64 { 1.125 } else { 1.0 };
         // The place looked from last, and what the other shape is away from it at least.
         let mut last: Option<(Coord<f64>, f64)> = None;
         let mut hold = |at| {
@@ -90,7 +90,7 @@ fn search(a: &Geometry<f64>, b: &Geometry<f64>) -> f64 {
                 }
             }
             each_side(to, &mut |side| corner.side(side, &mut finalists));
-            last = Some((at, corner.least));
+            last = Some((at, corner.away.min(corner.least)));
         };
         from.coords_iter().for_each(&mut hold);
         each_side(from, &mut |side| {
@@ -346,6 +346,8 @@ struct Corner {
     reach: [f64; 2],
     /// The place looked at last, and what it is away at least.
     last: Option<(Coord<f64>, f64)>,
+    /// What the nearest place looked at is away at least.
+    away: f64,
 }
 
 impl Corner {
@@ -359,6 +361,7 @@ impl Corner {
             floor: [0.0; 2],
             reach: [f64::INFINITY; 2],
             last: None,
+            away: f64::INFINITY,
         };
         corner.set(bound * ahead);
         corner
@@ -455,6 +458,7 @@ impl Corner {
         }
         let away = about * (1.0 - OFF);
         self.last = Some((along(a, b, share), away));
+        self.away = self.away.min(away);
         if away >= self.least {
             return;
         }
@@ -589,6 +593,49 @@ mod tests {
     fn long_sides_can_be_nearest_between_their_corners() {
         let found = metres("LINESTRING(-160 -13, 160 7)", "LINESTRING(-160 -7, 160 13)").unwrap();
         assert!((found - 662_175.694_588_479).abs() < 1.0, "{found}");
+    }
+
+    /// Spec (OGC 22-047r1, 10.9.15), for shapes of many points, where the walk passes over places:
+    /// no two corners are nearer to each other than the distance, and it is nearer than they by no more
+    /// than the gaps between them.
+    #[test]
+    fn no_two_corners_of_many_are_nearer_than_the_distance() {
+        for case in 0..60 {
+            let vary = |step: f64| (f64::from(case) * step).fract();
+            let size = [0.001, 0.2, 3.0][case as usize % 3];
+            let ring = |x: f64, y: f64, n: u32| {
+                let points = (0..=n).map(|i| {
+                    let turn = f64::from(i % n) / f64::from(n) * std::f64::consts::TAU;
+                    let r = size * (1.0 + 0.2 * (turn * 5.0 + vary(0.37) * 6.0).sin());
+                    [x + r * turn.cos(), y + r * turn.sin()]
+                });
+                LineString::from(points.collect::<Vec<_>>())
+            };
+            let turn = vary(0.618_033_989) * std::f64::consts::TAU;
+            let far = size * (2.6 + 12.0 * vary(0.754_877_666));
+            let y = vary(0.569_840_291) * 80.0 - 40.0;
+            let a = ring(11.0, y, 80);
+            let b = ring(11.0 + far * turn.cos(), y + far * turn.sin(), 130);
+            let corners = a
+                .points()
+                .flat_map(|p| b.points().map(move |q| Geodesic.distance(p, q)));
+            let nearest = corners.fold(f64::INFINITY, f64::min);
+            let gap = |l: &LineString<f64>| {
+                l.lines()
+                    .map(|s| Geodesic.distance(Point(s.start), Point(s.end)))
+                    .fold(0.0, f64::max)
+            };
+            let gaps = gap(&a) + gap(&b);
+            let metres = metres_between(&a.into(), &b.into()).unwrap();
+            assert!(
+                metres <= nearest * (1.0 + 1e-9),
+                "case {case}: {metres}, not {nearest}"
+            );
+            assert!(
+                metres >= nearest - gaps,
+                "case {case}: {metres}, not {nearest}"
+            );
+        }
     }
 
     /// Spec (OGC 22-047r1, 10.9.15), for shapes nearly opposite on the globe, where the distance is
