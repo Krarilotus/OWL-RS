@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 READS = ("benches/release-diff/", "crates/rdf/nrese-xsd/src/owl/datatype.rs", "crates/rdf/nrese-rdf/src/vocab.rs", "scripts/verify/verifykit/",
-         "benches/suite/suitekit/", "benches/count/", "scripts/lib/fleet-job.sh")
+         "benches/suite/suitekit/", "benches/count/", "benches/kept/", "scripts/lib/fleet-job.sh")
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "benches/release-diff"))
 import ask  # noqa: E402
@@ -312,24 +312,48 @@ cat "$CARGO_TARGET_DIR"/nrese-* > "$CARGO_TARGET_DIR/release/nrese-server"
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "a bash script over git's objects")
 class Builds(unittest.TestCase):
-    def test_each_side_is_built_from_its_own_source(self):
-        """README.md: "One fleet job asks the last release and a candidate". Both sides' files are as old as their commits."""
+    def sides(self, *lines):
+        """What the job's own functions print and leave, over a repository of two commits: `one` holds the first, HEAD is the other."""
         job = (ROOT / "benches/release-diff/job.sh").read_text(encoding="utf-8")
-        parts = [re.search(rf"^{name}\(\) \{{.*?(?:\}}|^\}})$", job, re.M | re.S)[0] for name in ("no_verdict", "build")]
+        parts = [re.search(rf"^{name}\(\) \{{.*?(?:\}}|^\}})$", job, re.M | re.S)[0] for name in ("no_verdict", "built", "build", "last")]
         with tempfile.TemporaryDirectory() as tmp:
             script = "\n".join([
                 "set -uo pipefail; cd repo; work=$PWD/../work out=$PWD/../out; mkdir -p $work/bin $out/logs crates/nrese-a crates/nrese-server",
                 "export PATH=$PWD/../bin:$PATH CARGO_TARGET_DIR=$work/target; git init -q; git config user.name t; git config user.email t@t",
                 "commit() { echo $1 | tee crates/nrese-a/lib.rs > crates/nrese-server/lib.rs; git add -A; git commit -q -m $1; }",
                 "commit one; one=$(git rev-parse HEAD); commit two", *parts,
-                'build last "$one"; build candidate "$(git rev-parse HEAD)"; cat $work/bin/last $work/bin/candidate'])
-            Path(tmp, "repo").mkdir()
+                *lines, "cat $work/bin/last $work/bin/candidate"])
+            Path(tmp, "repo/benches/kept").mkdir(parents=True)
             Path(tmp, "bin").mkdir()
+            # The list names what stands in `named`, and the keeper's program says so; `python3` is a stand-in too.
+            Path(tmp, "repo/benches/kept/kept.sh").write_text('[ ! -f ../broken ] || { echo "no toolchain" >&2; exit 1; }\necho "the kept $2 of $1" > ../kept; echo ../kept\n', encoding="utf-8", newline="\n")
+            Path(tmp, "bin/python3").write_text('#!/usr/bin/env bash\n[ "$2 $3" != "released $(cat ../named 2> /dev/null)" ] || echo "v1 $3 tree"\n', encoding="utf-8", newline="\n")
+            Path(tmp, "bin/python3").chmod(0o755)
             Path(tmp, "bin/cargo").write_text(CARGO, encoding="utf-8", newline="\n")
             Path(tmp, "bin/cargo").chmod(0o755)
             Path(tmp, "job.sh").write_text(script, encoding="utf-8", newline="\n")
-            done = subprocess.run([shutil.which("bash"), "job.sh"], cwd=tmp, capture_output=True, text=True, timeout=60)
-            self.assertEqual((done.returncode, done.stdout.split()), (0, ["one", "one", "two", "two"]), done.stderr)
+            return subprocess.run([shutil.which("bash"), "job.sh"], cwd=tmp, capture_output=True, text=True, timeout=60)
+
+    def test_each_side_is_built_from_its_own_source(self):
+        """README.md: "One fleet job asks the last release and a candidate". Both sides' files are as old as their commits."""
+        done = self.sides("release=$one; last", 'build candidate "$(git rev-parse HEAD)"')
+        self.assertEqual((done.returncode, done.stdout.split()), (0, ["one", "one", "two", "two"]), done.stderr)
+
+    def test_a_release_the_list_names_comes_from_the_keeper(self):
+        both = ["release=$one; echo $one > ../named", "last", 'build candidate "$one"', "sed -E 's/[0-9a-f]{40}//g' $out/builds.txt | cut -d' ' -f1,6-"]
+        done = self.sides(*both)
+        said = done.stdout.splitlines()
+        self.assertEqual((done.returncode, said[0].endswith(" kept"), said[1].endswith(" kept")), (0, True, False), done.stderr + done.stdout)
+        self.assertRegex(said[2], "^the kept nrese-server of [0-9a-f]{40}$")
+        self.assertEqual(said[3:], ["one", "one"], "the candidate is built, the release's own commit too")
+        done = self.sides("touch ../broken", *both)
+        self.assertEqual((done.returncode, "NO VERDICT" in done.stdout), (75, True), done.stderr)
+
+    def test_no_compiler_flags_of_the_hosts_reach_a_side(self):
+        # The keeper sets them, empty where the job has none (benches/kept/kept.sh): unset, cargo would take the host's own for the candidate alone.
+        job = (ROOT / "benches/release-diff/job.sh").read_text(encoding="utf-8")
+        self.assertIsNotNone(re.search(r"^export (?:.* )?RUSTFLAGS=(?: |$)", job, re.M))
+        self.assertIsNone(re.search(r"^unset .*(?<!_)RUSTFLAGS", job, re.M))
 
 
 class Ends(unittest.TestCase):
