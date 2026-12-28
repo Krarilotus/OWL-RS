@@ -22,8 +22,6 @@ use crate::support::{body_text, test_state_with_store_config};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const DELETE_BOUND: Duration = Duration::from_secs(1);
-const HOLD_AFTER_DELETE: Duration = Duration::from_millis(1500);
 
 const ACCESS_POLICY: &str = r#"
 default = "deny"
@@ -754,14 +752,7 @@ async fn removing_repository_during_import_rebuild_ends_not_found_unserved_and_r
         "bulk load must have published before rebuild hold"
     );
 
-    let delete_started = Instant::now();
-    let deleted = tokio::time::timeout(
-        Duration::from_secs(5),
-        send(&app, None, Method::DELETE, &repo_uri, None, None, ""),
-    )
-    .await
-    .expect("DELETE must answer without waiting for the held import rebuild");
-    let delete_elapsed = delete_started.elapsed();
+    let deleted = send(&app, None, Method::DELETE, &repo_uri, None, None, "").await;
     assert_eq!(
         deleted.status,
         StatusCode::NO_CONTENT,
@@ -792,11 +783,9 @@ async fn removing_repository_during_import_rebuild_ends_not_found_unserved_and_r
     )
     .await;
 
-    // Keep the rebuild held well beyond DELETE_BOUND so the rebuild duration clearly exceeds
-    // the removal's response bound.
-    tokio::time::sleep(HOLD_AFTER_DELETE).await;
+    // The rebuild is still held, unless the hold ended by itself (after 60 s): only then was
+    // the DELETE answered while the rebuild waited, so the removal didn't wait for it.
     let held_until_release = hold.release(DEADLINE);
-    let rebuild_held_ms = delete_started.elapsed().as_millis();
 
     let finished_job = wait_for_job_end(&app, &job_path, DEADLINE).await;
     let job_state = finished_job["state"].as_str().unwrap_or("none");
@@ -858,11 +847,10 @@ async fn removing_repository_during_import_rebuild_ends_not_found_unserved_and_r
     .await;
 
     println!(
-        "RETIRED_REBUILD route=import_removed delete_ms={} rebuild_held_ms={rebuild_held_ms} \
-         held_until_release={held_until_release} load_rev={load_rev} \
+        "RETIRED_REBUILD route=import_removed held_until_release={held_until_release} \
+         load_rev={load_rev} \
          after_delete={}/{} after_job={}/{} job_state={job_state:?} job_error={job_error:?} \
          recreated_status={} recreated_has_any={} recreated_size={:?}",
-        delete_elapsed.as_millis(),
         get_after_delete.status.as_u16(),
         query_after_delete.status.as_u16(),
         get_after_job.status.as_u16(),
@@ -874,12 +862,8 @@ async fn removing_repository_during_import_rebuild_ends_not_found_unserved_and_r
 
     assert!(
         held_until_release,
-        "held import rebuild resumed before release"
-    );
-    assert!(
-        delete_elapsed < DELETE_BOUND,
-        "repository removal must not wait for an in-flight import rebuild \
-         (delete took {delete_elapsed:?}, bound={DELETE_BOUND:?}, rebuild held {rebuild_held_ms} ms)"
+        "repository removal must not wait for an in-flight import rebuild: the DELETE must be \
+         answered while the rebuild is still held"
     );
     assert_eq!(
         get_after_delete.status,
@@ -1013,14 +997,7 @@ async fn removing_on_disk_repository_during_import_refuses_recreate_until_old_st
         "bulk load must have published before rebuild hold"
     );
 
-    let delete_started = Instant::now();
-    let deleted = tokio::time::timeout(
-        Duration::from_secs(5),
-        send(&app, None, Method::DELETE, &repo_uri, None, None, ""),
-    )
-    .await
-    .expect("DELETE must answer without waiting for the held import rebuild");
-    let delete_elapsed = delete_started.elapsed();
+    let deleted = send(&app, None, Method::DELETE, &repo_uri, None, None, "").await;
     assert_eq!(
         deleted.status,
         StatusCode::NO_CONTENT,
@@ -1050,9 +1027,9 @@ async fn removing_on_disk_repository_during_import_refuses_recreate_until_old_st
     )
     .await;
 
-    tokio::time::sleep(HOLD_AFTER_DELETE).await;
+    // The rebuild is still held, unless the hold ended by itself (after 60 s): only then was
+    // the DELETE answered while the rebuild waited, so the removal didn't wait for it.
     let held_until_release = hold.release(DEADLINE);
-    let rebuild_held_ms = delete_started.elapsed().as_millis();
 
     let finished_job = wait_for_job_end(&app, &job_path, DEADLINE).await;
     let job_state = finished_job["state"].as_str().unwrap_or("none");
@@ -1129,12 +1106,10 @@ async fn removing_on_disk_repository_during_import_refuses_recreate_until_old_st
     .await;
 
     println!(
-        "RETIRED_REBUILD route=import_removed_on_disk delete_ms={} \
-         rebuild_held_ms={rebuild_held_ms} held_until_release={held_until_release} \
+        "RETIRED_REBUILD route=import_removed_on_disk held_until_release={held_until_release} \
          load_rev={load_rev} after_delete={}/{} job_state={job_state:?} \
          recreate_while_held={} get_while_held={} recreated={} recreated_has_any={} \
          recreated_size={:?}",
-        delete_elapsed.as_millis(),
         get_after_delete.status.as_u16(),
         query_after_delete.status.as_u16(),
         recreated_while_held.status.as_u16(),
@@ -1146,12 +1121,8 @@ async fn removing_on_disk_repository_during_import_refuses_recreate_until_old_st
 
     assert!(
         held_until_release,
-        "held import rebuild resumed before release"
-    );
-    assert!(
-        delete_elapsed < DELETE_BOUND,
-        "on-disk repository removal must not wait for an in-flight import rebuild \
-         (delete took {delete_elapsed:?}, bound={DELETE_BOUND:?}, rebuild held {rebuild_held_ms} ms)"
+        "on-disk repository removal must not wait for an in-flight import rebuild: the DELETE \
+         must be answered while the rebuild is still held"
     );
     assert_eq!(
         get_after_delete.status,
