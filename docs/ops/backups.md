@@ -46,7 +46,11 @@ To restore, stop the server ([a repository that was deleted](#put-back) needs a 
 It checks the image against its manifest and places it in the data directory, which must hold no
 store: no checkpoint file (`*.nck`), nothing in `wal/`, and nothing left of a removed
 store (`reasoning.state`, `store.hold`, `quarantine/converted-*`). The server then opens at the image's revision. Other files in the directory stay,
-except `*.tmp` files, which are deleted. Before you restore into a server's own directory, move an
+except a checkpoint's own temporaries (`checkpoint-*.tmp`), which the next open deletes. Until it is
+done, the restore marks the directory with `restore.pending`: a restore that was stopped (a crash, a
+killed process) leaves it, with part of the image as `checkpoint-*.nck.placing`, and the server
+refuses to open there as an unfinished restore. Run the same `nrese-server restore DIR` again: it
+takes the mark over and finishes; a restore of another image there is refused. Before you restore into a server's own directory, move an
 old `wal-archive/` out of it: left there, it would come to hold the logs of the old history and the
 new one together, and a later restore from it could fail or bring back old commits.
 

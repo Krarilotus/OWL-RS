@@ -209,12 +209,26 @@ fn list(dir: &Path) -> EngineResult<Vec<(u64, PathBuf)>> {
     Ok(found)
 }
 
-/// Deletes temporary files left by a crash during a checkpoint write.
+/// Deletes the temporary files a crash during a checkpoint write left: files only, and only
+/// those named as a checkpoint write names them (`checkpoint-<revision>.tmp`, a staged one's
+/// `checkpoint-<revision>-<n>.tmp`). Another `.tmp` in the directory is someone else's, or a
+/// store file's staged contents, which its next write replaces.
 pub(crate) fn remove_temporaries(dir: &Path) -> EngineResult<()> {
+    let ours = |name: &str| {
+        let Some(rest) = name
+            .strip_prefix("checkpoint-")
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+        else {
+            return false;
+        };
+        let (revision, staged) = rest.split_once('-').unwrap_or((rest, "0"));
+        let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        revision.len() == 20 && digits(revision) && digits(staged)
+    };
     for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "tmp") {
-            fs::remove_file(path)?;
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(ours) && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())?;
         }
     }
     Ok(())
