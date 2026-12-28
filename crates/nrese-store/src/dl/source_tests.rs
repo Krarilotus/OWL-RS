@@ -96,20 +96,9 @@ fn folded_evidence_agrees_with_the_stored_ontology() {
         let snapshot = store.engine().snapshot();
         let treatments = Default::default();
         let stored = super::read_snapshot(&snapshot, &treatments, &|| false).unwrap();
-        let folded = super::fold_snapshot(
-            &snapshot,
-            &treatments,
-            Some(|id, decode| {
-                super::super::query::is_ill_typed(id, decode, &mut |_, _| Ok(())).expect("no stop")
-            }),
-            &|| false,
-        )
-        .unwrap();
-        let expected = super::super::query::ill_typed(&snapshot, &|| false, None)
+        let folded = super::fold_snapshot(&snapshot, &treatments, &|| false)
             .unwrap()
-            .map(nrese_engine::TermId::raw);
-        assert_eq!(folded.ill_typed, expected, "{label}");
-        let folded = folded.ontology;
+            .ontology;
         assert_eq!(
             diagnostic_text(&folded),
             diagnostic_text(&stored),
@@ -139,12 +128,6 @@ fn folded_evidence_agrees_with_the_stored_ontology() {
             "{label}"
         );
         if index == 0 {
-            assert!(
-                expected.is_some(),
-                "the left-out statement contains an ill-typed value"
-            );
-            let skipped = super::fold_snapshot(&snapshot, &treatments, None, &|| false).unwrap();
-            assert_eq!(skipped.ill_typed, None, "the caller requested no witness");
             assert!(
                 folded
                     .diagnostics
@@ -180,7 +163,7 @@ fn folded_evidence_agrees_with_the_stored_ontology() {
 
     let treatments = Default::default();
     let stored = super::read_pending(&tx, &treatments, &|| false).unwrap();
-    let folded = super::fold_pending(&tx, &treatments, None, &|| false)
+    let folded = super::fold_pending(&tx, &treatments, &|| false)
         .unwrap()
         .ontology;
     assert_eq!(
