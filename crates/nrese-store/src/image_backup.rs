@@ -63,8 +63,8 @@ fn sha256(path: &Path) -> StoreResult<(String, u64)> {
 
 /// Writes an image of `store`'s latest snapshot and its manifest into `dir`, which must
 /// not hold a backup yet, nor one being written: the folder is claimed first, by the
-/// manifest's temporary file made new, until the manifest is in place (removed on an
-/// error). `for_replica`: refused, the image removed, where the version written is stored
+/// manifest's temporary file made new, until the manifest is placed through it (removed on
+/// an error). `for_replica`: refused, the image removed, where the version written is stored
 /// over representatives ([`StoreError::CompactPrimary`]).
 pub(crate) fn backup_image(
     store: &crate::StoreService,
@@ -82,20 +82,28 @@ pub(crate) fn backup_image(
         )),
         _ => io(error, &claim),
     })?;
-    let written = write_backup(store, dir, for_replica);
-    if written.is_err() {
-        let _ = fs::remove_file(&claim);
-    }
-    written
+    let (manifest, json) = match write_backup(store, dir, for_replica) {
+        Ok(written) => written,
+        Err(error) => {
+            let _ = fs::remove_file(&claim);
+            return Err(error);
+        }
+    };
+    // The claim, written, synced, then placed and its directory synced (removed on an error):
+    // a restore reads it, and a backup reported done must not lose it to a power loss.
+    place_bytes(dir, MANIFEST, &json)?;
+    Ok(manifest)
 }
 
-/// [`backup_image`] once the folder is claimed; the manifest is placed through the claim.
+/// [`backup_image`] once the folder is claimed: the image, and its manifest with the bytes
+/// to place.
 fn write_backup(
     store: &crate::StoreService,
     dir: &Path,
     for_replica: bool,
-) -> StoreResult<ImageManifest> {
-    if dir.join(MANIFEST).exists() {
+) -> StoreResult<(ImageManifest, Vec<u8>)> {
+    let manifest_path = dir.join(MANIFEST);
+    if removal::present(&manifest_path).map_err(|e| io(e, &manifest_path))? {
         return Err(StoreError::Configuration(format!(
             "{} already holds a backup",
             dir.display()
@@ -129,10 +137,7 @@ fn write_backup(
     };
     let json = serde_json::to_vec_pretty(&manifest)
         .map_err(|error| StoreError::Configuration(error.to_string()))?;
-    // Written under a temporary name, synced, then placed and its directory synced:
-    // a restore reads it, and a backup reported done must not lose it to a power loss.
-    place_bytes(dir, MANIFEST, &json)?;
-    Ok(manifest)
+    Ok((manifest, json))
 }
 
 fn place_bytes(dir: &Path, name: &str, bytes: &[u8]) -> StoreResult<()> {

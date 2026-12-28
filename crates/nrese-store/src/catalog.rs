@@ -557,19 +557,26 @@ fn valid(id: &str) -> bool {
         && !device
 }
 
-/// The entries of the folder of repositories `root`; `None` where it isn't there (no
-/// repositories). Any other error of the listing, whole or of one entry, ends the start: a
-/// repository whose entry can't be read would be neither served nor listed unavailable.
+/// The entries of the folder of repositories `root`; `None` where nothing is at its path (no
+/// repositories). Any other error of the listing, whole or of one entry, ends the start (a link
+/// there whose target is missing too): a repository whose entry can't be read would be neither
+/// served nor listed unavailable.
 fn listing(root: &std::path::Path) -> Result<Option<Vec<std::fs::DirEntry>>, CatalogError> {
     let unlisted = |error: std::io::Error| {
         CatalogError::Store(format!(
-            "{}: {error}; its repositories can't be listed, so the server doesn't start. Repair: let the server's user read that folder, or move what lies at its path out of the way, then start again",
+            "{}: {error}; its repositories can't be listed, so the server doesn't start. Repair: let the server's user read that folder, mount or restore what a link at its path leads to, or move what lies at its path out of the way, then start again",
             root.display()
         ))
     };
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match removal::present(root) {
+                Ok(false) => Ok(None),
+                Ok(true) => Err(unlisted(error)),
+                Err(error) => Err(unlisted(error)),
+            };
+        }
         Err(error) => return Err(unlisted(error)),
     };
     #[cfg(test)]
@@ -578,6 +585,15 @@ fn listing(root: &std::path::Path) -> Result<Option<Vec<std::fs::DirEntry>>, Cat
         .collect::<std::io::Result<_>>()
         .map(Some)
         .map_err(unlisted)
+}
+
+/// Why the entry `path` of `repositories/`, whose kind can't be told, isn't opened, and how to
+/// repair it.
+fn untold(path: &std::path::Path, error: &std::io::Error) -> String {
+    format!(
+        "{}: {error}; whether it is a repository's folder can't be told, so it isn't opened. Repair: let the server's user search the folder of repositories, mount or restore what a link at that path leads to, or move it out of the way, then start again",
+        path.display()
+    )
 }
 
 /// Whether a directory of `repositories/` named `id` is a repository an earlier version
@@ -602,7 +618,10 @@ impl Catalog {
     /// under `repositories/` of its data directory (one that fails to open is logged and listed
     /// unavailable, with why: [`Self::unavailable`]). The default's own reasoning is the default's alone: the others keep the
     /// server's. A folder `repositories/` that is there but can't be listed, whole or one of
-    /// its entries, is an error ([`CatalogError::Store`], naming the folder).
+    /// its entries, is an error ([`CatalogError::Store`], naming the folder), a link there whose
+    /// target is missing too; an entry with a repository's name of which it can't be told whether
+    /// it is a folder (a link whose target is missing, a folder that can't be searched) is listed
+    /// unavailable, with its path and why.
     pub fn open(store: StoreService, reasoner: ReasonerService) -> Result<Self, CatalogError> {
         let template = store.config().clone();
         let runtime = Arc::clone(store.runtime());
@@ -672,7 +691,21 @@ impl Catalog {
                 let Some(id) = name(&entry) else {
                     continue;
                 };
-                if !existing(&id) || !entry.path().is_dir() || !decided.insert(key(&id)) {
+                if !existing(&id) {
+                    continue;
+                }
+                // Skipped only where known to be no folder; where that can't be told (a link
+                // whose target is missing, a folder that can't be searched), listed unavailable.
+                let folder = match std::fs::metadata(entry.path()) {
+                    Ok(metadata) => metadata.is_dir(),
+                    Err(error) => {
+                        if decided.insert(key(&id)) {
+                            unavailable(id, untold(&entry.path(), &error));
+                        }
+                        continue;
+                    }
+                };
+                if !folder || !decided.insert(key(&id)) {
                     continue;
                 }
                 match removal::decide(root, &id, synced) {
