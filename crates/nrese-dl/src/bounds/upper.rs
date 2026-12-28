@@ -7,7 +7,7 @@
 //!   hyperresolution derives from the ontology is then in U1's closure.
 //! - **Existentials are c-Skolemised** (Definition 4.7): `≥ n R.B` at `x` derives
 //!   `R(x, cᵢ)` and `B(cᵢ)` for `n` constants unique to the clause and head atom (for `n = 1`
-//!   shared between clauses where that adds no fact: [`super::tables`]). They
+//!   shared between clauses where that adds no fact: `tables.rs`). They
 //!   are pairwise different, and outside `B` where the filler is a complement `¬B`, by
 //!   `⊥` rules (as §2.2's footnote 4 encodes `≥ n`), so that a clash-free U1 is a model.
 //! - **Large `n` is collapsed** to [`Options::max_skolems`] constants `c'ⱼ`, tagged
