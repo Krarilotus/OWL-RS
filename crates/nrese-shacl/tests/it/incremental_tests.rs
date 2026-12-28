@@ -143,7 +143,7 @@ fn a_deactivated_parent_does_not_hide_a_new_result() {
 #[test]
 fn a_change_reaches_the_node_a_path_of_length_zero_starts_from() {
     // Paths, and whether `ex:n` is its own value node. Else its value node is `ex:v`.
-    const PATHS: [(&str, Option<&str>); 6] = [
+    const PATHS: [(&str, Option<&str>); 8] = [
         ("[ sh:zeroOrMorePath ex:p ]", None),
         ("[ sh:zeroOrOnePath ex:p ]", None),
         (
@@ -154,7 +154,9 @@ fn a_change_reaches_the_node_a_path_of_length_zero_starts_from() {
             "[ sh:alternativePath ( ex:s [ sh:zeroOrOnePath ex:p ] ) ]",
             None,
         ),
+        ("[ sh:oneOrMorePath [ sh:zeroOrOnePath ex:p ] ]", None),
         ("[ sh:oneOrMorePath ex:p ]", Some("p")),
+        ("( [ sh:zeroOrMorePath ex:p ] ex:s )", Some("s")),
         ("( ex:s [ sh:zeroOrMorePath ex:p ] )", Some("s")),
     ];
     // How `ex:S` refers to `ex:N`; what `ex:N` asks of the values of `ex:q`, which the deleted
