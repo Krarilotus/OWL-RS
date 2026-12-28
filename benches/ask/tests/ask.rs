@@ -120,7 +120,7 @@ fn a_question_that_fails_says_why_and_the_others_are_answered() {
             r#"{NAMED", "level": "shelf"}"#,
         ),
         (
-            "question: this mode, a reader and endpoints need the level `store`",
+            "question: this mode and a reader need the level `store`",
             r#"{NAMED", "mode": "owl2-rl"}"#,
         ),
         (
@@ -320,114 +320,132 @@ fn a_reader_sees_the_graphs_of_its_role_and_the_inferences_the_policy_lets_it_se
     );
     assert_eq!(
         refused[1],
-        "question: this mode, a reader and endpoints need the level `store`"
+        "question: this mode and a reader need the level `store`"
     );
+}
+
+/// A question with endpoints: one that answers, one that is down and one whose file isn't there.
+fn with_endpoints(level: &str, query: &str, more: &str) -> String {
+    let endpoints = r#"{"http://a/": "names.ttl", "http://b/": "down", "http://d/": "nmes.ttl"}"#;
+    format!(
+        r#"{{"data": "data.ttl", "level": "{level}", "endpoints": {endpoints}, "query": "PREFIX : <urn:e:> {query}"{more}}}"#
+    )
+}
+
+fn served(form: &str) -> String {
+    format!("SELECT * {{ ?x :n ?n . {form} {{ ?x :name ?name }} }}")
 }
 
 #[test]
 fn an_endpoint_answers_the_request_it_gets_from_its_own_file_or_is_down() {
-    let line = |query: &str, more: &str| {
-        let endpoints =
-            r#"{"http://a/": "names.ttl", "http://b/": "down", "http://d/": "nmes.ttl"}"#;
-        format!(
-            r#"{{"data": "data.ttl", "level": "store", "endpoints": {endpoints}, "query": "PREFIX : <urn:e:> {query}"{more}}}"#
-        )
-    };
-    let served = |form: &str| format!("SELECT * {{ ?x :n ?n . {form} {{ ?x :name ?name }} }}");
     // More bound values than one request takes: each part is asked for its own.
     let many: String = (0..450).map(|i| format!("<urn:e:{i}> ")).collect();
-    let questions = [
-        line(&served("SERVICE <http://a/>"), r#", "want": ["rows"]"#),
-        line(&served("SERVICE <http://b/>"), ""),
-        line(&served("SERVICE SILENT <http://b/>"), ""),
-        line(&served("SERVICE <http://c/>"), ""),
-        line(
-            &format!(
-                "SELECT * {{ VALUES ?x {{ {many}}} SERVICE <http://a/> {{ ?x :name ?name }} }}"
+    for level in ["engine", "store"] {
+        let line = |query: &str, more: &str| with_endpoints(level, query, more);
+        let questions = [
+            line(&served("SERVICE <http://a/>"), r#", "want": ["rows"]"#),
+            line(&served("SERVICE <http://b/>"), ""),
+            line(&served("SERVICE SILENT <http://b/>"), ""),
+            line(
+                &format!(
+                    "SELECT * {{ VALUES ?x {{ {many}}} SERVICE <http://a/> {{ ?x :name ?name }} }}"
+                ),
+                "",
             ),
-            "",
-        ),
-        line(
-            &served("SERVICE <http://a/>"),
-            r#", "reader": {"default_graph": "read"}"#,
-        ),
-        line(
-            &served("SERVICE <http://a/>"),
-            r#", "reader": {"default_graph": "read", "service": true}"#,
-        ),
-    ];
-    let got = ask("endpoints", &questions.join("\n"), &[]);
-    let row = |answer: &Value| {
-        ["n", "name", "x"].map(|v| {
-            let at = answer["variables"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .position(|name| name == v)
-                .unwrap();
-            answer["answer"][0][at].clone()
-        })
-    };
-    assert_eq!(
-        (&got[0]["rows"], row(&got[0])),
-        (
-            &json!(1),
-            [json!("\"1\""), json!("\"ex\""), json!("<urn:e:x>")]
-        )
-    );
-    let requests = got[0]["requests"].as_array().unwrap();
-    assert!(
-        requests.len() == 1
-            && requests[0][0] == "http://a/"
-            && requests[0][1].as_str().unwrap().contains("SELECT"),
-        "{requests:?}"
-    );
-    let error = |at: usize| got[at]["error"].as_str().unwrap_or("none");
-    assert!(
-        error(1).starts_with("failed: ") && error(1).ends_with("<http://b/>: down"),
-        "{}",
-        error(1)
-    );
-    assert_eq!(
-        (&got[2]["rows"], got[2]["requests"].as_array().map(Vec::len)),
-        (&json!(3), Some(1)),
-        "SILENT"
-    );
-    assert!(
-        error(3).ends_with("<http://c/>: not an endpoint of the question"),
-        "{}",
-        error(3)
-    );
-    assert_eq!(
-        (&got[4]["rows"], got[4]["requests"].as_array().map(Vec::len)),
-        (&json!(1), Some(3)),
-        "in parts of 200"
-    );
-    assert!(error(5).contains("may not call"), "{}", error(5));
-    assert_eq!(got[6]["rows"], 1, "a role with the right to call");
-    // A slip of the asker's is no endpoint that is down: SILENT doesn't hide it, nor does an update.
-    let slips = [
-        line(&served("SERVICE SILENT <http://d/>"), ""),
-        line(&served("SERVICE SILENT <http://c/>"), ""),
-        line(&served("SERVICE <http://d/>"), ""),
-        line(
-            "SELECT * { ?x :n ?n }",
-            r#", "then": ["INSERT { ?x a ?name } WHERE { SERVICE SILENT <http://a/> { ?x ?p ?name } }"]"#,
-        ),
-    ];
-    let got = ask("slips", &slips.join("\n"), &[]);
-    let wanted = [
-        "endpoint: <http://d/>: ",
-        "endpoint: <http://c/>: not an endpoint",
-        "endpoint: <http://d/>: ",
-        "data: endpoint: <http://a/>: not an endpoint",
-    ];
-    for (answer, wanted) in got.iter().zip(wanted) {
-        assert!(
-            answer["error"]
-                .as_str()
-                .is_some_and(|e| e.starts_with(wanted)),
-            "{wanted}: {answer}"
+        ];
+        let got = ask(&format!("endpoints-{level}"), &questions.join("\n"), &[]);
+        let requests = |at: usize| got[at]["requests"].as_array().map(Vec::len);
+        let row = got[0]["answer"][0].as_array().unwrap();
+        for cell in ["\"1\"", "\"ex\"", "<urn:e:x>"] {
+            assert!(row.contains(&json!(cell)), "{level}: {cell} in {row:?}");
+        }
+        assert_eq!(
+            (&got[0]["rows"], requests(0), &got[0]["requests"][0][0]),
+            (&json!(1), Some(1), &json!("http://a/")),
+            "{level}"
         );
+        let down = got[1]["error"].as_str().unwrap();
+        assert!(
+            down.starts_with("failed: ") && down.ends_with("<http://b/>: down"),
+            "{level}: {down}"
+        );
+        assert_eq!(
+            (&got[2]["rows"], requests(2)),
+            (&json!(3), Some(1)),
+            "{level}: SILENT"
+        );
+        assert_eq!(
+            (&got[3]["rows"], requests(3)),
+            (&json!(1), Some(3)),
+            "{level}: in parts of 200"
+        );
+    }
+    let asked = |role: &str| {
+        with_endpoints(
+            "store",
+            &served("SERVICE <http://a/>"),
+            &format!(r#", "reader": {role}"#),
+        )
+    };
+    let readers = [
+        asked(r#"{"default_graph": "read"}"#),
+        asked(r#"{"default_graph": "read", "service": true}"#),
+    ];
+    let got = ask("endpoints-readers", &readers.join("\n"), &[]);
+    assert!(
+        got[0]["error"].as_str().unwrap().contains("may not call"),
+        "{}",
+        got[0]
+    );
+    assert_eq!(got[1]["rows"], 1, "a role with the right to call");
+}
+
+#[test]
+fn a_slip_of_the_asker_s_is_no_endpoint_that_is_down() {
+    // SILENT doesn't hide it, nor does an update, a request within a request or a question that names no endpoint at all.
+    let update = r#", "then": ["INSERT { ?x a ?name } WHERE { SERVICE SILENT <http://a/> { ?x ?p ?name } }"]"#;
+    let within = "SELECT * { SERVICE <http://a/> { ?x :name ?name . SERVICE SILENT <http://c/> { ?x :n ?n } } }";
+    let cases = [
+        (
+            served("SERVICE SILENT <http://d/>"),
+            "",
+            "endpoint: <http://d/>: ",
+        ),
+        (
+            served("SERVICE SILENT <http://c/>"),
+            "",
+            "endpoint: <http://c/>: not an endpoint",
+        ),
+        (served("SERVICE <http://d/>"), "", "endpoint: <http://d/>: "),
+        (
+            within.to_owned(),
+            "",
+            "endpoint: <http://c/>: not an endpoint",
+        ),
+        (
+            "SELECT * { ?x :n ?n }".to_owned(),
+            update,
+            "data: endpoint: <http://a/>: not an endpoint",
+        ),
+    ];
+    for level in ["engine", "store"] {
+        let mut lines: Vec<String> = cases
+            .iter()
+            .map(|(query, more, _)| with_endpoints(level, query, more))
+            .collect();
+        lines.push(format!(r#"{{"data": "data.ttl", "level": "{level}", "query": "ASK {{ SERVICE SILENT <http://a/> {{ ?s ?p ?o }} }}"}}"#));
+        let got = ask(&format!("slips-{level}"), &lines.join("\n"), &[]);
+        let wanted = cases
+            .iter()
+            .map(|(.., wanted)| *wanted)
+            .chain(["endpoint: <http://a/>: not an endpoint"]);
+        for (answer, wanted) in got.iter().zip(wanted) {
+            assert!(
+                answer["error"]
+                    .as_str()
+                    .is_some_and(|e| e.starts_with(wanted)),
+                "{level}: {wanted}: {answer}"
+            );
+        }
     }
 }

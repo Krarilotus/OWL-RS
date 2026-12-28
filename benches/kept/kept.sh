@@ -45,7 +45,7 @@ version $name $tree
 program $source
 profile $profile
 $identity
-cargo $(cat "${CARGO_HOME:-$HOME/.cargo}"/config{.toml,} 2> /dev/null | sha256sum | cut -c1-64)
+cargo $(cat "$HOME"/.cargo/config{.toml,} "${CARGO_HOME:-$HOME/.cargo}"/config{.toml,} 2> /dev/null | sha256sum | cut -c1-64)
 cpu $(gate_cpu)
 cc $(cc --version | head -1)"
 

@@ -212,14 +212,18 @@ class KeptClosed(Keeper):
 class KeptApart(Keeper):
     def test_what_a_program_is_made_of_names_it(self):
         paths = [self.ask("v1", self.kit.as_posix())[1]]
+        # Cargo reads the settings in its home, and those in the user's where that is another place.
+        (self.root / "home/.cargo").mkdir(parents=True)
+        (self.root / "home/.cargo/config.toml").write_text("[target.x]\nlinker = 'z'\n")
         (self.root / "cargo").mkdir()
         (self.root / "cargo/config.toml").write_text("[target.x]\nlinker = 'y'\n")
         for args, env in (((), {"RUSTC_RELEASE": "1.0.1"}), ((), {"CPU": "znver5"}), ((), {"RUSTFLAGS": "--cfg other"}), (("lab",), {}),
-                          ((), {"CARGO_HOME": (self.root / "cargo").as_posix()})):
+                          ((), {"CARGO_HOME": (self.root / "cargo").as_posix()}),
+                          ((), {"CARGO_HOME": (self.root / "cargo").as_posix(), "HOME": (self.root / "home").as_posix()})):
             paths.append(self.ask("v1", self.kit.as_posix(), *args, **env)[1])
         (self.kit / "src/main.rs").write_text("the kit, changed\n")
         paths.append(self.ask("v1", self.kit.as_posix())[1])
-        self.assertEqual((len(set(paths)), len(self.builds())), (7, 7), "SPEC kept-key: toolchain, CPU, flags, profile, cargo's settings, source")
+        self.assertEqual((len(set(paths)), len(self.builds())), (8, 8), "SPEC kept-key: toolchain, CPU, flags, profile, cargo's settings, source")
         self.assertIn("--profile lab", self.builds()[4])
 
     def test_what_can_change_is_refused_and_nothing_is_built(self):

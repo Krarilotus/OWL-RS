@@ -8,7 +8,7 @@ One program that answers a file of questions, so that a new question needs no ne
 
 Over a head, build it in the head's own job:
 
-    cp -r benches/ask ask && cp Cargo.lock ask && echo '[workspace]' >> ask/Cargo.toml && (cd ask && cargo test --release)
+    cp -r benches/ask ask && cp Cargo.lock ask && echo '[workspace]' >> ask/Cargo.toml && (cd ask && CARGO_TARGET_DIR=target cargo test --release)
 
 Its tests run first, as the keeper has them run, and the program is `ask/target/release/ask`.
 
@@ -23,7 +23,7 @@ Its tests run first, as the keeper has them run, and the program is `ask/target/
 | `then` | a list of updates after the data, each a commit of its own; `SERVICE` in one has no endpoint |
 | `mode` | `none` (the default), `owl2-ql`, `owl2-rl`, `owl2-dl`, and `owl2-ql+lists`: OWL 2 QL's rewriting over a closure under OWL 2 RL, with its list rules and equality |
 | `reader` | who asks, at the store's level: a role as an access policy has it, `{"read": ["urn:g:1", "urn:h:*"], "deny": [], "default_graph": "read", "inferred": "supported"}`. What it leaves out is the policy's default: no graph, not the default graph, `inferred` `hidden`. Without a reader everything is read |
-| `endpoints` | who answers `SERVICE`, at the store's level: `{"http://a/sparql": "other.ttl", "http://b/sparql": "down"}`. Each answers the request it gets from its file, which it reads each time; the requests come back as `requests`. An IRI that isn't named here and a file that doesn't answer are the question's error, under `SERVICE SILENT` too. A reader calls them only with `"service": true` in its role |
+| `endpoints` | who answers `SERVICE`: `{"http://a/sparql": "other.ttl", "http://b/sparql": "down"}`. Each answers the request it gets from its file, which it reads each time; the requests come back as `requests`. An IRI that isn't named here, also where a question has no `endpoints`, and a file that doesn't answer are the question's error, under `SERVICE SILENT` too. A reader calls them only with `"service": true` in its role |
 | `settings` | `{"memory": BYTES}`: the query's memory limit |
 | `want` | `rows`: the answer itself; `count`: instructions, through `count.sh` |
 | `rounds` | how often a count runs the query (5) |

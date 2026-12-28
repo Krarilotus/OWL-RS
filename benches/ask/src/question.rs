@@ -94,13 +94,9 @@ fn reader<'de, D: Deserializer<'de>>(given: D) -> Result<Option<ReadScope>, D::E
 }
 
 fn at_its_level(question: Question) -> Result<Question, String> {
-    let stores = matches!(question.mode, Mode::Rl | Mode::Dl)
-        || question.reader.is_some()
-        || !question.endpoints.is_empty();
+    let stores = matches!(question.mode, Mode::Rl | Mode::Dl) || question.reader.is_some();
     if question.level == Level::Engine && stores {
-        return Err(
-            "question: this mode, a reader and endpoints need the level `store`".to_owned(),
-        );
+        return Err("question: this mode and a reader need the level `store`".to_owned());
     }
     Ok(question)
 }

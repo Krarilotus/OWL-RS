@@ -11,7 +11,7 @@ use nrese_rdf::{Literal, Term, Variable};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_sparql::ql::{Closure, QlRewriting};
 use nrese_sparql::{
-    QueryEvaluationError, QueryOptions, QueryResults, ServiceResults, UpdateOptions,
+    QueryEvaluationError, QueryOptions, QueryResults, ServiceResults, Services, UpdateOptions,
 };
 use nrese_sparql::{apply_update, evaluate_query, ql_report};
 use nrese_sparql_syntax::{Query, SparqlParser};
@@ -19,12 +19,17 @@ use serde_json::Value;
 
 use crate::answer::{Level, TRIPLE, named, status, triple};
 use crate::question::{Mode, Question};
+use crate::service::StandIn;
 
 pub struct Data {
     snapshot: Snapshot,
     /// The rewriting without and with the list rules in the closure, each with the schema it has read.
     ql: [Arc<QlRewriting>; 2],
     _engine: Engine,
+}
+
+fn services() -> Option<Services> {
+    Some(Services(Arc::new(StandIn)))
 }
 
 pub type Failed = Box<dyn std::error::Error + Send + Sync>;
@@ -54,8 +59,11 @@ impl Data {
                 .parse_update(text)
                 .map_err(|e| format!("then: {e}"))?;
             let mut tx = engine.transaction();
-            apply_update(&mut tx, &update, &UpdateOptions::default())
-                .map_err(|e| format!("then: {e}"))?;
+            let options = UpdateOptions {
+                services: services(),
+                ..UpdateOptions::default()
+            };
+            apply_update(&mut tx, &update, &options).map_err(|e| format!("then: {e}"))?;
             tx.commit()?;
         }
         let ql = [false, true].map(|lists| Arc::new(QlRewriting::new(Closure { lists })));
@@ -70,7 +78,10 @@ impl Data {
         let query = SparqlParser::new()
             .parse_query(&question.query)
             .map_err(|e| format!("refused: {e}"))?;
-        let mut options = QueryOptions::default();
+        let mut options = QueryOptions {
+            services: services(),
+            ..QueryOptions::default()
+        };
         if question.settings.memory.is_some() {
             options.resources.memory = Envelope::new(question.settings.memory, None);
         }
@@ -87,10 +98,12 @@ impl Data {
     /// The answer to an endpoint's request.
     pub fn table(&self, query: &str) -> Result<ServiceResults, Failed> {
         let query = SparqlParser::new().parse_query(query)?;
+        let options = QueryOptions {
+            services: services(),
+            ..QueryOptions::default()
+        };
         let mut rows = Vec::new();
-        let variables = self.rows(&query, &QueryOptions::default(), |row| {
-            rows.push(row.to_vec())
-        })?;
+        let variables = self.rows(&query, &options, |row| rows.push(row.to_vec()))?;
         Ok(ServiceResults { variables, rows })
     }
 
