@@ -79,11 +79,11 @@ async fn explain(
 }
 
 /// How NRESE-Completeness starts for `mode` under `owl2-dl`, by whom `one` is answered: a list
-/// or a union may lack a justification, and a core may name what one of them does without.
+/// may lack a justification, and a core or a union may name a statement too many.
 fn claimed(mode: &str, one: &'static str) -> &'static str {
     match mode {
         "one" => one,
-        "core" => "unsound; regime=owl2-dl;",
+        "core" | "union" => "unsound; regime=owl2-dl;",
         _ => "sound-only; regime=owl2-dl;",
     }
 }
@@ -140,6 +140,28 @@ async fn the_rules_justifications_are_not_told_to_be_all_under_owl2_dl() -> Test
     let (status, _, body) = explain(&app, ("x", "D"), None).await?;
     assert_eq!(status, StatusCode::OK, "it holds without them: {body}");
     assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Spec (docs/ops/http-api.md, the same route: `union` is `unsound` under `owl2-dl`): the rules
+/// need both statements for `:x a :T`; every individual is an owl:Thing, so OWL 2 DL needs the
+/// second alone, and the first is in none of its justifications.
+#[tokio::test]
+async fn a_union_with_a_statement_owl2_dl_does_without_is_not_told_to_be_sound() -> TestResult {
+    let app = dl_app(DlConfig::default()).await?;
+    update(
+        &app,
+        "INSERT DATA { :x a owl:Thing . owl:Thing rdfs:subClassOf :T }",
+    )
+    .await?;
+    let (status, header, body) = explain(&app, ("x", "T"), Some("union")).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let named = body["statements"].as_array().map(Vec::len);
+    assert_eq!(named, Some(2), "the rules' union: {body}");
+    assert!(header.starts_with("unsound; regime=owl2-dl;"), "{header}");
+    update(&app, "DELETE DATA { :x a owl:Thing }").await?;
+    let (status, _, body) = explain(&app, ("x", "T"), None).await?;
+    assert_eq!(status, StatusCode::OK, "it holds without the first: {body}");
     Ok(())
 }
 

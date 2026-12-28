@@ -4154,8 +4154,8 @@ impl StoreService {
     /// ([`crate::reasoning::justify_fact`]). `None` if the rules don't hold it;
     /// [`StoreError::Incomplete`] if they do and the search found none within its limits. Under
     /// `owl2-dl` OWL 2 DL may have justifications the rules don't know, so only [`One`] can be
-    /// complete. `Core` isn't sound there, nor where a limit cut the search. Whether OWL 2 DL
-    /// entails the statement is [`Self::explain_held`]'s to say.
+    /// complete. `Core` and `Union` aren't sound there, nor where a limit cut the search. Whether
+    /// OWL 2 DL entails the statement is [`Self::explain_held`]'s to say.
     /// Requires a grant to read every graph.
     ///
     /// [`One`]: crate::reasoning::JustificationMode::One

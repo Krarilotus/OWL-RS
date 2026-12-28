@@ -575,7 +575,7 @@ impl From<nrese_store::reasoning::InferenceStep> for ExplanationStep {
 #[utoipa::path(get, path = "/api/v1/repositories/{id}/explain", tag = "reasoning",
     params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("subj" = String, Query, description = "N-Triples term"),
         ("pred" = String, Query, description = "N-Triples term"), ("obj" = String, Query, description = "N-Triples term"),
-        ("justifications" = Option<String>, Query, description = "Instead of one derivation, minimal sets of asserted statements the statement follows from: `one`, `core` (in every set), `union` (in some set), `top-k` (the `k` smallest), `all` (smallest first)"),
+        ("justifications" = Option<String>, Query, description = "Instead of one derivation, sets of asserted statements the statement follows from, minimal among the derivations the search collected: `one`, `core` (in every set), `union` (in some set), `top-k` (the `k` smallest), `all` (smallest first)"),
         ("k" = Option<usize>, Query, minimum = 1, description = "For `justifications=top-k`: how many (default 3)")),
     responses((status = 200, description = "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`, or `{\"mode\", \"complete\", \"owl2_dl\"}` where only OWL 2 DL derives the statement", body = ExplainAnswer, headers(("NRESE-Completeness"))),
         (status = 400, description = "`subj`, `pred` or `obj` missing or not an N-Triples term, an unknown `justifications` mode, or a `k` that isn't a positive number", body = crate::http::openapi::Problem),
@@ -681,11 +681,12 @@ pub async fn explain(
 struct Justified {
     /// `one`, `core`, `union`, `top-k` or `all`.
     mode: &'static str,
-    /// `one`, `top-k`, `all`: the minimal sets, smallest first.
+    /// `one`, `top-k`, `all`: the sets, smallest first. The statement follows from each; where
+    /// `complete` is false, one may hold a statement too many.
     #[serde(skip_serializing_if = "Option::is_none")]
     justifications: Option<Vec<Vec<JustifiedStatement>>>,
-    /// `core`: the statements in every set; `union`: those in some set. Under `owl2-dl` the
-    /// rules' sets: OWL 2 DL may do without a statement of `core`.
+    /// `core`: the statements in every set; `union`: those in some set. Where `complete` is
+    /// false, either may name a statement too many.
     #[serde(skip_serializing_if = "Option::is_none")]
     statements: Option<Vec<JustifiedStatement>>,
     /// Whether the answer is exact (no budget or limit cut it short; under `owl2-dl` only

@@ -1166,7 +1166,7 @@
             "type": "boolean"
           },
           "justifications": {
-            "description": "`one`, `top-k`, `all`: the minimal sets, smallest first.",
+            "description": "`one`, `top-k`, `all`: the sets, smallest first. The statement follows from each; where\n`complete` is false, one may hold a statement too many.",
             "items": {
               "items": {
                 "$ref": "#/components/schemas/JustifiedStatement"
@@ -1194,7 +1194,7 @@
             ]
           },
           "statements": {
-            "description": "`core`: the statements in every set; `union`: those in some set. Under `owl2-dl` the\nrules' sets: OWL 2 DL may do without a statement of `core`.",
+            "description": "`core`: the statements in every set; `union`: those in some set. Where `complete` is\nfalse, either may name a statement too many.",
             "items": {
               "$ref": "#/components/schemas/JustifiedStatement"
             },
@@ -6341,7 +6341,7 @@
             }
           },
           {
-            "description": "Instead of one derivation, minimal sets of asserted statements the statement follows from: `one`, `core` (in every set), `union` (in some set), `top-k` (the `k` smallest), `all` (smallest first)",
+            "description": "Instead of one derivation, sets of asserted statements the statement follows from, minimal among the derivations the search collected: `one`, `core` (in every set), `union` (in some set), `top-k` (the `k` smallest), `all` (smallest first)",
             "in": "query",
             "name": "justifications",
             "required": false,
