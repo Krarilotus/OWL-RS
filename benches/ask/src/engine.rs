@@ -16,6 +16,7 @@ use nrese_sparql_syntax::{Query, SparqlParser};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::callgrind::Counter;
 use crate::question::{Mode, Question, Want};
 
 pub struct Data {
@@ -120,7 +121,7 @@ impl Data {
     }
 
     /// The question's answer, as the fields of its line.
-    pub fn answer(&self, question: &Question) -> Result<Value, String> {
+    pub fn answer(&self, question: &Question, counter: Option<&Counter>) -> Result<Value, String> {
         let wanted = question.want.contains(&Want::Rows);
         let (mut rows, mut hashed) = (Vec::new(), Vec::new());
         let variables = self.run(question, |row| {
@@ -161,6 +162,14 @@ impl Data {
         if wanted {
             line["variables"] = json!(variables);
             line["answer"] = json!(rows);
+        }
+        if question.want.contains(&Want::Count) {
+            let counter = counter.ok_or("count: only through benches/ask/count.sh")?;
+            line["count"] = json!(counter.count(question.rounds.map_or(5, u64::from), &|| {
+                let mut rows = 0usize;
+                let done = self.run(question, |_| rows += 1);
+                std::hint::black_box((rows, done.is_ok()));
+            })?);
         }
         Ok(line)
     }

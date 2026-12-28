@@ -184,7 +184,7 @@ benches/
 | [count, night plan](count/README.md#the-night-plan) | instructions of the catalogue's cases on the last release and on one head, by row and crate | `night.sh [HEAD] [--crates A,B]`, `night.sh report JOB` | the fleet job's results | — |
 | [release-diff](release-diff/README.md) | what a candidate answers differently from the last release: random queries, also through `SERVICE`, and some 1,160 OWL 2 stores under three regimes; no time | `run.sh [CANDIDATE [RELEASE [INPUTS]]]` | the fleet job's results | — |
 | [kept](kept/README.md) | nothing itself: it hands a job a finished program over a released version, so that no job compiles one again; never for a timed job | `kept.sh VERSION PROGRAM [PROFILE]` | — | — |
-| [ask](ask/README.md) | the answers to a file of questions and their status, over a released version or a head; no time | `ask QUESTIONS.jsonl` | stdout | — |
+| [ask](ask/README.md) | the answers to a file of questions and their status, and on request the instructions of each, over a released version or a head; no time | `ask QUESTIONS.jsonl`, `count.sh ASK QUESTIONS.jsonl` | stdout | — |
 | [cluster](cluster/README.md) | the suite on a SLURM cluster | `suite.sbatch` | the job's directory | record in `runs/` |
 
 A case without an answer check times only that it ran: consult its checks before reading

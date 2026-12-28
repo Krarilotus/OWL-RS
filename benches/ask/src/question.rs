@@ -1,5 +1,7 @@
 //! A line of the questions file. What it asks for and this program can't do is an error of that line, never left out.
 
+use std::num::NonZeroU64;
+
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -19,6 +21,8 @@ pub struct Question {
     pub settings: Settings,
     #[serde(default)]
     pub want: Vec<Want>,
+    /// Of a count.
+    pub rounds: Option<NonZeroU64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -51,6 +55,7 @@ pub struct Settings {
 #[serde(rename_all = "lowercase")]
 pub enum Want {
     Rows,
+    Count,
 }
 
 /// The id of the line numbered `at`, and its question.

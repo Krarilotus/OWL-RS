@@ -21,7 +21,8 @@ Over a head, build it in the head's own job:
 | `then` | a list of updates after the data, each a commit of its own |
 | `mode` | `none` (the default); `owl2-ql`: the rewriting, over data that is closed as it is; `owl2-ql+lists`: the same where the closure has OWL 2 RL's list rules and equality |
 | `settings` | `{"memory": BYTES}`: the query's memory limit |
-| `want` | `rows`: the answer itself |
+| `want` | `rows`: the answer itself; `count`: instructions, through `count.sh` |
+| `rounds` | how often a count runs the query (5) |
 | `level` | `engine`, the only one yet: `evaluate_query` without a store, so without its text index and result cache |
 
 ## An answer, one a line, in the questions' order
@@ -33,5 +34,15 @@ Over a head, build it in the head's own job:
   matters. A blank node inside a triple term keeps its label, so there equal answers can hash apart.
 - `status` and `reasons` are the rewriting's; `null` where it has no part in the answer.
 - A question that can't be answered has an `error` instead, and the others go on: `question:` (a field or value this program
-  doesn't have), `data:`, `refused:` (the query's text), `memory:`, `failed:`, `panicked:`.
+  doesn't have), `data:`, `refused:` (the query's text), `memory:`, `failed:`, `panicked:`, `count:`.
 - Each question runs on one thread, so an answer doesn't depend on `--threads`.
+
+## Counts
+
+`bash benches/ask/count.sh "$ask" questions.jsonl` runs the file under callgrind. `count` is the instructions of one round, from the
+query's text to its last row, after as many rounds that aren't counted. One thread; split a long file.
+
+**Compare counts of `ask` with counts of `ask` only.** It holds more callers of the engine than a program with one query in it, so
+the compiler folds fewer functions into each other: over v1.5.1 small queries counted some 1,350 to 2,030 instructions more than in
+such a program (0.3 to 0.7 %), and each row 21 more. Two runs of 17 queries lay within 0.07 % of each other, but for one at
+0.5 %: where a small difference decides, run it more than once.

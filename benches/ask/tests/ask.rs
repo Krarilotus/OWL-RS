@@ -117,10 +117,7 @@ fn a_question_that_fails_says_why_and_the_others_are_answered() {
             "question: unknown field `strict`",
             r#"{NAMED", "settings": {"strict": true}}"#,
         ),
-        (
-            "question: unknown variant `count`",
-            r#"{NAMED", "want": ["count"]}"#,
-        ),
+        ("count: only through", r#"{NAMED", "want": ["count"]}"#),
     ];
     let questions = wrong
         .map(|(_, question)| format!("{question}\n{{NAMED\"}}"))

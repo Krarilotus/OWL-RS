@@ -1,7 +1,10 @@
 //! Answers the questions of a file, a line for each (README.md):
 //!
 //!     ask QUESTIONS.jsonl [--threads N] > ANSWERS.jsonl
+//!
+//! `--counts FILE` is count.sh's: callgrind's output file, on one thread.
 
+mod callgrind;
 mod engine;
 mod question;
 
@@ -11,6 +14,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
+use callgrind::Counter;
 use engine::Data;
 use question::Question;
 use serde_json::{Value, json};
@@ -22,15 +26,19 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 type Shared = Arc<OnceLock<Result<Data, String>>>;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (mut file, mut threads) = (None, 4);
+    let (mut file, mut threads, mut counter) = (None, 4, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--threads" => threads = args.next().ok_or("--threads N")?.parse::<usize>()?.max(1),
+            "--counts" => counter = Some(Counter::new(args.next().ok_or("--counts FILE")?)),
             _ => file = Some(PathBuf::from(arg)),
         }
     }
     let file = file.ok_or("ask QUESTIONS.jsonl [--threads N]")?;
+    if counter.is_some() {
+        threads = 1;
+    }
     let mut loaded: HashMap<_, Shared> = HashMap::new();
     let mut questions = Vec::new();
     for (at, line) in std::fs::read_to_string(&file)?.lines().enumerate() {
@@ -57,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = BufWriter::new(std::io::stdout().lock());
     std::thread::scope(|scope| {
         for _ in 0..threads {
-            let (send, next) = (send.clone(), &next);
+            let (send, next, counter) = (send.clone(), &next, counter.as_ref());
             scope.spawn(move || {
                 // Each question on one thread, so that its answer doesn't depend on how many there are.
                 let pool = rayon::ThreadPoolBuilder::new()
@@ -66,7 +74,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .expect("a pool of one thread");
                 while let Some((at, (id, asked))) = next() {
                     let answered = asked.and_then(|(data, q)| {
-                        let asked = AssertUnwindSafe(|| pool.install(|| answer(beside, &data, &q)));
+                        let asked = AssertUnwindSafe(|| {
+                            pool.install(|| answer(beside, &data, &q, counter))
+                        });
                         catch_unwind(asked)
                             .unwrap_or_else(|panic| Err(format!("panicked: {}", said(&*panic))))
                     });
@@ -91,11 +101,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn answer(beside: &Path, data: &Shared, q: &Question) -> Result<Value, String> {
+fn answer(
+    beside: &Path,
+    data: &Shared,
+    q: &Question,
+    counter: Option<&Counter>,
+) -> Result<Value, String> {
     let file = q.data.as_ref().map(|file| beside.join(file));
     let data =
         data.get_or_init(|| Data::load(file.as_deref(), &q.then).map_err(|e| format!("data: {e}")));
-    data.as_ref().map_err(String::clone)?.answer(q)
+    data.as_ref().map_err(String::clone)?.answer(q, counter)
 }
 
 fn said(panic: &(dyn std::any::Any + Send)) -> &str {
