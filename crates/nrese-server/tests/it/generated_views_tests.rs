@@ -48,7 +48,7 @@ fn check(rel_path: &str, generated: &serde_json::Value) {
 }
 
 #[tokio::test]
-async fn generated_views_match_the_code() {
+async fn checkout_generated_views_match_the_code() {
     let app = test_app().unwrap();
     let response = app
         .oneshot(

@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use nrese_xsd::owl::Datatype;
+
 use crate::diagnostics::{UNDEFINED, UNJUDGED};
 use crate::{Axiom, DataRange, Diagnostic, RangeId, ReadView, Term, Terms};
 
@@ -75,9 +77,11 @@ impl<'a> Membership<'a> {
 
     pub(crate) fn finish(mut self) -> Vec<Diagnostic> {
         if !self.occurs.is_empty() {
-            let builtin: HashSet<_> = crate::vocab::DL_DATATYPES
-                .iter()
-                .filter_map(|iri| self.terms.iri(iri))
+            // The map's datatypes and `rdfs:Literal` (§11.2). `rdf:langString`, read as part of
+            // `rdf:PlainLiteral`, isn't the map's own.
+            let builtin: HashSet<_> = (Datatype::ALL.iter())
+                .filter(|&&d| d != Datatype::LangString)
+                .filter_map(|d| self.terms.iri(d.as_iri()))
                 .collect();
             for (term, witness) in std::mem::take(&mut self.occurs) {
                 if builtin.contains(&term) {

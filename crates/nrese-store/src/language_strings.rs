@@ -250,10 +250,7 @@ impl StoreService {
         if self.config().shacl_gate == ShaclGate::Off {
             return Ok(None);
         }
-        let resources = nrese_sparql::Resources {
-            memory: self.envelope(None),
-            ..Default::default()
-        };
+        let resources = self.resources(None);
         let shapes = &self.config().shapes_graph;
         let report = match introduced(tx, shapes, &resources, &MutationTicket::new(), None)? {
             Introduced::Checked(report, _) | Introduced::Unchecked(_, Some((report, _))) => report,

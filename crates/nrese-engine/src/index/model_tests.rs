@@ -17,15 +17,6 @@ use super::{IndexVersion, Layout};
 use crate::quad::{AccessPlan, EncodedQuad, GraphSelector, Permutation, QuadPattern};
 use crate::term::{TermId, TermKind};
 
-/// `seed` varied by `NRESE_FUZZ_SEED` (a number) for bug hunts over many seeds; without
-/// it, the same cases on every run.
-fn fuzz(seed: u64) -> u64 {
-    let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-}
 /// SplitMix64: tiny, deterministic, good enough for test-case generation.
 struct Rng(u64);
 
@@ -272,11 +263,11 @@ fn assert_matches_model(version: &IndexVersion, model: &BTreeSet<EncodedQuad>, c
 /// is a deletion, whatever the other runs hold; elsewhere its runs must be merged. Which
 /// commits touch a pattern is read off their deltas, over random stacks never compacted.
 #[test]
-fn a_range_one_run_alone_holds_is_read_by_column() {
+fn seeded_a_range_one_run_alone_holds_is_read_by_column() {
     for layout in LAYOUTS {
         let mut answered = BTreeSet::new();
         for seed in 300..304 {
-            let mut rng = Rng(fuzz(seed));
+            let mut rng = Rng(nrese_seed::varied(seed));
             let mut model = BTreeSet::new();
             let mut version = IndexVersion::empty(layout);
             let mut deltas = Vec::new();
@@ -459,10 +450,10 @@ fn listing_graphs_passes_emptied_graphs_together() {
 /// quad, merged now and then. (The histories above rarely empty a graph: theirs hold up to 125
 /// quads.)
 #[test]
-fn listing_graphs_matches_a_scan_while_graphs_empty_and_fill() {
+fn seeded_listing_graphs_matches_a_scan_while_graphs_empty_and_fill() {
     let mut emptied = 0;
     for seed in 0..20 {
-        let mut rng = Rng(fuzz(400 + seed));
+        let mut rng = Rng(nrese_seed::varied(400 + seed));
         let mut model = BTreeSet::new();
         let mut version = IndexVersion::empty(Layout::Quads);
         for step in 0..60 {
@@ -495,7 +486,7 @@ fn listing_graphs_matches_a_scan_while_graphs_empty_and_fill() {
 fn pinned_compactions() -> bool {
     !crate::check_tier::nightly()
         && std::env::var_os("NRESE_FUZZ_CASES").is_none()
-        && std::env::var_os("NRESE_FUZZ_SEED").is_none()
+        && !nrese_seed::is_given()
 }
 
 /// The range containing the pinned seed offsets, or all 40 offsets for a full draw.
@@ -505,7 +496,7 @@ fn seeds() -> u64 {
 
 /// By default (tier unset or `landing`, with no seed or count), this test replays policy compactions in each layout. With `NRESE_CHECK_TIER=nightly`, `NRESE_FUZZ_SEED` or `NRESE_FUZZ_CASES`, it draws 40 seeds per layout.
 #[test]
-fn random_commits_with_policy_compaction_match_the_model() {
+fn seeded_random_commits_with_policy_compaction_match_the_model() {
     let policy = CompactionPolicy {
         fanout: 2,
         ..CompactionPolicy::default()
@@ -517,7 +508,7 @@ fn random_commits_with_policy_compaction_match_the_model() {
         let (mut inserted, mut deleted) = (false, false);
         // Seed 0 catches a fault that drops tombstones during compaction.
         for seed in (0..cases).filter(|seed| !pinned || [0, 9].contains(seed)) {
-            let mut rng = Rng(fuzz(seed));
+            let mut rng = Rng(nrese_seed::varied(seed));
             let mut model = BTreeSet::new();
             let mut version = IndexVersion::empty(layout);
             for step in 0..60 {
@@ -555,14 +546,14 @@ fn random_commits_with_policy_compaction_match_the_model() {
 
 /// By default (tier unset or `landing`, with no seed or count), this test replays fixed windows that touch or leave either boundary in each layout. With `NRESE_CHECK_TIER=nightly`, `NRESE_FUZZ_SEED` or `NRESE_FUZZ_CASES`, it draws 40 seeds per layout.
 #[test]
-fn arbitrary_compaction_windows_preserve_contents() {
+fn seeded_arbitrary_compaction_windows_preserve_contents() {
     let pinned = pinned_compactions();
     let cases = seeds();
     for layout in LAYOUTS {
         let mut windows = BTreeSet::new();
         let (mut inserted, mut deleted) = (false, false);
         for seed in (100..100 + cases).filter(|seed| !pinned || [100, 103, 109].contains(seed)) {
-            let mut rng = Rng(fuzz(seed));
+            let mut rng = Rng(nrese_seed::varied(seed));
             let mut model = BTreeSet::new();
             let mut version = IndexVersion::empty(layout);
             for step in 0..40 {
@@ -597,8 +588,8 @@ fn arbitrary_compaction_windows_preserve_contents() {
 }
 
 #[test]
-fn old_versions_are_unaffected_by_later_writes() {
-    let mut rng = Rng(fuzz(7));
+fn seeded_old_versions_are_unaffected_by_later_writes() {
+    let mut rng = Rng(nrese_seed::varied(7));
     let mut model = BTreeSet::new();
     let mut version = IndexVersion::default();
     let mut history = Vec::new();
@@ -638,13 +629,13 @@ fn default_graph_layout_stores_four_of_seven_permutations() {
 /// the same answers before and after in every permutation, tombstones and all, and its
 /// runs (converted and new) still compact.
 #[test]
-fn default_graph_versions_turn_into_quad_versions_at_a_named_graph() {
+fn seeded_default_graph_versions_turn_into_quad_versions_at_a_named_graph() {
     let policy = CompactionPolicy {
         fanout: 2,
         ..CompactionPolicy::default()
     };
     for seed in 200..230 {
-        let mut rng = Rng(fuzz(seed));
+        let mut rng = Rng(nrese_seed::varied(seed));
         let mut model = BTreeSet::new();
         let mut version = IndexVersion::empty(Layout::DefaultGraph);
         let mut named = false;

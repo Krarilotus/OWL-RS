@@ -2,6 +2,7 @@
 //! says, malformed input diagnosed, and the round trip model → RDF → model the identity,
 //! on a sample ontology and on random ones.
 
+mod datatype_map;
 mod functional;
 mod header_scan;
 mod list_cells;

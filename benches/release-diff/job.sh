@@ -25,8 +25,8 @@ cp benches/release-diff/ontologies.rs crates/nrese-owl/examples/release_diff.rs
 timeout -k 15 1200 cargo run --locked -p nrese-owl --example release_diff > "$work/ontologies" 2> "$out/logs/ontologies.log" \
   || no_verdict "the random ontologies weren't written"
 NRESE_ORACLE_DUMP=$work/dump timeout -k 15 2700 bash scripts/tests-ran.sh cargo test --locked -p nrese-sparql --test it -- --exact \
-  $tests::native_results_equal_the_reference_on_random_queries $tests::pushed_filters_equal_the_reference \
-  $tests::computed_values_equal_the_reference > "$out/logs/dump.log" 2>&1 || no_verdict "the random queries weren't written"
+  $tests::seeded_native_results_equal_the_reference_on_random_queries $tests::seeded_pushed_filters_equal_the_reference \
+  $tests::seeded_computed_values_equal_the_reference > "$out/logs/dump.log" 2>&1 || no_verdict "the random queries weren't written"
 # Each test writes a folder of its own. tests-ran.sh passes where one was renamed and another ran.
 [ "$(ls "$work/dump" | wc -l)" = 3 ] || no_verdict "random queries of three tests expected, written: $(ls "$work/dump" | tr '\n' ' ')"
 curl -sSfL --max-time 300 -o "$all" https://www.w3.org/2009/11/owl-test/all.rdf \
