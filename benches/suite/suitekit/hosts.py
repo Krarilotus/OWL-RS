@@ -353,7 +353,6 @@ def lacking(needs: list[str], registry: dict | None = None, name: str | None = N
 
 
 def docker_image_id(name: str) -> str | None:
-    import subprocess
     try:
         done = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", name],
                               capture_output=True, text=True, timeout=60)
@@ -374,7 +373,6 @@ def image(name: str, registry: dict | None = None, host: str | None = None, insp
     manifest = registry.get("assets", {}).get("images")
     if not (here and here[1].get("assets") and manifest):
         return name
-    import json
     try:
         entries = json.loads((Path(registry["assets"]["root"]) / manifest).read_text(encoding="utf-8"))["images"]
     except (OSError, ValueError, KeyError):

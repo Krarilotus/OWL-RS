@@ -64,6 +64,7 @@ DL_MEMORY_GB = 10
 SUITE_SYSTEMS = {"qlever", "oxigraph", "virtuoso", "jena", "rdf4j", "nemo", "owlrl",
                  "graphdb", "rdfox", "anzograph", "stardog"}
 DL_SYSTEMS = {"hermit", "openllet", "konclude", "elk"}
+CONSISTENCY_TOOLS = ("tableau", "endpoint-consistency")  # the DL tools that ask whether an ontology is consistent; the others classify
 LICENSED = {name for name, system in tomllib.loads((fast.ROOT / "benches/suite/systems.toml").read_text(encoding="utf-8")).items()
             if system.get("publish") == "permission"}
 # A queue job's results directory when it runs as one (the measurement queue before the fleet), else here.
@@ -111,7 +112,7 @@ def runner(case: dict, system: str, semantics: str, licensed: bool = False) -> t
     if system in LICENSED and not licensed:
         return None, "licensed; fast.py compete --licensed"
     if system in DL_SYSTEMS and semantics in ("dl", "el"):
-        if case.get("tool") not in ("tableau", "classify-el", "classify-horn"):
+        if case.get("tool") not in (*CONSISTENCY_TOOLS, "classify-el", "classify-horn", "endpoint-classify"):
             return None, "NRESE reports counts there, no answer a reference's could be compared with"
         return "dl", ""
     if semantics == "rewritten":
@@ -225,7 +226,10 @@ def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: 
     once."""
     tier = f"{case['name']}~{semantics}"
     out = results_home() / stamp / (tier.replace("~", "-") + (f"-{track}" if track else ""))
-    cap = int(fast.capped(max(int(case["cap_gb"]), 8)))
+    # In a job that declares its containers every store gets the declared size, whatever is asked for here
+    # (adapters.Context.memory): the record and a JVM's heap go by that one.
+    declared = fast.ns.declared_memory()
+    cap = int(declared.removesuffix("b")) >> 30 if declared else int(fast.capped(max(int(case["cap_gb"]), 8)))
     env = {**fast.ENV, "DOCKER_MEMORY": f"{cap}g",
            "JAVA_HEAP": f"{max(cap - 2, 2)}g", "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "4"),
            "NRESE_MEMORY_CAP_GB": os.environ.get("NRESE_MEMORY_CAP_GB", "8"),
@@ -421,7 +425,8 @@ def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dic
 
 
 # What a time of each route covers, on both sides (the record states it).
-DL_SPAN = ("reading the file to the answer, process and JVM start left out; a classification's also holds writing its "
+DL_SPAN = ("reading the file to the answer, process and JVM start left out; NRESE's at its endpoint is the load, which decides "
+           "a consistency, and for a classification the request after it; a classification's also holds writing its "
            "result, Konclude's also the conversion of the file to its syntax and its own process start")
 RULES_SPAN = "the rules alone, as each engine reports them: loading and process start left out"
 
@@ -498,13 +503,19 @@ def stated(case: dict, nrese: dict, others: dict[str, dict]) -> str:
 
 def nrese_reading(case: dict, run: int) -> dict:
     """NRESE's own reading of the case, one fresh process of the fast suite's (perf lab or DL tool)."""
-    record = fast.run_case(once(case), "compete", run)
+    try:
+        record = fast.run_case(once(case), "compete", run)
+    except fast.OldAnswers as error:  # this case's alone: the comparison goes on
+        return {"status": "failed", "answer": None, "ms": None, "detail": str(error)}
     result = record.get("result", {})
     check = next((c for c in record.get("checks", []) if c["path"] in ANSWERS), {})
-    answer = next((a for a in (check.get("got"), result.get("answer"), result.get("hash")) if a is not None), None)
+    answer = next((a for a in (check.get("got"), result.get("answer"), result.get("hash"), result.get("subsumptions")) if a is not None), None)
     right = record["status"] in ("ok", "off-route")  # off its route, an answer is still right and its time its own
+    ms = record.get("metric")
+    if case.get("tool") == "endpoint-classify" and ms is not None:
+        ms += result["load_ms"]  # the case's own time is the request alone; a reference's starts at the file
     return {"status": record["status"], "answer": str(answer) if answer is not None and (right or record["status"] == "wrong") else None,
-            "ms": record.get("metric") if right else None, "detail": "; ".join(record.get("notes", []))}
+            "ms": ms if right else None, "detail": "; ".join(record.get("notes", []))}
 
 
 def comparator(what: str, argv: list[str], timeout: float, memory_gb: int, name: str) -> subprocess.CompletedProcess | None:
@@ -549,7 +560,7 @@ def dl_run(case: dict, systems: list[str], runs: int) -> dict:
     """The DL kit's reference reasoners and NRESE on the case's ontology, all under the same memory, CPUs
     (DOCKER_CPUS) and time limit."""
     case = {**case, "cap_gb": max(int(case["cap_gb"]), DL_MEMORY_GB), "timeout_s": max(case.get("timeout_s") or 0, DL_TIMEOUT_S)}
-    task = "consistency" if case.get("tool", "") == "tableau" else "classify"
+    task = "consistency" if case.get("tool", "") in CONSISTENCY_TOOLS else "classify"
     # Its files in the shared fast volume: this job's own (another may run the case too).
     work = f"{fast.ns.name('dl', fast.ROOT)}-{case['name']}"
     started = time.monotonic()
@@ -653,20 +664,26 @@ def compete(args) -> int:
     batch = fast.hosts.evidence_path(results_home() / stamp, fast.hosts.private_session(), fast.ROOT)
     report_path = fast.hosts.evidence_path(batch / "compete.json", fast.hosts.private_session(), fast.ROOT)
     batch.mkdir(parents=True, exist_ok=True)
+    fast.SLOT_LOG = fast.hosts.evidence_path(batch / "watch.jsonl", fast.hosts.private_session(), fast.ROOT)
 
     def save():
         fast.hosts.evidence_path(report_path).write_text(json.dumps(report, indent=1), encoding="utf-8")
 
     # Every image the comparisons' containers run, pinned before the first one (fast.pin_images);
     # the suite's systems are pinned by the suite's own run.
-    wanted = [fast.rust_image()]
+    wanted, programs = [fast.rust_image()], set(fast.programs(cases))
     for case in cases:
         for system, semantics in comparators(case, only):
+            of, _ = runner(case, system, semantics, licensed)
+            if of in ("suite", "rewritten") and not args.counts_only:  # NRESE's server beside the stores
+                programs.add("release/nrese-server")
+            if of == "rewritten":  # the printer of the rewritten queries
+                programs.add("release/examples/ql_print_check")
             if system in DL_SYSTEMS and semantics in ("dl", "el") and not args.counts_only:
                 wanted.append(fast.dl_image())
             elif system == "nemo" and semantics == "custom" and not args.counts_only:
                 wanted.append(fast.hosts.image("nrese-bench/nemo"))
-    fast.pin_images(wanted)
+    fast.pin_images(wanted, programs)
 
     # Suite jobs: one per case and semantics, over all its systems.
     jobs: dict[tuple, tuple[dict, set]] = {}
@@ -766,7 +783,13 @@ def compete(args) -> int:
               if "run" in c and stopped(c["run"])]
     if broken:
         print(f"suite runs not whole: {', '.join(broken)}")
-    return 1 if broken else 0
+    # So does one that ended otherwise than right (off its route it still is) or as its case declares.
+    outcomes = {c["name"]: c.get("outcome", "ok") for c in cases}
+    failed = {case: f"{r['status']} {r['detail']}" for case, found in report["cases"].items() for c in found["comparisons"].values()
+              for r in c.get("nrese_runs", []) if r["status"] not in ("ok", "off-route", outcomes[case])}
+    for case, why in failed.items():
+        print(f"NRESE's own run failed: {case}: {why}")
+    return 1 if broken or failed else 0
 
 
 def print_case(name: str, result: dict):

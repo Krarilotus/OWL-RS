@@ -178,6 +178,12 @@ publish = "free"
 runs = ["kit"]
 capabilities = ["load", "reason-custom-rules", "rules-nary"]
 
+[flowlog]
+name = "FlowLog 0.7.0 (compiled to Differential Dataflow, VLDB 2026; Apache-2.0)"
+publish = "free"
+runs = ["kit"]
+capabilities = ["load", "reason-custom-rules", "rules-nary", "rules-negation", "rules-arithmetic"]
+
 [owlrl]
 name = "owlrl (reference OWL 2 RL closure; correctness only)"
 publish = "free"

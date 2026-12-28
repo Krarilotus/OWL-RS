@@ -57,7 +57,7 @@ fn engine() -> Engine {
     engine
 }
 
-fn select(engine: &Engine, query: &str) -> Vec<Vec<Option<Term>>> {
+pub(super) fn select(engine: &Engine, query: &str) -> Vec<Vec<Option<Term>>> {
     let text = format!("{PREFIXES}{query}");
     let query = SparqlParser::new()
         .parse_query(&text)
@@ -114,6 +114,204 @@ fn number(engine: &Engine, expression: &str) -> Option<f64> {
 
 fn wkt(text: &str) -> String {
     format!("\"{text}\"^^geo:wktLiteral")
+}
+
+/// Of the square of one degree at the equator on WGS 84, in square metres (Karney's `Planimeter`).
+const DEGREE: f64 = 12_308_778_361.469;
+
+fn area(engine: &Engine, shape: &str) -> f64 {
+    let area = number(engine, &format!("geof:area({shape}, uom:metre)"));
+    area.unwrap_or_else(|| panic!("no area: {shape}"))
+}
+
+/// A polygon of one ring through `points`, as it is written and the other way round.
+fn both_ways(points: &str) -> [String; 2] {
+    let points: Vec<&str> = points.split(", ").collect();
+    let turned: Vec<&str> = points.iter().rev().copied().collect();
+    [points, turned].map(|p| wkt(&format!("POLYGON(({}, {}))", p.join(", "), p[0])))
+}
+
+/// Spec (OGC 22-047r1, `geof:area`: the area of a geometry): a polygon has one area, whichever way
+/// its rings are written, each by itself, also in a multipolygon, in a collection and with latitude
+/// first. Known areas: the square of one degree, which has a twin south of the equator, and sums and
+/// differences of the two.
+#[test]
+fn an_area_does_not_depend_on_the_direction_of_a_ring() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    // A rectangle's ring, counter-clockwise and clockwise.
+    let ring = |[x, y, right, top]: [i32; 4]| {
+        [
+            format!("({x} {y}, {right} {y}, {right} {top}, {x} {top}, {x} {y})"),
+            format!("({x} {y}, {x} {top}, {right} {top}, {right} {y}, {x} {y})"),
+        ]
+    };
+    let square = ring([0, 0, 1, 1]);
+    let twin = ring([0, -1, 1, 0]);
+    let large = area(
+        &engine,
+        &wkt(&format!("POLYGON({})", ring([-1, -1, 2, 2])[0])),
+    );
+    assert!((large / DEGREE - 9.0).abs() < 0.01, "{large}");
+    let mut wrong = Vec::new();
+    let mut check = |shape: String, expected: f64| {
+        let found = area(&engine, &shape);
+        if (found / expected - 1.0).abs() > 1e-9 {
+            wrong.push(format!("{shape}: {found}, not {expected}"));
+        }
+    };
+    for one in &square {
+        check(wkt(&format!("POLYGON({one})")), DEGREE);
+        let latitude_first = "<http://www.opengis.net/def/crs/EPSG/0/4326>";
+        check(wkt(&format!("{latitude_first} POLYGON({one})")), DEGREE);
+        check(
+            format!("geof:envelope({})", wkt(&format!("POLYGON({one})"))),
+            DEGREE,
+        );
+        for outer in &ring([-1, -1, 2, 2]) {
+            check(wkt(&format!("POLYGON({outer}, {one})")), large - DEGREE);
+        }
+        for other in &twin {
+            check(
+                wkt(&format!("MULTIPOLYGON(({one}), ({other}))")),
+                2.0 * DEGREE,
+            );
+            let nested = format!("GEOMETRYCOLLECTION(MULTIPOLYGON(({other})), POINT(5 5))");
+            check(
+                wkt(&format!("GEOMETRYCOLLECTION(POLYGON({one}), {nested})")),
+                2.0 * DEGREE,
+            );
+        }
+    }
+    let disc = "geof:buffer(\"POINT(0 0)\"^^geo:wktLiteral, 1000, uom:metre)";
+    let disc = area(&engine, disc) / (std::f64::consts::PI * 1e6);
+    assert!((0.98..1.01).contains(&disc), "{disc}");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The areas of `shapes` that aren't the expected ones, to a millionth.
+fn wrong_areas(shapes: impl IntoIterator<Item = (String, f64)>) -> Vec<String> {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let wrong = shapes.into_iter().filter_map(|(shape, expected)| {
+        let found = area(&engine, &shape);
+        ((found / expected - 1.0).abs() > 1e-6).then(|| format!("{shape}: {found}, not {expected}"))
+    });
+    wrong.collect()
+}
+
+/// Spec: the same for rings whose direction in the plane of longitude and latitude isn't theirs on
+/// the globe, or that have none. That a side is a geodesic, which between two points of one latitude
+/// bulges towards the pole, is our reading: the standard names no kind. The areas are those of
+/// Karney's GeographicLib (its Python edition).
+#[test]
+fn an_area_is_the_one_a_ring_encloses_however_flat_or_crossed_it_is() {
+    let shapes = [
+        ("0 60, 50 61, 100 60", 2_460_066_232_591.0),
+        ("0 50, 0.5 50.0002, 1 50", 3_497_905.0),
+        (
+            "0 50, 10 50, 10 50.05, 8 50.05, 6 50.05, 4 50.05, 2 50.05, 0 50.05",
+            1_515_174_074.0,
+        ),
+        ("0 0, 0 1, 6 -2, 6 3", 147_883_406_657.0),
+        ("1 0, 1 1, 0 1, 1 1, 2 1, 2 0", 12_308_778_361.0),
+        ("170 0, 190 0, 190 1, 170 1", 248_716_173_206.0),
+    ];
+    let wrong = wrong_areas(
+        shapes
+            .into_iter()
+            .flat_map(|(points, expected)| both_ways(points).map(|shape| (shape, expected))),
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Rings over more than 180 degrees of longitude, counter-clockwise on the globe, with the areas of
+/// Karney's GeographicLib to their left: belts, crossed, round a pole, and with a side of more than
+/// 180 degrees, which goes the short way round.
+const WIDE: [(&str, f64); 10] = [
+    (
+        "-170 -10, 0 -10, 170 -10, 170 10, 0 10, -170 10",
+        360_577_337_310_959.0,
+    ),
+    (
+        "-170 -10, 0 -10, 170 -10, 170 60, 0 60, -170 60",
+        418_959_527_337_240.0,
+    ),
+    (
+        "-170 -80, 0 -80, 170 -80, 170 80, 0 80, -170 80",
+        481_289_945_438_632.0,
+    ),
+    (
+        "-100 0, -100 1, 0 0, 100 -2, 100 3, 0 0.5",
+        4_212_319_235_858.0,
+    ),
+    (
+        "-180 -90, 180 -90, 180 -70, 90 -70, 0 -70, -90 -70, -180 -70",
+        10_175_187_229_322.0,
+    ),
+    ("0 89, 90 88, 180 89, -90 88", 49_908_258_340.0),
+    ("170 0, -170 0, -170 1, 170 1", 248_716_173_206.0),
+    ("350 0, 10 0, 10 1, 350 1", 248_716_173_206.0),
+    ("130 -80, -130 -80, -130 80, 130 80", 140_448_661_900_197.0),
+    ("-170 -80, 170 -80, 170 80, -170 80", 482_154_356_831_798.0),
+];
+
+/// Spec (OGC 06-103r4, 6.1.11: an exterior ring is counter-clockwise, an interior one clockwise): a
+/// wide polygon written so has the area to the left of its outer ring, less its holes. Which side of
+/// a ring counts on a globe is our reading.
+#[test]
+fn a_wide_polygon_written_counter_clockwise_has_its_area() {
+    let one = |(points, expected)| (both_ways(points)[0].clone(), expected);
+    let holes = [
+        (
+            "POLYGON((-170 -60, 0 -60, 170 -60, 170 60, 0 60, -170 60, -170 -60), \
+             (0 0, 0 1, 1 1, 1 0, 0 0))",
+            477_329_408_585_158.0,
+        ),
+        (
+            "POLYGON((160 0, -160 0, -160 10, 160 10, 160 0), \
+             (175 4, 175 6, -175 6, -175 4, 175 4))",
+            4_857_306_472_255.0,
+        ),
+    ];
+    let holes = holes.map(|(shape, expected)| (wkt(shape), expected));
+    let wrong = wrong_areas(WIDE.into_iter().map(one).chain(holes));
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: a polygon has one area, whichever way its rings are written, also over more than 180 degrees
+/// of longitude. The strip along a parallel runs the other way on the globe than in the plane; the
+/// ocean's island is written as its outer ring is.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_wide_polygon_has_its_area_whichever_way_it_is_written() {
+    let strip = (
+        "-100 50, 0 50, 100 50, 100 50.05, 60 50.05, 20 50.05, -20 50.05, -60 50.05, -100 50.05",
+        9_749_217_911_850.0,
+    );
+    let shapes = WIDE.into_iter().chain([strip]);
+    let rings =
+        shapes.flat_map(|(points, expected)| both_ways(points).map(|shape| (shape, expected)));
+    let ocean = "POLYGON((-170 -60, 0 -60, 170 -60, 170 60, 0 60, -170 60, -170 -60), \
+         (0 0, 1 0, 1 1, 0 1, 0 0))";
+    let wrong = wrong_areas(rings.chain([(wkt(ocean), 477_329_408_585_158.0)]));
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: a box from -180 to 180 degrees is the zone between its two parallels, whose area on the
+/// ellipsoid has a closed form. That such a side is the whole parallel, not nothing, is our reading.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_box_round_the_globe_has_the_area_of_its_zone() {
+    let zones = [
+        (-10, 10, 88_187_925_166_400.0),
+        (0, 90, 255_032_810_862_044.0),
+        (-60, 85, 474_670_616_009_070.0),
+        (-90, 90, 510_065_621_724_088.0),
+    ];
+    let wrong = wrong_areas(zones.into_iter().flat_map(|(low, high, expected)| {
+        both_ways(&format!("-180 {low}, 180 {low}, 180 {high}, -180 {high}"))
+            .map(|shape| (shape, expected))
+    }));
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]

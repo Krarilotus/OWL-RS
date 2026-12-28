@@ -12,12 +12,11 @@ use regex_syntax::hir::{
 use super::{PatternError, PatternLimit};
 
 /// The ranges of all classes that [`ceiling`] covers, 32 bytes for each, and for each byte of the
-/// text [`SPARE`] more. What is past them is reserved once it is counted, up to [`RANGES`].
+/// text [`SPARE`] more. What is past them is reserved once it is counted.
 const COVERED: usize = 1 << 17;
-const RANGES: usize = 1 << 20;
 const SPARE: usize = 16;
-/// The characters whose cases are looked up, one by one, under the flag `i`: under a second.
-const FOLDED: usize = 1 << 27;
+/// The steps that a range costs beside its place: [`super::PatternLimits::work`] allows a million by default.
+const RANGE: usize = 1 << 7;
 /// The program, forwards; as much again backwards.
 pub(super) const PROGRAM: usize = 1 << 20;
 /// The program of a text built small first.
@@ -30,7 +29,7 @@ const TABLE: usize = 1 << 10;
 const AIDED: usize = 4 << 10;
 /// A match of at most so many bytes makes no large table: the library takes 250 texts at most.
 const SHORT_MATCH: usize = 8;
-/// A text this short can't pass [`COVERED`] or [`FOLDED`], whatever its classes: none is counted.
+/// A text this short can't pass [`COVERED`] or the default of the work, whatever its classes: none is counted.
 pub(super) const SHORT: usize = 128;
 /// What the tables one search fills may hold, forwards and backwards each: with less, a counted
 /// class (`^\w{1,20}$`) is searched for without them.
@@ -50,11 +49,13 @@ pub(super) struct Built {
 }
 
 /// Builds `text`, its flags written in it, to a program of at most `program` bytes in each
-/// direction, within [`ceiling`] and what it asks of `room`; `capture`: its groups are asked for.
+/// direction, within [`ceiling`] and what it asks of `room`, and within `work` steps for its classes, 0 for
+/// any number; `capture`: its groups are asked for.
 pub(super) fn build(
     text: &str,
     capture: bool,
     program: usize,
+    work: usize,
     room: &mut dyn FnMut(usize) -> Result<(), PatternError>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Built, PatternError> {
@@ -67,8 +68,9 @@ pub(super) fn build(
     let classes = Classes {
         text,
         flags: vec![(false, true)],
+        work: if work == 0 { usize::MAX } else { work },
         ranges: 0,
-        folded: 0,
+        steps: 0,
         early: 0,
         open: vec![Open::default()],
         seen: HashMap::new(),
@@ -173,8 +175,11 @@ struct Classes<'a> {
     text: &'a str,
     /// Whether the flags `i` and `u` hold, in each open group.
     flags: Vec<(bool, bool)>,
+    /// The most steps.
+    work: usize,
     ranges: usize,
-    folded: usize,
+    /// The characters whose cases are looked up, one by one, under the flag `i`; at the end the joins too.
+    steps: usize,
     /// Of what [`Self::finish`] counts, the part that the count itself has the library do.
     early: usize,
     /// Each open `[…]`, within one that stands for none.
@@ -307,17 +312,17 @@ impl Classes<'_> {
 
     fn fold(&mut self, characters: usize, cases: usize) -> Result<(), PatternError> {
         if self.flags().0 {
-            self.folded += characters.min(ALL);
+            self.steps += characters.min(ALL);
             self.ranges += cases.min(CASES);
         }
         self.within()
     }
 
     fn within(&self) -> Result<(), PatternError> {
-        match self.ranges <= RANGES + SPARE * self.text.len() && self.folded + self.early <= FOLDED
-        {
+        let ranges = self.work / RANGE + SPARE * self.text.len();
+        match self.ranges <= ranges && self.steps.saturating_add(self.early) <= self.work {
             true => Ok(()),
-            false => Err(PatternError::Limit(PatternLimit::Classes)),
+            false => Err(PatternError::Limit(PatternLimit::Work)),
         }
     }
 
@@ -345,7 +350,8 @@ impl ast::Visitor for Classes<'_> {
             folded.map(|written| 3 * (written.1 as usize + 1).saturating_sub(written.0 as usize));
         let cases = cases.sum::<usize>().min(CASES);
         let named: usize = self.seen.values().map(|(ranges, _)| ranges).sum();
-        self.folded += 2 * self.joined * (self.written.len() + cases + named + ASCII);
+        let each = 2 * (self.written.len() + cases + named + ASCII);
+        self.steps = self.steps.saturating_add(self.joined.saturating_mul(each));
         self.early = 0;
         self.within()?;
         Ok(self.ranges)
@@ -436,7 +442,7 @@ impl ast::Visitor for Classes<'_> {
         self.joined += 2;
         // Both sides are folded again, and dropped.
         let sides = self.open.last().expect("opened").characters.min(2 * ALL);
-        self.folded += sides * usize::from(self.flags().0);
+        self.steps += sides * usize::from(self.flags().0);
         self.within()
     }
 }

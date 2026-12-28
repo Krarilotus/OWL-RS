@@ -79,6 +79,9 @@ pub enum ApiError {
     Memory { detail: String, retry: bool },
     #[error("internal server error: {0}")]
     Internal(String),
+    /// Another server this one asked failed (502), or didn't answer in time (504).
+    #[error("{0}: {1}")]
+    Endpoint(StatusCode, String),
 }
 
 #[derive(Debug, Serialize)]
@@ -319,6 +322,7 @@ impl ApiError {
                 (StatusCode::SERVICE_UNAVAILABLE, detail)
             }
             Self::Internal(detail) => (StatusCode::INTERNAL_SERVER_ERROR, detail),
+            Self::Endpoint(status, detail) => (status, detail),
         };
         let (problem_type, title) = if rights_changed {
             (

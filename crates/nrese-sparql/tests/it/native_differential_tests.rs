@@ -9979,7 +9979,8 @@ fn a_path_bound_at_both_ends_is_followed_from_the_smaller_end() {
 /// is long, and evaluating, printing and dropping it recurse on its depth, so 1,500 `1 +`
 /// overflowed a 2 MiB thread and took the process down. `||` and `&&` chains are balanced
 /// (log n deep) and any length works; arithmetic chains count against the nesting limit.
-/// Each chain prints as text that reads back the same (`!!x`, not `!(!(x))`).
+/// Each chain prints as text that reads back the same. Printed for SPARQL 1.1, each `!` before
+/// another takes brackets, a second level, so a chain of `!` reads back up to half the limit.
 #[test]
 fn long_operator_chains_neither_overflow_nor_print_unreadably() {
     let stack = if cfg!(debug_assertions) {
@@ -10009,9 +10010,9 @@ fn long_operator_chains_neither_overflow_nor_print_unreadably() {
             let arithmetic = format!("SELECT ({} AS ?y) {{}}", vec!["1"; 200].join(" + "));
             let error = parser.parse_query(&arithmetic).unwrap_err();
             assert!(error.message().contains("nested deeper"), "{error}");
-            let negations = format!("SELECT ({}true AS ?y) {{}}", "!".repeat(100));
+            let negations = format!("SELECT ({}true AS ?y) {{}}", "!".repeat(60));
             let printed = parser.parse_query(&negations).unwrap().to_string();
-            assert!(printed.contains(&"!".repeat(100)), "{printed}");
+            assert!(printed.contains(&"!(".repeat(59)), "{printed}");
             assert_eq!(parser.parse_query(&printed).unwrap().to_string(), printed);
         })
         .unwrap()

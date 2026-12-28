@@ -338,16 +338,6 @@ impl OwnLengths {
     }
 }
 
-/// Words of the bits each slice of a walk over `words` covers ([`Snapshot::mark_values`]):
-/// four slices a thread of the pool, at most `most`
-/// ([`crate::CorpusTuning::walk_slice_words`]; a slice holds its group counts, 16 bytes a
-/// term, besides the bits).
-fn slice_words(words: usize, most: usize) -> usize {
-    words
-        .div_ceil(rayon::current_num_threads() * 4)
-        .clamp(1, most.max(1))
-}
-
 /// The request's budget, or an unlimited one where the caller brought none.
 fn request_budget(budget: Option<&Arc<nrese_exec::Budget>>) -> Arc<nrese_exec::Budget> {
     match budget {
@@ -947,42 +937,59 @@ impl Snapshot {
         let words = span.div_ceil(64) as usize;
         let mut bits = nrese_exec::ChargedVec::with_capacity(Arc::clone(budget), words)?;
         bits.resize(words, 0)?;
-        let mut scratch = nrese_exec::Reservation::new(Arc::clone(budget));
-        // Read once: the slices charged are the slices walked.
-        let per = slice_words(words, self.walk_slice_words());
-        let (running, bytes) = self.walk_scratch(words, per, budget.remaining());
-        scratch.charge(bytes)?;
-        // Per graph, each kind's walk; a scan (where the index can't walk them) marks every
-        // kind at once. Only the count needs the index: on a pool thread it is covered
-        // while the statements are walked; elsewhere first.
-        let marks: &mut [u64] = &mut bits;
-        let mut walk = move || {
-            let mut mark = |graph: GraphSelector| {
-                for &kind in documents.kinds() {
-                    if self.mark_values(model, graph, documents, kind, marks, per, running) {
-                        break;
-                    }
+        let each = |act: &mut dyn FnMut(GraphSelector)| match scope {
+            TextScope::Graphs(graphs) => act(*graphs),
+            TextScope::Merge(graphs) => graphs.iter().for_each(|&g| act(GraphSelector::Exact(g))),
+        };
+        // Scanned where the index has no plan for its walk.
+        let scanned = |graph| {
+            let (low, high) = (TermId::from_raw(0), TermId::from_raw(u64::MAX));
+            let planned = |g| self.value_plan(model, g, documents, low, high).is_some();
+            !match graph {
+                // Walked as every graph's, less the default graph's.
+                GraphSelector::AnyNamed => {
+                    planned(GraphSelector::Any)
+                        && planned(GraphSelector::Exact(TermId::DEFAULT_GRAPH))
                 }
-            };
-            match scope {
-                TextScope::Graphs(graphs) => mark(*graphs),
-                TextScope::Merge(graphs) => {
-                    for &graph in graphs {
-                        mark(GraphSelector::Exact(graph));
-                    }
-                }
+                graph => planned(graph),
             }
         };
-        match rayon::current_thread_index() {
-            Some(_) => {
-                rayon::join(|| self.cover(documents), walk);
+        // Only the count needs the index: on a pool thread it is covered while the statements
+        // are walked; elsewhere first.
+        let marks: &mut [u64] = &mut bits;
+        let mut walk = || -> Result<(), nrese_exec::BudgetExceeded> {
+            // The scans first: they use no slice, and hold copies on the same budget.
+            let mut walked = false;
+            each(&mut |graph| match scanned(graph) {
+                true => self.mark_scanned(model, graph, documents, marks),
+                false => walked = true,
+            });
+            if let Some(refused) = self.read_refused() {
+                return Err(refused);
             }
+            if !walked {
+                return Ok(());
+            }
+            let mut scratch = nrese_exec::Reservation::new(Arc::clone(budget));
+            // Read once: the slices charged are the slices walked.
+            let (per, running, bytes) = self.walk_scratch(words, budget.remaining());
+            scratch.charge(bytes)?;
+            each(&mut |graph| {
+                if !scanned(graph) {
+                    for &kind in documents.kinds() {
+                        self.mark_values(model, graph, documents, kind, marks, per, running);
+                    }
+                }
+            });
+            Ok(())
+        };
+        match rayon::current_thread_index() {
+            Some(_) => rayon::join(|| self.cover(documents), walk).1?,
             None => {
                 self.cover(documents);
-                walk();
+                walk()?;
             }
         }
-        drop(scratch);
         // Read canonically, a class whose representative is a member: each identity too.
         if let Some((classes, true)) = self.corpus_classes(documents, model) {
             for (representative, identities) in classes.iter() {
@@ -1100,25 +1107,37 @@ impl Snapshot {
         }
     }
 
-    /// How many slices of a corpus walk over `words` words of bits run at once, and the most
-    /// they hold besides the bits: per slice its group counts (16 bytes a term, 64 terms a
-    /// word of the slice) from each run, and as many again where they are merged or
+    /// How many words of bits each slice of a corpus walk over `words` covers, how many slices
+    /// run at once, and the most they hold besides the bits. With room, four slices a thread of
+    /// the pool, of at most [`Self::walk_slice_words`] words. A slice holds its group counts (16
+    /// bytes a term, 64 terms a word) from each run, and as many again where they are merged or
     /// compared; and the parts a large range's grouping is cut into
     /// ([`crate::index::GROUP_PART`] entries each: a cut, a vector and at least four counts).
     /// The slices running at once cover disjoint ranges, so their parts are at most the
     /// runs' entries over a part, and two more a run and slice. As many at once as `room`
-    /// holds, at least one, no more than the pool's threads nor than there are slices.
-    fn walk_scratch(&self, words: usize, per: usize, room: usize) -> (usize, usize) {
+    /// holds, at least one, no more than the pool's threads nor than there are slices. No
+    /// room narrows a slice below a 256th of the words, as 64 threads cut them: each graph of a
+    /// merge walks every slice, and nothing stops it between them. So a walk is refused only
+    /// where such a slice has no room, on any number of threads up to 64.
+    fn walk_scratch(&self, words: usize, room: usize) -> (usize, usize, usize) {
+        let threads = rayon::current_num_threads();
+        let per = words
+            .div_ceil(threads * 4)
+            .clamp(1, self.walk_slice_words().max(1));
         let runs = self.version.runs().count().max(1);
-        let slice = per * 64 * 16 * runs * 2;
-        let most = words.div_ceil(per).min(rayon::current_num_threads()).max(1);
-        let running = (room / slice).clamp(1, most);
         let entries: u64 = self.version.runs().map(|run| run.entries()).sum();
-        let parts = entries as usize / crate::index::GROUP_PART + 2 * runs * running;
         let part = std::mem::size_of::<usize>()
             + std::mem::size_of::<Vec<(u64, i64)>>()
             + 4 * std::mem::size_of::<(u64, i64)>();
-        (running, running * slice + parts * part)
+        let shared = entries as usize / crate::index::GROUP_PART * part;
+        let (word, own) = (64 * 16 * runs * 2, 2 * runs * part);
+        let room = room.saturating_sub(shared);
+        let least = words.div_ceil(256).clamp(1, per);
+        let per = (room.saturating_sub(own) / word).clamp(least, per);
+        let slice = per * word + own;
+        let most = words.div_ceil(per).min(threads).max(1);
+        let running = (room / slice).clamp(1, most);
+        (per, running, shared + running * slice)
     }
 
     /// Whether a statement this snapshot shows in `scope`'s graphs in `model` has `id` at
@@ -1153,9 +1172,8 @@ impl Snapshot {
     /// (object or subject) of the statements in `graphs` (one graph, every graph, or every
     /// named graph) in `model`. The entries in slices of `per` whole words, `running` at
     /// once on the pool: each a walk over the index's groups in its range of ids, so no list
-    /// of every term is held. Where the index can't walk them (a reader of equality
-    /// classes), one scan of the statements marks the terms of every kind of `documents`:
-    /// then `true`.
+    /// of every term is held. For a graph [`Self::value_plan`] has a plan for, as the walk
+    /// asked before it.
     #[allow(clippy::too_many_arguments)]
     fn mark_values(
         &self,
@@ -1166,7 +1184,7 @@ impl Snapshot {
         bits: &mut [u64],
         per: usize,
         running: usize,
-    ) -> bool {
+    ) {
         use rayon::prelude::*;
         let wave = |at: usize, wave: &mut [u64]| {
             wave.par_chunks_mut(per)
@@ -1175,7 +1193,10 @@ impl Snapshot {
                     let first = ((at + i) * per * 64) as u64;
                     let last = first + words.len() as u64 * 64 - 1;
                     let (low, high) = (TermId::new(kind, first), TermId::new(kind, last));
-                    let counts = |graphs| self.range_counts(model, graphs, documents, low, high);
+                    let counts = |graphs| {
+                        self.value_plan(model, graphs, documents, low, high)
+                            .map(|plan| self.group_counts_of(model, &plan))
+                    };
                     let mut mark = |value: TermId| {
                         let at = value.payload() - first;
                         words[(at / 64) as usize] |= 1 << (at % 64);
@@ -1207,15 +1228,23 @@ impl Snapshot {
                 })
                 .collect::<Option<()>>()
         };
-        // In waves of `running` slices; one the index can't walk (as none of them then)
-        // goes to the scan.
+        // In waves of `running` slices.
         let walked = bits
             .chunks_mut(per * running)
             .enumerate()
             .try_for_each(|(w, words)| wave(w * running, words));
-        if walked.is_some() {
-            return false;
-        }
+        walked.expect("a graph without a plan for its walk was scanned: no range changes that");
+    }
+
+    /// Sets the bits [`Self::mark_values`] sets, for every kind of `documents`, by one scan of
+    /// the statements: for a graph the index can't walk, as a reader of equality classes sees it.
+    fn mark_scanned(
+        &self,
+        model: ReadModel,
+        graphs: GraphSelector,
+        documents: Documents,
+        bits: &mut [u64],
+    ) {
         let pattern = QuadPattern {
             graph: graphs,
             ..QuadPattern::all()
@@ -1232,20 +1261,20 @@ impl Snapshot {
                 }
             }
         }
-        true
     }
 
-    /// Per distinct term in `low..=high` at `documents`' position of the statements in
-    /// `graphs` (one graph, or every graph) in `model`, how many there are, in id order: a
-    /// walk over the index's groups. `None` where the index can't walk them.
-    fn range_counts(
+    /// The plan of a walk over the index's groups ([`Self::group_counts_of`]) for the terms in
+    /// `low..=high` at `documents`' position of the statements in `graphs` (one graph, or every
+    /// graph) in `model`. `None` where the index can't walk them, whatever the range: a reader
+    /// of equality classes, or a stack that doesn't keep the order.
+    fn value_plan(
         &self,
         model: ReadModel,
         graphs: GraphSelector,
         documents: Documents,
         low: TermId,
         high: TermId,
-    ) -> Option<Vec<(TermId, u64)>> {
+    ) -> Option<AccessPlan> {
         let (pattern, permutation) = match (graphs, documents) {
             (GraphSelector::Exact(graph), Documents::Literals | Documents::Vectors) => {
                 (QuadPattern::in_graph(graph), Permutation::Gosp)
@@ -1261,33 +1290,22 @@ impl Snapshot {
         };
         // As read (canonically: by representatives); `None` where reads expand classes.
         let plan = self.range_plan(model, &pattern, permutation, low, high)?;
-        self.group_counts_of(model, &plan)
+        let kept = crate::engine::Stack::ALL.into_iter().all(|stack| {
+            let layout = self.data(model).stack(stack).layout();
+            !model.includes(stack) || layout.supports(plan.permutation)
+        });
+        kept.then_some(plan)
     }
 
-    /// [`Self::group_counts_in`] for a plan of a range: per distinct value of its first
-    /// unbound component, the matches in `model`, in id order. `None` where a stack can't
-    /// answer it.
-    fn group_counts_of(&self, model: ReadModel, plan: &AccessPlan) -> Option<Vec<(TermId, u64)>> {
+    /// [`Self::group_counts_in`] for a plan of a range ([`Self::value_plan`]): per distinct value
+    /// of its first unbound component, the matches in `model`, in id order.
+    fn group_counts_of(&self, model: ReadModel, plan: &AccessPlan) -> Vec<(TermId, u64)> {
         let bound = plan
             .low
             .iter()
             .zip(&plan.high)
             .take_while(|(l, h)| l == h)
             .count();
-        if bound >= 4 {
-            return None;
-        }
-        let supported = crate::engine::Stack::ALL.into_iter().all(|stack| {
-            !model.includes(stack)
-                || self
-                    .data(model)
-                    .stack(stack)
-                    .layout()
-                    .supports(plan.permutation)
-        });
-        if !supported {
-            return None;
-        }
         // Uncharged here, as before: no reader's budget reaches this walk (the snapshot read
         // owner's follow-up, D16-039 F7).
         let unlimited = nrese_exec::Budget::unlimited();
@@ -1315,13 +1333,11 @@ impl Snapshot {
                 same
             });
         }
-        Some(
-            counts
-                .into_iter()
-                .filter(|&(_, count)| count > 0)
-                .map(|(value, count)| (TermId::from_raw(value), count as u64))
-                .collect(),
-        )
+        counts
+            .into_iter()
+            .filter(|&(_, count)| count > 0)
+            .map(|(value, count)| (TermId::from_raw(value), count as u64))
+            .collect()
     }
 }
 
@@ -1402,53 +1418,124 @@ mod own_corpora_tests {
 #[cfg(test)]
 mod corpus_walk_tests {
     use super::*;
-    use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
+    use nrese_rdf::{GraphName, Literal, NamedNode, Quad};
 
-    /// A corpus walk over a run too small to be walked in parts holds no group walk's slab:
-    /// its scratch is the serial walk's. One literal, so one word of
-    /// bits (8 bytes), and one run of one statement: a slice's counts of that run and as many
-    /// again (2,048 bytes), and two parts of a cut, a vector and four counts (192). With a
-    /// query's earlier holds leaving 3,200 bytes, that fits and the walk is answered, the
-    /// literal its one document; nothing is held after but the earlier holds. A slab's block
-    /// counted for each of those parts (4,160 bytes of scratch) would refuse it.
-    #[test]
-    fn a_corpus_walk_over_a_run_too_small_for_parts_fits_the_serial_scratch() {
-        let ex = |local: &str| NamedNode::new_unchecked(format!("http://example.com/{local}"));
+    fn ex(local: &str) -> NamedNode {
+        NamedNode::new_unchecked(format!("http://example.com/{local}"))
+    }
+
+    /// An engine of the literals `text 0` and on, `texts` of them, each an object in the default
+    /// graph: one run.
+    fn engine(texts: usize) -> crate::Engine {
         let engine = crate::Engine::new(crate::EngineConfig {
             background_maintenance: false,
             ..crate::EngineConfig::default()
         })
         .unwrap();
         let mut tx = engine.transaction();
-        let text: Term = Literal::new_simple_literal("red fox").into();
-        let literal = tx.intern(text.as_ref());
-        tx.insert(Quad::new(ex("s"), ex("p"), text, GraphName::DefaultGraph).as_ref());
+        for i in 0..texts {
+            let text = Literal::new_simple_literal(format!("text {i}"));
+            tx.insert(Quad::new(ex("s"), ex("p"), text, GraphName::DefaultGraph).as_ref());
+        }
         tx.commit().unwrap();
-        let snapshot = engine.snapshot();
-        // The shape stated: one word of bits; one run, of fewer entries than a part.
-        assert_eq!(snapshot.version.dictionary_len.div_ceil(64), 1);
-        let runs: Vec<_> = snapshot.version.runs().collect();
-        assert_eq!(runs.len(), 1);
-        assert!(runs[0].entries() < crate::index::GROUP_PART as u64);
+        engine
+    }
 
-        let limit = 1 << 20;
+    /// How many literals a walk of `scope` within `limit` bytes finds on `threads` threads, and the
+    /// most it held; `None` where it is refused. Answered, it leaves nothing charged and no refusal.
+    fn walked(
+        engine: &crate::Engine,
+        scope: &TextScope,
+        threads: usize,
+        limit: usize,
+    ) -> Option<(u64, usize)> {
         let budget = Arc::new(nrese_exec::Budget::new(limit));
-        let earlier = limit - 3_200;
-        budget.charge(earlier).unwrap();
-        let corpus = snapshot
-            .walk_corpus(
-                Documents::Literals,
-                ReadModel::Asserted,
-                &TextScope::EVERY,
-                &budget,
-            )
-            .expect("the serial walk's scratch fits the room left");
-        assert_eq!(corpus.documents, 1);
-        let at = literal.payload();
-        assert_eq!((corpus.bits[(at / 64) as usize] >> (at % 64)) & 1, 1);
-        drop(corpus);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let (kind, model) = (Documents::Literals, ReadModel::Materialised);
+        let reader = engine.snapshot().reading_within(Arc::clone(&budget)).ok()?;
+        let corpus = pool.install(|| reader.walk_corpus(kind, model, scope, &budget));
+        let documents = corpus.ok()?.documents;
+        if reader.read_refused().is_some() {
+            return None;
+        }
+        drop(reader);
         assert!(!budget.refused(), "no refusal recorded on the budget");
-        assert_eq!(budget.used(), earlier);
-        budget.release(earlier);
+        assert_eq!(budget.used(), 0);
+        Some((documents, budget.peak()))
+    }
+
+    /// Spec (`docs/limits.md`, "Memory and stopping"): a query is refused only where what it needs
+    /// doesn't fit. A walk over 20,000 literals needs its bits, 8 bytes a word, and one slice of a
+    /// 256th of its words, 2, or of the set width where that is less, 1: their counts and as many
+    /// again (2,048 bytes a word) and its two parts (192); and the reader its shared state. With
+    /// that room and with any more it is answered, on one thread as on sixteen; a byte less, and
+    /// it is refused.
+    #[test]
+    fn a_corpus_walk_is_answered_wherever_a_256th_fits_on_any_number_of_threads() {
+        let engine = engine(20_000);
+        let snapshot = engine.snapshot();
+        let words = snapshot.version.dictionary_len.div_ceil(64) as usize;
+        assert_eq!(words.div_ceil(256), 2);
+        assert_eq!(snapshot.version.runs().count(), 1);
+        for (walk_slice_words, narrowest, threads) in [(1024, 2, 1), (1024, 2, 16), (1, 1, 1)] {
+            engine.set_corpus_tuning(crate::CorpusTuning {
+                walk_slice_words,
+                ..crate::CorpusTuning::DEFAULT
+            });
+            let every = &TextScope::EVERY;
+            let documents = |limit| walked(&engine, every, threads, limit).map(|(found, _)| found);
+            let least = super::super::ReadBudget::BYTES + words * 8 + narrowest * 2_048 + 192;
+            let case = format!("width {walk_slice_words}, {threads} threads");
+            assert_eq!(documents(least - 1), None, "{case}");
+            for limit in (least..least + (128 << 10)).step_by(1_000) {
+                assert_eq!(documents(limit), Some(20_000), "{limit}, {case}");
+            }
+        }
+    }
+
+    /// The same where the reader sees equality classes, here one of 200 identities: the default
+    /// graph is scanned, so the walk needs its bits and the copies that wait in the scan, and no
+    /// slice. What it holds with room is what it is answered with, on one thread as on sixteen; a
+    /// byte less, and it is refused. A named graph beside it, which the index walks, needs no more:
+    /// its slices are held after the scan's copies, not with them.
+    #[test]
+    fn a_corpus_walk_over_an_equality_class_needs_its_scans_room_on_any_number_of_threads() {
+        let engine = engine(1_500);
+        let mut tx = engine.transaction();
+        let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+        let same_as = tx.intern(same_as.as_ref().into());
+        let object = tx.intern(ex("s0").as_ref().into());
+        for i in 1..200 {
+            let subject = tx.intern(ex(&format!("s{i}")).as_ref().into());
+            assert!(tx.insert_inferred(crate::EncodedTriple {
+                subject,
+                predicate: same_as,
+                object,
+            }));
+        }
+        for i in 0..10 {
+            let text = Literal::new_simple_literal(format!("text {i}"));
+            tx.insert(Quad::new(ex("s0"), ex("p"), text, GraphName::DefaultGraph).as_ref());
+        }
+        let text = Literal::new_simple_literal("text 0");
+        tx.insert(Quad::new(ex("s"), ex("p"), text, ex("g")).as_ref());
+        let g = tx.intern(ex("g").as_ref().into());
+        tx.commit().unwrap();
+        engine.transaction().install(Some(same_as), None);
+        let default = &TextScope::Graphs(GraphSelector::Exact(TermId::DEFAULT_GRAPH));
+        let both = &TextScope::Merge(vec![TermId::DEFAULT_GRAPH, g]);
+        let (_, least) = walked(&engine, default, 1, 1 << 30).unwrap();
+        for threads in [1, 16] {
+            let found = |limit| walked(&engine, default, threads, limit);
+            assert_eq!(found(least - 1), None, "{threads} threads");
+            for limit in (least..least + (128 << 10)).step_by(8_000) {
+                assert_eq!(found(limit), Some((1_500, least)), "{limit}, {threads}");
+                let beside = walked(&engine, both, threads, limit).map(|(found, _)| found);
+                assert_eq!(beside, Some(1_500), "both graphs, {limit}, {threads}");
+            }
+        }
     }
 }

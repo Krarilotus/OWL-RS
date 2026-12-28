@@ -46,7 +46,7 @@ pub use system_store::SystemStore;
 /// nothing else hands a query an envelope. The first, on the preparing runtime, shares its
 /// parse's.
 pub struct QueryRun {
-    store: StoreService,
+    store: std::sync::Arc<StoreService>,
     prepared: PreparedQuery,
     memory: nrese_exec::Envelope,
 }
@@ -876,7 +876,7 @@ impl StoreService {
         let settings = crate::query_executor::StoreSettings {
             union_default_graph: config.union_default_graph,
             geosparql_stated_only: config.geosparql_stated_only,
-            pattern_text: config.pattern_text_bytes,
+            pattern_limits: config.pattern_limits,
             runtime,
             services: std::sync::Arc::default(),
             equality_canonical: config.equality_canonical_answers,
@@ -2211,7 +2211,7 @@ impl StoreService {
             cancellation,
             union_default_graph: self.config.union_default_graph,
             geosparql_stated_only: self.config.geosparql_stated_only,
-            pattern_text: self.config.pattern_text_bytes,
+            pattern_limits: self.config.pattern_limits,
             search_scope: self.search_scope(),
             services: self.services(),
             namespaces: self.namespaces.all(),
@@ -3067,12 +3067,26 @@ impl StoreService {
         self.settings.envelope(limit)
     }
 
+    /// What reading and checking the store's shapes may use where no write asks for it: memory within
+    /// the catalog's budget, and the store's limits on a pattern.
+    pub(crate) fn resources(
+        &self,
+        cancellation: Option<nrese_sparql::CancellationToken>,
+    ) -> nrese_sparql::Resources {
+        nrese_sparql::Resources {
+            cancellation,
+            memory: self.envelope(None),
+            pattern_limits: self.config().pattern_limits,
+            workers: Default::default(),
+        }
+    }
+
     /// Opens one run of `prepared` on this store, with an envelope of its own: its memory
     /// limit within this catalog's budget, which the run draws on and so does what its
     /// transport holds of its output ([`QueryRun::memory`]).
-    pub fn open_run(&self, prepared: &PreparedQuery) -> QueryRun {
+    pub fn open_run(self: &std::sync::Arc<Self>, prepared: &PreparedQuery) -> QueryRun {
         QueryRun {
-            store: self.clone(),
+            store: std::sync::Arc::clone(self),
             prepared: prepared.clone(),
             memory: self.settings.query_envelope(prepared),
         }

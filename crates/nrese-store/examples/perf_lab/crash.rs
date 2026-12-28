@@ -251,13 +251,15 @@ mod tests {
     #[test]
     fn the_program_asks_for_no_c_library_newer_than_the_image_s() {
         let program = std::fs::read(std::env::current_exe().expect("this program")).expect("read");
-        for minor in 37..60 {
-            let version = format!("GLIBC_2.{minor}\0");
-            let asked = program
-                .windows(version.len())
-                .any(|bytes| bytes == version.as_bytes());
-            assert!(!asked, "GLIBC_2.{minor}");
-        }
+        // The names in its version table end with a zero byte, each a string of its own. That is
+        // enough here: this program carries no such string as a text, whole and between zero bytes.
+        let newest = program
+            .split(|&byte| byte == 0)
+            .filter_map(|name| std::str::from_utf8(name.strip_prefix(b"GLIBC_2.")?).ok())
+            .filter_map(|minor| minor.split('.').next()?.parse::<u32>().ok())
+            .max()
+            .expect("a program for this C library asks for some version of it");
+        assert!(newest <= 36, "GLIBC_2.{newest}");
     }
 
     const KILLED: State = State {
