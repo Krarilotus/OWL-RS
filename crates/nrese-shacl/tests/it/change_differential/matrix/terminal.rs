@@ -285,7 +285,7 @@ fn failures() -> [Row; 7] {
         ex:Check sh:select '''SELECT $this ?failure WHERE { BIND(true AS ?failure) }''' .";
     let mut persistent = Row::new(
         "failure-excluded-edit",
-        "An edit only in the excluded shapes graph keeps the failure of both validations, \
+        "Control: an edit only in the excluded shapes graph keeps the failure of both validations, \
          so the change reports none.",
         Case::new(
             unconditional,
