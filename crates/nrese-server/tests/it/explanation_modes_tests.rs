@@ -1,5 +1,5 @@
-//! Why a statement holds under `owl2-dl`, asked for its justifications (`GET …/explain` with
-//! `justifications=…`): in every mode a statement that holds is told so, whoever derives it, and
+//! Why a statement holds, asked for its justifications (`GET …/explain` with
+//! `justifications=…`), under `owl2-dl` above all: in every mode a statement that holds is told so, whoever derives it, and
 //! `complete` is told only where nothing can be missing.
 
 use axum::Router;
@@ -140,6 +140,31 @@ async fn the_rules_justifications_are_not_told_to_be_all_under_owl2_dl() -> Test
     let (status, _, body) = explain(&app, ("x", "D"), None).await?;
     assert_eq!(status, StatusCode::OK, "it holds without them: {body}");
     assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Spec (docs/design/owl2-dl.md §10, as above; docs/ops/http-api.md: `core` is `unsound` where a
+/// limit cut the search): `:x` is a `:D` in 300 ways that share `:x a :K`, and in 300 that share
+/// `:x :q :y`, so no statement is in every justification. The search keeps 256 ways, all of the
+/// one kind or the other, and names what they share: the header must not call that sound.
+#[tokio::test]
+async fn a_core_of_a_cut_search_is_not_told_to_be_sound() -> TestResult {
+    let rules = ReasonerConfig::for_mode(ReasoningMode::Owl2Rl);
+    let app = test_app_with_store_config(StoreConfig::in_memory(), PolicyConfig::default(), rules)?;
+    let mut data = String::from(":x a :K ; :q :y .\n");
+    for i in 0..300 {
+        data.push_str(&format!(
+            ":K rdfs:subClassOf :C{i} . :C{i} rdfs:subClassOf :D .
+             :q rdfs:subPropertyOf :p{i} . :p{i} rdfs:domain :D .\n"
+        ));
+    }
+    update(&app, &format!("INSERT DATA {{ {data} }}")).await?;
+    let (status, header, body) = explain(&app, ("x", "D"), Some("core")).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let named = body["statements"].as_array().map(Vec::len);
+    assert_eq!(named, Some(1), "the fixture shows a cut core: {body}");
+    assert_eq!(body["complete"], false, "{body}");
+    assert!(header.starts_with("unsound; regime=owl2-rl;"), "{header}");
     Ok(())
 }
 

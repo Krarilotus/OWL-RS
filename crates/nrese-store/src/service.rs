@@ -4154,8 +4154,8 @@ impl StoreService {
     /// ([`crate::reasoning::justify_fact`]). `None` if the rules don't hold it;
     /// [`StoreError::Incomplete`] if they do and the search found none within its limits. Under
     /// `owl2-dl` OWL 2 DL may have justifications the rules don't know, so only [`One`] can be
-    /// complete, and `Core` isn't sound; whether OWL 2 DL entails the statement is
-    /// [`Self::explain_held`]'s to say.
+    /// complete. `Core` isn't sound there, nor where a limit cut the search. Whether OWL 2 DL
+    /// entails the statement is [`Self::explain_held`]'s to say.
     /// Requires a grant to read every graph.
     ///
     /// [`One`]: crate::reasoning::JustificationMode::One
@@ -4196,15 +4196,7 @@ impl StoreService {
             .map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))?;
         Ok(found.map(|answer| {
             let mut status = nrese_sparql::Completeness::under(regime);
-            if !answer.complete {
-                status.incomplete(
-                    "rules",
-                    "the search could not finish enumerating justifications".to_owned(),
-                );
-            }
-            if under_dl {
-                crate::dl::explain::limit_claim(&mut status, mode);
-            }
+            crate::dl::explain::limit_claim(&mut status, mode, !answer.complete, under_dl);
             let claim = self.assess(
                 Revision::Committed(snapshot),
                 Evidence::Service {

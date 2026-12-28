@@ -241,21 +241,32 @@ pub enum HeldBecause {
     Dl(Box<DlExplanation>),
 }
 
-/// What an answer to `mode` can claim under `owl2-dl`, noted in `status`, whoever gave it: the
-/// rules know their own justifications only, and the engines look for one. So one is one; a list
-/// or a union may lack some; and a core, what all of them share, may be smaller than the one
-/// known.
-pub(crate) fn limit_claim(status: &mut nrese_sparql::Completeness, mode: JustificationMode) {
-    if mode == JustificationMode::One {
-        return;
+/// What an answer to `mode` can claim, noted in `status`, whoever gave it. Justifications may be
+/// missing where the rules' search was `cut`, and `under_dl`, where the rules know their own only
+/// and the engines look for one (which is all that `One` asks for). A list or a union then lacks
+/// some; a core, what all of them share, may name what a missing one does without.
+pub(crate) fn limit_claim(
+    status: &mut nrese_sparql::Completeness,
+    mode: JustificationMode,
+    cut: bool,
+    under_dl: bool,
+) {
+    let mut missing = Vec::new();
+    if cut {
+        missing.push((
+            "rules",
+            "the search could not finish enumerating justifications",
+        ));
     }
-    status.regime = Some(nrese_sparql::Regime::Owl2Dl);
-    if mode == JustificationMode::Core {
-        let why = "OWL 2 DL may have a justification without some of what is given";
-        status.unsound("dl", why.to_owned());
-    } else {
-        let why = "OWL 2 DL may have justifications beyond those given";
-        status.incomplete("dl", why.to_owned());
+    if under_dl && mode != JustificationMode::One {
+        status.regime = Some(nrese_sparql::Regime::Owl2Dl);
+        missing.push(("dl", "OWL 2 DL may have justifications beyond those given"));
+    }
+    for (source, why) in missing {
+        match mode {
+            JustificationMode::Core => status.unsound(source, why.to_owned()),
+            _ => status.incomplete(source, why.to_owned()),
+        }
     }
 }
 
@@ -460,7 +471,7 @@ impl crate::StoreService {
         if let Some(why) = doubt {
             status.incomplete("dl", why);
         }
-        limit_claim(&mut status, mode);
+        limit_claim(&mut status, mode, false, true);
         let claim = self.assess(
             super::query::Revision::Committed(snapshot),
             crate::service::Evidence::Service {
