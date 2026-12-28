@@ -40,7 +40,7 @@ fn without_services(pattern: &GraphPattern) -> Option<GraphPattern> {
     }
     match pattern {
         GraphPattern::Join { inputs } => {
-            let read: Vec<_> = inputs.iter().filter_map(without_services).collect();
+            let read = tied(inputs.iter());
             (!read.is_empty()).then(|| GraphPattern::join_all(read))
         }
         // An OPTIONAL and a BIND only add names, a MINUS and a FILTER only take rows away.
@@ -49,6 +49,8 @@ fn without_services(pattern: &GraphPattern) -> Option<GraphPattern> {
         }
         GraphPattern::Filter { inner, .. }
         | GraphPattern::Extend { inner, .. }
+        | GraphPattern::OrderBy { inner, .. }
+        | GraphPattern::Reduced { inner }
         | GraphPattern::Distinct { inner } => without_services(inner),
         GraphPattern::Graph { name, inner } => Some(GraphPattern::Graph {
             name: name.clone(),
@@ -63,6 +65,20 @@ fn without_services(pattern: &GraphPattern) -> Option<GraphPattern> {
         }),
         _ => None,
     }
+}
+
+/// `inputs`, each [`without_services`], but for one that only its call may have tied to the others: it
+/// would multiply their rows.
+fn tied<'p>(inputs: impl Iterator<Item = &'p GraphPattern>) -> Vec<GraphPattern> {
+    let (cut, whole): (Vec<_>, Vec<_>) = inputs.partition(|p| holds_service(p));
+    let mut read: Vec<_> = whole.into_iter().cloned().collect();
+    for part in cut.into_iter().filter_map(without_services) {
+        let bound: HashSet<_> = read.iter().flat_map(pushdown::certain).collect();
+        if read.is_empty() || pushdown::certain(&part).iter().any(|v| bound.contains(v)) {
+            read.push(part);
+        }
+    }
+    read
 }
 
 /// What of `filter` the solutions of `patterns` decide: its parts that are the same wherever they
@@ -171,10 +187,8 @@ impl Context<'_> {
         charge(copied.sum::<usize>() + Node::Expression(filter).held_bytes())
             .map_err(QueryEvaluationError::MemoryLimit)?;
         let need = need && inputs.iter().any(calls_endpoint);
-        let read: Vec<GraphPattern> = (inputs.iter())
-            .filter(|p| need || matches!(p, GraphPattern::Bgp { .. }))
-            .filter_map(without_services)
-            .collect();
+        let asked = |p: &&GraphPattern| need || matches!(p, GraphPattern::Bgp { .. });
+        let read = tied(inputs.iter().filter(asked));
         let Some(expr) = decided(filter, &read)
             .filter(|expr| need || self.picks_few(expr, &read))
             .filter(|_| !read.iter().any(|p| self.draws_in(p)))
@@ -273,6 +287,76 @@ mod tests {
             let none = ctx.none_passes(&[group], &filter, true);
             let none = none.map_err(QueryEvaluationError::from).unwrap();
             assert_eq!(none, known, "{part}");
+        }
+    }
+
+    /// Spec: docs/ops/http-api.md, `budgets.query_memory`: what a query holds is charged to it. Of a part
+    /// that only its call ties to the others nothing is known ahead, so it isn't multiplied with them only
+    /// to ask: 300 rows beside 300 make no 90,000.
+    #[test]
+    fn a_part_that_only_its_call_ties_to_the_others_is_not_multiplied_with_them() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        let iri = |text: String| NamedNode::new_unchecked(format!("urn:{text}"));
+        for n in 0..300 {
+            let item = Quad::new(
+                iri(format!("s{n}")),
+                iri("p".into()),
+                iri("o".into()),
+                GraphName::DefaultGraph,
+            );
+            tx.insert(item.as_ref());
+            for graph in [GraphName::DefaultGraph, iri("g".into()).into()] {
+                let code = Quad::new(
+                    iri(format!("x{n}")),
+                    iri("code".into()),
+                    iri(format!("c{n}")),
+                    graph,
+                );
+                tx.insert(code.as_ref());
+            }
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let codes = "?x <urn:code> ?n . SERVICE <urn:e> { ?s <urn:code> ?n }";
+        let items = "?s <urn:p> ?o . SERVICE <urn:e> { ?s <urn:q> ?m }";
+        for (parts, filter, none) in [
+            (
+                format!("?s <urn:p> ?o . {{ SELECT ?s ?n {{ {codes} }} }}"),
+                "?s != <urn:none>",
+                false,
+            ),
+            (
+                format!("?s <urn:p> ?o . GRAPH <urn:g> {{ {codes} }}"),
+                "?s != <urn:none>",
+                false,
+            ),
+            (
+                format!("?s <urn:p> ?o . {{ SELECT ?s ?n {{ {codes} }} }}"),
+                "?s = <urn:none>",
+                true,
+            ),
+            // Two such parts: the first alone tells.
+            (
+                format!("{{ SELECT ?s ?m {{ {items} }} }} {{ SELECT ?s ?n {{ {codes} }} }}"),
+                "?s = <urn:none>",
+                true,
+            ),
+        ] {
+            let ctx = Context::new(&snapshot, &QueryOptions::default(), None, None);
+            let (group, filter) = filtered(&format!("{parts} FILTER({filter})"));
+            let GraphPattern::Join { inputs } = group else {
+                panic!("{group}")
+            };
+            let own = ctx.budget.peak();
+            let known = ctx.none_passes(&inputs, &filter, false);
+            assert_eq!(
+                known.map_err(QueryEvaluationError::from).unwrap(),
+                none,
+                "{parts}"
+            );
+            let made = ctx.budget.peak() - own;
+            assert!(made < 90_000 * 8, "{parts}: {made} bytes");
         }
     }
 
