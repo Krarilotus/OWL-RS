@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 READS = ("benches/count/", "benches/cases/", "benches/fast/queries/", "benches/fast/updates/after-load/", "benches/fast/rules/", "crates/**/Cargo.toml",
-         "benches/suite/tests/test_job_namespace.py", "scripts/lib/fleet-job.sh")
+         "benches/suite/tests/test_job_namespace.py", "benches/suite/suitekit/", "scripts/lib/fleet-job.sh")
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "benches/count"))
