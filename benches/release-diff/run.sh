@@ -34,7 +34,9 @@ head=$(git rev-parse -q --verify "${1:-HEAD}^{commit}") && release=$(git rev-par
 crates=all
 if [ "$line" != "$head" ]; then
   crates=$(git diff --name-only "$line" "$head" -- crates | sed -nE 's#^crates/(rdf/)?(nrese-[^/]+)/(src/|Cargo).*#\2#p' | sort -u | paste -sd,)
-  [ -n "$crates" ] || { fleet_say "${head:0:9} changes no crate on the line: nothing of the product to compare"; exit 0; }
+  # A dependency, a build setting or another compiler can change every row.
+  git diff --quiet "$line" "$head" -- Cargo.toml Cargo.lock .cargo rust-toolchain.toml || crates=all
+  [ -n "$crates" ] || { fleet_say "${head:0:9} changes nothing on the line that the product is built from: nothing was compared"; exit 0; }
 fi
 [ -z "$(git status --porcelain -- benches/release-diff benches/count)" ] || fleet_say "changes here that aren't committed don't run"
 tool=$(fleet_holding "$release" "$head") || exit 2

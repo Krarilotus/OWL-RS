@@ -10,7 +10,9 @@ instructions each takes for the catalogue's cases ([count](../count/README.md)).
 
 By default the head is this checkout's, and the release is the one [night.toml](../count/night.toml) names. The answers are
 asked whole, or by the inputs named. Counted are the rows of the crates that the head changes on the line, or all rows where
-the head is on it. Both jobs are shareable, on any Linux host for tests.
+the head is on it or changes a dependency, a build setting or the compiler. Both jobs are shareable, on any Linux host for tests.
+A head that changes nothing on the line that the product is built from sends no job: the command says so, prints no name, and
+ends with 0, which then means "nothing to compare" and not "nothing lost".
 
 ## One page
 

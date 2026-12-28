@@ -154,7 +154,7 @@ def ontologies(path):
         yield seed, NT, text, asks
 
 
-def every(dumped, all_rdf, written):
+def every(dumped, all_rdf, written, only):
     known = tomllib.loads(Path(__file__).with_name("known.toml").read_text(encoding="utf-8"))
     for name, c in known["control"].items():
         planted = {"planted": SPARQL + c["planted"]} if "planted" in c else {}
@@ -163,6 +163,8 @@ def every(dumped, all_rdf, written):
         yield f"{w['mode']}/witness", name, [["default", TTL, TURTLE + w["data"]]], [query("q", SPARQL + w["query"])]
     yield from dump(dumped)
     for source, stores in (("grid", grid()), ("w3c", w3c(all_rdf)), ("random", ontologies(written))):
+        if only != "all" and f"/{source}" not in only:
+            continue  # its files needn't be there
         for name, kind, text, asks in stores:
             for mode in STORES:
                 field, trees = ("dl.consistency", ("classification", "realisation")) if mode == "owl2-dl" else ("consistency", ())
@@ -172,7 +174,7 @@ def every(dumped, all_rdf, written):
 
 def main(dumped, all_rdf, written, out, only="all"):
     asked, cases = {}, []
-    for source, name, data, asks in every(Path(dumped), Path(all_rdf), Path(written)):
+    for source, name, data, asks in every(Path(dumped), Path(all_rdf), Path(written), only):
         if only == "all" or source in ["plain/control", *only.split(",")]:
             mode = source.split("/")[0]
             settings = {"reasoning": mode if mode in STORES else "disabled", "graph": "union" if mode == "union" else "default"}
