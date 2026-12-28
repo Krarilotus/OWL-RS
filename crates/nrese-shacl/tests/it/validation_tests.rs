@@ -125,7 +125,7 @@ fn a_problem_in_a_shape_without_an_iri_says_where_it_stands() {
             Some(&both),
         ),
         (
-            format!("ex:Z sh:targetNode ex:a ; sh:node [ sh:property _:b ] . ex:S sh:targetNode ex:a ; sh:property _:b . _:b {bad} ."),
+            format!("ex:S sh:targetNode ex:a ; sh:property _:b . ex:Z sh:targetNode ex:a ; sh:node [ sh:property _:b ] . _:b {bad} ."),
             Some(&both),
         ),
         // A qualified shape stands below its own property shape, not below that one's neighbour.
