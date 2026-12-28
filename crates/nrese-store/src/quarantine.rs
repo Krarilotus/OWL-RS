@@ -3302,6 +3302,311 @@ mod tests {
         assert_eq!(quarantine.open_count(), 1, "after a counted load");
     }
 
+    /// Spec (docs/design/quarantine.md, section 3): "A load that published keeps its file,
+    /// listed and counted, so that its statements can still be reviewed". A load that
+    /// published, whose rename of its file into the listed name fails without moving it (and
+    /// looking for it then fails): after a restart, its left-out statement is listed.
+    #[test]
+    fn a_published_loads_left_out_statements_stay_listed_when_their_rename_fails() {
+        let run = FailedCommit::run(MIXED_LOAD, |quarantine, _| {
+            quarantine.fail_next_rename_and_existence_check();
+        });
+        assert!(
+            holds_the_valid_statement(&run.store),
+            "the set-up: the load published: {:?}",
+            run.result
+        );
+        let before = run.before.clone();
+        let (listed, _) = run.reopened();
+        let new = listed.iter().filter(|item| !before.contains(item)).count();
+        assert_eq!(
+            new, 1,
+            "the published load's left-out statement after a restart: {listed:#?}"
+        );
+    }
+
+    /// Whether `store` holds the valid statement of [`MIXED_LOAD`].
+    fn holds_the_valid_statement(store: &crate::StoreService) -> bool {
+        let answer = store
+            .execute_query_str("ASK { <urn:a> <urn:p> \"valid\" }")
+            .unwrap();
+        String::from_utf8_lossy(&answer.payload).contains("true")
+    }
+
+    const CRASH_CHILD: &str = "NRESE_PUBLISHED_LIST_CRASH_CHILD";
+
+    /// In the child of [`crash_before_the_list`]: loads its file into its store and stops,
+    /// unwinding nothing, as by a crash, once the load has published (or, changing nothing,
+    /// is done) and before its records are committed. Whether this is that child.
+    fn crash_child() -> bool {
+        let Ok(spec) = std::env::var(CRASH_CHILD) else {
+            return false;
+        };
+        let (store_dir, file) = spec.split_once('\t').unwrap();
+        crate::service::hooks::BEFORE_QUARANTINE_COMMIT
+            .set(Some(Box::new(|| std::process::exit(STOPPED))));
+        let store = crate::StoreService::new(crate::StoreConfig::on_disk(store_dir)).unwrap();
+        // Where the point isn't reached, the load completes and the child passes.
+        let _ = store.bulk_load(&crate::BulkLoadRequest {
+            files: vec![PathBuf::from(file)],
+            replace: false,
+            graph: crate::GraphTarget::DefaultGraph,
+            invalid: None,
+        });
+        true
+    }
+
+    /// Runs the test `name` (this module's) again as a child process that loads `content`
+    /// into the store in `store_dir` and stops as [`crash_child`] says.
+    fn crash_before_the_list(name: &str, store_dir: &Path, content: &str) {
+        let file = store_dir.with_extension("nt");
+        fs::write(&file, content).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("quarantine::tests::{name}"),
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(
+                CRASH_CHILD,
+                format!("{}\t{}", store_dir.display(), file.display()),
+            )
+            .status()
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(STOPPED),
+            "the set-up: the child stops between the publication and the records: {status}"
+        );
+    }
+
+    /// Spec (docs/design/quarantine.md, sections 1 and 3): a load keeps the statements it
+    /// couldn't read for review; what a published load left out is part of its outcome. The
+    /// child process runs a load of one valid and one invalid statement and stops, as by a
+    /// crash, once the load has published and before its records are committed. After the
+    /// restart the valid statement is in the store, and the invalid one must be listed.
+    #[test]
+    fn a_published_loads_left_out_statements_survive_a_crash_before_their_list() {
+        if crash_child() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        crash_before_the_list(
+            "a_published_loads_left_out_statements_survive_a_crash_before_their_list",
+            &store_dir,
+            MIXED_LOAD,
+        );
+        let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+        assert!(
+            holds_the_valid_statement(&store),
+            "the set-up: the load published"
+        );
+        let listed = store
+            .quarantine()
+            .list(&QuarantineFilter::default())
+            .unwrap();
+        assert_eq!(
+            listed.len(),
+            1,
+            "the published load's left-out statement after the restart: {listed:#?}"
+        );
+    }
+
+    /// Spec (docs/design/quarantine.md, section 1): a load that changes nothing still keeps
+    /// what it couldn't read ("A no-op load can still have a quarantine to record"). Its
+    /// valid statement is in the store already; it stops, as by a crash, once it is done and
+    /// before its records are committed. After the restart its invalid statement is listed.
+    #[test]
+    fn a_load_that_changes_nothing_keeps_its_left_out_statements_after_a_crash() {
+        if crash_child() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let valid = dir.path().join("valid.nt");
+        fs::write(&valid, "<urn:a> <urn:p> \"valid\" .\n").unwrap();
+        let revision = {
+            let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+            store
+                .bulk_load(&crate::BulkLoadRequest {
+                    files: vec![valid],
+                    replace: false,
+                    graph: crate::GraphTarget::DefaultGraph,
+                    invalid: None,
+                })
+                .unwrap()
+                .revision
+        };
+        crash_before_the_list(
+            "a_load_that_changes_nothing_keeps_its_left_out_statements_after_a_crash",
+            &store_dir,
+            MIXED_LOAD,
+        );
+        let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+        assert_eq!(
+            store.current_revision(),
+            revision,
+            "the set-up: the load changed nothing"
+        );
+        let listed = store
+            .quarantine()
+            .list(&QuarantineFilter::default())
+            .unwrap();
+        assert_eq!(
+            listed.len(),
+            1,
+            "the unchanged load's left-out statement after the restart: {listed:#?}"
+        );
+    }
+
+    /// Spec (`crate::restore_image`: the target "must hold no store"; docs/design/quarantine.md,
+    /// section 3: "a restored store starts with the quarantine its directory has"). A store
+    /// stopped, as by a crash, before a load's records are committed, whether the load
+    /// published or, into a new store, changed nothing: a restore into its directory is
+    /// refused, and the next open lists the load's left-out statement.
+    #[test]
+    fn a_restore_into_a_store_whose_load_left_its_list_waiting_is_refused() {
+        if crash_child() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("backup");
+        let other = crate::StoreService::new(crate::StoreConfig::on_disk(dir.path().join("other")));
+        other.unwrap().backup_image(&backup).unwrap();
+        let mut wrong = Vec::new();
+        for (row, content) in [("published", MIXED_LOAD), ("changed nothing", INVALID_LOAD)] {
+            let store_dir = dir.path().join(row.replace(' ', "-"));
+            crash_before_the_list(
+                "a_restore_into_a_store_whose_load_left_its_list_waiting_is_refused",
+                &store_dir,
+                content,
+            );
+            let restored = crate::restore_image(&backup, &store_dir);
+            if restored.is_ok() {
+                wrong.push(format!(
+                    "{row}: the restore into the store's directory was done"
+                ));
+            }
+            let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+            let listed = store
+                .quarantine()
+                .list(&QuarantineFilter::default())
+                .unwrap();
+            if listed.len() != 1 {
+                wrong.push(format!("{row}: {} statements listed, not 1", listed.len()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec (docs/design/quarantine.md, section 3): a load's file waits, under the revision the
+    /// load will have, until it is decided; the next open decides before anything commits. It
+    /// keeps the file where the store holds that revision, under the name every version lists
+    /// (`load-<id>.jsonl`), and drops it where the store doesn't, or where it is empty (a
+    /// refused load's, withdrawn). Decided once: nothing is left waiting after the open.
+    #[test]
+    fn the_next_open_keeps_a_waiting_list_only_where_the_store_holds_its_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let [id, _] = quarantined(&store_dir, dir.path());
+        let load = statement_load(&id).to_owned();
+        let quarantine = store_dir.join(DIR);
+        let listed_file = quarantine.join(format!("load-{load}.jsonl"));
+        let records = fs::read_to_string(&listed_file).unwrap();
+        fs::remove_file(&listed_file).unwrap();
+        let revision = {
+            let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+            store.current_revision()
+        };
+        let waiting =
+            |load: &str, revision: u64| quarantine.join(format!("load-{load}.{revision}.waiting"));
+        fs::write(waiting(&load, revision), &records).unwrap();
+        fs::write(waiting("1-1", revision + 1), &records).unwrap();
+        fs::write(waiting("1-2", revision), "").unwrap();
+
+        let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+        let listed = store
+            .quarantine()
+            .list(&QuarantineFilter::default())
+            .unwrap();
+        assert_eq!(
+            listed.len(),
+            2,
+            "the waiting load's two statements, and no other: {listed:#?}"
+        );
+        assert_eq!(store.quarantine().open_count(), 2);
+        let mut left: Vec<_> = fs::read_dir(&quarantine)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("load-"))
+            .collect();
+        left.sort();
+        assert_eq!(left, [format!("load-{load}.jsonl")], "decided once");
+    }
+
+    /// Spec (docs/design/quarantine.md, section 3): a load whose file can't be made durable
+    /// before it publishes is refused and publishes nothing, and its file is taken away: the
+    /// next commit takes the revision the refused load would have had, and after a restart
+    /// nothing of the refused load is listed, also where removing its file fails.
+    #[test]
+    fn a_refused_loads_list_stays_away_when_the_next_load_takes_its_revision() {
+        type Fail = fn(&Quarantine);
+        let rows: [(&str, Fail); 2] = [
+            ("withdrawn", |quarantine| {
+                quarantine.fail_next_placement_sync()
+            }),
+            ("its removal failed", |quarantine| {
+                quarantine.fail_next_placement_sync();
+                quarantine.fail_next_record_removal();
+            }),
+        ];
+        for (row, fail) in rows {
+            let dir = tempfile::tempdir().unwrap();
+            let store_dir = dir.path().join("store");
+            let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+            let revision = store.current_revision();
+            let load = |content: &str| {
+                let file = dir.path().join("load.nt");
+                fs::write(&file, content).unwrap();
+                store.bulk_load(&crate::BulkLoadRequest {
+                    files: vec![file],
+                    replace: false,
+                    graph: crate::GraphTarget::DefaultGraph,
+                    invalid: None,
+                })
+            };
+            fail(store.quarantine());
+            let refused = load(MIXED_LOAD);
+            assert!(
+                refused.is_err() && store.current_revision() == revision,
+                "{row}: the set-up: the load is refused and published nothing: {refused:?}"
+            );
+            let next = load("<urn:b> <urn:p> \"next\" .\n_:c <urn:p> \"next\" extra .\n").unwrap();
+            assert_eq!(
+                next.revision,
+                revision + 1,
+                "{row}: the set-up: the next load takes the refused one's revision"
+            );
+            drop(store);
+            let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+            let listed = store
+                .quarantine()
+                .list(&QuarantineFilter::default())
+                .unwrap();
+            let loads: Vec<_> = listed
+                .iter()
+                .map(|item| Some(&item.statement.load))
+                .collect();
+            assert_eq!(
+                loads,
+                [next.load.as_ref()],
+                "{row}: only the next load's statement after a restart: {listed:#?}"
+            );
+        }
+    }
+
     /// A commit holds the state lock from placing its file to taking it back, and a listing
     /// reads the directory under it: a listing taken while a commit is between the two waits
     /// for it, and then neither shows the file taken back nor fails on it.

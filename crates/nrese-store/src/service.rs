@@ -5026,6 +5026,8 @@ pub(crate) mod hooks {
         pub(crate) static BEFORE_LOAD_READS: Hook = const { RefCell::new(None) };
         /// A bulk load has cleared the reasoning certificate and is about to publish.
         pub(crate) static AFTER_INVALIDATION: Hook = const { RefCell::new(None) };
+        /// A bulk load has published and is about to commit the records of what it left out.
+        pub(crate) static BEFORE_QUARANTINE_COMMIT: Hook = const { RefCell::new(None) };
         /// A rematerialisation has dropped the old certificate and computed its inferences, and
         /// is about to publish them.
         pub(crate) static BEFORE_PUBLICATION: Hook = const { RefCell::new(None) };

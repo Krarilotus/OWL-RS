@@ -348,6 +348,8 @@ pub(crate) fn bulk_load(
     progress.repaired.store(repaired.count, Ordering::Relaxed);
     memory::release_all();
     let summary = summary?;
+    #[cfg(test)]
+    crate::service::hooks::run(&crate::service::hooks::BEFORE_QUARANTINE_COMMIT);
     // A no-op load can still have a quarantine to record.
     let quarantined = collector
         .map(|collector| collector.commit(published))
