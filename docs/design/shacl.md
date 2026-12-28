@@ -130,7 +130,8 @@ Validate RDF data against SHACL shapes, natively and fast enough to run on every
   for the earlier results and the state after's failures, charged to the request. Without
   a cycle too, where a SPARQL constraint fails at a focus node after the change, every
   target that reaches a SPARQL constraint is validated whole in the state before, to tell
-  the failures that were there. Without such a failure it is not.
+  the failures that were there. Without such a failure only this extra run is skipped: a
+  target with results is still validated in the state before.
 - **Measured** (4 cores, LUBM 10's asserted data: 1,272,868 statements; one `enforce` commit
   inserting a new node that no shape faults; the median of 5 timed commits and of 5
   measured for their peak):

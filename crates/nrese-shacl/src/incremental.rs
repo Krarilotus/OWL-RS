@@ -211,15 +211,16 @@ fn validate_data_incrementally<V: ReadView + Sync>(
     // Both states tell a query's terms stored or computed by the state after's dictionary:
     // one term, one form in both ([`ResultTerm`]).
     let frontier = |term: &Term| graph_after.lookup(term);
+    let validator_after = Validator::new(after, shapes, data, resources)
+        .comparing()
+        .keyed();
     // The state before's focus-node failures are matched against the state after's by key, once
-    // these are indexed; none is kept. Declared before the validators, so dropped after them.
+    // these are indexed; none is kept. Declared between the validators: dropped after the one
+    // that matches in it, and before the one that holds the charge of the keys it takes.
     let matches = validate::Matches::new(resources);
     let validator_before = Validator::matching(before, shapes, data, resources, &matches)
         .with_frontier(&frontier)
         .comparing();
-    let validator_after = Validator::new(after, shapes, data, resources)
-        .comparing()
-        .keyed();
     let mut introduced: BTreeSet<RawResult> = BTreeSet::new();
     if !changed.is_empty() {
         let walk_budget = resources.memory.part();
@@ -389,11 +390,14 @@ fn validate_data_incrementally<V: ReadView + Sync>(
         introduced.clear();
     }
     // Only the state after reports its failures, less those the state before matched; the
-    // report takes them over with their charge.
-    let (mut failures, held_after) = validator_after.into_failures()?;
+    // report takes them over with their charge. After a stop the keys go before it, too.
     let (earlier_failures, held_before) = validator_before.into_failures()?;
     drop(earlier_failures);
-    validate::subtract(&mut failures, matches, resources)?;
+    let matches = (!validator_after.has_stopped()).then_some(matches);
+    let (mut failures, held_after) = validator_after.into_failures()?;
+    if let Some(matches) = matches {
+        validate::subtract(&mut failures, matches, resources)?;
+    }
     let raw: Vec<RawResult> = introduced.into_iter().collect();
     // The raw results are freed as they are decoded, then their charges returned.
     let report = decode(after, shapes, raw, failures, resources);
