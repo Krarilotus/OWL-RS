@@ -853,6 +853,77 @@ fn a_pattern_with_a_small_start_of_its_own_starts_there() {
     assert!(shown.iter().all(|s| s.rows <= 3), "{shown:#?}");
 }
 
+/// A node of thousands one step behind the known rows is met by them first: where the pattern has a
+/// smaller start of its own, which they don't touch, it starts there.
+#[test]
+fn a_node_of_thousands_behind_the_first_step_is_not_read_from_the_rows() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    let mut put = |s: String, p: &str, o: String| {
+        tx.insert(Quad::new(ex(&s), ex(p), ex(&o), GraphName::DefaultGraph).as_ref());
+    };
+    for i in 0..3000u32 {
+        put(format!("s{i}"), "capital", format!("c{i}"));
+        put(format!("t{i}"), "visited", "c1".to_owned());
+    }
+    for i in 0..100u32 {
+        put(format!("r{i}"), "rare", "yes".to_owned());
+        put(format!("r{i}"), "visited", format!("c{}", i + 1));
+    }
+    tx.commit().unwrap();
+    let own =
+        "{ SELECT DISTINCT ?s ?t WHERE { ?s e:capital ?o . ?t e:visited ?o . ?t e:rare ?h } }";
+    let shown = steps(
+        &engine,
+        &format!("SELECT * WHERE {{ VALUES ?s {{ e:s1 }} {own} }}"),
+    );
+    assert_eq!(shown[0].rows, 1, "{shown:#?}");
+    assert!(shown.iter().all(|s| s.rows <= 1000), "{shown:#?}");
+}
+
+/// Over a merge of some graphs nothing starts from known rows: the counts that decide it are of all
+/// graphs, and statements that a reader can't see would choose the order of the rows.
+#[test]
+fn a_merge_of_some_graphs_starts_nothing_from_the_rows() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    for i in 0..3000u32 {
+        let graph = GraphName::NamedNode(ex(if i % 2 == 0 { "g1" } else { "g2" }));
+        let (of, what) = (ex(&format!("n{i}")), ex(&format!("m{i}")));
+        tx.insert(Quad::new(of, ex("holds"), what, graph).as_ref());
+    }
+    tx.commit().unwrap();
+    let own = "{ SELECT DISTINCT ?s ?o WHERE { ?s e:holds ?o } }";
+    for (from, alone) in [("FROM e:g1 FROM e:g2", true), ("FROM e:g1", false)] {
+        let text = format!("SELECT * {from} WHERE {{ VALUES ?s {{ e:n4 }} {own} }}");
+        let shown = steps(&engine, &text);
+        let whole = shown.iter().any(|s| s.rows >= 1500);
+        assert_eq!((shown[0].rows, whole), (1, alone), "{shown:#?}");
+    }
+}
+
+/// A part of the pattern that can only reject a known row is asked before the others multiply it: nothing
+/// holds `e:s` here, which reaches thirty-two values twice over.
+#[test]
+fn what_can_only_reject_a_known_row_is_asked_first() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    let mut put = |s: &str, o: &str| {
+        tx.insert(Quad::new(ex(s), ex("holds"), ex(o), GraphName::DefaultGraph).as_ref());
+    };
+    put("s", "o");
+    (0..32).for_each(|i| put("o", &format!("c{i}")));
+    tx.commit().unwrap();
+    let own = "{ SELECT DISTINCT ?s ?o ?x ?y WHERE {
+        ?s e:holds ?o . ?o e:holds ?x . ?o e:holds ?y . ?h e:holds ?s } }";
+    let shown = steps(
+        &engine,
+        &format!("SELECT * WHERE {{ VALUES ?s {{ e:s }} {own} }}"),
+    );
+    assert_eq!(shown[0].rows, 0, "{shown:#?}");
+    assert!(shown.iter().all(|s| s.rows <= 33), "{shown:#?}");
+}
+
 /// Where only the keys of a pattern are asked for, it reads its groups, not its statements: forty here,
 /// fewer than looks for three hundred known rows.
 #[test]

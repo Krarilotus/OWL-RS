@@ -11,16 +11,20 @@ use nrese_sparql_syntax::visit::Node;
 
 use super::{Context, NativeResult, PROBE_FACTOR, ScanPattern, Slot, Solutions, pushdown};
 
-/// The most known rows whose reach is asked of the index ([`Context::reach_little`]).
-const ASKED_ROWS: usize = 128;
+/// The most known rows of which each is looked up in the index: to see how much they reach
+/// ([`Context::reach_little`]), or to answer an `EXISTS` ([`Context::looked_up`]). Evaluated, a pattern
+/// is often a group walk: over few groups that costs less than reading more rows' values.
+pub(super) const ASKED_ROWS: usize = 128;
 
 /// `pattern`, triples or `BIND`s over them, for a consumer that reads only `out` and takes copies out:
 /// the triples of each variable it doesn't read as a `SELECT DISTINCT` of their own, so that no two
 /// such variables multiply the rows. `None` for other patterns, where one triple has two of them, and
-/// for a search, whose triples belong together; and once the request is `stopped`.
+/// for a search, whose triples belong together; and once the request is `stopped`. A part that only the
+/// names of the `keys` bind comes first: it can only reject a row, before others multiply it.
 fn apart(
     pattern: &GraphPattern,
     out: &[Variable],
+    keys: &[Variable],
     stopped: &dyn Fn() -> bool,
 ) -> Option<GraphPattern> {
     match pattern {
@@ -36,21 +40,23 @@ fn apart(
             }
             let part = |(hidden, patterns): (Vec<Variable>, Vec<TriplePattern>)| {
                 let inner = GraphPattern::Bgp { patterns };
-                if hidden.is_empty() {
-                    return inner;
-                }
                 let mut variables = super::sets::scope_with_blank_nodes(&inner);
                 variables.retain(|v| out.contains(v));
+                let adds = variables.iter().any(|v| !keys.contains(v));
+                if hidden.is_empty() {
+                    return (adds, inner);
+                }
                 let inner = Box::new(inner);
                 let inner = Box::new(GraphPattern::Project { inner, variables });
-                GraphPattern::Distinct { inner }
+                (adds, GraphPattern::Distinct { inner })
             };
-            Some(match parts.len() {
-                0 | 1 => pattern.clone(),
-                _ => GraphPattern::Join {
-                    inputs: parts.into_iter().map(part).collect(),
-                },
-            })
+            if parts.len() < 2 {
+                return Some(pattern.clone());
+            }
+            let mut parts: Vec<_> = parts.into_iter().map(part).collect();
+            parts.sort_by_key(|(adds, _)| *adds);
+            let inputs = parts.into_iter().map(|(_, part)| part).collect();
+            Some(GraphPattern::Join { inputs })
         }
         GraphPattern::Extend { inner, bindings }
             if !bindings.iter().any(|(_, e)| pushdown::per_solution(e)) =>
@@ -59,13 +65,16 @@ fn apart(
                 .iter()
                 .flat_map(|(_, e)| super::expression_variables(e));
             let out: Vec<Variable> = out.iter().cloned().chain(read).collect();
-            let (inner, bindings) = (Box::new(apart(inner, &out, stopped)?), bindings.clone());
+            let (inner, bindings) = (
+                Box::new(apart(inner, &out, keys, stopped)?),
+                bindings.clone(),
+            );
             Some(GraphPattern::Extend { inner, bindings })
         }
         GraphPattern::Union { inputs } => {
             let inputs = inputs
                 .iter()
-                .map(|p| apart(p, out, stopped))
+                .map(|p| apart(p, out, keys, stopped))
                 .collect::<Option<_>>()?;
             Some(GraphPattern::Union { inputs })
         }
@@ -77,34 +86,37 @@ impl Context<'_> {
     /// The distinct rows of `pattern` over `out` for a consumer that joins them with the `known` rows,
     /// a `DISTINCT` or an `EXISTS`: from these rows' values, where they reach little of what the pattern
     /// reads alone ([`Self::reach_little`]). `None` where they don't, or it can't start from them
-    /// ([`apart`]).
+    /// ([`apart`]). And not over a merge of some graphs, whose statements the counts don't tell from the
+    /// others': what a reader can't see would choose the order of the rows.
     pub(super) fn set_from(
         &self,
         known: &Solutions,
         pattern: &GraphPattern,
         out: &[Variable],
     ) -> NativeResult<Option<Solutions>> {
-        if !self.reach_little(known, pattern, out) {
-            return Ok(None);
-        }
-        // What its own triples bind for certain: what a `BIND` in it gives is compared after it.
+        // Its own triples: what a `BIND` in it gives is compared after them.
         let mut own = pattern;
         while let GraphPattern::Extend { inner, .. } = own {
             own = inner;
         }
+        let taken_apart = matches!(own, GraphPattern::Bgp { .. } | GraphPattern::Union { .. });
+        if !taken_apart || self.merge_set.is_some() || !self.reach_little(known, pattern, out) {
+            return Ok(None);
+        }
         let mut shared = pushdown::certain(own);
-        shared.retain(|v| out.contains(v));
-        // A copy of the pattern in parts, charged before it is made: every node in full. The keys are
-        // charged too, so they are made only for what starts from them.
+        shared.retain(|v| out.contains(v) && known.column(v).is_some());
+        // A copy of the pattern in parts, charged before it is made: every node in full. Without room for
+        // it the pattern is evaluated alone. The keys are charged too, so they are made last.
         let mut held = super::Reservation::new(&*self.budget);
         let mut bytes = 0usize;
         pattern.find(&mut |node| {
             bytes = bytes.saturating_add(node.own_bytes_in_full());
             false
         });
-        held.charge(bytes)
-            .map_err(super::QueryEvaluationError::MemoryLimit)?;
-        let Some(parts) = apart(pattern, out, &|| self.cancelled_now()) else {
+        if held.charge_unrecorded(bytes).is_err() {
+            return Ok(None);
+        }
+        let Some(parts) = apart(pattern, out, &shared, &|| self.cancelled_now()) else {
             return Ok(None);
         };
         let Some(keys) = self.keys(known, &shared) else {
@@ -122,7 +134,9 @@ impl Context<'_> {
     /// joined to them, where only their keys are read (`sets`); and they have less than half as many
     /// statements themselves, for a node may have nearly all values of a property, which its average
     /// doesn't tell. The index is asked for each row, so of many rows the average is believed. A name that
-    /// isn't among `out` is the pattern's own, though the rows may have one of that name.
+    /// isn't among `out` is the pattern's own, though the rows may have one of that name. Only the first
+    /// step from the rows is seen: beyond it a node may have thousands of values, so where a triple they
+    /// don't touch is the smallest of three or more, the pattern starts there.
     fn reach_little(&self, known: &Solutions, pattern: &GraphPattern, out: &[Variable]) -> bool {
         let count = |s: &ScanPattern| self.snapshot.estimate_in(self.model, &s.quad_pattern());
         let rows = known.table.len();
@@ -139,10 +153,13 @@ impl Context<'_> {
             let mut least = u64::MAX;
             let mut first: Option<(u64, Variable, ScanPattern)> = None;
             for triple in patterns {
-                // A constant nobody knows: nothing to read alone.
-                let Some(scan) = self.scan_pattern(triple).filter(|_| !self.cancelled_now()) else {
+                // A constant nobody knows: nothing to read alone. And a relation that is computed.
+                let Some(scan) = self.scan_pattern(triple) else {
                     return true;
                 };
+                if self.cancelled_now() || self.is_spatial(triple) {
+                    return true;
+                }
                 let all = count(&scan);
                 least = least.min(all);
                 if least <= few {
@@ -155,7 +172,11 @@ impl Context<'_> {
                     first = Some((all, key, scan));
                 }
             }
-            let little = first.is_none_or(|(all, key, scan)| {
+            let untouched = first.as_ref().is_some_and(|(n, ..)| *n > least);
+            if untouched && patterns.len() > 2 {
+                return true;
+            }
+            !first.is_none_or(|(all, key, scan)| {
                 let unread = |v: &Variable| *v == key || !out.contains(v) && mentions(v) == 1;
                 let groups = || scan.vars().iter().all(unread);
                 let of = |row: usize| {
@@ -172,8 +193,7 @@ impl Context<'_> {
                 let reached = || (0..rows).take_while(|_| !self.cancelled_now()).map(of);
                 (!groups() || few < self.distinct(&scan, &key, all))
                     && (rows > ASKED_ROWS || reached().sum::<u64>().saturating_mul(2) < least)
-            });
-            !little || patterns.iter().any(|t| self.is_spatial(t))
+            })
         };
         !pattern.find(&mut much)
     }

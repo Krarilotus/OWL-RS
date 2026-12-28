@@ -43,10 +43,6 @@ use super::{
     search, shared_columns, sort_scratch_bytes, supported,
 };
 
-/// The most rows an `EXISTS` filter looks up ([`Context::looked_up`]). Evaluated, its pattern is
-/// often a group walk: over few groups that costs less than reading more rows' values.
-const LOOKED_UP_ROWS: usize = 128;
-
 /// Whether a table of `rows` rows can be sorted: its last row has a row number.
 pub(super) fn sortable(rows: usize) -> bool {
     row_index(rows.saturating_sub(1)).is_ok()
@@ -502,7 +498,7 @@ impl Context<'_> {
             shared.retain(|v| solutions.column(v).is_some());
             // In GRAPH ?g the graph is a shared variable too, which the set would drop.
             let in_default = matches!(*self.graph.borrow(), GraphScope::Default);
-            let looked = match solutions.table.len() <= LOOKED_UP_ROWS {
+            let looked = match solutions.table.len() <= super::known_rows::ASKED_ROWS {
                 true => self.looked_up(&solutions, pattern)?,
                 false => None,
             };
