@@ -363,8 +363,9 @@ const STATED: &str = "INSERT DATA {
     <http://example.org/a> <http://example.org/p> <http://example.org/b> }";
 
 /// Spec (docs/ops/server-setup.md, the start): a start that has to derive a repository's
-/// inferences says so first, once, at `INFO`, with the data directory, the number of stated
-/// statements, the rules and the reason; one whose inferences are current says nothing of it.
+/// inferences (no usable record of them, or one that doesn't fit its rules) says so first,
+/// once, at `INFO`, with the data directory, the number of stated statements, the rules and
+/// the reason; one whose inferences are current neither says it nor derives.
 #[test]
 fn a_start_says_that_it_derives_before_it_derives() -> TestResult {
     use ReasoningMode::{Owl2Rl, Rdfs};
@@ -376,20 +377,22 @@ fn a_start_says_that_it_derives_before_it_derives() -> TestResult {
     };
     unreasoned(start(Owl2Rl)?.store(), STATED);
     let directory = dir.path().display().to_string();
+    let no_record = &["there is no usable record of the inferences"][..];
     let mut wrong = Vec::new();
-    for (when, mode, told) in [
-        (
-            "after a write without reasoning",
-            Owl2Rl,
-            &["there is no record of inferences"][..],
-        ),
-        ("with current inferences", Owl2Rl, &[][..]),
+    for (when, mode, damaged, told) in [
+        ("after a write without reasoning", Owl2Rl, false, no_record),
+        ("with current inferences", Owl2Rl, false, &[][..]),
+        ("with a damaged record", Owl2Rl, true, no_record),
         (
             "under other rules",
             Rdfs,
+            false,
             &["don't fit these rules", "recorded=", "owl2-rl"][..],
         ),
     ] {
+        if damaged {
+            std::fs::write(dir.path().join("reasoning.state"), "x")?;
+        }
         let (log, guard) = Log::start_at(tracing::Level::INFO);
         drop(start(mode)?);
         drop(guard);
@@ -397,7 +400,7 @@ fn a_start_says_that_it_derives_before_it_derives() -> TestResult {
         let at = |text: &str| lines.iter().position(|line| line.contains(text));
         let says = (lines.iter()).filter(|line| line.contains("deriving the inferences"));
         let right = match (says.count(), at("deriving the inferences")) {
-            (0, _) => told.is_empty(),
+            (0, _) => told.is_empty() && at("inferred stack rematerialised").is_none(),
             (1, Some(said)) => {
                 let line = &lines[said];
                 let common = [&*directory, "stated=1", "serves nothing until this is done"];
@@ -442,46 +445,85 @@ read = ["http://example.org/g1"]
 default_graph = "read"
 "#;
 
+/// Members of three classes of an `owl:AllDisjointClasses` axiom in `g2`: a list rule's clash.
+const LIST_CLASH_IN_G2: &str = "PREFIX ex: <http://example.org/>
+    PREFIX owl: <http://www.w3.org/2002/07/owl#>
+    INSERT DATA {
+        GRAPH ex:g2 { [] a owl:AllDisjointClasses ; owl:members ( ex:E ex:F ex:G ) .
+            ex:z a ex:E , ex:F }
+        GRAPH ex:g1 { ex:c ex:p ex:d } }";
+
+/// [`CLASH_IN_G2`]'s clash beside a schema of thirty axioms, and thirty more facts of its
+/// individual.
+fn clash_in_a_schema() -> String {
+    let schema: String = (1..=30)
+        .map(|i| format!("ex:S{i} rdfs:subClassOf ex:T{i} . "))
+        .collect();
+    let facts: String = (1..=30)
+        .map(|i| format!("ex:x ex:r{i} ex:o{i} . "))
+        .collect();
+    format!(
+        "PREFIX ex: <http://example.org/>
+        PREFIX owl: <http://www.w3.org/2002/07/owl#>
+        PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+        INSERT DATA {{
+            GRAPH ex:g2 {{ ex:A owl:disjointWith ex:B . ex:x a ex:A , ex:B . {schema}{facts} }}
+            GRAPH ex:g1 {{ ex:c ex:p ex:d }} }}"
+    )
+}
+
 /// Spec (docs/ops/server-setup.md, the start): where a start's derivation ends in quarantine,
-/// the one line that says so names the first contradiction, the rule's or the OWL 2 QL
-/// assessment's, and the statements it rests on; the rules' only where they decide.
+/// the one line that says so names the first contradiction: the rule's where the rules
+/// decide, else the OWL 2 QL clash, and the statements or terms it is about. A rule's are its
+/// premises, a list rule's its terms; the OWL 2 QL clash's its denial and individuals, and
+/// none of the schema or the individual's other facts.
 ///
 /// The answers to a reader of `g1` alone are a guard, not a test that the old code fails: no
 /// answer named a contradiction before, and none may now.
 #[tokio::test]
 async fn a_start_that_ends_in_quarantine_names_its_first_contradiction() -> TestResult {
     use ReasoningMode::{Owl2Dl, Owl2Ql, Owl2Rl};
+    let no_ql = &["OWL 2 QL clash"][..];
     let mut wrong = Vec::new();
     for (what, mode, data, named, unnamed) in [
         (
             "a clash of the rules",
             Owl2Rl,
-            CLASH_IN_G2,
+            CLASH_IN_G2.to_owned(),
             &["cax-dw", "http://example.org/x", "http://example.org/B"][..],
-            "OWL 2 QL clash",
+            no_ql,
+        ),
+        (
+            "a list rule's clash",
+            Owl2Rl,
+            LIST_CLASH_IN_G2.to_owned(),
+            &["cax-adc", "http://example.org/z"][..],
+            no_ql,
         ),
         (
             "a clash OWL 2 DL doesn't decide",
             Owl2Dl,
-            UNDECIDED_IN_G2,
+            UNDECIDED_IN_G2.to_owned(),
             &[
                 "cax-dw",
                 "http://example.org/y",
                 "http://example.org/C",
                 "(inferred)",
             ][..],
-            "OWL 2 QL clash",
+            no_ql,
         ),
         (
-            "an OWL 2 QL clash",
+            "an OWL 2 QL clash in a schema",
             Owl2Ql,
-            CLASH_IN_G2,
+            clash_in_a_schema(),
+            &["OWL 2 QL clash", "http://example.org/x"][..],
             &[
-                "OWL 2 QL clash",
-                "http://example.org/x",
-                "http://example.org/B",
+                "cax-dw",
+                "example.org/S",
+                "example.org/T",
+                "example.org/r",
+                "example.org/o",
             ][..],
-            "cax-dw",
         ),
     ] {
         let dir = tempfile::tempdir()?;
@@ -494,7 +536,7 @@ async fn a_start_that_ends_in_quarantine_names_its_first_contradiction() -> Test
             let reasoner = ReasonerConfig::for_mode(mode);
             test_state_with_store_config(config.clone(), policy, reasoner)
         };
-        unreasoned(start(PolicyConfig::default())?.store(), data);
+        unreasoned(start(PolicyConfig::default())?.store(), &data);
         let (log, guard) = Log::start();
         let state = start(crate::access_control_tests::policy_of(ONE_GRAPH)?)?;
         drop(guard);
@@ -504,7 +546,7 @@ async fn a_start_that_ends_in_quarantine_names_its_first_contradiction() -> Test
             && lines[0].contains("in quarantine")
             && lines[0].contains("first_contradiction=")
             && named.iter().all(|text| lines[0].contains(text))
-            && !lines[0].contains(unnamed);
+            && !unnamed.iter().any(|text| lines[0].contains(text));
         if !told {
             wrong.push(format!("{what}: {lines:#?}"));
         }
@@ -531,7 +573,14 @@ async fn a_start_that_ends_in_quarantine_names_its_first_contradiction() -> Test
                 .header("content-type", "application/sparql-query")
                 .body(query.map_or_else(Body::empty, Body::from))?;
             let answer = body_text(app.clone().oneshot(request).await?).await?;
-            let hidden = ["cax-dw", "OWL 2 QL clash", "example.org/x", "example.org/y"];
+            let hidden = [
+                "cax-dw",
+                "cax-adc",
+                "OWL 2 QL clash",
+                "example.org/x",
+                "example.org/y",
+                "example.org/z",
+            ];
             if let Some(shown) = hidden.iter().find(|text| answer.contains(*text)) {
                 wrong.push(format!("{what}: {path} shows {shown}: {answer}"));
             }
@@ -541,9 +590,10 @@ async fn a_start_that_ends_in_quarantine_names_its_first_contradiction() -> Test
     Ok(())
 }
 
-/// Spec (docs/ops/server-setup.md, the start): the contradiction a quarantine's line names is
-/// at most 2,000 bytes of it, cut at a character's end and marked, and a line break in one of
-/// its literals starts no line of the log.
+/// Spec (docs/ops/server-setup.md, the start): the contradiction a quarantine's line names
+/// (here a datatype check's, which names its terms) is at most 2,000 bytes of it, cut at a
+/// character's end and marked, and a line break in one of its literals starts no line of the
+/// log.
 #[test]
 fn a_named_contradiction_is_bounded_and_on_one_line() -> TestResult {
     let long = "ä".repeat(500_000);

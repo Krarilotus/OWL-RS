@@ -180,7 +180,7 @@ pub enum LoadPanic {
 pub(crate) const REASONING_MARKER: &str = "reasoning.state";
 
 /// The most of a contradiction's text the quarantine's line holds: a literal can be megabytes.
-pub(crate) const LOGGED_CONTRADICTION_BYTES: usize = 2000;
+const LOGGED_CONTRADICTION_BYTES: usize = 2000;
 
 /// What the store knows about a version's reasoning, published with it in the engine's slot
 /// ([`nrese_engine::Certificate`]). Readers access it through [`Certificate::record`].
@@ -1803,8 +1803,9 @@ impl StoreService {
     }
 
     /// The one line that tells the quarantine of `snapshot`'s version, and why: with the
-    /// `first` contradiction where the rebuild that found it has it. Only in the log, never in
-    /// an answer: its statements may be in graphs a reader can't read.
+    /// `first` contradiction, where the rebuild that found it has one (an undecided OWL 2 QL
+    /// verdict has none): the rule, or the OWL 2 QL clash, and the statements or terms it is
+    /// about. Only in the log: they may be in graphs a reader can't read.
     fn tell_quarantine(
         &self,
         snapshot: &Snapshot,
@@ -4446,7 +4447,7 @@ impl StoreService {
                 // part of the rules or their settings it is.
                 let recorded = self.reasoning_state().map(|state| state.ruleset);
                 let reason = match recorded {
-                    None => "there is no record of inferences",
+                    None => "there is no usable record of the inferences",
                     Some(_) => "the recorded inferences don't fit these rules or their settings",
                 };
                 let on_disk = self.config.mode == StoreMode::OnDisk;
@@ -4702,9 +4703,9 @@ impl StoreService {
         let by_rules = violations > 0 && (by_ql.is_none() || rules.user().is_some());
         if self.role == crate::StoreRole::Repository && (by_rules || by_ql == Some(true)) {
             // The first contradiction of what decided the quarantine: the rules' where they
-            // do, else the OWL 2 QL assessment's. The rules' explanation gets a stop that has
-            // fired, so that it never derives a list premise, a search over the whole store;
-            // the clash and its premises remain.
+            // do, else the OWL 2 QL assessment's denial and individuals, as it holds them. The
+            // rules' explanation gets a stop that has fired, so that it never derives a list
+            // premise, a search over the whole store; the clash and its premises remain.
             let rules_clash = by_rules.then(|| closure.violations.first()).flatten();
             let first = rules_clash.map(|violation| {
                 let fired = &|| true;
@@ -4714,17 +4715,8 @@ impl StoreService {
                 .summary
             });
             let first = first.or_else(|| {
-                let ql = PublicationBasis::ql_at(&published).filter(|_| by_ql == Some(true))?;
-                let clash = ql.explanation(&|id| published.decode(id))?;
-                let facts = clash.evidence.iter().map(|e| {
-                    let (s, p, o) = (&e.subject, &e.predicate, &e.object);
-                    format!("{s} {p} {o} ({})", e.origin)
-                });
-                Some(format!(
-                    "{}: {}",
-                    clash.summary,
-                    facts.collect::<Vec<_>>().join("; ")
-                ))
+                let ql = PublicationBasis::ql_at(&published).filter(|_| by_ql == Some(true));
+                ql?.clash_line()
             });
             let first =
                 first.map(|clash| crate::error::on_a_log_line(&clash, LOGGED_CONTRADICTION_BYTES));

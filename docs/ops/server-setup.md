@@ -92,15 +92,16 @@ The image's entrypoint is `nrese-server`, so a [command](#commands) runs as
 `docker run --rm nrese check-config`. On Kubernetes, use `/readyz` as the readiness probe,
 `/healthz` as the liveness probe and a persistent volume for the data.
 
-A start that has to derive a repository's inferences (there is no record of them, or the
+A start that has to derive a repository's inferences (there is no usable record of them, or the
 recorded ones don't fit its rules or their settings) says so first, once, in the log at `INFO`:
 the data directory, the number of stated statements, the rules and the reason. The store serves
-nothing until that is done, and the port opens only after every repository is open, one after
-another, so give the liveness probe a start-up time longer than all their derivations together.
-A start whose inferences are current says nothing of it. Where the derivation ends in
-quarantine, the log line that says so names the first contradiction: the rule's, where the rules
-decide, else the OWL 2 QL clash, with the statements it rests on, at most 2,000 bytes of it. No
-answer names it, since its reader may not read every graph.
+nothing until that is done, and the port opens only after every repository has been opened or
+listed as unavailable, one after another, so give the liveness probe a start-up time longer than
+all their derivations together. A start whose inferences are current says nothing of it. Where
+the derivation ends in quarantine, the log line that says so names the first contradiction,
+where it has one: the rule's, where the rules decide, else the OWL 2 QL clash, and the
+statements or terms it is about, at most 2,000 bytes of it. It is only in the log, since a
+reader may not see every graph.
 
 ## Under systemd
 
@@ -509,10 +510,11 @@ What changes on purpose:
   them. A commit that adds one is now refused, and a store from the earlier `main` that holds one starts
   in quarantine: `/readyz` answers 503 `quarantined`, and
   `GET /api/v1/repositories/{id}/info` says `inconsistent` with the number of violations.
-  Reads are still answered, never `complete`, and so are writes. Nothing names the statement,
-  so look for such
-  literals before you upgrade, or after, among the values of properties that have a range,
-  and delete them: the store is ready again at once, and stays so across restarts.
+  Reads are still answered, never `complete`, and so are writes. The start that derives the
+  inferences names the first such literal's value in its log, in the line that tells the
+  quarantine ([above](#in-a-container)); look for the others before you upgrade, or after,
+  among the values of properties that have a range, and delete them: the store is ready again
+  at once, and stays so across restarts.
 - Under `owl2-ql`, answers come through existentials. The QL rewriting is on by default there
   (`reasoner.ql_rewriting = "auto"`), so a query can find individuals that only an existential
   axiom makes match: with `Employee ⊑ ∃worksFor`, an employee with no stated employer now works
