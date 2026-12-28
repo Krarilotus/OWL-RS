@@ -56,12 +56,60 @@ pub fn explain_violation(
     explain_violation_until(program, violation, tx, readable, None, NEVER)
 }
 
+mod sealed {
+    /// Only a write transaction and a snapshot.
+    pub trait Sealed {}
+    impl Sealed for super::Transaction<'_> {}
+    impl Sealed for super::Snapshot {}
+}
+
+/// The state a violation is explained in ([`explain_violation_until`]): a refused write's
+/// pending state, or a published snapshot.
+pub trait ViolationState: sealed::Sealed {
+    /// The term `id` names.
+    fn decode(&self, id: TermId) -> Option<nrese_rdf::Term>;
+    /// Whether a statement matching `bound` holds in `model`, in any graph.
+    fn holds_any(&self, model: ReadModel, bound: [Option<u64>; 3]) -> bool;
+    /// The state as a snapshot, made only for a list premise's derivation.
+    fn as_snapshot(&self) -> Snapshot;
+}
+
+impl ViolationState for Transaction<'_> {
+    fn decode(&self, id: TermId) -> Option<nrese_rdf::Term> {
+        Transaction::decode(self, id)
+    }
+
+    fn holds_any(&self, model: ReadModel, bound: [Option<u64>; 3]) -> bool {
+        let bound = pattern(bound, GraphSelector::Any);
+        self.quads_for_pattern_in(model, &bound).next().is_some()
+    }
+
+    fn as_snapshot(&self) -> Snapshot {
+        self.pending_snapshot()
+    }
+}
+
+impl ViolationState for Snapshot {
+    fn decode(&self, id: TermId) -> Option<nrese_rdf::Term> {
+        Snapshot::decode(self, id)
+    }
+
+    fn holds_any(&self, model: ReadModel, bound: [Option<u64>; 3]) -> bool {
+        let bound = pattern(bound, GraphSelector::Any);
+        self.quads_for_pattern_in(model, &bound).next().is_some()
+    }
+
+    fn as_snapshot(&self) -> Snapshot {
+        self.clone()
+    }
+}
+
 /// The refusal under the operation's stop, with its prospective ground program
 /// where already available. If enrichment is stopped, the clash still stands.
 pub fn explain_violation_until(
     program: &Program,
     violation: &Violation,
-    tx: &Transaction<'_>,
+    tx: &impl ViolationState,
     readable: Option<&dyn Fn(Triple) -> bool>,
     ground: Option<&GroundProgram>,
     stop: Stop<'_>,
@@ -77,12 +125,8 @@ pub fn explain_violation_until(
     let mut list_evidence = Vec::new();
     let mut via = Vec::new();
     let proof = OnceCell::new();
-    let holds = |[s, p, o]: Triple| {
-        let bound = pattern([Some(s), Some(p), Some(o)], GraphSelector::Any);
-        tx.quads_for_pattern_in(ReadModel::Materialised, &bound)
-            .next()
-            .is_some()
-    };
+    let holds =
+        |[s, p, o]: Triple| tx.holds_any(ReadModel::Materialised, [Some(s), Some(p), Some(o)]);
     // The rule that fired: a name can be several rules' (`eq-diff1` has two forms, a user's
     // rule may be named like a built-in one), and says what is wrong only of a built-in one.
     let place = violation.source.map(|place| place as usize);
@@ -121,13 +165,7 @@ pub fn explain_violation_until(
             let [Some(s), Some(p), Some(o)] = fact else {
                 continue;
             };
-            let asserted = tx
-                .quads_for_pattern_in(
-                    ReadModel::Asserted,
-                    &pattern([Some(s), Some(p), Some(o)], GraphSelector::Any),
-                )
-                .next()
-                .is_some();
+            let asserted = tx.holds_any(ReadModel::Asserted, [Some(s), Some(p), Some(o)]);
             if readable.is_some_and(|readable| !asserted || !readable([s, p, o])) {
                 withheld += 1;
                 continue;
@@ -144,15 +182,10 @@ pub fn explain_violation_until(
                 && let Some(vocabulary) = &program.lists
                 && !stop()
                 && vocabulary.may_derive([s, p, o], |bound| {
-                    tx.quads_for_pattern_in(
-                        ReadModel::Materialised,
-                        &pattern(bound, GraphSelector::Any),
-                    )
-                    .next()
-                    .is_some()
+                    tx.holds_any(ReadModel::Materialised, bound)
                 })
                 && let Some((snapshot, ground)) = proof.get_or_init(|| {
-                    let snapshot = tx.pending_snapshot();
+                    let snapshot = tx.as_snapshot();
                     let ground = match ground {
                         Some(ground) => Cow::Borrowed(ground),
                         None => Cow::Owned(program.ground_program_until(&snapshot, stop).ok()?),
