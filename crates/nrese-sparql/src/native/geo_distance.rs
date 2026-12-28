@@ -16,6 +16,9 @@ use geo::{
 const PIECE: f64 = 1.0;
 
 pub(super) fn metres_between(a: &Geometry<f64>, b: &Geometry<f64>) -> Option<f64> {
+    if let (Geometry::Point(a), Geometry::Point(b)) = (a, b) {
+        return Some(Geodesic.distance(*a, *b));
+    }
     if a.relate(b).is_intersects() {
         return Some(0.0);
     }
