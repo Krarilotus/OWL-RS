@@ -699,14 +699,19 @@ def compete(args) -> int:
 
     # Every image the comparisons' containers run, pinned before the first one (fast.pin_images);
     # the suite's systems are pinned by the suite's own run.
-    wanted = [fast.rust_image()]
+    wanted, programs = [fast.rust_image()], set(fast.programs(cases))
     for case in cases:
         for system, semantics in comparators(case, only):
+            of, _ = runner(case, system, semantics, licensed)
+            if of in ("suite", "rewritten") and not args.counts_only:  # NRESE's server beside the stores
+                programs.add("release/nrese-server")
+            if of == "rewritten":  # the printer of the rewritten queries
+                programs.add("release/examples/ql_print_check")
             if system in DL_SYSTEMS and semantics in ("dl", "el") and not args.counts_only:
                 wanted.append(fast.dl_image())
             elif system == "nemo" and semantics == "custom" and not args.counts_only:
                 wanted.append(fast.hosts.image("nrese-bench/nemo"))
-    fast.pin_images(wanted)
+    fast.pin_images(wanted, programs)
 
     # Suite jobs: one per case and semantics, over all its systems.
     jobs: dict[tuple, tuple[dict, set]] = {}

@@ -384,9 +384,9 @@ fn decided(answer: &Answer) -> Option<bool> {
 }
 
 #[test]
-fn islands_decide_as_the_whole_abox_does() {
+fn seeded_islands_decide_as_the_whole_abox_does() {
     let cases = env("NRESE_FUZZ_CASES").unwrap_or(240);
-    let seed = env("NRESE_FUZZ_SEED").unwrap_or(0x2026_1006_1500);
+    let seed = nrese_seed::seed().unwrap_or(0x2026_1006_1500);
     let config = Config {
         max_nodes: Some(20_000),
         max_branch_points: Some(20_000),
@@ -478,9 +478,9 @@ fn islands_decide_as_the_whole_abox_does() {
 /// agreement rests on as many incremental cases whatever the seed (seeds 600006, 600012,
 /// 600055, 600061 landed 45 to 47 of 240 short of the fixed floor of 48).
 #[test]
-fn touched_islands_decide_as_a_cold_check_does() {
+fn seeded_touched_islands_decide_as_a_cold_check_does() {
     let cases = env("NRESE_FUZZ_CASES").unwrap_or(240);
-    let seed = env("NRESE_FUZZ_SEED").unwrap_or(0x2026_1012_1700);
+    let seed = nrese_seed::seed().unwrap_or(0x2026_1012_1700);
     let config = Config {
         max_nodes: Some(20_000),
         max_branch_points: Some(20_000),
