@@ -185,10 +185,11 @@ class GeneratedData(Scratch):
         self.home.mkdir(exist_ok=True)
         (self.home / JAR).write_bytes(b"jar")
         (self.home / "definitions.properties").write_text("", encoding="utf-8")
-        runtime = mock.Mock(scratch=str(self.tmp / "scratch"))
+        runtime = self.runtime = mock.Mock(scratch=str(self.tmp / "scratch"))
         nrese = mock.Mock()
         with mock.patch.multiple(spb, run_driver=driver, install_home=lambda: ACCOUNT, DockerRuntime=lambda *a: runtime,
-                                 SpbNrese=lambda same_as: nrese), mock.patch.object(spb.quiet, "wait_memory", lambda *a: None), \
+                                 SpbNrese=lambda same_as: nrese, images_for=lambda *a: ["the server's image"]), \
+                mock.patch.object(spb.quiet, "wait_memory", lambda *a: None), \
                 mock.patch.dict(os.environ, {"SPB_DATA": str(self.tmp / "data")}):
             nrese.serve.return_value = SimpleNamespace(query="q", update="u")
             spb.main(["generate", "--size", "1000000"])
@@ -202,6 +203,12 @@ class GeneratedData(Scratch):
         folder = self.generate(self.SAVED, 1007)
         self.assertEqual(json.loads((folder / "files.json").read_text(encoding="utf-8"))["generatedCreativeWorks-000001.nq"]["lines"], 1004)
         self.assertTrue(spb.generated(folder.parent))
+
+    def test_the_generators_server_has_its_image_pinned_too(self):
+        # A container whose image isn't pinned at the start is refused (suitekit/ns.py image_id).
+        self.generate(self.SAVED, 1007)
+        (images,), _ = self.runtime.pin.call_args
+        self.assertEqual(images, ["eclipse-temurin:11-jre", "the server's image"])
 
     def test_a_generation_that_broke_inside_is_failed_though_the_driver_ends_with_0(self):
         for what, log, statements, says in (
