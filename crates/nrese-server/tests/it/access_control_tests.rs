@@ -1213,6 +1213,87 @@ default_graph = "read"
     Ok(())
 }
 
+/// The graphs `GET /api/v1/repositories/nrese/graphs` lists to `roles`, in its order, each with
+/// its statements: `default` for the default graph, `_:` for one a blank node names.
+async fn graph_sizes(
+    app: &axum::Router,
+    roles: &[&str],
+) -> Result<Vec<(String, u64)>, Box<dyn std::error::Error>> {
+    let uri = "/api/v1/repositories/nrese/graphs";
+    let (status, body) = send(app, roles, Method::GET, uri, None, "").await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: Vec<serde_json::Value> = serde_json::from_str(&body)?;
+    let size = |entry: &serde_json::Value| -> Result<_, Box<dyn std::error::Error>> {
+        let name = match entry["graph"].as_str() {
+            None => "default",
+            Some(blank) if blank.starts_with("_:") => "_:",
+            Some(iri) => iri,
+        };
+        let statements = entry["statements"].as_u64().ok_or("no count")?;
+        Ok((name.to_owned(), statements))
+    };
+    listed.iter().map(size).collect()
+}
+
+/// Spec: docs/ops/http-api.md: `GET …/graphs` lists "the graphs with statements the requester
+/// may read, each with its number of asserted statements"; a graph a blank node names is in no
+/// policy's set (`GraphPatterns::allows_graph`). So a reader of some graphs is listed neither a
+/// named graph it can't read, nor a default graph it can't, nor a blank node's, and an empty
+/// list where the store holds nothing else. The reader of every graph is listed them all.
+#[tokio::test]
+async fn graph_sizes_list_only_the_graphs_the_requester_reads()
+-> Result<(), Box<dyn std::error::Error>> {
+    let quads = |graph: &str, count: usize| -> String {
+        (0..count)
+            .map(|i| format!("<{EX}s> <{EX}p> \"{i}\" {graph} .\n"))
+            .collect()
+    };
+    let (public, secret) = (format!("{EX}g/pub/1"), format!("{EX}g/secret"));
+    let hidden = quads("", 4) + &quads(&format!("<{secret}>"), 3) + &quads("_:g", 1);
+    let own = quads(&format!("<{public}>"), 2);
+    let listed = |sizes: &[(&str, u64)]| -> Vec<(String, u64)> {
+        (sizes.iter().map(|&(graph, n)| (graph.to_owned(), n))).collect()
+    };
+    let (default, public) = (("default", 4), (public.as_str(), 2));
+    let (secret, blank) = ((secret.as_str(), 3), ("_:", 1));
+    // What the store holds, and what each is listed: the reader of every graph, `analyst`
+    // (the default graph and `g/pub/*`) and `public` (`g/pub/*` alone).
+    let rows = [
+        (
+            hidden.clone() + &own,
+            listed(&[default, public, secret, blank]),
+            listed(&[default, public]),
+            listed(&[public]),
+        ),
+        (
+            hidden,
+            listed(&[default, secret, blank]),
+            listed(&[default]),
+            Vec::new(),
+        ),
+    ];
+    for (data, every, analyst, public) in rows {
+        let app = app()?;
+        let (uri, media) = (
+            "/repositories/nrese/statements",
+            Some("application/n-quads"),
+        );
+        let (status, body) = send(&app, &["nrese.admin"], Method::POST, uri, media, &data).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let told = (
+            graph_sizes(&app, &["nrese.admin"]).await?,
+            graph_sizes(&app, &["analyst"]).await?,
+            graph_sizes(&app, &["public"]).await?,
+        );
+        assert_eq!(
+            told,
+            (every, analyst, public),
+            "every graph, analyst, public"
+        );
+    }
+    Ok(())
+}
+
 /// Whether a query's results announce RDF 1.2 (the media type's `version`, JSON's
 /// `version` member, `VERSION "1.2"` first in a graph result) tells a reader nothing of a
 /// graph it can't read: a triple term only there, or derived only from there, is announced

@@ -575,7 +575,7 @@ impl<'v> ReadView for ReverseProbe<'v> {
 /// SHACL design §7: full validation for a cycle only when an active target can
 /// reach it through active shapes.
 #[test]
-fn only_cycles_reachable_from_an_active_target_need_full_validation() {
+fn checkout_only_cycles_reachable_from_an_active_target_need_full_validation() {
     const LUBM: &str = include_str!("../../../../benches/fast/shapes/lubm.ttl");
     let detached_cycle = "
         <urn:loop> a sh:NodeShape ; sh:node <urn:loop> .

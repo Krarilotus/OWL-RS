@@ -280,3 +280,13 @@ fn a_property_limits_a_search_under_graph_variable_in_each_graph() {
         table(&[&["g1", "span"], &["g2", "arch"]])
     );
 }
+
+/// Spec: SPARQL 1.1 §18.6: `GRAPH ?g { P }` joins P's solutions in each graph with `?g` bound to it,
+/// so in P itself `?g` has a value only where P gives it one. An option no search has gives none.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_graph_s_name_has_no_value_from_an_option_no_search_has() {
+    let query =
+        "SELECT ?o ?g { GRAPH ?g { ?o bds:search \"alpha\" ; bds:nosuch ?g FILTER(BOUND(?g)) } }";
+    assert_eq!(rows(&engine(), query, &QueryOptions::default()), table(&[]));
+}

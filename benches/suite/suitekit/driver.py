@@ -35,8 +35,8 @@ from collections.abc import Mapping
 from functools import cached_property
 from pathlib import Path
 
-from .adapters import ADAPTERS, Context, Endpoint, Nrese, adapter, count_all, timed_out
-from . import hosts, ns
+from .adapters import ADAPTERS, Context, Endpoint, Nrese, NreseOxigraph, adapter, count_all, timed_out
+from . import clib, hosts, ns
 from .answers import Recorder, capped_post
 from .runtime import (KINDS, ApptainerRuntime, DockerRuntime, DryRuntime, Mount, ProcessRuntime, RootfsRuntime,
                       run_quiet, shell)
@@ -1080,11 +1080,16 @@ class Suite:
         if not self.ensure_images(images):
             return 1
         # Every image the run's containers use, resolved to its ID now, before anything is timed
-        # (ns.pin_images): one that can't be stops the run; none is pulled or re-resolved later.
+        # (ns.pin_images): one that can't be stops the run; none is pulled or re-resolved later. So does
+        # a build named by the job whose server wouldn't start in NRESE's image (clib.py).
         if self.args.runtime == "docker" and not self.args.dry_run:
             try:
                 ns.pin_images(list(images), self.root)
-            except ns.ImageError as error:
+                # nrese-oxigraph is an Nrese too, on a build of its own.
+                if nrese := next((system for _, _, system, _ in chosen
+                                  if isinstance(system, Nrese) and not isinstance(system, NreseOxigraph)), None):
+                    clib.refuse_newer(["release/nrese-server"], nrese.rust_image(ctx), self.root, "suite")
+            except (ns.ImageError, clib.TooNew) as error:
                 self.say(f"images: {error}")
                 return 1
         if self.manifest and self.args.runtime == "docker":

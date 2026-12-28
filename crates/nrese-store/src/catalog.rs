@@ -557,6 +557,53 @@ fn valid(id: &str) -> bool {
         && !device
 }
 
+/// The entries of the folder of repositories `root`; `None` where nothing is at its path (no
+/// repositories). Any other error of the listing, whole or of one entry, ends the start (a link
+/// there whose target is missing too): a repository whose entry can't be read would be neither
+/// served nor listed unavailable.
+fn listing(root: &std::path::Path) -> Result<Option<Vec<std::fs::DirEntry>>, CatalogError> {
+    let unlisted = |error: std::io::Error| {
+        CatalogError::Store(format!(
+            "{}: {error}; its repositories can't be listed, so the server doesn't start. Repair: let the server's user read that folder, mount or restore what a link at its path leads to, or move what lies at its path out of the way, then start again",
+            root.display()
+        ))
+    };
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match removal::present(root) {
+                Ok(false) => Ok(None),
+                Ok(true) => Err(unlisted(error)),
+                Err(error) => Err(unlisted(error)),
+            };
+        }
+        Err(error) => return Err(unlisted(error)),
+    };
+    #[cfg(test)]
+    let entries = entries.map(removal::tests::listed);
+    entries
+        .collect::<std::io::Result<_>>()
+        .map(Some)
+        .map_err(unlisted)
+}
+
+/// Why the entry `path` of `repositories/`, whose kind can't be told, isn't opened, and how to
+/// repair it.
+fn untold(path: &std::path::Path, error: &std::io::Error) -> String {
+    format!(
+        "{}: {error}; whether it is a repository's folder can't be told, so it isn't opened. Repair: mount or restore what a link at that path leads to, or move it out of the way, then start again",
+        path.display()
+    )
+}
+
+/// Why the entry `path` of `repositories/`, an empty folder, isn't opened, and how to repair it.
+fn empty(path: &std::path::Path) -> String {
+    format!(
+        "{}: the folder is empty, so it isn't opened as a repository (a volume that belongs there may not be mounted). Repair: mount the volume that belongs there and start again, or delete the repository",
+        path.display()
+    )
+}
+
 /// Whether a directory of `repositories/` named `id` is a repository an earlier version
 /// created: letters, digits, `-`, `_` and `.`, at most 64, not `.` or `..` (the rule
 /// before 3 October 2026). It is opened as it is, though [`valid`] refuses new ones like it
@@ -578,7 +625,12 @@ impl Catalog {
     /// ([`Effective`]: its own reasoning, and its store's modes), and on disk the others found
     /// under `repositories/` of its data directory (one that fails to open is logged and listed
     /// unavailable, with why: [`Self::unavailable`]). The default's own reasoning is the default's alone: the others keep the
-    /// server's.
+    /// server's. A folder `repositories/` that is there but can't be listed, whole or one of
+    /// its entries, is an error ([`CatalogError::Store`], naming the folder), a link there whose
+    /// target is missing too; an entry with a repository's name of which it can't be told whether
+    /// it is a folder (a link whose target is missing, a folder that can't be searched) is decided
+    /// by its removal marks as any other, and where it would be opened, listed unavailable, with
+    /// its path and why.
     pub fn open(store: StoreService, reasoner: ReasonerService) -> Result<Self, CatalogError> {
         let template = store.config().clone();
         let runtime = Arc::clone(store.runtime());
@@ -613,13 +665,12 @@ impl Catalog {
             rebuild_hold: Arc::default(),
         };
         if let Some(root) = &repositories.root
-            && let Ok(entries) = std::fs::read_dir(root)
+            && let Some(entries) = listing(root)?
         {
             // Once, before anything is cleared or swept: what earlier runs did here is durable.
             let synced = crate::metadata::sync(root)
                 .inspect_err(|error| tracing::warn!(dir = %root.display(), %error, "folder not synced: no old trash deleted and no removal mark beside no directory cleared at this start"))
                 .is_ok();
-            let entries: Vec<_> = entries.flatten().collect();
             let name = |entry: &std::fs::DirEntry| entry.file_name().to_str().map(str::to_owned);
             // Removals that didn't finish (files still held when they ran): finished now.
             for entry in entries
@@ -649,13 +700,41 @@ impl Catalog {
                 let Some(id) = name(&entry) else {
                     continue;
                 };
-                if !existing(&id) || !entry.path().is_dir() || !decided.insert(key(&id)) {
+                if !existing(&id) {
+                    continue;
+                }
+                // Skipped only where known to be no folder; where that can't be told (a link
+                // whose target is missing, a folder that can't be searched), its marks decide,
+                // and one to be opened is listed unavailable.
+                let folder = std::fs::metadata(entry.path());
+                if folder.as_ref().is_ok_and(|kind| !kind.is_dir()) || !decided.insert(key(&id)) {
                     continue;
                 }
                 match removal::decide(root, &id, synced) {
                     Decision::Open => {}
                     Decision::Gone => continue,
                     Decision::Unavailable(why) => {
+                        unavailable(id, why);
+                        continue;
+                    }
+                }
+                if let Err(error) = folder {
+                    unavailable(id, untold(&entry.path(), &error));
+                    continue;
+                }
+                // A folder that holds nothing (a volume not mounted there, a creation cut off
+                // before its settings) is no repository: opened, writes would land in it.
+                match std::fs::read_dir(entry.path()).map(|mut inside| inside.next().is_none()) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        unavailable(id, empty(&entry.path()));
+                        continue;
+                    }
+                    Err(error) => {
+                        let why = format!(
+                            "{}: {error}; the folder can't be read, so it isn't opened",
+                            entry.path().display()
+                        );
                         unavailable(id, why);
                         continue;
                     }

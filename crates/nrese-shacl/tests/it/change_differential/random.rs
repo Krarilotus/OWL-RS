@@ -131,7 +131,7 @@ fn fixture_dir(outer: &str, selector: &str) -> PathBuf {
         .collect();
     std::env::var_os("FLEET_OUT")
         .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from)
-        .join("shacl-change-differential/random_changes")
+        .join("shacl-change-differential/seeded_random_changes")
         .join(safe)
 }
 
@@ -155,7 +155,7 @@ pub(super) fn replay(test: &str, outer: &str, case: &str) -> String {
 /// Runs the draws, or the draw or saved case `NRESE_SHACL_CASE` names. A matrix row's
 /// selector runs that row, so every selector runs a case or fails.
 pub(super) fn run() {
-    let outer = std::env::var("NRESE_FUZZ_SEED").unwrap_or_else(|_| "0".into());
+    let outer = nrese_seed::seed().unwrap_or(0).to_string();
     let selector = std::env::var("NRESE_SHACL_CASE").ok();
     let replaying = selector.is_some();
     type Draw = (String, Case, Option<String>);
@@ -207,7 +207,7 @@ pub(super) fn run() {
         let verdict = check(case, selector, &gaps);
         // A saved fixture must still show what it recorded.
         if let (Some(recorded), Verdict::Pass { .. }) = (recorded, &verdict) {
-            let replay = replay("random_changes", &outer, selector);
+            let replay = replay("seeded_random_changes", &outer, selector);
             failures.push(format!(
                 "{replay}\nchanged: the saved case recorded {recorded}, now it shows none"
             ));
@@ -222,7 +222,7 @@ pub(super) fn run() {
                 repeating += usize::from(excused);
             }
             Verdict::Fail(signature) => {
-                let replay = replay("random_changes", &outer, selector);
+                let replay = replay("seeded_random_changes", &outer, selector);
                 let changed = (recorded.as_ref())
                     .filter(|recorded| **recorded != signature)
                     .map(|recorded| format!("\nchanged: the saved case recorded {recorded}"))
@@ -235,7 +235,7 @@ pub(super) fn run() {
                     let shrunk = shrink::shrink(case, &signature);
                     let minimal = dir.join("minimal.toml");
                     let saved = format!("saved:{}", minimal.display());
-                    let command = self::replay("random_changes", &outer, &saved);
+                    let command = self::replay("seeded_random_changes", &outer, &saved);
                     save(
                         &dir,
                         "minimal.toml",

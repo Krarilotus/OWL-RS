@@ -175,7 +175,7 @@ fn memory_with_room() -> Option<std::path::PathBuf> {
 
 pub fn minimal_fixture_path() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/ontologies/minimal_services.ttl")
+        .join("../nrese-store/tests/fixtures/minimal_services.ttl")
 }
 
 pub async fn body_text(
