@@ -449,10 +449,19 @@ fn path_is_substituted_only_as_a_predicate() {
     }
 }
 
-/// `MINUS`, `VALUES`, `SERVICE` and a subquery that leaves out a pre-bound variable make a
-/// query ill-formed wherever they stand (SHACL §5.6.2): here in an `EXISTS`, in each place
-/// that takes an expression and under the patterns that hold others. The same places take an
-/// `EXISTS` without them, and one whose subquery projects `$this`.
+/// What makes the shapes graph of `shapes` ill-formed; nothing if it compiles.
+fn problems(shapes: &str) -> Vec<String> {
+    let engine = engine("ex:a ex:p ex:b .", shapes);
+    let snapshot = engine.snapshot();
+    let errors = compile(&snapshot, shapes_selection(&snapshot)).err();
+    let errors = errors.into_iter().flatten();
+    errors.map(|error| error.message).collect()
+}
+
+/// `MINUS`, `VALUES`, `SERVICE`, `AS` of a pre-bound variable and a subquery that leaves one
+/// out make a query ill-formed wherever they stand (SHACL Appendix A): here in an `EXISTS`, in
+/// each place that takes an expression and under the patterns that hold others. The same
+/// places take an `EXISTS` without them, and one whose subquery projects `$this`.
 #[test]
 fn forbidden_forms_are_ill_formed_in_every_place_of_a_query() {
     let places = [
@@ -483,6 +492,10 @@ fn forbidden_forms_are_ill_formed_in_every_place_of_a_query() {
         ("VALUES ?x { 1 }", Some("uses VALUES")),
         ("SERVICE ex:s { ?x ex:p ?y }", Some("uses SERVICE")),
         (
+            "BIND(1 AS $this)",
+            Some("binds the pre-bound variable ?this"),
+        ),
+        (
             "{ SELECT ?x { ?x ex:p ?y } }",
             Some("has a subquery that doesn't project ?this"),
         ),
@@ -493,20 +506,10 @@ fn forbidden_forms_are_ill_formed_in_every_place_of_a_query() {
     for place in places {
         for (form, problem) in forms {
             let query = place.replace("EXPR", &format!("EXISTS {{ {form} }}"));
-            let engine = engine(
-                "ex:a ex:p ex:b .",
-                &format!(
-                    "ex:S sh:targetNode ex:a ; sh:sparql [ sh:select
-                       '''PREFIX ex: <http://example.com/> {query}''' ] ."
-                ),
-            );
-            let snapshot = engine.snapshot();
-            let found: Vec<String> = compile(&snapshot, shapes_selection(&snapshot))
-                .err()
-                .into_iter()
-                .flatten()
-                .map(|error| error.message)
-                .collect();
+            let found = problems(&format!(
+                "ex:S sh:targetNode ex:a ; sh:sparql [ sh:select
+                   '''PREFIX ex: <http://example.com/> {query}''' ] ."
+            ));
             let right = match problem {
                 Some(problem) => found.iter().any(|message| message.contains(problem)),
                 None => found.is_empty(),
@@ -522,6 +525,46 @@ fn forbidden_forms_are_ill_formed_in_every_place_of_a_query() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// Every subquery of an `ASK` validator projects `$this`, `$value` and the component's
+/// parameters (SHACL Appendix A), its first and one that is all of its pattern included; the
+/// `ASK` itself projects nothing and needn't name them.
+#[test]
+fn an_ask_validators_subqueries_project_what_is_pre_bound() {
+    for (query, problem) in [
+        ("ASK { $this ex:p $value }", None),
+        ("ASK { FILTER($value = $p1) }", None),
+        (
+            "ASK { { SELECT $this $p1 $value { $this ex:p $value } } }",
+            None,
+        ),
+        ("ASK { { SELECT ?x { ?x ex:p ?y } } }", Some("?this")),
+        ("ASK { SELECT ?x { ?x ex:p ?y } }", Some("?this")),
+        (
+            "ASK { { SELECT $this $value { $this ex:p $value } } }",
+            Some("?p1"),
+        ),
+        (
+            "ASK { { SELECT $this $p1 { $this ex:p ?y } } }",
+            Some("?value"),
+        ),
+        (
+            "ASK { FILTER EXISTS { SELECT $this $p1 { $this ex:p ?y } } }",
+            Some("?value"),
+        ),
+    ] {
+        let found = problems(&format!(
+            "ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path ex:p1 ] ;
+               sh:validator [ a sh:SPARQLAskValidator ; sh:ask
+                 '''PREFIX ex: <http://example.com/> {query}''' ] .
+             ex:S a sh:NodeShape ; sh:targetNode ex:a ; ex:p1 1 ."
+        ));
+        let expected = problem.map(|missing| {
+            format!("a SPARQL query has a subquery that doesn't project {missing} (SHACL §5.6.2)")
+        });
+        assert_eq!(found, Vec::from_iter(expected), "{query}");
+    }
 }
 
 /// SHACL-SPARQL reads the statements Core reads: a shapes graph left out of the data is
