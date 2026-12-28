@@ -9,8 +9,8 @@
 //!
 //! A geodesic costs as much as a dozen looks by a formula that is off by less than [`OFF`]. So the
 //! shapes are searched by the formula, and only the places that can still be the nearest are
-//! measured ([`Finalists`]). On sides of many degrees a few millionths of the distance can be lost,
-//! else nothing that a number shows.
+//! measured ([`Finalists`]). On sides of many degrees a few hundred-thousandths of the
+//! distance can be lost, else nothing that a number shows.
 
 use geo::{
     BoundingRect, Coord, CoordsIter, Distance, Geodesic, GeodesicBearing, Geometry,
@@ -271,7 +271,8 @@ impl Place {
         let sum = (3.0 * ratio - 1.0) / (1.0 + ahead) * ((sin + corner_sin) / 2.0).powi(2);
         let difference = (3.0 * ratio + 1.0) * (1.0 + ahead) / (across * across)
             * ((sin - corner_sin) / 2.0).powi(2);
-        let metres = RADIUS * way * (1.0 + FLATTENING * (sum - difference));
+        // Below a nanometre `difference` is rounding, and can take it below 0.
+        let metres = (RADIUS * way * (1.0 + FLATTENING * (sum - difference))).max(0.0);
         (metres, [east / across, north / across])
     }
 
@@ -504,25 +505,19 @@ mod tests {
             ((state >> 33) as f64 / f64::from(1u32 << 31) * 2.0 - 1.0) * most
         };
         let mut apart = 0;
-        for case in 0..360 {
+        for case in 0..240 {
             let size = [0.01, 1.0, 12.0, 60.0][case % 4];
-            let middle = [180.0 * f64::from(u8::from(case / 4 % 2 == 0)), random(89.0)];
-            let mut line = || {
+            // About the 180th meridian one line is given a whole turn further west.
+            let (middle, turn) = [(180.0, 360.0), (0.0, 0.0)][case / 4 % 2];
+            let latitude = random(89.0);
+            let mut line = |x: f64| {
                 let points = (0..3).map(|_| {
-                    let x = middle[0] + random(size);
-                    let y = (middle[1] + random(size)).clamp(-90.0, 90.0);
-                    [if x > 180.0 { x - 360.0 } else { x }, y]
+                    let x = x + random(size);
+                    [x, (latitude + random(size)).clamp(-90.0, 90.0)]
                 });
                 LineString::from(points.collect::<Vec<_>>())
             };
-            // A line that jumps over the 180th meridian goes round the globe in degrees: left out.
-            let [a, b] = [line(), line()];
-            if [&a, &b]
-                .iter()
-                .any(|l| l.lines().any(|s| s.dx().abs() > 180.0))
-            {
-                continue;
-            }
+            let [a, b] = [line(middle), line(middle - turn)];
             let spread = |l: &LineString<f64>| -> Vec<Point<f64>> {
                 let on = |s: Line<f64>| {
                     (0..=24).map(move |i| Point(s.start + s.delta() * (f64::from(i) / 24.0)))
@@ -651,6 +646,7 @@ mod tests {
     fn a_place_on_a_side_but_for_rounding_is_at_it() {
         for (places, side) in [
             ("POINT(4.34 48.7)", "LINESTRING(5.4 48.6, 3.28 48.8)"),
+            ("POINT(19.5 28.6)", "LINESTRING(18.3 30.2, 21.9 25.4)"),
             (
                 "MULTIPOINT((2.1 8.6), (2.1 7.6), (2.1 6.6), (2.1 5.6), (2.1 4.6), (2.1 3.6), (2.1 2.6), (2.1 1.6), (2.1 0.6))",
                 "LINESTRING(0 0, 7 2)",
