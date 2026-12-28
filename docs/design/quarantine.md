@@ -150,11 +150,12 @@ text is a whole document.
   and is removed. If the file can't be made durable under its waiting name, the load is
   refused and publishes nothing.
   A refused load takes its waiting file away at once: the next commit takes the revision
-  it waited for. It empties the file and syncs it, then removes it; an empty waiting file
-  is a withdrawn one. If neither works, the refusal is told as it is and the log names
-  the file at error level: after a restart, its statements may be listed although the
-  load never was. The same holds for a crash in the moment between a refusal by the
-  engine and the withdrawal, where another commit took the writer's place first.
+  it waited for. It empties the file and syncs it, then removes it (an empty `quarantine/`
+  may stay); an empty waiting file is a withdrawn one. If neither works, the refusal is
+  told as it is and the log names the file at error level: after a restart, its statements
+  may be listed although the load never was. The same holds for a crash in the moment
+  between a refusal by the engine and the withdrawal, where another commit took the
+  writer's place first.
   Where the load's outcome is unknown, the file waits, and so does the store, which takes
   no commit until it opens again. Each start decides about every waiting file before
   anything commits: where the store holds its revision the file is renamed to its listed

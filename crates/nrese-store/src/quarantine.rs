@@ -319,13 +319,6 @@ impl Quarantine {
                 let Some((load, revision)) = waiting_for(&path) else {
                     continue;
                 };
-                #[cfg(test)]
-                if tests::FAIL_DECISION.get() {
-                    return Err(io::Error::other(
-                        "the decision's rename or removal failed (a test's)",
-                    )
-                    .into());
-                }
                 // Empty: a refused load's, withdrawn ([`Collector::withdraw`]).
                 if fs::metadata(&path)?.len() > 0 && holds_load(recovered, revision) {
                     nrese_engine::place::rename(&path, &dir.join(format!("load-{load}.jsonl")))?;
@@ -345,7 +338,7 @@ impl Quarantine {
                 state.counted.insert(load.unwrap_or_default().to_owned());
             }
             let resolutions = dir.join(RESOLUTIONS);
-            if resolutions.exists() {
+            if resolutions.try_exists()? {
                 let mut beyond = false;
                 // The bytes the log keeps of an unfinished last record, and whether a newline
                 // ends them: framed before any append.
@@ -500,7 +493,11 @@ impl Quarantine {
         mut wanted: impl FnMut(&QuarantinedStatement, Option<&Resolution>) -> bool,
         mut f: impl FnMut(QuarantineItem) -> bool,
     ) -> StoreResult<()> {
-        let Some(dir) = self.dir.as_ref().filter(|dir| dir.exists()) else {
+        let present = match &self.dir {
+            Some(dir) => dir.try_exists()?,
+            None => false,
+        };
+        let Some(dir) = self.dir.as_ref().filter(|_| present) else {
             // None is ever taken out of those held.
             let held = self.state().held.len();
             for n in 0..held {
@@ -1769,9 +1766,6 @@ mod tests {
             const { std::cell::Cell::new(false) };
         /// Taking back what a failed append wrote fails.
         pub(super) static FAIL_TAKE_BACK: std::cell::Cell<bool> =
-            const { std::cell::Cell::new(false) };
-        /// An open's rename or removal of a waiting file fails.
-        pub(super) static FAIL_DECISION: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
         /// The process stops (exits with [`STOPPED`], nothing unwound) at this point of a
         /// readmission.
@@ -3268,8 +3262,8 @@ mod tests {
     }
 
     /// A store in `dir` whose one load's file, of two records, waits instead of being listed:
-    /// the store's directory, the load, a writer of its file waiting for a revision, and the
-    /// store's revision.
+    /// the store's directory, a writer of its file waiting for a revision, and the store's
+    /// revision.
     fn a_store_whose_load_waits(dir: &Path) -> (PathBuf, impl Fn(u64), u64) {
         let store_dir = dir.join("store");
         let [id, _] = quarantined(&store_dir, dir);
@@ -3289,9 +3283,27 @@ mod tests {
         (store_dir, wait, revision)
     }
 
+    /// The one waiting file in the quarantine directory `quarantine`, and its load.
+    fn the_waiting_file(quarantine: &Path) -> (PathBuf, String) {
+        let waiting: Vec<_> = fs::read_dir(quarantine)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter_map(|path| {
+                let load = waiting_for(&path)?.0.to_owned();
+                Some((path, load))
+            })
+            .collect();
+        let [one] = &waiting[..] else {
+            panic!("{waiting:#?}");
+        };
+        one.clone()
+    }
+
     /// Spec (docs/design/quarantine.md, section 3): "A rename or removal that fails there
-    /// fails the start; the next one decides." For a file kept (its rename fails) and one
-    /// dropped (its removal fails): the open fails, and the next one lists what it decides.
+    /// fails the start; the next one decides." For a file kept, whose rename fails (a
+    /// directory has its listed name), and one dropped, whose removal fails (a directory has
+    /// its name): the open fails; once the directory is gone, the next one lists what it
+    /// decides.
     #[test]
     fn an_open_whose_decision_fails_fails_and_the_next_decides() {
         let mut wrong = Vec::new();
@@ -3299,12 +3311,23 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let (store_dir, wait, revision) = a_store_whose_load_waits(dir.path());
             wait(revision + later);
+            let (waiting, load) = the_waiting_file(&store_dir.join(DIR));
+            let in_the_way = match later {
+                0 => store_dir.join(DIR).join(format!("load-{load}.jsonl")),
+                _ => {
+                    fs::remove_file(&waiting).unwrap();
+                    waiting.clone()
+                }
+            };
+            fs::create_dir(&in_the_way).unwrap();
+            fs::write(in_the_way.join("inside"), "x").unwrap();
             let open = || crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir));
-            FAIL_DECISION.set(true);
-            let failed = open().is_err();
-            FAIL_DECISION.set(false);
-            if !failed {
+            if open().is_ok() {
                 wrong.push(format!("{row}: the open whose decision failed opened"));
+            }
+            fs::remove_dir_all(&in_the_way).unwrap();
+            if later > 0 {
+                wait(revision + later);
             }
             let found = open()
                 .unwrap()
@@ -3317,6 +3340,123 @@ mod tests {
                     found.len()
                 ));
             }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec (docs/design/quarantine.md, section 3: "then the directory is synced, whether
+    /// anything waited or not, so that a decision whose sync failed is made durable by the next
+    /// start"). A quarantine without a resolutions log: the open that decides fails with its
+    /// directory's sync; the next one, nothing waiting any more, fails as well while the sync
+    /// fails, and opens once it works.
+    #[test]
+    fn every_open_syncs_the_quarantine_also_where_nothing_waits() {
+        use nrese_engine::fault_points::fail_dir_sync_of;
+        let dir = tempfile::tempdir().unwrap();
+        let (store_dir, wait, revision) = a_store_whose_load_waits(dir.path());
+        wait(revision);
+        let quarantine = store_dir.join(DIR);
+        assert!(
+            !quarantine.join(RESOLUTIONS).exists(),
+            "the set-up: no resolutions log"
+        );
+        let open = || crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir));
+        fail_dir_sync_of(Some((&quarantine, io::ErrorKind::Other)));
+        let rows = ["the open that decides", "the next open"].map(|row| (row, open().is_ok()));
+        fail_dir_sync_of(None);
+        let mut wrong: Vec<_> = rows
+            .iter()
+            .filter(|(_, opened)| *opened)
+            .map(|(row, _)| format!("{row}: opened with its directory's sync failing"))
+            .collect();
+        match open() {
+            Ok(store) if store.quarantine().list(&Default::default()).unwrap().len() == 2 => {}
+            Ok(_) => wrong.push("once the sync works: not the two statements".to_owned()),
+            Err(error) => wrong.push(format!("once the sync works: {error}")),
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Whether the quarantine directory `quarantine` has a waiting file with records in it.
+    fn a_file_waits(quarantine: &Path) -> bool {
+        let entries = fs::read_dir(quarantine).into_iter().flatten().flatten();
+        entries.map(|entry| entry.path()).any(|path| {
+            waiting_for(&path).is_some() && fs::metadata(&path).is_ok_and(|m| m.len() > 0)
+        })
+    }
+
+    /// Spec (docs/design/quarantine.md, section 3): "A refused load takes its waiting file away
+    /// at once: the next commit takes the revision it waited for." Withdrawn before anything
+    /// else of the load goes on: where its records can't be made durable, before a second load
+    /// that waits for the writer's place gets it; where its publication is refused, before the
+    /// load releases its memory.
+    #[test]
+    fn a_refused_loads_list_is_withdrawn_before_anything_else_goes_on() {
+        let request = |file: &Path| crate::BulkLoadRequest {
+            files: vec![file.to_owned()],
+            replace: false,
+            graph: crate::GraphTarget::DefaultGraph,
+            invalid: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (mixed, valid) = (dir.path().join("mixed.nt"), dir.path().join("valid.nt"));
+        fs::write(&mixed, MIXED_LOAD).unwrap();
+        fs::write(&valid, "<urn:b> <urn:p> \"second\" .\n").unwrap();
+        let mut wrong = Vec::new();
+
+        // Its records can't be made durable; a second load waits for the writer's place.
+        let store_dir = dir.path().join("staged");
+        let quarantine = store_dir.join(DIR);
+        let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let seen = std::thread::scope(|scope| {
+            let (first, valid, quarantine) = (&store, &valid, quarantine.clone());
+            let second = scope.spawn(move || {
+                gone.recv_timeout(std::time::Duration::from_secs(60)).ok()?;
+                let (tell, told) = std::sync::mpsc::channel();
+                crate::service::hooks::BEFORE_LOAD_READS.set(Some(Box::new(move || {
+                    let _ = tell.send(a_file_waits(&quarantine));
+                })));
+                first.bulk_load(&request(valid)).unwrap();
+                told.recv().ok()
+            });
+            crate::service::hooks::AFTER_INVALIDATION.set(Some(Box::new(move || {
+                let _ = go.send(());
+                // Time for the second load to wait for the writer's place.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            })));
+            store.quarantine().fail_next_placement_sync();
+            let refused = store.bulk_load(&request(&mixed));
+            assert!(
+                refused.is_err(),
+                "the set-up: the first load is refused: {refused:?}"
+            );
+            second.join().unwrap()
+        });
+        match seen {
+            Some(false) => {}
+            Some(true) => wrong.push("a list waits when the second load gets the writer's place"),
+            None => wrong.push("the set-up: the second load never started"),
+        }
+
+        // Its publication is refused.
+        let store_dir = dir.path().join("refused");
+        let quarantine = store_dir.join(DIR);
+        let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        crate::service::hooks::REFUSE_PUBLICATION.set(true);
+        crate::service::hooks::BEFORE_MEMORY_RELEASE.set(Some(Box::new(move || {
+            let _ = tell.send(a_file_waits(&quarantine));
+        })));
+        let refused = store.bulk_load(&request(&mixed));
+        assert!(
+            refused.is_err(),
+            "the set-up: the load is refused: {refused:?}"
+        );
+        match told.try_recv() {
+            Ok(false) => {}
+            Ok(true) => wrong.push("a list waits when the refused load releases its memory"),
+            Err(_) => wrong.push("the set-up: the load never reached its memory's release"),
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }

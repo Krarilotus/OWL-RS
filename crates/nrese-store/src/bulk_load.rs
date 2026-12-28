@@ -346,6 +346,16 @@ pub(crate) fn bulk_load(
             }
             let certificate = load.snapshot().certificate().cloned();
             quad_count = load.snapshot().len_in(ReadModel::Asserted);
+            #[cfg(test)]
+            let adopted = match crate::service::hooks::REFUSE_PUBLICATION.take() {
+                true => {
+                    drop(load);
+                    let refused = std::io::Error::other("the publication was refused (a test's)");
+                    Err(StoreError::Io(refused))
+                }
+                false => load.adopt(certificate).map_err(StoreError::from),
+            };
+            #[cfg(not(test))]
             let adopted = load.adopt(certificate).map_err(StoreError::from);
             // Refused: withdrawn before anything else, the writer's place free again.
             if let (Some(collector), Err(error)) = (&collector, &adopted)
@@ -364,6 +374,8 @@ pub(crate) fn bulk_load(
     let repaired = (published || summary.is_ok()).then(|| repairs.finish());
     let repaired = repaired.unwrap_or_default();
     progress.repaired.store(repaired.count, Ordering::Relaxed);
+    #[cfg(test)]
+    crate::service::hooks::run(&crate::service::hooks::BEFORE_MEMORY_RELEASE);
     memory::release_all();
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::BEFORE_QUARANTINE_COMMIT);
