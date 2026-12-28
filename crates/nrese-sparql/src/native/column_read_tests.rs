@@ -705,3 +705,15 @@ fn a_range_read_hands_its_join_a_table_without_spare_room() {
         assert!(matches!(rows, Ok(0)), "{limit:?}: {rows:?}");
     }
 }
+
+/// No rows have a column for each name once, in the order they are named, however many there are.
+#[test]
+fn no_rows_have_each_name_once() {
+    let name = |i: usize| Variable::new_unchecked(format!("v{i}"));
+    for n in [1, 31, 32, 33, 80] {
+        let named = (0..n).chain(0..n).map(name).chain([name(0)]);
+        let none = none_over(named, &[name(n - 1)]);
+        assert_eq!(none.vars, (0..n - 1).map(name).collect::<Vec<_>>());
+        assert_eq!(none.table.width(), n - 1);
+    }
+}

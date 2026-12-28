@@ -9,8 +9,8 @@
 //!   or decoded into the arena before the buffer moves on.
 //! - **Nesting** (`[ … ]`, `( … )`) is recursive, and limited (`max_depth`): hostile input
 //!   gets an error, not a stack overflow.
-//! - **Generated blank nodes** (`[]`, lists) are named from a key random per document and a
-//!   counter, so they can't meet a label the document writes.
+//! - **Generated blank nodes** (`[]`, lists) are named from a key random per document (or the
+//!   caller's) and a counter, and meet no label the document writes ([`Unnamed`]).
 //! - **RDF 1.2** triple terms (`<<( s p o )>>`), reified triples (`<< s p o ~ r >>`) and
 //!   annotations (`s p o ~ r {| … |}`) are terms of the statement's table of triple terms;
 //!   the statement's triples borrow owned copies of them, built once per statement.
@@ -32,7 +32,7 @@ use super::lexer::{
     Brackets, Kind, Lexed, Malformed, Token, characters, lex, malformed, pair, space,
 };
 use super::split::Cut;
-use crate::blank::BlankNodes;
+use crate::blank::{BlankNodes, NameKey, Unnamed};
 use crate::error::{
     MAX_STATEMENT_TEXT, RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition,
 };
@@ -47,6 +47,7 @@ pub(crate) struct TurtleSettings {
     pub(crate) trig: bool,
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
+    pub(crate) unnamed_key: NameKey,
     pub(crate) unchecked: bool,
     pub(crate) language_strings: LanguageStrings,
     pub(crate) max_depth: usize,
@@ -333,9 +334,7 @@ pub(crate) struct TurtleParser<'a, R> {
     settings: TurtleSettings,
     prefixes: HashMap<String, String>,
     base: Option<Iri<String>>,
-    /// The key and counter of generated blank nodes.
-    generated_key: u64,
-    generated: u64,
+    unnamed: Unnamed,
     lookahead: Option<Token>,
     after_string: bool,
     /// Debug builds only, for `resync`'s check: the current statement's `[`, `(`, `<<(`, `<<`
@@ -419,6 +418,9 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         self.input.first_line_chars = cut.column;
         // A byte order mark can only be at the document's start.
         self.started = cut.offset > 0;
+        // Each chunk counts from one: a key of its own keeps their names apart, and no chunk
+        // takes a given key, whose names the others wouldn't know to keep labels from.
+        self.unnamed = Unnamed::new('g', NameKey::Random);
         if !directives.is_empty() {
             let mut header = TurtleParser::from_slice(directives.as_bytes(), self.settings.clone());
             while let Some(step) = header.next_ref() {
@@ -452,10 +454,9 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         Self {
             input,
             base: settings.base.clone(),
+            unnamed: Unnamed::new('g', settings.unnamed_key),
             settings,
             prefixes: HashMap::new(),
-            generated_key: rand_key(),
-            generated: 0,
             lookahead: None,
             after_string: false,
             #[cfg(debug_assertions)]
@@ -1280,7 +1281,9 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         let start = self.arena.len();
         match std::str::from_utf8(&self.input.data()[token.text.clone()]) {
             Ok(label) => {
-                let name = self.settings.blank_nodes.name(label, &mut self.scratch);
+                // Turtle's labels are N-Triples'.
+                let labels = &self.settings.blank_nodes;
+                let name = (self.unnamed).label(label, true, labels, &mut self.scratch);
                 self.arena.push_str(name);
             }
             Err(e) => return Err(self.error(token.text.start + e.valid_up_to(), "invalid UTF-8")),
@@ -1291,12 +1294,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     /// A blank node no label names (`[]`, list nodes).
     fn fresh(&mut self) -> Term {
         let start = self.arena.len();
-        self.generated += 1;
-        let _ = write!(
-            self.arena,
-            "g{:016x}x{}",
-            self.generated_key, self.generated
-        );
+        self.unnamed.name(&mut self.arena);
         Term::Blank(self.span_from(start))
     }
 
@@ -1965,10 +1963,4 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             _ => Term::Static(rdf::NIL),
         })
     }
-}
-
-/// A key random per document, for generated blank nodes.
-fn rand_key() -> u64 {
-    use std::hash::BuildHasher;
-    std::collections::hash_map::RandomState::new().hash_one(0_u8)
 }

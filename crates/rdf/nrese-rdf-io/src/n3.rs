@@ -16,7 +16,7 @@ use nrese_rdf::{
     Triple, Variable,
 };
 
-use crate::blank::BlankNodes;
+use crate::blank::{BlankNodes, NameKey};
 use crate::error::RdfParseError;
 use crate::repair::LanguageStrings;
 use crate::turtle::{TurtleParser, TurtleSettings};
@@ -165,6 +165,7 @@ impl N3Parser {
             trig: false,
             base: self.base_iri.clone(),
             blank_nodes: self.blank_nodes.clone(),
+            unnamed_key: NameKey::Random,
             unchecked: self.unchecked,
             language_strings: LanguageStrings::default(),
             max_depth: self.max_nesting,

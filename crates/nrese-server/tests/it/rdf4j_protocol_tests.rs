@@ -13,7 +13,7 @@ use nrese_store::StoreConfig;
 
 pub(crate) const REPO: &str = "/repositories/nrese";
 
-fn encode(pairs: &[(&str, &str)]) -> String {
+pub(crate) fn encode(pairs: &[(&str, &str)]) -> String {
     serde_urlencoded::to_string(pairs).unwrap()
 }
 

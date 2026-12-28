@@ -803,7 +803,7 @@ fn marks_and_passes(
 /// equality is told no mark, committed and inside a transaction. Neither read's mark goes to
 /// the whole ontology: the store's indexes and the commit's record show there is neither, and
 /// the pending change, a member of a class the base declares, keeps the record
-/// (`Bounds::keeps_record`).
+/// (`bounds::keeps_record`).
 #[test]
 fn a_store_without_annotation_axioms_or_equality_is_marked_without_the_ontology() {
     let (reads, _) = marks_and_passes(
@@ -819,7 +819,7 @@ fn a_store_without_annotation_axioms_or_equality_is_marked_without_the_ontology(
 }
 
 /// Spec (a pending read takes its base's record of what the reader left out only where its
-/// changes keep it, by the tests their commit applies, `Bounds::keeps_record`): a change that
+/// changes keep it, `bounds::keeps_record`): a change that
 /// names a reserved name, changes the schema, says something about the ontology's node, or
 /// gives a property an axiom names a second kind (a literal on an object property) may change
 /// what the reader reads. Its pending read passes once over its own ontology and is told what
@@ -1167,19 +1167,18 @@ fn a_statement_of_a_reification_role_is_told_as_a_fresh_read_tells_it() {
     );
 }
 
-/// Spec (a read inside a transaction takes its base's clean record only where its commit
-/// would carry the record over and every change is on the short list whose effect on the
-/// reader the base's declarations fix, `bounds::listed`): each change found so far to alter
-/// what the reader reports while a carry-over took it is refused (a reified main triple
-/// deleted and inserted again, a retyping deletion and insertion, a statement of a
-/// reification's role, an annotation on the rules route), and so are the list's edges (a
-/// property declared a class too, by the reader's `rdfs:Class`; `owl:Thing` and
-/// `sh:NodeShape` as a subject); the list's own changes, a member of a declared class (one
-/// declared a class twice over too) and a value of a declared object and of a declared data
-/// property, inserted and deleted, take the base's clean record, and are told what their own
-/// ontology tells.
+/// Spec (a read inside a transaction takes its base's clean record only where every change is
+/// plain, a statement the reader takes as an assertion or an annotation and which gives no name
+/// a kind it didn't have, `nrese_owl::all_plain`): each change found so far to alter what the
+/// reader reports is refused (a reified main triple deleted and inserted again, a retyping
+/// deletion and insertion, a statement of a reification's role, a second kind given to a name
+/// that an axiom or an ontology's header uses, a triple term where an individual belongs, a
+/// name read by a structure alone); a member of a class and a value of a property, declared or
+/// used so by a statement that stays, or new to the data, and an annotation, inserted and
+/// deleted, take the base's clean record, and are told what their own ontology tells. With a
+/// second kind in assertions alone counted (the default) and fatal (`dl.treatments`).
 #[test]
-fn a_pending_read_takes_its_bases_record_only_for_changes_on_the_list() {
+fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
     use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
     let iri = |t: &str| {
         let (ns, local) = match t.split_once(':') {
@@ -1194,6 +1193,7 @@ fn a_pending_read_takes_its_bases_record_only_for_changes_on_the_list() {
     let quad = |[s, p, o]: [&str; 3]| {
         let o: Term = match o.strip_prefix('"') {
             Some(value) => Literal::new_simple_literal(value.trim_end_matches('"')).into(),
+            None if o == "<<>>" => nrese_rdf::Triple::new(iri(":a"), iri(":b"), iri(":c")).into(),
             None => iri(o).into(),
         };
         Quad::new(iri(s), iri(p), o, GraphName::DefaultGraph)
@@ -1206,9 +1206,10 @@ fn a_pending_read_takes_its_bases_record_only_for_changes_on_the_list() {
                  owl:annotatedTarget :ann ; rdfs:comment \"since 2020\" ] . ";
     let typed = ":p rdfs:range [ owl:complementOf :C ] . :ont a owl:Ontology ; :p \"v\" . ";
     let rules = ":Pet a owl:Class . :tib a :Pet ; rdfs:label \"tib\" ; owl:versionInfo \"1\" . ";
+    let functional = ":p a owl:FunctionalProperty . ";
     // (the case, the base, inserted, deleted, whether it takes the record)
     type Change = &'static [[&'static str; 3]];
-    let cases: [(&str, String, Change, Change, bool); 15] = [
+    let cases: Vec<(&str, String, Change, Change, bool)> = vec![
         (
             "a member",
             declared.clone(),
@@ -1284,21 +1285,21 @@ fn a_pending_read_takes_its_bases_record_only_for_changes_on_the_list() {
             rules.to_owned(),
             &[[":rex", "rdfs:label", "\"rex\""]],
             &[],
-            false,
+            true,
         ),
         (
             "a version on the rules route",
             rules.to_owned(),
             &[[":tib", "owl:versionInfo", "\"2\""]],
             &[],
-            false,
+            true,
         ),
         (
             "a value of a property declared a class too",
             ":knows a owl:ObjectProperty , rdfs:Class . :tib :knows :ann . ".to_owned(),
             &[[":rex", ":knows", ":bone"]],
             &[],
-            false,
+            true,
         ),
         (
             "a value about owl:Thing",
@@ -1312,7 +1313,7 @@ fn a_pending_read_takes_its_bases_record_only_for_changes_on_the_list() {
             declared.clone(),
             &[["sh:NodeShape", ":owns", ":bone"]],
             &[],
-            false,
+            true,
         ),
         (
             "a member of a class declared twice, as one kind",
@@ -1321,12 +1322,132 @@ fn a_pending_read_takes_its_bases_record_only_for_changes_on_the_list() {
             &[],
             true,
         ),
+        (
+            "the first use of an undeclared property and class",
+            OFF_ROUTE.to_owned(),
+            &[
+                [":rex", ":likes", ":tib"],
+                [":rex", ":name", "\"Rex\""],
+                [":rex", "a", ":Dachshund"],
+            ],
+            &[],
+            true,
+        ),
+        (
+            "a further use of an undeclared property and class",
+            format!("{OFF_ROUTE}:ann :likes :tib ; :name \"Ann\" ; a :Person . "),
+            &[
+                [":rex", ":likes", ":tib"],
+                [":rex", ":name", "\"Rex\""],
+                [":rex", "a", ":Person"],
+            ],
+            &[],
+            true,
+        ),
+        (
+            "one of two uses of an undeclared property deleted",
+            format!("{OFF_ROUTE}:ann :likes :tib . :rex :likes :tib . "),
+            &[],
+            &[[":rex", ":likes", ":tib"]],
+            true,
+        ),
+        (
+            "a literal value of a functional property used with IRIs",
+            format!("{OFF_ROUTE}{functional}:x :p :y . "),
+            &[[":z", ":p", "\"v\""]],
+            &[],
+            false,
+        ),
+        (
+            "a value of a property only a header uses",
+            format!("{OFF_ROUTE}:h a owl:Ontology ; :p \"v\" . "),
+            &[[":x", ":p", "\"w\""]],
+            &[],
+            false,
+        ),
+        (
+            "the first link of a property whose one name as a value is reserved",
+            format!("{OFF_ROUTE}:x :p owl:Thing , \"v\" . "),
+            &[[":y", ":p", ":z"]],
+            &[],
+            false,
+        ),
+        (
+            "the last such link deleted",
+            format!("{OFF_ROUTE}:x :p owl:Thing , \"v\" . :y :p :z . "),
+            &[],
+            &[[":y", ":p", ":z"]],
+            false,
+        ),
+        (
+            "the last literal of a property used with IRIs deleted",
+            format!("{OFF_ROUTE}:x :p :y . :z :p \"v\" . "),
+            &[],
+            &[[":z", ":p", "\"v\""]],
+            false,
+        ),
+        (
+            "two kinds of value in the first use of a property",
+            OFF_ROUTE.to_owned(),
+            &[[":x", ":p", "\"v\""], [":y", ":p", ":z"]],
+            &[],
+            false,
+        ),
+        (
+            "the first value of a property the data names as functional",
+            format!("{OFF_ROUTE}{functional}"),
+            &[[":x", ":p", "\"v\""]],
+            &[],
+            false,
+        ),
+        (
+            "a triple term as a declared object property's value",
+            declared.clone(),
+            &[[":rex", ":owns", "<<>>"]],
+            &[],
+            false,
+        ),
+        (
+            "a triple term as a new property's value",
+            OFF_ROUTE.to_owned(),
+            &[[":rex", ":says", "<<>>"]],
+            &[],
+            false,
+        ),
+        (
+            "a member of a class used as a datatype",
+            format!("{OFF_ROUTE}:age a owl:DatatypeProperty ; rdfs:range :T . "),
+            &[[":x", "a", ":T"]],
+            &[],
+            false,
+        ),
+        (
+            "a statement about the ontology's node",
+            format!("{declared}:h a owl:Ontology . "),
+            &[[":h", ":likes", "\"v\""]],
+            &[],
+            false,
+        ),
     ];
     let mut wrong = Vec::new();
-    for (case, base, inserted, deleted, takes) in cases {
-        let (store, _pipeline) = opened(crate::StoreConfig::in_memory(), &base);
+    let bare = [nrese_owl::Treatment::Counted, nrese_owl::Treatment::Fatal];
+    let settings = bare.map(|two_kinds_bare| crate::StoreConfig {
+        dl: crate::DlConfig {
+            treatments: nrese_owl::Treatments {
+                two_kinds_bare,
+                ..nrese_owl::Treatments::default()
+            },
+            ..crate::DlConfig::default()
+        },
+        ..crate::StoreConfig::in_memory()
+    });
+    let runs = (cases.iter()).flat_map(|case| settings.iter().map(move |config| (case, config)));
+    for ((case, base, inserted, deleted, takes), config) in runs {
+        let (inserted, deleted, takes) = (*inserted, *deleted, *takes);
+        let (store, _pipeline) = opened(config.clone(), base);
         let route = store.dl_bounds().last;
-        if case.ends_with("on the rules route") && route != "rules" {
+        let case = format!("{case}, {:?}", config.dl.treatments.two_kinds_bare);
+        if case.contains("on the rules route") && route != "rules" {
             wrong.push(format!(
                 "{case}: setup: the base is off the rules route ({route})"
             ));
@@ -1341,13 +1462,30 @@ fn a_pending_read_takes_its_bases_record_only_for_changes_on_the_list() {
         for &change in deleted {
             tx.remove(quad(change).as_ref()).unwrap();
         }
-        let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
+        let keeps_record = crate::dl::bounds::transaction_keeps_record(&tx);
         if keeps_record != takes {
             wrong.push(format!(
                 "{case} (from {route}): takes the record: {keeps_record}"
             ));
         }
         if !takes {
+            // What a record taken for these would hide: a full read tells the second kind.
+            let fatal = config.dl.treatments.two_kinds_bare == nrese_owl::Treatment::Fatal;
+            if case.starts_with("a literal value of a functional property")
+                || fatal && case.starts_with("a value of a property only a header uses")
+            {
+                let pending = tx.pending_snapshot().unwrap();
+                let at = Revision::Pending {
+                    base: &snapshot,
+                    snapshot: &pending,
+                    deletes: false,
+                    cancel: &CancellationToken::new(),
+                };
+                let own = reads_differently(&store, at);
+                if !own.as_ref().is_some_and(|why| why.contains("two kinds")) {
+                    wrong.push(format!("{case}: setup: its own ontology tells {own:?}"));
+                }
+            }
             continue;
         }
         // The record is taken, and clean, and tells what its own ontology tells.
@@ -1360,16 +1498,15 @@ fn a_pending_read_takes_its_bases_record_only_for_changes_on_the_list() {
                 "{case}: setup: the record {record:?} isn't taken alone"
             ));
         }
-        let at = |keeps_record| Revision::Pending {
+        PendingAnswers::keep_changes(&pending, &tx, &nrese_exec::Envelope::unlimited());
+        let at = Revision::Pending {
             base: &snapshot,
             snapshot: &pending,
             deletes: !deleted.is_empty(),
-            keeps_record,
+            cancel: &CancellationToken::new(),
         };
-        let (told, own) = (
-            reads_differently(&store, at(true)),
-            reads_differently(&store, at(false)),
-        );
+        let told = reads_differently(&store, at);
+        let own = super::pending_reading_tests::alone(|| reads_differently(&store, at));
         if told != own {
             wrong.push(format!("{case}: told {told:?}, its own ontology {own:?}"));
         }
@@ -1802,13 +1939,14 @@ fn seeded_the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_st
             })
             .collect();
         let pending = tx.pending_snapshot().unwrap();
-        let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
+        let keeps_record = crate::dl::bounds::transaction_keeps_record(&tx);
         keeping += usize::from(keeps_record);
+        PendingAnswers::keep_changes(&pending, &tx, &nrese_exec::Envelope::unlimited());
         let at = Revision::Pending {
             base: &snapshot,
             snapshot: &pending,
             deletes: true,
-            keeps_record,
+            cancel: &CancellationToken::new(),
         };
         let reads = [
             ("committed", Revision::Committed(&snapshot), &snapshot),
@@ -1907,7 +2045,7 @@ fn seeded_the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_st
 }
 
 /// Spec (a pending read takes its base's record of what the reader left out only where its
-/// changes keep it, as their commit would: `Bounds::keeps_record`): on random stores off the
+/// changes keep it, `bounds::keeps_record`): on random stores off the
 /// rules route over a small vocabulary (declared classes, an object property with a domain, a
 /// data property, an undeclared property with a range), and random transactions of
 /// statements about its individuals that may add or delete (a class membership, a name of the
@@ -1916,10 +2054,10 @@ fn seeded_the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_st
 /// ontology. Each store also has `:a :p :b`, sometimes with a reification of it, and besides a
 /// random transaction three fixed ones: one adding `:c a :A`, one deleting `:a :p :b`, one
 /// adding `:b owl:sameAs :c`; the first store has nothing random, so each seed has a record
-/// taken over by an insert and by a delete (an equality is off the list `bounds::listed`
-/// takes). `NRESE_FUZZ_SEED` (default 0) varies them; each run prints, per kind of
-/// transaction, how many kept the record and how many of those the base's clean record
-/// answered, and how many deletions a reification kept from it.
+/// taken over by an insert and by a delete (an equality is no plain change). `NRESE_FUZZ_SEED`
+/// (default 0) varies them; each run prints, per kind of transaction, how many kept the record
+/// and how many of those the base's clean record answered, and how many deletions a
+/// reification kept from it.
 #[test]
 fn seeded_a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
     use crate::{MutationCommand, MutationTicket, Requester, SparqlUpdateRequest};
@@ -2031,15 +2169,16 @@ fn seeded_a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
                 }
             }
             let pending = tx.pending_snapshot().unwrap();
-            let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
-            let at = |keeps_record| Revision::Pending {
+            let keeps_record = crate::dl::bounds::transaction_keeps_record(&tx);
+            PendingAnswers::keep_changes(&pending, &tx, &nrese_exec::Envelope::unlimited());
+            let at = Revision::Pending {
                 base: &snapshot,
                 snapshot: &pending,
                 deletes: !removed.is_empty(),
-                keeps_record,
+                cancel: &CancellationToken::new(),
             };
-            let told = reads_differently(&store, at(keeps_record));
-            let own = reads_differently(&store, at(false));
+            let told = reads_differently(&store, at);
+            let own = super::pending_reading_tests::alone(|| reads_differently(&store, at));
             keeping[kind] += usize::from(keeps_record);
             // The base's clean record and the indexes decided it, without the ontology.
             let by_record =
