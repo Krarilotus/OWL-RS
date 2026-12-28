@@ -27,6 +27,7 @@ use crate::repair::LanguageStrings;
 pub(crate) struct JsonLdSettings {
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
+    pub(crate) unnamed_key: Option<u128>,
     pub(crate) unchecked: bool,
     pub(crate) language_strings: LanguageStrings,
     pub(crate) max_depth: usize,
@@ -117,13 +118,18 @@ impl<'a> JsonLdParser<'a> {
                     .unwrap_or_else(|| unreachable!("invalid UTF-8 up to {at}"))
             }),
         };
+        let names = BlankNames::new(
+            settings.blank_nodes,
+            settings.unnamed_key,
+            settings.options.counted_names,
+        );
         Self {
             text: text.map_err(|e| Some(syntax(e))),
             core: Core {
                 state: State::Start,
                 context: 0..0,
                 processor: Processor::new(settings.options),
-                names: BlankNames::new(settings.blank_nodes),
+                names,
                 base: settings.base.map(Arc::new),
                 unchecked: settings.unchecked,
                 language_strings: settings.language_strings,

@@ -24,7 +24,7 @@ use nrese_rdf::{
 use super::context::{error, has_iri_form};
 use super::items::{Item, ListObject, Node, ValueObject};
 use super::{I18N, JsonLdError, JsonLdErrorCode, RDF_DIRECTION, RDF_LANGUAGE, RdfDirection};
-use crate::blank::BlankNodes;
+use crate::blank::{BlankNodes, Unnamed};
 use crate::repair::{LanguageStrings, read_datatype};
 
 /// A piece of the arena's text.
@@ -136,23 +136,25 @@ impl QuadArena {
     }
 }
 
-/// Blank node names for one document, without a table of the labels seen: a label that
-/// is a valid N-Triples label not starting with `j` stays, any other becomes `jx` and its
-/// bytes in hexadecimal, and a node without a label gets `jg` and a counter (three
-/// disjoint sets). Under renaming, each name is then made fresh for the document.
+/// Blank node names for one document, without a table of the labels seen: a valid N-Triples
+/// label stays, any other becomes `jx` and its bytes in hexadecimal, and a node without a label
+/// is named by [`Unnamed`]. Under renaming, each name is then made fresh for the document.
 #[derive(Debug)]
 pub(crate) struct BlankNames {
     blank_nodes: BlankNodes,
-    counter: u64,
+    unnamed: Unnamed,
+    /// The next number, with [`super::JsonLdOptions::with_counted_names`].
+    counted: Option<u64>,
     name: String,
     fresh: String,
 }
 
 impl BlankNames {
-    pub(crate) fn new(blank_nodes: BlankNodes) -> Self {
+    pub(crate) fn new(blank_nodes: BlankNodes, key: Option<u128>, counted: bool) -> Self {
         Self {
             blank_nodes,
-            counter: 0,
+            unnamed: Unnamed::new(key),
+            counted: counted.then_some(0),
             name: String::new(),
             fresh: String::new(),
         }
@@ -161,7 +163,8 @@ impl BlankNames {
     /// The name for the document's `_:label` (`label` without `_:`).
     fn labelled(&mut self, label: &str, arena: &mut QuadArena) -> Span {
         self.name.clear();
-        if !label.starts_with('j') && nrese_rdf::BlankNodeRef::new(label).is_ok() {
+        let meets_a_count = self.counted.is_some() && label.starts_with('j');
+        if !meets_a_count && nrese_rdf::BlankNodeRef::new(label).is_ok() {
             self.name.push_str(label);
         } else {
             self.name.push_str("jx");
@@ -175,8 +178,13 @@ impl BlankNames {
     /// A new blank node.
     fn generated(&mut self, arena: &mut QuadArena) -> Span {
         self.name.clear();
-        let _ = write!(self.name, "jg{}", self.counter);
-        self.counter += 1;
+        match &mut self.counted {
+            Some(next) => {
+                let _ = write!(self.name, "jg{next}");
+                *next += 1;
+            }
+            None => self.unnamed.name('j', &mut self.name),
+        }
         self.finish(arena)
     }
 

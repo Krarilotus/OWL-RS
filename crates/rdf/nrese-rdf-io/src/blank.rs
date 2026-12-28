@@ -1,4 +1,5 @@
-//! Blank node labels: as written, or fresh for each document.
+//! Blank node labels: as written, or fresh for each document; and the names of the nodes a
+//! document gives no label.
 
 use std::collections::hash_map::RandomState;
 use std::fmt::Write;
@@ -35,6 +36,41 @@ impl BlankNodes {
                 out
             }
         }
+    }
+}
+
+/// Names the nodes a document gives no label (`[]`, a list's cells, a node object without an
+/// `@id`): the reader's letter, a key and a counter. The key is random for the document, so no
+/// two documents share a name, or the caller's ([`crate::RdfParser::with_unnamed_key`]).
+#[derive(Debug)]
+pub(crate) struct Unnamed {
+    /// The key as the names write it: a random one's 16 digits, a given one's 32, never hashed.
+    key: String,
+    count: u64,
+}
+
+impl Unnamed {
+    pub(crate) fn new(key: Option<u128>) -> Self {
+        let key = match key {
+            Some(key) => format!("{key:032x}"),
+            None => format!("{:016x}", RandomState::new().hash_one(0_u8)),
+        };
+        Self { key, count: 0 }
+    }
+
+    /// The next node's name, appended to `out`.
+    pub(crate) fn name(&mut self, letter: char, out: &mut String) {
+        self.count += 1;
+        let _ = write!(out, "{letter}{}x{}", self.key, self.count);
+    }
+
+    /// The name of a node whose `label` no blank node can have, the same throughout the document.
+    pub(crate) fn for_label(&self, letter: char, label: &str) -> String {
+        let mut out = format!("{letter}{}n", self.key);
+        for b in label.bytes() {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
     }
 }
 

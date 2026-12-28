@@ -165,6 +165,7 @@ impl N3Parser {
             trig: false,
             base: self.base_iri.clone(),
             blank_nodes: self.blank_nodes.clone(),
+            unnamed_key: None,
             unchecked: self.unchecked,
             language_strings: LanguageStrings::default(),
             max_depth: self.max_nesting,

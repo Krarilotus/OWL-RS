@@ -1314,3 +1314,65 @@ fn a_bad_namespace_declaration_skips_its_node_element_when_recovering() {
         .and_then(|()| same(items[1].as_ref().ok(), Some(&literal("ok"))));
     assert_eq!(outcome, Ok(()));
 }
+
+/// Spec (`RdfParser::with_unnamed_key`): "the same document read whole with the same key has the
+/// same names, in every version". So the names are written out here, in every format that has
+/// nodes without a label, and an RDF/XML `rdf:nodeID` that is no blank node label. A label is as
+/// written. Without a key two readings share no name.
+#[test]
+fn a_given_key_names_unlabelled_nodes_the_same_way_for_good() {
+    let xml = |attribute: &str| {
+        format!(
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+             xmlns:e=\"http://e/\"><rdf:Description{attribute}><e:p>1</e:p></rdf:Description></rdf:RDF>"
+        )
+    };
+    let key = "0123456789abcdeffedcba9876543210";
+    let rows = [
+        (
+            RdfFormat::Turtle,
+            "[] <http://e/p> 1 .".to_owned(),
+            format!("g{key}x1"),
+        ),
+        (
+            RdfFormat::TriG,
+            "{ [] <http://e/p> 1 }".to_owned(),
+            format!("g{key}x1"),
+        ),
+        (RdfFormat::RdfXml, xml(""), format!("r{key}x1")),
+        (
+            RdfFormat::RdfXml,
+            xml(" rdf:nodeID=\"a.\""),
+            format!("r{key}n612e"),
+        ),
+        (
+            RdfFormat::JsonLd,
+            r#"{"http://e/p": 1}"#.to_owned(),
+            format!("j{key}x1"),
+        ),
+        (
+            RdfFormat::JsonLd,
+            r#"{"@id": "_:jane", "http://e/p": 1}"#.to_owned(),
+            "jane".to_owned(),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (format, text, name) in rows {
+        let subject = |parser: RdfParser| {
+            let quads: Result<Vec<Quad>, _> = parser.for_slice(text.as_bytes()).collect();
+            quads.unwrap()[0].subject.to_string()
+        };
+        let parser = RdfParser::from_format(format);
+        let keyed = parser
+            .clone()
+            .with_unnamed_key(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+        let named = subject(keyed);
+        if named != format!("_:{name}") {
+            wrong.push(format!("{text}: {named}, not _:{name}"));
+        }
+        if name != "jane" && subject(parser.clone()) == subject(parser) {
+            wrong.push(format!("{text}: one name in two readings"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

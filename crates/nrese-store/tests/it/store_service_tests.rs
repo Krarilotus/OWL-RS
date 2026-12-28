@@ -496,3 +496,26 @@ fn a_materialisation_stops_at_the_process_memory_limit() -> Result<(), Box<dyn s
     assert!(store.process_memory_bytes().expect("the limit reads here") > 0);
     Ok(())
 }
+
+/// Spec (docs/spec/02-storage-and-transactions.md, the data model): the startup preload is
+/// idempotent. A JSON-LD ontology file with a node without an `@id` and one with a label adds
+/// nothing at a second start; the names are those that stores of earlier versions hold.
+#[test]
+fn a_json_ld_ontology_adds_nothing_at_a_second_start() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempdir()?;
+    let ontology = temp.path().join("ontology.jsonld");
+    let document = r#"[{"http://e/p": "x"}, {"@id": "_:jane", "http://e/p": "y"}]"#;
+    fs::write(&ontology, document)?;
+    let config = StoreConfig::on_disk(temp.path().join("data")).with_ontology(ontology);
+    for start in 1..=2 {
+        let store = StoreService::new(config.clone())?;
+        let quads = store.statements(
+            &nrese_store::ReadContext::all(),
+            &nrese_store::StatementPattern::default(),
+        )?;
+        let mut subjects: Vec<String> = quads.iter().map(|q| q.subject.to_string()).collect();
+        subjects.sort();
+        assert_eq!(subjects, ["_:jg0", "_:jx6a616e65"], "start {start}");
+    }
+    Ok(())
+}

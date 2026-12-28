@@ -40,6 +40,7 @@ pub struct RdfParser {
     default_graph: GraphName,
     without_named_graphs: bool,
     blank_nodes: BlankNodes,
+    unnamed_key: Option<u128>,
     unchecked: bool,
     language_strings: LanguageStrings,
     max_nesting: usize,
@@ -59,6 +60,7 @@ impl RdfParser {
             default_graph: GraphName::DefaultGraph,
             without_named_graphs: false,
             blank_nodes: BlankNodes::AsWritten,
+            unnamed_key: None,
             unchecked: false,
             language_strings: LanguageStrings::default(),
             max_nesting: MAX_NESTING,
@@ -93,6 +95,15 @@ impl RdfParser {
     /// document, and another one than in any other document.
     pub fn rename_blank_nodes(mut self) -> Self {
         self.blank_nodes = BlankNodes::fresh();
+        self
+    }
+
+    /// Names the nodes a document gives no label (`[]`, a list's cells, a JSON-LD node object
+    /// without an `@id`) from `key`, where by default a key random for each document does. With its
+    /// labels as written, the same document read whole with the same key has the same names, in
+    /// every version of this library; two documents read with one key share them.
+    pub fn with_unnamed_key(mut self, key: u128) -> Self {
+        self.unnamed_key = Some(key);
         self
     }
 
@@ -222,6 +233,7 @@ impl RdfParser {
             trig: self.format == RdfFormat::TriG,
             base: self.base_iri.clone(),
             blank_nodes: self.blank_nodes.clone(),
+            unnamed_key: self.unnamed_key,
             unchecked: self.unchecked,
             language_strings: self.language_strings.clone(),
             max_depth: self.max_nesting,
@@ -234,6 +246,7 @@ impl RdfParser {
         JsonLdSettings {
             base: self.base_iri.clone(),
             blank_nodes: self.blank_nodes.clone(),
+            unnamed_key: self.unnamed_key,
             unchecked: self.unchecked,
             language_strings: self.language_strings.clone(),
             max_depth: self.max_nesting,
@@ -246,6 +259,7 @@ impl RdfParser {
         RdfXmlSettings {
             base: self.base_iri.clone(),
             blank_nodes: self.blank_nodes.clone(),
+            unnamed_key: self.unnamed_key,
             unchecked: self.unchecked,
             language_strings: self.language_strings.clone(),
             recover: self.recover,

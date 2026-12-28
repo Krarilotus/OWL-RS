@@ -70,6 +70,7 @@ pub struct JsonLdOptions {
     pub(crate) rdf_direction: Option<RdfDirection>,
     pub(crate) expand_context: Option<Arc<Value<'static>>>,
     pub(crate) loader: Option<DocumentLoader>,
+    pub(crate) counted_names: bool,
 }
 
 impl fmt::Debug for JsonLdOptions {
@@ -79,6 +80,7 @@ impl fmt::Debug for JsonLdOptions {
             .field("rdf_direction", &self.rdf_direction)
             .field("expand_context", &self.expand_context)
             .field("loader", &self.loader.is_some())
+            .field("counted_names", &self.counted_names)
             .finish()
     }
 }
@@ -90,6 +92,14 @@ impl JsonLdOptions {
 
     pub fn with_processing_mode(mut self, mode: JsonLdProcessingMode) -> Self {
         self.processing_mode = mode;
+        self
+    }
+
+    /// Names the nodes without an `@id` by a counter alone (`jg0`), and rewrites the labels that
+    /// start with `j`, which could meet those names. A store reads its ontology file so at every
+    /// start: with random names each start would add the file's unnamed nodes again.
+    pub fn with_counted_names(mut self) -> Self {
+        self.counted_names = true;
         self
     }
 

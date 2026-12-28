@@ -330,3 +330,19 @@ fn loads_give_the_same_ids_at_any_thread_count() {
     assert_eq!(answers(6), one);
     assert_eq!(answers(3), one);
 }
+
+/// A node object without an `@id` is a blank node of its own document (JSON-LD 1.1 §3.3), so two
+/// files of one load that each hold one give two nodes.
+#[test]
+fn nodes_without_an_id_in_two_json_ld_files_stay_apart() {
+    let dir = tempdir().unwrap();
+    let files = ["a", "b"].map(|name| {
+        let path = dir.path().join(format!("{name}.jsonld"));
+        fs::write(&path, format!(r#"{{"http://example.com/{name}": "x"}}"#)).unwrap();
+        path
+    });
+    let service = service();
+    (service.bulk_load(&request(&[&files[0], &files[1]]))).expect("load");
+    let subjects = "SELECT (COUNT(DISTINCT ?s) AS ?n) WHERE { ?s ?p ?o }";
+    assert_eq!(count(&service, subjects), 2);
+}
