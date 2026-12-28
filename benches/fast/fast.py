@@ -105,7 +105,7 @@ def pinned(tag: str) -> str:
 
 def programs(cases) -> list[str]:
     """The programs of a build that a run of `cases` starts: the perf lab, which makes their data too, and their tools."""
-    tools = {**paired.BINARIES, "endpoint-classify": "release/nrese-server"}
+    tools = {**paired.BINARIES, **dict.fromkeys(ENDPOINT_TOOLS, "release/nrese-server")}
     return sorted({tools["perf_lab"], *(tools[c["tool"]] for c in cases if "tool" in c)})
 
 
