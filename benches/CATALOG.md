@@ -167,11 +167,12 @@ Later goals, from QLever's other strengths (catalogue rows only; no work now):
   SPB's file alone, because SPB counts its entities without `owl:sameAs`.
 - **Graphs.** SPB loads its creative works into named graphs and asks the default graph, so NRESE runs it with
   `store.default_graph = union`, the setting the configuration reference documents for that client pattern. GraphDB
-  reads all graphs by itself. Each system's `load` row names its rules and its default graph.
+  reads all graphs by itself. The `load` row of each system that is timed names its rules and its default graph.
 - **Validation.** No system is timed before it passes the 15 checks of the benchmark's own validation. That looks
   for missing rows: a system that passes gave every expected row. Rows too many are no error to it; the kit
   shows their number. SPB's standard query 6 selects a column that it never binds, so it is judged by the others,
-  for every system alike, and by its number of rows: which works it found stays unchecked, only their place and date.
+  for every system alike, and by its number of rows: the places and dates of the works it found are checked, not
+  which works they are.
 
 ### 3.4 Rule reasoning and incremental maintenance
 

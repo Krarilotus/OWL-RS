@@ -12,7 +12,8 @@ Unaudited results are "not an LDBC benchmark result" (LDBC fair-use policy).
 with the SPB ruleset (`nrese-server load`: the reference files, up to 472 MB each, exceed the
 server's upload budget), then the driver's generateCreativeWorks phase against its RDF4J
 endpoint; the creative works are written as N-Quads and frozen (their SHA-256 in
-generated/files.json, the rules they were made with in generated/rules.txt).
+generated/files.json, the rules they were made with in generated/rules.txt), once as many statements are there as
+the generator says it wrote.
 
 **A run**:
 1. **validate** (answers before times), once per system: the driver's validateQueryResults phase against the
@@ -223,12 +224,14 @@ def run_driver(name: str, work: Path, data: Path, log: Path, timeout_s: int) -> 
             return 124
 
 
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
+def account_of(path: Path) -> dict:
+    """A generated file's size, SHA-256 and lines (one statement each in N-Quads), in one reading."""
+    digest, size, lines = hashlib.sha256(), 0, 0
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             digest.update(block)
-    return digest.hexdigest()
+            size, lines = size + len(block), lines + block.count(b"\n")
+    return {"bytes": size, "sha256": digest.hexdigest(), "lines": lines}
 
 
 def context(runtime, work: Path, logs: Path, data: Path, run_id: str, timeout_s: int) -> Context:
@@ -300,14 +303,29 @@ GENERATOR_RULES = f"{RULESET} alone, no rule for owl:sameAs\n"
 
 
 def generated(out: Path) -> bool:
-    """Whether `out` holds a whole generated set; refuses one that doesn't say it was made with GENERATOR_RULES."""
-    if not (out / "generated" / "files.json").exists():
+    """Whether `out` holds a whole generated set. Refuses, and leaves as they are, one that doesn't say it was made with
+    GENERATOR_RULES and what a broken generation left: the next one would load it and count on from its works."""
+    folder = out / "generated"
+    if not folder.is_dir() or not any(folder.iterdir()):
         return False
-    record = out / "generated" / "rules.txt"
+    anew = f"to generate the data anew, delete the whole folder {folder}, not single files"
+    if not (folder / "files.json").exists():
+        raise SystemExit(f"{folder} holds files of a generation that didn't finish: {anew}")
+    record = folder / "rules.txt"
     if not record.exists() or record.read_text(encoding="utf-8") != GENERATOR_RULES:
-        raise SystemExit(f"{record} doesn't say `{GENERATOR_RULES.strip()}`: generate the data anew, or write that line "
-                         "there if they were made so")
+        raise SystemExit(f"{record} doesn't say `{GENERATOR_RULES.strip()}`: write that line there if the data were made "
+                         f"so; {anew}")
     return True
+
+
+def broken_generation(log: str, files: dict[str, dict]) -> str | None:
+    """Why a generation isn't whole though the driver ended with 0, or None. Its threads print their own errors and the
+    others go on; each says at every file it saves how many statements all of them have written so far."""
+    if error := re.search(r"^.*Exception (?:caught by|in thread).*", log, re.M):
+        return error[0].strip()[:300]
+    said = max((int(re.sub(r"\D", "", n)) for n in re.findall(r"Generated triples so far: ([\d.,]+)\. Target", log)), default=0)
+    there = sum(f["lines"] for name, f in files.items() if name.endswith(".nq"))
+    return None if said == there > 0 else f"the generator says it wrote {said} statements, its files hold {there}"
 
 
 def generate_now(args):
@@ -346,8 +364,9 @@ def generate_now(args):
         nrese.stop(ctx)
         runtime.remove_store(store)
         runtime.cleanup()
-    files = {p.name: {"bytes": p.stat().st_size, "sha256": sha256(p)}
-             for p in sorted((out / "generated").iterdir()) if p.is_file()}
+    files = {p.name: account_of(p) for p in sorted((out / "generated").iterdir()) if p.is_file()}
+    if why := broken_generation((logs / "generate.log").read_text(encoding="utf-8", errors="replace"), files):
+        raise SystemExit(f"generation failed: {why}; see {logs / 'generate.log'}")
     (out / "generated" / "rules.txt").write_text(GENERATOR_RULES, encoding="utf-8")
     (out / "generated" / "files.json").write_text(json.dumps(files, indent=1) + "\n", encoding="utf-8")
     print(f"{len(files)} files, {sum(f['bytes'] for f in files.values()) / 1e9:.1f} GB")
@@ -406,12 +425,14 @@ def cmd_run(args):
         for key in systems:
             quiet.wait_memory(quiet.gib(setting("DOCKER_MEMORY", "28g")))
             refused[key] = refusal(args, key, runtime, writer, results, data, stamp, rows(key, 1))
+            if refused[key]:  # said at once: without a load row a run that ends here would read as passed
+                status, note = refused[key]
+                for rep in range(1, args.runs + 1):
+                    writer.write(rows(key, rep)("load", status=status, note=note))
         for rep in range(1, args.runs + 1):
             k = (rep - 1) % len(systems)
             for key in systems[k:] + systems[:k]:
                 if refused[key]:
-                    status, note = refused[key]
-                    writer.write(rows(key, rep)("load", status=status, note=note))
                     continue
                 quiet.wait_memory(quiet.gib(setting("DOCKER_MEMORY", "28g")))
                 with quiet.step(f"spb {key} {tier(args.size)} r{rep}", timed=True):
