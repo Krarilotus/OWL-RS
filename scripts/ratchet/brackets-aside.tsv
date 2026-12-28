@@ -1,0 +1,1 @@
+large-file-lines	+3	a reifier may have several annotations, so what their brackets hold up to their last path is collected over all of them, in parser/pattern.rs
