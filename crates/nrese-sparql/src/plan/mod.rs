@@ -438,9 +438,7 @@ fn parts(scans: Vec<Plan>, others: &[Plan], split: bool) -> Vec<Plan> {
 
 /// For each of `items` (its keys), the least index of the items it reaches through shared
 /// keys: one pass over the keys (a union-find whose roots are the least indices).
-pub(crate) fn components<'k, K: Hash + Eq + 'k>(
-    items: impl IntoIterator<Item = &'k [K]>,
-) -> Vec<usize> {
+pub fn components<'k, K: Hash + Eq + 'k>(items: impl IntoIterator<Item = &'k [K]>) -> Vec<usize> {
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
             parent[i] = parent[parent[i]];

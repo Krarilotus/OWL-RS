@@ -330,3 +330,54 @@ fn loads_give_the_same_ids_at_any_thread_count() {
     assert_eq!(answers(6), one);
     assert_eq!(answers(3), one);
 }
+
+/// A node object without an `@id` is a blank node of its own document (JSON-LD 1.1 §3.3), so two
+/// files of one load that each hold one give two nodes.
+#[test]
+fn nodes_without_an_id_in_two_json_ld_files_stay_apart() {
+    let dir = tempdir().unwrap();
+    let files = ["a", "b"].map(|name| {
+        let path = dir.path().join(format!("{name}.jsonld"));
+        fs::write(&path, format!(r#"{{"http://example.com/{name}": "x"}}"#)).unwrap();
+        path
+    });
+    let service = service();
+    (service.bulk_load(&request(&[&files[0], &files[1]]))).expect("load");
+    let subjects = "SELECT (COUNT(DISTINCT ?s) AS ?n) WHERE { ?s ?p ?o }";
+    assert_eq!(count(&service, subjects), 2);
+}
+
+/// Binary RDF takes any string as a label, here `a.`, which N-Triples can't end with: a file that
+/// uses it twice loads as one node, and what the store then exports as N-Quads reads back as the
+/// same two statements.
+#[test]
+fn a_label_only_binary_rdf_can_write_loads_as_one_the_export_can_write() {
+    use nrese_rdf::{BlankNode, GraphName, Literal, NamedNode, Quad};
+    use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("data.brf");
+    let file = fs::File::create(&path).unwrap();
+    let mut writer = RdfSerializer::from_format(RdfFormat::BinaryRdf).for_writer(file);
+    for property in ["name", "age"] {
+        let quad = Quad::new(
+            BlankNode::new_unchecked("a."),
+            NamedNode::new_unchecked(format!("http://example.com/{property}")),
+            Literal::new_simple_literal("x"),
+            GraphName::DefaultGraph,
+        );
+        writer.serialize_quad(&quad).unwrap();
+    }
+    writer.finish().unwrap();
+    let service = service();
+    service.bulk_load(&request(&[&path])).expect("load");
+    let format = nrese_store::DatasetBackupFormat::NQuads;
+    let export = service.export_dataset(&nrese_store::ReadScope::All, format);
+    let export = export.unwrap().payload;
+    let read: Result<Vec<Quad>, _> = RdfParser::from_format(RdfFormat::NQuads)
+        .for_slice(&export)
+        .collect();
+    let text = String::from_utf8_lossy(&export);
+    let read = read.unwrap_or_else(|error| panic!("{error} in {text}"));
+    assert_eq!(read.len(), 2, "{text}");
+    assert_eq!(read[0].subject, read[1].subject, "{text}");
+}

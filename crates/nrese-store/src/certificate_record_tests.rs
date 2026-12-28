@@ -204,6 +204,8 @@ fn a_bare_open_cannot_report_the_old_rules_verdict() {
 }
 
 // A DL query detects the asserted disjointness clash even when a stale marker has zero violations.
+// The store then says so too: the rules' word alone would stay unknown. They have checked nothing
+// under this record, so the report gives no number; the 0 in the status only fills its field.
 #[test]
 fn a_dl_read_cannot_prove_consistency_from_an_old_rules_marker() {
     let dir = tempfile::tempdir().expect("setup: store directory");
@@ -222,7 +224,9 @@ fn a_dl_read_cannot_prove_consistency_from_an_old_rules_marker() {
         "expected an inconsistent DL verdict, got {}",
         status.header()
     );
-    assert_eq!(store.consistency(), ConsistencyStatus::Unknown);
+    let found = ConsistencyStatus::Inconsistent { violations: 0 };
+    assert_eq!(store.consistency(), found);
+    assert_eq!(store.publication_report().violations, None);
 }
 
 // A held revision awaiting revalidation refuses to answer entailment by the rules.
