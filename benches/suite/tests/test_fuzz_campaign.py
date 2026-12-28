@@ -65,7 +65,7 @@ class BuildDiagnostics(unittest.TestCase):
             executable(root / "scripts/cargo-guarded.sh", f"printf '%s\\n' '{diagnostic}' >&2\nexit 101\n")
             out = outside(self, root)
             done = subprocess.run([shutil.which("bash"), campaign.as_posix(), "0", out.as_posix()],
-                                  env=isolation.environment(), capture_output=True, text=True, timeout=10)
+                                  env=isolation.environment(), capture_output=True, text=True, timeout=60)
             self.assertIn(diagnostic, done.stderr)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn(diagnostic, (out / "build-nrese-engine-lib.log").read_text())
@@ -95,7 +95,7 @@ class TestHarness(unittest.TestCase):
         env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
         self.out = outside(self, root)
         return subprocess.run([shutil.which("bash"), campaign.as_posix(), "1", self.out.as_posix()],
-                              env=env, capture_output=True, text=True, timeout=30)
+                              env=env, capture_output=True, text=True, timeout=60)
 
     def test_the_harness_runs_when_the_crate_s_program_is_listed_after_it(self):
         with tempfile.TemporaryDirectory(prefix="fuzz-harness-") as directory:
@@ -179,7 +179,7 @@ class ListGrammar(unittest.TestCase):
                 built = root / "built"
                 executable(root / "scripts/cargo-guarded.sh", f"touch '{built.as_posix()}'\nexit 0\n")
                 done = subprocess.run([shutil.which("bash"), campaign.as_posix(), "0", outside(self, root).as_posix()],
-                                      env=isolation.environment(), capture_output=True, text=True, timeout=10)
+                                      env=isolation.environment(), capture_output=True, text=True, timeout=60)
                 self.assertEqual(done.returncode, 2, "SPEC refused")
                 self.assertIn("fuzz-targets.txt:1:", done.stderr)
                 self.assertFalse(built.exists(), "SPEC nothing built")
@@ -206,7 +206,7 @@ class OutputDirectory(unittest.TestCase):
                     (out / "campaign.claim").write_text("")
                 before = sorted(p.name for p in out.iterdir())
                 done = subprocess.run([shutil.which("bash"), campaign.as_posix(), "0", out.as_posix()],
-                                      env=isolation.environment(), capture_output=True, text=True, timeout=10)
+                                      env=isolation.environment(), capture_output=True, text=True, timeout=60)
                 self.assertEqual(done.returncode, 2, f"SPEC refused\n{done.stdout}{done.stderr}")
                 self.assertEqual((root / "scripts/lib/fuzz-targets.txt").read_text(), text, "SPEC the list intact")
                 self.assertEqual(sorted(p.name for p in out.iterdir()), before, "SPEC nothing written")

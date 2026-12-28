@@ -91,6 +91,8 @@ mod sideways;
 #[cfg(test)]
 mod spare_room_tests;
 mod spatial;
+#[cfg(test)]
+mod stop_tests;
 mod stream;
 mod strings;
 mod substitute;
@@ -416,7 +418,8 @@ pub(crate) fn explain(
     ctx.trace = Some(RefCell::default());
     let solutions = ctx.eval_root(&pattern, options.pin.as_ref())?;
     ctx.check()?;
-    let steps = ctx.trace.take().unwrap_or_default().into_inner();
+    let mut steps = ctx.trace.take().unwrap_or_default().into_inner();
+    (steps.iter_mut()).for_each(|step| search::unmark(&mut step.detail));
     // CONSTRUCT and DESCRIBE count triples, without retaining a constructed graph.
     let rows = match form {
         Form::Select | Form::Ask => solutions.table.len(),
@@ -468,6 +471,7 @@ pub(crate) fn plan(
                 estimated_rows: None,
             }),
     );
+    (steps.iter_mut()).for_each(|step| search::unmark(&mut step.detail));
     Ok((rewrites, steps, ql))
 }
 
@@ -1002,7 +1006,7 @@ fn optimised<'q>(
         ("join-groups", &crate::plan::rewrite),
         ("eager-aggregation", &eager),
         ("filter-pushdown", &|pattern| {
-            pushdown::push_filters(pattern.clone(), &charge)
+            pushdown::push_filters(pattern.clone(), &charge, ctx.cancellation.as_ref())
         }),
     ];
     // Whether a pattern with this node in it is one the pass can change, in the passes' order.
@@ -1595,6 +1599,21 @@ fn bound_variables(pattern: &GraphPattern, out: &mut Vec<Variable>) {
     });
 }
 
+/// No rows, with a column for each of `vars` but `private`.
+fn none_over(vars: impl IntoIterator<Item = Variable>, private: &[Variable]) -> Solutions {
+    let mut out: Vec<Variable> = Vec::new();
+    for v in vars {
+        if !out.contains(&v) && !private.contains(&v) {
+            out.push(v);
+        }
+    }
+    Solutions {
+        table: IdTable::new(out.len()),
+        vars: out,
+        ordered: false,
+    }
+}
+
 /// `pattern` under its `conditions`: one filter over their balanced conjunction (ADR-0012).
 fn one_filter(pattern: GraphPattern, conditions: Vec<Expression>) -> GraphPattern {
     match Expression::balanced(conditions, Expression::And) {
@@ -1669,6 +1688,16 @@ impl Solutions {
     fn column(&self, variable: &Variable) -> Option<usize> {
         self.vars.iter().position(|v| v == variable)
     }
+}
+
+/// Whether the request is stopped, cancelled or past its time: what a loop over a query's parts asks
+/// at each step, as a query may be long. What the loop then leaves unfinished is never used: the
+/// query ends with [`Context::check`]'s error, or [`crate::Resources::check`]'s.
+#[cfg_attr(test, track_caller)]
+fn stopped(stop: Option<&CancellationToken>) -> bool {
+    #[cfg(test)]
+    stop_tests::asked();
+    stop.is_some_and(CancellationToken::is_cancelled)
 }
 
 struct Context<'a> {
@@ -2123,6 +2152,15 @@ impl<'a> Context<'a> {
                 micros: start.elapsed().as_micros() as u64,
                 cache: None,
             });
+        }
+    }
+
+    /// Fails a stopped request's planning at the step that asks ([`stopped`]).
+    #[cfg_attr(test, track_caller)]
+    fn go_on(&self) -> NativeResult<()> {
+        match stopped(self.cancellation.as_ref()) {
+            true => Err(QueryEvaluationError::Cancelled.into()),
+            false => Ok(()),
         }
     }
 
@@ -2986,7 +3024,7 @@ impl<'a> Context<'a> {
                 }
                 // The most selective input first, the others from its rows (`sideways`);
                 // a path from the values the inputs before it bind to one of its ends.
-                self.join_inputs(inputs)
+                self.join_inputs(inputs, &mut Vec::new())
             }
             GraphPattern::LeftJoin {
                 left,
@@ -3004,6 +3042,19 @@ impl<'a> Context<'a> {
                     None => self.eval(right)?,
                 };
                 self.left_join(left, right, expression.as_ref())
+            }
+            // Names that the rewriting holds together beside a search go into its pattern ([`search::hold`]).
+            GraphPattern::Filter { expr, inner } if self.as_written && search::holds(expr) => {
+                let (mut held, rest) = search::held_apart(expr);
+                let mut solutions = match &**inner {
+                    GraphPattern::Bgp { patterns } => self.bgp(patterns, &[], &mut held)?,
+                    GraphPattern::Join { inputs } => self.join_inputs(inputs, &mut held)?,
+                    other => self.eval(other)?,
+                };
+                for conjunct in held.into_iter().map(|(c, _)| c).chain(rest) {
+                    solutions = self.filter(solutions, conjunct)?;
+                }
+                Ok(solutions)
             }
             GraphPattern::Filter { expr, inner } => match &**inner {
                 GraphPattern::Bgp { patterns } => {
@@ -3682,6 +3733,7 @@ impl<'a> Context<'a> {
                 None => {
                     let mut vars = Vec::new();
                     for triple in triples {
+                        self.go_on()?;
                         for v in triple_variables(triple) {
                             if !vars.contains(&v) {
                                 vars.push(v);
@@ -3739,6 +3791,7 @@ impl<'a> Context<'a> {
             };
             let mut found: Vec<ranges::Hint> = Vec::new();
             for s in &scans {
+                self.go_on()?;
                 let Slot::Var(object) = &s.slots[2] else {
                     continue;
                 };
@@ -3860,8 +3913,9 @@ impl<'a> Context<'a> {
             .zip(&counts)
             .zip(&ranged)
             .map(|((scan, &count), ranged)| {
+                self.go_on()?;
                 if ranged.is_some() || self.as_written {
-                    return count;
+                    return Ok(count);
                 }
                 let vars = scan.vars();
                 let factor: f64 = filters
@@ -3869,13 +3923,13 @@ impl<'a> Context<'a> {
                     .filter(|(_, read)| !read.is_empty() && read.iter().all(|v| vars.contains(v)))
                     .map(|(conjunct, _)| pushdown::selectivity(conjunct))
                     .product();
-                if count == 0 {
+                Ok(if count == 0 {
                     0
                 } else {
                     ((count as f64 * factor).ceil() as u64).max(1)
-                }
+                })
             })
-            .collect();
+            .collect::<NativeResult<_>>()?;
         let links = triple_joins::planned(filters);
         // What planning reads for the overlap counts is kept for the steps that read the same
         // data ([`reads`]). None under a LIMIT, whose morsels may probe where a whole pattern
@@ -3964,7 +4018,9 @@ impl<'a> Context<'a> {
             by.is_some() && scans[order[at]].vars().iter().filter(known).eq(by)
         };
         let in_order: Vec<bool> = match limit {
-            Some(_) => (0..order.len()).map(|at| at > 0 && in_order(at)).collect(),
+            Some(_) => (0..order.len())
+                .map(|at| self.go_on().map(|()| at > 0 && in_order(at)))
+                .collect::<NativeResult<_>>()?,
             None => Vec::new(),
         };
         let head = limit
@@ -4071,6 +4127,7 @@ impl<'a> Context<'a> {
             // than that one gave rows, however many rows the joins before it made of them.
             let first_rows = result.table.len();
             for (step, &next) in order.iter().enumerate().skip(from) {
+                self.go_on()?;
                 let start = Instant::now();
                 let shared: Vec<Variable> = scans[next]
                     .vars()
@@ -4376,6 +4433,7 @@ impl<'a> Context<'a> {
                 None => {
                     let mut vars = result.vars.clone();
                     for triple in triples {
+                        self.go_on()?;
                         for v in triple_variables(triple) {
                             if !vars.contains(&v) {
                                 vars.push(v);
@@ -4419,6 +4477,7 @@ impl<'a> Context<'a> {
             .collect();
         let mut left: Vec<usize> = (0..scans.len()).collect();
         while !left.is_empty() {
+            self.go_on()?;
             let connected = |i: &usize| {
                 scans[*i].vars().iter().any(|v| result.column(v).is_some())
                     || triple_joins::link(filters, &result, &scans[*i], &self.snapshot).is_some()
@@ -4747,6 +4806,8 @@ impl<'a> Context<'a> {
             .iter()
             .zip(counts)
             .zip(&own)
+            // Stopped, the rest is left out: [`Self::with_sets`] plans nothing then.
+            .take_while(|_| !stopped(self.cancellation.as_ref()))
             .map(|((scan, &count), own)| {
                 let star = match &scan.slots[0] {
                     Slot::Var(v) => self.star(scan, count, index_of(v.clone())),
@@ -5168,7 +5229,8 @@ impl<'a> Context<'a> {
     }
 
     /// `scans` as a worst-case-optimal join's patterns over their variables, if they are a
-    /// cyclic BGP the executor joins so: at least three patterns, all in the default graph.
+    /// cyclic BGP the executor joins so: at least three patterns, all in the default graph. `None`
+    /// for a stopped request too, whose planning then ends it.
     fn cyclic_patterns(
         &self,
         scans: &[ScanPattern],
@@ -5178,25 +5240,28 @@ impl<'a> Context<'a> {
         }
         let mut vars: Vec<Variable> = Vec::new();
         for scan in scans {
+            self.go_on().ok()?;
             for v in scan.vars() {
                 if !vars.contains(&v) {
                     vars.push(v);
                 }
             }
         }
-        let patterns: Vec<[wcoj::Pos; 3]> = scans
+        let patterns: Option<Vec<[wcoj::Pos; 3]>> = scans
             .iter()
             .map(|scan| {
+                self.go_on().ok()?;
                 // Default-graph patterns only: the graph is constant.
-                [0, 1, 2].map(|c| match &scan.slots[c] {
+                Some([0, 1, 2].map(|c| match &scan.slots[c] {
                     Slot::Const(id) => wcoj::Pos::Const(id.raw()),
                     Slot::Var(v) => {
                         wcoj::Pos::Var(vars.iter().position(|x| x == v).expect("collected above"))
                     }
                     Slot::Merged => unreachable!("only the graph position is merged"),
-                })
+                }))
             })
             .collect();
+        let patterns = patterns?;
         wcoj::cyclic(&patterns, vars.len()).then_some((vars, patterns))
     }
 
