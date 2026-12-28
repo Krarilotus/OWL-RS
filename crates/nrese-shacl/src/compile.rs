@@ -339,12 +339,15 @@ impl<V: ReadView> Compiler<'_, V> {
             let place: Vec<String> = path.into_iter().chain(above).collect();
             (!place.is_empty()).then(|| place.join(", "))
         };
-        let errors = self.errors.iter().map(|(node, message)| ShapeError {
-            shape: self.text(*node),
-            message: message.clone(),
-            place: place(*node),
+        // Each may copy a long name.
+        let errors = self.errors.iter().map(|(node, message)| {
+            (!self.graph.cancelled()).then(|| ShapeError {
+                shape: self.text(*node),
+                message: message.clone(),
+                place: place(*node),
+            })
         });
-        Some(errors.collect())
+        errors.collect()
     }
 
     /// For each interned shape the nearest one with an IRI, from itself upwards: of several as near, the one
