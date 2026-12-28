@@ -6,8 +6,8 @@
 //!
 //! - **Uncorrelated.** Where P reads μ only through variables its own patterns bind, μ
 //!   agrees with one of P's solutions on the variables they share: a semi-join (UNDEF
-//!   compatible with any value). Few rows' values are looked up in the index instead, where
-//!   P is triple patterns that meet in one ([`Context::looked_up`]; `MINUS` too).
+//!   compatible with any value). Values few beside P's statements are looked up in the index
+//!   instead, where P is triple patterns that meet in one ([`Context::looked_up`]; `MINUS` too).
 //! - **Correlated filters.** Filters at the top of P may read other variables of μ
 //!   (`FILTER EXISTS { ?y :age ?b FILTER(?b > ?a) }`). P without them is joined to μ's
 //!   distinct values of the variables involved, and the filters run on the joined rows.
@@ -38,14 +38,11 @@ use nrese_exec::join::{
 use nrese_exec::narrow::row_index;
 use nrese_exec::{IdTable, Reservation, UNDEF};
 
+use super::known_rows::ASKED_ROWS;
 use super::{
     Context, GraphScope, NativeResult, Slot, Solutions, bound_variables, expr, has_undef, pushdown,
     search, shared_columns, sort_scratch_bytes, supported,
 };
-
-/// The most rows an `EXISTS` filter looks up ([`Context::looked_up`]). Evaluated, its pattern is
-/// often a group walk: over few groups that costs less than reading more rows' values.
-const LOOKED_UP_ROWS: usize = 128;
 
 /// Whether a table of `rows` rows can be sorted: its last row has a row number.
 pub(super) fn sortable(rows: usize) -> bool {
@@ -582,16 +579,22 @@ impl Context<'_> {
             shared.retain(|v| solutions.column(v).is_some());
             // In GRAPH ?g the graph is a shared variable too, which the set would drop.
             let in_default = matches!(*self.graph.borrow(), GraphScope::Default);
-            let looked = match solutions.table.len() <= LOOKED_UP_ROWS {
-                true => self.looked_up(&solutions, pattern)?,
+            // A canonical read passes over no value: of many rows it would ask each.
+            let each = self.snapshot.reads_canonically() && solutions.table.len() > ASKED_ROWS;
+            let looked = match each {
+                true => None,
+                false => self.looked_up(&solutions, pattern)?,
+            };
+            let from_rows = match looked.is_none() && in_default && !self.as_written {
+                true => self.set_from(&solutions, pattern, &shared)?,
                 false => None,
             };
-            let how = if looked.is_some() {
-                "by index looks"
-            } else {
-                "once"
+            let how = match (&looked, &from_rows) {
+                (Some(_), _) => "by index looks",
+                (None, Some(_)) => "from the rows",
+                (None, None) => "once",
             };
-            let found = match looked {
+            let found = match looked.or(from_rows) {
                 Some(found) => found,
                 None if self.as_written || shared.is_empty() || !in_default => {
                     self.eval(pattern)?
@@ -627,9 +630,9 @@ impl Context<'_> {
     ///   is read), are too many to sort, or a shared variable is unbound in one. A look costs
     ///   what a scan or a group walk does for 30 to 75 statements: a third of the rows
     ///   [`Self::index_join`] allows;
-    /// - it isn't triple patterns alone, each read from one graph's index. (So it draws
-    ///   nothing and calls nothing.) Several must meet in one shared variable and no other:
-    ///   then they hold together where each holds.
+    /// - it isn't triple patterns alone, or some names of these (another is its own then), each
+    ///   read from one graph's index. (So it draws nothing and calls nothing.) Several must meet
+    ///   in one shared variable and no other: then they hold together where each holds.
     ///
     /// A look ends at the first match, however many a value has. The values ascend, and a
     /// miss names the next one its triple pattern has ([`nrese_engine::ProbeCursor::seek`]):
@@ -639,13 +642,18 @@ impl Context<'_> {
         rows: &Solutions,
         pattern: &GraphPattern,
     ) -> NativeResult<Option<Solutions>> {
-        let GraphPattern::Bgp { patterns } = pattern else {
+        let triples = match pattern {
+            GraphPattern::Project { inner, .. } => &**inner,
+            other => other,
+        };
+        let GraphPattern::Bgp { patterns } = triples else {
             return Ok(None);
         };
         let few = |count: u64| self.index_join(rows.table.len().saturating_mul(3), count);
         // No triple pattern has more statements than the store.
         let all = self.snapshot.len_in(self.model);
-        if self.as_written || !few(all) || !sortable(rows.table.len()) {
+        // An empty group binds nothing, so there is nothing to look for.
+        if patterns.is_empty() || self.as_written || !few(all) || !sortable(rows.table.len()) {
             return Ok(None);
         }
         let start = std::time::Instant::now();

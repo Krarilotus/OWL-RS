@@ -1169,11 +1169,11 @@
         "description": "The justifications of a statement (`explain?justifications=...`).",
         "properties": {
           "complete": {
-            "description": "Whether the answer is exact (no budget or limit cut it short).",
+            "description": "Whether the answer is exact (no budget or limit cut it short; under `owl2-dl` only\n`one` can be).",
             "type": "boolean"
           },
           "justifications": {
-            "description": "`one`, `top-k`, `all`: the minimal sets, smallest first.",
+            "description": "`one`, `top-k`, `all`: the sets, smallest first. The statement follows from each; where\n`complete` is false, one may hold a statement too many.",
             "items": {
               "items": {
                 "$ref": "#/components/schemas/JustifiedStatement"
@@ -1189,8 +1189,19 @@
             "description": "`one`, `core`, `union`, `top-k` or `all`.",
             "type": "string"
           },
+          "owl2_dl": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DlJustified",
+                "description": "Under `owl2-dl`, for a statement the rules don't derive but OWL 2 DL entails: one\njustification, in place of `justifications` or `statements`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "statements": {
-            "description": "`core`: the statements in every set; `union`: those in some set.",
+            "description": "`core`: the statements in every set; `union`: those in some set. Where `complete` is\nfalse, either may name a statement too many.",
             "items": {
               "$ref": "#/components/schemas/JustifiedStatement"
             },
@@ -6337,7 +6348,7 @@
             }
           },
           {
-            "description": "Instead of one derivation, minimal sets of asserted statements the statement follows from: `one`, `core` (in every set), `union` (in some set), `top-k` (the `k` smallest), `all` (smallest first)",
+            "description": "Instead of one derivation, sets of asserted statements the statement follows from, minimal among the derivations the search collected: `one`, `core` (in every set), `union` (in some set), `top-k` (the `k` smallest), `all` (smallest first)",
             "in": "query",
             "name": "justifications",
             "required": false,
@@ -6365,7 +6376,7 @@
                 }
               }
             },
-            "description": "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`",
+            "description": "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`, or `{\"mode\", \"complete\", \"owl2_dl\"}` where only OWL 2 DL derives the statement",
             "headers": {
               "NRESE-Completeness": {
                 "$ref": "#/components/headers/NRESE-Completeness"
@@ -6413,7 +6424,7 @@
                 }
               }
             },
-            "description": "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)",
+            "description": "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate; with `justifications`, 4,096 distinct statements, the asserted ones too, and up to 256) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)",
             "headers": {
               "NRESE-Completeness": {
                 "$ref": "#/components/headers/NRESE-Completeness"

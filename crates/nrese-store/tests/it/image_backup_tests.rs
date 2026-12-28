@@ -325,7 +325,7 @@ fn a_refused_placement_of_a_lock_file_leaves_the_store_locked() {
 }
 
 /// A restore names every directory it creates durably, through the placement owner
-/// (`restore_image` → `place_image` → `nrese_engine::place::create_dir_all`):
+/// (`restore_image` → `restore_until_within` → `nrese_engine::place::create_dir_all`):
 /// into `sealed/a/b`, where `sealed` exists but can't be opened (mode 0o311), so its
 /// sync, which must name `a`, fails, and the restore must refuse before it returns. Before the
 /// fix only `a` and `b` were synced, so it returned. Guards: into `open/a/b` it restores, the

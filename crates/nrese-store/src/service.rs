@@ -2930,7 +2930,10 @@ impl StoreService {
                 status.unsound("transaction", DELETES.to_owned());
             }
         }
-        if certificate.dl {
+        // Inside a transaction a reader of some graphs is told none of it (`status_for_its_reader`):
+        // it reads every graph, and the time it takes would tell of one the reader can't read.
+        let untold = matches!(at, Revision::Pending { .. }) && prepared.access().is_some();
+        if certificate.dl && !untold {
             crate::dl::query::mark(self, prepared, at, &mut status);
         }
         let (reads, decided) = (prepared.reads(), matches!(at, Revision::Decided(_)));
@@ -3409,42 +3412,21 @@ impl StoreService {
     /// ([`crate::sessions`]); `scope` is the reader's, by which the operations were scoped.
     /// What the operations' replay and the reader's view read and build is charged to
     /// `memory`, the reading query's envelope ([`Self::read_snapshot_within`]).
-    /// A pending declaration rebuild and the reader's access view use this transaction's
-    /// committed base and its published rules.
+    /// A pending declaration rebuild and the reader's access view use `base`, the transaction's
+    /// committed one, and its published rules.
     fn with_pending<T>(
-        &self,
-        pending: &crate::StatementsRequest,
-        scope: &crate::ReadScope,
-        memory: &nrese_exec::Envelope,
-        cancellation: &CancellationToken,
-        read: impl FnOnce(&nrese_engine::Snapshot) -> StoreResult<T>,
-    ) -> StoreResult<T> {
-        self.with_pending_record(
-            self.engine.snapshot(),
-            pending,
-            scope,
-            memory,
-            cancellation,
-            |view, _| read(view),
-        )
-    }
-
-    /// [`Self::with_pending`], handing `read` too whether the operations keep their base's
-    /// record of what the reader left out (`dl::bounds::Bounds::keeps_record`), kept with a
-    /// session's view as the view is.
-    fn with_pending_record<T>(
         &self,
         base: Snapshot,
         pending: &crate::StatementsRequest,
         scope: &crate::ReadScope,
         memory: &nrese_exec::Envelope,
         cancellation: &CancellationToken,
-        read: impl FnOnce(&nrese_engine::Snapshot, bool) -> StoreResult<T>,
+        read: impl FnOnce(&nrese_engine::Snapshot) -> StoreResult<T>,
     ) -> StoreResult<T> {
         let generation = PublicationBasis::of(&base).map(|basis| &basis.generation);
         let epoch = generation.map_or(0, |generation| generation.epoch);
-        if let Some((view, keeps_record)) = self.sessions.view(&base, scope, pending, epoch) {
-            return read(&view, keeps_record);
+        if let Some(view) = self.sessions.view(&base, scope, pending, epoch) {
+            return read(&view);
         }
         // Never committed: no writer slot, so other clients commit meanwhile. The operations
         // read and change the graphs the reader may read: one on another graph is refused, as
@@ -3470,10 +3452,6 @@ impl StoreService {
             },
         )
         .map_err(crate::StoreError::refusal_within)?;
-        let cancelled = || cancellation.is_cancelled();
-        let keeps_record = self.dl().bounds.keeps_record(&tx, &cancelled);
-        // A stop inside the check answers "don't keep" for this request alone: it ends
-        // cancelled, as its other stops end it, and its session keeps nothing of it.
         cancellation.check()?;
         let means = || self.means(memory, Some(cancellation));
         let view = match crate::scopes::resolve(means, scope, None).layer {
@@ -3490,15 +3468,19 @@ impl StoreService {
                 view
             }
         };
+        // For a status under `owl2-dl` (`dl::query::mark`): a reader of some graphs is told none.
+        if scope.access().is_none() && Certificate::route(&base, &self.dl).0 {
+            crate::dl::query::PendingAnswers::keep_changes(&view, &tx, memory);
+        }
         self.sessions.keep_view(
             tx.base().clone(),
             scope,
             pending,
-            (view.clone(), keeps_record),
+            view.clone(),
             epoch,
             PublicationBasis::of(&self.engine.snapshot()).map_or(0, |basis| basis.generation.epoch),
         );
-        read(&view, keeps_record)
+        read(&view)
     }
 
     /// [`run_query`](Self::run_query) on the data as `pending` would leave it.
@@ -3581,20 +3563,20 @@ impl StoreService {
                 |_| {},
             );
         }
-        let run = self.with_pending_record(
+        let run = self.with_pending(
             latest.clone(),
             pending,
             &scope,
             &memory,
             cancellation,
-            |snapshot, keeps_record| {
+            |snapshot| {
                 // The status the answers carry, of the pending state `at` they are read from.
                 // Under `owl2-dl` the QL rewriting doesn't run: the status needs no report.
                 let at = Revision::Pending {
                     base: &latest,
                     snapshot,
                     deletes,
-                    keeps_record,
+                    cancel: cancellation,
                 };
                 let status = || self.status_outside_dl(prepared, None, at, None);
                 self.refuse_exact(prepared, &latest, status)?;
@@ -3758,6 +3740,7 @@ impl StoreService {
         let whole = match context.pending {
             None => self.read_snapshot_for(context).and_then(|view| read(&view)),
             Some(pending) => self.with_pending(
+                self.engine.snapshot(),
                 pending,
                 &context.scope,
                 &self.read_memory(context),
@@ -4138,47 +4121,63 @@ impl StoreService {
         object: nrese_rdf::TermRef<'_>,
     ) -> StoreResult<Option<Vec<crate::reasoning::InferenceStep>>> {
         scope.require_explanation_access()?;
-        self.explain_statement_whole(program.into(), [subject, predicate, object])
+        let snapshot = self.explanation_snapshot();
+        self.explain_statement_at(&snapshot, program.into(), [subject, predicate, object])
     }
 
-    fn explain_statement_whole(
+    /// [`Self::explain_statement`] at `snapshot`, for a reader of every graph.
+    pub(crate) fn explain_statement_at(
         &self,
+        snapshot: &Snapshot,
         program: nrese_reasoner::RuleProgram,
         statement: [nrese_rdf::TermRef<'_>; 3],
     ) -> StoreResult<Option<Vec<crate::reasoning::InferenceStep>>> {
-        let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
-        self.view_of(&snapshot, None, || envelope.clone(), None)?;
+        self.view_of(snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
-        let program = self.bound_program(&snapshot, self.program(program))?;
-        let Some(fact) = Self::fact_of(&snapshot, statement) else {
+        let program = self.bound_program(snapshot, self.program(program))?;
+        let Some(fact) = Self::fact_of(snapshot, statement) else {
             return Ok(None);
         };
         let found = self.proof_within(|stop| {
-            nrese_reasoner::engine::explain_fact_until(&program, &snapshot, fact, None, stop)
+            nrese_reasoner::engine::explain_fact_until(&program, snapshot, fact, None, stop)
         })?;
-        let Some(Err(exhausted)) = found else {
-            return Ok(found.and_then(Result::ok));
-        };
+        (found.transpose()).map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))
+    }
+
+    /// The answer for a statement the rules hold and whose search, for a derivation or for
+    /// justifications, was `exhausted`: found none within its limits.
+    fn unexplained(
+        &self,
+        snapshot: &Snapshot,
+        regime: nrese_sparql::Regime,
+        exhausted: impl fmt::Display,
+    ) -> StoreError {
         let mut status = nrese_sparql::Completeness::under(regime);
         status.incomplete("rules", exhausted.to_string());
         let claim = self.assess(
-            Revision::Committed(&snapshot),
+            Revision::Committed(snapshot),
             Evidence::Service {
                 status,
                 verdict: None,
             },
         );
-        Err(StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
+        StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
             status: claim,
             unresolved: Vec::new(),
-        })))
+        }))
     }
 
     /// The justifications of the statement `subject predicate object` under `program`:
     /// minimal sets of asserted statements it follows from, as `mode` asks
-    /// ([`crate::reasoning::justify_fact`]). `None` if it doesn't hold.
+    /// ([`crate::reasoning::justify_fact`]). `None` if the rules don't hold it;
+    /// [`StoreError::Incomplete`] if they do and the search found none within its limits. Under
+    /// `owl2-dl` OWL 2 DL may have justifications the rules don't know, so only [`One`] can be
+    /// complete. `Core` and `Union` aren't sound there, nor where a limit cut the search. Whether
+    /// OWL 2 DL entails the statement is [`Self::explain_held`]'s to say.
     /// Requires a grant to read every graph.
+    ///
+    /// [`One`]: crate::reasoning::JustificationMode::One
     pub fn justify_statement(
         &self,
         program: impl Into<nrese_reasoner::RuleProgram>,
@@ -4187,36 +4186,38 @@ impl StoreService {
         mode: crate::reasoning::JustificationMode,
     ) -> StoreResult<Option<StatementJustification>> {
         scope.require_explanation_access()?;
-        self.justify_statement_whole(program.into(), statement, mode)
+        let program = program.into();
+        let (under_dl, _) = self.dl().mode_of(&program);
+        let snapshot = self.explanation_snapshot();
+        self.justify_statement_at(&snapshot, under_dl, program, statement, mode)
     }
 
-    fn justify_statement_whole(
+    /// [`Self::justify_statement`] at `snapshot`, for a reader of every graph.
+    pub(crate) fn justify_statement_at(
         &self,
+        snapshot: &Snapshot,
+        under_dl: bool,
         program: nrese_reasoner::RuleProgram,
         statement: [nrese_rdf::TermRef<'_>; 3],
         mode: crate::reasoning::JustificationMode,
     ) -> StoreResult<Option<StatementJustification>> {
-        let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
-        self.view_of(&snapshot, None, || envelope.clone(), None)?;
+        self.view_of(snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
-        let program = self.bound_program(&snapshot, self.program(program))?;
-        let Some(fact) = Self::fact_of(&snapshot, statement) else {
+        let program = self.bound_program(snapshot, self.program(program))?;
+        let Some(fact) = Self::fact_of(snapshot, statement) else {
             return Ok(None);
         };
         let found = self.proof_within(|stop| {
-            nrese_reasoner::engine::justify_fact_until(&program, &snapshot, fact, mode, None, stop)
+            nrese_reasoner::engine::justify_fact_until(&program, snapshot, fact, mode, None, stop)
         })?;
+        let found = (found.transpose())
+            .map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))?;
         Ok(found.map(|answer| {
             let mut status = nrese_sparql::Completeness::under(regime);
-            if !answer.complete {
-                status.incomplete(
-                    "rules",
-                    "the search could not finish enumerating justifications".to_owned(),
-                );
-            }
+            crate::dl::explain::limit_claim(&mut status, mode, !answer.complete, under_dl);
             let claim = self.assess(
-                Revision::Committed(&snapshot),
+                Revision::Committed(snapshot),
                 Evidence::Service {
                     status,
                     verdict: None,
@@ -6409,7 +6410,7 @@ mod context_tests {
                                         base,
                                         snapshot: &pending,
                                         deletes: false,
-                                        keeps_record: true,
+                                        cancel: &cancel,
                                     },
                                     false,
                                 ),
@@ -6419,7 +6420,7 @@ mod context_tests {
                                         base,
                                         snapshot: &pending,
                                         deletes: true,
-                                        keeps_record: false,
+                                        cancel: &cancel,
                                     },
                                     false,
                                 ),
