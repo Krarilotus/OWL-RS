@@ -137,8 +137,8 @@ impl QuadArena {
 }
 
 /// Blank node names for one document, without a table of the labels seen: a valid N-Triples
-/// label stays, any other becomes `jx` and its bytes in hexadecimal, and a node without a label
-/// is named by [`Unnamed`]. Under renaming, each name is then made fresh for the document.
+/// label stays, and [`Unnamed`] names a node with any other label or none. Under renaming, each
+/// name is then made fresh for the document.
 #[derive(Debug)]
 pub(crate) struct BlankNames {
     blank_nodes: BlankNodes,
@@ -163,14 +163,16 @@ impl BlankNames {
     /// The name for the document's `_:label` (`label` without `_:`).
     fn labelled(&mut self, label: &str, arena: &mut QuadArena) -> Span {
         self.name.clear();
-        let meets_a_count = self.counted.is_some() && label.starts_with('j');
-        if !meets_a_count && nrese_rdf::BlankNodeRef::new(label).is_ok() {
-            self.name.push_str(label);
-        } else {
-            self.name.push_str("jx");
-            for b in label.bytes() {
-                let _ = write!(self.name, "{b:02x}");
+        let valid = nrese_rdf::BlankNodeRef::new(label).is_ok();
+        match self.counted {
+            Some(_) if !valid || label.starts_with('j') => {
+                self.name.push_str("jx");
+                for b in label.bytes() {
+                    let _ = write!(self.name, "{b:02x}");
+                }
             }
+            None if !valid => self.name = self.unnamed.for_label('j', label),
+            _ => self.name.push_str(label),
         }
         self.finish(arena)
     }

@@ -95,9 +95,10 @@ impl JsonLdOptions {
         self
     }
 
-    /// Names the nodes without an `@id` by a counter alone (`jg0`), and rewrites the labels that
-    /// start with `j`, which could meet those names. A store reads its ontology file so at every
-    /// start: with random names each start would add the file's unnamed nodes again.
+    /// Names the nodes without an `@id` by a counter alone (`jg0`), and rewrites a label that starts
+    /// with `j`, which could meet those names, or is no N-Triples label (`jx` and its bytes in
+    /// hexadecimal). A store reads its ontology file so at every start: with random names each
+    /// start would add the file's unnamed nodes again.
     pub fn with_counted_names(mut self) -> Self {
         self.counted_names = true;
         self

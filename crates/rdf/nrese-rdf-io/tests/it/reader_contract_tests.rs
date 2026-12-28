@@ -1317,7 +1317,7 @@ fn a_bad_namespace_declaration_skips_its_node_element_when_recovering() {
 
 /// Spec (`RdfParser::with_unnamed_key`): "the same document read whole with the same key has the
 /// same names, in every version". So the names are written out here, in every format that has
-/// nodes without a label, and an RDF/XML `rdf:nodeID` that is no blank node label. A label is as
+/// nodes without a label, and for a label that is none in N-Triples. Any other label is as
 /// written. Without a key two readings share no name.
 #[test]
 fn a_given_key_names_unlabelled_nodes_the_same_way_for_good() {
@@ -1349,6 +1349,11 @@ fn a_given_key_names_unlabelled_nodes_the_same_way_for_good() {
             RdfFormat::JsonLd,
             r#"{"http://e/p": 1}"#.to_owned(),
             format!("j{key}x1"),
+        ),
+        (
+            RdfFormat::JsonLd,
+            r#"{"@id": "_:a.", "http://e/p": 1}"#.to_owned(),
+            format!("j{key}n612e"),
         ),
         (
             RdfFormat::JsonLd,
