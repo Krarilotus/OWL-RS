@@ -164,9 +164,11 @@ impl Finalists {
         } in self.held.drain(..)
         {
             let ends = [corner.at, corner.plus(along(a, b, share))];
-            // Not what can't be the nearest any more, nor the nearest pair again from its other end.
-            if about * (1.0 - OFF) >= self.metres.min(self.about * (1.0 + 2.0 * OFF))
-                || (off && self.nearest == Some([ends[1], ends[0]]))
+            // Not what can't be the nearest any more, nor the nearest pair again. A place on a side but
+            // for rounding is 0 away by the formula, and is measured.
+            let again = |pair: [Coord<f64>; 2]| pair == ends || pair == [ends[1], ends[0]];
+            if about * (1.0 - OFF) > self.metres.min(self.about * (1.0 + 2.0 * OFF))
+                || (off && self.nearest.is_some_and(again))
             {
                 continue;
             }
@@ -293,7 +295,7 @@ impl Place {
         look: fn(&Self, Coord<f64>, (f64, f64)) -> Look,
     ) -> (f64, f64, f64) {
         let (mut nearest, mut last) = ((f64::INFINITY, t, 0.0), None::<[f64; 2]>);
-        for _ in 0..4 {
+        for _ in 0..8 {
             let there = along(a, b, t);
             let trig = self.latitude(there);
             let (metres, [east, north]) = look(self, there, trig);
@@ -490,7 +492,7 @@ mod tests {
     use geo::LineString;
 
     /// Spec (OGC 22-047r1, 10.9.15): no two points of the shapes are nearer to each other than the
-    /// distance. Lines of three points, from streets to countries, up to the poles and across the
+    /// distance. Lines of three points, from streets to continents, up to the poles and across the
     /// 180th meridian, against pairs of points spread over them.
     #[test]
     fn no_two_points_are_nearer_than_the_distance() {
@@ -502,9 +504,9 @@ mod tests {
             ((state >> 33) as f64 / f64::from(1u32 << 31) * 2.0 - 1.0) * most
         };
         let mut apart = 0;
-        for case in 0..240 {
-            let size = [0.01, 1.0, 12.0][case % 3];
-            let middle = [180.0 * f64::from(u8::from(case % 2 == 0)), random(89.0)];
+        for case in 0..360 {
+            let size = [0.01, 1.0, 12.0, 60.0][case % 4];
+            let middle = [180.0 * f64::from(u8::from(case / 4 % 2 == 0)), random(89.0)];
             let mut line = || {
                 let points = (0..3).map(|_| {
                     let x = middle[0] + random(size);
@@ -597,7 +599,7 @@ mod tests {
 
     /// Spec (OGC 22-047r1, 10.9.15), for shapes of many points, where the walk passes over places:
     /// no two corners are nearer to each other than the distance, and it is nearer than they by no more
-    /// than the gaps between them.
+    /// than the gaps between them. As rings, and as crowds of the same points in scattered order.
     #[test]
     fn no_two_corners_of_many_are_nearer_than_the_distance() {
         for case in 0..60 {
@@ -626,15 +628,37 @@ mod tests {
                     .fold(0.0, f64::max)
             };
             let gaps = gap(&a) + gap(&b);
-            let metres = metres_between(&a.into(), &b.into()).unwrap();
-            assert!(
-                metres <= nearest * (1.0 + 1e-9),
-                "case {case}: {metres}, not {nearest}"
-            );
-            assert!(
-                metres >= nearest - gaps,
-                "case {case}: {metres}, not {nearest}"
-            );
+            let crowd = |l: &LineString<f64>| -> Geometry<f64> {
+                let scattered = (0..l.0.len()).map(|i| Point(l.0[i * 37 % l.0.len()]));
+                geo::MultiPoint::from_iter(scattered).into()
+            };
+            for (what, a, b) in [
+                ("crowds", crowd(&a), crowd(&b)),
+                ("rings", a.into(), b.into()),
+            ] {
+                let metres = metres_between(&a, &b).unwrap();
+                assert!(
+                    metres <= nearest * (1.0 + 1e-9) && metres >= nearest - gaps,
+                    "{what}, case {case}: {metres}, not {nearest}"
+                );
+            }
+        }
+    }
+
+    /// A place on a side but for the rounding of its coordinates is no way off, alone or in a crowd
+    /// whose other places lie farther.
+    #[test]
+    fn a_place_on_a_side_but_for_rounding_is_at_it() {
+        for (places, side) in [
+            ("POINT(4.34 48.7)", "LINESTRING(5.4 48.6, 3.28 48.8)"),
+            (
+                "MULTIPOINT((2.1 8.6), (2.1 7.6), (2.1 6.6), (2.1 5.6), (2.1 4.6), (2.1 3.6), (2.1 2.6), (2.1 1.6), (2.1 0.6))",
+                "LINESTRING(0 0, 7 2)",
+            ),
+        ] {
+            for found in [metres(places, side), metres(side, places)] {
+                assert!(found.is_some_and(|m| m < 1e-6), "{places}: {found:?}");
+            }
         }
     }
 
