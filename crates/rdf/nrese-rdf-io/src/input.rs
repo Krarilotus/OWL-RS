@@ -428,9 +428,10 @@ mod tests {
                 other => panic!("a syntax error, not {other}"),
             }
         };
-        assert_eq!(line(&lines), 3);
+        let first = line(&lines);
         std::fs::write(&path, "\n\n\n\n\n\n").unwrap();
-        assert_eq!(line(&lines), 3, "counted again");
+        let second = line(&lines);
         std::fs::remove_file(&path).unwrap();
+        assert_eq!((first, second), (3, 3), "the second counted again");
     }
 }

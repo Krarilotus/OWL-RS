@@ -62,7 +62,7 @@ SETTINGS = ["JAVA_HEAP", "DOCKER_MEMORY", "DOCKER_CPUS", "SKIP_COUNT", "QUERY_ME
 # Of these, where a run keeps its files and data, which changes no measurement (P2 design review F8):
 # a cell's receipt leaves them out of its settings (its data is in its own hashes).
 OPERATIONAL_SETTINGS = {"NRESE_BENCH_SCRATCH", "NRESE_BENCH_KEEP", "CARGO_TARGET_DIR", "SPARQL_DATA"}
-SECRET_SETTINGS = ["NRESE_LICENSES", "GRAPHDB_LICENSE", "RDFOX_LICENSE", "RGGS_REPO"]
+SECRET_SETTINGS = ["NRESE_LICENSES", "GRAPHDB_LICENSE", "RGGS_REPO"]
 
 
 def _out(command: list[str], cwd: Path | None = None, timeout: float = 30) -> str | None:

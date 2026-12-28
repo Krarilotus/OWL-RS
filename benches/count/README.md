@@ -1,27 +1,17 @@
-# Instruction counts of a landing
+# Instruction counts
 
-How many instructions a change adds to or takes from seven store cases, counted under callgrind for two commits
-in one fleet job. **It reports and decides nothing.** A merge page quotes it only as a count. It can't see time
-(the same instructions can take longer: cache and TLB misses, layout), memory, input and output, or waiting.
-It counts the whole process with a thread pool of one: no thread's work is lost, but a change that only takes
-effect with more threads doesn't show. Such a change needs a run with several threads that reaches the changed
-path, or a timed run.
+How many instructions a change adds to or takes from the catalogue's cases, counted under callgrind for the last release and one
+head in one fleet job. **It decides nothing.** It can't see time (the same instructions can take longer: cache and TLB misses,
+layout), memory, input and output, or waiting. It counts the whole process with a thread pool of one: no thread's work is lost,
+but a change that only takes effect with more threads doesn't show. Such a change needs a run with several threads that reaches
+the changed path, or a timed run.
 
-**Large copies go by vectors** in both counts (`COPIES` in `report.py`). By itself the C library copies a block above a
+**Large copies go by vectors** (`COPIES` in `report.py`). By itself the C library copies a block above a
 size that the machine sets, some 2 to 32 KiB, with an instruction that callgrind counts once a byte, about ten times as much.
 
-    export FLEET_OWNER=t3:<your own thread>
-    bash benches/count/count.sh BEFORE AFTER     # the line's tip before and after; prints "no count yet"
-    bash benches/count/count.sh report JOB       # once the job has ended, from AFTER's version of the tool
+## The runner's cases
 
-BEFORE is an ancestor of AFTER. The job is shareable, never timed, and runs on one host only: `COUNT_HOST`, or the
-list `count` in the private overlay's `[fleet]`. The report's last line names it where it is known: leave that
-line out of a public text. A run costs about 35 host-minutes, about 18 on the clock with the runner's own checks.
-Put the first command's line on the merge page and replace it with the report: a count that never came stays
-visible there. The job goes to the fleet as `background`, behind everything somebody waits for, and gives up after
-a day; `COUNT_PURPOSE=builder` before the command names another purpose.
-
-## The cases
+Seven rows run a program of their own (`src/`), not the perf lab:
 
 | case | one call | what it answers |
 |---|---|---|
@@ -34,31 +24,14 @@ a day; `COUNT_PURPOSE=builder` before the command names another purpose.
 | classify-tableau | the classification of number restrictions over a union | tableau, 2 subsumptions |
 
 HTTP and loading are outside all of them. Of a query's answers the first and the last are checked row by row, those
-between by their length. **Reads that no case shows:** the counted count and the reads under compact equality. A
-landing that changes them gets a hand-made count; the first loss found that way brings its case in.
-
-## What a row says
-
-- **no count**: a run failed or answered wrongly, the runner fails its own tests or clippy, the job didn't
-  end well, or a file the report needs is missing or fails its check (then all seven).
-- **not comparable**: the runner doesn't build on a side, the sides' tools, release settings or answers
-  differ, or a side's runner and server turn on different features of our crates.
-- **not compared**: both sides are one program.
-- **within the spread**: no larger than equal runs differ.
-- **below the threshold**: more than the spread, at most 0.25 %; for the two classifications at most 1 %.
-- **a step**: more than both.
+between by their length. No row reads under compact equality: a landing that changes those reads gets a count by hand.
 
 **The 1 % of the classifications rests on one set of 15 equal runs** (22 Dec 2026). They differed by up to
 0.8 % (horn) and 1.3 % (tableau), probably by the hash tables' seed, one per process. Of all their splits
 into five and five others, the largest difference of the two medians was 0.94 %, so 1 % leaves little
-room. With a step between 1 and 2 % in a classification, count the pair once more before looking for a cause.
-
-A train's step belongs to the whole train: count its packages one by one to find it.
+room. With a change between 1 and 2 % in a classification, count the pair once more before looking for a cause.
 
 ## Changing it
-
-`report.py` holds the plan (cases, calls, runs), `src/` the cases, `job.sh` the recipe, with its
-build in `job-parts.sh`. Both sides are counted with AFTER's runner and plan.
 
 The crate isn't listed in the root workspace: the product's Dockerfile copies `crates/` and the root
 manifests only, and a member elsewhere would break its build. `job-parts.sh` adds it on both sides alike. The
@@ -68,7 +41,8 @@ count" in the next count and is repaired then. Each job runs the runner's tests 
 
 ## The night plan
 
-A second plan, with its own list and report: the catalogue's cases on the last release and on one head.
+`COUNT_BEFORE=<commit>` takes another commit of the head's history in
+the release's place: the line's tip before a landing, for one.
 
     export FLEET_OWNER=t3:<your own thread>
     bash benches/count/night.sh [HEAD] [--crates A,B]   # prints the job's name and how to get its table; --crates: only their rows
@@ -155,7 +129,8 @@ which is counted once, at its tag, for all rows (`COUNT_BEFORE=<first> night.sh 
   submit from. So a head without this tool can be counted, if it is in your history.
 - **One commit against itself** (`COUNT_BEFORE=X night.sh X`) checks the tool and shows the spread.
 - **Hosts:** any Linux host on x86-64; the job brings valgrind exactly as `job-parts.sh` pins it. Shown on Ubuntu
-  24.04, with 6 and with 16 cores; a job takes an hour to an hour and a half.
+  24.04, with 6 and with 16 cores; a job takes an hour to an hour and a half. A table's last line names the host: leave it out
+  of a public text.
 - **The perf labs' features:** the lab is an example, so it is built with its side's dev-dependencies. What they
   turn on and a server doesn't have is counted too; the report names where the sides differ.
 - **The size of the store:** how a query is prepared depends on it, and the step for `exists-ql` lies between 75 statements,

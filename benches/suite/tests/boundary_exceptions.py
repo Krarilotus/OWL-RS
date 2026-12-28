@@ -87,7 +87,6 @@ WRITES = {
     ("benches/suite/suitekit/adapters.py", "Jena.load", "write_text", "ctx.work / 'fuseki.ttl'"),
     ("benches/suite/suitekit/adapters.py", "Jena.serve", "write_text", "ctx.work / 'fuseki.ttl'"),
     ("benches/suite/suitekit/adapters.py", "Graphdb.load", "write_text", "path"),
-    ("benches/suite/suitekit/adapters.py", "Rdfox.load", "write_text", "ctx.work / 'load.rdfox'"),
     ("benches/suite/suitekit/adapters.py", "ClosureAdapter.serve", "open", "ctx.work / 'closure.rdf.nt'"),
     # Public dataset catalogue from source URLs and hashes.
     ("benches/suite/suitekit/datasets.py", "save", "write_text", "root / 'benches/datasets.toml'"),

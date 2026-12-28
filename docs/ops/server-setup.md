@@ -435,8 +435,8 @@ one's slope.
 
 A data directory written by an earlier NRESE, [the earlier `main`](../releases/v1.5.md) included, opens as it is, with no
 step of yours. Checkpoints of formats 4 to 12 are read, and the log is replayed (also after a
-crash or a kill). **The first start of v1.5.2 brings the store to a new format, once, and earlier
-versions can't open it after that:** take the copy in step 1 before it.
+crash or a kill). **The first start of a version after 1.5.2 brings the store to a new format, once,
+and versions up to 1.5.2 can't open it after that:** take the copy in step 1 before it.
 
 - Text values stored as `rdf:langString` or `rdf:dirLangString` without a language, which RDF
   doesn't have, become plain strings. The log says how many, how many
