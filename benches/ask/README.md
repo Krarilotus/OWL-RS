@@ -20,6 +20,7 @@ Over a head, build it in the head's own job:
 | `data` | a file beside the questions, in any RDF format, by its extension; loaded once for all questions that name it and `then` alike |
 | `then` | a list of updates after the data, each a commit of its own |
 | `mode` | `none` (the default), `owl2-ql`, `owl2-rl`, `owl2-dl`, and `owl2-ql+lists`: OWL 2 QL's rewriting over a closure under OWL 2 RL, with its list rules and equality |
+| `reader` | who asks, at the store's level: a role as an access policy has it, `{"read": ["urn:g:1", "urn:h:*"], "deny": [], "default_graph": "read", "inferred": "supported"}`. What it leaves out is the policy's default: no graph, not the default graph, `inferred` `hidden`. Without a reader everything is read |
 | `settings` | `{"memory": BYTES}`: the query's memory limit |
 | `want` | `rows`: the answer itself; `count`: instructions, through `count.sh` |
 | `rounds` | how often a count runs the query (5) |

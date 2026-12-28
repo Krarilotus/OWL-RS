@@ -12,7 +12,8 @@ use nrese_store::{
     BulkLoadRequest, GraphTarget, InvalidStatements, MutationPipeline, StoreConfig, StoreService,
 };
 use nrese_store::{
-    QlRewritingMode, QueryResultKind, SolutionsResultFormat, SparqlQueryRequest, StoreError,
+    QlRewritingMode, QueryResultKind, ReadScope, SolutionsResultFormat, SparqlQueryRequest,
+    StoreError,
 };
 use serde_json::Value;
 
@@ -59,7 +60,8 @@ impl Store {
     }
 
     fn request(question: &Question, format: SolutionsResultFormat) -> SparqlQueryRequest {
-        let mut request = SparqlQueryRequest::all(&question.query);
+        let reader = question.reader.clone().unwrap_or(ReadScope::All);
+        let mut request = SparqlQueryRequest::new(&question.query, reader);
         request.solutions_format = format;
         request.memory_limit = question.settings.memory;
         request
@@ -135,6 +137,7 @@ fn failure(error: StoreError) -> String {
     match error {
         StoreError::SparqlSyntax(e) => format!("refused: {e}"),
         StoreError::SparqlEvaluation(e) => engine::failure(e),
+        e @ StoreError::MemoryLimitWithoutAmounts { .. } => format!("memory: {e}"),
         e => format!("failed: {e}"),
     }
 }

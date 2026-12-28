@@ -10,11 +10,16 @@ const DATA: &str = r#"@prefix : <urn:e:> . @prefix owl: <http://www.w3.org/2002/
 :D rdfs:subClassOf [ owl:intersectionOf ( :A :B ) ] .
 :x a :C . :y a :C ; :p :z . :d a :D . :x :n "1" . :y :n "2" . :z :n "3" ."#;
 
+/// One statement in each graph. `:b a :P` follows from `:g1` with the default graph's schema, `:c a :P` from `:h1` with it.
+const GRAPHS: &str = r#"@prefix : <urn:e:> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:q rdfs:domain :P . :a :n "0" . GRAPH :g1 { :b :q "1" } GRAPH :h1 { :c :q "2" } GRAPH :h2 { :d :n "3" }"#;
+
 /// The answers to `questions`, one a line without its id, which has to come back at its place. `NAMED` stands for a query of three rows.
 fn ask(test: &str, questions: &str, more: &[&str]) -> Vec<Value> {
     let folder = std::env::temp_dir().join(format!("ask-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("data.ttl"), DATA).unwrap();
+    std::fs::write(folder.join("graphs.trig"), GRAPHS).unwrap();
     let named = r#""data": "data.ttl", "query": "PREFIX : <urn:e:> SELECT ?x ?n { ?x :n ?n }"#;
     let lines: Vec<String> = (questions.replace("NAMED", named).lines().enumerate())
         .map(|(at, line)| {
@@ -253,4 +258,60 @@ fn a_store_searches_its_text_and_keeps_its_closure_through_an_update() {
         (&got[0]["answer"], &got[1]["answer"]),
         (&json!([["<urn:e:y>"]]), &json!([["<urn:e:e>"]]))
     );
+}
+
+#[test]
+fn a_reader_sees_the_graphs_of_its_role_and_the_inferences_the_policy_lets_it_see() {
+    // Spec: docs/ops/config-reference.md, auth.access_policy: what each word of a role grants.
+    let cases = [
+        (r#"{"read": ["urn:e:g1"]}"#, 1, 0),
+        (r#"{"read": ["urn:e:h*"]}"#, 2, 0),
+        (r#"{"read": ["urn:e:h*"], "deny": ["urn:e:h2"]}"#, 1, 0),
+        (r#"{"default_graph": "read"}"#, 0, 0),
+        (r#"{"read": ["urn:e:g1"], "default_graph": "read"}"#, 1, 0),
+        (
+            r#"{"read": ["urn:e:g1"], "default_graph": "read", "inferred": "supported"}"#,
+            1,
+            1,
+        ),
+        (
+            r#"{"read": ["urn:e:g1"], "default_graph": "read", "inferred": "visible"}"#,
+            1,
+            2,
+        ),
+    ];
+    let graphs = "SELECT ?s { GRAPH ?g { ?s ?p ?o } }";
+    let inferred = "SELECT ?s { ?s a <urn:e:P> }";
+    let line = |reader: &str, query: &str| {
+        format!(
+            r#"{{"data": "graphs.trig", "level": "store", "mode": "owl2-rl", "query": "{query}"{reader}}}"#
+        )
+    };
+    let mut questions = vec![line("", graphs), line("", inferred)];
+    for (reader, ..) in cases {
+        questions.extend(
+            [graphs, inferred].map(|query| line(&format!(r#", "reader": {reader}"#), query)),
+        );
+    }
+    questions.push(line(r#", "reader": {"reads": []}"#, graphs));
+    questions.push(line(r#", "reader": {}"#, graphs).replace("store", "engine"));
+    let got = ask("reader", &questions.join("\n"), &[]);
+    let rows: Vec<_> = got.iter().map(|answer| answer["rows"].as_u64()).collect();
+    assert_eq!(
+        rows[..2],
+        [Some(3), Some(2)],
+        "without a reader everything is read: {got:?}"
+    );
+    for ((reader, seen, told), rows) in cases.iter().zip(rows[2..].chunks(2)) {
+        assert_eq!(rows, [Some(*seen), Some(*told)], "{reader}");
+    }
+    let refused: Vec<_> = got[got.len() - 2..]
+        .iter()
+        .map(|a| a["error"].as_str().unwrap())
+        .collect();
+    assert!(
+        refused[0].starts_with("question: unknown field `reads`"),
+        "{refused:?}"
+    );
+    assert_eq!(refused[1], "question: a reader needs the level `store`");
 }
