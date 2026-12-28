@@ -86,7 +86,9 @@ Validate RDF data against SHACL shapes, natively and fast enough to run on every
   - `report`: validate and log the result count and first result in term order; it rejects no commit for its
     results, only one whose check needs more memory than its budget (below).
   - `enforce`: reject a commit that adds results at or above a severity (default
-    `sh:Violation`) or leaves a validation failure.
+    `sh:Violation`) or brings a validation failure. A failure at a focus node is the
+    commit's where the state before had fewer of the same shape, focus node, constraint and
+    parameters. A failure of every validation (`sh:entailment`) is always the commit's.
 - **Refusal:** the write reports only results that meet the gate's threshold and any
   validation failures. The count and first result in its detail use the same selection as
   the structured report. Results are ordered by decoded terms, their messages are sorted,
@@ -140,10 +142,11 @@ Validate RDF data against SHACL shapes, natively and fast enough to run on every
     one-statement change took 2.6 ms under shallow shapes and 3.5 ms under shapes reached
     from several targets, as before the walk. Comparing whole validations takes 56–83 ms.
 - **Existing invalid data** (shapes added later, data loaded in bulk): as with inconsistency, the store reports it and isn't bricked. A commit is rejected for results it introduces, not for ones that were already there.
-- **Changing the shapes graph** recompiles the shapes and revalidates in full. The
-  publication is checked when the new shapes are usable, nonempty and the full result is
-  clean. Otherwise the difference still decides admission and the receipt records why the
-  publication is unchecked.
+- **Changing the shapes graph** recompiles the shapes and revalidates in full, both
+  states where the shapes before compiled. The difference decides admission, each new result
+  counted once, whatever targets reach it. A check that ran to its end is recorded as
+  checked, whatever the store still holds from before. Where the new shapes check nothing,
+  the receipt says `no-shapes`.
 - The receipt is installed with the store's publication basis. An import and its settling
   rebuild each carry their own effect. A reopened store has no recorded gate decision.
 - **Cancellation:** the gate polls the same stop check as commit-path reasoning.
