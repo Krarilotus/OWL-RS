@@ -20,7 +20,8 @@ import fast  # noqa: E402
 from suitekit import clib, driver, ns  # noqa: E402
 from suitekit.workloads import Plan  # noqa: E402
 
-READS = ("benches/fast/fast.py", "benches/hosts.toml", "benches/suite/suitekit/*", "rust-toolchain.toml")
+READS = ("benches/fast/compete.py", "benches/fast/fast.py", "benches/fast/release_gate.py", "benches/hosts.toml",
+         "benches/suite/suitekit/*", "rust-toolchain.toml")
 SERVER, LAB, TABLEAU = "release/nrese-server", "release/examples/perf_lab", "release/examples/tableau_consistency"
 IMAGE = "rust:test-bookworm"
 # As ldd prints it in an image with C library 2.36.
