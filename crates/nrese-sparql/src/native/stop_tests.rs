@@ -94,7 +94,7 @@ const LOOPS: usize = 24;
 
 /// Queries whose parts grow with `n`: a chain of labels on both sides of a `BIND`, one pattern of `n`
 /// triples, the same under a `LIMIT`, from a known row, with a constant nobody knows, there too,
-/// `n` groups after a label on both sides of a `BIND`, and before the `BIND`, `n` `BIND`s, a condition
+/// `n` groups after a label on both sides of a `BIND`, and before it, `n` `BIND`s, a condition
 /// on each triple, `n` labels that nothing ties, a subquery that hands out `n` names, a `MINUS` that
 /// shares them, `n` groups beside an `EXISTS` that a predicate from outside may open, and an
 /// `OPTIONAL`'s `n` conditions.
@@ -120,7 +120,7 @@ fn queries(n: usize) -> [String; 15] {
         format!("SELECT * {{ {known} {{ {star} }} }}"),
         format!("SELECT * {{ {known} {{ {star} ?x :unknown ?z }} }}"),
         format!("SELECT ?x {{ ?x :p _:b BIND(IRI(STR(?x)) AS ?k) ?k :p _:b . {groups} }}"),
-        format!("SELECT ?x {{ ?x :p _:b . {groups} BIND(IRI(STR(?x)) AS ?k) ?k :p _:b }}"),
+        format!("SELECT ?x {{ {groups} ?x :p _:b BIND(IRI(STR(?x0)) AS ?k) ?k :p _:b }}"),
         format!("SELECT ?x {{ {star} {made} }}"),
         format!("SELECT ?x {{ {star} {asked} }}"),
         format!("SELECT ?v {{ {labels} VALUES ?v {{ 1 }} {labels} }}"),
