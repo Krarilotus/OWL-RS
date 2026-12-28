@@ -66,6 +66,15 @@ class Asking(unittest.TestCase):
         self.assertLessEqual(named, set(cases.TYPES))
 
 
+class Written(unittest.TestCase):
+    def test_a_run_on_some_inputs_needs_only_what_they_are_made_of(self):
+        """README.md: "asked whole, or by the inputs named"."""
+        for named, made in (("plain/witness", {"plain/control", "plain/witness"}), ("owl2-ql/grid", {"plain/control", "owl2-ql/grid"})):
+            with self.subTest(named), tempfile.TemporaryDirectory() as out:
+                cases.main(Path(out, "no dump"), Path(out, "no.rdf"), Path(out, "no ontologies"), out, named)
+                self.assertEqual(set(json.loads(Path(out, "asked.json").read_text())), made)
+
+
 class Stand(ask.Server):
     """A server without a process: `says` has the answer to a question, by a part of its text; after one of `ends` it has ended."""
 
@@ -412,7 +421,8 @@ class Command(unittest.TestCase):
     def test_a_head_is_asked_whole_and_counted_by_the_crates_it_changes_on_the_line(self):
         self.commit("crates/rdf/nrese-xsd/src/lib.rs", "three")
         head = self.commit("crates/nrese-shacl/src/lib.rs", "four")
-        for asked, crates in ((head, "nrese-shacl,nrese-xsd"), (self.line, "all")):
+        built = [(self.commit(file, "five"), "all") for file in ("Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml") if self.git("checkout", "-q", head) == ""]
+        for asked, crates in ((head, "nrese-shacl,nrese-xsd"), (self.line, "all"), *built):  # a setting of the build can change every row
             with self.subTest(crates):
                 done = self.run_sh(asked, self.release)
                 self.assertEqual(done.returncode, 0, done.stderr)
