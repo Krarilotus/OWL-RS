@@ -135,13 +135,12 @@ impl Dl {
     }
 
     /// Records the current version's `status`. A clash, which takes a primary out of service, is
-    /// told in the log, once a revision.
+    /// told in the log, unless the status recorded last was one.
     pub(crate) fn record(&self, status: DlStatus) {
-        let clash =
-            |s: &DlStatus| (s.consistency.verdict == Verdict::Inconsistent).then_some(s.revision);
-        let found = clash(&status);
+        let clash = |s: &DlStatus| s.consistency.verdict == Verdict::Inconsistent;
+        let (found, revision) = (clash(&status), status.revision);
         let before = (self.status.lock().unwrap_or_else(|p| p.into_inner())).replace(status);
-        if let Some(revision) = found.filter(|_| before.as_ref().and_then(clash) != found) {
+        if found && !before.as_ref().is_some_and(clash) {
             tracing::error!(revision, "{}", query::DL_CLASH);
         }
     }

@@ -169,7 +169,7 @@ async fn readiness_and_the_report_agree_on_every_clash() -> TestResult {
 /// Spec (docs/spec/reasoning-semantics.md, "Consistency": the log says when a check finds the
 /// data inconsistent under OWL 2 DL): the read whose check takes the store out of service is
 /// one line of the log, with the report's reason and the revision. Another read of the version
-/// adds none.
+/// adds none, nor does a commit accepted on such data, which leaves it inconsistent.
 #[tokio::test]
 async fn the_check_that_finds_an_owl2_dl_clash_is_one_line_of_the_log() -> TestResult {
     let state = loaded(StoreConfig::in_memory(), ReasoningMode::Owl2Dl, DL_ONLY)?;
@@ -186,5 +186,10 @@ async fn the_check_that_finds_an_owl2_dl_clash_is_one_line_of_the_log() -> TestR
     }
     read()?;
     assert_eq!(log.lines(), Vec::<String>::new(), "a second read");
+    let write = "PREFIX : <http://example.com/> INSERT DATA { :z a :C }";
+    let commit = || state.pipeline().execute_update_str(write);
+    tracing::dispatcher::with_default(&log.dispatch(), commit)?;
+    assert!(store.is_quarantined(), "setup: still inconsistent");
+    assert_eq!(log.lines(), Vec::<String>::new(), "a commit");
     Ok(())
 }
