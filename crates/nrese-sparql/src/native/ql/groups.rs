@@ -222,8 +222,13 @@ fn across_bind(
     let certain = super::pushdown::certain(&as_bound(inner, open));
     let mut late: HashSet<Variable> = binds().map(|(v, _)| v.clone()).collect();
     late.extend(binds().flat_map(|(_, e)| used(e)));
-    late.retain(|v| !certain.contains(v));
-    let late = Rc::new(Above::from((late, None)));
+    for v in &certain {
+        late.remove(v);
+    }
+    let late = Rc::new(Above {
+        names: late,
+        out: None,
+    });
     let after = after.iter_mut().map(|p| (p, Rc::clone(&late))).collect();
     if let Some(mut up) = taken(after, &both, open, stop) {
         up.insert(0, std::mem::take(&mut **inner));
@@ -242,8 +247,8 @@ fn across_bind(
                 if !bindings.iter().filter(is_read).any(|(_, e)| draws(e)) {
                     let names = bindings.iter().filter(is_read);
                     let names = names.flat_map(|(_, e)| used(e)).collect();
-                    let read = Rc::new(Above::from((names, Some(read))));
-                    stack.push((&mut **inner, read));
+                    let out = Some(read);
+                    stack.push((&mut **inner, Rc::new(Above { names, out })));
                 }
             }
             p => inside.push((p, read)),
@@ -259,19 +264,6 @@ fn across_bind(
 struct Above {
     names: HashSet<Variable>,
     out: Option<Rc<Above>>,
-}
-
-impl From<(HashSet<Variable>, Option<Rc<Above>>)> for Above {
-    fn from((names, out): (HashSet<Variable>, Option<Rc<Above>>)) -> Self {
-        Self { names, out }
-    }
-}
-
-impl Above {
-    fn contains(&self, v: &Variable) -> bool {
-        std::iter::successors(Some(self), |above| above.out.as_deref())
-            .any(|above| above.names.contains(v))
-    }
 }
 
 /// The triples of each basic graph pattern of `inputs` that are connected with `labels`, taken
@@ -294,7 +286,13 @@ fn taken(
         let (mut stay, free) = parted(patterns.clone(), open);
         // What hangs together, in one pass, however long a chain of it is.
         let names: Vec<Vec<Variable>> = free.iter().map(touched).collect();
+        if stopped(stop) {
+            return None;
+        }
         let roots = crate::plan::components(names.iter().map(|names| &names[..]));
+        if stopped(stop) {
+            return None;
+        }
         let held = |(names, _): &(&Vec<Variable>, &usize)| names.iter().any(|v| labels.contains(v));
         let near = names.iter().zip(&roots).filter(held);
         let near: HashSet<usize> = near.map(|(_, root)| *root).collect();
@@ -302,7 +300,9 @@ fn taken(
         let (out, far): (Vec<_>, Vec<_>) = free
             .into_iter()
             .partition(|_| root.next().is_some_and(|r| near.contains(r)));
-        if out.iter().flat_map(touched).any(|v| not.contains(&v)) {
+        let names: HashSet<Variable> = out.iter().flat_map(touched).collect();
+        let mut levels = std::iter::successors(Some(&**not), |above| above.out.as_deref());
+        if levels.any(|above| !above.names.is_disjoint(&names)) {
             return None;
         }
         stay.extend(far);

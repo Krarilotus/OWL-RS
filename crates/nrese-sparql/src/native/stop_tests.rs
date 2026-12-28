@@ -90,7 +90,7 @@ fn run(
 }
 
 /// The loops over a query's parts, in its preparation and its planning, that these queries reach.
-const LOOPS: usize = 22;
+const LOOPS: usize = 24;
 
 /// Queries whose parts grow with `n`: a chain of labels on both sides of a `BIND`, one pattern of `n`
 /// triples, the same under a `LIMIT`, from a known row, with a constant nobody knows, there too,
