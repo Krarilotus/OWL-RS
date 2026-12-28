@@ -101,7 +101,8 @@ retry it. One view keeps at most 4 MiB of probe answers, each counted as its key
 and 48 bytes; an answer counted over 4 MiB on its own is not kept, any other that would
 pass the cap drops all of the view's answers first, and an answer not kept is asked again
 when a query needs it. Preparation, reporting and execution share the lifecycle in §1. Cancellation
-is checked at evaluator boundaries; schema scans and rewriting loops don't poll it.
+is checked at evaluator boundaries and at each step of the loops that rewrite a query; schema scans
+don't poll it.
 
 **The QL part of the TBox.** From every axiom, what OWL 2 QL can say (with three harmless
 generalisations):
@@ -299,8 +300,8 @@ Tree witnesses can be exponential in the query: k independent ones give 2^k bran
 - **One budget per query** (7 October). The 50,000 steps bound one pattern; a query of
   many patterns (unions, `EXISTS`, `MINUS`, each rewritten on its own) shares 200,000:
   each pattern takes at most what the query has left, and past it the rest run as
-  written, flagged (`the query's work`). Planning isn't cancellable, so without it a
-  query's rewriting time grew with its number of patterns (tests
+  written, flagged (`the query's work`). Without it a query's rewriting time grew with
+  its number of patterns (tests
   `a_query_has_one_work_budget_for_its_patterns`,
   `the_rewriting_paths_end_in_a_status_at_their_budgets`).
 - **Every path ends in a status.** Under a negation a bound reached makes the answers
