@@ -10,16 +10,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
 
 READS = ("benches/release-diff/", "crates/rdf/nrese-xsd/src/owl/datatype.rs", "crates/rdf/nrese-rdf/src/vocab.rs", "scripts/verify/verifykit/",
-         "benches/suite/suitekit/")
+         "benches/suite/suitekit/", "benches/count/", "scripts/lib/fleet-job.sh")
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "benches/release-diff"))
 import ask  # noqa: E402
 import cases  # noqa: E402
+import isolation  # noqa: E402
 import verdict  # noqa: E402
 
 DOCS = {"docs/limits.md": "Such a read\nis sound-only, never complete."}
@@ -48,13 +50,30 @@ class Asking(unittest.TestCase):
                 Path(out, name).write_text(text)
             cases.main(*(Path(out, name) for name in ("dump", "all", "ontologies", "")))
             for case in map(json.loads, Path(out, "cases.jsonl").read_text(encoding="utf-8").splitlines()):
-                mode = case["id"].split("/")[0]
+                mode, source = case["id"].split("/")[:2]
                 self.assertTrue(case["asks"], case["id"])
-                self.assertEqual([d[0] for d in case["data"]], ["graph=urn:g:1", "graph=urn:g:2"] if mode == "union" else ["default"])
-                self.assertEqual(case["settings"], {"reasoning": mode if mode in cases.STORES else "disabled", "graph": "union" if mode == "union" else "default"})
+                self.assertEqual([d[0] for d in case["data"]], ["graph=urn:g:1", "graph=urn:g:2"] if mode == "union" else ["default"] + ["update"] * 3 * (source == "replayed"))
+                self.assertEqual(case["settings"], {"reasoning": mode if mode in cases.STORES else "disabled", "graph": "union" if mode == "union" else "default"} | ({"shipped": True} if source == "shipped" else {}))
+                if source == "replayed":  # beside literals its facts have no place in a store, so writes and a load may differ (docs/limits.md)
+                    self.assertNotIn("inverseOf", json.dumps(case))
                 seen.add(verdict.source(case["id"]))
         known = verdict.tomllib.loads((ROOT / "benches/release-diff/known.toml").read_text(encoding="utf-8"))
         self.assertEqual(seen, {*known["input"], verdict.CONTROLS})
+
+    def test_the_writes_of_a_replay_end_at_the_same_data(self):
+        """README.md: "some loaded, the rest inserted, other statements put in and taken out again"."""
+        text = "".join(f"<e:s{i}> <e:p{i % 3}> <e:o{i % 5}> .\n" for i in range(20))
+        (_, _, loaded), *updates = cases.writes(text)
+        store, seen = set(loaded.splitlines()), set()
+        self.assertLess(store, set(text.splitlines()))
+        for target, kind, update in updates:
+            self.assertEqual((target, kind), ("update", "application/sparql-update"))
+            some = set(re.search(r"\{\n(.*)\}", update, re.S)[1].splitlines())
+            self.assertTrue(some <= store if update.startswith("DELETE DATA") else some.isdisjoint(store), update)
+            store = store - some if update.startswith("DELETE DATA") else store | some
+            seen |= store
+        self.assertEqual(store, set(text.splitlines()))
+        self.assertGreater(seen, store, "statements that aren't the data's were there for a while")
 
     def test_the_grid_holds_every_datatype_the_product_names(self):
         xsd, rdf = (Path(ROOT, read).read_text(encoding="utf-8") for read in READS[1:3])
@@ -63,6 +82,15 @@ class Asking(unittest.TestCase):
         named |= {f"xsd:{n}" for n in re.findall(r'"(\w+)"', re.search(r"\{\} datatypes \{(.*?)\}", rdf, re.S)[1])}
         self.assertGreater(len(named), 40)
         self.assertLessEqual(named, set(cases.TYPES))
+
+
+class Written(unittest.TestCase):
+    def test_a_run_on_some_inputs_needs_only_what_they_are_made_of(self):
+        """README.md: "asked whole, or by the inputs named"."""
+        for named, made in (("plain/witness", {"plain/control", "plain/witness"}), ("owl2-ql/grid", {"plain/control", "owl2-ql/grid"})):
+            with self.subTest(named), tempfile.TemporaryDirectory() as out:
+                cases.main(Path(out, "no dump"), Path(out, "no.rdf"), Path(out, "no ontologies"), out, named)
+                self.assertEqual(set(json.loads(Path(out, "asked.json").read_text())), made)
 
 
 class Stand(ask.Server):
@@ -120,7 +148,23 @@ class Answers(unittest.TestCase):
         says = {"SERVICE": (200, {"boolean": True}), "DIRECT": (200, {"boolean": False}), "ALIKE": (200, {"boolean": True})}
         asks = {"query": "SERVICE", "direct": "ALIKE"}, {"query": "SERVICE", "direct": "DIRECT"}, {"query": "SERVICE", "planted": "DIRECT"}
         for arm, last in (("candidate again", []), ("last again", [["yes"]])):
-            self.assertEqual(self.told(says, *asks, arm=arm)[1], [("as asked directly", [["yes"]]), ("not as asked directly", [["yes"]]), ("sound-only", last)])
+            self.assertEqual(self.told(says, *asks, arm=arm)[1], [("sound-only", [["yes"]]), ("not as asked directly", [["yes"]]), ("sound-only", last)])
+
+    def test_a_replayed_store_is_held_against_the_same_data_loaded_at_once(self):
+        ask.ENDS.clear()
+        for beside, word in (((200, {"boolean": True}), "sound-only"), ((200, {"boolean": False}), "not as loaded at once"), ((408, {}), "no answer in time")):
+            with self.subTest(word), mock.patch("builtins.print"):
+                server = Stand("candidate", {"/r1/query": beside, "/r2/query": (200, {"boolean": True})})
+                told = server.tell({"id": "a/b/c", "settings": {"reasoning": "owl2-dl"}, "data": [["default", "t", "part"], ["update", "u", "rest"]], "once": [["default", "t", "whole"]], "asks": [{"id": "q", "query": "ASK"}]})
+                self.assertEqual((told["q"]["word"], told["q"]["rows"]), (word, [] if beside[0] == 408 else [["yes"]]))
+                self.assertIn("/api/v1/repositories/r1/data?defaultwhole", server.asked)
+                self.assertIn("/api/v1/repositories/r2/updaterest", server.asked)
+
+    def test_a_server_as_shipped_is_given_nothing_but_what_a_test_needs(self):
+        with mock.patch.object(ask.Server, "launch"):
+            shipped, ours = (ask.Server("last", "b", Path("."), {"reasoning": "owl2-rl", "graph": "default", **more}).settings for more in ({"shipped": True}, {}))
+        self.assertEqual(shipped, {"store.mode": "in-memory", "reasoner.mode": "owl2-rl"})
+        self.assertGreater(set(ours), set(shipped))
 
     def test_a_server_that_ends_after_an_answer_has_ended_on_it(self):
         says, one, bad, end = {"GOOD": (200, {"boolean": True}), "BAD": (200, {"boolean": True}), "DELETE": (204, {})}, {"query": "GOOD"}, {"query": "BAD"}, ("the server ended", [])
@@ -195,13 +239,15 @@ class Judge(unittest.TestCase):
     def test_the_direction_is_what_a_user_loses_or_gains(self):
         for direction, old, new in [
                 ("LESS", TWO, ONE), ("LESS", TWO, said("sound-only", "<a>", "<b>")), ("LESS", TWO, NO), ("LESS", TWO, END), ("LESS", NO, END), ("LESS", NO, said("no answer in time")),
-                ("LESS", said("sound-only"), said("unsound")), ("LESS", said("consistent"), said("unknown")), ("LESS", said("as asked directly"), said("not as asked directly")),
+                ("LESS", said("sound-only"), said("unsound")), ("LESS", said("consistent"), said("unknown")), ("LESS", TWO, said("not as asked directly", "<a>", "<b>")),
                 ("LESS", said("explained", size=4), said("explained", size=8)), ("LESS", said("unsound", "e", size=4), said("does not hold")),
                 ("LESS", said("does not hold"), said("refused 422 incomplete-answer")), ("LESS", NO, said("unreadable")),
                 ("LESS", TWO, said("sound-only", "<a>", "<b>", "<c>")), ("LESS", TWO, said("a word nobody knows", "<a>", "<b>")),
                 ("OTHER", TWO, said("complete", "<a>", "<c>")), ("OTHER", said("consistent"), said("inconsistent")),
-                ("MORE", TWO, said("complete", "<a>", "<b>", "<b>")), ("MORE", NO, TWO),
-                ("MORE", said("does not hold"), said("unsound", "e", size=4))]:
+                ("MORE", said("sound-only", "<a>"), ONE), ("MORE", said("unsound", "<a>"), said("sound-only", "<a>")), ("MORE", NO, TWO),
+                # A row more is a gain only where the old answer says that some may be missing; any other one it contradicts.
+                ("MORE", said("sound-only", "<a>"), said("sound-only", "<a>", "<b>")), ("OTHER", TWO, said("complete", "<a>", "<b>", "<b>")),
+                ("OTHER", said("unsound", "<a>"), said("unsound", "<a>", "<b>")), ("OTHER", said("does not hold"), said("unsound", "e", size=4))]:
             with self.subTest(old=old, new=new):
                 self.assertEqual(judged(old, new)["direction"], direction)
 
@@ -239,9 +285,10 @@ class Entries(unittest.TestCase):
         three = said("complete", "<a>", "<b>", "<c>")
         for old, new, may in [
                 (TWO, said("sound-only", "<a>", "<b>"), True), (said("consistent"), said("unknown"), True), (TWO, three, True), (said("sound-only"), said("complete", "<a>"), True),
+                (said("unsound", "<a>"), said("unsound", "<a>", "<b>"), True), (TWO, said("complete", "<a>", "<c>", "<d>"), False),
                 (TWO, said("sound-only", "<a>"), False), (TWO, NO, False), (TWO, END, False), (NO, TWO, False), (TWO, said("sound-only", "<a>", "<b>", "<c>"), False),
                 (said("consistent"), said("inconsistent"), False), (said("explained", size=4), said("does not hold"), False), (said("explained", size=4), said("explained", size=8), False),
-                (said("as asked directly"), said("not as asked directly"), False)]:
+                (said("complete"), said("not as asked directly"), False)]:
             found = judged(old, new)
             group = {"input": HERE, "word": found["what"], "number": 1, "checksum": verdict.checksum([found])}
             with self.subTest(old=old, new=new):
@@ -294,7 +341,8 @@ class Ends(unittest.TestCase):
         for end, change, of_asked in [
                 (0, {}, {}), (0, unstable, {}), (75, {**unstable, HERE + "/y": [TWO, ONE, TWO, TWO]}, {}), (75, {"plain/control/planted": TWO}, {}),
                 (0, {HERE + "/y": [END] * 4}, {}), (75, {HERE + "/y": [END] * 4, HERE + "/z": [said("no answer in time")] * 4}, {}), (0, {HERE + "/x": [said("complete"), TWO, TWO, TWO]}, {}),
-                (75, {HERE + "/x": [said("complete")] * 4}, {}), (75, {}, {HERE: {**asked, "questions": 1}}), (75, {}, {HERE: {**asked, "checksum": "d"}}), (75, {}, {"owl2-rl/grid": None}),
+                (75, {HERE + "/x": [said("complete")] * 4}, {}), (75, {}, {HERE: {**asked, "questions": 1}}), (75, {}, {HERE: {**asked, "checksum": "d"}}), (0, {}, {"owl2-rl/grid": None}), (0, {HERE + "/x": [said("sound-only", "<a>")] * 2 + [TWO] * 2}, {}),
+                (1, {HERE + "/x": said("complete", "<a>", "<b>", "<c>")}, {}),
                 (1, {HERE + "/x": ONE}, {}), (1, {HERE + "/x": NO}, {"owl2-rl/grid": None}), (1, {"plain/control/here": TWO}, {}), (1, {"plain/control/here": END}, {}), (1, {"plain/control/planted": END}, {}),
                 (1, {"plain/control/other": ONE}, {}), (1, {HERE + "/x": [TWO, ONE, NO, NO]}, {}), (1, {HERE + "/x": [TWO, None, NO, NO]}, {}), (0, {HERE + "/y": [TWO, TWO, None, None]}, {})]:
             records = [{"id": f"{n}#q", "ordered": False, "answers": a if isinstance(a, list) else [TWO, TWO, a, a]} for n, a in {**good, **change}.items()]
@@ -302,12 +350,183 @@ class Ends(unittest.TestCase):
                     mock.patch.object(verdict.tomllib, "loads", return_value=known):
                 Path(out, "a.gz").write_bytes(gzip.compress("\n".join(map(json.dumps, [{"versions": ["1", "3"]}, *records])).encode()))
                 Path(out, "asked").write_text(json.dumps({n: a for n, a in {verdict.CONTROLS: asked, HERE: asked, "owl2-rl/grid": asked, **of_asked}.items() if a}))
-                self.assertEqual(verdict.main(Path(out, "a.gz"), Path(out, "asked"), "HEAD"), end)
+                self.assertEqual(verdict.main(Path(out, "a.gz"), Path(out, "asked"), "HEAD", "another"), end)
                 report = "\n".join(str(c.args[0]) for c in said_.call_args_list if c.args)
                 listed = [line.split("\t")[1] for line in Path(out, "differences.tsv").read_text().splitlines()]
+                self.assertEqual("NOT ASKED: owl2-rl/grid" in report, None in of_asked.values())
                 self.assertEqual("'not compared': 1" in report, any(a == [TWO, TWO, None, None] for a in change.values()))
                 for n, a in change.items():
                     if a == [END] * 4:
                         self.assertIn(f"answered by neither release: {n}#q: the server ended", report)
                     if a in (ONE, NO, END):
                         self.assertIn(f"{n}#q", listed)
+
+    def test_the_release_held_against_itself_shows_no_known_difference_and_is_silent(self):
+        same, planted = said("complete", "<a>"), verdict.show([ONE], False)
+        known = {"limit": {}, "input": {}, "control": {"planted": {"planted": "q", "new": planted}, "since": {"against": ["1"], "new": verdict.show([TWO], False)}}}
+        records = [{"id": "plain/control/planted#q", "ordered": False, "answers": [TWO, TWO, ONE, ONE]}, {"id": "plain/control/since#q", "ordered": False, "answers": [same] * 4}]
+        for candidate, end in (("r", 0), ("another", 1)):
+            with self.subTest(candidate), tempfile.TemporaryDirectory() as out, mock.patch("builtins.print"), mock.patch.object(verdict.tomllib, "loads", return_value=known):
+                Path(out, "a.gz").write_bytes(gzip.compress("\n".join(map(json.dumps, [{"versions": ["1", "1"]}, *records])).encode()))
+                Path(out, "asked").write_text(json.dumps({verdict.CONTROLS: {"questions": 2, "checksum": "c"}}))
+                self.assertEqual(verdict.main(Path(out, "a.gz"), Path(out, "asked"), "r", candidate), end)
+
+
+class Page(unittest.TestCase):
+    """README.md, "One page": what a head loses against the release, apart from what the line has lost already."""
+
+    def page(self, answers=(), rows=(), line_answers=(), line_rows=(), report="", planted="found", without=(), cut=(), last=None, of="a" * 40, none=()):
+        last = last if last is not None else "DIFFERENT\n" if any(d[0] != "MORE" and d[5] == "no entry" for d in answers) else "ALIKE, MORE OR LISTED\n"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("builtins.print") as out:
+            for place, some, counted, release, head in (("mine", answers, rows, "a" * 40, "b" * 40), ("line", line_answers, line_rows, of, "c" * 40)):
+                Path(tmp, place).mkdir()
+                Path(tmp, place, "differences.tsv").write_text("".join("\t".join(d) + "\n" for d in [("of", release, head), *some]), encoding="utf-8")
+                Path(tmp, place, "count.json").write_text(json.dumps({"pair": f"{release[:9]} to {head[:9]}", "bound": 0.005, "planted": planted if place == "mine" else "found", "without": list(without), "rows": [
+                    {"why": [], "bound": 0.005, "spread": 0, "time": "", **row} for row in counted]}), encoding="utf-8")
+            Path(tmp, "mine/report.txt").write_text(report + last, encoding="utf-8")
+            for file in none:
+                Path(tmp, "mine", file).unlink()
+            end = verdict.page(*(Path(tmp, name) for name in ("mine/report.txt", "mine/count.json", "line/differences.tsv", "line/count.json")), *cut)
+        return end, "\n".join(str(c.args[0]) if c.args else "" for c in out.call_args_list)
+
+    LOST = ("LESS", "plain/dump/d1#q1", "complete; 1 rows gone, 0 rows new", "complete, 2 rows aa", "complete, 1 rows bb", "no entry")
+    DEARER = {"row": "star", "says": "more", "change": 0.02}
+    FAILED = {"row": "star", "says": "no count", "why": ["after, 200 calls, run 1: exit 124, 0 instructions"], "failed": ["after"]}
+    OTHER = {"row": "star", "says": "not comparable", "why": ["as many rows on both sides, but not the same ones"], "answered": ["rows 7", "d"]}
+
+    def test_a_loss_is_the_heads_own_unless_the_line_has_the_same_one(self):
+        other = (*self.LOST[:4], "complete, 0 rows cc", "no entry")
+        for word, mine, line, end in (("LESS", {"answers": [self.LOST]}, {"line_answers": [self.LOST]}, 0), ("LESS", {"answers": [self.LOST]}, {"line_answers": [other]}, 1), ("LESS", {"answers": [self.LOST]}, {}, 1),
+                                      ("REFUSED", {"answers": [(*self.LOST[:4], "refused 400 bad-request, 0 rows dd", "no entry")]}, {}, 1),
+                                      ("SLOWER", {"rows": [self.DEARER]}, {"line_rows": [self.DEARER]}, 0), ("SLOWER", {"rows": [self.DEARER | {"change": 0.03}]}, {"line_rows": [self.DEARER]}, 1),
+                                      ("SLOWER", {"rows": [self.DEARER | {"change": 0.03, "spread": 0.004}]}, {"line_rows": [self.DEARER | {"spread": 0.003}]}, 0),
+                                      ("SLOWER", {"rows": [self.DEARER | {"says": "gain shrank", "bound": -0.95}]}, {}, 1), ("LESS", {"rows": [self.FAILED]}, {}, 1),
+                                      ("LESS", {"rows": [self.FAILED]}, {"line_rows": [self.FAILED]}, 0), ("LESS", {"rows": [self.FAILED]}, {"line_rows": [self.FAILED | {"why": ["after answered rows 5, not 7"]}]}, 1),
+                                      # The same loss, whatever figures its sentence has this time.
+                                      ("LESS", {"rows": [self.FAILED]}, {"line_rows": [self.FAILED | {"why": ["after, 200 calls, run 3: exit 1, 812345 instructions"], "doubt": ["to be timed"]}]}, 0),
+                                      ("LESS", {"rows": [self.OTHER]}, {"line_rows": [self.OTHER | {"doubt": ["to be timed"]}]}, 0), ("LESS", {"rows": [self.OTHER]}, {"line_rows": [self.OTHER | {"answered": ["rows 7", "e"]}]}, 1),
+                                      ("SLOWER", {"rows": [self.DEARER]}, {}, 1), ("REFUSED", {"rows": [{"row": "fits", "says": "no longer fits"}]}, {}, 1),
+                                      ("LESS", {"rows": [self.FAILED | {"why": ["after answered rows 5, not 7"]}]}, {}, 1)):
+            with self.subTest(word=word, line=line):
+                ended, text = self.page(**mine, **line)
+                self.assertEqual(ended, end, text)
+                own, _, has = text.partition("The line has it already")
+                self.assertIn(word, has if end == 0 else own)
+                self.assertEqual(self.page(**mine, **line, cut=["--cut"])[0], 1, "a release cut takes both lists")
+
+    def test_what_fails_nobody_is_printed_all_the_same(self):
+        more = ("MORE", *self.LOST[1:5], "no entry")
+        for given, says in (({"answers": [more]}, "MORE"), ({"rows": [{"row": "rebuild", "says": "unsteady"}]}, "rebuild"), ({"answers": [(*self.LOST[:5], "listed")]}, "known.toml"),
+                            ({"without": ["nrese-shacl"]}, "nrese-shacl"), ({"rows": [{"row": "fits", "says": "no count", "why": ["after wasn't asked"]}]}, "after wasn't asked"), ({"report": "NOT ASKED: owl2-ql/grid\n"}, "owl2-ql/grid"), ({}, "SHACL"),
+                            ({"report": "left out, the last release disagrees with itself: a/b/c#q\n"}, "a/b/c#q"), ({"rows": [{"row": "star", "says": "a word nobody knows"}]}, "a word nobody knows"),
+                            ({"rows": [{"row": "star", "says": "no more", "doubt": ["after took another route"]}]}, "after took another route"),
+                            ({"rows": [self.FAILED | {"failed": ["before", "after"]}]}, "exit 124")):
+            with self.subTest(says):
+                ended, text = self.page(**given)
+                self.assertEqual(ended, 0, text)
+                self.assertIn(says, text)
+
+    def test_a_part_without_a_verdict_leaves_the_page_without_one_but_hides_no_loss(self):
+        refused = {"planted": "", "rows": [{"row": "star", "says": "not comparable", "why": ["the sides' tools differ"]}]}
+        for broken in ({"report": "NO VERDICT: last doesn't build\n", "last": ""}, {"planted": "not looked for", "rows": [{"row": "star", "says": "no count", "why": ["the job is failed"]}]}, refused, {"last": ""}, {"last": "0 differen"}):
+            with self.subTest(broken):
+                self.assertEqual(self.page(**broken)[0], 75)
+                self.assertEqual(self.page(**broken, answers=[self.LOST])[0], 1)
+        for broken in ({"last": "DIFFERENT\n"}, {"last": "DIFFERENT\n", "none": ["differences.tsv"]}, {"none": ["differences.tsv"]}, {"none": ["report.txt"]}):
+            with self.subTest(broken):
+                self.assertEqual(self.page(**broken)[0], 75)
+
+    def test_the_lines_results_are_of_the_same_release_or_excuse_nothing(self):
+        ended, text = self.page(answers=[self.LOST], line_answers=[self.LOST], of="d" * 40)
+        self.assertEqual(ended, 1, text)
+        self.assertIn("ddddddddd, another release", text)
+        self.assertIn("doesn't tell", self.page(of="")[1])
+        self.assertIn("ccccccccc", self.page()[1], "the page says what the line's results are of")
+
+
+# A fleet that takes every job, keeps what it was given, and says of every job what stands in ANSWER.
+FLEET = """#!/bin/sh
+case $1 in submit) cp "$2" "$KEPT"; echo set:x; echo x-answers ;; *) cat "$KEPT.$1" ;; esac
+"""
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "a bash script over git's objects")
+class Command(unittest.TestCase):
+    """README.md: one command sends both parts for a head, and counts what it changes on the line."""
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.repo, self.kept = Path(self.scratch.name, "repo"), Path(self.scratch.name, "kept")
+        for file in ("benches/release-diff/run.sh", "benches/release-diff/known.toml", "benches/count/night.sh", "benches/count/night.py", "benches/count/night.toml", "benches/count/report.py", "scripts/lib/fleet-job.sh"):
+            self.repo.joinpath(file).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / file, self.repo / file)
+        self.git("init", "-q")
+        self.release, self.line = self.commit("crates/nrese-store/src/lib.rs", "one"), self.commit("crates/nrese-store/src/lib.rs", "two")
+        self.git("update-ref", "refs/remotes/origin/refactor/engine-v2", self.line)
+        fleet = Path(self.scratch.name, "fleet")
+        fleet.write_text(FLEET, encoding="utf-8", newline="\n")
+        fleet.chmod(0o755)
+        self.env = {**isolation.inherit(), "FLEET_OWNER": "t", "NRESE_FLEET_BIN": fleet.as_posix(), "KEPT": self.kept.as_posix()}
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=self.repo, capture_output=True, text=True, check=True, env=isolation.inherit()).stdout.strip()
+
+    def commit(self, file, text):
+        self.repo.joinpath(file).parent.mkdir(parents=True, exist_ok=True)
+        self.repo.joinpath(file).write_text(text, encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", text)
+        return self.git("rev-parse", "HEAD")
+
+    def run_sh(self, *args):
+        return subprocess.run([shutil.which("bash"), "benches/release-diff/run.sh", *args], cwd=self.repo, capture_output=True, text=True, timeout=120, env=self.env, stdin=subprocess.DEVNULL)
+
+    def test_a_head_is_asked_whole_and_counted_by_the_crates_it_changes_on_the_line(self):
+        self.commit("crates/rdf/nrese-xsd/src/lib.rs", "three")
+        head = self.commit("crates/nrese-shacl/src/lib.rs", "four")
+        built = [(self.commit(file, "five"), "all") for file in ("Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml") if self.git("checkout", "-q", head) == ""]
+        for asked, crates in ((head, "nrese-shacl,nrese-xsd"), (self.line, "all"), *built):  # a setting of the build can change every row
+            with self.subTest(crates):
+                done = self.run_sh(asked, self.release)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                sent = tomllib.loads(self.kept.read_text(encoding="utf-8"))
+                self.assertEqual(done.stdout.strip(), sent["set"]["id"])
+                answers, count = sent["job"]
+                self.assertEqual((answers["id"], count["id"]), (f"{sent['set']['id']}-answers", f"{sent['set']['id']}-count"))
+                self.assertEqual(answers["steps"], [["bash", "benches/release-diff/job.sh", self.release, asked, "all"]])
+                self.assertEqual(count["steps"], [["bash", "benches/count/night-job.sh", self.release, asked, crates]])
+                self.assertEqual({job["purpose"] for job in sent["job"]}, {"builder"})
+
+    def test_a_head_that_changes_no_crate_has_nothing_to_compare(self):
+        done = self.run_sh(self.commit("docs/a.md", "three"), self.release)
+        self.assertEqual((done.returncode, done.stdout, self.kept.exists()), (0, "", False), done.stderr)
+
+    def test_an_input_that_nobody_knows_sends_nothing(self):
+        for named, sent in (("owl2-dl/gird", False), ("owl2-dl/g.*", False), ("owl2-dl/grid,owl2-dl/w3c", True)):
+            done = self.run_sh(self.line, self.release, named)
+            self.assertEqual((done.returncode, self.kept.exists()), (0, True) if sent else (2, False), done.stderr)
+            self.assertIn("" if sent else named, done.stderr)
+
+    def test_a_head_that_the_count_will_refuse_is_told_so(self):
+        for file, text, told in (("rust-toolchain.toml", "another", True), ("Cargo.toml", "[profile.release]\nlto = false\n", True), ("Cargo.toml", "[dependencies]\n", False)):
+            with self.subTest(file=file, text=text):
+                self.git("checkout", "-q", self.line)
+                self.assertEqual("no verdict" in self.run_sh(self.commit(file, text), self.release).stderr, told)
+
+    def test_a_release_that_is_not_in_the_heads_history_is_brought_along(self):
+        self.git("checkout", "-q", "--orphan", "apart")
+        apart = self.commit("crates/nrese-store/src/lib.rs", "apart")
+        self.git("checkout", "-q", "-f", self.line)
+        self.assertEqual(self.run_sh(self.line, apart).returncode, 0)
+        held = tomllib.loads(self.kept.read_text(encoding="utf-8"))["job"][0]["inputs"][0]["source"]["rev"]
+        self.git("merge-base", "--is-ancestor", apart, held)
+        self.assertEqual(self.git("rev-parse", f"{held}^{{tree}}"), self.git("rev-parse", "HEAD^{tree}"))
+
+    def test_a_page_waits_for_both_parts(self):
+        Path(f"{self.kept}.status").write_text('{"state": "running"}', encoding="utf-8")
+        done = self.run_sh("report", "set:x")
+        self.assertEqual((done.returncode, done.stdout), (3, ""), done.stderr)
+        self.assertIn("x-answers hasn't ended", done.stderr)
+        done = self.run_sh("report", "set:x", "no-such-file.tsv")
+        self.assertEqual((done.returncode, done.stdout), (2, ""), "a missing file isn't a loss")
