@@ -32,7 +32,7 @@ use super::lexer::{
     Brackets, Kind, Lexed, Malformed, Token, characters, lex, malformed, pair, space,
 };
 use super::split::Cut;
-use crate::blank::{BlankNodes, Unnamed};
+use crate::blank::{BlankNodes, NameKey, Unnamed};
 use crate::error::{
     MAX_STATEMENT_TEXT, RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition,
 };
@@ -47,7 +47,7 @@ pub(crate) struct TurtleSettings {
     pub(crate) trig: bool,
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
-    pub(crate) unnamed_key: Option<u128>,
+    pub(crate) unnamed_key: NameKey,
     pub(crate) unchecked: bool,
     pub(crate) language_strings: LanguageStrings,
     pub(crate) max_depth: usize,
@@ -420,7 +420,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         self.started = cut.offset > 0;
         // Each chunk counts from one: a key of its own keeps their names apart, and no chunk
         // takes a given key, whose names the others wouldn't know to keep labels from.
-        self.unnamed = Unnamed::new('g', None);
+        self.unnamed = Unnamed::new('g', NameKey::Random);
         if !directives.is_empty() {
             let mut header = TurtleParser::from_slice(directives.as_bytes(), self.settings.clone());
             while let Some(step) = header.next_ref() {

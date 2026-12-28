@@ -39,6 +39,17 @@ impl BlankNodes {
     }
 }
 
+/// Where the names a reader makes come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameKey {
+    /// A key random for the document.
+    Random,
+    /// The caller's ([`crate::RdfParser::with_unnamed_key`]).
+    Given(u128),
+    /// As random, but for what [`crate::RdfParser::with_preload_names`] says.
+    Preload,
+}
+
 /// Names a document's blank nodes: a label stays, unless it could be mistaken, and a node
 /// without one (`[]`, a list's cells, a node object without an `@id`) gets the prefix and a count.
 #[derive(Debug)]
@@ -51,10 +62,12 @@ pub(crate) struct Unnamed {
 }
 
 impl Unnamed {
-    pub(crate) fn new(letter: char, key: Option<u128>) -> Self {
+    pub(crate) fn new(letter: char, key: NameKey) -> Self {
         let prefix = match key {
-            Some(key) => format!("{letter}{key:032x}"),
-            None => format!("{letter}{:016x}", RandomState::new().hash_one(0_u8)),
+            NameKey::Given(key) => format!("{letter}{key:032x}"),
+            NameKey::Random | NameKey::Preload => {
+                format!("{letter}{:016x}", RandomState::new().hash_one(0_u8))
+            }
         };
         Self { prefix, count: 0 }
     }

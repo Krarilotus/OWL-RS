@@ -14,7 +14,6 @@ use nrese_exec::{ChargedVec, Reservation};
 use nrese_rdf::{
     GraphName, GraphNameRef, NamedNodeRef, NamedOrBlankNodeRef, Quad, QuadRef, TermRef, Triple,
 };
-use nrese_rdf_io::jsonld::JsonLdOptions;
 use nrese_rdf_io::{QuadParser, RdfFormat, RdfParser, RdfSerializer};
 use url::Url;
 
@@ -109,9 +108,7 @@ pub(crate) fn each_graph_quad_once(
     (repairs, file): (&Repairs, &str),
     each: impl FnMut(QuadRef<'_>) -> StoreResult<()>,
 ) -> StoreResult<()> {
-    // The same names at every start, for JSON-LD ([`JsonLdOptions::with_counted_names`]).
-    let parser = parser(format, base_iri, blank_nodes)?
-        .with_json_ld_options(JsonLdOptions::new().with_counted_names());
+    let parser = parser(format, base_iri, blank_nodes)?.with_preload_names();
     let quads = (repairs.of(parser, false, file).without_named_graphs())
         .with_default_graph(graph)
         .for_reader(payload);

@@ -24,7 +24,7 @@ use nrese_rdf::{
 use super::context::{error, has_iri_form};
 use super::items::{Item, ListObject, Node, ValueObject};
 use super::{I18N, JsonLdError, JsonLdErrorCode, RDF_DIRECTION, RDF_LANGUAGE, RdfDirection};
-use crate::blank::{BlankNodes, Unnamed};
+use crate::blank::{BlankNodes, NameKey, Unnamed};
 use crate::repair::{LanguageStrings, read_datatype};
 
 /// A piece of the arena's text.
@@ -142,18 +142,18 @@ impl QuadArena {
 pub(crate) struct BlankNames {
     blank_nodes: BlankNodes,
     unnamed: Unnamed,
-    /// The next number, with [`super::JsonLdOptions::with_counted_names`].
+    /// The next number, with [`crate::RdfParser::with_preload_names`].
     counted: Option<u64>,
     name: String,
     fresh: String,
 }
 
 impl BlankNames {
-    pub(crate) fn new(blank_nodes: BlankNodes, key: Option<u128>, counted: bool) -> Self {
+    pub(crate) fn new(blank_nodes: BlankNodes, key: NameKey) -> Self {
         Self {
             blank_nodes,
             unnamed: Unnamed::new('j', key),
-            counted: counted.then_some(0),
+            counted: (key == NameKey::Preload).then_some(0),
             name: String::new(),
             fresh: String::new(),
         }

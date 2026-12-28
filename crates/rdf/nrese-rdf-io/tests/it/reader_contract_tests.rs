@@ -1337,7 +1337,7 @@ fn binary_about(label: &str) -> String {
 /// Spec (`RdfParser::with_unnamed_key`): "the same document read whole with the same key has the
 /// same names, in every version". So the names are written out here, in every format that has
 /// nodes without a label, and for a label that is none in N-Triples or begins as these names do.
-/// Any other label is as written. Without a key two readings share no name.
+/// Any other label is as written. Without a key two readings share no name but a label's.
 #[test]
 fn a_given_key_names_unlabelled_nodes_the_same_way_for_good() {
     let xml = |attribute: &str| {
@@ -1347,56 +1347,67 @@ fn a_given_key_names_unlabelled_nodes_the_same_way_for_good() {
         )
     };
     let key = "0123456789abcdeffedcba9876543210";
+    // The format, the document, its name with the key, and its label without one (`None`: a new
+    // name at each reading).
     let rows = [
         (
             RdfFormat::Turtle,
             "[] <http://e/p> 1 .".to_owned(),
             format!("g{key}x1"),
+            None,
         ),
         (
             RdfFormat::TriG,
             "{ [] <http://e/p> 1 }".to_owned(),
             format!("g{key}x1"),
+            None,
         ),
-        (RdfFormat::RdfXml, xml(""), format!("r{key}x1")),
+        (RdfFormat::RdfXml, xml(""), format!("r{key}x1"), None),
         (
             RdfFormat::RdfXml,
             xml(" rdf:nodeID=\"a.\""),
             format!("r{key}n612e"),
+            None,
         ),
         (
             RdfFormat::JsonLd,
             r#"{"http://e/p": 1}"#.to_owned(),
             format!("j{key}x1"),
+            None,
         ),
         (
             RdfFormat::JsonLd,
             r#"{"@id": "_:a.", "http://e/p": 1}"#.to_owned(),
             format!("j{key}n612e"),
+            None,
         ),
         (
             RdfFormat::JsonLd,
             r#"{"@id": "_:jane", "http://e/p": 1}"#.to_owned(),
             "jane".to_owned(),
+            Some("jane".to_owned()),
         ),
         (
             RdfFormat::BinaryRdf,
             binary_about("a."),
             format!("d{key}n612e"),
+            None,
         ),
         (
             RdfFormat::Turtle,
             format!("_:g{key} <http://e/p> 1 ."),
             format!("g{key}n{}", hex(&format!("g{key}"))),
+            Some(format!("g{key}")),
         ),
         (
             RdfFormat::Turtle,
             "_:g0123x1 <http://e/p> 1 .".to_owned(),
             "g0123x1".to_owned(),
+            Some("g0123x1".to_owned()),
         ),
     ];
     let mut wrong = Vec::new();
-    for (format, text, name) in rows {
+    for (format, text, name, label) in rows {
         let subject = |parser: RdfParser| {
             let quads: Result<Vec<Quad>, _> = parser.for_slice(text.as_bytes()).collect();
             quads.unwrap()[0].subject.to_string()
@@ -1409,8 +1420,13 @@ fn a_given_key_names_unlabelled_nodes_the_same_way_for_good() {
         if named != format!("_:{name}") {
             wrong.push(format!("{text}: {named}, not _:{name}"));
         }
-        if name.contains(key) && subject(parser.clone()) == subject(parser) {
-            wrong.push(format!("{text}: one name in two readings"));
+        let (one, other) = (subject(parser.clone()), subject(parser));
+        let right = match label {
+            Some(label) => one == format!("_:{label}") && other == one,
+            None => one != other,
+        };
+        if !right {
+            wrong.push(format!("{text}, no key: {one}, then {other}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

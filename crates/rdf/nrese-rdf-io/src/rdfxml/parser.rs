@@ -37,7 +37,7 @@ use quick_xml::events::attributes::Attribute as RawAttribute;
 use quick_xml::events::{BytesStart, Event};
 
 use super::writer::is_nc_name;
-use crate::blank::{BlankNodes, Unnamed};
+use crate::blank::{BlankNodes, NameKey, Unnamed};
 use crate::error::{RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition};
 use crate::repair::LanguageStrings;
 
@@ -54,7 +54,7 @@ const CUT: &str = "the document ends inside an element";
 pub(crate) struct RdfXmlSettings {
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
-    pub(crate) unnamed_key: Option<u128>,
+    pub(crate) unnamed_key: NameKey,
     pub(crate) unchecked: bool,
     pub(crate) language_strings: LanguageStrings,
     /// After a syntax error, go on after the outermost node element it is in
