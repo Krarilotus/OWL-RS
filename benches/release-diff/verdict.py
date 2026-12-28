@@ -39,15 +39,15 @@ def promise(word):
 def change(old, new, ordered):
     """None where a user sees no difference, else the worst direction, what differs, and whether it may stand in a group."""
     was, now, words = promise(old["word"]), promise(new["word"]), list(dict.fromkeys([old["word"], new["word"]]))
-    found, answered = [], min(was, now) > 0
+    found, answered, gone, come = [], min(was, now) > 0, 0, 0
     if len(words) > 1:
         found.append(("LESS" if now < was else "MORE" if now > was else "OTHER", ""))
     if answered:
         a, b = (Counter(map(tuple, x["rows"])) for x in (old, new))
         gone, come = (a - b).total(), (b - a).total()
         if gone or come:
-            # Where both answers say that their rows may be wrong, a row more is no gain.
-            found.append(("LESS" if gone > come else "OTHER" if gone or words == ["unsound"] else "MORE", f"; {gone} rows gone, {come} rows new"))
+            # Only `sound-only` says that rows may be missing: any other answer is contradicted by a row more.
+            found.append(("LESS" if gone > come else "MORE" if not gone and old["word"] == "sound-only" else "OTHER", f"; {gone} rows gone, {come} rows new"))
         elif ordered and old["rows"] != new["rows"]:
             found.append(("OTHER", "; another order"))
         if "size" in old and "size" in new and old["size"] != new["size"]:
@@ -55,7 +55,7 @@ def change(old, new, ordered):
     if found:
         direction = min((d for d, _ in found), key=DIRECTIONS.index)
         word_alone = len(found) == 1 and any(set(words) <= some for some in GROUPED) and len(words) > 1
-        return direction, " -> ".join(words) + "".join(what for _, what in found), answered and (word_alone or direction == "MORE")
+        return direction, " -> ".join(words) + "".join(what for _, what in found), answered and (word_alone or direction == "MORE" or direction == "OTHER" and come > gone == 0)
 
 
 def digest(texts):
