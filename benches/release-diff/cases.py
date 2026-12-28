@@ -29,7 +29,8 @@ def query(name, text, **more):
 
 
 # ---- The random queries of the differential tests (NRESE_ORACLE_DUMP, benches/oracle/README.md).
-SCHEMA = (f"<{EX}p0> <{RDFS}subPropertyOf> <{EX}p1> .\n<{EX}p1> <{OWL}inverseOf> <{EX}p2> .\n"
+INVERSE = f"<{EX}p1> <{OWL}inverseOf> <{EX}p2> .\n"
+SCHEMA = (f"<{EX}p0> <{RDFS}subPropertyOf> <{EX}p1> .\n{INVERSE}"
           f"<{EX}p2> <{RDFS}domain> <{EX}C> .\n<{EX}C> <{RDFS}subClassOf> <{EX}D> .\n")
 MORE = {"owl2-rl": SCHEMA + f"<{EX}p3> <{RDF}type> <{OWL}TransitiveProperty> .\n",
         "owl2-ql": SCHEMA + f"<{EX}C> <{RDFS}subClassOf> _:r .\n_:r <{RDF}type> <{OWL}Restriction> .\n"
@@ -60,7 +61,8 @@ def dump(root):
         yield "union/dump", name, [["graph=urn:g:1", NT, text], ["graph=urn:g:2", NT, "".join(text.splitlines(keepends=True)[::2])]], asks
         for mode, schema in MORE.items():
             yield f"{mode}/dump", name, [["default", NT, text + schema]], asks
-        yield "owl2-rl/replayed", name, [["default", NT, text + MORE["owl2-rl"]]], asks
+        # An inverse beside literals gives facts no store holds, so writes and a load may differ (docs/limits.md): not in a replay.
+        yield "owl2-rl/replayed", name, [["default", NT, text + MORE["owl2-rl"].replace(INVERSE, "")]], asks
 
 
 # ---- The datatype grid: datatype|a literal's form|a form it doesn't allow, `~` for a space; `xsd:` where no prefix is.

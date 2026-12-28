@@ -46,7 +46,8 @@ def change(old, new, ordered):
         a, b = (Counter(map(tuple, x["rows"])) for x in (old, new))
         gone, come = (a - b).total(), (b - a).total()
         if gone or come:
-            found.append(("LESS" if gone > come else "OTHER" if gone else "MORE", f"; {gone} rows gone, {come} rows new"))
+            # Where both answers say that their rows may be wrong, a row more is no gain.
+            found.append(("LESS" if gone > come else "OTHER" if gone or words == ["unsound"] else "MORE", f"; {gone} rows gone, {come} rows new"))
         elif ordered and old["rows"] != new["rows"]:
             found.append(("OTHER", "; another order"))
         if "size" in old and "size" in new and old["size"] != new["size"]:

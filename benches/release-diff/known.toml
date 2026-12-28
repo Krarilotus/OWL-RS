@@ -14,7 +14,7 @@ unanswered = 3 # questions neither release answers
 "plain/witness" = { questions = 2, checksum = "f1715bd91d0f0217", with_rows = 0 }
 "plain/service" = { questions = 9660, checksum = "da183fb4ad8817ec", with_rows = 4489 }
 "plain/replayed" = { questions = 9660, checksum = "b05df3bb11836ba5", with_rows = 4489 }
-"owl2-rl/replayed" = { questions = 9660, checksum = "723fecd5d8dd275f", with_rows = 4820 }
+"owl2-rl/replayed" = { questions = 9660, checksum = "088816fc0d2ef346", with_rows = 4489 }
 "plain/shipped" = { questions = 9660, checksum = "dd064eca02dfa7d9", with_rows = 4489 }
 "union/dump" = { questions = 9660, checksum = "cd70d53ff7e1e2ed", with_rows = 4489 }
 "owl2-rl/dump" = { questions = 9660, checksum = "3ebfb3415733be5a", with_rows = 4820 }

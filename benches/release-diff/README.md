@@ -47,7 +47,7 @@ reason. `fleet results SET-answers` has its report.txt, differences.tsv and answ
 | `plain/dump`, `union/dump`, `owl2-rl/dump`, `owl2-ql/dump` | the random data sets of the differential tests ([the dump](../oracle/README.md)); under `union` in two named graphs; under a regime with a few schema statements | reasoning off, off with the union default graph, `owl2-rl`, `owl2-ql` | the tests' random queries |
 | `plain/service` | the same | reasoning off | each query through `SERVICE` to the server itself, held against its own direct answer |
 | `plain/witness` | a small store each, in `known.toml` | reasoning off | single questions beside the drawn ones |
-| `plain/replayed`, `owl2-rl/replayed` | the same by writes: some loaded, the rest inserted, other statements put in and taken out again | reasoning off, `owl2-rl` | the same, also held against the same data loaded at once |
+| `plain/replayed`, `owl2-rl/replayed` | the same by writes: some loaded, the rest inserted, other statements put in and taken out again; no `owl:inverseOf`, as OWL 2 has none for literals | reasoning off, `owl2-rl` | the same, also held against the same data loaded at once |
 | `plain/shipped` | the same as `plain/dump` | as shipped: only the port, the folder and the reasoning are given | the same |
 | `MODE/grid` | every datatype in up to eight small stores: named, with a value, with an impossible one, beside a class hierarchy | `owl2-dl`, `owl2-rl`, `owl2-ql` | reads, the store's consistency; under `owl2-dl` also `/classification` and `/realisation`; `/explain` in the hierarchy stores |
 | `MODE/w3c` | the W3C OWL 2 test cases' ontologies, as published, without their imports | the same | every statement, and up to 12 names of each as a class and as a property |
@@ -62,7 +62,7 @@ The checkout that starts the job makes the cases, once for both sides. Whether a
   else, answers in two ways itself, or never answers what the last release answered once, differs.
 - **LESS:** fewer rows, a weaker word (`complete`, `sound-only`, `unsound`), a refusal, an unreadable answer or an ended server
   where there was an answer, fewer explanations or one that names more statements. **MORE** is the reverse, **OTHER** neither, such
-  as as many but other rows. LESS and OTHER need an entry.
+  as as many but other rows, or a row more where both answers say `unsound`. LESS and OTHER need an entry.
 - **A server that ends right after an answer has ended on it,** or on the next question if it takes a moment. Where that is
   the next store, the store is loaded and asked all the same. A candidate that can't start, or ended or hung 20 times, isn't
   started again: every later store says "the server ended".
