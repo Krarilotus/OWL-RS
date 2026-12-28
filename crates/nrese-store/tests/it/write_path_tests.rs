@@ -385,7 +385,7 @@ fn no_public_method_commits_outside_the_pipeline() {
 /// service's private writers past the gates (`*_past_gates`) outside the system store and
 /// the unit tests' shim.
 fn writes_past_the_gates(name: &str, text: &str) -> Vec<String> {
-    const UNGATED_CALLERS: [&str; 15] = [
+    const UNGATED_CALLERS: &[&str] = &[
         "nrese-store/src/service.rs",
         "nrese-store/src/access/control.rs",
         "nrese-store/src/access/queries.rs",
