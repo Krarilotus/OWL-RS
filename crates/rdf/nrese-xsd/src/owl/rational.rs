@@ -203,8 +203,11 @@ pub(super) fn is_decimal(input: &str) -> bool {
 
 /// Whether `input` is an integer's form with a value in `lo..=hi` (`None`: no bound there).
 pub(super) fn is_integer_within(input: &str, lo: Option<i128>, hi: Option<i128>) -> bool {
-    if !is_integer(input) || (lo.is_none() && hi.is_none()) {
-        return is_integer(input);
+    if !is_integer(input) {
+        return false;
+    }
+    if lo.is_none() && hi.is_none() {
+        return true;
     }
     let (negative, digits) = sign(input);
     let magnitude = accumulate(digits.bytes()).ok();

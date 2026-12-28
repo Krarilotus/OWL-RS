@@ -12,8 +12,8 @@ use nrese_xsd::{
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
 /// Whether the literal with `lexical` (and `language`, a language-tagged one's tag) is a
-/// literal of `datatype`, not ill-typed. Every datatype of the engine's datatype map
-/// (nrese-xsd's, which OWL reads too) is checked by that map's lexical facts: what it calls
+/// literal of `datatype`, `of_the_map` where that has it, not ill-typed. Every datatype of the
+/// engine's datatype map (nrese-xsd's, which OWL reads too) is checked by that map's lexical facts: what it calls
 /// ill-typed is ill-typed here; `xsd:dateTime` and the XSD types outside the map that SPARQL
 /// compares (dates, times, durations) by their own parsers. A form the map can't represent but
 /// doesn't reject (a number past 128 bits, more digits of a second than it keeps) is
@@ -22,19 +22,24 @@ const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 /// `rdf:langString` is matched by its datatype IRI alone, as before the map was read: the
 /// map's text model holds XML's Char only, while RDF 1.1 Concepts §3.3 gives language strings
 /// all of Unicode, so the map would call some valid ones ill-typed.
-pub(crate) fn well_formed(datatype: &str, lexical: &str, language: Option<&str>) -> bool {
-    if datatype == OwlDatatype::LangString.as_iri() {
-        return true;
-    }
-    if language.is_none()
-        && let Some(local) = datatype.strip_prefix(XSD)
-        && let Some(checked) = xsd_lexical(local, lexical)
-    {
-        return checked;
-    }
-    match OwlDatatype::from_iri(datatype) {
-        Some(datatype) => Value::is_form(lexical, datatype, language),
-        None => true,
+pub(crate) fn well_formed(
+    datatype: &str,
+    of_the_map: Option<OwlDatatype>,
+    lexical: &str,
+    language: Option<&str>,
+) -> bool {
+    match of_the_map {
+        Some(OwlDatatype::LangString) => true,
+        Some(datatype) if datatype != OwlDatatype::DateTime || language.is_some() => {
+            Value::is_form(lexical, datatype, language)
+        }
+        _ => {
+            language.is_some()
+                || datatype
+                    .strip_prefix(XSD)
+                    .and_then(|local| xsd_lexical(local, lexical))
+                    .unwrap_or(true)
+        }
     }
 }
 
@@ -60,7 +65,12 @@ fn xsd_lexical(local: &str, lexical: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::well_formed;
+    use super::OwlDatatype;
+
+    fn well_formed(datatype: &str, lexical: &str, language: Option<&str>) -> bool {
+        let of_the_map = OwlDatatype::from_iri(datatype);
+        super::well_formed(datatype, of_the_map, lexical, language)
+    }
 
     #[test]
     fn lexical_spaces() {

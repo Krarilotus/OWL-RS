@@ -35,7 +35,11 @@ macro_rules! named {
 
             /// The one an IRI names, if it is one of these.
             pub fn from_iri(iri: &str) -> Option<Self> {
-                Self::IRIS.iter().position(|&i| i == iri).map(|k| Self::ALL[k])
+                // One comparison written out for each: their lengths are known, so most end there.
+                $(if iri == concat!(namespace!($ns), $local) {
+                    return Some(Self::$variant);
+                })*
+                None
             }
 
             pub const fn as_iri(self) -> &'static str {

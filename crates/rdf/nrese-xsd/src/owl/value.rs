@@ -11,7 +11,7 @@ use std::str::FromStr;
 use super::datatype::Datatype;
 use super::rational::{NumberError, Rational, is_decimal, is_integer_within};
 use super::text;
-use crate::{DateTime, Double, Float, ParseError};
+use crate::{Boolean, DateTime, Double, Float, ParseError};
 
 /// A data value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -87,16 +87,38 @@ impl Value {
     }
 
     /// Whether `lexical` is a form of `datatype` ([`Self::parse`] doesn't call it ill-typed),
-    /// whether its value can be held or not: a number by a scan of its digits, without its value,
-    /// and no reason put into words.
+    /// whether its value can be held or not: a number by a scan of its digits, a text by its
+    /// characters and an instant by its parts, none of them made, and no reason put into words.
     pub fn is_form(lexical: &str, datatype: Datatype, language: Option<&str>) -> bool {
-        match (language, datatype.integer_bounds()) {
-            (None, Some((lo, hi))) => is_integer_within(lexical, lo, hi),
-            (None, None) if datatype == Datatype::Decimal => is_decimal(lexical),
-            _ => !matches!(
+        let read = || {
+            !matches!(
                 Self::read(lexical, datatype, language),
                 Err(Unread::IllTyped(_))
-            ),
+            )
+        };
+        if language.is_some() {
+            return read();
+        }
+        match datatype {
+            Datatype::Decimal => is_decimal(lexical),
+            Datatype::Boolean => Boolean::from_str(lexical).is_ok(),
+            Datatype::Float => Float::from_str(lexical).is_ok(),
+            Datatype::Double => Double::from_str(lexical).is_ok(),
+            Datatype::DateTime | Datatype::DateTimeStamp => {
+                let zoned = match DateTime::from_str(lexical) {
+                    Ok(instant) => Some(instant.timezone_offset().is_some()),
+                    Err(error) => error.unrepresented(),
+                };
+                zoned.is_some_and(|zoned| zoned || datatype == Datatype::DateTime)
+            }
+            _ => match (datatype.integer_bounds(), datatype.string_floor()) {
+                (Some((lo, hi)), _) => is_integer_within(lexical, lo, hi),
+                (_, Some(floor)) => {
+                    lexical.chars().all(text::is_xml_char)
+                        && (floor == 0 || text::region(lexical) >= floor)
+                }
+                _ => read(),
+            },
         }
     }
 
