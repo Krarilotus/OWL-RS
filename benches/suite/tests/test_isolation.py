@@ -11,6 +11,7 @@ caller's global commit.gpgSign failed it before its assertions."""
 from __future__ import annotations
 
 import ast
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,18 @@ class Inner(unittest.TestCase):
         for where in (tempfile.mkdtemp(), os.getcwd()):
             found = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=where, capture_output=True, text=True)
             self.assertNotEqual(found.returncode, 0, (where, found.stdout))
+'''
+
+SEVERAL = '''
+import os, unittest
+
+class Passes(unittest.TestCase):
+    def test_one(self): pass
+    @unittest.skip("not here")
+    def test_two(self): pass
+
+class {other}(unittest.TestCase):
+    def test_three(self): {does}
 '''
 
 
@@ -82,6 +95,22 @@ class Isolation(unittest.TestCase):
             self.assertFalse(marker.exists(), "an outside hook ran in a test's repository")
             self.assertEqual(state(), before)
             self.assertEqual(done.returncode, 0, done.stderr[-800:])
+
+    def test_classes_side_by_side_pass_only_where_every_test_ran_and_none_failed(self):
+        """SUITE_BESIDE, the gate's way to run the contracts: a class that fails, or whose process ends early, is
+        named with what it said, whatever its exit."""
+        for other, does, code, says in (("Fine", "pass", 0, r"(?m)^Ran 3 tests in .*\n\nOK \(skipped=1\)$"),
+                                        ("Fails", "self.fail('as told')", 1, r"(?s)as told.*FAILED \(test_several\.Fails\)"),
+                                        ("Ends", "os._exit(0)", 1, r"(?s)\(exit 0\).*FAILED \(test_several\.Ends\)")):
+            with self.subTest(other), tempfile.TemporaryDirectory() as tmp:
+                tests = Path(tmp, "benches", "suite", "tests")
+                tests.mkdir(parents=True)
+                shutil.copy(ISOLATION, tests)
+                (tests / "test_several.py").write_text(SEVERAL.format(other=other, does=does), encoding="utf-8")
+                done = subprocess.run([sys.executable, str(tests / "isolation.py"), "discover", "-s", str(tests)],
+                                      env=isolation.inherit(SUITE_BESIDE="2"), capture_output=True, text=True, timeout=120)
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                self.assertRegex(done.stdout, says)
 
     def test_a_test_reaches_no_repository_it_did_not_name_or_make(self):
         """27 Oct 2026: a test read the history of the checkout it ran in and failed on hosts
