@@ -546,7 +546,8 @@ fn a_call_nobody_may_make_is_refused_where_an_endpoint_is_named() {
 }
 
 /// Spec: SPARQL 1.1 §18.5: what is never evaluated makes no error. A call that nobody may make, in a
-/// graph that isn't there or in an EXISTS that no row reaches, leaves the rest of the query its rows.
+/// graph that isn't there, or in an EXISTS or right of a LATERAL that no row reaches, leaves the rest of
+/// the query its rows.
 #[test]
 fn a_call_that_is_never_reached_is_not_refused_in_a_group_of_which_no_row_passes() {
     let call = format!("SERVICE <{UP}> {{ ?a :q ?c }}");
@@ -556,6 +557,7 @@ fn a_call_that_is_never_reached_is_not_refused_in_a_group_of_which_no_row_passes
             format!("GRAPH :absent {{ ?a :is ?k . {call} }}"),
             format!("?a :emb ?v . OPTIONAL {{ GRAPH :absent {{ ?a :is ?k . {call} }} }}"),
             format!("?a :emb ?v . OPTIONAL {{ ?a :no ?k FILTER EXISTS {{ {call} }} }}"),
+            format!("VALUES ?a {{ :n }} {{ ?s :no ?o LATERAL {{ {call} }} }}"),
         ] {
             let query = format!(
                 "{PREFIXES}SELECT ?a {{ {{ {{ SELECT * {{ {part} {SEARCH} }} }} FILTER(?a = :none) }}
@@ -831,5 +833,26 @@ fn an_update_writes_for_the_rows_that_pass_a_filter_around_the_group() {
             "{pattern}"
         );
         update("DELETE WHERE { ?a :got ?c }");
+    }
+}
+
+/// Spec: SPARQL 1.1 §18.5: as for the places above, where another part stands between the call and an
+/// OPTIONAL that is a search.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn an_endpoint_is_not_asked_past_another_part_before_an_optional_search() {
+    for more in SIZES {
+        let world = World::new(DOWN, None, more);
+        for between in ["OPTIONAL { ?a :is ?k }", "BIND(1 AS ?one)"] {
+            let query = format!(
+                "SELECT ?a ?c {{ {{ SELECT * {{ ?a :emb ?v ; :ep ?ep . SERVICE ?ep {{ ?a :q ?c }} {between}
+                 OPTIONAL {{ {SEARCH} }} }} }} FILTER(?a = :none) }}"
+            );
+            assert_eq!(
+                world.answer(&query, None),
+                (Ok(String::new()), 0),
+                "{more}: {query}"
+            );
+        }
     }
 }

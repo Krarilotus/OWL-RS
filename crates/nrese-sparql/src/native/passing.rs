@@ -120,7 +120,7 @@ impl Context<'_> {
 
     /// Refuses what is wrong with a call or a search in `pattern` whether or not a row needs it: a
     /// named endpoint nobody may call, without `SILENT`, and options a search doesn't take. Not in a
-    /// `GRAPH` or an `EXISTS`, which may be evaluated for no row at all.
+    /// `GRAPH`, an `EXISTS` or right of a `LATERAL`: these may be evaluated for no row at all.
     fn refused_in(&self, pattern: &GraphPattern) -> NativeResult<()> {
         let mut parts = vec![pattern];
         while let Some(part) = parts.pop() {
@@ -137,6 +137,7 @@ impl Context<'_> {
                     }
                 }
                 GraphPattern::Graph { .. } => {}
+                GraphPattern::Lateral { left, .. } => parts.push(left),
                 _ => part.each_child(|node| {
                     if let Node::Pattern(inner) = node {
                         parts.push(inner);
