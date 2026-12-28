@@ -620,8 +620,9 @@ impl Catalog {
     /// server's. A folder `repositories/` that is there but can't be listed, whole or one of
     /// its entries, is an error ([`CatalogError::Store`], naming the folder), a link there whose
     /// target is missing too; an entry with a repository's name of which it can't be told whether
-    /// it is a folder (a link whose target is missing, a folder that can't be searched) is listed
-    /// unavailable, with its path and why.
+    /// it is a folder (a link whose target is missing, a folder that can't be searched) is decided
+    /// by its removal marks as any other, and where it would be opened, listed unavailable, with
+    /// its path and why.
     pub fn open(store: StoreService, reasoner: ReasonerService) -> Result<Self, CatalogError> {
         let template = store.config().clone();
         let runtime = Arc::clone(store.runtime());
@@ -695,17 +696,10 @@ impl Catalog {
                     continue;
                 }
                 // Skipped only where known to be no folder; where that can't be told (a link
-                // whose target is missing, a folder that can't be searched), listed unavailable.
-                let folder = match std::fs::metadata(entry.path()) {
-                    Ok(metadata) => metadata.is_dir(),
-                    Err(error) => {
-                        if decided.insert(key(&id)) {
-                            unavailable(id, untold(&entry.path(), &error));
-                        }
-                        continue;
-                    }
-                };
-                if !folder || !decided.insert(key(&id)) {
+                // whose target is missing, a folder that can't be searched), its marks decide,
+                // and one to be opened is listed unavailable.
+                let folder = std::fs::metadata(entry.path());
+                if folder.as_ref().is_ok_and(|kind| !kind.is_dir()) || !decided.insert(key(&id)) {
                     continue;
                 }
                 match removal::decide(root, &id, synced) {
@@ -715,6 +709,10 @@ impl Catalog {
                         unavailable(id, why);
                         continue;
                     }
+                }
+                if let Err(error) = folder {
+                    unavailable(id, untold(&entry.path(), &error));
+                    continue;
                 }
                 // A server's own store is left as it is.
                 if let Err(error @ crate::StoreError::OtherRole { .. }) =
