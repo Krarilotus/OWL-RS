@@ -3,8 +3,10 @@ validation, without which no system is timed."""
 import contextlib
 import csv
 import importlib.util
+import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -169,7 +171,58 @@ class Rules(Scratch):
 
 
 class GeneratedData(Scratch):
-    """Data made with other rules hold other entities: a set that doesn't say which is refused."""
+    """The generated data are taken for whole only with the record of their rules and every statement written."""
+
+    def generate(self, log, statements=7):
+        """`spb.py generate` with a driver that ends with 0, leaves `statements` statements in two files and says `log`."""
+        def driver(name, work, data, path, timeout_s):
+            (data / "generated/generatedCreativeWorks-000001.nq").write_text("<s> <p> <o> <g> .\n" * (statements - 3), encoding="utf-8")
+            (data / "generated/generatedCreativeWorks-000002.nq").write_text("<s> <p> <o> <g> .\n" * 3, encoding="utf-8")
+            (data / "generated/dataset.info").write_text("one\ntwo\n", encoding="utf-8")
+            path.write_text(log, encoding="utf-8")
+            return 0
+
+        self.home.mkdir(exist_ok=True)
+        (self.home / JAR).write_bytes(b"jar")
+        (self.home / "definitions.properties").write_text("", encoding="utf-8")
+        runtime = mock.Mock(scratch=str(self.tmp / "scratch"))
+        nrese = mock.Mock()
+        with mock.patch.multiple(spb, run_driver=driver, install_home=lambda: ACCOUNT, DockerRuntime=lambda *a: runtime,
+                                 SpbNrese=lambda same_as: nrese), mock.patch.object(spb.quiet, "wait_memory", lambda *a: None), \
+                mock.patch.dict(os.environ, {"SPB_DATA": str(self.tmp / "data")}):
+            nrese.serve.return_value = SimpleNamespace(query="q", update="u")
+            spb.main(["generate", "--size", "1000000"])
+        return self.tmp / "data/1m/generated"
+
+    # RandomWorker.java and AbstractAsynchronousWorker.java print these lines; a thread's Error the JVM itself.
+    SAVED = ("pool-1-thread-2 RandomWorker :: Saving file #2 with 1 Creative Works. Generated triples so far: 1,007. Target: 1,000 triples\n"
+             "pool-1-thread-1 RandomWorker :: Saving file #1 with 9 Creative Works. Generated triples so far: 1,004. Target: 1,000 triples\n")
+
+    def test_a_whole_generation_is_recorded_and_used(self):
+        folder = self.generate(self.SAVED, 1007)
+        self.assertEqual(json.loads((folder / "files.json").read_text(encoding="utf-8"))["generatedCreativeWorks-000001.nq"]["lines"], 1004)
+        self.assertTrue(spb.generated(folder.parent))
+
+    def test_a_generation_that_broke_inside_is_failed_though_the_driver_ends_with_0(self):
+        for what, log, statements, says in (
+                ("a thread's error", self.SAVED + "Exception caught by : pool-1-thread-3 : No space left on device\n", 1007, "No space left"),
+                ("the JVM's error", self.SAVED + 'Exception in thread "pool-1-thread-3" java.lang.OutOfMemoryError\n', 1007, "OutOfMemory"),
+                ("a cut file", self.SAVED, 1006, "wrote 1007 statements, its files hold 1006"),
+                ("a log that names no file", "", 1007, "wrote 0 statements")):
+            with self.subTest(what):
+                with self.assertRaisesRegex(SystemExit, says):
+                    self.generate(log, statements)
+                self.assertFalse((self.tmp / "data/1m/generated/files.json").exists())
+                shutil.rmtree(self.tmp / "data")
+
+    def test_what_a_broken_generation_left_is_refused_and_left(self):
+        with self.assertRaises(SystemExit):
+            self.generate("", 1007)
+        folder = self.tmp / "data/1m/generated"
+        left = sorted(p.name for p in folder.iterdir())
+        with self.assertRaisesRegex(SystemExit, "delete the whole folder"):
+            self.generate(self.SAVED, 1007)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), left)
 
     def test_a_set_without_the_record_of_its_rules_is_refused(self):
         self.assertFalse(spb.generated(self.tmp))
@@ -179,7 +232,7 @@ class GeneratedData(Scratch):
         for text in (None, "other rules\n"):
             if text:
                 record.write_text(text, encoding="utf-8")
-            with self.subTest(text), self.assertRaisesRegex(SystemExit, "generate the data anew"):
+            with self.subTest(text), self.assertRaisesRegex(SystemExit, "delete the whole folder"):
                 spb.generated(self.tmp)
         record.write_text(spb.GENERATOR_RULES, encoding="utf-8")
         self.assertTrue(spb.generated(self.tmp))
@@ -291,16 +344,23 @@ class QuerySix(Scratch):
 class Gate(Scratch):
     """Nothing is timed for a system whose validation didn't pass, and the suite's summary says so."""
 
-    def run_kit(self, checks, unsupported=None):
+    def run_kit(self, checks, unsupported=None, then_stops=False):
         """`spb.py run --runs 2` with a validation that says `checks` and a load that fails: its result rows, how
-        often it validated, and the stores it made for timed loads."""
+        often it validated, and the stores it made for timed loads. `then_stops`: a second system's validation raises."""
         validated, stores = [], []
         runtime = SimpleNamespace(scratch=str(self.tmp / "scratch"), new_store=lambda name: stores.append(name) or name,
                                   remove_store=lambda store: None, pin=lambda images: None, cleanup=lambda: None)
         step = SimpleNamespace(measured=SimpleNamespace(ok=False, timed_out=False, ms=None, peak_mib=None, memory_kind="",
                                                         memory_note=""))
         system = SimpleNamespace(supports=lambda *a: unsupported, load=lambda *a: step, account="rules: R; default graph: G")
-        for name, value in {"validate_one": lambda key, *a: validated.append(key) or checks, "system_for": lambda key: system,
+
+        def validate(key, *a):
+            if key == "graphdb":
+                raise OSError("no space")
+            validated.append(key)
+            return checks
+
+        for name, value in {"validate_one": validate, "system_for": lambda key: system,
                             "generated": lambda data: True, "install_home": lambda: ACCOUNT, "images_for": lambda *a: [],
                             "DockerRuntime": lambda *a: runtime, "Manifest": mock.Mock()}.items():
             patch = mock.patch.object(spb, name, value)
@@ -310,8 +370,9 @@ class Gate(Scratch):
         (self.home / JAR).write_bytes(b"jar")
         results = self.tmp / "results"
         with mock.patch.object(spb.quiet, "wait_memory", lambda *a: None), \
-                mock.patch.object(spb.quiet, "step", lambda *a, **kw: contextlib.nullcontext()):
-            spb.main(["run", "--systems", "nrese", "--size", "1000000", "--runs", "2", "--results", str(results)])
+                mock.patch.object(spb.quiet, "step", lambda *a, **kw: contextlib.nullcontext()), \
+                self.assertRaises(OSError) if then_stops else contextlib.nullcontext():
+            spb.main(["run", "--systems", "nrese,graphdb" if then_stops else "nrese", "--size", "1000000", "--runs", "2", "--results", str(results)])
         with open(results / "results.csv", encoding="utf-8") as f:
             return list(csv.DictReader(f)), len(validated), len(stores)
 
@@ -327,6 +388,11 @@ class Gate(Scratch):
         outcome = pair.outcome()
         self.assertEqual((outcome["outcome"], outcome["runs"]), ("failed", 0))
         self.assertFalse((self.tmp / "scratch").exists(), "a scratch folder of a run that never was")
+
+    def test_a_run_that_ends_after_a_failed_validation_reads_as_failed_too(self):
+        rows, _, _ = self.run_kit([("aggregate:q5", "wrong", "10 rows, 2 missing"), ("aggregate:q12", "ok", "")], then_stops=True)
+        (pair,) = summary.summarise(rows).values()
+        self.assertEqual(pair.outcome()["outcome"], "failed")
 
     def test_after_a_passed_validation_every_repetition_is_loaded_and_says_which_rules_and_graph(self):
         rows, validated, stores = self.run_kit([("aggregate:q1", "ok", "")])
