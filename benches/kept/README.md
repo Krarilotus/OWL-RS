@@ -25,9 +25,21 @@ own profile settings.
 - A `prepare.sh` in it runs first, in the version's source: for a program that needs a crate changed.
 - Every file in it is in the key, so keep scripts that only read results elsewhere.
 
+## Answers
+
+    answers=$(bash benches/kept/kept.sh v1.5.1 ask --answers questions.jsonl) || exit 1
+
+prints the path of [`ask`](../ask/README.md)'s answers to the file, asked the first time and kept: they are the same as long as the
+questions, the data files they name and the program are. Only on request, so nobody gets a kept answer unawares.
+
+- Not kept: a file with a `count`, and a run that ended badly.
+- A query with `NOW()`, `RAND()` or `UUID()` comes back with the values of its first run.
+- Files over one version are asked one after another on a host.
+
 ## What is kept
 
-`~/fleet/cache/owlrs-gate/kept/VERSION-PROGRAM/PROFILE-KEY/`: the program, `KEY` and their hashes. The key is the version's tree,
+`~/fleet/cache/owlrs-gate/kept/VERSION-PROGRAM/PROFILE-KEY/`: the program, `KEY` and their hashes; answers in
+`VERSION-ask-answers/KEY/`, whose key has the hashes of the questions and the data too. The key is the version's tree,
 the program's files, the profile, the toolchain, `RUSTFLAGS`, the CPU and the C compiler. Another one of them is another
 entry. The hashes are checked at each use, and a program that fails is built again. Two jobs that ask at once build it once. An entry
 that nobody used for 14 days goes with the gates' sweep.

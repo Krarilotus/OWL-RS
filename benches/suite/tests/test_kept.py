@@ -47,7 +47,7 @@ crate = (here / ("../crates/lib.rs" if folder else "crates/lib.rs")).read_text()
 own = (here / "src/main.rs").read_text().strip() if folder else "its own"
 built = pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / "built"
 built.parent.mkdir(parents=True, exist_ok=True)
-built.write_text(f"#!/bin/sh\\ncat << 'END'\\n{crate}, {own}\\nEND\\n", newline="\\n")
+built.write_text(f'''#!/bin/sh\\ncat << 'END'\\n{crate}, {own}\\nEND\\n[ -z "$ASKED" ] || echo asked >> "$ASKED"\\nexit ${{EXITS:-0}}\\n''', newline="\\n")
 built.chmod(0o755)
 print(json.dumps({"reason": "compiler-artifact", "executable": None}))
 print(json.dumps({"reason": "compiler-artifact", "executable": str(built)}))
@@ -157,13 +157,52 @@ class KeptOnce(Keeper):
             program.write("\n")
         code, again, log = self.ask("v1", "perf_lab")
         self.assertEqual((code, again, len(self.builds())), (0, path, 2), f"SPEC kept-damaged\n{log}")
-        self.assertEqual((self.says(path), "isn't the program that was built" in log), ("the release's crate, its own", True), log)
+        self.assertEqual((self.says(path), "isn't what was kept" in log), ("the release's crate, its own", True), log)
 
     def test_two_jobs_at_once_build_it_once(self):
         runs = [self.start("v1", "perf_lab") for _ in range(2)]
         said = [run.communicate(timeout=60) for run in runs]
         self.assertEqual(([run.returncode for run in runs], len({out for out, _ in said}), len(self.builds())), ([0, 0], 1, 1),
                          f"SPEC kept-together\n{said}")
+
+
+class KeptAnswers(Keeper):
+    def setUp(self):
+        super().setUp()
+        self.commit({"benches/ask/Cargo.toml": "[package]\n", "benches/ask/src/main.rs": "ask\n"})
+        self.env["ASKED"] = (self.root / "asked").as_posix()
+        self.questions = self.root / "questions.jsonl"
+        self.questions.write_text('{"id": "a", "data": "a.ttl", "query": "ASK {}"}\n{"id": "b", "data": "a.ttl"}\nno question\n')
+        (self.root / "a.ttl").write_text("data\n")
+
+    def answers(self, **env):
+        """(exit, the path printed, the log, how often the questions were asked so far)"""
+        code, path, log = self.ask("v1", "ask", "--answers", self.questions.as_posix(), **env)
+        asked = self.root / "asked"
+        return code, path, log, len(asked.read_text().splitlines()) if asked.exists() else 0
+
+    def test_the_answers_to_a_file_are_asked_once_until_a_question_or_its_data_changes(self):
+        code, first, log, asked = self.answers()
+        self.assertEqual((code, asked), (0, 1), f"SPEC kept-answers\n{log}")
+        self.assertEqual(Path(first).read_text().strip(), "the release's crate, ask", "SPEC kept-answers: what the program said")
+        self.assertEqual(self.answers()[::3] + self.answers()[1:2], (0, 1, first), "SPEC kept-answers: not asked again")
+        (self.root / "a.ttl").write_text("other data\n")
+        code, second, log, asked = self.answers()
+        self.assertEqual((code, asked, second != first), (0, 2, True), f"SPEC kept-answers-data\n{log}")
+        self.questions.write_text(self.questions.read_text() + '{"id": "c"}\n')
+        code, third, log, asked = self.answers()
+        self.assertEqual((code, asked, third in (first, second)), (0, 3, False), f"SPEC kept-answers-questions\n{log}")
+
+    def test_what_may_come_out_otherwise_is_not_kept(self):
+        # A run that ended badly, a count, and data that isn't there now but may be tomorrow.
+        code, path, log, asked = self.answers(EXITS="3")
+        self.assertEqual((code != 0, path, asked), (True, "", 1), f"SPEC kept-answers-failed\n{log}")
+        self.assertEqual(self.answers()[::3], (0, 2), "SPEC kept-answers-failed: asked again")
+        for line, why in (('{"id": "c", "want": ["rows", "count"]}', "count"), ('{"id": "c", "data": "none.ttl"}', "none.ttl")):
+            with self.subTest(why):
+                self.questions.write_text(line + "\n")
+                code, path, log, asked = self.answers()
+                self.assertEqual((code != 0, path, asked, why in log), (True, "", 2, True), f"SPEC kept-answers-refused\n{log}")
 
 
 class KeptApart(Keeper):

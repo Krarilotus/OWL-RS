@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # A finished program over a released version, built once on this host and kept (README.md).
 #
-#   kept.sh VERSION PROGRAM [PROFILE]     prints the program's path; what it did goes to stderr
+#   kept.sh VERSION PROGRAM [PROFILE]               prints the program's path; what it did goes to stderr
+#   kept.sh VERSION ask --answers QUESTIONS.jsonl   prints the path of ask's answers to that file, asked once and kept
 #
 # VERSION: a release that benches/count/night.toml names, by its name or by a commit with its tree.
 # PROGRAM: `ask` (benches/ask), one of the version's own programs or examples, by its name, or a folder with a
@@ -14,7 +15,12 @@ for lib in suite-python gate-key source-at disk; do
   . "$root/scripts/lib/$lib.sh"
 done
 fail() { echo "kept: $*" >&2; exit 1; }
-[ $# -eq 2 ] || [ $# -eq 3 ] || { sed -n '4,9p' "$0" >&2; exit 2; }
+questions=
+if [ $# -eq 4 ] && [ "$2 $3" = "ask --answers" ]; then
+  questions=$(cd "$(dirname "$4")" && pwd)/${4##*/} || exit 1
+  set -- "$1" ask
+fi
+[ $# -eq 2 ] || [ $# -eq 3 ] || { sed -n '4,10p' "$0" >&2; exit 2; }
 version=$1 program=$2 profile=${3:-release} folder=
 [ "$program" != ask ] || program=$root/benches/ask
 if [ -f "$program/Cargo.toml" ]; then
@@ -49,11 +55,11 @@ $identity
 cpu $(gate_cpu)
 cc $(cc --version | head -1)"
 
-# ENTRY PROGRAM: the path of ENTRY's program, if it is the one that was built.
+# ENTRY PROGRAM: the path of ENTRY's program, if it is the one that was built. The same for answers.
 kept_has() {
   [ -f "$1/SHA256SUMS" ] || return 1
-  (cd "$1" && sha256sum --quiet --strict -c SHA256SUMS) >&2 && [ -x "$1/$2" ] \
-    || { echo "kept: $1 isn't the program that was built" >&2; return 1; }
+  (cd "$1" && sha256sum --quiet --strict -c SHA256SUMS) >&2 \
+    || { echo "kept: $1 isn't what was kept" >&2; return 1; }
   echo "$1/$2"
 }
 
@@ -67,9 +73,19 @@ kept_make() {
     { grep -A12 '^error' "$build/log" || tail -40 "$build/log"; } | head -80 >&2
     return 1
   fi
-  printf '%s\n' "$6" > "$1/KEY" && (cd "$1" && sha256sum -- "$2" KEY > SHA256SUMS) || return 1
+  kept_seal "$1" "$2" "$6" || return 1
   rm -rf -- "${build:?}"
   echo "kept: built $2 in $((EPOCHSECONDS - began)) s" >&2
+}
+
+# PART FILE KEY: PART's FILE and KEY, with their hashes.
+kept_seal() { printf '%s\n' "$3" > "$1/KEY" && (cd "$1" && sha256sum -- "$2" KEY > SHA256SUMS); }
+
+# PART FILE ASK QUESTIONS KEY: the answers of ASK to QUESTIONS, at PART.
+kept_answer() {
+  local began=$EPOCHSECONDS
+  "$3" "$4" > "$1/$2" && kept_seal "$1" "$2" "$5" || { echo "kept: ask ended badly: no answers kept" >&2; return 1; }
+  echo "kept: asked ${4##*/} in $((EPOCHSECONDS - began)) s" >&2
 }
 
 # BUILD and kept_make's. Its own pipefail: where the lock is Python's, this runs in a shell of its own.
@@ -99,5 +115,16 @@ kept_build() (
   built=$("$NRESE_PYTHON" "$says" built < "$build/messages" | tr -d '\r') && cp -- "$built" "$part/$program"
 )
 
-entry=${NRESE_GATE_CACHE:-$HOME/fleet/cache/owlrs-gate}/kept/$name-$program/$profile-$(printf '%s' "$key" | sha256sum | cut -c1-12)
-suite_python_entry "$entry" kept_has kept_make "$program" "$commit" "$profile" "$folder" "$key" "$root"
+kept=${NRESE_GATE_CACHE:-$HOME/fleet/cache/owlrs-gate}/kept/$name-$program
+short() { printf '%s' "$1" | sha256sum | cut -c1-12; }
+path=$(suite_python_entry "$kept/$profile-$(short "$key")" kept_has kept_make "$program" "$commit" "$profile" "$folder" "$key" "$root") \
+  || exit 1
+if [ -n "$questions" ]; then
+  # What the answers are made of: the program, the questions and each data file they name.
+  files=$("$NRESE_PYTHON" benches/kept/cargo_says.py inputs "$questions" | tr -d '\r') || exit 1
+  sums=$(sha256sum < "$questions" && cd "${questions%/*}" && printf '%s\n' "$files" | while read -r file; do
+    [ -z "$file" ] || sha256sum -- "$file" || exit 1; done) || fail "no answers without the data"
+  key=$key$'\n'$sums
+  path=$(suite_python_entry "$kept-answers/$(short "$key")" kept_has kept_answer answers.jsonl "$path" "$questions" "$key") || exit 1
+fi
+echo "$path"
