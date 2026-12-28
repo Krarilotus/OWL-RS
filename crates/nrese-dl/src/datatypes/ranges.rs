@@ -362,18 +362,19 @@ impl Ranges {
             Definition,
         }
         let mut waiting: Vec<(RangeId, Waiting)> = Vec::new();
+        // The value of a range while it waits for another: what it has met inside itself.
+        let within = || Some(Eval::unknown("a cyclic datatype definition".into()));
         let mut next = id;
         'compute: loop {
             poll.tick(1)?;
             let mut found = if let Some(Some(e)) = evals.get(next.0 as usize) {
                 Some(e.clone())
             } else {
-                let within = Eval::unknown("a cyclic datatype definition".into());
-                evals[next.0 as usize] = Some(within);
                 let found = match self.get(next).clone() {
                     DataRange::Literal => Some(Eval::every_value()),
                     DataRange::Datatype(t) => match self.definitions.get(&t) {
                         Some(&def) => {
+                            evals[next.0 as usize] = within();
                             waiting.push((next, Waiting::Definition));
                             next = def;
                             continue 'compute;
@@ -386,15 +387,18 @@ impl Ranges {
                     },
                     DataRange::And(xs) => {
                         let all = Eval::every_value();
+                        evals[next.0 as usize] = within();
                         waiting.push((next, Waiting::And(all, xs.into_iter())));
                         None
                     }
                     DataRange::Or(xs) => {
                         let none = Eval::exact(ValueSet::empty());
+                        evals[next.0 as usize] = within();
                         waiting.push((next, Waiting::Or(none, xs.into_iter())));
                         None
                     }
                     DataRange::Not(x) => {
+                        evals[next.0 as usize] = within();
                         waiting.push((next, Waiting::Not));
                         next = x;
                         continue 'compute;
