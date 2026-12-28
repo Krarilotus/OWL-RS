@@ -17,6 +17,7 @@ nrese-exec = { path = "../nrese-exec" }
 witness = []
 
 [dev-dependencies]
+nrese-seed = { path = "../nrese-seed" }
 nrese-rdf = { path = "../rdf/nrese-rdf" }
 nrese-rdf-io = { path = "../rdf/nrese-rdf-io" }
 

@@ -23,7 +23,7 @@ export NRESE_DL_OUT="$OUT" NRESE_DL_REFERENCE="exec docker run --rm -i --init \
 env -u NRESE_DL_STEPS "$BIN" --include-ignored dl::outside::planted_ > "$OUT/planted.log" 2>&1 \
   && grep -q '^test result: ok\. 3 passed' "$OUT/planted.log" || { echo "planted fault missed" >&2; exit 5; }
 # 101: the test ran and found failures (summary.tsv, fail-*.ttl); anything else is the harness's.
-"$BIN" --ignored --exact --nocapture dl::outside::dl_answers_agree_with_outside_reasoners \
+"$BIN" --ignored --exact --nocapture dl::outside::seeded_dl_answers_agree_with_outside_reasoners \
   > "$OUT/test.log" 2>&1 || rc=$?
 # Per outcome; the cases, and those with a query judged (an inconsistent case tests the write
 # alone); the rows set aside, where the two references differ, to be read by hand; the writes

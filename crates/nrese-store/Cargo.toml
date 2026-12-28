@@ -44,6 +44,7 @@ openapi = ["dep:utoipa"]
 fault-points = []
 
 [dev-dependencies]
+nrese-seed = { path = "../nrese-seed" }
 # Enable the integration tests' private diagnostic helpers only in dev builds.
 nrese-store = { path = ".", features = ["fault-points"] }
 libmimalloc-sys = { workspace = true }
