@@ -25,7 +25,9 @@ use nrese_xsd::{
 
 use super::calendar;
 use super::numeric::{Numeric, Operator};
-use super::pattern::{Matcher, Pattern, PatternError, Patterns, names_a_group, xpath_replacement};
+use super::pattern::{
+    Matcher, Pattern, PatternError, PatternLimits, Patterns, names_a_group, xpath_replacement,
+};
 use super::value::{
     Value, boolean_term, canonical, compare_rel, effective_boolean, equals, is_lang_string,
     parse_integer,
@@ -134,9 +136,9 @@ const SHARED_PATTERNS: usize = 16;
 pub struct Evaluator {
     /// The request's patterns, made when it first needs one ([`Self::patterns`]).
     patterns: OnceLock<Arc<Patterns>>,
-    /// The memory they are charged to and their longest text ([`Patterns::within`]); `None`:
+    /// The memory they are charged to and their limits ([`Patterns::within`]); `None`:
     /// nobody pays for them.
-    limits: Option<(Arc<Budget>, Option<usize>)>,
+    limits: Option<(Arc<Budget>, PatternLimits)>,
     /// The request's stop, theirs too: a filter asks it for each text.
     stop: Option<CancellationToken>,
     /// The query's `BASE`, against which `IRI()` resolves a relative IRI.
@@ -238,9 +240,9 @@ impl Evaluator {
         mut self,
         budget: Arc<Budget>,
         stop: Option<CancellationToken>,
-        text: Option<usize>,
+        limits: PatternLimits,
     ) -> Self {
-        self.limits = Some((budget, text));
+        self.limits = Some((budget, limits));
         self.stop = stop;
         self
     }
@@ -250,7 +252,7 @@ impl Evaluator {
     pub(super) fn patterns(&self) -> &Arc<Patterns> {
         self.patterns.get_or_init(|| {
             Arc::new(match self.limits.clone() {
-                Some((budget, text)) => Patterns::within(budget, self.stop.clone(), text),
+                Some((budget, limits)) => Patterns::within(budget, self.stop.clone(), limits),
                 None => Patterns::default(),
             })
         })

@@ -935,12 +935,7 @@ impl StoreService {
                 return;
             }
             let cancel = stop.flag().map(CancellationToken::from);
-            let resources = Resources {
-                cancellation: cancel,
-                memory: self.envelope(None),
-                pattern_text: Some(self.config().pattern_text_bytes),
-                ..Resources::default()
-            };
+            let resources = self.resources(cancel);
             let result = compile_within(
                 view,
                 Selection::asserted(GraphSelector::Exact(graph)),
@@ -1071,12 +1066,7 @@ impl StoreService {
         cancellation: &CancellationToken,
     ) -> StoreResult<ShaclValidation> {
         scope.require_all("validation")?;
-        let resources = Resources {
-            cancellation: Some(cancellation.clone()),
-            memory: self.envelope(None),
-            pattern_text: Some(self.config().pattern_text_bytes),
-            ..Resources::default()
-        };
+        let resources = self.resources(Some(cancellation.clone()));
         let stored = graph_iri(&self.config().shapes_graph)?;
         match &request.shapes {
             ShapesSource::Stored | ShapesSource::Graph(_) => {
