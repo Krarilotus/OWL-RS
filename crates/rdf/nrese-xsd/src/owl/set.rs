@@ -995,9 +995,12 @@ impl ValueSet {
             for s in line.segments() {
                 let (lo, hi) = integer_range(&s);
                 let mut ordinals: Vec<i128> = Vec::new();
+                // Inside the segment only: past an infinity lie NaN's bit patterns, one value.
+                let inside =
+                    |o: &i128| lo.is_none_or(|lo| lo <= *o) && hi.is_none_or(|hi| *o <= hi);
                 for j in 0..steps {
-                    ordinals.extend(lo.map(|lo| lo + j));
-                    ordinals.extend(hi.map(|hi| hi - j));
+                    ordinals.extend(lo.map(|lo| lo + j).filter(inside));
+                    ordinals.extend(hi.map(|hi| hi - j).filter(inside));
                     if lo.is_none() && hi.is_none() {
                         ordinals.push(j);
                     }
@@ -1161,7 +1164,10 @@ pub fn facet(datatype: Datatype, facet: Facet, value: &Value) -> Option<ValueSet
         (Datatype::PlainLiteral | Datatype::LangString, Value::String(range))
             if facet == Facet::LangRange =>
         {
-            s.tagged = Patched::of(Texts::matching(Family::Strings, regular::lang_range(range)));
+            s.tagged = Patched::of(Texts::matching(
+                Family::Strings,
+                regular::lang_range(range).ok()?,
+            ));
         }
         _ => return None,
     }
