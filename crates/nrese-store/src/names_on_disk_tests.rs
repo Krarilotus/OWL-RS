@@ -50,7 +50,8 @@ fn an_open_syncs_the_stores_folder() {
 
 /// Spec: a removal mark speaks only of the folder spelled exactly like it. `made`
 /// beside a leftover mark of `Made`: where the volume tells the two apart, `made` is served and
-/// the mark cleared, as before; where it folds case (`Made` is found by its path), the mark may
+/// the mark cleared, as before, and beside a folder `Made` of its own the mark finishes that one's
+/// removal; where it folds case (`Made` is found by its path), the mark may
 /// mean `made`: held and listed, nothing moved or cleared.
 #[test]
 fn a_mark_of_another_spelling_deletes_no_folder() {
@@ -84,6 +85,24 @@ fn a_mark_of_another_spelling_deletes_no_folder() {
                 !mark.exists(),
                 "the mark of a folder that isn't there stayed"
             );
+            // Both spellings listed, each a folder: the mark is `Made`'s own, whose removal
+            // finishes, and `made` is served.
+            let dir = with_a_repository();
+            let root = dir.path().join("repositories");
+            on_disk(dir.path())
+                .create("other", RepositorySettings::default())
+                .unwrap();
+            std::fs::rename(root.join("other"), root.join("Made")).unwrap();
+            let mark = crate::removal::mark_path(&root, "Made");
+            std::fs::File::create(&mark).unwrap();
+            let catalog = on_disk(dir.path());
+            assert!(
+                catalog.get(ID).is_some(),
+                "beside a folder of the mark's own spelling, not served: {:?}",
+                catalog.unavailable(ID)
+            );
+            let finished = !root.join("Made").exists() && !mark.exists();
+            assert!(finished, "the removal of Made not finished");
         }
     }
 }

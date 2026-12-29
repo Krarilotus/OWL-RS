@@ -702,10 +702,12 @@ impl Catalog {
                 .collect();
             let names: Vec<String> = entries.iter().filter_map(name).collect();
             // Whether the mark of `mark` may mean the folder `folder`, another spelling of it
-            // listed: where the volume finds the folder by the mark's spelling, it folds case.
+            // listed while the mark's own isn't: where the volume finds the folder by the mark's
+            // spelling, it folds case.
             let folds = |mark: &str, folder: &str| {
                 mark != folder
                     && mark.eq_ignore_ascii_case(folder)
+                    && !names.iter().any(|name| name == mark)
                     && removal::present(&root.join(mark)).unwrap_or(true)
             };
             for entry in entries {
