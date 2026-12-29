@@ -291,7 +291,9 @@ fn a_folder_of_repositories_that_cant_be_locked_is_served_as_before() {
     // The lock could be taken now: this catalogue doesn't take it.
     match catalog.create("other", settings()) {
         Err(CatalogError::Conflict(why)) => assert!(
-            why.contains("~lock can't be taken (no space left") && why.contains("Restart"),
+            why.contains("~lock can't be taken")
+                && why.contains("a test's")
+                && why.contains("Restart"),
             "refused, but not said why: {why}"
         ),
         other => panic!("not refused: {other:?}"),
