@@ -663,11 +663,16 @@ impl Catalog {
         // the listing and what this start decides by it. Only a lock another server holds stops
         // the start; one that can't be taken (a full disk, a folder this server may read but not
         // write) leaves the start as it was, clearing and finishing nothing, for without it this
-        // start doesn't know whether another makes something here.
+        // start doesn't know whether another makes something here. Where it saw no folder, it
+        // lists none.
         let folder = Folder::at_start(repositories.root.as_deref())?;
-        let held = matches!(folder, Folder::Locked { .. });
+        let (held, none) = (
+            matches!(folder, Folder::Locked { .. }),
+            matches!(folder, Folder::None),
+        );
         *repositories.folder.lock() = folder;
         if let Some(root) = &repositories.root
+            && !none
             && let Some(entries) = listing(root)?
         {
             // Once, before anything is cleared or swept: what earlier runs did here is durable.

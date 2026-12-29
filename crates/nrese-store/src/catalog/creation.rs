@@ -14,7 +14,8 @@ pub(super) const FOLDER_LOCK: &str = "~lock";
 /// The lock on the folder of repositories, as the catalogue holds it from its start.
 #[derive(Default)]
 pub(super) enum Folder {
-    /// No folder at the start (or none on disk): the first creation makes it and locks it.
+    /// No folder at the start (or none on disk), so the start lists none: the first creation
+    /// makes it and locks it.
     #[default]
     None,
     Locked {
@@ -28,9 +29,11 @@ pub(super) enum Folder {
 
 impl Folder {
     /// The lock a start takes on the folder of repositories `root`, before it lists it: none
-    /// where nothing is there; refused where another server holds it.
+    /// where nothing is there; refused where another server holds it. Where it can't be told
+    /// whether anything is there, as with a folder that is: the listing refuses what it can't
+    /// read.
     pub(super) fn at_start(root: Option<&Path>) -> Result<Self, CatalogError> {
-        let Some(root) = root.filter(|root| removal::present(root).unwrap_or(false)) else {
+        let Some(root) = root.filter(|root| !matches!(removal::present(root), Ok(false))) else {
             return Ok(Self::None);
         };
         match lock_folder(root) {

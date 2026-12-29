@@ -173,7 +173,7 @@ fn reasons_with(
     request_body(content = Option<crate::repository_config::RepositorySettings>, description = "Its settings; none for the server's"),
     responses((status = 201, description = "Created: its `id` and `path`", body = serde_json::Value, headers(("Location"))),
         (status = 400, description = "Invalid id or settings", body = crate::http::openapi::Problem), (status = 404, description = "Administration is switched off in this deployment", body = crate::http::openapi::Problem),
-        (status = 409, description = "It exists already or is being created or removed; its directory holds something else, or an earlier try's leftover that can't be deleted; or the folder of repositories isn't this server's to change (another server holds its lock, or this one took none at its start)", body = crate::http::openapi::Problem)))]
+        (status = 409, description = "It exists already or is being created or removed; its directory holds something else, or an earlier try's leftover that can't be deleted; or the folder of repositories isn't this server's to change (another server holds its lock, or this one couldn't take it at its start)", body = crate::http::openapi::Problem)))]
 /// Creates repository `id`, empty, with the settings in the JSON body (`title`,
 /// `reasoning` by mode name, `rules`; an empty body for the server's): 201 with its path,
 /// 409 if it exists.
@@ -207,7 +207,7 @@ pub async fn repository_put(
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}", tag = "repositories", params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)")),
     responses((status = 204, description = "Removed with its data"),
         (status = 400, description = "The default repository stays", body = crate::http::openapi::Problem), (status = 404, description = "No such repository", body = crate::http::openapi::Problem),
-        (status = 409, description = "It is being created or removed; or the folder of repositories isn't this server's to change (this one took no lock on it at its start, and a lock file is there)", body = crate::http::openapi::Problem)))]
+        (status = 409, description = "It is being created or removed; or the folder of repositories isn't this server's to change (this one couldn't take its lock at its start, and a lock file is there)", body = crate::http::openapi::Problem)))]
 /// Removes repository `id` and its data; the default repository stays.
 pub async fn repository_delete(
     authenticated: crate::auth::Authenticated,

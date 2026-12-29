@@ -5009,7 +5009,7 @@
                 }
               }
             },
-            "description": "It is being created or removed; or the folder of repositories isn't this server's to change (this one took no lock on it at its start, and a lock file is there)"
+            "description": "It is being created or removed; or the folder of repositories isn't this server's to change (this one couldn't take its lock at its start, and a lock file is there)"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -5249,7 +5249,7 @@
                 }
               }
             },
-            "description": "It exists already or is being created or removed; its directory holds something else, or an earlier try's leftover that can't be deleted; or the folder of repositories isn't this server's to change (another server holds its lock, or this one took none at its start)"
+            "description": "It exists already or is being created or removed; its directory holds something else, or an earlier try's leftover that can't be deleted; or the folder of repositories isn't this server's to change (another server holds its lock, or this one couldn't take it at its start)"
           },
           "413": {
             "$ref": "#/components/responses/TooLarge"
