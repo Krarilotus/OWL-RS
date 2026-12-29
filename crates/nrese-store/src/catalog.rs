@@ -690,21 +690,22 @@ impl Catalog {
                     tracing::warn!(dir = %entry.path().display(), %error, "removed repository's files not deleted");
                 }
             }
-            // One decision per id, its directory's or its mark's (one directory on Windows and
-            // macOS for ids differing in case).
+            // One decision per name, as the disk lists it.
             let mut decided = BTreeSet::new();
-            let key = |id: &str| match cfg!(any(windows, target_os = "macos")) {
-                true => id.to_ascii_lowercase(),
-                false => id.to_owned(),
-            };
             let unavailable = |id: String, why: String| {
                 tracing::error!(repository = %id, error = %why, "repository unavailable");
                 repositories.unavailable.write().insert(id, (why, None));
             };
-            let marks: Vec<String> = entries
-                .iter()
-                .filter_map(|e| removal::marked(&name(e)?).map(str::to_owned))
-                .collect();
+            let names: Vec<String> = entries.iter().filter_map(name).collect();
+            // Whether the mark of `mark` may mean the folder `folder`, another spelling of it
+            // listed while the mark's own isn't: where the volume finds the folder by the mark's
+            // spelling, it folds case.
+            let folds = |mark: &str, folder: &str| {
+                mark != folder
+                    && mark.eq_ignore_ascii_case(folder)
+                    && !names.iter().any(|name| name == mark)
+                    && removal::present(&root.join(mark)).unwrap_or(true)
+            };
             for entry in entries {
                 let Some(id) = name(&entry) else {
                     continue;
@@ -716,7 +717,12 @@ impl Catalog {
                 // whose target is missing, a folder that can't be searched), its marks decide,
                 // and one to be opened is listed unavailable.
                 let folder = std::fs::metadata(entry.path());
-                if folder.as_ref().is_ok_and(|kind| !kind.is_dir()) || !decided.insert(key(&id)) {
+                if folder.as_ref().is_ok_and(|kind| !kind.is_dir()) || !decided.insert(id.clone()) {
+                    continue;
+                }
+                let other = |name: &&String| removal::marked(name).is_some_and(|m| folds(m, &id));
+                if let Some(mark) = names.iter().find(other) {
+                    unavailable(id, removal::other_spelling(&root.join(mark)));
                     continue;
                 }
                 match removal::decide(root, &id, synced, held) {
@@ -795,10 +801,13 @@ impl Catalog {
                     }
                 }
             }
-            // Marks of no listed directory: cleared, or held where the probe finds one.
-            for id in marks.into_iter().filter(|id| decided.insert(key(id))) {
-                if let Decision::Unavailable(why) = removal::decide(root, &id, synced, held) {
-                    unavailable(id, why);
+            // Marks of no listed directory: cleared, or held where the probe finds one. One that
+            // may mean another spelling's folder was held with that folder.
+            let own = |id: &&str| !names.iter().any(|folder| folds(id, folder));
+            let marks = names.iter().filter_map(|name| removal::marked(name));
+            for id in marks.filter(|id| own(id) && decided.insert((*id).to_owned())) {
+                if let Decision::Unavailable(why) = removal::decide(root, id, synced, held) {
+                    unavailable(id.to_owned(), why);
                 }
             }
         }
