@@ -2,6 +2,7 @@
 
     night.py release                      the release's commit and tree (night-job.sh)
     night.py named COMMIT                 COMMIT, or the release's with the same tree (night.sh)
+    night.py released VERSION             name, commit and tree of the release that VERSION is, else nothing (benches/kept)
     night.py check CRATES                 the rows for CRATES (`all`, or a comma list); exit 2 where one has none
     night.py run CRATES WORK OUT          the data, each row asked once, then its counted runs (night-job.sh)
     night.py report JOB [--json] [--best TABLE...]   its table; stdin: the fleet's answer for JOB; TABLE: earlier --json
@@ -27,9 +28,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import report  # noqa: E402
-
-sys.path.insert(1, str(HERE.parent / "suite"))
-from suitekit.workloads import fast_data_name  # noqa: E402
 
 FAST = HERE.parent / "fast"
 SIDES = ("before", "after")
@@ -66,8 +64,14 @@ def release(which: str = "release") -> dict[str, str] | None:
 
 def named(commit: str) -> str:
     """COMMIT, or the one that night.toml names for a release with its tree: a table is known by the commits it is of."""
-    tree = (git("rev-parse", f"{commit}^{{tree}}") or "").strip()
-    return next((one["commit"] for one in (release(), release("first")) if one and one["tree"] == tree), commit)
+    return one["commit"] if (one := released(commit)) else commit
+
+
+def released(version: str) -> dict[str, str] | None:
+    """The release that VERSION is: its name, or a commit with its tree."""
+    tree = (git("rev-parse", f"{version}^{{tree}}") or "").strip()
+    earlier = tomllib.loads((HERE / "night.toml").read_text(encoding="utf-8")).get("released", {}).values()
+    return next((one for one in (release(), release("first"), *earlier) if one and (one["tree"] == tree or one.get("name") == version)), None)
 
 
 def simulated() -> dict:
@@ -97,6 +101,10 @@ def listed(crates: str = "all") -> dict[str, dict]:
 
 def generate(rows: dict, work: Path) -> dict[str, Path]:
     """Every data set of the rows, written once: both sides read the same bytes."""
+    # Here and not above: who asks this file for a release's name needs no suite beside it.
+    sys.path.insert(1, str(HERE.parent / "suite"))
+    from suitekit.workloads import fast_data_name
+
     files = {}
     for spec in dict.fromkeys(x for row in rows.values() if "landing" not in row for x in (row["data"], row.get("twice")) if x):
         kind, *settings = spec.split()
@@ -477,6 +485,13 @@ def labs(out: Path) -> str:
     return f"The perf labs don't have the same features: {'; '.join(alone)}." if alone else "The perf labs have the same features on both sides; the server is built with fewer."
 
 
+def unpacked(given: dict) -> Path | None:
+    """The run's files: its own folder, else the job's where the fleet says that it holds this very run; nothing where neither does."""
+    same = (given.get("run") or {}).get("incarnation", "") == given["result"].get("id", "").partition("#")[2] != ""
+    where = given.get("run_path") or (given.get("path") if same else None)
+    return where and Path(where)
+
+
 def night(job_id: str, given: object, best: list[str] = ()) -> dict:
     """The report of JOB from the fleet's answer, as data: its pair, tools, and every row in the table's order, each held
     against its best in the files BEST, earlier reports."""
@@ -486,9 +501,10 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
     state = (given.get("result") or {}).get("state")
     if state != "done":
         found = report.alike(f"no count: the job is {state or 'not known'}", rows)
+    elif not (out := unpacked(given)):
+        found = report.alike("no count: this run's files aren't unpacked here", rows)
     else:
         try:
-            out = Path(given["run_path"])
             # A refused job was asked nothing, and has no plan and no programs.
             ended = (out / "refused.txt").exists() or (out / "broken.txt").exists()
             plan = {"runs": RUNS, "release": release(), "rows": rows} if ended else json.loads((out / "plan.json").read_text(encoding="utf-8"))
@@ -589,6 +605,10 @@ def main(argv: list[str]) -> int:
             print(release()["commit"], release()["tree"])
         case ["named", commit]:
             print(named(commit))
+        case ["released", version]:
+            if not (one := released(version)):
+                return 1
+            print(one["name"], one["commit"], one["tree"])
         case ["check", crates]:
             try:
                 print(" ".join(listed(crates)))

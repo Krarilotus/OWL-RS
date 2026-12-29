@@ -178,6 +178,11 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "variables per clause body, numbered by a u8",
     ),
     (
+        "datatypes/json.rs",
+        "FEW",
+        "a JSON object's names compared without a table",
+    ),
+    (
         "datatypes/theory.rs",
         "STOP_EVERY",
         "how often the theory checks its stop",
@@ -204,6 +209,17 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "dl/bounds_carry.rs",
         "PROBE_UNITS",
         "work one carry-over probe does, past which the commit reads",
+    ),
+    (
+        "dl/bounds_plain.rs",
+        "STANDING",
+        "statements looked at for one that keeps a name's kind, past which a pending read reads \
+         the ontology",
+    ),
+    (
+        "dl/bounds_plain.rs",
+        "HEADERS",
+        "ontology nodes read once for a pending change, past which each subject is looked up",
     ),
     (
         "dl/source.rs",

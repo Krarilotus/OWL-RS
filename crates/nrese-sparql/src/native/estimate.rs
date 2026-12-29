@@ -254,7 +254,7 @@ impl Context<'_> {
 
     /// The matches of one triple pattern in the active graph (0 if a constant isn't in the
     /// store).
-    fn scan_rows(&self, triple: &nrese_sparql_syntax::term::TriplePattern) -> f64 {
+    pub(super) fn scan_rows(&self, triple: &nrese_sparql_syntax::term::TriplePattern) -> f64 {
         self.scan_pattern(triple).map_or(0.0, |scan| {
             self.snapshot.estimate_in(self.model, &scan.quad_pattern()) as f64
         })

@@ -36,6 +36,8 @@ mod language_strings;
 mod loader;
 mod metadata;
 pub mod mutation;
+#[cfg(test)]
+mod names_on_disk_tests;
 pub mod namespaces;
 /// The reasoner's random ontologies, for the unit tests here.
 #[cfg(test)]
@@ -116,6 +118,10 @@ pub use mutation::{
 pub use namespaces::{NamespaceMap, Namespaces};
 /// The CPU the binary was built for against the one it runs on, for the server's start.
 pub use nrese_engine::cpu;
+/// The engine's test hooks, for callers that reach it only through the store (the server's
+/// commands).
+#[cfg(feature = "fault-points")]
+pub use nrese_engine::fault_points;
 /// How the process returns freed memory to the system, registered by the binary that picks
 /// the allocator.
 pub use nrese_engine::memory::set_release as set_memory_release;

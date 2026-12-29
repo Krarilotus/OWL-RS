@@ -435,9 +435,42 @@ fn ql_consistency_startup_setting_precedence() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// Spec (docs/design/quarantine.md, section 3): a load whose quarantine record can't be made
+/// durable before it publishes publishes nothing, also where its valid statements would have
+/// changed the store; the command says that loading it again is safe.
 #[cfg(feature = "fault-points")]
 #[test]
-fn published_answer_followup_cli_reports_quarantine_failure()
+fn a_cli_load_whose_quarantine_cant_be_kept_publishes_nothing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("mixed.nt");
+    let upload = "<urn:a> <urn:p> \"one\" .\nthis is not a statement\n_:b <urn:p> \"two\" .\n";
+    std::fs::write(&file, upload)?;
+    let data = dir.path().join("data");
+    let mut command = nrese(dir.path(), &data);
+    command
+        .env("NRESE_TEST_FAIL_QUARANTINE_COMMIT", "1")
+        .arg("load")
+        .arg(&file);
+    let output = run(&mut command)?;
+    let store = nrese_store::StoreService::new(nrese_store::StoreConfig::on_disk(&data))?;
+    let answer = store.execute_query_str("ASK { <urn:a> <urn:p> \"one\" }")?;
+    let answer = String::from_utf8(answer.payload)?;
+    assert!(answer.contains("false"), "{answer}\n{}", output.stderr);
+    let detail = "Error: the load published nothing. The quarantine record couldn't be kept: simulated failure. It's safe to load it again once the cause is resolved.";
+    assert!(
+        output.stderr.lines().any(|line| line == detail),
+        "{}",
+        output.stderr
+    );
+    assert!(!output.status.success(), "{}", output.status);
+    Ok(())
+}
+
+/// A load that published and then failed says so with its revision, and not to load it again.
+#[cfg(feature = "fault-points")]
+#[test]
+fn published_answer_followup_cli_reports_a_failure_after_the_publication()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("mixed.nt");
@@ -445,13 +478,13 @@ fn published_answer_followup_cli_reports_quarantine_failure()
     std::fs::write(&file, upload)?;
     let mut command = nrese(dir.path(), &dir.path().join("data"));
     command
-        .env("NRESE_TEST_FAIL_QUARANTINE_COMMIT", "1")
+        .env("NRESE_TEST_FAIL_BULK_INSTALL", "1")
         .arg("load")
         .arg(&file);
     eprintln!("{command:?}\nUpload:\n{upload}");
     let output = run(&mut command)?;
     eprintln!("{}\n{}", output.status, output.stderr);
-    let detail = "Error: the load completed at published revision 1. Its quarantine record couldn't be kept: simulated failure. Don't load it again.";
+    let detail = "Error: the load was published at revision 1. Don't load it again.";
     assert!(
         output.stderr.lines().any(|line| line == detail),
         "{}",
@@ -489,97 +522,11 @@ fn quarantine_failure_without_publication_says_load_again() -> Result<(), Box<dy
     Ok(())
 }
 
-/// The load whose file the store kept in the quarantine of the data directory `data`, the
-/// only file there; a run's `stderr` is shown if there isn't exactly one.
-#[cfg(feature = "fault-points")]
-fn kept_load(data: &std::path::Path, stderr: &str) -> std::io::Result<String> {
-    let kept = std::fs::read_dir(data.join("quarantine"))?
-        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let loads = kept
-        .iter()
-        .filter_map(|name| name.strip_prefix("load-")?.strip_suffix(".jsonl"))
-        .collect::<Vec<_>>();
-    let [load] = loads[..] else {
-        panic!("{kept:?}\n{stderr}");
-    };
-    Ok(load.to_owned())
-}
-
-/// A load that published nothing, whose quarantine file was placed but couldn't be made
-/// durable or taken back: the error names the load and says when loading it again is safe.
-#[cfg(feature = "fault-points")]
-#[test]
-fn kept_quarantine_without_publication_says_when_to_load_again()
--> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
-    let file = dir.path().join("invalid.nt");
-    std::fs::write(&file, "this is not a statement\n")?;
-    let data = dir.path().join("data");
-    let mut command = nrese(dir.path(), &data);
-    command
-        .env("NRESE_TEST_FAIL_QUARANTINE_REMOVAL", "1")
-        .arg("load")
-        .arg(&file);
-    let output = run(&mut command)?;
-    let load = kept_load(&data, &output.stderr)?;
-    let lines = output
-        .stderr
-        .lines()
-        .filter(|line| line.starts_with("Error:"))
-        .collect::<Vec<_>>();
-    let [line] = lines[..] else {
-        panic!("{}", output.stderr);
-    };
-    assert_eq!(
-        line,
-        format!(
-            "Error: the load published nothing. The quarantine record couldn't be kept: the quarantine's directory sync failed (a test's). This load's quarantine may have been kept as quarantine/load-{load}.jsonl in the server's data directory. If that file is there, don't load it again. If it isn't, loading it again is safe. If the server restarts before you load it again, check again."
-        )
-    );
-    assert!(!output.status.success(), "{}", output.status);
-    Ok(())
-}
-
-/// A load that published, whose quarantine file was placed but not made durable: the error
-/// names the load whose records stay listed, the one whose file the store kept.
-#[cfg(feature = "fault-points")]
-#[test]
-fn published_load_names_its_kept_quarantine() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
-    let file = dir.path().join("mixed.nt");
-    std::fs::write(
-        &file,
-        "<urn:a> <urn:p> \"one\" .\nthis is not a statement\n",
-    )?;
-    let data = dir.path().join("data");
-    let mut command = nrese(dir.path(), &data);
-    command
-        .env("NRESE_TEST_FAIL_QUARANTINE_SYNC", "1")
-        .arg("load")
-        .arg(&file);
-    let output = run(&mut command)?;
-    let load = kept_load(&data, &output.stderr)?;
-    let detail = format!(
-        "Error: the load completed at published revision 1. Its quarantine record couldn't be kept: the quarantine's directory sync failed (a test's). This load's records are listed under load ID {load}, but a power loss may lose them. Don't load it again."
-    );
-    assert!(
-        output.stderr.lines().any(|line| line == detail),
-        "{}",
-        output.stderr
-    );
-    assert!(!output.status.success(), "{}", output.status);
-    Ok(())
-}
-
 /// Spec (docs/ops/server-setup.md, the command `load`: with reasoning on, it derives the
-/// inferences again after the files' statements are committed): so it does where the load is
-/// published and its quarantine record couldn't be kept, which it then reports. Where the
-/// rebuild fails too, it reports both.
-#[cfg(feature = "fault-points")]
+/// inferences again after the files' statements are committed): so it does where the load
+/// left a statement out. Where the rebuild fails, it says so.
 #[test]
-fn a_published_load_without_its_quarantine_record_has_its_inferences()
--> Result<(), Box<dyn std::error::Error>> {
+fn a_load_that_left_a_statement_out_has_its_inferences() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("mixed.nt");
     std::fs::write(
@@ -592,7 +539,6 @@ fn a_published_load_without_its_quarantine_record_has_its_inferences()
         let mut command = nrese(dir.path(), data);
         command
             .env("NRESE_REASONING_MODE", "rdfs")
-            .env("NRESE_TEST_FAIL_QUARANTINE_COMMIT", "1")
             .arg("load")
             .arg(&file);
         if let Some(memory) = memory {
@@ -600,7 +546,6 @@ fn a_published_load_without_its_quarantine_record_has_its_inferences()
         }
         run(&mut command)
     };
-    let unkept = "Error: the load completed at published revision 1. Its quarantine record couldn't be kept: simulated failure. Don't load it again.";
 
     let data = dir.path().join("data");
     let output = load(&data, None)?;
@@ -608,17 +553,14 @@ fn a_published_load_without_its_quarantine_record_has_its_inferences()
     let answer = store.execute_query_str("ASK { <urn:a> a <urn:D> }")?;
     let answer = String::from_utf8(answer.payload)?;
     assert!(answer.contains("true"), "{answer}\n{}", output.stderr);
-    assert!(!output.status.success(), "{}", output.status);
-    let told = output.stderr.lines().find(|l| l.starts_with("Error:"));
-    assert_eq!(told, Some(unkept), "{}", output.stderr);
+    assert!(output.status.success(), "{}", output.stderr);
 
     // Without a readable process memory no limit can stop the rebuild.
     if nrese_exec::memory::READS_MEMORY {
         let output = load(&dir.path().join("limited"), Some("1MiB"))?;
         assert!(!output.status.success(), "{}", output.status);
-        for expected in [unkept, "The rebuild of the inferences didn't complete"] {
-            assert!(output.stderr.contains(expected), "{}", output.stderr);
-        }
+        let expected = "The rebuild of the inferences didn't complete";
+        assert!(output.stderr.contains(expected), "{}", output.stderr);
     }
     Ok(())
 }

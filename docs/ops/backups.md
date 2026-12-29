@@ -18,9 +18,11 @@ its users and every repository, copy the data directory.
 
 <a id="put-back"></a>**Before you put one repository back** into its folder in `repositories/`, from an image,
 an export (`nrese-server load`) or a copied folder: if this repository was deleted before, start the
-server once and stop it again. That finishes the removal and clears the folder. Only where a file
-`~deleted-<id>`, or an earlier version's `~removed-<id>`, is still in `repositories/` after that, do it by
-hand: with the server stopped, see that no folder of that name is left there, and take the file out.
+server once and stop it again. That finishes the removal and clears the folder. Where a mark of
+that name, `~deleted-<id>` or an earlier version's `~removed-<id>`, is still in `repositories/`
+after that, the removal waits, and each start tries it again. So, with the server stopped, any
+program that has its store open ended, and before anything is copied: move the folder `<id>` and
+every mark of that name out of `repositories/`, then put the repository back.
 
 ## Image backups
 
@@ -46,7 +48,19 @@ To restore, stop the server ([a repository that was deleted](#put-back) needs a 
 It checks the image against its manifest and places it in the data directory, which must hold no
 store: no checkpoint file (`*.nck`), nothing in `wal/`, and nothing left of a removed
 store (`reasoning.state`, `store.hold`, `quarantine/converted-*`). The server then opens at the image's revision. Other files in the directory stay,
-except `*.tmp` files, which are deleted. Before you restore into a server's own directory, move an
+except a checkpoint's own temporaries (`checkpoint-*.tmp`), which the next open deletes. Until it is
+done, the restore marks the directory with `restore.pending`: a restore that was stopped (a crash, a
+killed process) or failed (a full disk, for instance) leaves it, with part of the image as
+`checkpoint-*.nck.placing`, and the server refuses to open there as an unfinished restore. Until the
+mark is there nothing has been restored, and the directory opens as what it was before; a failure
+at the very last step, the mark's removal, leaves the finished store, which may then open without
+it. Run the same `nrese-server restore DIR` again: it takes the mark over and finishes, without
+copying again an image that is already whole under its name; a restore of another image there is
+refused, as is one that would open at another revision than the image's (something else came into
+the directory: move out first what you still need). Only to restore something else there, delete
+`restore.pending`, `checkpoint-*.nck`, `checkpoint-*.nck.placing` and `wal/` in that directory, and
+nothing else: a server's own directory also holds `repositories/`, `system/` and `backups/`, and an
+old checkpoint set aside under another ending stays. Before you restore into a server's own directory, move an
 old `wal-archive/` out of it: left there, it would come to hold the logs of the old history and the
 new one together, and a later restore from it could fail or bring back old commits.
 
@@ -164,7 +178,10 @@ move those of another store out of a directory before an image is placed there.
 
 The target data directory must be empty apart from `LOCK`, an empty `wal/` and a `store.role` that
 says `role repository`, which is what a first start that was interrupted leaves. If the store
-reports an unfinished restore, empty the directory and restore again.
+reports an unfinished restore, delete `restore.pending`, `checkpoint-*.nck`,
+`checkpoint-*.nck.placing`, `wal/` and `wal-cut/` (which the last stretch of a point-in-time
+restore can leave) in that directory, and restore again; the directory must then be empty as
+above, which a server's own directory is not.
 
 `nrese-server prune-archive R` removes the archived segments whose records all come before
 revision `R`, so after an image at revision `R - 1` or later. It is safe while the server runs.

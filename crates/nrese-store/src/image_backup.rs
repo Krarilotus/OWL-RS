@@ -215,7 +215,7 @@ pub fn restore_until_within(
     let name = manifest.image_name()?;
     let image = backup.join(name);
     check_image(&image, &manifest)?;
-    check_marks(data_dir)?;
+    check_marks(data_dir, true)?;
     // Segments are named by their first revision; one ends where the next begins. Chosen
     // before the target is created or locked: a refusal leaves it as it was.
     let mut segments: Vec<(u64, PathBuf)> = Vec::new();
@@ -245,24 +245,35 @@ pub fn restore_until_within(
     segments.sort_unstable_by_key(|(first, _)| *first);
     place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
     let lock = StoreLock::acquire(data_dir)?;
-    check_unfinished_restore(data_dir)?;
-    // A store that is there first: its files aren't a removed store's.
-    check_holds_no_store(data_dir)?;
-    check_target(data_dir)?;
-    let wal = data_dir.join("wal");
-    // The image alone is one file, there whole or not at all: other files may stay, and an
-    // interrupted restore needs no mark.
+    // The image alone: other files may stay, and the same restore again takes over its mark.
     let point_in_time = !logs.is_empty() || until.is_some() || until_micros.is_some();
-    if point_in_time {
-        check_empty(data_dir, &wal)?;
-        let pending = format!(
+    let pending = match point_in_time {
+        true => format!(
             "image_revision={}\nuntil={until:?}\nuntil_micros={until_micros:?}\n",
             manifest.revision
-        );
+        ),
+        false => plain_mark(&manifest),
+    };
+    // A store that is there first: its files aren't a removed store's.
+    let taken_over = unfinished(data_dir, (!point_in_time).then_some(&pending))?;
+    if !taken_over {
+        check_holds_no_store(data_dir)?;
+    }
+    check_target(data_dir)?;
+    let wal = data_dir.join("wal");
+    if point_in_time {
+        check_empty(data_dir, &wal)?;
+    }
+    if !taken_over {
         place_bytes(data_dir, RESTORE_PENDING, pending.as_bytes())?;
     }
     forget_role(data_dir)?;
-    place::copy(&image, &data_dir.join(name)).map_err(|e| io(e, &image))?;
+    // A stopped restore's image that has its name and is whole stays: no room nor minutes for
+    // a second copy.
+    let placed = data_dir.join(name);
+    if !(taken_over && check_image(&placed, &manifest).is_ok()) {
+        place::copy(&image, &placed).map_err(|e| io(e, &image))?;
+    }
     place::create_dir_all(&wal).map_err(|e| io(e, &wal))?;
     // Those that can hold a revision after the image go along.
     for (i, (_, path)) in segments.iter().enumerate() {
@@ -283,12 +294,39 @@ pub fn restore_until_within(
         },
         compaction_memory,
     )?;
-    if point_in_time {
-        let marker = data_dir.join(RESTORE_PENDING);
-        fs::remove_file(&marker).map_err(|e| io(e, &marker))?;
-        place::sync_dir(data_dir).map_err(|e| io(e, data_dir))?;
+    // What else came into a taken-over folder (another store's checkpoint or log) shows here:
+    // refused, the mark kept.
+    if !point_in_time && revision != manifest.revision {
+        return Err(StoreError::Configuration(format!(
+            "{} opens at revision {revision}, not at the image's {}: it holds more than the image. To restore it there, move out first what you still need, then delete restore.pending, checkpoint-*.nck, checkpoint-*.nck.placing and wal/ in that directory, and nothing else, and restore again",
+            data_dir.display(),
+            manifest.revision
+        )));
     }
+    let marker = data_dir.join(RESTORE_PENDING);
+    crate::metadata::remove(&marker).map_err(|e| io(e, &marker))?;
     Ok((manifest, revision, report))
+}
+
+/// What a restore of `manifest`'s image alone leaves in `restore.pending` until it is done: the
+/// same restore again takes it over.
+fn plain_mark(manifest: &ImageManifest) -> String {
+    format!(
+        "image alone\nfile={}\nsha256={}\n",
+        manifest.file, manifest.sha256
+    )
+}
+
+/// Refuses `data_dir` while it is marked as an unfinished restore, but for the mark `plain`, a
+/// stopped restore of the same image alone left: then `true`, the restore taken over.
+fn unfinished(data_dir: &Path, plain: Option<&String>) -> StoreResult<bool> {
+    let marker = data_dir.join(RESTORE_PENDING);
+    match fs::read(&marker) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io(error, &marker)),
+        Ok(left) if plain.is_some_and(|plain| left == plain.as_bytes()) => Ok(true),
+        Ok(_) => Err(nrese_engine::EngineError::UnfinishedRestore.into()),
+    }
 }
 
 /// Refuses a target of a point-in-time restore that holds more than `LOCK`, a role and an empty
@@ -389,12 +427,9 @@ fn forget_role(data_dir: &Path) -> StoreResult<()> {
 }
 
 /// Restores the backup in `backup` into `data_dir`, which must hold no store (no
-/// checkpoint, no log): the image is checked against its manifest, then copied there.
-/// The store opens from it as from any checkpoint.
+/// checkpoint, no log), as `nrese-server restore` does: [`restore_until`] without logs.
 pub fn restore_image(backup: &Path, data_dir: &Path) -> StoreResult<ImageManifest> {
-    let manifest = read_manifest(backup)?;
-    let image = backup.join(manifest.image_name()?);
-    place_image(&image, manifest, data_dir, None)
+    restore_until_within(backup, data_dir, &[], None, None, None).map(|(manifest, ..)| manifest)
 }
 
 /// Places the image in file `image` (any name: a download is staged under its own),
@@ -410,7 +445,7 @@ pub fn place_image(
 ) -> StoreResult<ImageManifest> {
     let name = manifest.image_name()?;
     check_image(image, &manifest)?;
-    check_marks(data_dir)?;
+    check_marks(data_dir, true)?;
     // Every new level durably named, as the placement owns it. Locked to the end: no store
     // begins there meanwhile.
     place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
@@ -452,29 +487,37 @@ fn check_holds_no_store(data_dir: &Path) -> StoreResult<()> {
 }
 
 /// Refuses a restore or an offline load into `data_dir` before anything is made there, while a
-/// removal's mark of its name lies beside it or can't be read: the removal comes first.
-pub fn check_marks(data_dir: &Path) -> StoreResult<()> {
-    let dir = std::path::absolute(data_dir).map_err(|e| io(e, data_dir))?;
-    let name = dir.file_name().and_then(|name| name.to_str());
-    let (Some(root), Some(id)) = (dir.parent(), name) else {
-        return Ok(());
-    };
-    // A start finishes only a removal of this version's.
-    let (mark, once) =
-        match removal::mark(root, id).map_err(|e| io(e, &removal::mark_path(root, id)))? {
-            Mark::None => return Ok(()),
-            Mark::Decided => (
-                removal::mark_path(root, id),
-                "start the server once and stop it again, so that it finishes the removal, or ",
-            ),
-            Mark::Foreign => (removal::mark_path(root, id), ""),
-            Mark::Held => (removal::held_path(root, id), ""),
+/// removal's mark of its name lies beside it or can't be read: the removal comes first. Unless
+/// `every`, only a mark whose removal is decided: the next start deletes what is written there.
+/// Asked by the path given and, where the folder is, by where it lies (a link from elsewhere).
+pub fn check_marks(data_dir: &Path, every: bool) -> StoreResult<()> {
+    let given = std::path::absolute(data_dir).map_err(|e| io(e, data_dir))?;
+    for dir in std::iter::once(given).chain(data_dir.canonicalize()) {
+        let name = dir.file_name().and_then(|name| name.to_str());
+        let (Some(root), Some(id)) = (dir.parent(), name) else {
+            continue;
         };
-    Err(StoreError::Configuration(format!(
-        "{} lies beside the directory to write to: first {once}move it out of the folder with the \
-         server stopped",
-        mark.display()
-    )))
+        if !every && !matches!(removal::mark(root, id), Ok(Mark::Decided)) {
+            continue;
+        }
+        // A start finishes only a removal of this version's.
+        let (mark, once) =
+            match removal::mark(root, id).map_err(|e| io(e, &removal::mark_path(root, id)))? {
+                Mark::None => continue,
+                Mark::Decided => (
+                    removal::mark_path(root, id),
+                    "start the server once and stop it again, so that it finishes the removal, or ",
+                ),
+                Mark::Foreign => (removal::mark_path(root, id), ""),
+                Mark::Held => (removal::held_path(root, id), ""),
+            };
+        return Err(StoreError::Configuration(format!(
+            "{} lies beside the directory to write to: first {once}move it out of the folder \
+             with the server stopped",
+            mark.display()
+        )));
+    }
+    Ok(())
 }
 
 fn check_image(image: &Path, manifest: &ImageManifest) -> StoreResult<()> {

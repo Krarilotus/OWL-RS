@@ -11,6 +11,7 @@
 //! | `P1 . P2` | `eval_from(eval_from(seed, P1), P2)`, a part that shares a variable with the rows so far first |
 //! | `P1 UNION P2` | the union of both, each from the seed |
 //! | `OPTIONAL`, `BIND`, `FILTER` | inside, when every seed variable the part reads is certainly bound by the part it applies to (else the seed's value would change what it computes) |
+//! | `SELECT DISTINCT` | from the seed's distinct values of what its triples certainly bind, where the seed is small beside it |
 //!
 //! Anything else is evaluated alone and joined. A `FILTER`, `BIND` or OPTIONAL condition
 //! that draws a new value per evaluation (`RAND`, `BNODE`, …, in an `EXISTS` too) would
@@ -317,15 +318,16 @@ impl Context<'_> {
     /// As written for a search the query may hold, not because the request asks for it, the basic
     /// graph patterns the join starts with, up to one with a relation computed from geometries,
     /// are joined in one go: their searches first, each with the options and lists of its own
-    /// pattern, then all their other triples ([`Self::searched`]). `filters` loses what is applied.
+    /// pattern, then all their other triples ([`Self::searched`]). Where the request asks for it, the first
+    /// alone, for the names held together in it. `filters` loses what is applied.
     pub(super) fn join_inputs(
         &self,
         inputs: &[GraphPattern],
         filters: &mut Vec<(&Expression, Vec<Variable>)>,
     ) -> NativeResult<Solutions> {
-        let for_search = self.as_written && !self.asked_as_written;
-        let run: Vec<_> = (inputs.iter())
-            .map_while(|p| triples(p).filter(|_| for_search))
+        let most = [inputs.len(), 1][usize::from(self.asked_as_written)];
+        let run: Vec<_> = (inputs.iter().take(most))
+            .map_while(|p| triples(p).filter(|_| self.as_written))
             .take_while(|triples| !triples.iter().any(|t| self.is_spatial(t)))
             .collect();
         let one = run.len() == 1 && !filters.is_empty();
@@ -358,10 +360,9 @@ impl Context<'_> {
         };
         let (rows, waiting): (_, Vec<usize>) = match together {
             Some(parts) => {
-                let rows = match parts.0.is_empty() {
-                    true => self.bgp_from(self.unit()?, &parts.1, &mut Vec::new())?,
-                    false => self.searched(parts, None, filters)?,
-                };
+                let none = parts.0.is_empty();
+                let seed = none.then(|| self.unit()).transpose()?;
+                let rows = self.searched(parts, seed, filters)?;
                 (rows, (run.len()..inputs.len()).collect())
             }
             None => {
@@ -508,6 +509,21 @@ impl Context<'_> {
                     self.drawn_from_keys(seed, pattern, inner, extend)
                 } else {
                     self.join_alone(seed, pattern)
+                }
+            }
+            GraphPattern::Distinct { inner: projected }
+                if let GraphPattern::Project { inner, variables } = &**projected =>
+            {
+                // Where every name it hands out is known, all that is asked is which values hold.
+                let known = variables.iter().all(|v| seed.column(v).is_some());
+                let looked = known.then(|| self.looked_up(&seed, projected));
+                let found = match looked.transpose()?.flatten() {
+                    None => self.set_from(&seed, inner, variables)?,
+                    looked => looked,
+                };
+                match found {
+                    Some(rows) => self.join(seed, rows),
+                    None => self.join_alone(seed, pattern),
                 }
             }
             _ => self.join_alone(seed, pattern),

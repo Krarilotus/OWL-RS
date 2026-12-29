@@ -1,3 +1,6 @@
+use std::ops::Range;
+
+use super::names::{Atom, End, Names, atoms_of};
 use super::*;
 
 /// What a query reads and whether it is monotone.
@@ -13,12 +16,12 @@ pub(crate) struct Analysis {
     pub(super) shape: Option<Shape>,
     /// Each triple pattern and path step with its ends.
     atoms: Vec<Atom>,
+    /// A `SELECT` or an `ASK` of this store's facts alone: no `GRAPH`, whose graph holds no
+    /// inferred fact, and no `SERVICE`, whose answer nothing here bounds.
+    solutions: bool,
     /// The answer variables: a `SELECT`'s projection, none for `ASK`; `None` for the
     /// other forms.
     answers: Option<HashSet<String>>,
-    /// Variables an expression computes from (`BIND`, `SELECT (… AS ?v)`): a value
-    /// derived from one may be no term of its own.
-    computed: HashSet<String>,
     /// The variables at which a name may reach the answer or decide a row though no
     /// answer variable stands there ([`reaching`]).
     reaching: HashSet<String>,
@@ -38,47 +41,6 @@ fn can_be_reflexive(t: &TriplePattern) -> bool {
     let constant =
         |term: &TermPattern| matches!(term, TermPattern::NamedNode(_) | TermPattern::Literal(_));
     !(constant(&t.subject) && constant(&t.object) && t.subject != t.object)
-}
-
-/// A triple pattern or path step: what it reads and what stands at its ends.
-#[derive(Debug, Clone)]
-struct Atom {
-    predicate: Option<String>,
-    class: Option<String>,
-    ends: [End; 2],
-}
-
-/// One end of an [`Atom`], as the gap's Skolem constants see it.
-#[derive(Debug, Clone)]
-enum End {
-    /// A term the query names, with its IRI (`None`: a literal): never a Skolem constant.
-    Term(Option<String>),
-    Var(String),
-    /// A blank node, a quoted triple, or one of U1's own terms.
-    Hidden,
-    /// A path step's: an inner node, or the path's own end, which a step of a sequence, a
-    /// reverse or a repetition may meet either way round. [`every_name`] takes it as a
-    /// name's: a path never stands for the exact services' basic graph pattern.
-    Step,
-}
-
-fn end_of(term: &TermPattern) -> End {
-    match term {
-        TermPattern::NamedNode(n) if nrese_dl::internal::is_made(n.as_str()) => End::Hidden,
-        TermPattern::NamedNode(n) => End::Term(Some(n.as_str().to_owned())),
-        TermPattern::Literal(_) => End::Term(None),
-        TermPattern::Variable(v) => End::Var(v.as_str().to_owned()),
-        _ => End::Hidden,
-    }
-}
-
-fn atom_of(t: &TriplePattern) -> Atom {
-    let (predicate, class) = pattern_reads(t);
-    Atom {
-        predicate,
-        class,
-        ends: [end_of(&t.subject), end_of(&t.object)],
-    }
 }
 
 /// The answer variables of a `SELECT` (none for `ASK`).
@@ -113,9 +75,17 @@ pub(super) struct Shape {
     pub(super) filter: bool,
 }
 
-fn path_reads(path: &PropertyPathExpression, out: &mut Vec<(Option<String>, Option<String>)>) {
+/// What a triple pattern or a path step reads, as [`Analysis::reads`] keeps it, in the query's
+/// own strings.
+type Read<'a> = (Option<&'a str>, Option<&'a str>);
+
+pub(super) fn owned((predicate, class): Read<'_>) -> (Option<String>, Option<String>) {
+    (predicate.map(str::to_owned), class.map(str::to_owned))
+}
+
+pub(super) fn path_reads<'a>(path: &'a PropertyPathExpression, out: &mut Vec<Read<'a>>) {
     match path {
-        PropertyPathExpression::NamedNode(n) => out.push((Some(n.as_str().to_owned()), None)),
+        PropertyPathExpression::NamedNode(n) => out.push((Some(n.as_str()), None)),
         PropertyPathExpression::Reverse(p)
         | PropertyPathExpression::ZeroOrMore(p)
         | PropertyPathExpression::OneOrMore(p)
@@ -129,29 +99,30 @@ fn path_reads(path: &PropertyPathExpression, out: &mut Vec<(Option<String>, Opti
     }
 }
 
-fn pattern_reads(t: &TriplePattern) -> (Option<String>, Option<String>) {
+pub(super) fn pattern_reads(t: &TriplePattern) -> Read<'_> {
     let predicate = match &t.predicate {
-        NamedNodePattern::NamedNode(n) => Some(n.as_str().to_owned()),
+        NamedNodePattern::NamedNode(n) => Some(n.as_str()),
         NamedNodePattern::Variable(_) => None,
     };
-    let class = match (&predicate, &t.object) {
-        (Some(p), TermPattern::NamedNode(c)) if p == RDF_TYPE => Some(c.as_str().to_owned()),
+    let class = match (predicate, &t.object) {
+        (Some(RDF_TYPE), TermPattern::NamedNode(c)) => Some(c.as_str()),
         _ => None,
     };
     (predicate, class)
 }
 
-fn variables_of(e: &nrese_sparql_syntax::algebra::Expression, out: &mut HashSet<String>) {
+/// Gives `out` each variable `e` reads.
+fn variables_of<'a>(e: &'a nrese_sparql_syntax::algebra::Expression, mut out: impl FnMut(&'a str)) {
     e.find(&mut |node| {
         if let Node::Expression(nrese_sparql_syntax::algebra::Expression::Variable(v)) = node {
-            out.insert(v.as_str().to_owned());
+            out(v.as_str());
         }
         // Variables of EXISTS patterns count too: a filter with one isn't over the row.
         if let Node::Pattern(GraphPattern::Bgp { patterns }) = node {
             for t in patterns {
                 for term in [&t.subject, &t.object] {
                     if let TermPattern::Variable(v) = term {
-                        out.insert(v.as_str().to_owned());
+                        out(v.as_str());
                     }
                 }
             }
@@ -169,7 +140,9 @@ fn bgp_under_filters(pattern: &GraphPattern) -> Option<(Vec<TriplePattern>, Hash
         GraphPattern::Bgp { patterns } => Some((patterns.clone(), HashSet::new())),
         GraphPattern::Filter { expr, inner } => {
             let (patterns, mut filtered) = bgp_under_filters(inner)?;
-            variables_of(expr, &mut filtered);
+            variables_of(expr, |v| {
+                filtered.insert(v.to_owned());
+            });
             Some((patterns, filtered))
         }
         GraphPattern::Join { inputs } => {
@@ -251,6 +224,7 @@ pub(crate) fn analyse(query: &Query) -> Analysis {
     let mut analysis = Analysis {
         shape: shape_of(query),
         answers: answer_variables(query),
+        solutions: matches!(query, Query::Select { .. } | Query::Ask { .. }),
         ..Analysis::default()
     };
     if matches!(query, Query::Describe { .. }) {
@@ -260,9 +234,21 @@ pub(crate) fn analyse(query: &Query) -> Analysis {
     // has no `DISTINCT`), returns no variable ([`answer_variables`]): the walk passes it to
     // `reaching` by no other name than its address, as one starting under it would skip the
     // slice above it.
-    let mut ask = matches!(query, Query::Ask { .. }).then_some(pattern);
-    while let Some(GraphPattern::Slice { inner, .. }) = ask {
-        ask = Some(inner);
+    let mut own = pattern;
+    while let GraphPattern::Slice { inner, .. } = own {
+        own = inner;
+    }
+    let ask = matches!(query, Query::Ask { .. }).then_some(own);
+    if ask.is_some() {
+        // It returns no value.
+        atoms_of(pattern, &Names::new(), &mut analysis.atoms);
+    } else {
+        // What the query returns is needed, and its own `LIMIT` counts answers.
+        let mut returned = Names::new();
+        own.on_in_scope_variable(|v| {
+            returned.insert(v.as_str());
+        });
+        atoms_of(own, &returned, &mut analysis.atoms);
     }
     pattern.find(&mut |node| {
         match node {
@@ -277,35 +263,24 @@ pub(crate) fn analyse(query: &Query) -> Analysis {
                             };
                             same_as && can_be_reflexive(t)
                         });
-                        analysis.reads.extend(patterns.iter().map(pattern_reads));
-                        analysis.atoms.extend(patterns.iter().map(atom_of));
+                        let reads = patterns.iter().map(|t| owned(pattern_reads(t)));
+                        analysis.reads.extend(reads);
                         None
                     }
                     GraphPattern::Path { path, .. } => {
-                        let from = analysis.reads.len();
-                        path_reads(path, &mut analysis.reads);
-                        // A step's ends are nodes the query doesn't fix: any can be one.
-                        // A negated property set (no predicate) can read owl:sameAs.
-                        analysis.reflexive_same_as |= analysis.reads[from..]
+                        let mut steps = Vec::new();
+                        path_reads(path, &mut steps);
+                        // A step's ends can be one node, and a negated property set (no
+                        // predicate) can read owl:sameAs.
+                        analysis.reflexive_same_as |= steps
                             .iter()
-                            .any(|(p, _)| p.as_deref().is_none_or(|p| p == OWL_SAME_AS));
-                        // A path's steps meet at nodes the query doesn't see.
-                        let steps = analysis.reads[from..]
-                            .iter()
-                            .map(|(predicate, class)| Atom {
-                                predicate: predicate.clone(),
-                                class: class.clone(),
-                                ends: [End::Step, End::Step],
-                            });
-                        let steps: Vec<Atom> = steps.collect();
-                        analysis.atoms.extend(steps);
+                            .any(|(p, _)| p.is_none_or(|p| p == OWL_SAME_AS));
+                        analysis.reads.extend(steps.into_iter().map(owned));
                         None
                     }
-                    GraphPattern::Extend { bindings, .. } => {
-                        for (_, expression) in bindings {
-                            variables_of(expression, &mut analysis.computed);
-                        }
-                        None
+                    GraphPattern::Graph { .. } | GraphPattern::Service { .. } => {
+                        analysis.solutions = false;
+                        not_monotone(p)
                     }
                     _ => not_monotone(p),
                 };
@@ -680,20 +655,30 @@ pub(super) fn typed_constant(query: &Query) -> Option<String> {
 /// can meet does it carry predicates: at two places that can hold a literal (an object, a path's
 /// end, the literal a text or a vector search finds), or at one that is bound, returned under `DISTINCT` or
 /// grouped; no other subject, predicate or graph name is a literal. A FILTER that compares values
-/// does so by value and adds no spelling comparison. One walk per query ([`Reads`]).
+/// does so by value and adds no spelling comparison. One walk per query ([`Reads`]), which every
+/// read's status takes: only what is returned is copied from the query.
 pub(super) type SpellingComparisons = Vec<(String, Vec<Option<String>>)>;
 
-pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
+/// The names and literals at the ends of each path that can match zero steps as it is written: the
+/// parts of a sequence, which the parser joins through made variables, are one path.
+pub(super) type NoStepEnds = Vec<Vec<Term>>;
+
+/// A place of a variable or (`true`) a blank node, by its name; and what a literal there is read
+/// through, by its range in the walk's list: `None` where none can stand.
+type Place<'a> = ((bool, &'a str), Option<Range<usize>>);
+
+pub(super) fn compared_values<'a>(query: &'a Query) -> (SpellingComparisons, NoStepEnds) {
     use nrese_sparql_syntax::algebra::{AggregateExpression::*, Expression};
-    let (mut ends, mut grouped, mut bound) =
-        (HashMap::<_, Vec<_>>::new(), HashSet::new(), HashSet::new());
-    let (mut distinct, mut all, mut marks) = (false, false, Vec::new());
-    let mut deduped = HashSet::new();
+    // The predicates read, one after another: a place names its own by their range here.
+    let mut read: Vec<Option<&'a str>> = Vec::new();
+    let mut ends: Vec<Place<'a>> = Vec::new();
+    let (mut grouped, mut bound, mut deduped) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut distinct, mut all, mut marks, mut written) = (false, false, Vec::new(), Vec::new());
     pattern_of(query).find(&mut |node| {
         // `p`: what a literal there is read through; `None` where none can stand.
-        let mut end = |t: &TermPattern, p: Option<Vec<Option<String>>>| match t {
-            TermPattern::Variable(v) => ends.entry(v.as_str().to_owned()).or_default().push(p),
-            TermPattern::BlankNode(b) => ends.entry(b.to_string()).or_default().push(p),
+        let mut end = |t: &'a TermPattern, p: Option<Range<usize>>| match t {
+            TermPattern::Variable(v) => ends.push(((false, v.as_str()), p)),
+            TermPattern::BlankNode(b) => ends.push(((true, b.as_str()), p)),
             TermPattern::Literal(l) if l.is_plain() => {
                 marks.extend(p.map(|p| (format!("the string {l}"), p)))
             }
@@ -704,33 +689,40 @@ pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
         match node {
             Node::Pattern(GraphPattern::Bgp { patterns }) => {
                 for t in patterns {
-                    let read = pattern_reads(t).0;
-                    let found = read.as_deref().is_some_and(nrese_sparql::finds_literal);
-                    end(&t.subject, found.then(Vec::new));
-                    if let NamedNodePattern::Variable(v) = &t.predicate {
-                        end(&TermPattern::Variable(v.clone()), None);
-                    }
-                    end(&t.object, Some(vec![read]));
+                    let (at, predicate) = (read.len(), pattern_reads(t).0);
+                    read.push(predicate);
+                    let found = predicate.is_some_and(nrese_sparql::finds_literal);
+                    end(&t.subject, found.then_some(at..at));
+                    end(&t.object, Some(at..at + 1));
+                    written.extend(PathPart::of(false, [&t.subject, &t.object]));
                 }
+                ends.extend(patterns.iter().filter_map(|t| match &t.predicate {
+                    NamedNodePattern::Variable(v) => Some(((false, v.as_str()), None)),
+                    NamedNodePattern::NamedNode(_) => None,
+                }));
             }
             Node::Pattern(GraphPattern::Path {
                 subject,
                 path,
                 object,
             }) => {
-                let mut reads = Vec::new();
-                path_reads(path, &mut reads);
-                let mut through: Vec<_> = reads.into_iter().map(|(p, _)| p).collect();
+                let at = read.len();
                 let can_stop_at_start = path.can_match_zero();
                 let can_step_back = reversed(path);
                 if can_stop_at_start {
-                    through = vec![None];
+                    read.push(None);
+                } else {
+                    let mut steps = Vec::new();
+                    path_reads(path, &mut steps);
+                    read.extend(steps.into_iter().map(|(p, _)| p));
                 }
+                let through = at..read.len();
                 end(
                     subject,
                     (can_stop_at_start || can_step_back).then(|| through.clone()),
                 );
                 end(object, Some(through.clone()));
+                written.extend(PathPart::of(can_stop_at_start, [subject, object]));
                 if can_stop_at_start {
                     marks.push(("a path that can match zero steps".to_owned(), through));
                 } else if can_step_back {
@@ -741,23 +733,23 @@ pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
             Node::Pattern(GraphPattern::Graph {
                 name: NamedNodePattern::Variable(v),
                 ..
-            }) => end(&TermPattern::Variable(v.clone()), None),
+            }) => ends.push(((false, v.as_str()), None)),
             Node::Pattern(GraphPattern::Values { variables, .. }) => {
-                bound.extend(variables.iter().map(|v| v.as_str().to_owned()));
+                bound.extend(variables.iter().map(|v| v.as_str()));
             }
             Node::Pattern(GraphPattern::Extend { bindings, .. }) => {
                 for (v, e) in bindings.iter().map(|(v, e)| (v.as_str(), e)) {
                     let alias = distinct || deduped.contains(v) || grouped.contains(v);
                     if alias && let Expression::Variable(n) = e {
-                        grouped.insert(n.as_str().to_owned());
+                        grouped.insert(n.as_str());
                     }
-                    bound.insert(v.to_owned());
+                    bound.insert(v);
                 }
             }
             Node::Pattern(GraphPattern::Distinct { inner } | GraphPattern::Reduced { inner }) => {
                 // What it returns: its projection; every end where no projection is under it.
                 if let GraphPattern::Project { variables, .. } = &**inner {
-                    deduped.extend(variables.iter().map(|v| v.as_str().to_owned()));
+                    deduped.extend(variables.iter().map(|v| v.as_str()));
                 } else {
                     distinct = true;
                 }
@@ -767,12 +759,14 @@ pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
                 aggregates,
                 ..
             }) => {
-                grouped.extend(variables.iter().map(|v| v.as_str().to_owned()));
+                grouped.extend(variables.iter().map(|v| v.as_str()));
                 for (_, aggregate) in aggregates {
                     match aggregate {
                         CountSolutions { distinct } => all |= *distinct,
                         FunctionCall { expr, distinct, .. } if *distinct => {
-                            variables_of(expr, &mut grouped)
+                            variables_of(expr, |v| {
+                                grouped.insert(v);
+                            })
                         }
                         // Over every value as it comes: no two compared.
                         FunctionCall { .. } => {}
@@ -800,12 +794,15 @@ pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
         }
         false
     });
+    let copied = |p: Range<usize>| read[p].iter().map(|p| p.map(str::to_owned));
+    ends.sort_by_key(|(name, _)| *name);
     let mut compared: Vec<_> = ends
-        .into_iter()
-        .filter_map(|(v, places)| {
-            let bound = bound.contains(&v);
-            let returned = distinct || deduped.contains(&v);
-            let grouped = all || grouped.contains(&v);
+        .chunk_by(|(a, _), (b, _)| a == b)
+        .filter_map(|places| {
+            let (blank, v) = places[0].0;
+            let bound = !blank && bound.contains(v);
+            let returned = distinct || (!blank && deduped.contains(v));
+            let grouped = all || (!blank && grouped.contains(v));
             let what = if places.len() > 1 || bound {
                 "a join on"
             } else if returned {
@@ -815,16 +812,72 @@ pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
             } else {
                 return None;
             };
-            let mut through: Vec<_> = places.into_iter().flatten().collect();
-            if through.len() < 2 && !(bound || returned || grouped) {
-                through.clear();
-            }
-            Some((format!("{what} ?{v}"), through.concat()))
+            let through = places.iter().filter_map(|(_, p)| p.clone());
+            let meets = bound || returned || grouped || through.clone().count() > 1;
+            let through = through.filter(|_| meets).flat_map(copied).collect();
+            let label = if blank { "_:" } else { "" };
+            Some((format!("{what} ?{label}{v}"), through))
         })
         .collect();
-    compared.extend(marks);
+    compared.extend(
+        marks
+            .into_iter()
+            .map(|(what, p)| (what, copied(p).collect())),
+    );
     compared.sort();
-    compared
+    (compared, no_step_ends(written))
+}
+
+/// A path, or a part of a sequence: the made variables at its ends, by which the parser joins the
+/// parts, whether it can match zero steps, and what its other ends name.
+struct PathPart {
+    joins: Vec<String>,
+    no_step: bool,
+    named: Vec<Term>,
+}
+
+impl PathPart {
+    /// `None` for a triple pattern or a path that takes a step and is no part of a sequence.
+    fn of(no_step: bool, ends: [&TermPattern; 2]) -> Option<Self> {
+        let made = |end: &TermPattern| match end {
+            TermPattern::Variable(v) => {
+                nrese_sparql_syntax::internal::path_spelling(v).map(str::to_owned)
+            }
+            _ => None,
+        };
+        let joins: Vec<String> = ends.into_iter().filter_map(made).collect();
+        (no_step || !joins.is_empty()).then(|| Self {
+            joins,
+            no_step,
+            named: ends.into_iter().filter_map(constant).collect(),
+        })
+    }
+}
+
+/// [`NoStepEnds`] of `parts`: a sequence can match zero steps where each of its parts can.
+fn no_step_ends(parts: Vec<PathPart>) -> NoStepEnds {
+    let roots = nrese_sparql::plan::components(parts.iter().map(|part| &part.joins[..]));
+    let mut whole: Vec<Option<Vec<Term>>> = parts.iter().map(|_| Some(Vec::new())).collect();
+    for (&root, part) in roots.iter().zip(parts) {
+        match &mut whole[root] {
+            Some(named) if part.no_step => named.extend(part.named),
+            path => *path = None,
+        }
+    }
+    let first = whole
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, _)| roots[i] == i);
+    first.filter_map(|(_, named)| named).collect()
+}
+
+/// The term a pattern's end names, if it names one.
+fn constant(end: &TermPattern) -> Option<Term> {
+    match end {
+        TermPattern::NamedNode(n) => Some(n.clone().into()),
+        TermPattern::Literal(l) => Some(l.clone().into()),
+        TermPattern::Variable(_) | TermPattern::BlankNode(_) | TermPattern::Triple(_) => None,
+    }
 }
 
 /// Whether `path` has a reversed step (`^p`, `!(^p)`) anywhere, under `*`, `+`, `?`, `|` or
@@ -935,10 +988,10 @@ pub(super) fn predicates(query: &Query) -> Vec<Option<String>> {
         false
     });
     let reads = reads.into_iter().map(|(p, _)| p);
-    let mut reads: Vec<_> = reads.filter(|p| p.as_deref() != Some(RDF_TYPE)).collect();
-    reads.sort();
+    let mut reads: Vec<_> = reads.filter(|p| *p != Some(RDF_TYPE)).collect();
+    reads.sort_unstable();
     reads.dedup();
-    reads
+    reads.into_iter().map(|p| p.map(str::to_owned)).collect()
 }
 
 /// [`denied`] for a read of `predicate` between `ends` (`None`: a path step's, which the
@@ -1204,29 +1257,22 @@ pub(super) fn no_gap(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> b
     })
 }
 
-/// Whether U1's facts beyond L on what a monotone query reads all put a Skolem constant
-/// where the query has a term or an answer variable. Then an answer over U1 that L lacks
-/// has a Skolem constant in it, which is never an answer: L's answers are the certain
-/// ones (U1 contains them all where the data is consistent). The predicates are open,
-/// but only through individuals no answer names (LUBM's existentials).
+/// Whether U1's facts beyond L on what the query reads all put a Skolem constant where the
+/// query has a term or a variable whose value a row needs ([`atoms_of`]). Then a solution of a
+/// pattern over U1 that L lacks has a Skolem constant there, and is none: L gives each
+/// pattern its certain solutions (U1 contains them all where the data is consistent), and
+/// whatever operator stands above computes from those. The predicates are open, but only
+/// through individuals without a name (LUBM's existentials).
 pub(super) fn closed_for_answers(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> bool {
     view.unavailable.is_none() && no_named_gap(analysis, view, snapshot)
 }
 
-/// Whether every answer over U1 that L lacks has a Skolem constant in it: no candidate,
+/// Whether every solution over U1 that L lacks has a Skolem constant for a name: no candidate,
 /// whether or not U1 bounds the answers ([`closed_for_answers`] says where it does).
 pub(super) fn no_named_gap(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> bool {
-    if !view.has_upper() || analysis.not_monotone.is_some() {
+    if !view.has_upper() || !analysis.solutions {
         return false;
     }
-    let Some(answers) = &analysis.answers else {
-        return false;
-    };
-    let safe = |end: &End| match end {
-        End::Term(_) => true,
-        End::Var(v) => answers.contains(v) && !analysis.computed.contains(v),
-        End::Hidden | End::Step => false,
-    };
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     analysis.atoms.iter().all(|atom| {
         let Some(predicate) = &atom.predicate else {
@@ -1251,14 +1297,16 @@ pub(super) fn no_named_gap(analysis: &Analysis, view: &View, snapshot: &Snapshot
                 )
             })
         };
-        !gap || (!named && atom.ends.iter().all(safe))
+        !gap || (!named && atom.named)
     })
 }
 
-/// In debug builds, what [`closed_for_answers`] claims: U1's answers without a Skolem
-/// constant are L's.
+/// In debug builds, what [`closed_for_answers`] claims, where U1's rows show it (a monotone query
+/// that computes nothing, whose filters read what it returns, and that has no subquery: else a
+/// row can hang on a Skolem constant it doesn't show): those without a Skolem constant are L's.
 #[cfg(debug_assertions)]
 pub(super) fn check_closed_for_answers(
+    analysis: &Analysis,
     view: &View,
     prepared: &PreparedQuery,
     settings: &crate::query_executor::StoreSettings,
@@ -1267,6 +1315,26 @@ pub(super) fn check_closed_for_answers(
 ) -> StoreResult<Answers> {
     use crate::query_executor::evaluate_bound;
     let lower = evaluate_bound(&view.lower, prepared, settings, cancellation, memory)?;
+    let mut projections = 0;
+    let hides = pattern_of(prepared.query()).find(&mut |n| match n {
+        Node::Pattern(GraphPattern::Project { .. }) => {
+            projections += 1;
+            projections > 1
+        }
+        Node::Pattern(GraphPattern::Extend { .. }) => true,
+        Node::Pattern(GraphPattern::Filter { expr, .. }) => {
+            let returned = analysis.answers.as_ref();
+            let mut hidden = false;
+            variables_of(expr, |v| {
+                hidden |= !returned.is_some_and(|returned| returned.contains(v));
+            });
+            hidden
+        }
+        _ => false,
+    });
+    if analysis.not_monotone.is_some() || hides {
+        return Ok(lower);
+    }
     let stop = || cancellation.is_cancelled();
     let upper = match view
         .upper_snapshot_until(prepared.deadline(), Some(&stop))

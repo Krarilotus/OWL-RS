@@ -5,9 +5,10 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use nrese_reasoner::{ReasonerConfig, ReasoningMode};
 use nrese_server::policy::PolicyConfig;
+use nrese_store::{DlConfig, StoreConfig};
 use tower::util::ServiceExt;
 
-use crate::support::{body_text, test_app_with_settings};
+use crate::support::{body_text, test_app_with_settings, test_app_with_store_config};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -100,9 +101,40 @@ async fn a_held_statement_beyond_the_search_is_an_incomplete_answer() -> TestRes
     let body: serde_json::Value = serde_json::from_str(&text)?;
     assert_eq!(body["steps"][0]["rule"], "cls-svf1", "{text}");
 
-    let (status, text) = send(&app, Method::GET, &explain(0, "R"), None).await?;
-    let problem = assert_incomplete_by_rules(status, &text)?;
-    assert_eq!(problem["regime"], "owl2-rl", "{text}");
+    // The same asked for its justifications, a list of sets or one set: none was found.
+    for justifications in ["", "&justifications=one", "&justifications=core"] {
+        let uri = format!("{}{justifications}", explain(0, "R"));
+        let (status, text) = send(&app, Method::GET, &uri, None).await?;
+        let problem = assert_incomplete_by_rules(status, &text)?;
+        assert_eq!(problem["regime"], "owl2-rl", "{text}");
+    }
+    Ok(())
+}
+
+/// Spec: docs/design/owl2-dl.md §10 (`core` is the intersection of all justifications):
+/// `:n0` is a `:D` as a member of each of 300 classes, more ways than the search keeps, and
+/// no statement is in all of them. That the core is empty is the rules' answer, not a search
+/// that found nothing: no 422, and under `owl2-dl` nothing for the engines to answer.
+#[tokio::test]
+async fn an_empty_core_of_a_cut_search_is_an_answer() -> TestResult {
+    for mode in [ReasoningMode::Owl2Rl, ReasoningMode::Owl2Dl] {
+        let app = test_app_with_settings(PolicyConfig::default(), ReasonerConfig::for_mode(mode))?;
+        let mut data = String::from("PREFIX : <urn:chain:> INSERT DATA {\n");
+        for i in 0..300 {
+            let sub = "<http://www.w3.org/2000/01/rdf-schema#subClassOf>";
+            data.push_str(&format!(":n0 a :C{i} . :C{i} {sub} :D .\n"));
+        }
+        data.push('}');
+        let update = Some(("application/sparql-update", data));
+        let (status, text) = send(&app, Method::POST, "/dataset/update", update).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+        let uri = format!("{}&justifications=core", explain(0, "D"));
+        let (status, text) = send(&app, Method::GET, &uri, None).await?;
+        assert_eq!(status, StatusCode::OK, "{mode:?}: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text)?;
+        let cut = serde_json::json!({ "mode": "core", "statements": [], "complete": false });
+        assert_eq!(body, cut, "{mode:?}");
+    }
     Ok(())
 }
 
@@ -124,7 +156,45 @@ async fn under_owl2_dl_a_user_rules_statement_beyond_the_search_is_incomplete() 
     assert_eq!(status, StatusCode::OK, "{text}");
     chain_held(&app, ":next a owl:ObjectProperty . :A a owl:Class .", "A").await?;
 
-    let (status, text) = send(&app, Method::GET, &explain(0, "A"), None).await?;
-    assert_incomplete_by_rules(status, &text)?;
+    // The same asked for its justifications, a list of sets or one set: none was found.
+    for justifications in ["", "&justifications=one", "&justifications=core"] {
+        let uri = format!("{}{justifications}", explain(0, "A"));
+        let (status, text) = send(&app, Method::GET, &uri, None).await?;
+        assert_incomplete_by_rules(status, &text)?;
+    }
+    Ok(())
+}
+
+/// Spec: docs/ops/http-api.md, `GET …/repositories/{id}/explain`: under `owl2-dl` a statement
+/// whose derivation the rules' search doesn't find within its limits is explained by OWL 2 DL
+/// where OWL 2 DL entails it, asked for its justifications too. The answer tells what the
+/// engines did: with one entailment test allowed, their set entails the statement, and is
+/// neither minimal nor verified, so not even `one` is complete.
+#[tokio::test]
+async fn under_owl2_dl_the_engines_justify_a_statement_beyond_the_search() -> TestResult {
+    let config = StoreConfig {
+        dl: DlConfig {
+            explanation_tests: Some(1),
+            ..DlConfig::default()
+        },
+        ..StoreConfig::in_memory()
+    };
+    let rules = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl);
+    let app = test_app_with_store_config(config, PolicyConfig::default(), rules)?;
+    let schema = ":next a owl:ObjectProperty . :R a owl:Class .
+         [ a owl:Restriction ; owl:onProperty :next ; owl:someValuesFrom :R ]
+             <http://www.w3.org/2000/01/rdf-schema#subClassOf> :R .";
+    chain_held(&app, schema, "R").await?;
+    for mode in ["one", "core"] {
+        let uri = format!("{}&justifications={mode}", explain(0, "R"));
+        let (status, text) = send(&app, Method::GET, &uri, None).await?;
+        let start: String = text.chars().take(300).collect();
+        assert_eq!(status, StatusCode::OK, "{mode}: {start}");
+        let body: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(body["owl2_dl"]["verified"], false, "{mode}: {start}");
+        assert_eq!(body["owl2_dl"]["minimal"], false, "{mode}: {start}");
+        assert_eq!(body["complete"], false, "{mode}: {start}");
+        assert_eq!(body.get("verified"), None, "{mode}: {start}");
+    }
     Ok(())
 }

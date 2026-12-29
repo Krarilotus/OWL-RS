@@ -66,6 +66,8 @@ pub(crate) fn write(file: &Path, bytes: &[u8]) -> Result<(), WriteError> {
         out.write_all(bytes)?;
         out.sync_all()?;
         drop(out);
+        #[cfg(test)]
+        tests::at_write(file)?;
         nrese_engine::place::rename(staged, file)
     })();
     if let Err(error) = result {
@@ -127,7 +129,8 @@ pub(crate) fn name(dir: &Path) -> std::io::Result<()> {
     nrese_engine::place::name_existing(dir)
 }
 
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+/// Makes what was renamed in `dir` durable, `dir`'s own path not named ([`sync`] does that).
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if tests::FAIL_DIR_SYNC.get() {
         return Err(std::io::Error::other("directory sync failed (a test's)"));
@@ -150,6 +153,31 @@ pub(crate) mod tests {
         /// levels can't be synced (an I/O error other than `PermissionDenied`).
         pub(crate) static FAIL_NAMING_OF: std::cell::RefCell<Option<std::path::PathBuf>> =
             const { std::cell::RefCell::new(None) };
+        /// A test's step at this thread's next write of a file of this name, its new contents
+        /// written and synced, before they are renamed into place ([`at_write_of`]).
+        static AT_WRITE_OF: std::cell::RefCell<Option<(std::ffi::OsString, WriteStep)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// A test's step at a write: its error fails the write before anything is in place.
+    type WriteStep = Box<dyn FnOnce() -> std::io::Result<()>>;
+
+    /// Runs `step` once, on this thread, at the next write of a file named `name` (in any
+    /// directory), before its new contents are in place: an error of `step` fails that write.
+    pub(crate) fn at_write_of(name: &str, step: impl FnOnce() -> std::io::Result<()> + 'static) {
+        AT_WRITE_OF.set(Some((name.into(), Box::new(step))));
+    }
+
+    /// The step [`at_write_of`] set for a write of `file`, run.
+    pub(super) fn at_write(file: &std::path::Path) -> std::io::Result<()> {
+        let step = AT_WRITE_OF.with_borrow_mut(|armed| {
+            let (name, _) = armed.as_ref()?;
+            (file.file_name() == Some(name.as_os_str())).then(|| armed.take())?
+        });
+        match step {
+            Some((_, step)) => step(),
+            None => Ok(()),
+        }
     }
 
     /// A store's metadata is acknowledged only once the names leading to its directory are

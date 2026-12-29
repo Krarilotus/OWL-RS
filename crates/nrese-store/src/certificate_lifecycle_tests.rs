@@ -735,7 +735,7 @@ fn unchecked_spelling_evidence_lowers_a_value_comparison() {
     ))
     .unwrap();
     let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Rl);
-    crate::dl::query::certify_closure(&mut status, prepared.reads(), "rules", None, false);
+    crate::dl::query::certify_closure(&mut status, prepared.reads(), "rules", None, false, None);
     let header = status.header();
     assert!(
         header.contains("literal evidence could not be checked"),
@@ -1211,6 +1211,7 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
     let cancel = CancellationToken::new();
     let addition = format!("{PREFIXES}INSERT DATA {{ :tom a :Dog }}");
     let private = store.with_pending(
+        store.engine().snapshot(),
         &StatementsRequest::new(vec![StatementOp::Update(SparqlUpdateRequest::new(
             addition.clone(),
         ))]),
@@ -1239,6 +1240,7 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
         ..nrese_sparql::GraphAccess::default()
     })));
     let private = store.with_pending(
+        store.engine().snapshot(),
         &StatementsRequest::new(vec![StatementOp::Update(SparqlUpdateRequest::new(
             addition.clone(),
         ))]),
@@ -1664,6 +1666,48 @@ fn a_store_leaving_quarantine_is_not_complete_until_revalidated_then_as_clean_da
     );
 }
 
+/// Spec (docs/spec/reasoning-semantics.md, "Consistency"): with a clash only OWL 2 DL finds, the
+/// number of violations is the rules' own, and none is told until they have checked the version.
+/// The data hold such a clash and one of the rules; a commit removes the second. Until the
+/// check after it, the store is told `inconsistent` with no number, not with the one of the
+/// version before; checked, it is told 0.
+#[test]
+fn a_clash_of_owl2_dl_alone_tells_no_number_until_the_rules_have_checked() {
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    load(
+        &store,
+        ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :B ] , \
+           [ a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom :C ] . \
+         :B owl:disjointWith :C . :x a :A . :bad a owl:Nothing .",
+    );
+    let rules = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl).materialised_program();
+    store
+        .rematerialise(rules.expect("a closure"))
+        .expect("rebuilt");
+    let told = |store: &StoreService| {
+        let report = store.publication_report();
+        let word = report.claim.consistency().as_str();
+        assert_eq!(store.is_quarantined(), report.quarantined);
+        (word, report.quarantined, report.violations)
+    };
+    status(&store, READ);
+    let before = told(&store);
+    assert!(before.2.is_some_and(|n| n > 0), "setup: {before:?}");
+    let (reader, seen) = (Arc::clone(&store), Arc::new(Mutex::new(None)));
+    let kept = Arc::clone(&seen);
+    hooks::BEFORE_REVALIDATION.set(Some(Box::new(move || {
+        *kept.lock().unwrap() = Some(told(&reader));
+    })));
+    let removed = dl.execute_update_str(&format!("{PREFIXES}DELETE DATA {{ :bad a owl:Nothing }}"));
+    hooks::BEFORE_REVALIDATION.set(None);
+    removed.expect("accepted on inconsistent data");
+    let during = seen.lock().unwrap().take().expect("the hook ran");
+    assert_eq!(during, ("inconsistent", true, None), "before the check");
+    status(&store, READ);
+    assert_eq!(told(&store), ("inconsistent", true, Some(0)), "checked");
+}
+
 /// What a read over data the full check finds inconsistent is told (`dl::query`).
 const INCONSISTENT: &str = "the data is inconsistent under OWL 2 DL, so it entails every answer";
 
@@ -1773,9 +1817,15 @@ fn a_readers_pending_view_scans_a_key_through_an_alias_of_has_key() {
     let memory = store.settings.query_envelope(&prepared);
     let inferred = |view: &nrese_engine::Snapshot| view.len_in(nrese_engine::ReadModel::Inferred);
     let scan = |view: &nrese_engine::Snapshot| Ok((store.lists_left_out(view), inferred(view)));
-    let (pending, seen) =
-        (store.with_pending(&add, &reader, &memory, &CancellationToken::new(), scan))
-            .expect("the reader's pending view");
+    let (pending, seen) = (store.with_pending(
+        store.engine().snapshot(),
+        &add,
+        &reader,
+        &memory,
+        &CancellationToken::new(),
+        scan,
+    ))
+    .expect("the reader's pending view");
     let full = store.engine.snapshot();
     assert!(inferred(&full) > 0, "the setup: no inference in the store");
     let committed = store.lists_left_out(&full);
@@ -1989,6 +2039,72 @@ fn an_ill_typed_search_stopped_at_an_upper_bound_commit_leaves_the_verdict_for_t
     );
 }
 
+/// Spec: a commit of a valid literal the process has no room to judge is applied, its
+/// consistency not known, and the store goes on answering and writing; with room again, the next
+/// read judges it.
+#[test]
+fn a_literal_without_room_to_judge_is_committed_and_its_consistency_unknown() {
+    use crate::service::test_memory_watch::{long_json, with_little_room};
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    commit(&dl, DATA);
+    let before = store.current_revision();
+    let told = with_little_room(|| {
+        commit(&dl, &format!(":fido rdfs:comment {} .", long_json().0));
+        let told = (status(&store, READ), store.consistency());
+        commit(&dl, ":fido a :Dog .");
+        told
+    });
+    assert_eq!(store.current_revision(), before + 2);
+    assert!(
+        !told.0.starts_with("complete") && told.1 == crate::ConsistencyStatus::Unknown,
+        "without room: {told:?}"
+    );
+    let read = (status(&store, READ), store.consistency());
+    assert!(
+        read.0.starts_with("complete") && read.1 == crate::ConsistencyStatus::Consistent,
+        "with room again: {read:?}"
+    );
+}
+
+/// Spec (`StoreService::entails_dl`: memory's stop ends a check as its refusal, not as an
+/// answer): past the limit for one reading, which the check's own watch takes while the premise's
+/// literals are searched, also where the conclusion, one with a triple term, is left open
+/// without another question. A stopped commit leaves that search to the check.
+#[test]
+fn an_entailment_stopped_while_its_premise_is_judged_is_refused_for_memory() {
+    use crate::StoreError;
+    thread_local!(static PAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    const LIMIT: u64 = 1 << 30;
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    commit(&dl, DATA);
+    with_stopped_witness_search(|| commit(&dl, ":fido a :Dog ."));
+    let name = nrese_rdf::NamedNode::new_unchecked("http://example.com/rex");
+    let inner = nrese_rdf::Triple::new(name.clone(), name.clone(), name.clone());
+    let conclusion = [nrese_rdf::Triple::new(name.clone(), name, inner)];
+    hooks::BEFORE_DL_JUDGED.set(Some(Box::new(|| {
+        // The next poll reads the memory again.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        PAST.set(true);
+    })));
+    let read = || Ok(if PAST.take() { LIMIT + 1 } else { 0 });
+    let result =
+        crate::service::test_memory_watch::with(LIMIT, read, || store.entails_dl(&conclusion));
+    hooks::BEFORE_DL_JUDGED.set(None);
+    assert!(!PAST.get(), "premise: a watch took the reading");
+    assert!(
+        matches!(result, Err(StoreError::ProcessMemoryLimit { limit: LIMIT })),
+        "{:?}",
+        result.map(|r| r.answer)
+    );
+    let answered = store.entails_dl(&conclusion).expect("answered").answer;
+    assert!(
+        matches!(answered, crate::dl::entailment::Entailed::Unknown(_)),
+        "with room it is left open: {answered:?}"
+    );
+}
+
 /// Let the reasoning and bounds finish, then stop the commit's witness search. The revision
 /// has no verdict. Once memory is readable, its next read searches and is complete and consistent.
 fn check_stopped_dl_commit(data: &str, route: &str) {
@@ -2047,7 +2163,7 @@ fn a_dl_read_does_not_record_consistency_for_an_ill_typed_literal() {
     let snapshot = store.engine().snapshot();
     let witness = super::Certificate::of(&snapshot)
         .expect("the read has a certified revision")
-        .ill_typed(&snapshot, &|| false)
+        .ill_typed(&snapshot, &|| false, None)
         .flatten();
     assert!(
         witness.is_some(),
@@ -2240,7 +2356,7 @@ fn an_ill_typed_search_past_deleted_occurrences_stops_within_its_poll() {
         asked.set(asked.get() + 1);
         asked.get() > 1
     };
-    let found = crate::dl::query::ill_typed_after(&tx, Some(any.object), &stop);
+    let found = crate::dl::query::ill_typed_after(&tx, Some(any.object), &stop, None).ok();
     assert_eq!((found, asked.get()), (None, 2), "found, and the stop asked");
 }
 

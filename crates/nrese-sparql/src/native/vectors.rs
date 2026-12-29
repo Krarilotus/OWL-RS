@@ -110,7 +110,7 @@ pub(super) fn probing(
 }
 
 /// The search `inner` (the block of `SERVICE nrv:search`) states.
-fn parse(inner: &GraphPattern) -> Result<Search, QueryEvaluationError> {
+pub(super) fn parse(inner: &GraphPattern) -> Result<Search, QueryEvaluationError> {
     let GraphPattern::Bgp { patterns } = inner else {
         return Err(argument("the block is triple patterns on one variable"));
     };
@@ -203,6 +203,36 @@ fn parse(inner: &GraphPattern) -> Result<Search, QueryEvaluationError> {
 }
 
 impl Context<'_> {
+    /// Whether `service`, if it is a search, finds each of its nodes that `rows` hold, whichever of them
+    /// are left out: there are no more than it gives, it tells no rank among them, and no row leaves a name
+    /// open that takes the node or the query vector of another.
+    pub(super) fn finds_each(&self, service: &GraphPattern, rows: &Solutions) -> bool {
+        let search = match service {
+            GraphPattern::Service { name, inner, .. } if is_search(name) => parse(inner),
+            _ => return true,
+        };
+        let Ok(search) = search else { return false };
+        let bound = |v: &Variable| {
+            let ids = rows.column(v).map(|at| rows.table.column(at));
+            ids.filter(|ids| !ids.contains(&UNDEF))
+        };
+        let near = match &search.near {
+            Near::Vector(_) => true,
+            Near::Variable(near) => near != &search.matched && bound(near).is_some(),
+        };
+        let Some(ids) = bound(&search.matched).filter(|_| near && search.rank.is_none()) else {
+            return false;
+        };
+        // The nodes apart, charged as a hash table's rows ([`Self::charge_hash_table`]).
+        let (mut held, mut nodes) = (Reservation::new(&*self.budget), HashSet::new());
+        let mut few = |&id: &u64| {
+            nodes.insert(id);
+            nodes.len() <= search.k
+        };
+        ids.len() <= search.k
+            || held.charge_unrecorded((search.k + 1) * 32).is_ok() && ids.iter().all(&mut few)
+    }
+
     /// `SERVICE nrv:search { inner }`, joined to `bound` if given (its values of the
     /// matched variable are the candidates, its values of a `nrv:near` variable the
     /// query vectors).
@@ -253,7 +283,8 @@ impl Context<'_> {
         // charged, as it grows with the hits the searches widen to.
         let mut used: Ids<'_, bool> = Ids::new(&self.budget);
         let within = self.search_in()?;
-        for (near_id, vector) in queries {
+        let none_to_rank = bound.is_some_and(|b| b.table.is_empty());
+        for (near_id, vector) in queries.into_iter().filter(|_| !none_to_rank) {
             self.check()?;
             let accept = |id: TermId| {
                 candidates

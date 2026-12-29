@@ -27,11 +27,11 @@
 # `route`: with the cache on, EXPLAIN shows what was kept and not the query's plan.
 
 [release]
-name = "v1.5.1"
+name = "v1.5.2"
 # The tag's own commit, or, where the tag isn't in this line's history, the commit of this line that has its tree. Keep the
 # form of `commit` and `tree`: scripts/lib/over-release.sh reads them too, here and below.
-commit = "825dab14f60eb19d3dd3fbf241a5a18cfba51ba1"
-tree = "c4c12933f9110258179ee8290f67546498357bbe"
+commit = "52f4308bb47f6a5809d53c40f1f41294343094db"
+tree = "41bb14aabe8798d327201039aa831fee735505df"
 
 # The release that every row is still held against beside the last one (README.md, "Two releases").
 [first]
@@ -48,6 +48,13 @@ reason = ["nrese-reasoner", "nrese-owl", "nrese-store", "nrese-engine", "nrese-e
 load = ["nrese-rdf-io", "nrese-rdf", "nrese-xsd", "nrese-store", "nrese-engine", "nrese-exec"]
 read = ["nrese-rdf-io", "nrese-rdf", "nrese-xsd"]
 classify = ["nrese-dl", "nrese-owl", "nrese-store", "nrese-exec", "nrese-xsd"]
+
+# Earlier releases that benches/kept still builds over; the night plan doesn't count them. Behind [crates]: over-release.sh reads the two above up to
+# the next plain header.
+[released."v1.5.1"]
+name = "v1.5.1"
+commit = "825dab14f60eb19d3dd3fbf241a5a18cfba51ba1"
+tree = "c4c12933f9110258179ee8290f67546498357bbe"
 
 # A row with `code` has `runs` simulated ones beside its five: what a count can't see is code that the processor waits
 # for. The last level is the second level of the processor the timed runs have, an AMD Ryzen 7 7800X3D: 1 MiB, 8 ways.
