@@ -215,8 +215,8 @@ route = {}
 cap_gb = 4
 systems = ["qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 
-# No answer check: RDFS-Plus is a named selection of rules, not a specification, so no other engine's rules
-# could be written for it but from ours, and they would only repeat us.
+# The queries' answers are checked, not how many statements it infers: RDFS-Plus is a named selection of rules, not a
+# specification, so no other engine's rules could be written for it but from ours, and they would only repeat us.
 [[case]]
 name = "rdfs-plus-lubm10"
 area = "reasoning"
@@ -227,16 +227,18 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "rdfs-plus", "--reason-runs", "60", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+pinned = "LUBM(10,0)'s published counts (ql-lubm10 names them): the complete ones for q01-q05, q11, q13 and q14; the RDFS-level ones for q06-q10 and q12, whose Student and Chair are defined by an intersection, which these rules don't read"
+check = { "q.q01.rows" = 4, "q.q02.rows" = 28, "q.q03.rows" = 6, "q.q04.rows" = 34, "q.q05.rows" = 719, "q.q06.rows" = 75547, "q.q07.rows" = 59, "q.q08.rows" = 5916, "q.q09.rows" = 1233, "q.q10.rows" = 0, "q.q11.rows" = 224, "q.q12.rows" = 0, "q.q13.rows" = 33, "q.q14.rows" = 75547 }
 route = {}
 cap_gb = 4
 systems = ["graphdb:rdfs-plus", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 
-# No answer check: NRESE leaves out kinds of statement that ter Horst's rules derive, as others print them:
-# every term `sameAs` itself and a `Resource`; classes, properties and lists declared as such; each class and
-# property a subclass, subproperty or equivalent of itself, and each class a subclass of `Resource`; and RDFS's
-# own axioms with what they say of its datatypes. What NRESE infers on LUBM 1 those rules derive too. The
-# paper with his axioms for the OWL words isn't at hand, so whether they would add more isn't known.
+# The queries' answers are checked, not how many statements it infers: NRESE leaves out kinds of statement that
+# ter Horst's rules derive, as others print them: every term `sameAs` itself and a `Resource`; classes, properties
+# and lists declared as such; each class and property a subclass, subproperty or equivalent of itself, and each
+# class a subclass of `Resource`; and RDFS's own axioms with what they say of its datatypes. What NRESE infers on
+# LUBM 1 those rules derive too. The paper with his axioms for the OWL words isn't at hand, so whether they would
+# add more isn't known.
 [[case]]
 name = "horst-lubm10"
 area = "reasoning"
@@ -247,7 +249,8 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl-horst", "--reason-runs", "50", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+pinned = "LUBM(10,0)'s published counts (ql-lubm10 names them): the complete ones for q01-q05, q11, q13 and q14; the RDFS-level ones for q06-q10 and q12, whose Student and Chair are defined by an intersection, which these rules don't read"
+check = { "q.q01.rows" = 4, "q.q02.rows" = 28, "q.q03.rows" = 6, "q.q04.rows" = 34, "q.q05.rows" = 719, "q.q06.rows" = 75547, "q.q07.rows" = 59, "q.q08.rows" = 5916, "q.q09.rows" = 1233, "q.q10.rows" = 0, "q.q11.rows" = 224, "q.q12.rows" = 0, "q.q13.rows" = 33, "q.q14.rows" = 75547 }
 route = {}
 cap_gb = 4
 systems = ["jena:owl-horst", "graphdb:owl-horst", "anzograph:owl-horst", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -1540,7 +1543,8 @@ data = "horn classes=1500"
 tool = "classify-horn"
 repeat = 3
 metric = "whole_ms"
-check = {}
+pinned = "worked out from the data without a reasoner (benches/probes/horn-oracle.py)"
+check = { "subsumptions" = 284399 }
 route = {}
 cap_gb = 6
 systems = ["hermit:dl", "konclude:dl", "openllet:dl"]
@@ -2569,7 +2573,8 @@ data = "rdf12 statements=1000000 sources=100"
 queries = "rdf12-join"
 args = ["--runs", "1", "--warmup", "0"]
 metric = "sum_p50_ms"
-check = {}
+pinned = "Oxigraph 0.5.2's answers on the same file; the statements' lines, counted without a store, give the same"
+check = { "q.asserted-and-sourced.value" = "10000" }
 route = {}
 cap_gb = 2
 outcome = "ok"
@@ -2784,7 +2789,7 @@ data = "social people=40000"
 queries = "@parse"
 args = ["--parse-only", "--runs", "100"]
 metric = "sum_p50_ms"
-check = {}
+timed_only = "it parses and plans and runs no query; a text that is refused fails the run"
 route = {}
 cap_gb = 4
 systems = []
@@ -3183,7 +3188,8 @@ data = "social people=300000"
 queries = "plan-mix"
 args = ["--qerror", "--runs", "200"]
 metric = "sum_p50_ms"
-check = {}
+pinned = "Oxigraph 0.5.2's answers on the same file"
+check = { "q.chain-posts.rows" = 62, "q.likes-per-city.rows" = 10, "q.limit-join.rows" = 1000, "q.minus.value" = "40520", "q.optional-chain.rows" = 638, "q.score-by-tag.rows" = 797, "q.snowflake.value" = "90", "q.star-city.rows" = 300, "q.values-star.rows" = 35 }
 route = {}
 cap_gb = 6
 counters = ["qerror.all.median", "qerror.all.p90", "qerror.all.within_2x"]
@@ -3341,7 +3347,8 @@ data = "entities entities=2500000"
 queries = "index-join"
 args = ["--runs", "120", "--count-allocations"]
 metric = "sum_p50_ms"
-check = {}
+pinned = "Oxigraph 0.5.2's answers on the same file; the entities' lines, counted without a store, give the same"
+check = { "q.keys-25k.value" = "25000", "q.keys-2m.value" = "24872" }
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain"]
@@ -3890,12 +3897,12 @@ data = "horn classes=3000"
 args = ["--classify", "--runs", "1"]
 queries = ""
 metric = "classification.max_ms"
+pinned = "subsumptions: worked out from the data without a reasoner (benches/probes/horn-oracle.py)"
 check = { "classification.consistency" = "consistent", "classification.subsumptions" = 1161634 }
 route = { "classification.engine" = "== context-core" }
 cap_gb = 6
 systems = ["hermit:dl", "konclude:dl"]
 repeat = 5
-pinned = "subsumptions: NRESE 6 Oct 2026, after the declared Horn generator"
 [[case]]
 name = "classify-store-tableau"
 absent = { main = "Horn or tableau store classification" }

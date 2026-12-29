@@ -84,7 +84,7 @@ KEYS = {
     "semantics", "data", "data_alt", "extra", "setup", "queries", "tool", "args", "env", "repeat", "sweep",
     "tool_loads", "fresh_scratch", "page_cache", "timeout_s", "cap_gb", "metric", "counters",
     # what a right answer and the right route are
-    "check", "older", "pinned", "route", "expect", "reference", "outcome", "known", "frontier",
+    "check", "timed_only", "older", "pinned", "route", "expect", "reference", "outcome", "known", "frontier",
     # the comparators
     "systems", "home_turf", "rewrite", "hangs", "not_run", "settings", "tracks", "guards",
     # a release-gate baseline whose product lacks what the case needs (release_gate.py family_of)
@@ -145,6 +145,12 @@ def load_at(repo: str | Path, rev: str) -> list[dict]:
     return out
 
 
+def judged(case: dict) -> bool:
+    """Whether a check judges the case's answer. Without one its time counts for nothing: two trees that agree may both
+    be wrong."""
+    return bool(case.get("check"))
+
+
 def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
              datasets: set[str] | None = None) -> list[str]:
     """One line per problem: unknown keys or values, a comparator that isn't a system, a
@@ -178,6 +184,14 @@ def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
                        "process after the first would find removed)")
         if c.get("outcome", "ok") != "ok" and not c.get("known"):
             out.append(f"{where}: an expected outcome ({c['outcome']}) names its issue in `known`")
+        why = c.get("timed_only")
+        if why is None and not judged(c) and c.get("outcome", "ok") == "ok":
+            out.append(f"{where}: no `check` of its answer: give it one from another source than NRESE, or say in "
+                       "`timed_only` why it has none (README.md, Answers before time)")
+        elif why is not None and not (isinstance(why, str) and why.strip()):
+            out.append(f"{where}: timed_only: why no check judges its answer")
+        elif why is not None and judged(c):
+            out.append(f"{where}: timed_only beside a `check`: one or the other")
         compared = set()
         for entry in c["systems"]:
             system, _, semantics = entry.partition(":")

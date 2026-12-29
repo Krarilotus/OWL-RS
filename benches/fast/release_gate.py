@@ -3818,7 +3818,7 @@ def paired_command(args) -> int:
           f"{sum(s[2:3] == ['block'] for s in job['steps'])} blocks on {declared['host']}, est {job['est_min']} min\n"
           f"  {path}: not submitted")
     controls = {c["case"] for c in declared["controls"]}
-    if unjudged := [c["name"] for c in catalog if c["name"] in controls and not paired.judged(c)]:
+    if unjudged := [c["name"] for c in catalog if c["name"] in controls and not cases_registry.judged(c)]:
         print(f"  a diagnostic, which clears nothing: no check judges the answer of {', '.join(unjudged)}")
     return 0
 

@@ -67,6 +67,7 @@ est_min = 20
 | `timeout_s`, `cap_gb` | the time limit of a DL tool; the memory cap without swap (required) |
 | `metric`, `counters` | the number the case is timed by (a path in the result: `sum_p50_ms`, `reason.p50_ms`, `load_s`, `cold_ms`, `whole_ms`, `clients.p99_ms`, ...); further work counters to compare exactly. `metric` is required |
 | `check`, `pinned` | known answers, checked before a time counts: `path = value` (`expect.KEY` is the generator's answer; a number or string is pinned, with `pinned` saying where it comes from), or `">= 0.9"`, `"has X"` |
+| `timed_only` | in place of `check`: why no check judges the answer in a run of NRESE alone (fast.py). Every such run says it beside the time |
 | `route` | the plan or engine path the case must take: `path = "OP VALUE"` (`==`, `<=`, `>=`, `has`, `lacks`) |
 | `expect` | `{ answers = [SYSTEM, ...] }`: the reference systems the comparators' captured answers are checked against, in order (the first with a complete, stable answer, confirmed by the next; never NRESE: [../suite/suitekit/answers.py](../suite/suitekit/answers.py)); default jena, oxigraph, virtuoso, qlever. Single answers the case checks (`q.NAME.value`, `q.NAME.rows`) are known answers to every system |
 | `reference` | a reference taxonomy file for the classification cases |
@@ -156,8 +157,10 @@ compares the load proper.
 
 ## Rules every case keeps
 
-- **Answers before time.** A case checks what it can know (`check`, the generator's
-  answers); every comparator's full answers are captured and checked against the reference
+- **Answers before time.** Every case checks its answer (`check`), against the generator's count,
+  another free system's or a published one, never against NRESE's own of that day alone. One that
+  can't says so and why (`timed_only`); its time then clears no change. The validation refuses a case
+  with neither, unless it is declared to end without an answer (`outcome`). Every comparator's full answers are captured and checked against the reference
   systems ([../suite/suitekit/answers.py](../suite/suitekit/answers.py)) before its time
   counts. A wrong or incomplete answer is a verdict, never a time.
 - **Equal terms.** All systems of a comparison run on the same host and configuration
