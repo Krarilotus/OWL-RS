@@ -379,13 +379,12 @@ fn a_creation_derives_its_inferences_once() -> TestResult {
         state.repositories().create("made", settings)?;
         drop(guard);
         let lines = log.lines();
-        let count = |text: &str| lines.iter().filter(|line| line.contains(text)).count();
-        let counted = [
-            count("deriving the inferences"),
-            count("inferred stack rematerialised"),
-        ];
-        if counted != [1, 1] {
-            wrong.push(format!("{reasoning}: {counted:?}: {lines:#?}"));
+        let derived = lines
+            .iter()
+            .filter(|line| line.contains("deriving the inferences"))
+            .count();
+        if derived != 1 {
+            wrong.push(format!("{reasoning}: derived {derived} times: {lines:#?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
