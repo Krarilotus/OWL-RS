@@ -1522,7 +1522,7 @@ impl Catalog {
 
     /// Creates repository `id`, empty, with `settings`: its id reserved, `repositories/` synced
     /// (so that no earlier removal's tombstone can come back over it), and on disk made whole
-    /// under a name no start opens ([`Self::stage`]), then given its name by one rename, which
+    /// under a name no start opens, then given its name by one rename, which
     /// `repositories/` is synced after; then its store is opened. So after any stop or failure
     /// a start finds either no such repository or the whole one, with `settings`. A failure
     /// before the rename leaves nothing visible and is answered as it is. From the rename on,

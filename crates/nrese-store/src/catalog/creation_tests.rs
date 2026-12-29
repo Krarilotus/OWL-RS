@@ -251,8 +251,10 @@ fn a_folder_of_repositories_shared_by_two_data_directories_is_served_once() {
         ),
         Ok(_) => panic!("a second server serves the folder of repositories"),
     }
-    let repository = catalog.get(ID).expect("the first one's repository");
-    assert_eq!(repository.settings.read().title.as_deref(), Some(TITLE));
+    let served = catalog
+        .get(ID)
+        .map(|repository| repository.settings.read().clone());
+    assert_eq!(served, Some(settings()), "the first one's repository");
     drop(catalog);
     assert_eq!(after_a_start(first.path(), ID), Shown::Whole);
 }
@@ -285,8 +287,10 @@ fn a_folder_of_repositories_that_cant_be_locked_is_served_as_before() {
     std::fs::create_dir(&trash).unwrap();
     std::fs::write(trash.join("file"), "of a removed repository").unwrap();
     let catalog = unlocked(dir.path());
-    let repository = catalog.get(ID).expect("its repository served");
-    assert_eq!(*repository.settings.read(), settings());
+    let served = catalog
+        .get(ID)
+        .map(|repository| repository.settings.read().clone());
+    assert_eq!(served, Some(settings()), "its repository served");
     assert!(trash.exists(), "a trash folder deleted without the lock");
     // The lock could be taken now: this catalogue doesn't take it.
     match catalog.create("other", settings()) {
