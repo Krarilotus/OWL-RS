@@ -1,0 +1,1 @@
+lint-exceptions	+1	the search for a join order takes the query's effort beside its seven inputs; a struct for them would be made at its two callers only to be taken apart again
