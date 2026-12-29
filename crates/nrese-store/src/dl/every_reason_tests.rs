@@ -714,6 +714,43 @@ fn a_set_stands_alone_with_every_statement_of_its_expressions() {
     }
 }
 
+/// A stop between two justifications ends the answer, as one within the search does: it isn't
+/// told that a justification leaves something out.
+#[test]
+fn a_stop_between_two_justifications_ends_the_answer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let data = ":s a :A , :B . :A rdfs:subClassOf :D . :B rdfs:subClassOf :D .";
+    let store = store(&format!("{DECLARED}{data}"), false).expect("consistent");
+    let asked = Asked::of(&store, ":s", ":D");
+    let program = owl2_dl().materialised_program().expect("a program");
+    let none = TermId::from_raw(u64::MAX >> 1);
+    let program = crate::reasoning::Program::compile(&program, &|term| {
+        asked.snapshot.lookup(term).unwrap_or(none)
+    });
+    let looked = AtomicUsize::new(0);
+    let stands = |_: &[Triple]| looked.fetch_add(1, Ordering::SeqCst) < usize::MAX;
+    for (mode, stops) in [
+        (JustificationMode::All, true),
+        (JustificationMode::Core, true),
+        (JustificationMode::All, false),
+    ] {
+        looked.store(0, Ordering::SeqCst);
+        let stop = || stops && looked.load(Ordering::SeqCst) > 0;
+        let answer = nrese_reasoner::engine::justify_fact_until(
+            &program,
+            &asked.snapshot,
+            asked.membership,
+            mode,
+            None,
+            Some(&stands),
+            &stop,
+        );
+        assert_eq!(answer.is_none(), stops, "{mode:?}");
+        let sets = if stops { 1 } else { 2 };
+        assert_eq!(looked.load(Ordering::SeqCst), sets, "{mode:?}");
+    }
+}
+
 /// Equal names copied into a list can be read in more ways than are compiled each; past those
 /// one name stands for its position, and a justification without the equality is missed. The
 /// search says that it was cut, under `owl2-rl` too.

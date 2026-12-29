@@ -812,7 +812,8 @@ pub(crate) fn compile(
                         premises.push(used.clone());
                     }
                 };
-                // Some position beside the member's, nil aside, of which not every way is tried.
+                // Some position beside the member's of which not every way is tried. Nil is a
+                // cell of every list read this far: its walks end there.
                 let one_walk = |cells: &HashMap<u64, Cell>| {
                     cells.len() > 2
                         && (cells.values())

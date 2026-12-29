@@ -467,13 +467,17 @@ pub fn justify_fact_until(
             (found.found, complete)
         }
     };
+    // Each may cost a run of units; a stop between two is one within the search, seen below.
+    let units = nrese_exec::POLL_UNITS as usize;
     let stand = match stands {
         None => true,
-        Some(stands) if mode == JustificationMode::All => sets.iter().all(|set| stands(set)),
+        Some(stands) if mode == JustificationMode::All => {
+            (sets.iter()).all(|set| !poll.attempt(units) && stands(set))
+        }
         Some(stands) => {
             let every = graph.justifications(JUSTIFICATIONS_AT_MOST, STAND_BUDGET);
             complete &= every.complete;
-            every.found.iter().all(|set| stands(set))
+            (every.found.iter()).all(|set| !poll.attempt(units) && stands(set))
         }
     };
     let verified = match mode {
