@@ -131,6 +131,7 @@ pub(crate) fn compile_with<V: ReadView>(
         index: HashMap::new(),
         numbering: Vec::new(),
         may_have_cycles: false,
+        any_targeted: false,
         errors: Vec::new(),
         components: Vec::new(),
         patterns,
@@ -171,6 +172,7 @@ pub(crate) fn compile_with<V: ReadView>(
                 GraphSelector::Exact(graph) if !graph.is_default_graph() => Some(graph),
                 _ => None,
             },
+            active_obligations: compiler.any_targeted || !entailments.is_empty(),
             entailments,
             has_cycles: false,
             patterns: compiler.patterns,
@@ -244,6 +246,8 @@ struct Compiler<'a, V: ReadView> {
     // The depth-first number of each interned slot, or None while it is pending.
     numbering: Vec<Option<NumberedShape>>,
     may_have_cycles: bool,
+    /// Whether a shape filled so far is one validation starts from.
+    any_targeted: bool,
     /// Each problem with its shape.
     errors: Vec<(TermId, String)>,
     /// The shapes graph's SPARQL-based constraint components.
@@ -638,6 +642,7 @@ impl<V: ReadView> Compiler<'_, V> {
             messages,
             deactivated,
         };
+        self.any_targeted |= self.shapes[shape].is_targeted();
         ShapeFrame {
             shape,
             constraint: 0,
@@ -1144,7 +1149,7 @@ impl<V: ReadView> Compiler<'_, V> {
             if self.graph.cancelled() {
                 break;
             }
-            let mut values: Vec<(Variable, Vec<TermId>)> = Vec::new();
+            let mut values: Vec<crate::model::Parameter> = Vec::new();
             let mut applies = true;
             for (predicate, variable, optional) in &component.parameters {
                 let found = self.graph.objects(node, *predicate);
@@ -1153,7 +1158,11 @@ impl<V: ReadView> Compiler<'_, V> {
                     break;
                 }
                 if !found.is_empty() {
-                    values.push((variable.clone(), found));
+                    values.push(crate::model::Parameter {
+                        predicate: *predicate,
+                        variable: variable.clone(),
+                        values: found,
+                    });
                 }
             }
             if !applies || values.is_empty() {

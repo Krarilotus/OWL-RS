@@ -77,9 +77,16 @@ WRITES = {
     ("benches/reasoning/maintenance/maintenance.py", "prepare", "write_text", "new"),
     ("benches/reasoning/maintenance/maintenance.py", "prepare", "write_text", "sample"),
     ("benches/reasoning/maintenance/maintenance.py", "prepare", "write_text", "out / 'changes.json'"),
-    # SPB configuration, copied inputs and generated-input index.
+    # SPB's driver, configuration, rules, copied inputs and generated-input index.
     ("benches/reasoning/spb/spb.py", "properties", "write_text", "path"),
+    ("benches/reasoning/spb/spb.py", "install_home", "rename", "home"),
+    ("benches/reasoning/spb/spb.py", "SpbNrese.spec", "write_text", "Path(ctx.work) / 'spb-same-as.pie'"),
+    ("benches/reasoning/spb/spb.py", "generate_now", "write_text", "out / 'spb-build.txt'"),
+    ("benches/reasoning/spb/spb.py", "leave_out_unfillable", "write_text", "path"),
+    ("benches/reasoning/spb/spb.py", "validate_one", "copy", "work / 'definitions.properties'"),
+    ("benches/reasoning/spb/spb.py", "validate_one", "copytree", "work / 'validation'"),
     ("benches/reasoning/spb/spb.py", "generate_now", "copy", "work / 'definitions.properties'"),
+    ("benches/reasoning/spb/spb.py", "generate_now", "write_text", "out / 'generated' / 'rules.txt'"),
     ("benches/reasoning/spb/spb.py", "generate_now", "write_text", "out / 'generated' / 'files.json'"),
     ("benches/reasoning/spb/spb.py", "one", "copy", "work / 'definitions.properties'"),
     ("benches/reasoning/spb/spb.py", "one", "copy", "work / 'generated' / info.name"),

@@ -38,6 +38,10 @@ use crate::service::StoreService;
 pub(crate) mod gate_state_tests;
 
 #[cfg(test)]
+#[path = "shacl_obligations_tests.rs"]
+mod obligations_tests;
+
+#[cfg(test)]
 #[path = "shacl_projection_tests.rs"]
 mod projection_tests;
 
@@ -339,7 +343,7 @@ fn changes_graph(tx: &Transaction<'_>, graph: TermId) -> bool {
 /// whether or not the SHACL gate is on ([`StoreError::ShaclShapes`], one message per
 /// problem, as `view`'s committer may be told them: [`EvidenceView::shapes_error`]).
 /// Where it changes them, the shapes it leaves: their number, nested ones included, and
-/// whether they can report nothing ([`Shapes::is_vacuous`]), kept with the publication.
+/// whether they check nothing ([`Shapes::has_active_obligations`]), kept with the publication.
 ///
 /// [`EvidenceView::shapes_error`]: crate::mutation::evidence::EvidenceView::shapes_error
 pub(crate) fn managed_shapes(
@@ -421,7 +425,9 @@ pub(crate) fn introduced(
 }
 
 /// [`introduced`] over the views `before` and `after` of the commit in `tx`, with the
-/// `changed` quads of the views; `None` also for shapes `validated` refuses.
+/// `changed` quads of the views. `None` where the gate has nothing left to check with: a data
+/// write into shapes without active obligations ([`Shapes::has_active_obligations`]), a
+/// shapes change that takes away the last of them, and shapes `validated` refuses.
 fn introduced_in<V: ValidationView>(
     tx: &Transaction<'_>,
     before: &V,
@@ -456,6 +462,20 @@ fn introduced_in<V: ValidationView>(
         let Some(shapes_after) = shapes_after else {
             return Ok(None);
         };
+        if !shapes_after.borrow().has_active_obligations() {
+            // Validating against these can find nothing, so they give their room to the ones
+            // before. Those there is no room for even so may have checked something.
+            drop(shapes_after);
+            let disarms = match compiled(before) {
+                Err(QueryEvaluationError::MemoryLimit(_)) => true,
+                before => before?.is_ok_and(|shapes| {
+                    shapes.is_none_or(|shapes| shapes.borrow().has_active_obligations())
+                }),
+            };
+            resources.check()?;
+            let nothing = (ValidationReport::default(), Some(ShaclCause::NoShapes));
+            return Ok((!disarms).then_some(nothing));
+        }
         // Shapes that didn't compile before had no results. Those there is no room for beside
         // the ones after are missed only where these have results to tell apart: a write that
         // leaves none can always take patterns away.
@@ -480,20 +500,14 @@ fn introduced_in<V: ValidationView>(
         if let Some(refused) = no_room.filter(|_| !clean) {
             return Err(QueryEvaluationError::MemoryLimit(refused).into());
         }
-        let cause = if shapes_after.borrow().is_vacuous() {
-            Some(ShaclCause::NoShapes)
-        } else if !clean {
-            Some(ShaclCause::ShapesChange)
-        } else {
-            None
-        };
-        return Ok(Some((report, cause)));
+        // A check that ran to completion is the receipt's claim, whatever the state still
+        // holds; its difference decides refusal and what is reported.
+        return Ok(Some((report, None)));
     }
     let Some(shapes) = compiled(before)?.map_err(compile_error)? else {
         return Ok(None);
     };
-    // A shapes graph with only `sh:entailment` still makes every validation fail.
-    if shapes.borrow().is_vacuous() {
+    if !shapes.borrow().has_active_obligations() {
         return Ok(None);
     }
     let changed = changed();
@@ -833,15 +847,23 @@ pub struct ShaclGateState {
     /// The number of shapes, nested ones included (as a validation counts them); `None`
     /// where a count isn't available ([`Self::not_counted`]).
     pub shapes: Option<usize>,
-    /// Whether the shapes can report nothing: no shape and no `sh:entailment`. An enforcing
-    /// gate then has no validation decision. `None` where a count isn't available.
+    /// Whether the shapes check nothing: no active shape with a target and no
+    /// `sh:entailment` ([`Shapes::has_active_obligations`]). An enforcing gate then has no
+    /// validation decision. `None` where a count isn't available.
     pub vacuous: Option<bool>,
     /// Why the shapes weren't counted.
     pub not_counted: Option<String>,
 }
 
-/// The result of compiling the watched graph, without the compiled shapes.
+/// The result of compiling the watched graph, without the compiled shapes: their number and
+/// whether they are vacuous ([`ShaclGateState::vacuous`]).
 pub(crate) struct ShapesCounted(pub(crate) Result<(usize, bool), Box<str>>);
+
+impl ShapesCounted {
+    pub(crate) fn of(shapes: &Shapes) -> Self {
+        Self(Ok((shapes.len(), !shapes.has_active_obligations())))
+    }
+}
 
 /// A display bound for the info response and its startup log, and for each problem in a refused
 /// write's log line. Validation reports all errors.
@@ -940,8 +962,8 @@ impl StoreService {
                 &resources,
             );
             match result {
-                Ok(Ok(shapes)) => Ok((shapes.len(), shapes.is_vacuous())),
-                Ok(Err(errors)) => Err(not_compiled(&errors)),
+                Ok(Ok(shapes)) => ShapesCounted::of(&shapes),
+                Ok(Err(errors)) => ShapesCounted(Err(not_compiled(&errors))),
                 Err(QueryEvaluationError::MemoryLimit(_)) => {
                     defer(&self.shapes_deferred.memory, cell.changed_at());
                     return;
@@ -952,13 +974,13 @@ impl StoreService {
                 }
             }
         } else {
-            Ok((0, true))
+            ShapesCounted(Ok((0, true)))
         };
         if stop.check().is_err() {
             defer(&self.shapes_deferred.stopped, cell.changed_at());
             return;
         }
-        cell.keep(std::sync::Arc::new(ShapesCounted(counted)));
+        cell.keep(std::sync::Arc::new(counted));
     }
 
     /// The SHACL gate's state ([`ShaclGateState`]): its policy and the shapes as kept,
@@ -999,21 +1021,28 @@ impl StoreService {
     }
 
     /// Logs the SHACL gate of `repository` at its start: its policy and its shapes. Warns
-    /// when a gate that is on checks nothing: no shapes are compiled from the shapes graph
-    /// (every write passes it), or its shapes don't compile (every write is refused until
-    /// the shapes graph is repaired or replaced).
+    /// when a gate that is on checks nothing ([`ShaclGateState::vacuous`]), telling no shapes
+    /// from none that is active with a target, and when its shapes don't compile (every write
+    /// is refused until the shapes graph is repaired or replaced).
     pub fn log_shacl_gate_state(&self, repository: &str) {
         let state = self.shacl_gate_state();
         let gate = state.gate.name();
         let severity = state.gate.severity().map(crate::GateSeverity::name);
         let on = state.gate != crate::ShaclGate::Off;
         match (state.shapes, state.vacuous) {
-            (_, Some(true)) if on => tracing::warn!(
+            (Some(0), Some(true)) if on => tracing::warn!(
                 repository,
                 gate,
                 severity,
                 shapes = state.shapes,
                 "SHACL gate: no shapes are compiled from the shapes graph, so it checks nothing"
+            ),
+            (_, Some(true)) if on => tracing::warn!(
+                repository,
+                gate,
+                severity,
+                shapes = state.shapes,
+                "SHACL gate: no active shape has a target, so it checks nothing"
             ),
             (None, _)
                 if on
@@ -1139,3 +1168,7 @@ impl StoreService {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "shacl_witness_tests.rs"]
+mod witness_tests;

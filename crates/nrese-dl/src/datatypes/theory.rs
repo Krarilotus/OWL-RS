@@ -311,8 +311,7 @@ impl DatatypeTheory {
             })
             .collect();
         let mut chosen: Vec<Option<usize>> = vec![None; small.len()];
-        let mut steps = 0u64;
-        match Self::search(0, &small, &neighbours, &mut chosen, &mut steps, stop) {
+        match Self::search(&small, &neighbours, &mut chosen, stop) {
             Some(true) => Verdict::Sat {
                 approximate,
                 limited,
@@ -353,8 +352,7 @@ impl DatatypeTheory {
             .map(|&(i, _)| local.adjacent[i].iter().map(|j| position[j]).collect())
             .collect();
         let mut chosen: Vec<Option<usize>> = vec![None; lists.len()];
-        let mut steps = 0u64;
-        if Self::search(0, &lists, &neighbours, &mut chosen, &mut steps, stop) != Some(true) {
+        if Self::search(&lists, &neighbours, &mut chosen, stop) != Some(true) {
             return None;
         }
         let mut out: Vec<Option<Value>> = vec![None; component.len()];
@@ -364,38 +362,41 @@ impl DatatypeTheory {
         out.into_iter().collect()
     }
 
-    /// Values for `small[at..]` unequal to their neighbours' chosen ones: whether there
-    /// are (`None`: stopped). Exponential in the worst case (list colouring); `stop` is
-    /// asked every [`STOP_EVERY`] steps.
+    /// Values for `small` unequal to their neighbours' chosen ones: whether there are
+    /// (`None`: stopped). Exponential in the worst case (list colouring); `stop` is asked
+    /// every [`STOP_EVERY`] steps. The search keeps its place in `chosen`.
     fn search(
-        at: usize,
         small: &[(usize, Vec<Value>)],
         neighbours: &[Vec<usize>],
         chosen: &mut [Option<usize>],
-        steps: &mut u64,
         stop: &dyn Fn() -> bool,
     ) -> Option<bool> {
-        if at == small.len() {
-            return Some(true);
+        let mut steps = 0u64;
+        let mut at = 0;
+        while at < small.len() {
+            // The next of its values, after the one that led nowhere, if one did.
+            let mut next = chosen[at].take().map_or(0, |tried| tried + 1);
+            while let Some(value) = small[at].1.get(next) {
+                steps += 1;
+                if steps.is_multiple_of(STOP_EVERY) && stop() {
+                    return None;
+                }
+                let taken = neighbours[at]
+                    .iter()
+                    .any(|&o| chosen[o].is_some_and(|j| small[o].1[j] == *value));
+                if !taken {
+                    chosen[at] = Some(next);
+                    break;
+                }
+                next += 1;
+            }
+            match chosen[at] {
+                Some(_) => at += 1,
+                // None is left: the one before takes its next.
+                None if at == 0 => return Some(false),
+                None => at -= 1,
+            }
         }
-        for (i, value) in small[at].1.iter().enumerate() {
-            *steps += 1;
-            if (*steps).is_multiple_of(STOP_EVERY) && stop() {
-                return None;
-            }
-            let taken = neighbours[at]
-                .iter()
-                .any(|&o| chosen[o].is_some_and(|j| small[o].1[j] == *value));
-            if taken {
-                continue;
-            }
-            chosen[at] = Some(i);
-            match Self::search(at + 1, small, neighbours, chosen, steps, stop) {
-                Some(false) => {}
-                other => return other,
-            }
-            chosen[at] = None;
-        }
-        Some(false)
+        Some(true)
     }
 }
