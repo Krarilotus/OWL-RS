@@ -383,6 +383,26 @@ fn a_refused_pass_releases_decoded_inputs_before_the_per_column_route() {
     );
 }
 
+/// Spec (SPARQL 1.1 §18.5.1.3 and §18.5.1.4): `SUM` and `AVG` add each row's own value, also over
+/// so many different ones that their numbers are found in parallel chunks: the integers below
+/// 40,960, doubled, the even ones in one group and the odd ones in the other.
+#[test]
+fn sums_over_many_different_values_add_each_rows_own() {
+    let count = 5 * PARALLEL_EXPRESSION_ROWS as u32;
+    let values: Vec<(u32, u32)> = (0..count).map(|v| (v % 2, v)).collect();
+    let half = i64::from(count / 2);
+    // Twice the sum of 0, 2, 4, … and of 1, 3, 5, …: `half` of each.
+    let sums = [2 * half * (half - 1), 2 * half * half];
+    for (name, expected) in [("SUM", sums), ("AVG", sums.map(|sum| sum / half))] {
+        let text = grouped(&values, &format!("({name}(?v * 2) AS ?t)"));
+        let found = answer(&snapshot(), &text, 1 << 30).expect("answered");
+        let found: Vec<(i64, i64)> = (found.iter())
+            .map(|(g, t)| (*g, integer_of(t.as_ref().expect("bound"))))
+            .collect();
+        assert_eq!(found, [(0, expected[0]), (1, expected[1])], "{name}");
+    }
+}
+
 /// 20,480 rows in 4,096 groups over 8,192 distinct integers: value `i % 8192` in group
 /// `i % 4096`. Enough rows that the per-column route aggregates in parallel, each worker
 /// decoding into a cache of its own ([`Decoder`]); few enough distinct values that the
