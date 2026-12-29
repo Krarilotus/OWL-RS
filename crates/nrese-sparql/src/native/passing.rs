@@ -28,7 +28,7 @@ pub(super) fn calls_endpoint(pattern: &GraphPattern) -> bool {
 }
 
 /// Whether `pattern` holds a SERVICE, a call or a vector search.
-pub(super) fn holds_service(pattern: &GraphPattern) -> bool {
+fn holds_service(pattern: &GraphPattern) -> bool {
     pattern.find(&mut |node| matches!(node, Node::Pattern(GraphPattern::Service { .. })))
 }
 
@@ -89,7 +89,7 @@ fn tied<'p>(inputs: impl Iterator<Item = &'p GraphPattern>) -> Vec<GraphPattern>
 
 /// What of `filter` the solutions of `patterns` decide: its parts that are the same wherever they
 /// are evaluated and read only what those surely bind.
-pub(super) fn decided(filter: &Expression, patterns: &[GraphPattern]) -> Option<Expression> {
+fn decided(filter: &Expression, patterns: &[GraphPattern]) -> Option<Expression> {
     let bound: HashSet<Variable> = patterns.iter().flat_map(pushdown::certain).collect();
     let mut parts = Vec::new();
     pushdown::conjuncts_of(filter, &mut parts);
@@ -100,8 +100,11 @@ pub(super) fn decided(filter: &Expression, patterns: &[GraphPattern]) -> Option<
     pushdown::conjunction(parts.into_iter().cloned().collect())
 }
 
+/// The most rows of one triple pattern or VALUES that are read to tell whether a row passes.
+pub(super) const FEW: usize = 10;
+
 /// A FILTER handed to a group, and whether the searches above the group find each node of its rows,
-/// however many of the rows are left out ([`super::vectors::finds_each`]).
+/// however many of the rows are left out ([`Context::finds_each`]).
 pub(super) type Handed<'f> = (&'f Expression, &'f dyn Fn(&Solutions) -> bool);
 
 impl Context<'_> {
@@ -123,6 +126,55 @@ impl Context<'_> {
             )) => Ok(false),
             none => none,
         }
+    }
+
+    /// What one triple pattern or VALUES of `rest` tells of the `filter` around it: whether a row of it
+    /// passes what it decides. `None` if none of no more than [`FEW`] rows decides any. The index's count,
+    /// which may hold more than a reader sees, only chooses it: it is read alone, to one row past those.
+    pub(super) fn few_tell(
+        &self,
+        rest: &GraphPattern,
+        filter: &Expression,
+    ) -> NativeResult<Option<bool>> {
+        let parts = match rest {
+            GraphPattern::Join { inputs } => &inputs[..],
+            one => std::slice::from_ref(one),
+        };
+        let mut least: Option<(f64, GraphPattern)> = None;
+        let mut take = |rows: f64, one: GraphPattern| {
+            let less = least.as_ref().is_none_or(|(least, _)| rows < *least);
+            if less && decided(filter, std::slice::from_ref(&one)).is_some() {
+                least = Some((rows, one));
+            }
+        };
+        for part in parts {
+            match part {
+                GraphPattern::Values { bindings, .. } if bindings.len() <= FEW => {
+                    take(0.0, part.clone());
+                }
+                GraphPattern::Bgp { patterns } => {
+                    for triple in patterns.iter().filter(|t| !self.is_spatial(t)) {
+                        self.go_on()?;
+                        let rows = self.scan_rows(triple);
+                        if rows <= FEW as f64 {
+                            let patterns = vec![triple.clone()];
+                            take(rows, GraphPattern::Bgp { patterns });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some((_, one)) = least else {
+            return Ok(None);
+        };
+        let mut rows = self.slice(&one, 0, Some(FEW + 1))?;
+        let told = match rows.table.len() <= FEW {
+            true => Some(self.some_pass(&mut rows, &one, (filter, &|_| false))?),
+            false => None,
+        };
+        self.consumed(rows);
+        Ok(told)
     }
 
     /// Whether one of `rows`, the solutions of `pattern`, passes what of the filter they decide. The
@@ -203,9 +255,9 @@ impl Context<'_> {
         charge(copied.sum::<usize>() + Node::Expression(filter).held_bytes())
             .map_err(QueryEvaluationError::MemoryLimit)?;
         let need = need && inputs.iter().any(calls_endpoint);
-        let small =
-            |p: &GraphPattern| matches!(p, GraphPattern::Bgp { .. } | GraphPattern::Values { .. });
-        let asked = |p: &&GraphPattern| need || small(p);
+        let asked = |p: &&GraphPattern| {
+            need || matches!(p, GraphPattern::Bgp { .. } | GraphPattern::Values { .. })
+        };
         let read = tied(inputs.iter().filter(asked));
         let Some(expr) = decided(filter, &read)
             .filter(|expr| need || self.picks_few(expr, &read))

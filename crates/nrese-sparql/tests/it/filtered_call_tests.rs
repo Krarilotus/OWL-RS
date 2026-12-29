@@ -99,6 +99,13 @@ impl World {
                 remote.push(Quad::new(ex(item), ex(p), o, GraphName::DefaultGraph));
             }
         }
+        // What all items share has one name.
+        local.push(Quad::new(
+            ex("item"),
+            ex("named"),
+            ex("one"),
+            GraphName::DefaultGraph,
+        ));
         let requests = Mutex::default();
         let data = engine(remote);
         World {
@@ -114,14 +121,25 @@ impl World {
         query: &str,
         cache: Option<&Arc<ResultCache>>,
     ) -> (Result<String, String>, usize) {
+        let result_cache = cache.cloned();
+        self.answer_by(
+            query,
+            QueryOptions {
+                result_cache,
+                ..QueryOptions::default()
+            },
+        )
+    }
+
+    /// [`Self::answer`] with the caller's `options`.
+    fn answer_by(&self, query: &str, options: QueryOptions) -> (Result<String, String>, usize) {
         *self.far.requests.lock().unwrap() = 0;
         let query = SparqlParser::new()
             .parse_query(&format!("{PREFIXES}{query}"))
             .unwrap();
         let options = QueryOptions {
             services: Some(Services(self.far.clone())),
-            result_cache: cache.cloned(),
-            ..QueryOptions::default()
+            ..options
         };
         let rows = || -> Result<String, QueryEvaluationError> {
             let snapshot = self.local.snapshot();
@@ -905,7 +923,8 @@ fn an_endpoint_is_sent_the_rows_that_pass_where_a_search_finds_all_of_its_group(
         ),
     ] {
         let (answer, _) = asked(more, group.clone(), "?a = :n");
-        assert!(answer.is_err(), "{group}: {answer:?}");
+        let down = "SERVICE call failed: the endpoint is down";
+        assert_eq!(answer, Err(down.to_owned()), "{group}");
     }
     let ranked = format!("{rows} {} BIND(?r AS ?c)", search(3, " ; nrv:rank ?r"));
     let first = "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>";
@@ -914,6 +933,129 @@ fn an_endpoint_is_sent_the_rows_that_pass_where_a_search_finds_all_of_its_group(
         asked(0, ranked, "?a = :f"),
         found(&format!("f {second}"), 0)
     );
+}
+
+/// Spec: docs/ops/http-api.md, vector search: a search runs for each query vector the rows give, and a row that leaves
+/// it open joins every hit. So a row the FILTER drops may bring the query vector of one it keeps. As written, a
+/// FILTER is asked of the group's rows, so that evaluation says what is right.
+#[test]
+fn a_row_keeps_the_query_vector_that_a_dropped_row_brings() {
+    let world = World::new(UP, Some(UP), 0);
+    let near = "\"[1.0, 0.0]\"^^nrv:vector";
+    let search =
+        |k: usize| format!("SERVICE nrv:search {{ ?v nrv:near ?q ; nrv:k {k} ; nrv:exact true }}");
+    let row = "n \"[1.0, 0.0]\"^^<urn:nrese:vector:vector>";
+    let given = format!("?a :emb ?v OPTIONAL {{ VALUES (?a ?q) {{ (:f {near}) }} }}");
+    let one_node = format!(
+        "VALUES (?a ?q) {{ (:n UNDEF) (:m {near}) }} ?a :emb ?v . {}",
+        search(1)
+    );
+    let arm = format!(
+        "{{ ?a :emb ?v ; :is ?i }} UNION {{ ?a :emb ?v VALUES (?a ?q) {{ (:f {near}) }} }}"
+    );
+    let as_written = || QueryOptions {
+        as_written: true,
+        ..QueryOptions::default()
+    };
+    for group in [
+        format!("{given} {}", search(10)),
+        format!("{given} OPTIONAL {{ {} }}", search(10)),
+        one_node,
+        format!("{arm} {}", search(10)),
+    ] {
+        let query = format!("SELECT ?a ?q {{ {{ SELECT * {{ {group} }} }} FILTER(?a = :n) }}");
+        for options in [QueryOptions::default(), as_written()] {
+            let (rows, _) = world.answer_by(&query, options);
+            assert_eq!(rows, Ok(row.to_owned()), "{group}");
+        }
+    }
+    // The node is the query vector too: a hit of each row's, as many as there are.
+    let query = "SELECT ?a { { SELECT * { VALUES ?a { :n :f } ?a :emb ?v
+        SERVICE nrv:search { ?v nrv:near ?v ; nrv:k 2 } } } FILTER(?a = :n) }";
+    let written = world.answer_by(query, as_written());
+    assert_eq!(world.answer(query, None), written);
+}
+
+/// Spec: `QueryOptions::as_written`: no FILTER is moved, so an OPTIONAL's call is made for each row on its left. `:m`
+/// has an endpoint that is down.
+#[test]
+fn as_written_an_optional_call_is_made_for_rows_that_do_not_pass() {
+    let world = World::new(UP, Some(DOWN), 0);
+    let query = "SELECT ?a ?c { ?a :emb ?v ; :ep ?ep OPTIONAL { SERVICE ?ep { ?a :q ?c } } FILTER(?a = :n) }";
+    assert_eq!(world.answer(query, None), (Ok("n on".to_owned()), 1));
+    let options = QueryOptions {
+        as_written: true,
+        ..QueryOptions::default()
+    };
+    let down = "SERVICE call failed: the endpoint is down";
+    assert_eq!(world.answer_by(query, options).0, Err(down.to_owned()));
+}
+
+/// Spec: docs/ops/http-api.md, `budgets.query_memory`: what a query holds is charged to it. The call leaves only `:f`, which
+/// doesn't pass, so no room is taken for the 10,000 hits the search may give.
+#[test]
+fn a_search_after_a_call_that_leaves_no_passing_row_takes_no_room() {
+    let world = World::new(UP, None, 0);
+    let search = "SERVICE nrv:search { ?v nrv:near \"[1.0, 0.0]\"^^nrv:vector ; nrv:k 10000 }";
+    let group = format!("?a :is ?i . SERVICE <{UP}> {{ ?a :q :of }} {search}");
+    let query = format!("SELECT ?a {{ {{ SELECT * {{ {group} }} }} FILTER(?a = :n) }}");
+    let memory = nrese_exec::Envelope::new(None, None);
+    let options = QueryOptions {
+        resources: nrese_sparql::Resources {
+            memory: memory.clone(),
+            ..Default::default()
+        },
+        ..QueryOptions::default()
+    };
+    assert_eq!(world.answer_by(&query, options), (Ok(String::new()), 1));
+    assert!(memory.peak() < 100_000, "{} bytes", memory.peak());
+}
+
+/// Spec: docs/ops/http-api.md, `explain=true`, `rows`. A small count of one pattern says nothing of the rows of its group: `?i :named :one`
+/// has one, the group one for each of the 200 items. Where a VALUES gives the items, no other is read. Where nothing does and
+/// no row passes, the answer is empty.
+#[test]
+fn a_group_with_one_small_pattern_starts_from_its_values() {
+    let world = World::new(UP, None, 200);
+    let star = "?i :named :one . ?a :is ?i ; :emb ?v ; :ep ?ep .";
+    let call = "SERVICE ?ep { ?a :q ?c }";
+    for (group, filter, answer) in [
+        (format!("{star} {call} {SEARCH}"), "?a = :none", ""),
+        (format!("{star} {SEARCH}"), "?a = :none", ""),
+        (
+            format!("VALUES ?a {{ :n :f :i1 }} {star} {call} {SEARCH}"),
+            "?a = :none",
+            "",
+        ),
+        (
+            format!("VALUES ?a {{ :n :f :i1 }} {star} {call} {SEARCH}"),
+            "?a = :n",
+            "n",
+        ),
+        (
+            format!("VALUES ?a {{ :n :f :i1 }} {star} {SEARCH}"),
+            "isIRI(?ep)",
+            "n",
+        ),
+    ] {
+        let query = format!("SELECT ?a {{ {{ SELECT * {{ {group} }} }} FILTER({filter}) }}");
+        assert_eq!(
+            world.answer(&query, None).0,
+            Ok(answer.to_owned()),
+            "{group}"
+        );
+        let query = SparqlParser::new()
+            .parse_query(&format!("{PREFIXES}{query}"))
+            .unwrap();
+        let options = QueryOptions {
+            services: Some(Services(world.far.clone())),
+            ..QueryOptions::default()
+        };
+        let ran = explain_query(&world.local.snapshot(), &query, &options).unwrap();
+        let most = ran.steps.iter().max_by_key(|step| step.rows).unwrap();
+        let few = most.rows <= 11 || !group.starts_with("VALUES");
+        assert!(few, "{group}: {} {}", most.operator, most.rows);
+    }
 }
 
 /// Spec: SPARQL 1.1 §18.5: as for the places above, where another part stands between the call and an

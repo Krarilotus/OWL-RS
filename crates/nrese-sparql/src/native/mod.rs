@@ -3015,10 +3015,7 @@ impl<'a> Context<'a> {
         let part = std::slice::from_ref(pattern);
         if with_service(pattern) {
             self.eval_by(pattern, |_| self.eval_with_service(pattern, Some(filter)))
-        } else if !self.as_written
-            && passing::calls_endpoint(pattern)
-            && self.none_passes(part, filter.0, false)?
-        {
+        } else if passing::calls_endpoint(pattern) && self.none_passes(part, filter.0, false)? {
             self.eval_by(pattern, |_| self.emptied(part, false))
         } else {
             self.eval(pattern)
@@ -3050,8 +3047,7 @@ impl<'a> Context<'a> {
                 };
                 let left = match filter {
                     Some((filter, above)) => {
-                        let each =
-                            |rows: &Solutions| above(rows) && vectors::finds_each(right, rows);
+                        let each = |rows: &Solutions| above(rows) && self.finds_each(right, rows);
                         let mut rows = self.eval_under(left, (filter, &each))?;
                         self.some_pass(&mut rows, left, (filter, &each))?;
                         rows
@@ -3175,7 +3171,8 @@ impl<'a> Context<'a> {
                     self.filter(solutions, expr)
                 }
                 other => {
-                    let solutions = match with_service(other) {
+                    // As written, the filter is asked of the group's rows alone.
+                    let solutions = match with_service(other) && !self.as_written {
                         true => self.eval_under(other, (expr, &|_| true))?,
                         false => self.eval(other)?,
                     };
