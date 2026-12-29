@@ -64,7 +64,6 @@ pub enum BulkMode {
 /// it interned stay unreferenced in the dictionary, as with an aborted transaction.
 pub struct BulkLoad<'e> {
     engine: &'e Inner,
-    told: Told,
     mode: BulkMode,
     batches: Mutex<Batches>,
     /// Quads per spilled chunk, if the load spills past its memory budget.
@@ -108,7 +107,6 @@ impl<'e> BulkLoad<'e> {
             .map(|budget| (budget as usize / 3 / size_of::<EncodedQuad>()).max(1));
         Self {
             engine,
-            told: None,
             mode,
             batches: Mutex::default(),
             chunk,
@@ -255,11 +253,6 @@ impl<'e> BulkLoad<'e> {
         self.finish_with(|_| Ok(None))
     }
 
-    /// The load says what became of it in `told`.
-    pub fn tell(&mut self, told: Arc<OutcomeCell>) {
-        self.told = Some(told);
-    }
-
     /// [`finish`](Self::finish), calling `before_publish` once the load is known to publish,
     /// under its writer slot and before anything of the new version is written (its
     /// checkpoint) or served. A load that changes nothing, or fails before, doesn't call it;
@@ -272,7 +265,7 @@ impl<'e> BulkLoad<'e> {
         let prepared = self.prepare_with(before_publish)?;
         let certificate = prepared.snapshot().certificate().cloned();
         prepared
-            .adopt(certificate)
+            .adopt(certificate, None)
             .map(|finished| finished.summary())
     }
 
@@ -293,7 +286,6 @@ impl<'e> BulkLoad<'e> {
         }
         let Self {
             engine,
-            told,
             _slot,
             mode,
             batches,
@@ -314,7 +306,6 @@ impl<'e> BulkLoad<'e> {
         let started = Instant::now();
         let hold = WriteHold {
             engine,
-            told,
             _huge_pages,
             slot: _slot,
         };
@@ -659,7 +650,6 @@ impl Stamp {
 
 struct WriteHold<'e> {
     engine: &'e Inner,
-    told: Told,
     _huge_pages: HugePagesPhase,
     slot: MutexGuard<'e, ()>,
 }
@@ -702,11 +692,6 @@ impl<'e> Prepared<'e> {
         super::WriterHeld::new()
     }
 
-    /// Its adoption says what became of it in `told`.
-    pub fn tell(&mut self, told: Arc<OutcomeCell>) {
-        self.hold.told = Some(told);
-    }
-
     /// Rebuilds the inferred stack over this version under the same writer hold. For a
     /// staged load, compile the program with [`BulkLoad::intern`] before preparing the
     /// load so the terms are in the prefix. The rebuild takes over that prefix and its
@@ -736,7 +721,7 @@ impl<'e> Prepared<'e> {
     /// The installed version carries `certificate` (`None` leaves it uncertified).
     /// The engine treats the certificates as opaque. The caller must ensure that
     /// the final certificate states the same facts about the rows as the one used
-    /// to read the prepared snapshot.
+    /// to read the prepared snapshot. What became of it is said in `told`.
     ///
     /// ```compile_fail
     /// # fn publish(prepared: nrese_engine::Prepared<'_>) {
@@ -746,6 +731,7 @@ impl<'e> Prepared<'e> {
     pub fn adopt(
         self,
         certificate: Option<super::Certificate>,
+        told: Option<Arc<OutcomeCell>>,
     ) -> EngineResult<super::Finished<'e>> {
         let Self {
             snapshot,
@@ -756,7 +742,6 @@ impl<'e> Prepared<'e> {
         } = self;
         let WriteHold {
             engine,
-            told,
             _huge_pages,
             slot,
         } = hold;
@@ -935,14 +920,14 @@ fn adopt_staged(
     data.certificate = certificate;
     // All of our asserted-map holders are gone before the file can be opened for completion.
     drop(snapshot);
-    let adopted = image.adopt(&data.inferred, &mut || {
+    image.told.clone_from(told);
+    let path = image.adopt(&data.inferred, &mut || {
         let times = stamp.take(shared);
         // The file is whole and about to get its name.
         say(told, Outcome::Unknown);
         data.committed_micros = times.0;
         times
-    });
-    let path = adopted.inspect_err(|error| not_kept(told, error))?;
+    })?;
     shared
         .checkpoints
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -981,7 +966,7 @@ fn publish_whole(
     };
     #[cfg(test)]
     read_checkpoint_candidate(&snapshot);
-    let written = commit_image(durable, data.revision, || {
+    let (path, mut image) = commit_image(durable, data.revision, told, || {
         checkpoint::write_stamped(
             durable.root(),
             &snapshot,
@@ -993,8 +978,7 @@ fn publish_whole(
                 times
             },
         )
-    });
-    let (path, mut image) = written.inspect_err(|error| not_kept(told, error))?;
+    })?;
     shared
         .checkpoints
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1058,19 +1042,14 @@ fn install_version(
     Ok(())
 }
 
-/// A file that failed before it had its name, proven absent ([`CommitImage::write_error`]).
-fn not_kept(told: &Told, error: &EngineError) {
-    if !matches!(error, EngineError::CommitUnsettled { .. }) {
-        say(told, Outcome::NotApplied);
-    }
-}
-
-fn commit_image(
-    durable: &Durable,
+fn commit_image<'e>(
+    durable: &'e Durable,
     revision: u64,
+    told: &Told,
     write: impl FnOnce() -> EngineResult<PathBuf>,
-) -> EngineResult<(PathBuf, CommitImage<'_>)> {
-    let image = CommitImage::begin(durable, revision)?;
+) -> EngineResult<(PathBuf, CommitImage<'e>)> {
+    let mut image = CommitImage::begin(durable, revision)?;
+    image.told.clone_from(told);
     let path = write().map_err(|error| image.write_error(error))?;
     Ok((path, image))
 }
@@ -1082,6 +1061,8 @@ fn commit_image(
 struct CommitImage<'e> {
     durable: &'e Durable,
     revision: u64,
+    /// Told "not applied" where the fence is lifted without an install.
+    told: Told,
     prefix: Option<checkpoint::Prefix>,
     map: Option<crate::mapped::Map>,
     retained_map: bool,
@@ -1100,6 +1081,7 @@ impl<'e> CommitImage<'e> {
         let image = Self {
             durable,
             revision,
+            told: None,
             prefix: None,
             map: None,
             retained_map: false,
@@ -1197,6 +1179,7 @@ impl Drop for CommitImage<'_> {
                 Ok(false)
             )
         {
+            say(&self.told, Outcome::NotApplied);
             self.installed();
         }
     }
@@ -1245,7 +1228,6 @@ impl<'e> Rematerialisation<'e> {
             load: None,
             hold: WriteHold {
                 engine,
-                told: None,
                 _huge_pages: HugePagesPhase::begin(),
                 slot,
             },
@@ -1265,11 +1247,6 @@ impl<'e> Rematerialisation<'e> {
     /// Proof that this rematerialisation holds the writer slot.
     pub fn writer(&self) -> super::WriterHeld<'_> {
         super::WriterHeld::new()
-    }
-
-    /// The rebuild says what became of it in `told`.
-    pub fn tell(&mut self, told: Arc<OutcomeCell>) {
-        self.hold.told = Some(told);
     }
 
     /// Replaces the inferred stack with `inferred` (in the default graph). Statements that
@@ -1296,7 +1273,7 @@ impl<'e> Rematerialisation<'e> {
         certificate: Option<super::Certificate>,
     ) -> EngineResult<super::Finished<'e>> {
         self.prepare(inferred, reading, certificate.clone())?
-            .adopt(certificate)
+            .adopt(certificate, None)
     }
 
     /// Builds the final inferred stack and its reading before publishing. The prepared

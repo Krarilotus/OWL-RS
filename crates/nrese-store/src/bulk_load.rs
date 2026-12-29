@@ -252,8 +252,7 @@ pub(crate) fn bulk_load(
         true => BulkMode::Replace,
         false => BulkMode::Append,
     };
-    let mut load = engine.try_bulk_load(mode)?;
-    load.tell(run.publication.cell(receipt));
+    let load = engine.try_bulk_load(mode)?;
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::BEFORE_LOAD_READS);
     let blank_nodes = BlankNodeScope::new(engine.snapshot().revision());
@@ -334,6 +333,7 @@ pub(crate) fn bulk_load(
             }
             let certificate = load.snapshot().certificate().cloned();
             quad_count = load.snapshot().len_in(ReadModel::Asserted);
+            let told = Some(run.publication.cell(receipt));
             #[cfg(test)]
             let adopted = match crate::service::hooks::REFUSE_PUBLICATION.take() {
                 true => {
@@ -341,10 +341,10 @@ pub(crate) fn bulk_load(
                     let refused = std::io::Error::other("the publication was refused (a test's)");
                     Err(StoreError::Io(refused))
                 }
-                false => load.adopt(certificate).map_err(StoreError::from),
+                false => load.adopt(certificate, told).map_err(StoreError::from),
             };
             #[cfg(not(test))]
-            let adopted = load.adopt(certificate).map_err(StoreError::from);
+            let adopted = load.adopt(certificate, told).map_err(StoreError::from);
             // Refused: withdrawn before anything else, the writer's place free again.
             if let (Some(collector), Err(_)) = (&collector, &adopted)
                 && run.publication.outcome() == Outcome::NotApplied
@@ -354,8 +354,8 @@ pub(crate) fn bulk_load(
             adopted
         })
         .map(|finished| finished.summary());
-    let published = run.publication.installed();
-    let repaired = (published || summary.is_ok()).then(|| repairs.finish());
+    let served = run.publication.outcome().served().is_some();
+    let repaired = served.then(|| repairs.finish());
     let repaired = repaired.unwrap_or_default();
     progress.repaired.store(repaired.count, Ordering::Relaxed);
     #[cfg(test)]
@@ -366,11 +366,8 @@ pub(crate) fn bulk_load(
     // The list follows the load: listed where the load is in the store (a no-op load too);
     // otherwise withdrawn above where it was refused, or waiting for the next open where
     // that is unknown.
-    let quarantined = match (collector, &summary) {
-        (Some(collector), Ok(_)) => collector.commit(),
-        (Some(collector), Err(error)) if published && !error.is_unsettled() => collector.commit(),
-        _ => Default::default(),
-    };
+    let quarantined = collector.filter(|_| served).map(|list| list.commit());
+    let quarantined = quarantined.unwrap_or_default();
     // Told also where a later step of an installed load failed: its list is kept.
     if quarantined.count > 0 {
         tracing::warn!(
@@ -384,7 +381,7 @@ pub(crate) fn bulk_load(
     let summary = summary?;
     Ok(BulkLoadReport {
         revision: summary.revision,
-        published,
+        published: run.publication.installed(),
         parsed,
         inserted: summary.inserted,
         deleted: summary.deleted,

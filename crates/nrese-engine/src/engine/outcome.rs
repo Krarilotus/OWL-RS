@@ -1,11 +1,12 @@
 //! What became of one step that writes: a commit, a load, a rebuild or a change of reading.
 //!
 //! The engine alone knows, and says it at each point where it is decided. So nobody works it out
-//! afterwards from silence or from an error's kind. *Unknown* covers what the log calls poisoned:
-//! from just before the step can have an effect until its version is in, or until the engine has
-//! proven that nothing of it was kept. A panic, a failed sync or a lost worker leaves it there.
+//! afterwards from silence or from an error's kind. *Unknown* lasts from just before the step can
+//! have an effect until its version is in, or until the engine has proven that nothing of it was
+//! kept: a panic, a failed sync or a lost worker leaves it there. The log is poisoned meanwhile. It
+//! can also be poisoned by a step that is "not applied": one for which no new segment could start.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -34,13 +35,17 @@ impl Outcome {
 /// Where the engine says one step's [`Outcome`], and its caller reads it at any time, whether or
 /// not the step returned. Not to be given to a second step.
 #[derive(Debug, Default)]
-pub struct OutcomeCell(AtomicU64);
+pub struct OutcomeCell {
+    state: AtomicU8,
+    /// Written before the state that has one.
+    revision: AtomicU64,
+}
 
 impl OutcomeCell {
     pub fn read(&self) -> Outcome {
-        let word = self.0.load(Ordering::Acquire);
-        let revision = word >> 3;
-        match word & 7 {
+        let state = self.state.load(Ordering::Acquire);
+        let revision = self.revision.load(Ordering::Relaxed);
+        match state {
             0 => Outcome::NotApplied,
             1 => Outcome::Unchanged { revision },
             2 => Outcome::Installed { revision },
@@ -49,16 +54,17 @@ impl OutcomeCell {
         }
     }
 
-    /// One store: no lock, no allocation, no I/O, as the locks of the swap are held.
+    /// Two stores: no lock, no allocation, no I/O, as the locks of the swap are held.
     fn say(&self, outcome: Outcome) {
-        let word = match outcome {
-            Outcome::NotApplied => 0,
-            Outcome::Unchanged { revision } => revision << 3 | 1,
-            Outcome::Installed { revision } => revision << 3 | 2,
-            Outcome::StoredUnserved { revision } => revision << 3 | 3,
-            Outcome::Unknown => 7,
+        let (state, revision) = match outcome {
+            Outcome::NotApplied => (0, 0),
+            Outcome::Unchanged { revision } => (1, revision),
+            Outcome::Installed { revision } => (2, revision),
+            Outcome::StoredUnserved { revision } => (3, revision),
+            Outcome::Unknown => (4, 0),
         };
-        self.0.store(word, Ordering::Release);
+        self.revision.store(revision, Ordering::Relaxed);
+        self.state.store(state, Ordering::Release);
         #[cfg(test)]
         if let Outcome::Installed { revision } = outcome {
             crate::durability::fault::after_outcome(revision);

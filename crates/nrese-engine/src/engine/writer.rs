@@ -56,11 +56,6 @@ impl RecordWriter<'_> {
         self.0.reading()
     }
 
-    /// [`Transaction::install`].
-    pub fn install(&self, same_as: Option<TermId>, certificate: Option<Certificate>) {
-        self.0.install(same_as, certificate);
-    }
-
     /// [`Transaction::install_telling`].
     pub fn install_telling(
         &self,

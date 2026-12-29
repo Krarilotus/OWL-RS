@@ -34,7 +34,7 @@ pub(crate) use claim::{Evidence, RulesEntailment};
 
 mod receipt;
 mod system_store;
-pub(crate) use receipt::severity;
+pub(crate) use receipt::{Install, severity};
 pub use receipt::{Publication, Receipt, ReceiptKind, RecordPublication, ShaclCause, WriteEffect};
 pub use system_store::SystemStore;
 
@@ -1038,9 +1038,10 @@ impl StoreService {
                     None,
                 );
             }
-            None => tx.install(
+            None => tx.install_telling(
                 None,
                 Some(service.read_basis(None, generation, None, None, receipt)),
+                None,
             ),
         }
         drop(tx);
@@ -2047,7 +2048,7 @@ impl StoreService {
             self.republication_receipt(tx.reading(), reading)
         };
         let withheld = self.invalidate_held(writer, receipt)?;
-        tx.install(reading, withheld);
+        tx.install_telling(reading, withheld, None);
         Ok(())
     }
 
@@ -2138,7 +2139,7 @@ impl StoreService {
         publication: Option<&RecordPublication>,
     ) -> StoreResult<u64> {
         self.refuse_on_replica()?;
-        let mut rematerialisation = self.engine.try_rematerialisation()?;
+        let rematerialisation = self.engine.try_rematerialisation()?;
         self.forget_marker(rematerialisation.writer())?;
         #[cfg(test)]
         hooks::run(&hooks::BEFORE_CLEAR_PUBLICATION);
@@ -2146,18 +2147,17 @@ impl StoreService {
         let record = publication.unwrap_or(&own);
         let base = rematerialisation.base();
         let bare = Certificate::bare(base, false) && !self.dl.active();
-        let basis: Option<nrese_engine::Certificate> =
-            if bare && base.shares_equality(&base.stored()) {
-                base.certificate().cloned()
-            } else {
-                let receipt = self.rebuild_receipt();
-                rematerialisation.tell(record.cell(receipt));
-                let generation = self.supports.generation();
-                let basis = self.read_basis(None, generation, None, None, receipt);
-                Some(basis.under((false, false)))
-            };
+        let (basis, told) = if bare && base.shares_equality(&base.stored()) {
+            (base.certificate().cloned(), None)
+        } else {
+            let receipt = self.rebuild_receipt();
+            let generation = self.supports.generation();
+            let basis = self.read_basis(None, generation, None, None, receipt);
+            let basis: nrese_engine::Certificate = basis.under((false, false));
+            (Some(basis), Some(record.cell(receipt)))
+        };
         let finished = (rematerialisation.prepare(Vec::new(), None, basis.clone()))
-            .and_then(|prepared| prepared.adopt(basis));
+            .and_then(|prepared| prepared.adopt(basis, told));
         let finished = record.told(finished.map_err(StoreError::from))?;
         self.dl.set_active(false, false);
         Ok(finished.summary().inferred_deleted)
@@ -4581,7 +4581,7 @@ impl StoreService {
         self.refuse_on_replica()?;
         let rules = &self.program(program.into());
         let started = std::time::Instant::now();
-        let mut rematerialisation = self.engine.try_rematerialisation()?;
+        let rematerialisation = self.engine.try_rematerialisation()?;
         let asserted = rematerialisation
             .base()
             .len_in(nrese_engine::ReadModel::Asserted);
@@ -4738,9 +4738,8 @@ impl StoreService {
         let record = record.under(mode);
         let own = RecordPublication::default();
         let publication = publication.unwrap_or(&own);
-        rematerialisation.tell(publication.cell(receipt));
         let finished = (rematerialisation.prepare(closure.inferred, reading, Some(record.clone())))
-            .and_then(|prepared| prepared.adopt(Some(record)));
+            .and_then(|prepared| prepared.adopt(Some(record), Some(publication.cell(receipt))));
         let finished = publication.told(finished.map_err(StoreError::from))?;
         self.dl.set_active(mode.0, mode.1);
         let summary = finished.summary();

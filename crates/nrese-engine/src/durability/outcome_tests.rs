@@ -40,26 +40,26 @@ fn noted(
 fn load(engine: &Engine, told: Told) -> Result<(), EngineError> {
     let load = engine.bulk_load(BulkMode::Append);
     load.add(&[quad(2)]);
-    let mut prepared = load.prepare()?;
-    prepared.tell(told);
-    prepared.adopt(None).map(drop)
+    load.prepare()?.adopt(None, Some(told)).map(drop)
 }
 
 fn rebuild(engine: &Engine, told: Told) -> Result<(), EngineError> {
-    let mut rebuild = engine.rematerialisation();
-    rebuild.tell(told);
+    let rebuild = engine.rematerialisation();
     let first = rebuild.base().lookup_quad(quad(1).as_ref()).unwrap();
     let inferred = EncodedTriple {
         subject: first.subject,
         predicate: first.predicate,
         object: TermId::inline_integer(7).unwrap(),
     };
-    rebuild.finish(vec![inferred]).map(drop)
+    let prepared = rebuild.prepare(vec![inferred], None, None)?;
+    prepared.adopt(None, Some(told)).map(drop)
 }
 
+/// Its log starts a new segment at every commit.
 fn mapped() -> EngineConfig {
     let mut config = config();
     config.durability.map_checkpoints = true;
+    config.durability.wal_segment_bytes = 1;
     config
 }
 
@@ -118,6 +118,12 @@ fn a_step_on_disk_says_what_became_of_it() {
             Unknown,
         ),
         (
+            "a commit whose log can't start a new segment",
+            || fault::FAIL_ROTATE.set(true),
+            small,
+            NotApplied,
+        ),
+        (
             "a commit whose record can't be written",
             || fault::FAIL_RECORD_WRITE.set(true),
             small,
@@ -136,9 +142,7 @@ fn a_step_on_disk_says_what_became_of_it() {
             |e, t| {
                 let load = e.bulk_load(BulkMode::Append);
                 load.add(&[quad(1)]);
-                let mut prepared = load.prepare()?;
-                prepared.tell(t);
-                prepared.adopt(None).map(drop)
+                load.prepare()?.adopt(None, Some(t)).map(drop)
             },
             unchanged,
         ),
@@ -202,6 +206,7 @@ fn a_step_on_disk_says_what_became_of_it() {
         }
         let served = (contents(&engine), engine.snapshot().len());
         for point in [
+            &fault::FAIL_ROTATE,
             &fault::FAIL_RECORD_WRITE,
             &fault::PANIC_IN_COMMIT_PUBLISH,
             &fault::FAIL_DIR_SYNC,

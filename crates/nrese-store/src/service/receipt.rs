@@ -86,19 +86,29 @@ pub struct Publication(Arc<Install>);
 #[derive(Default)]
 pub struct RecordPublication(Arc<Install>);
 
+impl std::ops::Deref for RecordPublication {
+    type Target = Install;
+
+    fn deref(&self) -> &Install {
+        &self.0
+    }
+}
+
+/// The record of one step that writes; a write's ticket holds its own.
 #[derive(Debug, Default)]
-struct Install {
+pub struct Install {
     receipt: OnceLock<Receipt>,
     /// What the engine says of the step.
     cell: Arc<OutcomeCell>,
-    /// A later step put the state before it back in ([`RecordPublication::rolled_back`]).
+    /// A later step put the state before it back in ([`Self::rolled_back`]).
     rolled_back: AtomicBool,
-    /// The route told its result by it ([`RecordPublication::told`]).
+    /// The route told its result by it ([`Self::told`]).
     told: AtomicBool,
 }
 
 impl Install {
-    fn effect(&self) -> WriteEffect {
+    /// The step's effect, before its route's end ([`Self::read`]).
+    pub(crate) fn effect(&self) -> WriteEffect {
         match self.cell.read() {
             Outcome::Installed { revision } if !self.rolled_back.load(Ordering::Acquire) => {
                 WriteEffect::Published {
@@ -111,6 +121,43 @@ impl Install {
             }
             _ => WriteEffect::NothingPublished,
         }
+    }
+
+    /// The cell for the one step this records, which publishes under `receipt`.
+    pub(crate) fn cell(&self, receipt: Receipt) -> Arc<OutcomeCell> {
+        (self.receipt.set(receipt)).expect("one step per record");
+        Arc::clone(&self.cell)
+    }
+
+    /// `result` as its route tells it, called once at the route's end, whether or not anybody
+    /// waits for the answer: an error after the install says so.
+    pub(crate) fn told<T>(&self, result: crate::StoreResult<T>) -> crate::StoreResult<T> {
+        let installed = self.read().revision();
+        result.map_err(|error| match installed {
+            Some(revision) => StoreError::installed(revision, error),
+            None => error,
+        })
+    }
+
+    /// The step's effect, as its route reads it at its end.
+    pub(crate) fn read(&self) -> WriteEffect {
+        self.told.store(true, Ordering::Relaxed);
+        self.effect()
+    }
+
+    /// Whether the install happened, for a step before the route's end ([`Self::told`]).
+    pub(crate) fn installed(&self) -> bool {
+        self.effect().revision().is_some()
+    }
+
+    /// What the engine says of the step, taken back or not.
+    pub(crate) fn outcome(&self) -> Outcome {
+        self.cell.read()
+    }
+
+    /// The state before the step is in again: the request's answer tells no effect.
+    pub(crate) fn rolled_back(&self) {
+        self.rolled_back.store(true, Ordering::Release);
     }
 }
 
@@ -137,53 +184,8 @@ impl Publication {
         self.0.effect()
     }
 
-    /// What the engine says of the step, taken back or not.
     pub(crate) fn outcome(&self) -> Outcome {
-        self.0.cell.read()
-    }
-}
-
-impl RecordPublication {
-    /// The cell for the one step this records, which publishes under `receipt`.
-    pub(crate) fn cell(&self, receipt: Receipt) -> Arc<OutcomeCell> {
-        (self.0.receipt.set(receipt)).expect("one step per record");
-        Arc::clone(&self.0.cell)
-    }
-
-    /// `result` as its route tells it, called once at the route's end, whether or not anybody
-    /// waits for the answer: an error after the install says so.
-    pub(crate) fn told<T>(&self, result: crate::StoreResult<T>) -> crate::StoreResult<T> {
-        let installed = self.read().revision();
-        result.map_err(|error| match installed {
-            Some(revision) => StoreError::installed(revision, error),
-            None => error,
-        })
-    }
-
-    /// The step's effect, as its route reads it at its end.
-    pub(crate) fn read(&self) -> WriteEffect {
-        self.0.told.store(true, Ordering::Relaxed);
-        self.0.effect()
-    }
-
-    /// The step's effect before that.
-    pub(crate) fn effect(&self) -> WriteEffect {
-        self.0.effect()
-    }
-
-    /// Whether the install happened, for a step before the route's end ([`Self::told`]).
-    pub(crate) fn installed(&self) -> bool {
-        self.effect().revision().is_some()
-    }
-
-    /// What the engine says of the step, taken back or not.
-    pub(crate) fn outcome(&self) -> Outcome {
-        self.0.cell.read()
-    }
-
-    /// The state before the step is in again: the request's answer tells no effect.
-    pub(crate) fn rolled_back(&self) {
-        self.0.rolled_back.store(true, Ordering::Release);
+        self.0.outcome()
     }
 }
 

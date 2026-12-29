@@ -5,15 +5,15 @@ use nrese_engine::{CommitSummary, EngineError, Outcome, Transaction};
 use nrese_sparql::CancellationToken;
 
 use super::{MutationCommitReport, MutationError, MutationKind};
-use crate::{Receipt, RecordPublication, StoreError, WriteEffect};
+use crate::service::Install;
+use crate::{Receipt, StoreError, WriteEffect};
 
 type RightsHeld<'a> = std::sync::RwLockReadGuard<'a, Arc<crate::access::AccessState>>;
 
 const PENDING: u8 = 0;
 const COMMITTING: u8 = 1;
 const CANCELLED: u8 = 2;
-const ENTERED: u8 = 3;
-const ENDED: u8 = 4;
+const ENDED: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MutationState {
@@ -29,8 +29,8 @@ pub enum MutationState {
 struct Record {
     state: AtomicU8,
     report: OnceLock<MutationCommitReport>,
-    /// What became of the commit, once it is entered.
-    publication: RecordPublication,
+    /// What became of the commit.
+    publication: Install,
     /// A write has it ([`MutationTicket::claim`]).
     used: AtomicBool,
 }
@@ -153,16 +153,15 @@ impl MutationTicket {
         }
     }
 
-    /// The record at this instant, readable without taking a lock. What became of an entered commit is
-    /// the engine's to say; one it left with nothing kept has ended, once its work has.
+    /// The record at this instant, readable without taking a lock. What became of a commit is the
+    /// engine's to say.
     fn state(&self) -> MutationState {
         match self.record.state.load(Ordering::Acquire) {
             PENDING => MutationState::Pending,
             CANCELLED => MutationState::Cancelled,
-            COMMITTING => MutationState::Committing,
-            ENTERED => match self.record.publication.outcome() {
+            COMMITTING => match self.record.publication.outcome() {
                 Outcome::Installed { .. } | Outcome::Unchanged { .. } => MutationState::Published,
-                Outcome::NotApplied => MutationState::Ended,
+                Outcome::NotApplied => MutationState::Committing,
                 Outcome::Unknown | Outcome::StoredUnserved { .. } => MutationState::Entered,
             },
             _ => MutationState::Ended,
@@ -215,7 +214,6 @@ pub(super) fn publishing<'e>(
 ) -> Result<(CommitSummary, MutationCommitReport), EngineError> {
     let report = ticket.record.report.get_or_init(|| report);
     tx.tell(ticket.record.publication.cell(receipt));
-    ticket.record.state.store(ENTERED, Ordering::Release);
     let summary = commit(tx)?;
     Ok((summary, report.clone().committed(summary.revision)))
 }
@@ -286,15 +284,15 @@ mod tests {
     }
 
     /// Spec (docs/ops/http-api.md, "whether it was applied is unknown"): a commit the engine refused
-    /// with nothing of it kept has ended, and isn't told as one whose outcome is unknown.
+    /// with nothing of it kept isn't told as one whose outcome is unknown.
     #[test]
-    fn a_commit_refused_with_nothing_kept_has_ended_and_one_that_may_be_kept_is_unknown() {
+    fn a_commit_is_told_as_unknown_only_where_something_of_it_may_be_kept() {
         use nrese_engine::NoteError::{Refused, Unknown};
         type Noted = fn() -> Result<(), nrese_engine::NoteError>;
         let rows: [(Noted, MutationState, Option<u64>); 3] = [
             (
                 || Err(Refused(std::io::Error::other("a test's"))),
-                MutationState::Ended,
+                MutationState::Committing,
                 None,
             ),
             (
