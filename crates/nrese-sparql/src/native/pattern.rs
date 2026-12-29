@@ -41,7 +41,7 @@ pub struct PatternLimits {
 }
 
 impl PatternLimits {
-    /// A list of some 29,000 words, whose build reserves 265 MiB; and what takes under a second, by
+    /// A list of some 29,000 words, whose build reserves 265 MiB; and what takes about a second, by
     /// measurement of the slowest found.
     pub const DEFAULT: Self = Self {
         text: 1 << 18,
