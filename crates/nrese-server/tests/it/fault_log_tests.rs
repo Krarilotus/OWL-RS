@@ -358,6 +358,40 @@ async fn a_quarantine_is_told_once_by_the_rebuild_and_once_by_a_later_start() ->
     Ok(())
 }
 
+/// Spec (`Catalog::create`): a creation derives its repository's inferences once, before it
+/// is given its name; the open under its name finds them current and derives nothing, under
+/// each reasoning.
+#[test]
+fn a_creation_derives_its_inferences_once() -> TestResult {
+    let mut wrong = Vec::new();
+    for reasoning in ["owl2-rl", "owl2-dl", "owl2-ql"] {
+        let dir = tempfile::tempdir()?;
+        let state = test_state_with_store_config(
+            StoreConfig::on_disk(dir.path()),
+            PolicyConfig::default(),
+            ReasonerConfig::default(),
+        )?;
+        let settings = RepositorySettings {
+            reasoning: Some(reasoning.to_owned()),
+            ..RepositorySettings::default()
+        };
+        let (log, guard) = Log::start_at(tracing::Level::INFO);
+        state.repositories().create("made", settings)?;
+        drop(guard);
+        let lines = log.lines();
+        let count = |text: &str| lines.iter().filter(|line| line.contains(text)).count();
+        let counted = [
+            count("deriving the inferences"),
+            count("inferred stack rematerialised"),
+        ];
+        if counted != [1, 1] {
+            wrong.push(format!("{reasoning}: {counted:?}: {lines:#?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
 /// One stated statement.
 const STATED: &str = "INSERT DATA {
     <http://example.org/a> <http://example.org/p> <http://example.org/b> }";

@@ -21,7 +21,10 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
   `wal-archive/`, with [`store.wal_archive`](config-reference.md#store.wal_archive) on).
 - One process at a time opens a data directory. A second server or offline command on it fails
   at start ([data directory locked](#err-data-directory-locked)). Don't put a data directory on
-  NFS, where Linux emulates the lock in a way any other close of the file releases.
+  NFS, where Linux emulates the lock in a way any other close of the file releases. Its folder
+  `repositories/` has a lock of its own, `~lock`, so two data directories that share that folder
+  (by a link, say) aren't served twice: the second server doesn't start, or can't create a
+  repository there, and its message names the folder.
 - Opening a store creates the data directory and any missing directory above it, and syncs
   each one's name. If a holding directory can't be synced (one this process can't read, for
   example), the open is refused, so create the data directory beforehand.

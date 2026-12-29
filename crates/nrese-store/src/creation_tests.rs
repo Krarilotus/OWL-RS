@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use crate::catalog::tests::{Step, arm};
 use crate::catalog::{Catalog, CatalogError, Removal, RepositorySettings};
 
 /// The id the tests create.
@@ -95,6 +96,8 @@ fn arm_stop(step: &str) {
         "settings" => crate::metadata::tests::at_write_of(crate::catalog::SETTINGS_FILE, || {
             std::process::exit(STOPPED)
         }),
+        "renamed" => arm(Step::Renamed, || std::process::exit(STOPPED)),
+        "synced" => arm(Step::Synced, || std::process::exit(STOPPED)),
         other => panic!("no stop {other}"),
     }
 }
@@ -251,4 +254,110 @@ fn a_folder_of_repositories_shared_by_two_data_directories_is_served_once() {
     assert_eq!(repository.settings.read().title.as_deref(), Some(TITLE));
     drop(catalog);
     assert_eq!(after_a_start(first.path(), ID), Shown::Whole);
+}
+
+/// The failure a test's step stands for.
+fn failed() -> Result<(), CatalogError> {
+    Err(CatalogError::Store("failed (a test's)".to_owned()))
+}
+
+/// Spec (`Catalog::create`): a creation whose rename fails leaves nothing visible: it is told as
+/// it is, nothing is left under its staging name, and the next start finds no such repository.
+#[test]
+fn a_creation_whose_rename_fails_leaves_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repositories");
+    {
+        let catalog = on_disk(dir.path());
+        arm(Step::Rename, failed);
+        let created = catalog.create(ID, settings());
+        assert!(
+            matches!(&created, Err(CatalogError::Store(why)) if why.contains("a test's")),
+            "the rename's failure told as it is: {created:?}"
+        );
+        assert!(catalog.unavailable(ID).is_none(), "listed");
+    }
+    assert!(!root.join(ID).exists(), "a folder of its name");
+    let staged = root.join(format!("{}~{ID}", crate::removal::TRASH));
+    assert!(!staged.exists(), "its staging folder stayed");
+    assert_eq!(after_a_start(dir.path(), ID), Shown::None);
+}
+
+/// Spec (`Catalog::create`): from its rename on, a creation is never taken back. Where the sync
+/// after the rename fails, it isn't known whether it was created; where its open under its own
+/// name fails, it is created and can't be opened now. Either way it is listed as unavailable,
+/// saying what the next start does, and its id stays taken; the next start opens it whole. A
+/// DELETE removes it, and a creation of the id after that is whole.
+#[test]
+fn a_creation_that_fails_after_its_rename_is_listed_and_whole_after_a_start() {
+    let mut wrong = Vec::new();
+    for (what, step, told) in [
+        (
+            "the sync after its rename",
+            Step::Renamed,
+            "isn't known whether",
+        ),
+        (
+            "its open",
+            Step::Synced,
+            "is created, but it can't be opened now",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let catalog = on_disk(dir.path());
+            arm(step, failed);
+            let created = catalog.create(ID, settings());
+            let kind = match (step, &created) {
+                (Step::Renamed, Err(CatalogError::Unsettled(why))) => why.contains(told),
+                (Step::Synced, Err(CatalogError::Store(why))) => why.contains(told),
+                _ => false,
+            };
+            if !kind {
+                wrong.push(format!("{what}: told {created:?}"));
+            }
+            let listed = catalog.unavailable(ID).unwrap_or_default();
+            if !listed.contains(told) || !listed.contains("The next start opens it") {
+                wrong.push(format!("{what}: listed as {listed:?}"));
+            }
+            let again = catalog.create(ID, settings());
+            if !matches!(again, Err(CatalogError::Conflict(_))) {
+                wrong.push(format!("{what}: created again: {again:?}"));
+            }
+        }
+        let shown = after_a_start(dir.path(), ID);
+        if shown != Shown::Whole {
+            wrong.push(format!("{what}: after a start {shown:?}"));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let catalog = on_disk(dir.path());
+            arm(step, failed);
+            let _ = catalog.create(ID, settings());
+            let removed = catalog.delete(ID);
+            let made = catalog.create(ID, settings());
+            if removed.is_err() || made.is_err() {
+                wrong.push(format!("{what}: removed {removed:?}, made again {made:?}"));
+            }
+        }
+        let shown = after_a_start(dir.path(), ID);
+        if shown != Shown::Whole {
+            wrong.push(format!(
+                "{what}: removed, made again, after a start {shown:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (`Catalog::create`): a creation stopped, as by a crash, right after its rename or right
+/// after the sync after it: the next start finds the whole repository.
+#[test]
+fn a_creation_stopped_after_its_rename_is_whole_after_a_start() {
+    for step in ["renamed", "synced"] {
+        let dir = tempfile::tempdir().unwrap();
+        drop(on_disk(dir.path()));
+        stopped_at(dir.path(), step);
+        assert_eq!(after_a_start(dir.path(), ID), Shown::Whole, "{step}");
+    }
 }
