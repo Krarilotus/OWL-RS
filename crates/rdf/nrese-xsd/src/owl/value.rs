@@ -491,7 +491,7 @@ mod tests {
         let huge = "9".repeat(60);
         let midnight = format!("24:00:00.{}", "0".repeat(30));
         let (year, months) = (format!("{huge}-02-28"), format!("P{huge}M"));
-        let rows: [(&str, &[&str], &[&str]); 15] = [
+        let rows: [(&str, &[&str], &[&str]); 18] = [
             ("error", &[], &["", "x"]),
             (
                 "date",
