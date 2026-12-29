@@ -102,7 +102,7 @@ pub(super) fn reference(
     let stop = &|| false;
     let invalid = match invalid {
         Some(invalid) => invalid,
-        None => query::ill_typed(at, stop).ok_or(StoreError::MaterialisationCancelled)?,
+        None => query::ill_typed(at, stop, None).map_err(super::stopped)?,
     };
     let charge =
         BuildCharge::start(at, Arc::new(Budget::unlimited()))?.expect("unlimited kept budget");
@@ -165,7 +165,7 @@ pub(super) fn decide_with_evidence(
     evidence: &(impl Evidence + Clone + 'static),
 ) -> StoreResult<QlAssessment> {
     check_stop(stop)?;
-    let invalid = query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?;
+    let invalid = query::ill_typed(snapshot, stop, None).map_err(super::stopped)?;
     let charge = BuildCharge::start(snapshot, Arc::new(Budget::unlimited()))?
         .expect("unlimited kept budget");
     decide_with_witness(

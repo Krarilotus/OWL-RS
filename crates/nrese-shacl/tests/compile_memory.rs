@@ -138,6 +138,48 @@ fn affected_chain(
     }
 }
 
+/// Spec (docs/design/shacl.md, commit gate): beside a SPARQL constraint a change in any graph
+/// counts, so none is left out, and the change is read where it is: 16,384 statements of 32 bytes in
+/// a graph outside the selection cost a validation without a focus node less than the slack.
+#[test]
+fn a_change_that_counts_whole_is_not_copied() {
+    if !measure::alone() {
+        return;
+    }
+    let engine = load_engine(
+        "@prefix ex: <http://example.com/> . @prefix sh: <http://www.w3.org/ns/shacl#> .
+         ex:S sh:targetSubjectsOf ex:missing ; sh:sparql [
+           sh:select \"SELECT $this ?failure WHERE { BIND(true AS ?failure) }\" ] .",
+    );
+    let before = engine.snapshot();
+    let graph = before
+        .lookup(NamedNodeRef::new_unchecked(SHAPES).into())
+        .expect("the shapes graph");
+    let shapes =
+        compile(&before, Selection::asserted(GraphSelector::Exact(graph))).expect("shapes");
+    let iri = NamedNodeRef::new_unchecked("http://example.com/x");
+    let mut tx = engine.transaction();
+    for i in 0..1_i64 << 14 {
+        let object = nrese_rdf::Literal::from(i);
+        tx.insert(QuadRef::new(
+            iri,
+            iri,
+            object.as_ref(),
+            GraphNameRef::from(iri),
+        ));
+    }
+    let changed: Vec<_> = tx.inserted().collect();
+    let after = tx.pending_snapshot();
+    let data = Selection::of(GraphSelector::Exact(TermId::DEFAULT_GRAPH));
+    let resources = Resources::default();
+    let (outcome, excess) = measure::measure_within(&resources.memory, || {
+        validate_changes(&before, &after, &shapes, data, &changed, &resources)
+            .map(|report| (report.results.len(), report.failures.len()))
+    });
+    assert!(matches!(outcome, Ok((0, 0))), "{outcome:?}");
+    assert!(excess < WALK_SLACK, "{excess} bytes beyond the charge");
+}
+
 /// Spec: all affected sets held at once count against the call's envelope.
 #[test]
 fn the_change_walk_charges_the_sets_it_holds() {

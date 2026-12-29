@@ -16,6 +16,6 @@ mod ranges;
 mod tests;
 mod theory;
 
-pub use json::json_lexical_space;
+pub use json::{Ask, json_lexical_space};
 pub use ranges::{Eval, Ranges};
 pub(crate) use theory::{DataVar, DatatypeTheory, Verdict};
