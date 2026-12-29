@@ -689,8 +689,8 @@ struct Justified {
     /// false, either may name a statement too many, and `union` may lack some.
     #[serde(skip_serializing_if = "Option::is_none")]
     statements: Option<Vec<JustifiedStatement>>,
-    /// Whether the answer is exact (no budget or limit cut it short; under `owl2-dl` only
-    /// `one` can be).
+    /// Whether the answer is exact (no budget or limit cut it short; under `owl2-dl`, for
+    /// any mode but `one`, only where the rules alone decide the ontology).
     complete: bool,
     /// `one`, `top-k`, `all`: whether a proof from each set was checked against the rules.
     #[serde(skip_serializing_if = "Option::is_none")]
