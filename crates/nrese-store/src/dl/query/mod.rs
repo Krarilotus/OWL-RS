@@ -2437,6 +2437,10 @@ mod plain_tests;
 mod equality_names_tests;
 
 #[cfg(test)]
+#[path = "../every_reason_tests.rs"]
+mod every_reason_tests;
+
+#[cfg(test)]
 #[path = "../envelope_tests.rs"]
 mod envelope_tests;
 

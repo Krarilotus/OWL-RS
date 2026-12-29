@@ -1,0 +1,701 @@
+//! Spec (theorem PR1, OWL 2 Profiles §4.3; docs/design/owl2-dl.md §10): of a consistent ontology
+//! on the rules' route, the rules know every justification of a membership. Each part of it is
+//! on the route and consistent too, so they derive the membership from exactly the parts that
+//! entail it. The judge is the DL engines: they are asked of parts of the statements until every
+//! minimal one that entails the membership is found ([`Asked::every`]), without the rules.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId};
+use nrese_owl::Statement;
+use nrese_rdf::{NamedNode, NamedNodeRef, Term};
+use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
+
+use super::cancellation_tests::{Draw, MARK_PREFIXES, nightly};
+use crate::dl::entailment::{Entailed, entails};
+use crate::dl::source::{ANY, FRESH, StoreTerms, fresh_iri};
+use crate::dl::{bounds, consistency, gate};
+use crate::reasoning::JustificationMode;
+use crate::service::StatementJustification;
+use crate::{
+    MutationCommand, MutationPipeline, MutationTicket, ReadScope, Requester, SparqlUpdateRequest,
+    StoreConfig, StoreService,
+};
+
+const EX: &str = "urn:test:";
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const OWL: &str = "http://www.w3.org/2002/07/owl#";
+const CLASSES: [&str; 4] = [":A", ":B", ":C", ":D"];
+const PROPERTIES: [&str; 3] = [":p", ":q", ":r"];
+const INDIVIDUALS: [&str; 3] = [":a", ":b", ":c"];
+const DECLARED: &str = ":A a owl:Class . :B a owl:Class . :C a owl:Class . :D a owl:Class . \
+     :p a owl:ObjectProperty . :q a owl:ObjectProperty . :r a owl:ObjectProperty . \
+     :u a owl:DatatypeProperty . ";
+
+type Triple = [u64; 3];
+/// A set of statements, their terms as an explanation shows them.
+type Shown = BTreeSet<[String; 3]>;
+
+fn owl2_dl() -> ReasonerConfig {
+    ReasonerConfig::for_mode(ReasoningMode::Owl2Dl)
+}
+
+/// A store under `owl2-dl` with `data` committed; `None` where the commit is refused. `compact`:
+/// what equal names share is kept by one of them.
+fn store(data: &str, compact: bool) -> Option<Arc<StoreService>> {
+    store_with(owl2_dl(), data, compact)
+}
+
+fn store_with(reasoner: ReasonerConfig, data: &str, compact: bool) -> Option<Arc<StoreService>> {
+    let config = StoreConfig {
+        equality_by_representatives: compact,
+        equality_compact: compact,
+        ..StoreConfig::in_memory()
+    };
+    let store = Arc::new(StoreService::new(config).unwrap());
+    let reasoner = Arc::new(ReasonerService::new(reasoner));
+    let pipeline = MutationPipeline::new(Arc::clone(&store), reasoner);
+    let insert = format!("PREFIX rdf: <{RDF}> {MARK_PREFIXES}INSERT DATA {{ {data} }}");
+    let insert = SparqlUpdateRequest::new(insert);
+    let (command, ticket) = (MutationCommand::Update(insert), MutationTicket::new());
+    (pipeline.apply(command, &Requester::all(), &ticket).ok()).map(|_| store)
+}
+
+/// Whether `store`'s version is one the claim speaks of: on the rules' route, and consistent.
+fn on_the_route(store: &StoreService) -> bool {
+    let snapshot = store.engine().snapshot();
+    let view = bounds::view_until(store, &snapshot, None, None);
+    let rules = view.and_then(Result::ok).is_some_and(|view| view.rules);
+    rules && bounds::rules_prove(&snapshot)
+}
+
+/// Whether `s` is in the class `c`, asked of the engines for parts of `snapshot`'s statements.
+struct Asked<'a> {
+    store: &'a StoreService,
+    snapshot: Snapshot,
+    membership: Triple,
+    /// The declarations, in every part: they carry no logical content.
+    declared: Vec<Triple>,
+    others: BTreeSet<Triple>,
+    fresh: Vec<u64>,
+    /// The parts asked of.
+    tests: usize,
+}
+
+/// The parts of one store the engines are asked of at most, before the case is given up.
+const PARTS_AT_MOST: usize = 4_000;
+
+impl<'a> Asked<'a> {
+    fn of(store: &'a StoreService, s: &str, c: &str) -> Self {
+        let snapshot = store.engine().snapshot();
+        let id = |iri: &str| {
+            let term = snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+            term.unwrap_or_else(|| panic!("{iri} is held")).raw()
+        };
+        let own = |name: &str| id(&name.replacen(':', EX, 1));
+        let rdf_type = id(RDF_TYPE);
+        let kinds = ["Class", "ObjectProperty", "DatatypeProperty", "Restriction"];
+        let kinds = kinds.map(|kind| {
+            let iri = format!("{OWL}{kind}");
+            (snapshot.lookup(NamedNodeRef::new_unchecked(&iri).into())).map(TermId::raw)
+        });
+        let every = snapshot.quads_for_pattern_in(ReadModel::Asserted, &ANY);
+        let (declared, others): (Vec<Triple>, Vec<Triple>) = every
+            .map(|q| [q.subject.raw(), q.predicate.raw(), q.object.raw()])
+            .partition(|&[_, p, o]| p == rdf_type && kinds.contains(&Some(o)));
+        Self {
+            store,
+            membership: [own(s), rdf_type, own(c)],
+            declared,
+            others: others.into_iter().collect(),
+            fresh: (0..FRESH).map(|i| id(&fresh_iri(i))).collect(),
+            tests: 0,
+            snapshot,
+        }
+    }
+
+    /// Whether `part` entails the membership. A part that breaks a structure off is read
+    /// without it, as the whole is read.
+    fn entailed(&mut self, part: &BTreeSet<Triple>) -> bool {
+        self.tests += 1;
+        let statement = |&triple| Statement { triple, graph: 0 };
+        let statements: Vec<Statement> = self.declared.iter().chain(part).map(statement).collect();
+        let mut ontology = nrese_owl::read(
+            &statements,
+            &StoreTerms {
+                decode: &|id| self.snapshot.decode(id),
+                lookup: &|iri| (self.snapshot).lookup(NamedNodeRef::new_unchecked(iri).into()),
+            },
+        );
+        let ids = super::Ids::of(&self.snapshot);
+        let axiom = super::ground_axiom(&mut ontology, &self.snapshot, self.membership, ids)
+            .expect("a membership in a named class");
+        let memory = self.store.explanation_envelope();
+        let budget = gate::budget(self.store, None, &memory);
+        match entails(&ontology, &axiom, &self.fresh, &budget) {
+            Entailed::Yes => true,
+            Entailed::No => false,
+            // No clash was found, and the part broken off is why no model is told.
+            Entailed::Unknown(_) if consistency::left_out(&ontology).is_some() => false,
+            Entailed::Unknown(why) => panic!("undecided ({why}): {:?}", self.shown(part)),
+        }
+    }
+
+    /// Every minimal part that entails the membership (Reiter's hitting-set tree): one is
+    /// found, and each other lacks a statement of it. `None` past [`PARTS_AT_MOST`].
+    fn every(&mut self) -> Option<BTreeSet<Shown>> {
+        let mut found: Vec<BTreeSet<Triple>> = Vec::new();
+        let (mut seen, mut open) = (BTreeSet::new(), vec![BTreeSet::new()]);
+        while let Some(without) = open.pop() {
+            if !seen.insert(without.clone()) {
+                continue;
+            }
+            if self.tests > PARTS_AT_MOST {
+                return None;
+            }
+            let known = found.iter().find(|part| part.is_disjoint(&without));
+            let part = match known.cloned() {
+                Some(part) => part,
+                None => {
+                    let mut part: BTreeSet<Triple> =
+                        self.others.difference(&without).copied().collect();
+                    if !self.entailed(&part) {
+                        continue;
+                    }
+                    for triple in part.clone() {
+                        part.remove(&triple);
+                        if !self.entailed(&part) {
+                            part.insert(triple);
+                        }
+                    }
+                    found.push(part.clone());
+                    part
+                }
+            };
+            for triple in part {
+                let mut without = without.clone();
+                without.insert(triple);
+                open.push(without);
+            }
+        }
+        Some(found.iter().map(|part| self.shown(part)).collect())
+    }
+
+    fn shown(&self, part: &BTreeSet<Triple>) -> Shown {
+        let term = |t: u64| {
+            let term = self.snapshot.decode(TermId::from_raw(t));
+            nrese_reasoner::engine::decoded(term, t)
+        };
+        part.iter().map(|triple| triple.map(term)).collect()
+    }
+
+    /// What the rules answer to `mode`, their sets and what the answer claims.
+    fn by_the_rules(
+        &self,
+        mode: JustificationMode,
+    ) -> Option<(Vec<Shown>, StatementJustification)> {
+        let term = |t: u64| self.snapshot.decode(TermId::from_raw(t)).expect("held");
+        let [s, p, o] = self.membership.map(term);
+        let statement = [s.as_ref(), p.as_ref(), o.as_ref()];
+        let program = owl2_dl().materialised_program().expect("a program");
+        let answer = (self.store)
+            .justify_statement(program, &ReadScope::All, statement, mode)
+            .expect("an answer")?;
+        let set = |set: &Vec<crate::reasoning::JustifiedStatement>| -> Shown {
+            (set.iter())
+                .map(|s| [s.subject.clone(), s.predicate.clone(), s.object.clone()])
+                .collect()
+        };
+        Some((answer.sets.iter().map(set).collect(), answer))
+    }
+
+    /// Where the rules' `all`, `core` and `union` differ from what the engines find: a line
+    /// each. `None` where the engines were asked too often.
+    fn differences(&mut self) -> Option<Vec<String>> {
+        let every = self.every()?;
+        let core = every.iter().cloned().reduce(|a, b| &a & &b);
+        let union = every.iter().cloned().reduce(|a, b| &a | &b);
+        let one = |set: Option<Shown>| set.into_iter().collect::<BTreeSet<Shown>>();
+        let mut wrong = Vec::new();
+        for (mode, wanted) in [
+            (JustificationMode::All, every),
+            (JustificationMode::Core, one(core)),
+            (JustificationMode::Union, one(union)),
+        ] {
+            let sets = self.by_the_rules(mode).map_or(Vec::new(), |(sets, _)| sets);
+            let sets: BTreeSet<Shown> = sets.into_iter().collect();
+            if sets != wanted {
+                wrong.push(format!(
+                    "{mode:?}: only the rules {:?}; only the engines {:?}",
+                    sets.difference(&wanted).collect::<Vec<_>>(),
+                    wanted.difference(&sets).collect::<Vec<_>>()
+                ));
+            }
+        }
+        Some(wrong)
+    }
+}
+
+/// The memberships of the test's individuals in its classes that the rules hold.
+fn memberships(store: &StoreService) -> Vec<(String, String)> {
+    let snapshot = store.engine().snapshot();
+    let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+    let pattern = QuadPattern {
+        predicate: id(RDF_TYPE),
+        ..ANY
+    };
+    let named = |t: TermId| match snapshot.decode(t) {
+        Some(Term::NamedNode(node)) => node
+            .as_str()
+            .strip_prefix(EX)
+            .map(|name| format!(":{name}")),
+        _ => None,
+    };
+    let held: BTreeSet<(String, String)> = snapshot
+        .quads_for_pattern_in(ReadModel::Materialised, &pattern)
+        .filter_map(|q| Some((named(q.subject)?, named(q.object)?)))
+        .collect();
+    held.into_iter().collect()
+}
+
+/// A class of the left side of a subclass axiom in OWL 2 RL.
+fn below(draw: &mut Draw) -> String {
+    let (c, d) = (draw.pick(&CLASSES), draw.pick(&CLASSES));
+    let (p, i, j) = (
+        draw.pick(&PROPERTIES),
+        draw.pick(&INDIVIDUALS),
+        draw.pick(&INDIVIDUALS),
+    );
+    match draw.below(12) {
+        0 | 1 => format!("[ a owl:Class ; owl:intersectionOf ( {c} {d} ) ]"),
+        2 => format!("[ a owl:Class ; owl:unionOf ( {c} {d} ) ]"),
+        3 => format!("[ a owl:Class ; owl:oneOf ( {i} {j} ) ]"),
+        4 | 5 => {
+            format!("[ a owl:Restriction ; owl:onProperty {p} ; owl:someValuesFrom {c} ]")
+        }
+        6 => format!("[ a owl:Restriction ; owl:onProperty {p} ; owl:hasValue {i} ]"),
+        7 => "[ a owl:Restriction ; owl:onProperty :u ; owl:hasValue \"v\" ]".to_owned(),
+        _ => c.to_owned(),
+    }
+}
+
+/// A class of its right side.
+fn above(draw: &mut Draw) -> String {
+    let (c, d) = (draw.pick(&CLASSES), draw.pick(&CLASSES));
+    let (p, i) = (draw.pick(&PROPERTIES), draw.pick(&INDIVIDUALS));
+    match draw.below(10) {
+        0 => format!("[ a owl:Class ; owl:intersectionOf ( {c} {d} ) ]"),
+        1 | 2 => format!("[ a owl:Restriction ; owl:onProperty {p} ; owl:allValuesFrom {c} ]"),
+        3 => format!("[ a owl:Restriction ; owl:onProperty {p} ; owl:hasValue {i} ]"),
+        4 => format!(
+            "[ a owl:Restriction ; owl:onProperty {p} ; \
+             owl:maxCardinality \"1\"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> ]"
+        ),
+        _ => c.to_owned(),
+    }
+}
+
+/// Axioms of OWL 2 RL and data over few names, so that memberships have several derivations and
+/// names become equal.
+fn ontology(draw: &mut Draw) -> String {
+    let mut out = DECLARED.to_owned();
+    for _ in 0..4 + draw.below(4) {
+        let (c, d) = (draw.pick(&CLASSES), draw.pick(&CLASSES));
+        let (p, q, r) = (
+            draw.pick(&PROPERTIES),
+            draw.pick(&PROPERTIES),
+            draw.pick(&PROPERTIES),
+        );
+        out += &match draw.below(20) {
+            0..=8 => format!("{} rdfs:subClassOf {} . ", below(draw), above(draw)),
+            9 => format!("{c} owl:equivalentClass {d} . "),
+            10 => format!(
+                "{c} owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( {d} :B ) ] . "
+            ),
+            11 => format!("{p} rdfs:subPropertyOf {q} . "),
+            12 => format!("{p} owl:inverseOf {q} . "),
+            13 => format!("{p} rdfs:domain {c} . "),
+            14 => format!("{p} rdfs:range {c} . "),
+            15 => format!("{p} a owl:FunctionalProperty . "),
+            16 => format!("{p} a owl:InverseFunctionalProperty . "),
+            17 => format!(
+                "{p} a {} . ",
+                draw.pick(&["owl:TransitiveProperty", "owl:SymmetricProperty"])
+            ),
+            18 => format!("{r} owl:propertyChainAxiom ( {p} {q} ) . "),
+            _ => format!("{c} owl:hasKey ( {} ) . ", draw.pick(&[":u", ":p"])),
+        };
+    }
+    for _ in 0..3 + draw.below(4) {
+        let (i, j) = (draw.pick(&INDIVIDUALS), draw.pick(&INDIVIDUALS));
+        out += &match draw.below(9) {
+            0..=2 => format!("{i} a {} . ", draw.pick(&CLASSES)),
+            3..=6 => format!("{i} {} {j} . ", draw.pick(&PROPERTIES)),
+            7 => format!("{i} :u \"v\" . "),
+            _ => format!("{i} owl:sameAs {j} . "),
+        };
+    }
+    out
+}
+
+/// Random ontologies on the route: for every membership they entail, the rules' `all`, `core`
+/// and `union` are what the engines find.
+#[test]
+fn the_rules_know_every_reason_of_a_membership_on_their_route() {
+    let cases = if nightly() { 1_500 } else { 120 };
+    let (mut wrong, mut compared, mut given_up) = (Vec::new(), 0, 0);
+    let (mut several, mut equal) = (0, 0);
+    for case in 0..cases {
+        let mut draw = Draw(case);
+        let data = ontology(&mut draw);
+        let compact = case % 2 == 1;
+        let Some(store) = store(&data, compact).filter(|store| on_the_route(store)) else {
+            continue;
+        };
+        let held = memberships(&store);
+        if held.is_empty() {
+            continue;
+        }
+        // Every other time the one with the most justifications: few have several.
+        let ways = |(s, c): &&(String, String)| {
+            let all = Asked::of(&store, s, c).by_the_rules(JustificationMode::All);
+            all.map_or(0, |(sets, _)| sets.len())
+        };
+        let (s, c) = match draw.below(2) {
+            0 => held.iter().max_by_key(ways).expect("not empty"),
+            _ => &held[draw.below(held.len())],
+        };
+        let mut asked = Asked::of(&store, s, c);
+        let Some(differences) = asked.differences() else {
+            given_up += 1;
+            continue;
+        };
+        compared += 1;
+        let all = asked.by_the_rules(JustificationMode::All).expect("held").0;
+        several += usize::from(all.len() > 1);
+        let same_as = format!("{OWL}sameAs");
+        let stated = all.iter().flatten().any(|[_, p, o]| {
+            *p == same_as
+                || o.ends_with("#FunctionalProperty")
+                || o.ends_with("#InverseFunctionalProperty")
+        });
+        equal += usize::from(stated);
+        if !differences.is_empty() {
+            wrong.push(format!(
+                "case {case} (compact {compact}), {s} a {c}: {data}\n{differences:#?}"
+            ));
+        }
+    }
+    println!(
+        "{compared} compared of {cases}, {several} with several justifications, {equal} by an \
+         equality, {given_up} given up, {} different",
+        wrong.len()
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} different:\n{}",
+        wrong.len(),
+        wrong.join("\n\n")
+    );
+    // The draws reach what the claim is about.
+    assert!(
+        compared * 5 >= cases as usize && several * 5 >= compared && equal * 20 >= compared,
+        "{compared} compared of {cases}, {several} with several, {equal} by an equality"
+    );
+}
+
+/// `items` in a list, each of its cells a named blank node, `tail` after the last.
+fn list(name: &str, items: &[String], tail: &str) -> String {
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        let next = match i + 1 == items.len() {
+            true => tail.to_owned(),
+            false => format!("_:{name}{}", i + 1),
+        };
+        out += &format!("_:{name}{i} rdf:first {item} ; rdf:rest {next} . ");
+    }
+    out
+}
+
+/// Lists longer than one rule takes (`lists::MAX_RULE_MEMBERS`, `eval::MAX_RULE_ATOMS`), which
+/// the rules read cell by cell: a justification names the whole list, as the axiom is all of
+/// it. The engines take no more than 256 parts either, so here the reasons are known by hand:
+/// every statement but the declarations, or, of two ways on from a member, all but the other's.
+#[test]
+fn a_list_longer_than_a_rule_is_named_whole() {
+    let long = 260;
+    let items: Vec<String> = (0..long).map(|i| format!(":K{i}")).collect();
+    let each = |text: &dyn Fn(usize) -> String| (0..long).map(text).collect::<String>();
+    let cells = list("l", &items, "rdf:nil");
+    let classes = each(&|i| format!(":K{i} a owl:Class . ")) + &cells;
+    let properties = each(&|i| format!(":K{i} a owl:ObjectProperty . ")) + &cells;
+    let members = each(&|i| format!(":a a :K{i} . "));
+    let steps = each(&|i| match i + 1 == long {
+        true => format!(":n{i} :K{i} :a . "),
+        false => format!(":n{i} :K{i} :n{} . ", i + 1),
+    });
+    let whole = "[ a owl:Class ; owl:intersectionOf _:l0 ]";
+    let cases = [
+        (
+            "an intersection, from its parts",
+            format!("{classes}{members} {whole} rdfs:subClassOf :D ."),
+            vec![],
+        ),
+        (
+            "an intersection, to its parts",
+            format!(
+                "{classes} :a a :E . :E a owl:Class ; rdfs:subClassOf {whole} . \
+                 :K7 rdfs:subClassOf :D . :K250 rdfs:subClassOf :D ."
+            ),
+            vec!["urn:test:K7", "urn:test:K250"],
+        ),
+        (
+            "a chain",
+            format!("{properties}{steps} :p owl:propertyChainAxiom _:l0 ; rdfs:range :D ."),
+            vec![],
+        ),
+    ];
+    for (what, data, ways) in cases {
+        let store = store(&format!("{DECLARED}{data}"), false).expect("consistent");
+        assert!(on_the_route(&store), "{what}");
+        let asked = Asked::of(&store, ":a", ":D");
+        let all = asked.shown(&asked.others);
+        let without = |way: &str| -> Shown {
+            let other = |t: &&[String; 3]| ways.contains(&t[0].as_str()) && t[0] != way;
+            all.iter().filter(|t| !other(t)).cloned().collect()
+        };
+        let wanted: BTreeSet<Shown> = match ways.is_empty() {
+            true => BTreeSet::from([all.clone()]),
+            false => ways.iter().map(|way| without(way)).collect(),
+        };
+        let (sets, answer) = asked.by_the_rules(JustificationMode::All).expect("held");
+        let sizes: Vec<usize> = sets.iter().map(BTreeSet::len).collect();
+        let found: BTreeSet<Shown> = sets.into_iter().collect();
+        assert!(found == wanted, "{what}: {sizes:?} of {}", all.len());
+        assert!(answer.claim.complete, "{what}: {:?}", answer.claim);
+    }
+}
+
+/// Lists the rules may read otherwise than one rule per axiom, and equal names: whether each is
+/// on the route, and there the rules' answers are the engines'.
+#[test]
+fn odd_lists_and_equal_names_are_known_whole_on_the_route() {
+    let two = [":B".to_owned(), ":C".to_owned()];
+    let both = ":a a :B , :C . ";
+    let cases: BTreeMap<&str, (String, bool)> = BTreeMap::from([
+        (
+            "a list that returns to itself",
+            (
+                format!(
+                    "{both}{} [ a owl:Class ; owl:intersectionOf _:l0 ] rdfs:subClassOf :D .",
+                    list("l", &two, "_:l0")
+                ),
+                false,
+            ),
+        ),
+        (
+            "a list with a second way through it",
+            (
+                format!(
+                    "{both}{}{} [ a owl:Class ; owl:intersectionOf _:l0 ] rdfs:subClassOf :D .",
+                    list("l", &two, "rdf:nil"),
+                    list("l", &two[..1], "rdf:nil")
+                ),
+                false,
+            ),
+        ),
+        (
+            "a list of two axioms",
+            (
+                format!(
+                    "{both}{} [ a owl:Class ; owl:intersectionOf _:l0 ] rdfs:subClassOf :D . \
+                     [ a owl:Class ; owl:unionOf _:l0 ] rdfs:subClassOf :D .",
+                    list("l", &two, "rdf:nil")
+                ),
+                false,
+            ),
+        ),
+        (
+            "an expression of two axioms",
+            (
+                format!(
+                    "{both}_:x a owl:Class ; owl:intersectionOf ( :B :C ) ; rdfs:subClassOf :D , \
+                     :A . :A rdfs:subClassOf :D ."
+                ),
+                true,
+            ),
+        ),
+        (
+            "names equal in two ways",
+            (
+                ":b a :D . :a owl:sameAs :b , :c . :c owl:sameAs :b . :p a owl:FunctionalProperty . \
+                 :c :p :a , :b ."
+                    .to_owned(),
+                true,
+            ),
+        ),
+        (
+            "classes of equal names",
+            (
+                ":a owl:sameAs :b . :b :p :c . :c owl:sameAs :a . :p rdfs:domain :D ; \
+                 rdfs:range :D ."
+                    .to_owned(),
+                true,
+            ),
+        ),
+    ]);
+    let mut wrong = Vec::new();
+    for (what, (data, route)) in cases {
+        for compact in [false, true] {
+            let store = store(&format!("{DECLARED}{data}"), compact).expect("consistent");
+            let found = on_the_route(&store);
+            println!("{what} (compact {compact}): on the route {found}");
+            if found != route {
+                wrong.push(format!("{what} (compact {compact}): on the route {found}"));
+            }
+            if found {
+                let mut asked = Asked::of(&store, ":a", ":D");
+                match asked.differences() {
+                    Some(differences) if differences.is_empty() => {}
+                    differences => {
+                        let told = format!("{what} (compact {compact}): {differences:?}");
+                        wrong.push(told.chars().take(4_000).collect());
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The answers v1.5.1 told complete, rightly, are told so: `core`, `union`, `all` and the
+/// smallest, of a membership on the route.
+#[test]
+fn every_reason_of_a_membership_on_the_route_is_told_complete() {
+    let data = ":s a :A , :B . :A rdfs:subClassOf :C . :B rdfs:subClassOf :C .";
+    let store = store(&format!("{DECLARED}{data}"), false).expect("consistent");
+    assert!(on_the_route(&store));
+    let asked = Asked::of(&store, ":s", ":C");
+    let mut wrong = Vec::new();
+    for mode in [
+        JustificationMode::All,
+        JustificationMode::Core,
+        JustificationMode::Union,
+        JustificationMode::Top(2),
+        JustificationMode::One,
+    ] {
+        let claim = asked.by_the_rules(mode).expect("held").1.claim;
+        if !(claim.complete && claim.sound) {
+            wrong.push(format!("{mode:?}: {claim:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Where a condition is missing the word stays away: OWL 2 DL may have a justification that the
+/// rules don't know, or nothing says that it hasn't. Off the route `all` is `sound-only`, also
+/// where, by chance, nothing is missing.
+#[test]
+fn without_one_of_its_conditions_the_word_stays_away() {
+    let named = |name: &str| NamedNode::new_unchecked(name.replacen(':', EX, 1));
+    let a = |class: NamedNode| [named(":s"), NamedNode::new_unchecked(RDF_TYPE), class];
+    let plain = ":s a :A . :A rdfs:subClassOf :D . ";
+    let rules = "@prefix : <urn:test:> . { ?x a :A } => { ?x a :B } .";
+    let rules = Arc::new(UserRules::n3("own", rules).expect("rules"));
+    let with_rules = owl2_dl()
+        .with_rules(Some(rules))
+        .expect("rules beside a mode");
+    let individual = NamedNode::new_unchecked(format!("{OWL}NamedIndividual"));
+    let cases = [
+        (
+            "off the route, a second way by a union",
+            owl2_dl(),
+            ":s a [ a owl:Class ; owl:unionOf ( :B :C ) ] . :B rdfs:subClassOf :D . \
+             :C rdfs:subClassOf :D .",
+            a(named(":D")),
+        ),
+        (
+            "off the route, no other way",
+            owl2_dl(),
+            ":A rdfs:subClassOf [ a owl:Class ; owl:unionOf ( :B :C ) ] .",
+            a(named(":D")),
+        ),
+        (
+            "an import not loaded",
+            owl2_dl(),
+            ":o a owl:Ontology ; owl:imports :absent .",
+            a(named(":D")),
+        ),
+        (
+            "a literal of no value",
+            owl2_dl(),
+            ":s :u \"x\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+            a(named(":D")),
+        ),
+        ("user rules", with_rules, "", a(named(":D"))),
+        (
+            "a class of OWL's own",
+            owl2_dl(),
+            ":s a owl:NamedIndividual .",
+            a(individual),
+        ),
+        (
+            "no membership",
+            owl2_dl(),
+            ":s :p :t . :p rdfs:subPropertyOf :q .",
+            [named(":s"), named(":q"), named(":t")],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, reasoner, data, [s, p, o]) in cases {
+        let program = reasoner.materialised_program().expect("a program");
+        let data = format!("{DECLARED}{plain}{data}");
+        let store = store_with(reasoner, &data, false).expect("taken");
+        let statement = [s.as_ref().into(), p.as_ref().into(), o.as_ref().into()];
+        for mode in [
+            JustificationMode::All,
+            JustificationMode::Top(2),
+            JustificationMode::Core,
+            JustificationMode::Union,
+        ] {
+            let answer = (store.justify_statement(&program, &ReadScope::All, statement, mode))
+                .expect("an answer")
+                .expect("held");
+            let listed = matches!(mode, JustificationMode::All | JustificationMode::Top(_));
+            if answer.claim.complete || answer.claim.sound != listed {
+                wrong.push(format!("{what}, {mode:?}: {:?}", answer.claim));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Nor is it told of data the rules find inconsistent, which entail every statement in more ways
+/// than the rules list. A commit refuses such data; a bulk load takes them, held in quarantine.
+#[test]
+fn beside_a_contradiction_the_word_stays_away() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let file = dir.path().join("data.ttl");
+    let data = ":s a :A . :A rdfs:subClassOf :D . :x a :B , :C . :B owl:disjointWith :C .";
+    let prefixes = "@prefix : <urn:test:> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .";
+    std::fs::write(&file, format!("{prefixes} {DECLARED}{data}")).expect("written");
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("a store"));
+    let reasoner = Arc::new(ReasonerService::new(owl2_dl()));
+    let _pipeline = MutationPipeline::new(Arc::clone(&store), reasoner);
+    let load = crate::BulkLoadRequest {
+        files: vec![file],
+        replace: false,
+        graph: crate::GraphTarget::DefaultGraph,
+        invalid: None,
+    };
+    store.bulk_load(&load).expect("loaded");
+    let program = owl2_dl().materialised_program().expect("a program");
+    store.rematerialise(program).expect("reasoned");
+    assert!(!on_the_route(&store), "the rules find no contradiction");
+    let asked = Asked::of(&store, ":s", ":D");
+    let answer = asked.by_the_rules(JustificationMode::All).expect("held").1;
+    assert!(!answer.claim.complete, "{:?}", answer.claim);
+}
