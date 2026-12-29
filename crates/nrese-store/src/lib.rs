@@ -36,6 +36,8 @@ mod language_strings;
 mod loader;
 mod metadata;
 pub mod mutation;
+#[cfg(test)]
+mod names_on_disk_tests;
 pub mod namespaces;
 /// The reasoner's random ontologies, for the unit tests here.
 #[cfg(test)]
