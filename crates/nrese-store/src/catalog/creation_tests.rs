@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::catalog::tests::{Step, arm, folder_lock_failing};
+use super::creation::tests::{Step, arm, folder_lock_failing};
 use crate::catalog::{Catalog, CatalogError, Removal, RepositorySettings};
 
 /// The id the tests create.
@@ -107,7 +107,7 @@ fn arm_stop(step: &str) {
 fn stopped_at(dir: &Path, step: &str) {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
-            "creation_tests::a_stopped_creation",
+            "catalog::creation_tests::a_stopped_creation",
             "--exact",
             "--nocapture",
             "--test-threads=1",
