@@ -4,7 +4,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nrese_exec::memory::MemoryWatch;
-use nrese_exec::stop::ROOM_GRAIN;
 use nrese_exec::{Budget, BudgetExceeded};
 use nrese_owl::{
     Axiom, Characteristic, ClassExpr, DataRange, Diagnostic, EntityKind, ExprId, FunctionalKeys,
@@ -112,30 +111,11 @@ pub(super) struct Admit<'a> {
 
 impl Admit<'_> {
     /// Admits `bytes` about to be allocated: charged to the scratch and released at once,
-    /// and from [`ROOM_GRAIN`] up held against the process room read now, which counts what
-    /// is already live. A smaller allocation goes on the latest memory sample.
+    /// and admitted by the process watch ([`MemoryWatch::admit`]).
     pub(super) fn admit(self, bytes: usize) -> crate::StoreResult<()> {
         self.scratch.charge(bytes)?;
         self.scratch.release(bytes);
-        let Some(watch) = self.room.filter(|_| bytes >= ROOM_GRAIN) else {
-            return Ok(());
-        };
-        let reading = watch.room().ok();
-        if reading.is_some_and(|room| u64::try_from(bytes).is_ok_and(|bytes| bytes <= room)) {
-            return Ok(());
-        }
-        let narrow = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
-        let held = watch.limit().saturating_sub(reading.unwrap_or(0));
-        Err(BudgetExceeded {
-            limit: narrow(watch.limit()),
-            requested: bytes,
-            used: narrow(held),
-            shared: true,
-            unread: reading.is_none(),
-            rows: None,
-            for_held: false,
-        }
-        .into())
+        Ok(self.room.map_or(Ok(()), |watch| watch.admit(bytes))?)
     }
 
     /// A figure, or its refusal where checked arithmetic couldn't count it.

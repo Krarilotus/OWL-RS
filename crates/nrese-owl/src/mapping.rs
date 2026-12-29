@@ -180,8 +180,6 @@ impl FoldedAssertions {
 /// Evidence from the asserted union, for consumers which take plain facts from RDF.
 pub struct FoldedRead {
     pub ontology: Folded,
-    /// The requested unfiltered asserted witness, encoded for `TermId::from_raw`.
-    pub ill_typed: Option<Term>,
 }
 
 /// An ontology read from RDF.
@@ -711,25 +709,23 @@ fn read_stored(
 pub fn read_folded<I>(
     scan: impl Fn() -> I,
     present: impl Fn([Term; 3]) -> Result<bool, Stop>,
-    ill_typed: Option<impl FnMut(Term) -> bool>,
     terms: &dyn Terms,
     stop: &dyn Fn() -> bool,
 ) -> Result<FoldedRead, Stop>
 where
     I: Iterator<Item = Result<Statement, Stop>>,
 {
-    read_folded_inner(scan, present, ill_typed, terms, stop).map(|(read, _)| read)
+    read_folded_inner(scan, present, terms, stop).map(|(read, _)| read)
 }
 
 /// The folded ontology and the mapper's final reading for an assertion classifier.
 pub fn read_folded_with_context<I: Iterator<Item = Result<Statement, Stop>>>(
     scan: impl Fn() -> I,
     present: impl Fn([Term; 3]) -> Result<bool, Stop>,
-    ill_typed: Option<impl FnMut(Term) -> bool>,
     terms: &dyn Terms,
     stop: &dyn Fn() -> bool,
 ) -> Result<(FoldedRead, ReadingContext), Stop> {
-    let (read, mut context) = read_folded_inner(scan, present, ill_typed, terms, stop)?;
+    let (read, mut context) = read_folded_inner(scan, present, terms, stop)?;
     context.shacl.clone_from(&read.ontology.shacl);
     Ok((read, context))
 }
@@ -737,7 +733,6 @@ pub fn read_folded_with_context<I: Iterator<Item = Result<Statement, Stop>>>(
 fn read_folded_inner<I: Iterator<Item = Result<Statement, Stop>>>(
     scan: impl Fn() -> I,
     present: impl Fn([Term; 3]) -> Result<bool, Stop>,
-    mut ill_typed: Option<impl FnMut(Term) -> bool>,
     terms: &dyn Terms,
     stop: &dyn Fn() -> bool,
 ) -> Result<(FoldedRead, ReadingContext), Stop> {
@@ -753,7 +748,6 @@ fn read_folded_inner<I: Iterator<Item = Result<Statement, Stop>>>(
         .chain(reader.object_characteristics().into_iter().flatten())
         .collect();
     let mut structural = Vec::new();
-    let mut witness = None;
     for statement in scan() {
         poll.tick(1)?;
         let statement = statement?;
@@ -765,9 +759,6 @@ fn read_folded_inner<I: Iterator<Item = Result<Statement, Stop>>>(
             || (!shacl.is_empty() && [s, p, o].iter().any(|t| shacl.contains(t)))
         {
             structural.push(statement);
-        }
-        if kind == TermKind::Literal && ill_typed.as_mut().is_some_and(|judge| judge(o)) {
-            witness = Some(witness.map_or(o, |before: Term| before.min(o)));
         }
     }
     reader.indexed(&mut poll)?;
@@ -782,13 +773,7 @@ fn read_folded_inner<I: Iterator<Item = Result<Statement, Stop>>>(
         summary.expect("the folded reader gathers assertion evidence")
     })?;
     poll.check()?;
-    Ok((
-        FoldedRead {
-            ontology,
-            ill_typed: witness,
-        },
-        context,
-    ))
+    Ok((FoldedRead { ontology }, context))
 }
 
 /// What makes a blank node a class expression to [`read`], by the source's ids: its types,

@@ -3467,7 +3467,7 @@ class MeasurementSides(unittest.TestCase):
 
     def without_flock(self, tmp: Path) -> str:
         """A PATH of this one's commands but flock, as on a host without it (Git Bash): ns.sh then
-        locks with suitekit/lock.py."""
+        locks with suitekit/lock.py. A program that this user may not read is left out."""
         if shutil.which("flock") is None:
             return os.environ.get("PATH", "")
         farm = tmp / "no-flock"
@@ -3475,7 +3475,7 @@ class MeasurementSides(unittest.TestCase):
         for entry in os.environ.get("PATH", "").split(os.pathsep):
             for name in os.listdir(entry) if os.path.isdir(entry) else ():
                 target = Path(entry, name)
-                if name != "flock" and not os.path.lexists(farm / name) and target.is_file() \
+                if name != "flock" and not os.path.lexists(farm / name) and os.path.isfile(target) \
                         and os.access(target, os.X_OK):
                     (farm / name).symlink_to(target)
         return farm.as_posix()

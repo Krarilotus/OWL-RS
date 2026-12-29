@@ -15,7 +15,6 @@ use crate::mutation::{MutationError, MutationTicket, evidence};
 #[serde(rename_all = "kebab-case")]
 pub enum ShaclCause {
     NoShapes,
-    ShapesChange,
     Import,
     Rebuild,
     Ungated,
@@ -25,7 +24,6 @@ impl ShaclCause {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NoShapes => "no-shapes",
-            Self::ShapesChange => "shapes-change",
             Self::Import => "import",
             Self::Rebuild => "rebuild",
             Self::Ungated => "ungated",
@@ -37,6 +35,9 @@ impl ShaclCause {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", content = "cause", rename_all = "snake_case")]
 pub enum ReceiptKind {
+    /// The gate's check of this write ran to completion: what it introduced was compared
+    /// with the shapes before where they compiled; where they didn't, they contribute no
+    /// earlier result, and the check covers the whole later validation.
     Checked,
     Marked(ShaclCause),
     NotAWrite,
@@ -278,9 +279,7 @@ impl StoreService {
                     error => compile_error(error, true),
                 }
             })?;
-        let count = candidate
-            .as_ref()
-            .map(|shapes| crate::shacl::ShapesCounted(Ok((shapes.len(), shapes.is_vacuous()))));
+        let count = candidate.as_ref().map(crate::shacl::ShapesCounted::of);
         if gate == ShaclGate::Off {
             return Ok((self.make_receipt(ReceiptKind::Off), count));
         }
@@ -296,12 +295,10 @@ impl StoreService {
         let (kind, difference) = match report {
             Introduced::Checked(report, pending) => (ReceiptKind::Checked, Some((report, pending))),
             Introduced::Unchecked(cause, difference) => {
-                let disposition = if difference.is_some() {
-                    crate::ShaclCause::ShapesChange
-                } else {
-                    cause
-                };
-                if let Some(kind) = self.dispose(Route::Shacl(disposition)).refusal() {
+                // With a report, nothing was checked before either: the write disarms nothing.
+                if difference.is_none()
+                    && let Some(kind) = self.dispose(Route::Shacl(cause)).refusal()
+                {
                     ticket.claim_error()?;
                     if !view.reads_graph(shapes_graph) {
                         return Err(view.hidden_shacl());

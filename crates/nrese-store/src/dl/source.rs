@@ -2,7 +2,7 @@
 //! graph, read by `nrese-owl`'s reverse RDF mapping over the store's term ids (no string
 //! is decoded but the literals the data axioms need).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use nrese_engine::{
     CountedSnapshot, EncodedQuad, GraphSelector, PendingWrite, QuadPattern, ReadModel, Snapshot,
@@ -278,32 +278,18 @@ impl<'view, 'engine> PendingAssertions<'view, 'engine> {
     }
 }
 
-pub(crate) type LiteralJudge = fn(TermId, &dyn Fn(TermId) -> Option<Term>) -> bool;
-
 fn folded(
     view: PendingAssertions<'_, '_>,
     treatments: &Treatments,
-    judge: Option<LiteralJudge>,
     stop: &dyn Fn() -> bool,
 ) -> Result<FoldedRead, Stop> {
     let poll = super::query::polled(stop);
     let visit = |units| !poll.spend(units);
     let decode = |id| view.decode(id);
     let lookup = |iri: &str| view.lookup(iri);
-    let judge = judge.map(|is_ill_typed| {
-        let mut judged = HashMap::new();
-        move |raw| {
-            let id = TermId::from_raw(raw);
-            id.kind().is_dictionary_literal()
-                && *judged
-                    .entry(id)
-                    .or_insert_with(|| is_ill_typed(id, &decode))
-        }
-    });
     let mut read = nrese_owl::read_folded(
         || view.scan(&visit).map(|quad| quad.map(statement)),
         |spo| view.contains(spo.map(TermId::from_raw), &visit),
-        judge,
         &StoreTerms {
             decode: &decode,
             lookup: &lookup,
@@ -318,30 +304,18 @@ fn folded(
 pub(crate) fn fold_pending(
     tx: &Transaction<'_>,
     treatments: &Treatments,
-    judge: Option<LiteralJudge>,
     stop: &dyn Fn() -> bool,
 ) -> Result<FoldedRead, Stop> {
-    folded(
-        PendingAssertions::pending(tx, stop)?,
-        treatments,
-        judge,
-        stop,
-    )
+    folded(PendingAssertions::pending(tx, stop)?, treatments, stop)
 }
 
 /// The asserted union of a snapshot, with the plain assertions folded into evidence.
 pub(crate) fn fold_snapshot(
     snapshot: &Snapshot,
     treatments: &Treatments,
-    judge: Option<LiteralJudge>,
     stop: &dyn Fn() -> bool,
 ) -> Result<FoldedRead, Stop> {
-    folded(
-        PendingAssertions::snapshot(snapshot),
-        treatments,
-        judge,
-        stop,
-    )
+    folded(PendingAssertions::snapshot(snapshot), treatments, stop)
 }
 
 /// The folded asserted union together with the context for its assertion classifier, as the
@@ -383,7 +357,6 @@ pub(crate) fn fold_snapshot_with_context(
             }
             view.contains(spo, &visit)
         },
-        None::<fn(u64) -> bool>,
         &StoreTerms {
             decode: &|id| view.decode(id),
             lookup: &|iri| view.lookup(iri),

@@ -79,10 +79,10 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize, hub_degree: usi
                     prepare(stored::reference(&pending, binding(), &config, None).unwrap());
                 let next = match previous {
                     Some(base) if unresolved == base.unresolved => {
-                        if base.unchanged(&tx, &|| false).unwrap() {
+                        if base.unchanged(&tx, &|| false, None).unwrap() {
                             base.for_publication(publication).unwrap()
                         } else if let Some(next) =
-                            base.maintain(&tx, publication, &|| false).unwrap()
+                            base.maintain(&tx, publication, &|| false, None).unwrap()
                         {
                             local_writes += 1;
                             if let Decision::Undecided(UndecidedBasis::NoCheckedModel(decline)) =
@@ -110,7 +110,9 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize, hub_degree: usi
                                     && tx.deleted().next().is_some(),
                             );
                             prepare(next)
-                        } else if let Some(invalid) = base.invalid_after(&tx, &|| false).unwrap() {
+                        } else if let Some(invalid) =
+                            base.invalid_after(&tx, &|| false, None).unwrap()
+                        {
                             fresh_with_witness += 1;
                             prepare(
                                 decide_with_config(&pending, binding(), &config, Some(invalid))
@@ -228,11 +230,11 @@ fn positive_sequences_keep_the_singleton() {
             fresh.bind(publication);
             let fresh = Arc::new(fresh);
             let next = match previous {
-                Some(base) if base.unchanged(&tx, &|| false).unwrap() => {
+                Some(base) if base.unchanged(&tx, &|| false, None).unwrap() => {
                     base.for_publication(publication).unwrap()
                 }
                 Some(base) => Arc::new(
-                    base.maintain(&tx, publication, &|| false)
+                    base.maintain(&tx, publication, &|| false, None)
                         .unwrap()
                         .expect("the fixed-schema batch uses the maintained model"),
                 ),

@@ -82,3 +82,64 @@ fn a_dl_entailment_the_process_memory_stops_is_refused_for_it() {
         }
     }
 }
+
+/// Spec: a conclusion whose valid literal the process has no room to judge ends the check as the
+/// store's memory refusal, not as an answer; with room it is answered.
+#[test]
+fn a_dl_conclusion_without_room_to_judge_is_refused_for_it() {
+    use crate::service::test_memory_watch::{long_json, with_little_room};
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    store
+        .update_str_ungated("INSERT DATA { <urn:test:a> a <urn:test:A> }")
+        .unwrap();
+    let conclusion = [Triple::new(
+        nrese_rdf::NamedNode::new_unchecked("urn:test:a"),
+        nrese_rdf::vocab::rdfs::COMMENT,
+        long_json().1,
+    )];
+    let refused = with_little_room(|| store.entails_dl(&conclusion));
+    assert!(
+        matches!(refused, Err(StoreError::ProcessMemoryLimit { .. })),
+        "{:?}",
+        refused.map(|r| r.answer)
+    );
+    let answered = store.entails_dl(&conclusion).expect("answered").answer;
+    assert!(
+        matches!(answered, crate::dl::entailment::Entailed::Yes),
+        "an annotation is entailed: {answered:?}"
+    );
+}
+
+/// Spec: a check that memory stopped is told as memory's refusal though the process has room
+/// again when it ends: past its limit for one reading while the conclusion's literals are
+/// judged, which the task's own watch takes and the one around the check never sees.
+#[test]
+fn a_dl_conclusion_stopped_by_a_moment_past_the_limit_is_refused_for_it() {
+    use std::cell::Cell;
+    thread_local!(static PAST: Cell<bool> = const { Cell::new(false) });
+    const LIMIT: u64 = 1 << 30;
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    store
+        .update_str_ungated("INSERT DATA { <urn:test:a> a <urn:test:A> }")
+        .unwrap();
+    let conclusion = [Triple::new(
+        nrese_rdf::NamedNode::new_unchecked("urn:test:a"),
+        nrese_rdf::vocab::rdfs::COMMENT,
+        crate::service::test_memory_watch::long_json().1,
+    )];
+    crate::service::hooks::AFTER_DL_PREMISE.set(Some(Box::new(|| {
+        // The next poll reads the memory again.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        PAST.set(true);
+    })));
+    let read = || Ok(if PAST.take() { LIMIT + 1 } else { 0 });
+    let result =
+        crate::service::test_memory_watch::with(LIMIT, read, || store.entails_dl(&conclusion));
+    crate::service::hooks::AFTER_DL_PREMISE.set(None);
+    assert!(!PAST.get(), "premise: a watch took the reading");
+    assert!(
+        matches!(result, Err(StoreError::ProcessMemoryLimit { limit: LIMIT })),
+        "{:?}",
+        result.map(|r| r.answer)
+    );
+}
