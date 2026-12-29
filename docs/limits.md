@@ -625,6 +625,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   every `owl2-dl` read waits for) runs on past the query timeout, until it ends or until
   [`dl.timeout`](ops/config-reference.md#dl.timeout) (30 min), on the server's shared workers:
   the work can outlive the read that began it, and the store keeps the bounds for later reads.
+  It ends sooner only where the repository is removed or, if it isn't the default one, becomes
+  unavailable, or the server stops.
   Meanwhile reads on other repositories of the same server can slow down or time out, and
   further `owl2-dl` reads on that repository wait for the same work until their own deadline,
   then answer over the OWL 2 RL closure, saying why, or under `dl-answers=exact` are refused
