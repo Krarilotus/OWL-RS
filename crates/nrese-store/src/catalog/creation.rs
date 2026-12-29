@@ -11,18 +11,45 @@ use crate::removal::{self, Mark, TRASH};
 /// twice. A leftover file means nothing; no repository's name holds a `~`.
 pub(super) const FOLDER_LOCK: &str = "~lock";
 
-/// Why the folder of repositories isn't locked ([`Catalog::hold_folder`]).
-pub(super) struct Unlocked {
-    /// Another server holds it; else the lock couldn't be taken (a full disk, a folder this
-    /// server may read but not write).
-    pub(super) held: bool,
-    pub(super) why: String,
+/// The lock on the folder of repositories, as the catalogue holds it from its start.
+#[derive(Default)]
+pub(super) enum Folder {
+    /// No folder at the start (or none on disk): the first creation makes it and locks it.
+    #[default]
+    None,
+    Locked {
+        _lock: nrese_engine::StoreLock,
+    },
+    /// The start couldn't take the lock, with why: this catalogue never takes it later, for
+    /// what it listed may be old by then. It creates nothing, and removes a repository only
+    /// while no lock file is there, as on a full disk where none could be made.
+    Unlocked(String),
 }
 
-impl From<Unlocked> for CatalogError {
-    fn from(unlocked: Unlocked) -> Self {
-        CatalogError::Store(unlocked.why)
+impl Folder {
+    /// The lock a start takes on the folder of repositories `root`, before it lists it: none
+    /// where nothing is there; refused where another server holds it.
+    pub(super) fn at_start(root: Option<&Path>) -> Result<Self, CatalogError> {
+        let Some(root) = root.filter(|root| removal::present(root).unwrap_or(false)) else {
+            return Ok(Self::None);
+        };
+        match lock_folder(root) {
+            Ok(lock) => Ok(Self::Locked { _lock: lock }),
+            Err(Unlocked { held: true, why }) => Err(CatalogError::Store(why)),
+            Err(Unlocked { why, .. }) => {
+                tracing::warn!(error = %why, "folder of repositories not locked: no old trash deleted, no removal finished and no removal mark beside no directory cleared at this start, and no repository created until a restart");
+                Ok(Self::Unlocked(why))
+            }
+        }
     }
+}
+
+/// Why the folder of repositories isn't locked ([`lock_folder`]).
+struct Unlocked {
+    /// Another server holds it; else the lock couldn't be taken (a full disk, a folder this
+    /// server may read but not write).
+    held: bool,
+    why: String,
 }
 
 /// Locks the folder of repositories `root` ([`FOLDER_LOCK`]), or says why not.
@@ -39,14 +66,14 @@ fn lock_folder(root: &std::path::Path) -> Result<nrese_engine::StoreLock, Unlock
         nrese_engine::EngineError::Locked(_) => Unlocked {
             held: true,
             why: format!(
-                "{}: another server uses this folder of repositories, or this one does a second time (it holds {FOLDER_LOCK} there), so it isn't served here. Repair: give each server's data directory a folder of repositories of its own, or stop the other server",
+                "{}: another server uses this folder of repositories, or this one does a second time (it holds {FOLDER_LOCK} there). Repair: give each server's data directory a folder of repositories of its own, or stop the other server",
                 root.display()
             ),
         },
         error => Unlocked {
             held: false,
             why: format!(
-                "{}: its {FOLDER_LOCK} can't be taken ({error}), so this server creates nothing there and clears nothing there. Repair: let the server's user write that folder, or free space on its disk",
+                "{}: its {FOLDER_LOCK} can't be taken ({error}). Repair: let the server's user write that folder, or free space on its disk",
                 root.display()
             ),
         },
@@ -111,13 +138,48 @@ fn at_creation(_: Step) -> Result<(), CatalogError> {
 use tests::at_creation;
 
 impl Catalog {
-    /// Holds the lock on the folder of repositories `root` from now on, where it doesn't yet.
-    pub(super) fn hold_folder(&self, root: &Path) -> Result<(), Unlocked> {
+    /// Holds the lock on the folder of repositories `root` for a creation of `id` in it: taken
+    /// now where the start found no folder; refused where another server holds it, or where
+    /// the start couldn't take it.
+    fn hold_folder(&self, root: &Path, id: &str) -> Result<(), CatalogError> {
         let mut folder = self.folder.lock();
-        if folder.is_none() {
-            *folder = Some(lock_folder(root)?);
+        match &*folder {
+            Folder::Locked { .. } => Ok(()),
+            Folder::Unlocked(why) => Err(CatalogError::Conflict(format!(
+                "repository '{id}' isn't created: this server couldn't lock the folder of repositories at its start ({why}). Restart the server once that is mended"
+            ))),
+            Folder::None => {
+                let lock = lock_folder(root).map_err(|unlocked| {
+                    CatalogError::Conflict(format!(
+                        "repository '{id}' isn't created: {}",
+                        unlocked.why
+                    ))
+                })?;
+                *folder = Folder::Locked { _lock: lock };
+                Ok(())
+            }
         }
-        Ok(())
+    }
+
+    /// Whether repository `id` may be removed from the folder of repositories `root`: always
+    /// where the start locked the folder or found none; where it couldn't lock it, only while
+    /// no lock file is there (a full disk, where none could be made). With one, who uses the
+    /// folder can't be told.
+    pub(super) fn may_remove(&self, root: &Path, id: &str) -> Result<(), CatalogError> {
+        let folder = self.folder.lock();
+        let Folder::Unlocked(why) = &*folder else {
+            return Ok(());
+        };
+        let file = root.join(FOLDER_LOCK);
+        let there = match removal::present(&file) {
+            Ok(false) => return Ok(()),
+            Ok(true) => "is there now".to_owned(),
+            Err(error) => format!("may be there ({error})"),
+        };
+        Err(CatalogError::Conflict(format!(
+            "repository '{id}' isn't removed: {} {there}, so who uses the folder of repositories can't be told (this server couldn't lock it at its start: {why}). Restart the server once that is mended",
+            file.display()
+        )))
     }
 
     /// [`Catalog::create`] of `id` with `settings` in the folder of repositories `root`, from
@@ -149,7 +211,7 @@ impl Catalog {
             )));
         }
         // A folder made now, which the start didn't find: locked before anything is made in it.
-        self.hold_folder(root)?;
+        self.hold_folder(root, id)?;
         // A removal whose files weren't deleted: done now, or the id stays taken. An earlier
         // version's mark beside no directory is cleared; what can't be read refuses.
         let conflict = |why: &str| Err(CatalogError::Conflict(format!("repository '{id}' {why}")));

@@ -31,7 +31,7 @@ mod creation;
 #[cfg(test)]
 mod creation_tests;
 
-use creation::Unlocked;
+use creation::Folder;
 
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, RuleFormat, UserRules};
 use parking_lot::{Mutex, RwLock};
@@ -508,9 +508,10 @@ pub struct Catalog {
     unavailable: RwLock<BTreeMap<String, (String, Option<String>)>>,
     /// Ids (ASCII lowercase) being created or removed.
     reserved: Mutex<BTreeSet<String>>,
-    /// The lock on `root` ([`creation::FOLDER_LOCK`]), held as long as the catalogue lives: taken by the
-    /// open where the folder is there and the lock can be taken, else by the first creation.
-    folder: Mutex<Option<nrese_engine::StoreLock>>,
+    /// The lock on `root` ([`creation::FOLDER_LOCK`]), held as long as the catalogue lives:
+    /// taken by the open where the folder is there, else by the first creation; never later by
+    /// one whose open couldn't take it.
+    folder: Mutex<Folder>,
     /// One-shot test hold placed after a rebuild chooses its program and before it takes
     /// the writer slot.
     #[cfg(feature = "fault-points")]
@@ -662,21 +663,10 @@ impl Catalog {
         // the listing and what this start decides by it. Only a lock another server holds stops
         // the start; one that can't be taken (a full disk, a folder this server may read but not
         // write) leaves the start as it was, clearing and finishing nothing, for without it this
-        // start doesn't know whether another makes something here. A creation tries it again.
-        let held = match &repositories.root {
-            Some(root) if removal::present(root).unwrap_or(false) => {
-                match repositories.hold_folder(root) {
-                    Ok(()) => true,
-                    Err(unlocked @ Unlocked { held: true, .. }) => return Err(unlocked.into()),
-                    Err(Unlocked { why, .. }) => {
-                        tracing::warn!(error = %why, "folder of repositories not locked: no old trash deleted, no removal finished and no removal mark beside no directory cleared at this start");
-                        false
-                    }
-                }
-            }
-            // Nothing there, or what is there can't be told: the listing says which.
-            _ => false,
-        };
+        // start doesn't know whether another makes something here.
+        let folder = Folder::at_start(repositories.root.as_deref())?;
+        let held = matches!(folder, Folder::Locked { .. });
+        *repositories.folder.lock() = folder;
         if let Some(root) = &repositories.root
             && let Some(entries) = listing(root)?
         {
@@ -1605,15 +1595,8 @@ impl Catalog {
         if repository.is_none() && !self.unavailable.read().contains_key(id) {
             return Err(CatalogError::NotFound(format!("no repository '{id}'")));
         }
-        // Not in a folder another server holds; one whose lock can't be taken (a full disk) still
-        // lets a repository go.
-        if let Some(root) = &self.root
-            && let Err(unlocked) = self.hold_folder(root)
-        {
-            if unlocked.held {
-                return Err(CatalogError::Conflict(unlocked.why));
-            }
-            tracing::warn!(repository = %id, error = %unlocked.why, "removed without the lock on the folder of repositories");
+        if let Some(root) = &self.root {
+            self.may_remove(root, id)?;
         }
         // Through its own handle: the repository's is dropped before the move.
         let lifecycle = repository.as_ref().map(|r| Arc::clone(&r.lifecycle));

@@ -257,43 +257,116 @@ fn a_folder_of_repositories_shared_by_two_data_directories_is_served_once() {
     assert_eq!(after_a_start(first.path(), ID), Shown::Whole);
 }
 
-/// Spec (`Catalog::open`): a folder of repositories whose lock can't be taken (a full disk, a
-/// folder the server may read but not write) doesn't stop the start: its repositories are served
-/// as before, nothing in it is cleared, and a creation is refused, saying why, until the lock
-/// can be taken.
+/// A start of the catalogue in `dir` whose lock on the folder of repositories fails, as on a
+/// full disk, where no `~lock` could be made.
+fn unlocked(dir: &Path) -> Catalog {
+    folder_lock_failing(true);
+    let catalog = on_disk(dir);
+    folder_lock_failing(false);
+    catalog
+}
+
+/// Spec (`Catalog::open`): a folder of repositories whose lock can't be taken at the start (a
+/// full disk, where no `~lock` could be made) doesn't stop the start: its repositories are
+/// served as before and nothing in it is cleared. Until a restart a creation is refused, saying
+/// why, even once the lock could be taken; a `DELETE` works, since no `~lock` is there. After a
+/// restart the creation works.
 #[test]
 fn a_folder_of_repositories_that_cant_be_locked_is_served_as_before() {
     let dir = tempfile::tempdir().unwrap();
-    on_disk(dir.path()).create(ID, settings()).unwrap();
+    let made = on_disk(dir.path());
+    for id in [ID, "gone"] {
+        made.create(id, settings()).unwrap();
+    }
+    drop(made);
     let root = dir.path().join("repositories");
-    let trash = root.join(format!("{}gone-0", crate::removal::TRASH));
+    std::fs::remove_file(root.join(super::creation::FOLDER_LOCK)).unwrap();
+    let trash = root.join(format!("{}old-0", crate::removal::TRASH));
     std::fs::create_dir(&trash).unwrap();
     std::fs::write(trash.join("file"), "of a removed repository").unwrap();
-    folder_lock_failing(true);
-    let catalog = on_disk(dir.path());
+    let catalog = unlocked(dir.path());
     let repository = catalog.get(ID).expect("its repository served");
-    assert_eq!(repository.settings.read().title.as_deref(), Some(TITLE));
+    assert_eq!(*repository.settings.read(), settings());
     assert!(trash.exists(), "a trash folder deleted without the lock");
-    let created = catalog.create("other", settings());
-    match created {
-        Err(error) => assert!(
-            error
-                .to_string()
-                .contains("~lock can't be taken (no space left"),
-            "refused, but not said why: {error}"
+    // The lock could be taken now: this catalogue doesn't take it.
+    match catalog.create("other", settings()) {
+        Err(CatalogError::Conflict(why)) => assert!(
+            why.contains("~lock can't be taken (no space left") && why.contains("Restart"),
+            "refused, but not said why: {why}"
         ),
-        Ok(()) => panic!("created without the lock"),
+        other => panic!("not refused: {other:?}"),
     }
     assert!(
         !root.join("other").exists(),
         "a refused creation left its folder"
     );
-    folder_lock_failing(false);
-    catalog
-        .create("other", settings())
-        .expect("created once the lock can be taken");
+    assert_eq!(catalog.delete("gone").unwrap(), Removal::Reclaimed);
+    assert!(
+        !root.join("gone").exists(),
+        "the removed one's folder stayed"
+    );
     drop(catalog);
+    on_disk(dir.path()).create("other", settings()).unwrap();
     assert_eq!(after_a_start(dir.path(), "other"), Shown::Whole);
+}
+
+/// Spec (`Catalog::delete`): where the start couldn't lock the folder of repositories and a
+/// `~lock` is there, who uses the folder can't be told: a `DELETE` is refused, saying so, and
+/// the repository's folder stays as it was.
+#[test]
+fn a_delete_beside_a_lock_the_start_couldnt_take_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    on_disk(dir.path()).create(ID, settings()).unwrap();
+    let root = dir.path().join("repositories");
+    assert!(
+        root.join(super::creation::FOLDER_LOCK).exists(),
+        "the set-up: a ~lock there"
+    );
+    let catalog = unlocked(dir.path());
+    let removed = catalog.delete(ID);
+    assert!(
+        matches!(&removed, Err(CatalogError::Conflict(why)) if why.contains("can't be told")),
+        "{removed:?}"
+    );
+    assert!(catalog.get(ID).is_some(), "taken out of service");
+    assert!(
+        !crate::removal::mark_path(&root, ID).exists(),
+        "its removal decided"
+    );
+    drop(catalog);
+    assert_eq!(after_a_start(dir.path(), ID), Shown::Whole);
+}
+
+/// Spec (`Catalog::create`): a folder that comes at the repository's name while it is made under
+/// its staging name isn't renamed over: the creation is refused, the folder stays as it was,
+/// and nothing of the creation is left.
+#[test]
+fn a_folder_made_at_its_name_before_the_rename_refuses_the_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = on_disk(dir.path());
+    let root = dir.path().join("repositories");
+    let folder = root.join(ID);
+    let made = folder.clone();
+    arm(Step::Rename, move || {
+        std::fs::create_dir(&made).unwrap();
+        Ok(())
+    });
+    let created = catalog.create(ID, settings());
+    assert!(
+        matches!(&created, Err(CatalogError::Conflict(why)) if why.contains("exists already")),
+        "{created:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&folder).unwrap().count(),
+        0,
+        "the folder changed"
+    );
+    let staged = root.join(format!("{}~{ID}", crate::removal::TRASH));
+    assert!(!staged.exists(), "its staging folder stayed");
+    assert!(
+        catalog.get(ID).is_none() && catalog.unavailable(ID).is_none(),
+        "listed"
+    );
 }
 
 /// The failure a test's step stands for.
@@ -448,9 +521,7 @@ fn a_removal_is_finished_only_under_the_folder_lock() {
     on_disk(dir.path()).create(ID, settings()).unwrap();
     let root = dir.path().join("repositories");
     std::fs::File::create(crate::removal::mark_path(&root, ID)).unwrap();
-    folder_lock_failing(true);
-    let catalog = on_disk(dir.path());
-    folder_lock_failing(false);
+    let catalog = unlocked(dir.path());
     let listed = catalog.unavailable(ID).unwrap_or_default();
     assert!(
         listed.contains("finished at a start that can lock the folder"),

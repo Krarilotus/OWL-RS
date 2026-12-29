@@ -23,12 +23,12 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
   at start ([data directory locked](#err-data-directory-locked)). Don't put a data directory on
   NFS, where Linux emulates the lock in a way any other close of the file releases. Its folder
   `repositories/` has a lock of its own, `~lock`, so two data directories that share that folder
-  (by a link, say) aren't served twice: the second server doesn't start, or can't create or
-  delete a repository there, and its message names the folder. Where `~lock` can't be taken (a
-  full disk, a folder the server may read but not write), the server starts as before, but
-  deletes nothing left there and finishes no removal (that repository is listed as unavailable
-  until a start can take the lock), and it creates no repository until it can; a `DELETE` still
-  works.
+  (by a link, say) aren't served twice: the second server doesn't start, or, where the folder
+  came after its start, can't create a repository there; its message names the folder. Where
+  `~lock` can't be taken at the start (a full disk, a folder the server may read but not write),
+  the server starts as before, but deletes nothing left there and finishes no removal (that
+  repository is listed as unavailable until a start can take the lock). Until a restart it then
+  creates no repository there, and a `DELETE` works only while no `~lock` is in the folder.
 - Opening a store creates the data directory and any missing directory above it, and syncs
   each one's name. If a holding directory can't be synced (one this process can't read, for
   example), the open is refused, so create the data directory beforehand.
