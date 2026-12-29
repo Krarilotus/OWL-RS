@@ -295,6 +295,7 @@ fn queries_without_tree_witnesses_plan_as_before() {
         // Nothing rewritten, and nothing missing (complete under the closure's regime).
         let mut nothing = nrese_sparql::ql::QlReport::<nrese_sparql::Completeness>::default();
         nothing.completeness.regime = with.ql.as_ref().and_then(|r| r.completeness.regime);
+        nothing.completeness.state(nrese_sparql::Rows::Rewritten);
         assert_eq!(with.ql.unwrap_or_default(), nothing);
     }
     let plain = engine(
@@ -317,6 +318,7 @@ fn queries_without_tree_witnesses_plan_as_before() {
         // Nothing rewritten, and nothing missing (complete under the closure's regime).
         let mut nothing = nrese_sparql::ql::QlReport::<nrese_sparql::Completeness>::default();
         nothing.completeness.regime = with.ql.as_ref().and_then(|r| r.completeness.regime);
+        nothing.completeness.state(nrese_sparql::Rows::Rewritten);
         assert_eq!(with.ql.unwrap_or_default(), nothing);
     }
 }
