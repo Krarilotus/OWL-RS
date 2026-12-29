@@ -306,6 +306,42 @@ fn a_change_of_access_cut_off_in_the_log_is_told_as_unknown() {
     });
 }
 
+/// An update the store refuses before it writes anything of it, its directory moved away: the
+/// client is told why, not that its outcome is unknown. Sent again with the directory back, it
+/// is applied.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_update_refused_before_its_record_is_told_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, away) = (dir.path().join("store"), dir.path().join("away"));
+    let open = || {
+        let reasoner = ReasonerConfig::for_mode(ReasoningMode::Disabled);
+        let config = StoreConfig::on_disk(&store);
+        test_state_with_store_config(config, PolicyConfig::default(), reasoner).unwrap()
+    };
+    // A store found in place, not made: its first commit resolves the names it was found under.
+    drop(open());
+    let state = open();
+    let app = crate::support::build_app(state.clone());
+    let insert = || {
+        let update = "INSERT DATA { <urn:ex:s> <urn:ex:p> <urn:ex:o> }";
+        let sparql = Some("application/sparql-update");
+        send(&app, Method::POST, "/dataset/update", sparql, update)
+    };
+    let before = state.store().current_revision();
+    std::fs::rename(&store, &away).unwrap();
+    let (status, told) = insert().await;
+    std::fs::rename(&away, &store).unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{told}");
+    let problem: Value = serde_json::from_str(&told).unwrap();
+    let detail = problem["detail"].as_str().unwrap();
+    assert!(detail.starts_with("update failed: "), "{told}");
+    assert_eq!(state.store().current_revision(), before);
+    let (status, told) = insert().await;
+    assert!(status.is_success(), "{status}: {told}");
+    assert_eq!(state.store().current_revision(), before + 1);
+}
+
 /// Settings or namespaces whose file is in place but may not last, and an import or a rebuild
 /// whose checkpoint may not, the rebuild asked for or run before an update: each is told as
 /// unknown, in the same words, not as a failure that changed nothing nor with the engine's own

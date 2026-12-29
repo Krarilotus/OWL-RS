@@ -56,19 +56,14 @@ impl RecordWriter<'_> {
         self.0.reading()
     }
 
-    /// [`Transaction::install`].
-    pub fn install(&self, same_as: Option<TermId>, certificate: Option<Certificate>) {
-        self.0.install(same_as, certificate);
-    }
-
-    /// [`Transaction::install_noted`].
-    pub fn install_noted(
+    /// [`Transaction::install_telling`].
+    pub fn install_telling(
         &self,
         same_as: Option<TermId>,
         certificate: Option<Certificate>,
-        publication: Option<CommitPublication<'_>>,
+        told: Option<std::sync::Arc<super::OutcomeCell>>,
     ) {
-        self.0.install_noted(same_as, certificate, publication);
+        self.0.install_telling(same_as, certificate, told);
     }
 }
 
@@ -76,10 +71,6 @@ impl RecordWriter<'_> {
 /// given to [`Transaction::note_commit`](super::Transaction::note_commit). Called with the
 /// revision the commit publishes.
 pub type CommitNote<'e> = Box<dyn FnOnce(u64) -> Result<(), NoteError> + Send + Sync + 'e>;
-
-/// The infallible sibling of [`CommitNote`], called with the revision as soon as it is visible.
-/// It only records: no allocation, locking, I/O or calls into the engine.
-pub type CommitPublication<'e> = Box<dyn FnOnce(u64) + Send + Sync + 'e>;
 
 /// Why a [`CommitNote`] failed, as its journal knows it.
 #[derive(Debug)]

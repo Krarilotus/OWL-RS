@@ -46,13 +46,13 @@ pub use durability::{
 };
 pub use engine::Certificate;
 pub use engine::{
-    Admission, Applied, AssertedIdentity, BulkLoad, BulkMode, CommitNote, CommitPublication,
-    CommitSummary, Content, CorpusTuning, Count, CountedSnapshot, DEFAULT_READER_CORPUS_BYTES,
-    Engine, EngineConfig, EngineStats, EqualityClasses, Finished, GroupCounts, HeavyGroups,
-    ImageInfo, InferredMask, InferredSubset, LogBatch, LogCounts, LogExpectation, NoteError,
-    OwnState, PendingView, PendingWrite, Prepared, PrivateTransaction, ProbeCursor, ReadModel,
-    RecordWriter, Rematerialisation, ScanColumns, SearchRefused, Seek, SharedState, Snapshot,
-    SnapshotIdentity, TextCorpusStats, TextScope, Transaction, WatchedRef, WriterHeld,
+    Admission, Applied, AssertedIdentity, BulkLoad, BulkMode, CommitNote, CommitSummary, Content,
+    CorpusTuning, Count, CountedSnapshot, DEFAULT_READER_CORPUS_BYTES, Engine, EngineConfig,
+    EngineStats, EqualityClasses, Finished, GroupCounts, HeavyGroups, ImageInfo, InferredMask,
+    InferredSubset, LogBatch, LogCounts, LogExpectation, NoteError, Outcome, OutcomeCell, OwnState,
+    PendingView, PendingWrite, Prepared, PrivateTransaction, ProbeCursor, ReadModel, RecordWriter,
+    Rematerialisation, ScanColumns, SearchRefused, Seek, SharedState, Snapshot, SnapshotIdentity,
+    TextCorpusStats, TextScope, Transaction, WatchedRef, WriterHeld,
 };
 pub use error::{EngineError, EngineResult};
 pub use index::cursor::SeekStats;
