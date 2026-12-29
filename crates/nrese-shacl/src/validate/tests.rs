@@ -252,6 +252,8 @@ fn a_report_past_the_envelope_is_refused() {
         at: usize::MAX,
         in_report: false,
         reverse_scan: None,
+        decodes: std::sync::atomic::AtomicUsize::new(0),
+        at_decode: 0,
     };
     let resources = Resources {
         memory: nrese_exec::Envelope::new(Some(1 << 20), None),
@@ -281,6 +283,9 @@ struct CancelAfter<'v> {
     at: usize,
     in_report: bool,
     reverse_scan: Option<(TermId, usize)>,
+    /// Terms decoded, and the count at which it cancels.
+    decodes: std::sync::atomic::AtomicUsize,
+    at_decode: usize,
 }
 
 impl<'v> ReadView for CancelAfter<'v> {
@@ -319,6 +324,12 @@ impl<'v> ReadView for CancelAfter<'v> {
     }
 
     fn decode(&self, id: TermId) -> Option<nrese_rdf::Term> {
+        let decoded = 1 + self
+            .decodes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if decoded == self.at_decode {
+            self.token.cancel();
+        }
         if self.in_report && self.evaluations.load(std::sync::atomic::Ordering::SeqCst) >= self.at {
             self.token.cancel();
         }
@@ -360,6 +371,8 @@ fn cancelled_after(
         at,
         in_report,
         reverse_scan: None,
+        decodes: std::sync::atomic::AtomicUsize::new(0),
+        at_decode: 0,
     };
     let resources = Resources {
         cancellation: Some(token),
@@ -369,6 +382,51 @@ fn cancelled_after(
         .map(|report| report.results.len());
     let evaluations = view.evaluations.load(std::sync::atomic::Ordering::SeqCst);
     (outcome, evaluations)
+}
+
+/// Spec (docs/architecture/contracts.md, stops): the comparison of a node's values with those of
+/// another property asks for a stop by the pairs it tries. Of 16 values against 512, a stop at the
+/// second one's decode leaves those after the next question undecoded.
+#[test]
+fn a_comparison_of_two_lists_of_values_stops() {
+    let list = |values: std::ops::Range<usize>| {
+        values
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(" , ")
+    };
+    let store = engine(
+        &format!("ex:a ex:p {} ; ex:q {} .", list(1000..1016), list(0..512)),
+        "ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:p ; sh:lessThan ex:q ] .",
+    );
+    let snapshot = store.snapshot();
+    let token = CancellationToken::new();
+    let view = CancelAfter {
+        inner: &snapshot,
+        token: token.clone(),
+        evaluations: std::sync::atomic::AtomicUsize::new(0),
+        at: usize::MAX,
+        in_report: false,
+        reverse_scan: None,
+        decodes: std::sync::atomic::AtomicUsize::new(0),
+        at_decode: 512 + 2,
+    };
+    let resources = Resources {
+        cancellation: Some(token),
+        ..Resources::default()
+    };
+    let outcome = crate::validate(&view, &compiled(&snapshot), DEFAULT, &resources)
+        .map(|report| report.results.len());
+    assert!(
+        matches!(outcome, Err(QueryEvaluationError::Cancelled)),
+        "{outcome:?}"
+    );
+    let values = view.decodes.into_inner() - 512;
+    let asked_after = nrese_exec::POLL_UNITS as usize / 512;
+    assert!(
+        (2..=asked_after + 1).contains(&values),
+        "{values} of 16 values decoded, with a question every {asked_after}"
+    );
 }
 
 /// Guard: a cancellation after some combinations ran stops the walk: of 4^2
@@ -430,6 +488,8 @@ fn cancelling_a_reverse_path_scan_stops_the_change() {
         at: usize::MAX,
         in_report: false,
         reverse_scan,
+        decodes: std::sync::atomic::AtomicUsize::new(0),
+        at_decode: 0,
     };
     let before = probe(&before, Some((id(&before, "http://example.com/p"), ROWS)));
     let after = probe(&after, None);
@@ -482,6 +542,8 @@ fn a_validation_s_charges_end_with_it() {
         at: 16,
         in_report: true,
         reverse_scan: None,
+        decodes: std::sync::atomic::AtomicUsize::new(0),
+        at_decode: 0,
     };
     let resources = Resources {
         cancellation: Some(token),

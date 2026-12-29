@@ -1,0 +1,1 @@
+large-file-lines	+40	a pattern's automaton is built part by part where its states are made, in owl/regular/dfa.rs; the last look at every node is asked for where a run ends in a model, in tableau/search.rs
