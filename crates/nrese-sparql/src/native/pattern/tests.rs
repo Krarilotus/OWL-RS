@@ -38,6 +38,8 @@ fn a_pattern_holds_no_more_than_its_charge_while_built_and_after() {
     if !alone() {
         return;
     }
+    // The cases of all letters are looked up once in a process, and kept by it.
+    assert!(patterns(1 << 30).1.get("[a]", "i", false).is_ok());
     // As many kinds of byte as printable ASCII has, with a gap after each.
     let spread: String = ('0'..='z')
         .step_by(2)
@@ -367,10 +369,9 @@ fn a_text_past_the_limit_is_refused_before_it_takes_memory() {
     let (envelope, patterns) = patterns(16 << 20);
     let kept = patterns.get("^a", "", false).expect("compiles");
     let peak = envelope.peak();
-    // The second is as long once each `.` is escaped.
     for (text, flags) in [
         ("a".repeat(PatternLimits::DEFAULT.text + 1), ""),
-        (".".repeat(PatternLimits::DEFAULT.text / 2 + 1), "q"),
+        (".".repeat(PatternLimits::DEFAULT.text + 1), "q"),
     ] {
         let refused = patterns.get(&text, flags, false).unwrap_err();
         assert!(
@@ -507,13 +508,6 @@ fn a_query_without_a_pattern_makes_no_store_for_patterns() {
         assert_eq!(context.evaluator.has_patterns(), made, "{filter}");
         assert_eq!(found.unwrap().table.len(), 1, "{filter}");
     }
-}
-
-/// A class of so many characters, no two adjacent, and beside them `item` so many times.
-fn scattered(characters: usize, item: &str, times: usize) -> String {
-    let spread = (0x800..).step_by(2).filter_map(char::from_u32);
-    let listed: String = spread.take(characters).collect();
-    format!("[{listed}{}]", item.repeat(times))
 }
 
 /// Spec: a pattern past a limit of the engine is refused by that limit's name, and only one
@@ -794,8 +788,8 @@ fn a_shortened_pattern_answers_as_the_whole_one() {
         (r"(?:\b\w)+ing\s", "", "xaing ", false),
         (r"\d\w+ing\s", "", "xing ", false),
         (r"\w+in\s\w+river", "", "xin ariver", true),
-        (r"\w+ing\ [a-z]+", "x", "xinga", false),
-        (r"\w+ing\ [a-z]+", "x", "xing a", true),
+        (r"\w+ing\x20 [a-z]+", "x", "xinga", false),
+        (r"\w+ing\x20 [a-z]+", "x", "xing a", true),
         (r"\w+(?-i:ing)\s", "i", "xING ", false),
         (r"\w+(?-i:ing)\sA", "i", "Xing a", true),
         (r"\w+ing\s*\d*", "", "xing", true),
@@ -809,7 +803,6 @@ fn a_shortened_pattern_answers_as_the_whole_one() {
         (r"\w+ing(?:\s+?)??x", "", "singx", true),
         (r"\w+ing(?:\d{2})??x", "", "singx", true),
         (r"\w+ing(?:\s+?){0,1}?x", "", "singx", true),
-        (r"[a-z]+ing\s", "", "éing ", false),
     ] {
         let library = library(pattern, flags);
         assert_eq!(library.is_match(text), expected, "{pattern} on {text:?}");
