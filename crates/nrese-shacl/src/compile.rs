@@ -774,16 +774,17 @@ impl<V: ReadView> Compiler<'_, V> {
                     .map(Constraint::MaxLength),
             );
         }
-        let flags = self
-            .one(node, "flags")
-            .and_then(|flags| self.xsd_string(node, flags, "flags"))
-            .map(|flags| flags.value().to_owned())
-            .unwrap_or_default();
+        // None where they are no string: what a pattern means is not known then.
+        let flags = match self.one(node, "flags") {
+            Some(flags) => self.xsd_string(node, flags, "flags"),
+            None => Some(nrese_rdf::Literal::new_simple_literal("")),
+        };
         for pattern in self.values(node, "pattern") {
-            let Some(pattern) = self.xsd_string(node, pattern, "pattern") else {
+            let pattern = self.xsd_string(node, pattern, "pattern");
+            let (Some(pattern), Some(flags)) = (pattern, &flags) else {
                 continue;
             };
-            match self.patterns.matcher(pattern.value(), &flags) {
+            match self.patterns.matcher(pattern.value(), flags.value()) {
                 Ok(regex) => out.push(Constraint::Pattern(regex)),
                 Err(PatternError::Memory(refused)) => {
                     self.refused = Some(refused);
