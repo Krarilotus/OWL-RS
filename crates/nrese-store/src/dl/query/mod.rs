@@ -32,6 +32,7 @@ use nrese_owl::{Axiom, ClassExpr, ExprId, Literal, ObjProp, Ontology, Poll, Read
 use nrese_rdf::{NamedNodeRef, Term};
 use nrese_sparql::CancellationToken;
 use nrese_sparql::completeness::{Bounds, Completeness};
+use nrese_sparql::dataset::ReadableGraphs;
 use nrese_sparql_syntax::Query;
 use nrese_sparql_syntax::algebra::{GraphPattern, PropertyPathExpression};
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern, Variable};
@@ -1153,6 +1154,7 @@ pub(crate) fn certify_closure(
     source: &'static str,
     snapshot: Option<&Snapshot>,
     canonical: bool,
+    own: Option<&ReadableGraphs<'_>>,
 ) {
     certify(
         completeness,
@@ -1161,6 +1163,7 @@ pub(crate) fn certify_closure(
         false,
         snapshot,
         canonical,
+        own,
     );
 }
 
@@ -1178,11 +1181,12 @@ pub(crate) fn certify_report(
     snapshot: Option<&Snapshot>,
     canonical: bool,
     store: &StoreService,
+    own: Option<&ReadableGraphs<'_>>,
 ) {
     let Some(completeness) = completeness else {
         return;
     };
-    if !lowerings(completeness, query, "ql", false, snapshot, canonical) {
+    if !lowerings(completeness, query, "ql", false, snapshot, canonical, own) {
         return;
     }
     let rl = completeness.regime == Some(nrese_sparql::Regime::Owl2Rl);
@@ -1198,7 +1202,8 @@ pub(crate) fn certify_report(
         } else {
             "rules"
         };
-        conditions(completeness, query, source, (snapshot, certificate), store);
+        let read = (snapshot, certificate);
+        conditions(completeness, query, source, read, store, own);
     }
     negation_rule(completeness, query, "ql");
 }
@@ -1207,9 +1212,9 @@ pub(crate) fn certify_report(
 const LIST: &str =
     "a list axiom the rules can't build is left out of the closure (a list diagnostic)";
 
-/// What [`certify`] reads of a query, which depends on the query and its reader alone, as the
-/// reasons it gives: each found on its first use and kept with the prepared query
-/// (`PreparedQuery::reads`), so a query run again walks and formats nothing.
+/// What [`certify`] reads of a query, which depends on the query and its reader alone (but
+/// `equated`, on a view too), as the reasons it gives: each found on its first use and kept with
+/// the prepared query (`PreparedQuery::reads`), so a query run again walks and formats nothing.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Reads {
     /// [`denied`]'s reason, off the bounds' path and on it.
@@ -1225,6 +1230,11 @@ pub(crate) struct Reads {
     /// [`closure_reach`]'s, asked only under `owl2-dl`: one for the prepared query and its copies
     /// (`StoreService::open_run`'s) per canonical setting of the store it runs on.
     reach: std::sync::Arc<[std::sync::OnceLock<analysis::Reach>; 2]>,
+    /// Whether a reader by support is told that two literals may be equated
+    /// ([`LITERAL_EQUALITY_UNTOLD`]), of the first view it was asked of: the rewriting's report
+    /// and the answer's status are both told of one. The view's identity is its rules' too: each
+    /// view of such a reader has a content number of its own, and is made anew under new rules.
+    equated: std::sync::OnceLock<(nrese_engine::SnapshotIdentity, bool)>,
     /// The reader's graphs, where their view is restricted.
     access: Option<std::sync::Arc<nrese_sparql::GraphAccess>>,
     model: ReadModel,
@@ -1266,8 +1276,17 @@ pub(crate) fn certify(
     bounds: bool,
     snapshot: Option<&Snapshot>,
     canonical: bool,
+    own: Option<&ReadableGraphs<'_>>,
 ) {
-    if lowerings(completeness, query, source, bounds, snapshot, canonical) {
+    if lowerings(
+        completeness,
+        query,
+        source,
+        bounds,
+        snapshot,
+        canonical,
+        own,
+    ) {
         negation_rule(completeness, query, source);
     }
 }
@@ -1296,6 +1315,7 @@ fn lowerings(
     bounds: bool,
     snapshot: Option<&Snapshot>,
     canonical: bool,
+    own: Option<&ReadableGraphs<'_>>,
 ) -> bool {
     use nrese_sparql::Regime::{Owl2Dl, Owl2Ql, Owl2Rl};
     if !matches!(completeness.regime, Some(Owl2Dl | Owl2Ql | Owl2Rl)) {
@@ -1330,7 +1350,7 @@ fn lowerings(
     if let Some(reason) = constant {
         completeness.incomplete(source, reason.clone());
     }
-    if let Some(reason) = spelling_reason(query, reads, snapshot, canonical) {
+    if let Some(reason) = spelling_reason(query, reads, snapshot, canonical, own) {
         completeness.incomplete(source, reason);
     }
     // Canonical answers miss none where the read has collapsed the equal names itself.
@@ -1341,7 +1361,7 @@ fn lowerings(
     if snapshot.is_some_and(|s| equal_at_no_step(query, reads, s) && !collapsed(s)) {
         completeness.incomplete(source, NO_STEP.to_owned());
     }
-    annotation_rule(completeness, (query, reads), source, snapshot);
+    annotation_rule(completeness, (query, reads), source, snapshot, own);
     true
 }
 
@@ -1382,6 +1402,7 @@ fn spelling_reason(
     reads: &Reads,
     snapshot: Option<&Snapshot>,
     canonical: bool,
+    own: Option<&ReadableGraphs<'_>>,
 ) -> Option<String> {
     let compared = reads.spelling_comparisons(query);
     let first = compared.first()?;
@@ -1393,11 +1414,12 @@ fn spelling_reason(
     let Some(snapshot) = snapshot else {
         return Some(unchecked(first));
     };
-    if let Some(access) = reads.access.as_deref() {
+    if reads.access.is_some() {
         let asked = compared.iter().find(|(_, by)| !by.is_empty());
         let named = || {
             let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into())?;
-            holds_literals(&snapshot.stored(), Some(same_as), Some(access)).then_some(first)
+            let seen = |own| holds_literals(&snapshot.stored(), Some(same_as), Some(own));
+            own.is_none_or(seen).then_some(first)
         };
         return asked.or_else(named).map(unchecked);
     }
@@ -1547,6 +1569,7 @@ fn annotation_rule(
     (query, reads): (&Query, &Reads),
     source: &'static str,
     snapshot: Option<&Snapshot>,
+    own: Option<&ReadableGraphs<'_>>,
 ) {
     if completeness.regime != Some(nrese_sparql::Regime::Owl2Dl) && source != "ql" {
         return;
@@ -1555,7 +1578,7 @@ fn annotation_rule(
     let access = reads.access.as_deref();
     let found = match snapshot {
         _ if access.is_some_and(|a| !a.inferred) => None,
-        Some(s) => copied(s, access, read),
+        Some(s) => copied(s, own, read),
         None => read.first(),
     };
     let Some(p) = found else { return };
@@ -1584,7 +1607,7 @@ const LITERAL_EQUALITY_UNKNOWN: &str = "the store was opened without a rebuild o
                                         store can hold) and a statement of one may lack its copy \
                                         with the other, until a rebuild (rematerialise) finds none";
 
-/// Whether the graphs a reader by support reads (`access`) may give its view an equality of two
+/// Whether the graphs a reader by support reads (`own`) may give its view an equality of two
 /// literals, read from its view alone (`snapshot`: what its graphs assert, and the inferences
 /// they support). An inference it sees has its support there, so an equality it misses copies
 /// of rests on premises there. The rules that conclude `owl:sameAs` read either one of these
@@ -1596,7 +1619,7 @@ const LITERAL_EQUALITY_UNKNOWN: &str = "the store was opened without a rebuild o
 /// Rules other than a built-in ruleset's (`state`) may conclude one from anything.
 fn may_equate_literals(
     snapshot: &Snapshot,
-    access: &nrese_sparql::GraphAccess,
+    own: &ReadableGraphs<'_>,
     state: &crate::ReasoningState,
 ) -> bool {
     const OWL: &str = "http://www.w3.org/2002/07/owl#";
@@ -1607,9 +1630,8 @@ fn may_equate_literals(
     let owl = |name: &str| id(&format!("{OWL}{name}"));
     // A statement of its view: asserted in a graph it reads, or inferred where it sees them.
     let held = |pattern: QuadPattern| {
-        (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern))
-            .any(|q| access.patterns.allows_id(snapshot, q.graph))
-            || (access.inferred && snapshot.exists_in(ReadModel::Inferred, &pattern))
+        own.asserts(&pattern)
+            || (own.access.inferred && snapshot.exists_in(ReadModel::Inferred, &pattern))
     };
     let stated =
         |p: Option<TermId>, o: Option<TermId>| p.is_some_and(|p| held(any_graph(None, Some(p), o)));
@@ -1626,7 +1648,7 @@ fn may_equate_literals(
     (typed.iter()).any(|class| owl(class).is_some_and(|class| stated(ty, Some(class))))
         || axioms.iter().any(|p| stated(owl(p), None))
         || same.is_some_and(|same| {
-            holds_literals(snapshot, Some(same), Some(access))
+            holds_literals(snapshot, Some(same), Some(own))
                 || held(any_graph(Some(same), None, None))
                 || held(any_graph(None, None, Some(same)))
         })
@@ -1656,17 +1678,18 @@ fn may_equate_literals(
 ///   may be missing. Its grant alone decides this.
 /// - Under `owl2-dl` and `owl2-ql`, an ill-typed literal the version holds, as `certificate`
 ///   finds it on its first need under `store`'s memory stop (`Certificate::ill_typed`): every
-///   read, [`ILL_TYPED`], naming the literal where the reader's graphs hold it; [`UNCHECKED`]
-///   while the search hasn't ended.
+///   read, [`ILL_TYPED`], naming the literal to a reader of every graph where the read's own
+///   data hold it; [`UNCHECKED`] while the search hasn't ended.
 pub(crate) fn withhold(
     completeness: &mut Completeness,
     (query, reads): (&Query, &Reads),
     source: &'static str,
     (snapshot, certificate): (&Snapshot, &crate::service::Certificate),
     store: &StoreService,
+    own: Option<&ReadableGraphs<'_>>,
 ) {
     let read = (snapshot, Some(certificate));
-    if conditions(completeness, (query, reads), source, read, store) {
+    if conditions(completeness, (query, reads), source, read, store, own) {
         negation_rule(completeness, (query, reads), source);
     }
 }
@@ -1679,6 +1702,7 @@ fn conditions(
     source: &'static str,
     (snapshot, certificate): (&Snapshot, Option<&crate::service::Certificate>),
     store: &StoreService,
+    own: Option<&ReadableGraphs<'_>>,
 ) -> bool {
     use nrese_sparql::Regime::{Owl2Dl, Owl2Ql, Owl2Rl};
     if !matches!(completeness.regime, Some(Owl2Dl | Owl2Ql | Owl2Rl)) {
@@ -1686,32 +1710,43 @@ fn conditions(
     }
     use crate::service::Literal;
     let access = reads.access.as_deref();
+    debug_assert_eq!(access.is_some(), own.is_some());
     let literals = |predicate: &Option<String>| match predicate {
         Some(p) => (snapshot.lookup(NamedNodeRef::new_unchecked(p).into()))
-            .is_some_and(|p| holds_literals(snapshot, Some(p), access)),
-        None => holds_literals(snapshot, None, access),
+            .is_some_and(|p| holds_literals(snapshot, Some(p), own)),
+        None => holds_literals(snapshot, None, own),
     };
     let read = reads.predicates.get_or_init(|| predicates(query));
     // The cheap test first: a reader by support's own view is read for an equality of two
     // literals only for a read of a property that holds literals.
-    let told = certificate.and_then(|c| match access {
+    let told = certificate.and_then(|c| match own {
         None => match c.literal {
             Literal::Clear => None,
             Literal::Set => Some((LITERAL_EQUALITY, None)),
             Literal::Unknown => Some((LITERAL_EQUALITY_UNKNOWN, None)),
         },
-        Some(access) if access.inferred_by_support => {
-            Some((LITERAL_EQUALITY_UNTOLD, Some((access, &c.state))))
+        Some(own) if own.access.inferred_by_support => {
+            Some((LITERAL_EQUALITY_UNTOLD, Some((own, &c.state))))
         }
         Some(_) => None,
     });
-    if let Some((reason, _)) = (told.filter(|_| read.iter().any(literals)))
-        .filter(|(_, view)| view.is_none_or(|(a, state)| may_equate_literals(snapshot, a, state)))
-    {
+    let told = told.filter(|&(_, view)| {
+        let Some((own, state)) = view else {
+            return read.iter().any(literals);
+        };
+        let at = snapshot.identity();
+        if let Some(&(_, equated)) = reads.equated.get().filter(|(seen, _)| *seen == at) {
+            return equated;
+        }
+        let equated = read.iter().any(literals) && may_equate_literals(snapshot, own, state);
+        let _ = reads.equated.set((at, equated));
+        equated
+    });
+    if let Some((reason, _)) = told {
         completeness.incomplete(source, reason.to_owned());
     }
     if (completeness.regime != Some(Owl2Ql) || access.is_some() || !store.assesses_ql("owl2-ql"))
-        && let Some(target) = unread_import(snapshot, access)
+        && let Some(target) = unread_import(snapshot, own)
     {
         completeness.incomplete(
             source,
@@ -1739,12 +1774,14 @@ fn conditions(
         Some(Some(None)) | None => {}
         Some(None) => completeness.incomplete(source, UNCHECKED.to_owned()),
         Some(Some(Some(witness))) => {
-            let mut pattern = QuadPattern::all();
-            pattern.object = Some(witness);
-            let seen = (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern))
-                .any(|q| access.is_none_or(|a| a.patterns.allows_id(snapshot, q.graph)));
-            let what = (seen.then(|| snapshot.decode(witness)).flatten())
-                .map_or_else(|| "a literal".into(), |t| format!("the literal {t}"));
+            // A reader of some graphs is told no reason under `owl2-dl`, so not which it is. A
+            // transaction reads its base's witness, and may have deleted it.
+            let mut stated = QuadPattern::all();
+            stated.object = Some(witness);
+            let first = || (snapshot.quads_for_pattern_in(ReadModel::Asserted, &stated)).next();
+            let held = own.is_none() && first().is_some();
+            let named = held.then(|| snapshot.decode(witness)).flatten();
+            let what = named.map_or_else(|| "a literal".into(), |t| format!("the literal {t}"));
             completeness.incomplete(source, format!("the store holds {what}: {ILL_TYPED}"));
         }
     }
@@ -1912,19 +1949,22 @@ const BUILT_IN_ONTOLOGIES: [&str; 4] = [
 /// doesn't have (Structural Specification §9.5): of several, the class whose name sorts first,
 /// so that the order the store met them in, which a graph the reader can't read may decide,
 /// doesn't show. A reader of every graph is told of `owl:hasKey rdf:nil` and of a list equal to
-/// `rdf:nil`; one of some graphs (`access`) only of the first, stated in a graph it reads: the
+/// `rdf:nil`; one of some graphs (`own`) only of the first, stated in a graph it reads: the
 /// equality may stand in one it can't.
 pub(crate) fn key_without_property(
     snapshot: &Snapshot,
-    access: Option<&nrese_sparql::GraphAccess>,
+    own: Option<&ReadableGraphs<'_>>,
 ) -> Option<String> {
     let told = |snapshot: &Snapshot| {
         let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
         let nil = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#nil")?;
         let key = id("http://www.w3.org/2002/07/owl#hasKey")?;
-        let model = access.map_or(ReadModel::Materialised, |_| ReadModel::Asserted);
-        let class = (snapshot.quads_for_pattern_in(model, &any_graph(None, Some(key), Some(nil))))
-            .filter(|q| access.is_none_or(|a| a.patterns.allows_id(snapshot, q.graph)))
+        let keys = any_graph(None, Some(key), Some(nil));
+        let keys: Box<dyn Iterator<Item = _>> = match own {
+            None => Box::new(snapshot.quads_for_pattern_in(ReadModel::Materialised, &keys)),
+            Some(own) => Box::new(own.stated(keys)),
+        };
+        let class = keys
             .map(|q| match snapshot.decode(q.subject) {
                 Some(class @ Term::NamedNode(_)) => class.to_string(),
                 // A label would differ from load to load; it sorts after every `<iri>`.
@@ -1935,7 +1975,20 @@ pub(crate) fn key_without_property(
             "the data holds a key without a property: {class}; OWL 2 has no such key"
         ))
     };
+    let access = own.map(|own| own.access);
     of_the_version(snapshot, access, |kept| &kept.key_without_property, told)
+}
+
+/// Whether a reader's graphs (`own`; any, where `None`) assert a statement of `pattern`.
+fn asserted_in(
+    snapshot: &Snapshot,
+    own: Option<&ReadableGraphs<'_>>,
+    pattern: &QuadPattern,
+) -> bool {
+    match own {
+        None => snapshot.exists_in(ReadModel::Asserted, pattern),
+        Some(own) => own.asserts(pattern),
+    }
 }
 
 /// The first ontology an asserted `owl:imports` names that the statements a read reasons over
@@ -1945,92 +1998,96 @@ pub(crate) fn key_without_property(
 /// no part in reasoning. Every `owl:imports` the store holds is checked, an imported
 /// ontology's own too, so the closure of imports is checked link by link. A document address
 /// is no ontology IRI: it is read only where a header names it. The statements read are the
-/// whole store's, or, for a reader of some graphs (`access`), its own graphs': a reader by
+/// whole store's, or, for a reader of some graphs (`own`), its own graphs': a reader by
 /// support reasons over them alone, and one who sees every inference is told nothing of a
 /// graph it can't read. One index lookup where the store never held `owl:imports`.
-fn unread_import(
-    snapshot: &Snapshot,
-    access: Option<&nrese_sparql::GraphAccess>,
-) -> Option<String> {
+fn unread_import(snapshot: &Snapshot, own: Option<&ReadableGraphs<'_>>) -> Option<String> {
     let first = |snapshot: &Snapshot| {
-        let target = unread_imports(snapshot, access, &|| false).next()?;
+        let target = unread_imports(snapshot, own, &|| false).next()?;
         let name = snapshot.decode(target).map(|term| term.to_string());
         Some(name.unwrap_or_else(|| format!("term {}", target.raw())))
     };
+    let access = own.map(|own| own.access);
     of_the_version(snapshot, access, |kept| &kept.unread_import, first)
 }
 
+/// Each ontology [`unread_import`] speaks of; for a reader of some graphs, the first alone.
 pub(crate) fn unread_imports<'a>(
     snapshot: &'a Snapshot,
-    access: Option<&'a nrese_sparql::GraphAccess>,
+    own: Option<&'a ReadableGraphs<'a>>,
     stop: &'a dyn Fn() -> bool,
 ) -> impl Iterator<Item = TermId> + 'a {
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     let imports = id("http://www.w3.org/2002/07/owl#imports");
-    let readable = move |g: TermId| access.is_none_or(|a| a.patterns.allows_id(snapshot, g));
-    let held = move |pattern: QuadPattern| {
-        (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern)).any(|q| readable(q.graph))
-    };
+    let held = move |pattern: QuadPattern| asserted_in(snapshot, own, &pattern);
     let (ty, ontology) = (id(RDF_TYPE), id("http://www.w3.org/2002/07/owl#Ontology"));
     let version = id("http://www.w3.org/2002/07/owl#versionIRI");
-    imports
-        .into_iter()
-        .flat_map(move |imports| {
-            let pattern = any_graph(None, Some(imports), None);
-            snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern)
+    let unread = move |q: &nrese_engine::EncodedQuad| {
+        let target = q.object;
+        let built_in = matches!(snapshot.decode(target), Some(Term::NamedNode(iri))
+            if BUILT_IN_ONTOLOGIES.contains(&iri.as_str().trim_end_matches('#')));
+        let header = || {
+            ty.zip(ontology)
+                .is_some_and(|(ty, o)| held(any_graph(Some(target), Some(ty), Some(o))))
+        };
+        let versioned = || version.is_some_and(|v| held(any_graph(None, Some(v), Some(target))));
+        !(built_in || header() || versioned())
+    };
+    (imports.into_iter())
+        .flat_map(move |imports| -> Box<dyn Iterator<Item = _> + 'a> {
+            let every = any_graph(None, Some(imports), None);
+            match own {
+                None => Box::new(
+                    (snapshot.quads_for_pattern_in(ReadModel::Asserted, &every))
+                        .take_while(move |_| !stop())
+                        .filter(unread),
+                ),
+                Some(own) => Box::new(own.first(imports, unread).into_iter()),
+            }
         })
-        .take_while(move |_| !stop())
-        .filter(move |q| readable(q.graph))
         .map(|q| q.object)
-        .filter(move |&target| {
-            let built_in = matches!(snapshot.decode(target), Some(Term::NamedNode(iri))
-                if BUILT_IN_ONTOLOGIES.contains(&iri.as_str().trim_end_matches('#')));
-            let header = || {
-                ty.zip(ontology)
-                    .is_some_and(|(ty, o)| held(any_graph(Some(target), Some(ty), Some(o))))
-            };
-            let versioned =
-                || version.is_some_and(|v| held(any_graph(None, Some(v), Some(target))));
-            !(built_in || header() || versioned())
-        })
 }
 
 /// Whether a statement read with `predicate` (any, where `None`) has a literal object, of
 /// any kind: strings have spellings too (`"Rex"` and `"Rex"^^xsd:token`, `"Rex"@en` and
 /// `"Rex@en"^^rdf:PlainLiteral`). The literal kinds' ids are two ranges, so this is up to
 /// two seeks in the predicate-first index (object-first without a predicate); `true` where
-/// the index can't answer by range. For a reader of some graphs (`access`), a statement it
+/// the index can't answer by range. For a reader of some graphs (`own`), a statement it
 /// reads: asserted in its graphs, or an inferred one where it sees them (`snapshot` is its
 /// view: a reader by support's holds the inferences its graphs support).
 fn holds_literals(
     snapshot: &Snapshot,
     predicate: Option<TermId>,
-    access: Option<&nrese_sparql::GraphAccess>,
+    own: Option<&ReadableGraphs<'_>>,
 ) -> bool {
-    use nrese_engine::{TermKind, quad::Permutation};
-    let mut pattern = QuadPattern::all();
-    pattern.predicate = predicate;
-    let index = predicate.map_or(Permutation::Ospg, |_| Permutation::Posg);
-    let held = |model, readable: &dyn Fn(TermId) -> bool| {
-        [
-            (TermKind::String, TermKind::TypedLiteral),
-            (TermKind::DerivedInteger, TermKind::DerivedInteger),
-        ]
-        .into_iter()
-        .any(|(first, last)| {
-            let (low, high) = (TermId::kind_range(first).0, TermId::kind_range(last).1);
-            (snapshot.scan_range_in(model, &pattern, index, low, high))
-                .is_none_or(|mut quads| quads.any(|q| readable(q.graph)))
-        })
-    };
-    match access {
-        None => held(ReadModel::Materialised, &|_| true),
-        Some(access) => {
-            held(ReadModel::Asserted, &|g| {
-                access.patterns.allows_id(snapshot, g)
-            }) || (access.inferred && held(ReadModel::Inferred, &|_| true))
-        }
-    }
+    use nrese_engine::TermKind;
+    use nrese_engine::quad::Permutation::{Gosp, Gpos, Ospg, Posg};
+    [
+        (TermKind::String, TermKind::TypedLiteral),
+        (TermKind::DerivedInteger, TermKind::DerivedInteger),
+    ]
+    .into_iter()
+    .any(|(first, last)| {
+        let (low, high) = (TermId::kind_range(first).0, TermId::kind_range(last).1);
+        let scan = |model, graph: Option<TermId>| {
+            let mut pattern = graph.map_or_else(QuadPattern::all, QuadPattern::in_graph);
+            pattern.predicate = predicate;
+            let index = match (graph, predicate) {
+                (None, None) => Ospg,
+                (None, Some(_)) => Posg,
+                (Some(_), None) => Gosp,
+                (Some(_), Some(_)) => Gpos,
+            };
+            snapshot.scan_range_in(model, &pattern, index, low, high)
+        };
+        let held = |model, graph| scan(model, graph).is_none_or(|mut quads| quads.next().is_some());
+        let Some(own) = own else {
+            return held(ReadModel::Materialised, None);
+        };
+        scan(ReadModel::Asserted, None)
+            .is_none_or(|quads| own.hold(quads, |g| held(ReadModel::Asserted, Some(g))))
+            || (own.access.inferred && held(ReadModel::Inferred, None))
+    })
 }
 
 /// Why a read [`annotation_rule`] names may give wrong rows.
@@ -2042,15 +2099,16 @@ const COPIES: &str = "and the closure may hold the rules' copies of annotation s
 /// one, or as built in,
 /// none where the store doesn't know the IRI), or, under an equality, a SHACL property, with
 /// statements held where an equality between two different terms is, or inferred ones. For a
-/// reader by support (`access`), held only in the graphs it reads: a copy it sees has its
+/// reader by support (`own`), held only in the graphs it reads: a copy it sees has its
 /// support there, or copies an inferred statement.
 fn copied<'a>(
     snapshot: &Snapshot,
-    access: Option<&nrese_sparql::GraphAccess>,
+    own: Option<&ReadableGraphs<'_>>,
     read: &'a [Option<String>],
 ) -> Option<&'a Option<String>> {
     use ReadModel::{Inferred, Materialised};
     use nrese_owl::{BUILTIN_ANNOTATIONS as BUILTIN, DECLARATION_KINDS, EntityKind};
+    let access = own.map(|own| own.access);
     let readable = |g: TermId| access.is_none_or(|a| a.patterns.allows_id(snapshot, g));
     let by_support = access.is_some_and(|a| a.inferred_by_support);
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
@@ -2059,7 +2117,7 @@ fn copied<'a>(
     let asked = || of_the_version(snapshot, access, |kept| &kept.equal_terms, equal_terms);
     let equal = || *equal.get_or_init(asked);
     // A reader by support sees the copy of a statement in its own graphs, or of an inferred one.
-    let copies = |p| {
+    let copies = |p: TermId| {
         let equal = equal();
         let (of, held) = (any_graph(None, Some(p), None), equal && !by_support);
         let model = if held { Materialised } else { Inferred };
@@ -2078,19 +2136,47 @@ fn copied<'a>(
     // about the ontology's node ([`header_properties`]), which the reader reads as annotations
     // where they are declared no object or data property: undeclared, they name no annotation
     // property by a declaration, and an equality copies them.
+    // Found as far as a question needs, and once for the read's several properties. Once every
+    // graph's were walked to the end, as an ordinary property's read has to, they are kept with
+    // the publication.
+    let found = std::cell::RefCell::new((
+        Vec::new(),
+        std::iter::once_with(|| header_properties(snapshot, own)).flatten(),
+    ));
+    let headers = |wanted: &dyn Fn(TermId) -> bool| {
+        use crate::service::PublicationBasis;
+        let every = own.is_none() && PublicationBasis::keeps(snapshot);
+        let kept = PublicationBasis::of(snapshot).filter(|_| every);
+        let at = snapshot.asserted_identity();
+        if let Some((of, properties)) = kept.and_then(|basis| basis.headers.get())
+            && *of == at
+        {
+            return properties.iter().copied().any(wanted);
+        }
+        let (found, rest) = &mut *found.borrow_mut();
+        let one = found.iter().copied().any(wanted)
+            || rest.any(|p| {
+                found.push(p);
+                wanted(p)
+            });
+        if let Some(basis) = kept.filter(|_| !one) {
+            let _ = basis.headers.set((at, found.as_slice().into()));
+        }
+        one
+    };
     read.iter().find(|p| match p.as_deref() {
         None => {
             annotation_properties(snapshot, readable).any(copies)
                 || (equal()
                     && (nrese_owl::shacl_properties())
                         .filter_map(|i| id(&i))
-                        .chain(header_properties(snapshot, readable))
                         .any(copies))
+                || (equal() && headers(&copies))
         }
         Some(iri) => id(iri).is_some_and(|p| {
             let typed = id(RDF_TYPE).map(|ty| asserted(any_graph(Some(p), Some(ty), None)));
             let shacl = nrese_owl::is_shacl_property(iri) && equal();
-            let header = || equal() && header_properties(snapshot, readable).any(|h| h == p);
+            let header = || equal() && headers(&|h| h == p);
             let declared = || typed.into_iter().flatten().any(declares);
             (BUILTIN.contains(&iri)
                 || shacl
@@ -2102,19 +2188,24 @@ fn copied<'a>(
 }
 
 /// The properties of the asserted statements about a node typed `owl:Ontology` (the
-/// ontology's header), each statement and typing in a graph `readable` takes, but an object
-/// or data property's, whose statement there is an assertion (*Mapping to RDF* Table 10; the
-/// reader's rule): one declared so in a graph `readable` takes, or built in; lazily, a node
-/// at a time.
-fn header_properties(
-    snapshot: &Snapshot,
-    readable: impl Fn(TermId) -> bool + Copy,
-) -> impl Iterator<Item = TermId> {
+/// ontology's header), each statement and typing in one of a reader's graphs (`own`; in any,
+/// where `None`), but an object or data property's, whose statement there is an assertion
+/// (*Mapping to RDF* Table 10; the reader's rule): one declared so in such a graph, or built
+/// in; each once, lazily, a node at a time.
+fn header_properties<'a>(
+    snapshot: &'a Snapshot,
+    own: Option<&'a ReadableGraphs<'a>>,
+) -> impl Iterator<Item = TermId> + 'a {
     use nrese_owl::vocab::OWL;
     let id = move |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     let (ty, ontology) = (id(RDF_TYPE), id(&format!("{OWL}Ontology")));
-    let asserted =
-        move |s, p, o| snapshot.quads_for_pattern_in(ReadModel::Asserted, &any_graph(s, p, o));
+    let asserted = move |s, p, o| -> Box<dyn Iterator<Item = nrese_engine::EncodedQuad> + 'a> {
+        let pattern = any_graph(s, p, o);
+        match own {
+            None => Box::new(snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern)),
+            Some(own) => Box::new(own.stated(pattern)),
+        }
+    };
     let declaring = ["ObjectProperty", "DatatypeProperty"].map(|k| id(&format!("{OWL}{k}")));
     let built_in = [
         "topObjectProperty",
@@ -2126,20 +2217,17 @@ fn header_properties(
     let logical = move |p: TermId| {
         built_in.contains(&Some(p))
             || (declaring.into_iter().flatten())
-                .any(|k| asserted(Some(p), ty, Some(k)).any(|q| readable(q.graph)))
+                .any(|k| asserted_in(snapshot, own, &any_graph(Some(p), ty, Some(k))))
     };
     let nodes = ty
         .zip(ontology)
         .into_iter()
-        .flat_map(move |(ty, ontology)| {
-            asserted(None, Some(ty), Some(ontology)).filter(move |q| readable(q.graph))
-        });
-    nodes.flat_map(move |node| {
-        (asserted(Some(node.subject), None, None))
-            .filter(move |q| readable(q.graph) && Some(q.predicate) != ty)
-            .map(|q| q.predicate)
-            .filter(move |&p| !logical(p))
-    })
+        .flat_map(move |(ty, ontology)| asserted(None, Some(ty), Some(ontology)));
+    let mut seen = std::collections::HashSet::new();
+    nodes
+        .flat_map(move |node| asserted(Some(node.subject), None, None))
+        .map(|q| q.predicate)
+        .filter(move |&p| Some(p) != ty && seen.insert(p) && !logical(p))
 }
 
 /// Where rows may be missing, an operator under which a missing row can make a returned

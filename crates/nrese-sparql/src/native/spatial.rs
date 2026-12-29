@@ -575,7 +575,7 @@ fn shape_bytes(shape: &Shape) -> usize {
             }
         }
     }
-    2 * size_of::<usize>() + size_of::<Shape>() + shape.crs.capacity() + geometry(&shape.geometry)
+    2 * size_of::<usize>() + size_of::<Shape>() + shape.names() + geometry(&shape.geometry)
 }
 
 /// What parsing a literal of `text` bytes may allocate, reserved before it parses: its
