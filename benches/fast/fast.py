@@ -2057,7 +2057,7 @@ def check(path: str, want, result: dict, expect: dict, alt_expect: dict) -> dict
              else expected)
     if got is None and path in (result.get("_unreadable") or {}):  # its source couldn't be read: fails
         return {"path": path, "expected": shown, "got": None, "ok": False, "note": result["_unreadable"][path]}
-    if want == cases_registry.NOT_REPORTED:  # a release whose tools are silent here (cases.UNREPORTED): a value would be news
+    if want == cases_registry.NOT_REPORTED:  # a release whose tools are silent here (cases.REPORTED_FROM): a value would be news
         return {"path": path, "expected": want, "got": got, "ok": got is None}
     if got is None and path in (result.get("_unanswered") or {}):  # no answer to judge: neither right nor wrong
         return {"path": path, "expected": shown, "got": None, "ok": None, "note": result["_unanswered"][path]}
