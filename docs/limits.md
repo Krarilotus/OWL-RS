@@ -36,6 +36,31 @@ come with. What is in is on
   Protocol or with `nrese-server load` ([loading data](ops/server-setup.md#loading-data)).
 - `SERVICE` calls only the endpoints `federation.allow` names
   ([configuration](ops/config-reference.md)).
+- A path after a `FILTER`, sent to another server, can make the query fail with an error. This
+  matters only with federation switched on (`federation.allow`), and only for a `SERVICE` inside
+  an `EXISTS` or `NOT EXISTS`, an `EXISTS` inside a `SERVICE` block, or a text search together
+  with a `SERVICE`. It can happen if the part that is sent has a sequence path such as
+  `a/rdfs:subClassOf*` after a `FILTER`, and something other than plain triples earlier in the
+  same group, such as another path, an `OPTIONAL`, `VALUES` or `BIND`. One blank node label on
+  both sides of the `FILTER`, in place of such a path, has the same effect. With
+  `SERVICE SILENT` there is no error, and the rows can be wrong. In our runs it didn't happen
+  with the paths written first and the `FILTER` last, except in the case of the next point.
+  Versions 1.5.0 and 1.5.1 have this too. Not fixed yet.
+- In a `SERVICE` inside an `EXISTS` or `NOT EXISTS`, a sequence path such as
+  `a/rdfs:subClassOf*` makes the query fail where the row being tested has a blank node for the
+  variable the path starts from, with or without a `FILTER`. This too needs federation switched
+  on. With `SERVICE SILENT` there is no error, and the test can come out wrong. Neither the order
+  of the patterns nor a subquery of its own for the path helped in our runs. The path written with
+  brackets, `?x a [ rdfs:subClassOf* ?c ]`, failed there in the same way. Versions 1.5.0 and 1.5.1
+  have this too. Not fixed yet.
+- In a plain `SERVICE` block, such a path after an `OPTIONAL`, `MINUS`, `UNION`, `BIND` or
+  subquery makes the query fail, with or without a `FILTER`. So do brackets with a repeated step
+  and another triple, such as `[ ex:partOf* ?m ; ex:nick ?n ]`, after an `OPTIONAL`. This too
+  needs federation switched on. With `SERVICE SILENT` there is no error, and the rows are wrong.
+  In our runs it didn't happen with every such path written before the `OPTIONAL` or `BIND`; for
+  the other three we haven't tried a way around it. Versions 1.5.0 and 1.5.1 have this too.
+  Queries without `SERVICE` are affected by none of these three faults. In our runs the other
+  server was a second NRESE store. Not fixed yet.
 - `HAVING` may name a `SELECT` alias, in a query and in an update's `WHERE`, an extension
   ([why](ops/http-api.md#sparql)), refused alike in both where the aliases, written out, nest
   too deep or need more than the request's memory. For a query that runs the same on other
@@ -399,12 +424,12 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   applies; a stored `owl:sameAs`, or an equality an OWL 2 RL schema concludes (a functional
   property, a key). Where an equality outside the profile, or an axiom left out for the user,
   reaches every term, such a path is given a reason. Version 1.5.0 has the same gap. A fix is
-  planned for 1.5.2.
+  planned for a later 1.5 release.
 - Under `owl2-ql`, a data `someValuesFrom` whose range is one value
   (`:A rdfs:subClassOf [ owl:onProperty :d ; owl:someValuesFrom [ owl:oneOf ("1"^^xsd:integer) ] ]`,
   `:x a :A`) gives no row for `?x :d ?v`, where `(:x, "1")` follows. With
   `reasoner.ql_consistency = "on"` the read is told `complete`; by default it is `sound-only`,
-  for the consistency check being off. A fix is planned for 1.5.2.
+  for the consistency check being off. A fix is planned for a later 1.5 release.
 - Some texts follow the order the data was loaded in. The reason for an unresolved `owl:imports`
   names one import, and with two, load order decides which; a blank-node import is named by a
   label that differs from load to load. This holds under `owl2-rl`, `owl2-dl` and `owl2-ql`, with
@@ -751,7 +776,7 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   request's memory budget. Only the process-wide memory limit and the reasoning timeout stop it. It is much smaller
   than in 1.5.0: on a test corpus of about 1.3 million statements (the LUBM benchmark at 10 universities, with its
   schema), the read holds about 30 MB. In 1.5.0 it held about 610 MB, of which about 100 MB was counted. Counting it
-  fully is planned for 1.5.2.
+  fully is planned for a later 1.5 release.
 - A query's computed triple terms can take more memory than is counted for them. In one measurement, taken before
   triple-term nesting was bounded, a process held about 1.4 times what its query was charged. The cause isn't
   confirmed.

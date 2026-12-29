@@ -104,6 +104,11 @@ pub(crate) fn reclaim(root: &Path, id: &str) -> Removal {
         // met by the move, and whatever lies at a trash name is the server's to delete.
         .find(|path| !matches!(present(path), Ok(true)))
         .expect("a free name");
+    // Nothing is moved that another program is seen to have open.
+    if nrese_engine::StoreLock::held_elsewhere(&dir) {
+        tracing::warn!(repository = %id, "{}", unmovable(root, id));
+        return Removal::Pending;
+    }
     #[cfg(test)]
     tests::BEFORE_MOVE.with_borrow(|hook| {
         if let Some(hook) = hook {
@@ -154,9 +159,18 @@ pub(crate) fn present(path: &Path) -> std::io::Result<bool> {
 /// Why removed repository `id`'s directory stays, and the steps by hand: the mark stays.
 pub(crate) fn unmovable(root: &Path, id: &str) -> String {
     format!(
-        "being removed, but its directory {0} couldn't be moved aside; retried at each start. If it's a mount point: stop the server, take the mount out, also from the configuration that makes it, move what you need out of the directory that was below it (the start deletes {0}), and start the server. Otherwise, if it lies on another volume: stop the server, delete {0}, and start the server. Leave the mark {1}: the start needs it to finish",
+        "being removed, but its directory {0} couldn't be moved aside; retried at each start. If another program has its store open, end that program. If it's a mount point: stop the server, take the mount out, also from the configuration that makes it, move what you need out of the directory that was below it (the start deletes {0}), and start the server. Otherwise, if it lies on another volume: stop the server, delete {0}, and start the server. Leave the mark {1}: the start needs it to finish",
         root.join(id).display(),
         mark_path(root, id).display()
+    )
+}
+
+/// Why a folder beside the removal mark `mark`, of another spelling of its name on a volume that
+/// folds case, is held: the mark may mean it.
+pub(crate) fn other_spelling(mark: &Path) -> String {
+    format!(
+        "held: {} lies beside it, a removal mark of another spelling, which this volume can't tell from its own: neither opened nor deleted. To keep the repository, stop the server, move that mark out of the folder, and start the server",
+        mark.display()
     )
 }
 

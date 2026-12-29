@@ -185,7 +185,7 @@ def load_family(path: str | Path, repo: Path, catalog: list[dict] | None = None,
             continue
         if case.get("group") == "family":
             problems += [f"{where}: {p}" for p in cases_registry.problems([case], {})]
-        if not case.get("check"):
+        if not cases_registry.judged(case):
             problems.append(f"{where}: no content check (`check`): its times would count whatever it answered")
         if case.get("outcome", "ok") != "ok":
             problems.append(f"{where}: a case with a declared outcome ({case['outcome']}) isn't timed")
@@ -216,10 +216,10 @@ def select(catalog: list[dict], cases: list[str], areas: list[str]) -> list[str]
     problems = [f"no case {n!r} in benches/cases/" for n in cases if n not in by_name]
     known = {c["area"] for c in catalog}
     problems += [f"no area {a!r} (areas: {', '.join(sorted(known))})" for a in areas if a not in known]
-    timeable = lambda c: bool(c.get("check")) and c.get("outcome", "ok") == "ok"  # noqa: E731
+    timeable = lambda c: cases_registry.judged(c) and c.get("outcome", "ok") == "ok"  # noqa: E731
     for n in cases:
         if n in by_name and not timeable(by_name[n]):
-            why = "no content check" if not by_name[n].get("check") else f"a declared outcome ({by_name[n]['outcome']})"
+            why = "no content check" if not cases_registry.judged(by_name[n]) else f"a declared outcome ({by_name[n]['outcome']})"
             problems.append(f"{n}: {why}: not timed")
     for a in areas:
         if a in known and not any(timeable(c) for c in catalog if c["area"] == a):
