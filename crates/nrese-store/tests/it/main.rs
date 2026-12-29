@@ -90,6 +90,7 @@ mod triple_depth_tests;
 mod unkept_facts_tests;
 mod unread_import_status_tests;
 mod update_memory_tests;
+mod update_steps_tests;
 mod upload_rejection_tests;
 mod upload_staging_tests;
 mod upload_tests;
