@@ -299,17 +299,24 @@ pub fn gate(
     ))
 }
 
-/// How many asserted statements a reader finds in the store, one by one. The store's own number,
-/// which a merge and a checkpoint carry over unread, must say the same: else a write was counted
-/// and lost.
+/// How many asserted statements a reader finds in the store, one by one ([`agreed`] with the store's
+/// own number).
 fn statements(store: &StoreService) -> Result<u64, Box<dyn std::error::Error>> {
     let snapshot = store.read_snapshot(None)?;
     let all = snapshot.quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all());
-    let (found, said) = (all.count() as u64, snapshot.len_in(ReadModel::Asserted));
-    if found != said {
-        return Err(format!("a read finds {found} statements, the store says {said}").into());
+    let said = snapshot.len_in(ReadModel::Asserted);
+    Ok(agreed(all.count() as u64, said)?)
+}
+
+/// The statements a read `found`, where the store `said` the same number. A merge and a checkpoint
+/// carry the store's number over unread: where the two differ, a write was counted and lost.
+fn agreed(found: u64, said: u64) -> Result<u64, String> {
+    match found == said {
+        true => Ok(found),
+        false => Err(format!(
+            "a read finds {found} statements, the store says {said}"
+        )),
     }
-    Ok(found)
 }
 
 /// Applies every line of `file` (one SPARQL update each) as a commit through `pipeline`,
@@ -1162,6 +1169,8 @@ mod commit_tests {
     use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
     use nrese_store::{MutationPipeline, StoreConfig, StoreService};
 
+    use super::agreed;
+
     const EX: &str = "http://example.org/fast/";
 
     /// `updates`, one commit each, on an empty store under `mode`, `query` read after each: the
@@ -1219,6 +1228,13 @@ mod commit_tests {
         assert_eq!(reads["again_rows"], 1 + 2 + 1);
         assert!(reads["again_p50_ms"].is_number(), "{reads}");
         assert_eq!(sections["commits"]["commits"], 3);
+    }
+
+    #[test]
+    fn a_counted_statement_that_a_read_does_not_find_ends_the_run() {
+        assert_eq!(agreed(6, 6), Ok(6));
+        assert!(agreed(6, 7).is_err());
+        assert!(agreed(7, 6).is_err());
     }
 
     #[test]

@@ -97,9 +97,10 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
   and its lost delete leave no trace at the end: only this number shows them.
 - `commits.statements_after`: those at the end, read one by one once the readers have stopped. The store's own
   number must be the same, or the run fails: so a write that was counted and lost, at once or in a later
-  merge or checkpoint, is found.
-- What neither shows: the same wrong graph or term in an insert and its delete; one statement lost and one too
-  many before the same count; what is missing on the disk alone (`disk.proof` checks that).
+  merge or checkpoint, is found. Both, and the look-up before a delete, use the index's subject order.
+- What neither shows: a statement missing only from the predicate or the object order; one that reads miss for
+  a while and a delete still finds; the same wrong graph or term in an insert and its delete; one statement lost
+  and one too many before the same count; what is missing on the disk alone (`disk.proof` checks that).
 - `commits.refused_ms`: the time of the commit that was refused (it ends the commits, and is
   none of `commits.p50_ms`'s).
 - `first_reads.p50_ms`, `first_reads.p99_ms`: with `--first-read`, the query run right after each
