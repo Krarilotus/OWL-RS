@@ -30,7 +30,7 @@ pub(super) enum Attach<'e> {
 
 /// The rows of a `SERVICE SILENT ?e` with no endpoint to call: those whose value in
 /// `column` is one of `values` (no IRI, or unbound).
-struct Uncalled {
+pub(super) struct Uncalled {
     column: usize,
     values: HashSet<u64>,
 }
@@ -197,6 +197,17 @@ impl Context<'_> {
                         return self.emptied(inputs, Some(0));
                     }
                 }
+                // A call, then a search: the call is asked about the nearest rows alone. Without a
+                // filter it is not used.
+                if let (Some(filter), [call, search]) = (filter, &services[..])
+                    && in_hand
+                {
+                    let both = (service(&inputs[*call]), service(&inputs[*search]));
+                    match self.nearest_known(rows, &first_rest, both, filter)? {
+                        Ok(found) => return Ok(found),
+                        Err(whole) => rows = whole,
+                    }
+                }
                 (rows, 0)
             }
         };
@@ -297,7 +308,7 @@ impl Context<'_> {
 
     /// The endpoints' answer to `SERVICE name { inner }`, joined to `bound` if given, and
     /// the rows of `bound` that SILENT keeps without a call, if any.
-    fn service_found(
+    pub(super) fn service_found(
         &self,
         name: &NamedNodePattern,
         inner: &GraphPattern,
@@ -699,7 +710,7 @@ impl Context<'_> {
 }
 
 /// A stored term as a `VALUES` term; `None` for a blank node (no bind join then).
-fn ground(ctx: &Context<'_>, id: u64) -> Option<GroundTerm> {
+pub(super) fn ground(ctx: &Context<'_>, id: u64) -> Option<GroundTerm> {
     Some(match ctx.term(id)? {
         Term::NamedNode(n) => GroundTerm::NamedNode(n),
         Term::Literal(l) => GroundTerm::Literal(l),

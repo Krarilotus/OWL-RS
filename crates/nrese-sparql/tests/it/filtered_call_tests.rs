@@ -1147,3 +1147,318 @@ fn an_endpoint_is_not_asked_past_another_part_before_an_optional_search() {
         }
     }
 }
+
+/// `SELECT ?x ?o` of the rows of all items joined to `call` and then to the `k` nearest, under `filter`. The kind has one name,
+/// so the group starts there, and no search goes first.
+fn beside_a_call(call: &str, k: usize, filter: &str) -> String {
+    let near =
+        format!("SERVICE nrv:search {{ ?v nrv:near \"[1.0, 0.0]\"^^<{DATATYPE}> ; nrv:k {k} }}");
+    format!(
+        "SELECT ?x ?o {{ {{ SELECT * {{ VALUES ?kind {{ :item }} ?x :is ?kind ; :emb ?v . {call} {near} }} }} FILTER({filter}) }}"
+    )
+}
+
+/// An endpoint that refuses an answer of more rows than `most`; the rows it has given.
+struct Short {
+    far: Arc<Endpoints>,
+    most: usize,
+    given: Mutex<usize>,
+}
+
+impl ServiceClient for Short {
+    fn select(
+        &self,
+        endpoint: &str,
+        query: &str,
+        call: ServiceCall<'_>,
+    ) -> Result<ServiceResults, QueryEvaluationError> {
+        let answer = self.far.select(endpoint, query, call)?;
+        if answer.rows.len() > self.most {
+            return Err(QueryEvaluationError::Service(
+                "more rows than allowed".into(),
+            ));
+        }
+        *self.given.lock().unwrap() += answer.rows.len();
+        Ok(answer)
+    }
+}
+
+impl Short {
+    /// The rows of `query` in `world`, as [`World::answer`] tells them, by an endpoint that gives `most` rows a request at most; and
+    /// all rows it gave.
+    fn answer(world: &World, most: usize, query: &str) -> (Result<String, String>, usize) {
+        let far = Arc::new(Short {
+            far: Arc::clone(&world.far),
+            most,
+            given: Mutex::default(),
+        });
+        let options = QueryOptions {
+            services: Some(Services(far.clone())),
+            ..QueryOptions::default()
+        };
+        let query = SparqlParser::new()
+            .parse_query(&format!("{PREFIXES}{query}"))
+            .unwrap();
+        let snapshot = world.local.snapshot();
+        let rows = evaluate_query(&snapshot, &query, &options).and_then(|found| {
+            let QueryResults::Solutions(found) = found else {
+                panic!("a SELECT")
+            };
+            let local = |t: Option<&Term>| {
+                t.map_or("-".to_owned(), |t| {
+                    t.to_string()
+                        .rsplit('/')
+                        .next()
+                        .unwrap()
+                        .trim_end_matches('>')
+                        .to_owned()
+                })
+            };
+            let rows: Result<Vec<_>, _> = found
+                .map(|row| {
+                    row.map(|row| format!("{} {}", local(row.get("x")), local(row.get("o"))))
+                })
+                .collect();
+            rows.map(|mut rows| {
+                rows.sort();
+                rows.join(", ")
+            })
+        });
+        let given = *far.given.lock().unwrap();
+        (rows.map_err(|error| error.to_string()), given)
+    }
+}
+
+/// Spec: docs/ops/config-reference.md, `federation.max_rows` and the values a call before a vector search is sent: the endpoint
+/// is asked about the nearest rows, so a group of more rows than it may answer with, and more than are sent as values, is answered.
+#[test]
+fn a_call_before_a_search_asks_about_the_nearest_rows_of_a_large_group() {
+    let world = World::new(UP, None, 20_100);
+    for silent in ["", "SILENT "] {
+        let call = format!("SERVICE {silent}<{UP}> {{ ?x :q ?o }}");
+        let (rows, given) = Short::answer(&world, 1_000, &beside_a_call(&call, 1, "?x = :n"));
+        assert_eq!(rows, Ok("n on".into()), "{silent}");
+        assert!(given <= 201, "{silent}: {given}");
+    }
+}
+
+/// Spec: SPARQL 1.1 Federated Query §4 and the module documentation of the vector search: the search ranks the nodes the call
+/// leaves. So a row that passes is there only while fewer than `k` nearer nodes are known, and a failed `SILENT` call leaves every node.
+#[test]
+fn a_call_before_a_search_leaves_the_nearest_nodes_that_the_endpoint_knows() {
+    let world = World::new(UP, None, 1_300);
+    let knows = |items: &str| format!("SERVICE <{UP}> {{ ?x :q ?o FILTER(?x IN ({items})) }}");
+    let (some, silent) = (
+        knows(":i5, :i700, :i900"),
+        format!("SERVICE SILENT <{DOWN}> {{ ?x :q ?o }}"),
+    );
+    for (call, k, filter, rows, requests) in [
+        (&some, 1, "?x = :i5", "i5 oi5", 2),
+        (&some, 1, "?x = :i700", "", 2),
+        (&some, 2, "?x = :i700", "i700 oi700", 5),
+        (&some, 2, "?x != :i5", "i700 oi700", 4),
+        // Known, and three nodes are asked for: nothing is sent past it.
+        (&some, 3, "?x = :i5", "i5 oi5", 2),
+        // The endpoint knows no row that passes.
+        (&some, 3, "?x = :i6", "", 1),
+        (&silent, 1, "?x = :n", "n -", 1),
+        (&silent, 1, "?x = :f", "", 1),
+    ] {
+        let query = beside_a_call(call, k, filter);
+        assert_eq!(
+            world.answer(&query, None),
+            (Ok(rows.into()), requests),
+            "{query}"
+        );
+    }
+}
+
+/// Spec: as above. 20,001 items more have the vector of `:n`, which alone of them the endpoint knows: a node is known by any of its
+/// rows, and each row has its own values, over as many requests as they need.
+#[test]
+fn a_node_of_very_many_rows_is_asked_about_in_several_requests() {
+    let world = World::new(UP, None, 1_100);
+    let mut tx = world.local.transaction();
+    for i in 0..20_001 {
+        let vector = Literal::new_typed_literal(
+            lexical(&[1.0, 0.0]),
+            Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap(),
+        );
+        for (p, o) in [("emb", Term::from(vector)), ("is", ex("item").into())] {
+            tx.insert(
+                Quad::new(ex(&format!("same{i}")), ex(p), o, GraphName::DefaultGraph).as_ref(),
+            );
+        }
+    }
+    tx.commit().unwrap();
+    for (filter, rows) in [
+        ("?x = :n", "n on"),
+        ("?x != :none", "n on"),
+        ("?x = :same7", ""),
+    ] {
+        for silent in ["", "SILENT "] {
+            let query = beside_a_call(&format!("SERVICE {silent}<{UP}> {{ ?x :q ?o }}"), 1, filter);
+            assert_eq!(
+                Short::answer(&world, 1_000, &query).0,
+                Ok(rows.into()),
+                "{query}"
+            );
+        }
+    }
+}
+
+/// Spec: SPARQL 1.1 §18.5, the FILTER around both searches: an OPTIONAL one after them ranks each row they leave, those
+/// that don't pass too. The endpoint knows `:i5` and `:i700`, and of the two `:i700` is nearest to the last vector.
+#[test]
+fn an_optional_search_ranks_every_row_that_a_call_before_a_search_leaves() {
+    let world = World::new(UP, None, 1_300);
+    let call = format!("SERVICE <{UP}> {{ ?x :q ?o FILTER(?x IN (:i5, :i700)) }}");
+    let near = |vector: &str, k: usize, score: &str| {
+        format!(
+            "SERVICE nrv:search {{ ?v nrv:near \"{vector}\"^^nrv:vector ; nrv:k {k} ; nrv:score {score} }}"
+        )
+    };
+    let (nearest, last) = (near("[1.0, 0.0]", 2, "?s"), near("[0.0, 1.0]", 1, "?t"));
+    for (item, ranked) in [("i5", false), ("i700", true)] {
+        let query = format!(
+            "SELECT ?x ?o (BOUND(?t) AS ?ranked) {{ {{ SELECT * {{ VALUES ?kind {{ :item }} ?x :is ?kind ; :emb ?v . {call} {nearest} \
+             OPTIONAL {{ {last} }} }} }} FILTER(?x = :{item}) }}"
+        );
+        let rows = format!("{item} o{item} {}", Literal::from(ranked));
+        assert_eq!(world.answer(&query, None).0, Ok(rows), "{query}");
+    }
+}
+
+/// Spec: docs/ops/config-reference.md, `federation`: a `SERVICE` joined to a pattern is sent its values, 200 a request. A name that the
+/// block may leave open joins each of them, and vectors make a long request: the 1,302 rows go as they stand, not the nearest first.
+#[test]
+fn a_call_that_shares_an_open_name_or_the_vector_is_sent_every_value() {
+    let world = World::new(UP, None, 1_300);
+    for block in [
+        format!("?x :q ?o VALUES ?v {{ \"[1.0, 0.0]\"^^<{DATATYPE}> }}"),
+        ":n :q ?o OPTIONAL { :n :none ?x }".to_owned(),
+    ] {
+        let query = beside_a_call(&format!("SERVICE <{UP}> {{ {block} }}"), 1, "?x = :n");
+        assert_eq!(
+            world.answer(&query, None),
+            (Ok("n on".into()), 7),
+            "{query}"
+        );
+    }
+}
+
+/// Spec: docs/ops/http-api.md, `budgets.query_memory`: a query is refused if it needs more than it. Ranking the group first only saves
+/// requests, so where that has no room the query is answered without.
+#[test]
+fn a_group_that_has_no_room_to_be_ranked_is_answered() {
+    let world = World::new(UP, None, 5_000);
+    let call = format!("SERVICE <{UP}> {{ ?x :q ?o FILTER(?x IN (:n, :f)) }}");
+    let query = beside_a_call(&call, 2, "?x != :none");
+    let within = |limit: Option<usize>| {
+        let memory = nrese_exec::Envelope::new(limit, None);
+        let resources = nrese_sparql::Resources {
+            memory: memory.clone(),
+            ..Default::default()
+        };
+        let (rows, requests) = world.answer_by(
+            &query,
+            QueryOptions {
+                resources,
+                ..QueryOptions::default()
+            },
+        );
+        assert_eq!(rows, Ok("f of, n on".into()), "{limit:?}");
+        (memory.peak(), requests)
+    };
+    let (peak, nearest) = within(None);
+    let (_, every) = within(Some(peak - 40_000));
+    assert!(nearest < every, "{nearest} and {every} requests");
+}
+
+/// Spec: the vector search's documentation: the `k` nearest are found. The endpoint knows `:n`, whose vectors are the nearest and one far
+/// away, and `:i250`, which lies between them and goes out after both: the two nearest known are the first and that one.
+#[test]
+fn a_far_vector_of_a_thing_known_early_does_not_take_a_nearer_one_s_place() {
+    let world = World::new(UP, None, 1_300);
+    let mut tx = world.local.transaction();
+    let datatype = Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap();
+    let vector = Literal::new_typed_literal(lexical(&[0.1, 600.5]), datatype);
+    tx.insert(Quad::new(ex("n"), ex("emb"), vector, GraphName::DefaultGraph).as_ref());
+    tx.commit().unwrap();
+    let call = format!("SERVICE <{UP}> {{ ?x :q ?o FILTER(?x IN (:n, :i250)) }}");
+    for (k, rows) in [
+        (1, "n on"),
+        (2, "i250 oi250, n on"),
+        (3, "i250 oi250, n on, n on"),
+    ] {
+        let query = beside_a_call(&call, k, "?x != :none");
+        assert_eq!(world.answer(&query, None).0, Ok(rows.into()), "{query}");
+    }
+}
+
+/// Spec: SPARQL 1.1 Federated Query §4: the block is evaluated once for the group, so what it says of a thing is one, whichever of the
+/// thing's vectors are found. 201 things have three vectors each, and each is linked to a blank node of its own at the endpoint.
+#[test]
+fn a_thing_with_several_vectors_is_asked_about_once() {
+    let world = World::new(UP, None, 199);
+    let (mut local, mut far) = (world.local.transaction(), world.far.data.transaction());
+    let items = ["n".to_owned(), "f".to_owned()]
+        .into_iter()
+        .chain((0..199).map(|i| format!("i{i}")));
+    for (n, item) in items.enumerate() {
+        for part in 1..3 {
+            let datatype = Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap();
+            let vector =
+                Literal::new_typed_literal(lexical(&[0.1, (300 * part + n) as f32]), datatype);
+            local.insert(Quad::new(ex(&item), ex("emb"), vector, GraphName::DefaultGraph).as_ref());
+        }
+        let node = nrese_rdf::BlankNode::new_unchecked(format!("b{n}"));
+        far.insert(Quad::new(ex(&item), ex("link"), node, GraphName::DefaultGraph).as_ref());
+    }
+    local.commit().unwrap();
+    far.commit().unwrap();
+    let near = |k: usize| {
+        format!("SERVICE nrv:search {{ ?v nrv:near \"[1.0, 0.0]\"^^<{DATATYPE}> ; nrv:k {k} }}")
+    };
+    let call = format!("SERVICE <{UP}> {{ ?x :link ?o }}");
+    // The second group has each row twice.
+    for (kinds, copies) in [(":item", 1), (":item :item", 2)] {
+        for (k, filter) in [
+            (603, "?x != :none"),
+            (300, "?x != :none"),
+            (603, "?x = :i7"),
+        ] {
+            let group = format!(
+                "VALUES ?kind {{ {kinds} }} ?x :is ?kind ; :emb ?v . {call} {}",
+                near(k)
+            );
+            let counted = |what: &str| {
+                let query = format!(
+                    "SELECT (COUNT({what}) AS ?n) {{ {{ SELECT * {{ {group} }} }} FILTER({filter}) }}"
+                );
+                let (answer, requests) = world.answer(&query, None);
+                (
+                    answer
+                        .unwrap()
+                        .split('"')
+                        .nth(1)
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap(),
+                    requests,
+                )
+            };
+            let (rows, things) = if filter == "?x = :i7" {
+                (3, 1)
+            } else {
+                (k, 201)
+            };
+            assert_eq!(counted("*").0, rows * copies, "{kinds} {k} {filter}");
+            assert_eq!(
+                (counted("DISTINCT ?x").0, counted("DISTINCT ?o").0),
+                (things, things),
+                "{kinds} {k} {filter}"
+            );
+        }
+    }
+}
