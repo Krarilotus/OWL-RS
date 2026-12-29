@@ -470,9 +470,21 @@ impl ResolvedDataset {
     /// merged from the readable graphs among its own, the readable named graphs.
     pub(crate) fn restricted<V: ReadView>(self, view: &V, readable: &GraphPatterns) -> Self {
         let readable_named = || -> Vec<TermId> {
-            view.named_graphs()
-                .filter(|&g| readable.allows_id(view, g))
-                .collect()
+            if !readable.prefixes.is_empty() {
+                let stored = view.named_graphs();
+                return stored.filter(|&g| readable.allows_id(view, g)).collect();
+            }
+            // Given by name, each is asked for, of the asserted statements, as the listing is.
+            let holds = |g: &TermId| {
+                let of = QuadPattern::in_graph(*g);
+                (view.quads_for_pattern_in(ReadModel::Asserted, &of).next()).is_some()
+            };
+            let names = readable.graphs.iter().filter(|g| !readable.excludes(g));
+            let known = names.filter_map(|g| view.lookup(NamedNodeRef::new_unchecked(g).into()));
+            let mut named: Vec<_> = known.filter(holds).collect();
+            named.sort_unstable();
+            named.dedup();
+            named
         };
         let merge = |mut ids: Vec<TermId>| {
             ids.sort_unstable();
