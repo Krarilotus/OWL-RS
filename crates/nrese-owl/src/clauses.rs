@@ -112,6 +112,9 @@ pub struct Flags {
     pub number: bool,
     pub nominal: bool,
     pub datatype: bool,
+    /// A transition of a role's automaton besides the role's own step: it says nothing more
+    /// where the ontology's role inclusions are applied to the edges themselves.
+    pub by_inclusions: bool,
 }
 
 /// A DL-clause with the axioms it came from.
@@ -173,6 +176,7 @@ impl Clause {
                             | HeadAtom::DataRole(..)
                     )
                 }),
+            by_inclusions: false,
         };
         Self {
             body,

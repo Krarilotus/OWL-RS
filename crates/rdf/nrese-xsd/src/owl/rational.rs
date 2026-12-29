@@ -104,7 +104,7 @@ impl Rational {
     /// `[+-]?[0-9]+` (`xsd:integer` and its subtypes).
     pub fn parse_integer(input: &str) -> Result<Self, NumberError> {
         let (negative, digits) = sign(input);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        if !is_integer(input) {
             return Err(NumberError::Lexical(ParseError::new(
                 "integer",
                 "not [+-]?[0-9]+",
@@ -118,13 +118,10 @@ impl Rational {
     pub fn parse_decimal(input: &str) -> Result<Self, NumberError> {
         let invalid = || NumberError::Lexical(ParseError::new("decimal", "not a decimal numeral"));
         let (negative, rest) = sign(input);
-        let (whole, fraction) = rest.split_once('.').unwrap_or((rest, ""));
-        if (whole.is_empty() && fraction.is_empty())
-            || !whole.bytes().all(|b| b.is_ascii_digit())
-            || !fraction.bytes().all(|b| b.is_ascii_digit())
-        {
+        if !is_decimal(input) {
             return Err(invalid());
         }
+        let (whole, fraction) = rest.split_once('.').unwrap_or((rest, ""));
         let fraction = fraction.trim_end_matches('0');
         let digits = whole
             .trim_start_matches('0')
@@ -184,6 +181,44 @@ fn sign(input: &str) -> (bool, &str) {
         Some(b'-') => (true, &input[1..]),
         Some(b'+') => (false, &input[1..]),
         _ => (false, input),
+    }
+}
+
+fn all_digits(text: &str) -> bool {
+    text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `[+-]?[0-9]+`, `xsd:integer`'s forms.
+fn is_integer(input: &str) -> bool {
+    let (_, digits) = sign(input);
+    !digits.is_empty() && all_digits(digits)
+}
+
+/// `[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)`, `xsd:decimal`'s forms.
+pub(super) fn is_decimal(input: &str) -> bool {
+    let (_, digits) = sign(input);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    all_digits(whole) && all_digits(fraction) && !(whole.is_empty() && fraction.is_empty())
+}
+
+/// Whether `input` is an integer's form with a value in `lo..=hi` (`None`: no bound there).
+pub(super) fn is_integer_within(input: &str, lo: Option<i128>, hi: Option<i128>) -> bool {
+    if !is_integer(input) {
+        return false;
+    }
+    if lo.is_none() && hi.is_none() {
+        return true;
+    }
+    let (negative, digits) = sign(input);
+    let magnitude = accumulate(digits.bytes()).ok();
+    match magnitude.and_then(|m| i128::try_from(m).ok()) {
+        Some(m) => {
+            let i = if negative { -m } else { m };
+            lo.is_none_or(|lo| lo <= i) && hi.is_none_or(|hi| i <= hi)
+        }
+        // Past 128 bits its sign alone decides.
+        None if negative => lo.is_none(),
+        None => hi.is_none(),
     }
 }
 

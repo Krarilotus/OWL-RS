@@ -680,6 +680,23 @@ fn patterns_count_their_strings() {
     }
 }
 
+/// A length past 64 bits is a length: NCNames of 2⁶⁴ characters are many, so a value of
+/// `xsd:NCName[xsd:length 2⁶⁴]` exists.
+#[test]
+fn names_of_a_length_past_64_bits_are_values() {
+    let mut b = Build::default();
+    let ncname = b.term(Some("http://www.w3.org/2001/XMLSchema#NCName".into()));
+    let facet = b.term(Some("http://www.w3.org/2001/XMLSchema#length".into()));
+    let length = b.literal("18446744073709551616", "nonNegativeInteger");
+    let range = b.range(nrese_owl::DataRange::Restriction(
+        ncname,
+        vec![(facet, length)],
+    ));
+    let some = b.e(ClassExpr::DataSome(400, range));
+    b.assert(some, 100);
+    assert_eq!(answer(&b.o), Answer::Consistent);
+}
+
 /// Cardinalities against the values a range has: 256 bytes, but not 257. One individual
 /// and no choice: the search's switches don't bear on it (under all 64 it took 21 s).
 #[test]

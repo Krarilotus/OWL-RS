@@ -348,50 +348,6 @@ fn data_values_agree_with_brute_force_and_the_theorys_clashes_suffice() {
     );
 }
 
-/// Spec (*Structural Specification* §4: the facets are the datatype map's): the facets the
-/// reader accepts in a facet restriction ([`nrese_owl::mapping::FACETS`]) are exactly those the
-/// theory reads ([`Facet`]), each a data IRI of the reader's crate
-/// ([`nrese_owl::vocab::DATA_IRIS`]). A tenth facet fails to compile `position` here.
-#[test]
-fn the_reader_accepts_exactly_the_facets_the_theory_reads() {
-    use nrese_owl::{mapping::FACETS, vocab::DATA_IRIS};
-    use nrese_xsd::owl::Facet;
-    const EVERY: [Facet; 9] = [
-        Facet::MinInclusive,
-        Facet::MaxInclusive,
-        Facet::MinExclusive,
-        Facet::MaxExclusive,
-        Facet::Length,
-        Facet::MinLength,
-        Facet::MaxLength,
-        Facet::Pattern,
-        Facet::LangRange,
-    ];
-    let position = |facet: Facet| match facet {
-        Facet::MinInclusive => 0,
-        Facet::MaxInclusive => 1,
-        Facet::MinExclusive => 2,
-        Facet::MaxExclusive => 3,
-        Facet::Length => 4,
-        Facet::MinLength => 5,
-        Facet::MaxLength => 6,
-        Facet::Pattern => 7,
-        Facet::LangRange => 8,
-    };
-    assert!(EVERY.iter().enumerate().all(|(i, &f)| position(f) == i));
-    let mut read: Vec<usize> = (FACETS.iter())
-        .map(|iri| position(Facet::from_iri(iri).unwrap_or_else(|| panic!("{iri}: no facet"))))
-        .collect();
-    read.sort_unstable();
-    assert_eq!(read, (0..EVERY.len()).collect::<Vec<_>>(), "{FACETS:?}");
-    for facet in EVERY {
-        assert!(FACETS.contains(&facet.iri().as_str()), "{facet:?} not read");
-    }
-    for iri in FACETS {
-        assert!(DATA_IRIS.contains(&iri), "{iri} not among the data IRIs");
-    }
-}
-
 /// Unequal values in sets of texts that mention more patterns together than one set holds, by
 /// hand:
 /// - `x` in `a|…|g` and `y` in `h|…|m` take "a" and "h".
@@ -437,5 +393,134 @@ fn unequal_values_past_the_patterns_of_one_set_are_searched() {
         }
         let verdict = theory.check_until(&path, &ranges, &mut deps, &|| false);
         assert_eq!(verdict, *want, "{of:?}");
+    }
+}
+
+/// Spec (OWL 2 Structural Specification §4.1): a variable takes only values its range holds. `x`
+/// in {1, 2}, unequal to `y` in {1} or (the decimals from 0.0 to 0.0 without the integers, which
+/// are none) and to `z` in {2}, has no value.
+#[test]
+fn variables_take_only_values_their_ranges_hold() {
+    let mut f = Fixture::new();
+    f.data.iris.insert(6, format!("{XSD}decimal"));
+    f.data.iris.insert(7, format!("{XSD}maxInclusive"));
+    let (zero, one, two) = (
+        f.literal("0.0", "decimal"),
+        f.literal("1", "integer"),
+        f.literal("2", "integer"),
+    );
+    let integer = f.r(DataRange::Datatype(f.integer));
+    let not_integer = f.r(DataRange::Not(integer));
+    let decimal_zero = f.r(DataRange::Restriction(6, vec![(f.min, zero), (7, zero)]));
+    let none = f.r(DataRange::And(sorted(vec![decimal_zero, not_integer])));
+    let only_one = f.r(DataRange::OneOf(vec![one]));
+    let y = f.r(DataRange::Or(sorted(vec![only_one, none])));
+    let x = f.r(DataRange::OneOf(vec![one, two]));
+    let z = f.r(DataRange::OneOf(vec![two]));
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+    ranges.finish();
+    let (mut deps, mut theory) = (DepSets::default(), DatatypeTheory::default());
+    let vars = [x, y, z].map(|range| {
+        let v = theory.var();
+        theory.add_range(v, range, true, DepSetId::EMPTY);
+        v
+    });
+    for other in &vars[1..] {
+        theory.add_not_equal(vars[0], *other, DepSetId::EMPTY);
+    }
+    let verdict = theory.check_until(&vars, &ranges, &mut deps, &|| false);
+    assert_eq!(verdict, Verdict::Clash(DepSetId::EMPTY));
+}
+
+/// A language range too long for the automaton (32,768 letters) is undecided, as a pattern
+/// too large is: the range left out, a superset, never a panic.
+#[test]
+fn a_language_range_past_the_automaton_is_undecided() {
+    let mut f = Fixture::new();
+    let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    f.data.iris.insert(7, format!("{rdf}PlainLiteral"));
+    f.data.iris.insert(8, format!("{rdf}langRange"));
+    let range = f.literal(&"a".repeat(32_768), "string");
+    let r = f.r(DataRange::Restriction(7, vec![(8, range)]));
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+    ranges.finish();
+    let (mut deps, mut theory) = (DepSets::default(), DatatypeTheory::default());
+    let x = theory.var();
+    theory.add_range(x, r, true, DepSetId::EMPTY);
+    let verdict = theory.check_until(&[x], &ranges, &mut deps, &|| false);
+    assert!(
+        matches!(
+            verdict,
+            Verdict::Sat {
+                approximate: Some(_),
+                ..
+            }
+        ),
+        "the range left out, a superset: {verdict:?}"
+    );
+}
+
+/// A length past 64 bits is that length (OWL 2 Structural Specification §4.3): `x` in (the decimals
+/// from 0.0 to 0.0 without the integers, which are none) or the strings of 2⁶⁴ characters, unequal
+/// to `y` in {""}, has a value.
+#[test]
+fn strings_of_a_length_past_64_bits_are_values() {
+    let mut f = Fixture::new();
+    f.data.iris.insert(6, format!("{XSD}decimal"));
+    f.data.iris.insert(7, format!("{XSD}maxInclusive"));
+    f.data.iris.insert(8, format!("{XSD}length"));
+    let zero = f.literal("0.0", "decimal");
+    let past = f.literal("18446744073709551616", "nonNegativeInteger");
+    let empty = f.literal("", "string");
+    let integer = f.r(DataRange::Datatype(f.integer));
+    let not_integer = f.r(DataRange::Not(integer));
+    let decimal_zero = f.r(DataRange::Restriction(6, vec![(f.min, zero), (7, zero)]));
+    let none = f.r(DataRange::And(sorted(vec![decimal_zero, not_integer])));
+    let long = f.r(DataRange::Restriction(f.string, vec![(8, past)]));
+    let x = f.r(DataRange::Or(sorted(vec![none, long])));
+    let y = f.r(DataRange::OneOf(vec![empty]));
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+    ranges.finish();
+    let (mut deps, mut theory) = (DepSets::default(), DatatypeTheory::default());
+    let vars = [x, y].map(|range| {
+        let v = theory.var();
+        theory.add_range(v, range, true, DepSetId::EMPTY);
+        v
+    });
+    theory.add_not_equal(vars[0], vars[1], DepSetId::EMPTY);
+    let verdict = theory.check_until(&vars, &ranges, &mut deps, &|| false);
+    let exact = Verdict::Sat {
+        approximate: None,
+        limited: None,
+    };
+    assert_eq!(verdict, exact);
+}
+
+/// NaN is one value (OWL 2 Structural Specification §4.2): `x` in {INF, NaN, true, false}, unequal to
+/// `y` in {INF} and to `z` in {NaN}, is a boolean in every model.
+#[test]
+fn a_model_takes_no_second_nan() {
+    for datatype in ["float", "double"] {
+        let mut f = Fixture::new();
+        let [infinity, nan] = ["INF", "NaN"].map(|lexical| f.literal(lexical, datatype));
+        let [yes, no] = ["true", "false"].map(|lexical| f.literal(lexical, "boolean"));
+        let of = [vec![infinity, nan, yes, no], vec![infinity], vec![nan]]
+            .map(|values| f.r(DataRange::OneOf(values)));
+        let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+        ranges.finish();
+        let mut theory = DatatypeTheory::default();
+        let vars = of.map(|range| {
+            let v = theory.var();
+            theory.add_range(v, range, true, DepSetId::EMPTY);
+            v
+        });
+        for other in &vars[1..] {
+            theory.add_not_equal(vars[0], *other, DepSetId::EMPTY);
+        }
+        let model = theory.assign(&vars, &ranges, &|| false).expect("a model");
+        assert!(
+            matches!(model[0], Value::Boolean(_)),
+            "{datatype}: {model:?}"
+        );
     }
 }

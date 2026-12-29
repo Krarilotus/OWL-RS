@@ -338,6 +338,7 @@ impl StoreService {
                     Some(snapshot),
                     false,
                     self,
+                    None,
                 );
                 if let Some(ql) = ql {
                     ql.mark(basis, &mut status, (query, &reads));
@@ -346,6 +347,20 @@ impl StoreService {
                     Some(status),
                     ql.map_or(ConsistencyStatus::Unknown, |ql| ql.status()),
                     None,
+                )
+            }
+            // OWL 2 DL's known clash, with the violations the rules found in this version.
+            Evidence::Publication(verdict) if self.dl_holds(verdict.as_ref()) => {
+                let rules = super::Certificate::assessment(snapshot, self.config.replica).rules;
+                let violations = match rules {
+                    ConsistencyStatus::Inconsistent { violations }
+                    | ConsistencyStatus::Undecided { violations, .. } => violations,
+                    _ => 0,
+                };
+                (
+                    None,
+                    ConsistencyStatus::Inconsistent { violations },
+                    verdict,
                 )
             }
             Evidence::Publication(verdict) => (None, self.consistency_at(snapshot, None), verdict),

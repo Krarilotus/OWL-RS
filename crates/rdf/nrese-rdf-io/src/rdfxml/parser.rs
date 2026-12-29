@@ -37,7 +37,7 @@ use quick_xml::events::attributes::Attribute as RawAttribute;
 use quick_xml::events::{BytesStart, Event};
 
 use super::writer::is_nc_name;
-use crate::blank::BlankNodes;
+use crate::blank::{BlankNodes, NameKey, Unnamed};
 use crate::error::{RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition};
 use crate::repair::LanguageStrings;
 
@@ -54,6 +54,7 @@ const CUT: &str = "the document ends inside an element";
 pub(crate) struct RdfXmlSettings {
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
+    pub(crate) unnamed_key: NameKey,
     pub(crate) unchecked: bool,
     pub(crate) language_strings: LanguageStrings,
     /// After a syntax error, go on after the outermost node element it is in
@@ -177,8 +178,7 @@ pub(crate) struct RdfXmlParser<R: BufRead> {
     entities: HashMap<String, String>,
     /// IRIs `rdf:ID` has made (each only once in a document).
     ids: HashSet<String>,
-    generated_key: u64,
-    generated: u64,
+    unnamed: Unnamed,
     queue: VecDeque<Quad>,
     /// `rdf:parseType="Triple"` elements open: their statements go to their frames.
     capturing: usize,
@@ -240,6 +240,7 @@ impl<R: BufRead> RdfXmlParser<R> {
         let config = reader.config_mut();
         config.expand_empty_elements = true;
         config.check_end_names = true;
+        let unnamed = Unnamed::new('r', settings.unnamed_key);
         Self {
             reader,
             buffer: Vec::new(),
@@ -252,11 +253,7 @@ impl<R: BufRead> RdfXmlParser<R> {
             xml_namespace: Arc::from(XML),
             entities: HashMap::new(),
             ids: HashSet::new(),
-            generated_key: {
-                use std::hash::BuildHasher;
-                std::collections::hash_map::RandomState::new().hash_one(0_u8)
-            },
-            generated: 0,
+            unnamed,
             queue: VecDeque::new(),
             capturing: 0,
             current: None,
@@ -723,8 +720,9 @@ impl<R: BufRead> RdfXmlParser<R> {
     }
 
     fn fresh(&mut self) -> BlankNode {
-        self.generated += 1;
-        BlankNode::new_unchecked(format!("r{:016x}x{}", self.generated_key, self.generated))
+        let mut name = String::new();
+        self.unnamed.name(&mut name);
+        BlankNode::new_unchecked(name)
     }
 
     fn labelled(&self, label: &str) -> Step<BlankNode> {
@@ -732,19 +730,12 @@ impl<R: BufRead> RdfXmlParser<R> {
             return Err(self.error(format!("rdf:nodeID {label:?} is not an XML name")));
         }
         let mut out = String::new();
-        let name = self.settings.blank_nodes.name(label, &mut out);
-        if BlankNode::new(name).is_ok() {
-            return Ok(BlankNode::new_unchecked(name));
-        }
-        // An XML name that isn't a blank node label (`object.`: N-Triples labels can't end
-        // with a dot): named from the document's key and the name, in hex, so that every
-        // writer can write it and the same name stays the same node (found by fuzzing,
-        // `nrese-fuzz`).
-        let hex: String = label.bytes().map(|b| format!("{b:02x}")).collect();
-        Ok(BlankNode::new_unchecked(format!(
-            "r{:016x}n{hex}",
-            self.generated_key
-        )))
+        // An XML name needn't be a blank node label (`object.`: N-Triples labels can't end
+        // with a dot; found by fuzzing, `nrese-fuzz`).
+        let writable = nrese_rdf::BlankNodeRef::new(label).is_ok();
+        let labels = &self.settings.blank_nodes;
+        let name = self.unnamed.label(label, writable, labels, &mut out);
+        Ok(BlankNode::new_unchecked(name))
     }
 
     /// The IRI `rdf:ID` makes: the base with the fragment `id`, once per document.

@@ -114,6 +114,7 @@ impl<'a> Driver<'a> {
         let mut lower_top = Vec::new();
         if self.options.horn_lower_bound {
             let t = Instant::now();
+            let run = self.config();
             let core = self.options.core(self.deadline.budget(
                 self.options,
                 // Unlimited: half of what is left of the deadline.
@@ -124,7 +125,7 @@ impl<'a> Driver<'a> {
                 self.classes,
                 &core,
                 &self.options.workers,
-                self.options.tableau.cancel.clone(),
+                &run,
             ) {
                 if lower.inconsistent {
                     return self.inconsistent();
@@ -410,7 +411,7 @@ impl<'a> Driver<'a> {
         let t = Instant::now();
         let top = match self.top_known.take() {
             Some(top) => top,
-            None => self.top(tests),
+            None => self.top(tests, lower_top),
         };
         self.profile.top = t.elapsed();
         // 4. Subsumption tests.
@@ -561,8 +562,8 @@ impl<'a> Driver<'a> {
         })
     }
 
-    /// The classes equivalent to `owl:Thing`.
-    fn top(&mut self, tests: &Tests<'_, '_>) -> Vec<u32> {
+    /// The classes equivalent to `owl:Thing`: `top`, already proved, and what the tests add.
+    fn top(&mut self, tests: &Tests<'_, '_>, mut top: Vec<u32>) -> Vec<u32> {
         let config = self.config();
         let out = tests.probe(
             &Probe {
@@ -574,11 +575,10 @@ impl<'a> Driver<'a> {
             Want::default(),
         );
         self.profile.tests += 1;
-        let mut top: Vec<u32> = Vec::new();
         match (&out.answer, &out.labels) {
             (Answer::Consistent, Some(labels)) => {
                 intersect_opt(&mut self.top_possible, &labels.probe.classes);
-                top = labels.probe.known.clone();
+                union_into(&mut top, &labels.probe.known);
             }
             (Answer::Inconsistent, _) => {
                 // Not reached for a consistent ontology: a fresh element always exists.
@@ -1004,6 +1004,32 @@ mod tests {
         for pair in [(1, 2), (2, 3), (1, 3)] {
             assert!(found.contains(&pair), "{pair:?}: {found:?}");
         }
+    }
+
+    /// The same where the test of a fresh element gives up: a class the Horn part proved
+    /// equivalent to `owl:Thing` stays one.
+    #[test]
+    fn a_probe_of_a_fresh_element_that_gives_up_keeps_the_universal_classes_proved() {
+        use nrese_owl::{Axiom, ClassExpr, ExprId};
+        let mut o = Ontology::default();
+        let [t, b, c] = [1, 2, 3].map(|t| ExprId(o.classes.intern(ClassExpr::Class(t))));
+        let thing = ExprId(o.classes.intern(ClassExpr::Thing));
+        let either = ExprId(o.classes.intern(ClassExpr::Or(vec![b, c])));
+        for (sub, sup) in [(thing, t), (thing, either)] {
+            o.axioms.push(Axiom::SubClassOf(sub, sup));
+            o.sources.push(Vec::new());
+        }
+        let options = Options {
+            tableau: crate::tableau::Config {
+                max_branch_points: Some(0),
+                ..crate::tableau::Config::default()
+            },
+            ..Options::default()
+        };
+        let taxonomy = crate::classify::classify(&o, &options);
+        let top = &taxonomy.classification.top;
+        assert_eq!(top, &[1], "{:?}", taxonomy.incomplete);
+        assert!(!taxonomy.complete(), "premise: the test gives up");
     }
 
     /// The same where the program without the individuals is what a stop cuts short: the

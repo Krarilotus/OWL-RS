@@ -18,6 +18,7 @@ use nrese_owl::mapping::{
     BUILTIN_LOGICAL_PROPERTIES, OBJECT_PROPERTY_CHARACTERISTIC_CLASSES, UseKindFacts, reads_uses,
     use_kind,
 };
+use nrese_owl::plain::{Declared, Uses};
 use nrese_rdf::{NamedNodeRef, Term};
 
 use super::{OWL_SAME_AS, RDF_TYPE};
@@ -127,6 +128,23 @@ impl<'a> Probe<'a> {
         })
     }
 
+    /// Whether an asserted statement of `snapshot`, in any graph, has `term` as its subject,
+    /// predicate or object; `None` where unknown.
+    pub(super) fn names(&self, snapshot: &Snapshot, term: TermId) -> Option<bool> {
+        let mut places = [QuadPattern::all(), QuadPattern::all(), QuadPattern::all()];
+        places[0].predicate = Some(term);
+        places[1].object = Some(term);
+        places[2].subject = Some(term);
+        places.iter().try_fold(false, |found, place| {
+            let named = || {
+                self.bounded(snapshot, |counted, visit| {
+                    counted.exists(ReadModel::Asserted, place, visit)
+                })
+            };
+            Some(found || named()?)
+        })
+    }
+
     /// The subjects of the first `limit` asserted statements `? predicate object`, in any
     /// graph; `None` where unknown.
     pub(super) fn subjects(
@@ -180,6 +198,32 @@ impl<'a> Probe<'a> {
         low: TermKind,
         high: TermKind,
     ) -> Option<Option<EncodedQuad>> {
+        self.in_range(snapshot, predicate, low, high, |row| row.next().transpose())
+    }
+
+    /// The first `limit` statements of [`Self::first_value`]'s row.
+    pub(super) fn values(
+        &self,
+        snapshot: &Snapshot,
+        predicate: TermId,
+        low: TermKind,
+        high: TermKind,
+        limit: usize,
+    ) -> Option<Vec<EncodedQuad>> {
+        self.in_range(snapshot, predicate, low, high, |row| {
+            row.take(limit).collect()
+        })
+    }
+
+    /// `read` of [`Self::first_value`]'s row.
+    fn in_range<T>(
+        &self,
+        snapshot: &Snapshot,
+        predicate: TermId,
+        low: TermKind,
+        high: TermKind,
+        read: impl FnOnce(&mut dyn Iterator<Item = Result<EncodedQuad, Stopped>>) -> Result<T, Stopped>,
+    ) -> Option<T> {
         let pattern = QuadPattern {
             predicate: Some(predicate),
             ..QuadPattern::all()
@@ -188,7 +232,7 @@ impl<'a> Probe<'a> {
         self.bounded(snapshot, |counted, visit| {
             let model = ReadModel::Asserted;
             match counted.scan_range(model, &pattern, Permutation::Posg, range, visit) {
-                Some(mut row) => row.next().transpose(),
+                Some(mut row) => read(&mut row),
                 None => Err(Stopped),
             }
         })
@@ -213,27 +257,65 @@ impl<'a> Probe<'a> {
             })?;
         let predicate = nrese_owl::TermKind::Iri;
         // Large declared rows need no range read.
-        let (literal_use, node_use) = if reads_uses(predicate, declared_data, declared_object) {
-            let (literal, node) = (
-                (TermKind::String, TermKind::DerivedInteger),
-                (TermKind::Iri, TermKind::BlankNode),
-            );
-            (
-                self.first_value(snapshot, property, literal.0, literal.1)?
-                    .is_some(),
-                self.first_value(snapshot, property, node.0, node.1)?
-                    .is_some(),
-            )
-        } else {
-            (false, false)
+        let uses = match reads_uses(predicate, declared_data, declared_object) {
+            true => self.uses(snapshot, property)?,
+            false => Uses {
+                literal: false,
+                node: false,
+            },
         };
         Some(use_kind(UseKindFacts {
             predicate,
             declared_data,
             declared_object,
-            literal_use,
-            node_use,
+            literal_use: uses.literal,
+            node_use: uses.node,
         }))
+    }
+
+    /// Whether `property` has a statement in `snapshot`, in any graph, with an object of the
+    /// literal side, and one with an object of the node side: a range of term tags each.
+    pub(super) fn uses(&self, snapshot: &Snapshot, property: TermId) -> Option<Uses> {
+        let any = |low, high| Some(self.first_value(snapshot, property, low, high)?.is_some());
+        Some(Uses {
+            literal: any(TermKind::String, TermKind::DerivedInteger)?,
+            node: any(TermKind::Iri, TermKind::BlankNode)?,
+        })
+    }
+
+    /// What `name`'s asserted `rdf:type` statements in `snapshot` say it is, by one read of
+    /// them; where they are too many for one probe, by one for each type asked.
+    pub(super) fn declared(&self, snapshot: &Snapshot, name: TermId) -> Option<Declared> {
+        let Some(rdf_type) = self.rdf_type else {
+            return Some(Declared::default());
+        };
+        let pattern = QuadPattern {
+            subject: Some(name),
+            predicate: Some(rdf_type),
+            ..QuadPattern::all()
+        };
+        let read = self.bounded(snapshot, |counted, visit| {
+            let mut found = Declared::default();
+            for quad in counted.quads(ReadModel::Asserted, &pattern, visit) {
+                let class = quad?.object;
+                let kinds = self.declaring.iter().filter(|&&(t, _)| t == class);
+                found.kinds.extend(kinds.map(|&(_, kind)| kind));
+                found.characteristic |= self.object_only.contains(&class);
+            }
+            Ok(found)
+        });
+        read.or_else(|| {
+            let mut found = Declared::default();
+            for &(class, kind) in &self.declaring {
+                if self.has_type(snapshot, name, class)? {
+                    found.kinds.push(kind);
+                }
+            }
+            for &class in &self.object_only {
+                found.characteristic |= self.has_type(snapshot, name, class)?;
+            }
+            Some(found)
+        })
     }
 
     /// Whether the SHACL property `predicate`, read as content at the base, still has an
