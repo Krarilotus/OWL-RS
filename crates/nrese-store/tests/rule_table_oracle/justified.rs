@@ -126,17 +126,44 @@ fn right(mode: JustificationMode, sets: &[Facts], every: &BTreeSet<Facts>) -> bo
     }
 }
 
+/// The `types` that lean on a list: its rules give them from the other types that hold, or they
+/// follow from one that is given so. Every reason of such a fact is known only once every way
+/// through the list was tried, even where the fact is stated: with `ex:C` the intersection of a
+/// list with `ex:A`, `ex:s a ex:A` gives `ex:s a ex:C`, which gives it back. The statement is the
+/// only reason if no other way gives `ex:s a ex:C` without it.
+fn leaning(statements: &Facts, types: &Facts) -> Facts {
+    let of_a_list = |[_, p, _]: &Triple| {
+        let defines = ["owl:oneOf", "owl:unionOf", "owl:intersectionOf"].contains(&p.as_str());
+        defines || p == "rdf:first" || p == "rdf:rest"
+    };
+    let (lists, rest): (Facts, Facts) = statements.iter().cloned().partition(of_a_list);
+    let rest: Facts = (rest.into_iter())
+        .filter(|[_, p, _]| p != "rdf:type")
+        .collect();
+    let closed = |facts: Facts| oracle::evaluate(&facts, Datatypes::Standard).facts;
+    let given = types.iter().filter(|fact| {
+        let others = types.iter().filter(|other| other[2] != fact[2]);
+        closed(lists.iter().chain(others).cloned().collect()).contains(*fact)
+    });
+    let follow = given.flat_map(|fact| closed(rest.iter().chain([fact]).cloned().collect()));
+    follow.filter(|fact| types.contains(fact)).collect()
+}
+
 /// What the answers were found to be, a line for each that isn't right and told so.
 #[derive(Default)]
 struct Found {
     /// Told complete, and it isn't.
     wrong: Vec<String>,
-    /// All there, and not told complete, though no justification reads a list.
+    /// All there, and not told complete, though the fact leans on no list ([`leaning`]).
     lost: Vec<String>,
-    /// As before, where one does: a search that can't try every way may say so.
+    /// As before, where it does: a search that can't try every way may say so.
     lost_by_a_list: Vec<String>,
     asked: usize,
     several: usize,
+    /// Of facts that lean on no list.
+    free: usize,
+    /// All there, and told complete.
+    told: usize,
 }
 
 impl Found {
@@ -149,8 +176,11 @@ impl Found {
         }
         let ours = |name: &String| name.starts_with("ex:");
         let watched = |[s, p, o]: &&Triple| ours(s) && p == "rdf:type" && ours(o);
-        let watched = model.facts.iter().filter(watched);
-        let watched: Vec<_> = watched.map(|fact| (fact, parts.every(fact))).collect();
+        let watched: Facts = model.facts.iter().filter(watched).cloned().collect();
+        let leaning = leaning(statements, &watched);
+        let watched: Vec<_> = (watched.iter())
+            .map(|fact| (fact, parts.every(fact)))
+            .collect();
         for &equality in judges::MODES {
             let write = Write {
                 insert: statements.iter().cloned().collect(),
@@ -167,6 +197,8 @@ impl Found {
                     let right = right(mode, &sets, every);
                     self.asked += 1;
                     self.several += usize::from(every.len() > 1);
+                    self.free += usize::from(!leaning.contains(*fact));
+                    self.told += usize::from(right && complete);
                     if right == complete {
                         continue;
                     }
@@ -175,10 +207,9 @@ impl Found {
                          told {sets:?}\tevery {every:?}\tof {statements:?}",
                         fact.join(" ")
                     );
-                    let read = |[_, p, _]: &Triple| p == "rdf:first";
                     match complete {
                         true => self.wrong.push(line),
-                        false if every.iter().flatten().any(read) => self.lost_by_a_list.push(line),
+                        false if leaning.contains(*fact) => self.lost_by_a_list.push(line),
                         false => self.lost.push(line),
                     }
                 }
@@ -197,10 +228,12 @@ impl Found {
             }
         }
         println!(
-            "{cases} cases, {} answers, {} of facts with several justifications: {} wrong, {} \
-             lost, {} lost by a list",
+            "{cases} cases, {} answers, {} of facts with several justifications, {} of facts that \
+             lean on no list, {} right and told so: {} wrong, {} lost, {} lost by a list",
             self.asked,
             self.several,
+            self.free,
+            self.told,
             self.wrong.len(),
             self.lost.len(),
             self.lost_by_a_list.len()
@@ -284,6 +317,7 @@ fn no_answer_about_every_justification_through_odd_lists_is_wrongly_told() {
             cases += 1;
         }
     }
+    assert!(found.free > 0, "a fact that leans on no list");
     found.finish(cases);
 }
 
