@@ -1325,8 +1325,9 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
     tool = case.get("tool", "perf_lab")
     out_json = f"/out/{case['name']}.json"
     record = {"case": case["name"], "rep": rep, "status": "ok", "notes": []}
-    if case.get("timed_only"):
-        record["notes"].append(f"timed only, no check judges its answer: {case['timed_only']}")
+    if not cases_registry.judged(case) and case.get("outcome", "ok") == "ok":
+        # A family's own case is timed without the catalogue's validation: it may lack the reason too.
+        record["notes"].append(f"timed only, no check judges its answer: {case.get('timed_only') or 'it gives no reason'}")
     scratch = f"{VOLUME_SCRATCH}/{case['name']}"
     repeat = int(case.get("repeat", 1))
     # Each measured invocation gets the case's wall limit; 0 means unlimited in both runtimes.
