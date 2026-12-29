@@ -404,6 +404,7 @@ fn data_values_agree_with_brute_force_and_the_theorys_clashes_suffice() {
 /// `rdfs:Literal` the whole domain, a complement the rest of it): whether a value can meet the
 /// ranges it is given, however each is built. Where a range may or may not hold a value outside
 /// the map, a complement of it doesn't surely hold one: that is told, never taken for a value.
+/// What a clash depends on has no value by itself either.
 #[test]
 fn a_range_says_what_it_holds_outside_the_map() {
     #[derive(Debug, PartialEq)]
@@ -537,25 +538,76 @@ fn a_range_says_what_it_holds_outside_the_map() {
             AValue,
         ),
     ] {
-        let (mut deps, mut theory) = (DepSets::default(), DatatypeTheory::default());
-        let x = theory.var();
-        for &(range, positive) in &of {
-            theory.add_range(x, range, positive, DepSetId::EMPTY);
-        }
-        let told = match theory.check_until(&[x], &ranges, &mut deps, &|| false) {
-            Verdict::Sat {
-                approximate: None,
-                limited: None,
-            } => AValue,
-            Verdict::Sat { .. } => NotDecided,
-            Verdict::Clash(_) => NoValue,
-            Verdict::Stopped => unreachable!("never stopped"),
+        // What is told, and the places of the constraints a clash depends on.
+        let told = |of: &[(RangeId, bool)]| {
+            let (mut deps, mut theory) = (DepSets::default(), DatatypeTheory::default());
+            let x = theory.var();
+            for (point, &(range, positive)) in (1..).zip(of) {
+                theory.add_range(x, range, positive, deps.single(point));
+            }
+            match theory.check_until(&[x], &ranges, &mut deps, &|| false) {
+                Verdict::Sat {
+                    approximate: None,
+                    limited: None,
+                } => (AValue, Vec::new()),
+                Verdict::Sat { .. } => (NotDecided, Vec::new()),
+                Verdict::Clash(dep) => (NoValue, deps.points(dep)),
+                Verdict::Stopped => unreachable!("never stopped"),
+            }
         };
-        if told != want {
-            wrong.push(format!("{name}: {told:?}, not {want:?}"));
+        let (value, clash) = told(&of);
+        if value != want {
+            wrong.push(format!("{name}: {value:?}, not {want:?}"));
+        }
+        let part: Vec<_> = clash.iter().map(|&point| of[point as usize - 1]).collect();
+        if value == NoValue && told(&part).0 != NoValue {
+            wrong.push(format!(
+                "{name}: its clash names {clash:?}, which has a value"
+            ));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (*Direct Semantics* §2.2: a complement is the rest of the domain, which may hold values
+/// outside the map): nothing is in an undefined `T` and not in it. The first two ranges ask for
+/// both; the last two don't, and a value of `T` outside the map is in them. So the clash depends on
+/// the first two, though a set of texts past its limit of patterns hides that from every other
+/// check: `m` is the thirteenth beside `a|…|l`.
+#[test]
+fn a_clash_of_a_range_asked_both_ways_depends_on_both() {
+    let mut f = Fixture::new();
+    f.data.iris.insert(6, format!("{XSD}pattern"));
+    f.data
+        .iris
+        .insert(9, "http://example.org/undefined".to_owned());
+    let outside = f.outside();
+    let mut pattern = |letter: char| {
+        let pattern = f.literal(&letter.to_string(), "string");
+        f.r(DataRange::Restriction(f.string, vec![(6, pattern)]))
+    };
+    let twelve = "abcdefghijkl".chars().map(&mut pattern).collect();
+    let thirteenth = pattern('m');
+    let twelve = f.r(DataRange::Or(twelve));
+    let undefined = f.r(DataRange::Datatype(9));
+    let not_undefined = f.r(DataRange::Not(undefined));
+    let wide = f.r(DataRange::Or(sorted(vec![outside, twelve])));
+    let first = f.r(DataRange::And(sorted(vec![thirteenth, not_undefined])));
+    let second = f.r(DataRange::And(sorted(vec![undefined, wide])));
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+    ranges.finish();
+    let (mut deps, mut theory) = (DepSets::default(), DatatypeTheory::default());
+    let x = theory.var();
+    for (point, range, positive) in [(1, first, true), (2, second, true), (3, twelve, false)] {
+        theory.add_range(x, range, positive, deps.single(point));
+    }
+    let verdict = theory.check_until(&[x], &ranges, &mut deps, &|| false);
+    let Verdict::Clash(on) = verdict else {
+        unreachable!("nothing is in T and not in it: {verdict:?}")
+    };
+    let mut on = deps.points(on);
+    on.sort_unstable();
+    assert_eq!(on, [1, 2]);
 }
 
 /// The answer doesn't depend on the thread it runs on.
