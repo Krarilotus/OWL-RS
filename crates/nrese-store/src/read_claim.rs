@@ -43,6 +43,7 @@ pub struct Claim {
     status: Completeness,
     reported: bool,
     consistency: ConsistencyStatus,
+    ground: Option<&'static str>,
     ql: Option<super::ConsistencyReport>,
     dl_verdict: Option<Verdict>,
     entailment: Option<Entailment>,
@@ -66,6 +67,7 @@ impl Claim {
             reported: false,
             status: Completeness::default(),
             consistency: ConsistencyStatus::Unknown,
+            ground: None,
             ql: None,
             dl_verdict: None,
             entailment: None,
@@ -134,15 +136,25 @@ impl Claim {
         self.consistency
     }
 
+    /// What [`Self::consistency`]'s `Consistent` rests on, where this is a publication's. `proven`: a
+    /// check of this version found that its data can all be true together (OWL 2 DL's, or OWL 2 QL's
+    /// own). `rules`: the rules in use found no contradiction, also where they alone decide the
+    /// ontology under OWL 2 DL.
+    pub fn ground(&self) -> Option<&'static str> {
+        self.ground
+    }
+
     /// The OWL 2 QL assessment of this publication, where it applies.
     pub fn ql_report(&self) -> Option<&super::ConsistencyReport> {
         self.ql.as_ref()
     }
 
     pub(crate) fn consistency_report(&self) -> super::ConsistencyReport {
-        self.ql
-            .clone()
-            .unwrap_or_else(|| super::ConsistencyReport::of(self.consistency, Vec::new()))
+        let report = super::ConsistencyReport::of(self.consistency, Vec::new());
+        super::ConsistencyReport {
+            ground: self.ground,
+            ..self.ql.clone().unwrap_or(report)
+        }
     }
 
     /// The Direct Semantics verdict, where the route has one.
@@ -255,7 +267,8 @@ impl StoreService {
         let basis = at.base();
         let ql = super::Certificate::of(basis)
             .and_then(|_| super::PublicationBasis::ql_at(basis).map(AsRef::as_ref));
-        let ql_report = matches!(&evidence, Evidence::Publication(_))
+        let publication = matches!(&evidence, Evidence::Publication(_));
+        let ql_report = publication
             .then(|| ql.map(|ql| ql.report().clone()))
             .flatten();
         let printing = match &evidence {
@@ -498,6 +511,7 @@ impl StoreService {
             reported: status.is_some(),
             status: status.unwrap_or_default(),
             consistency,
+            ground: None,
             ql: ql_report,
             dl_verdict,
             entailment,
@@ -571,6 +585,14 @@ impl StoreService {
             } else {
                 claim.note(source, reason);
             }
+        }
+        if publication && claim.consistency == ConsistencyStatus::Consistent {
+            // On an ontology in OWL 2 RL the rules decide, past a value they don't judge too.
+            let by_rules = |status: crate::dl::DlStatus| status.consistency.engine == "rules";
+            let proven = ql.is_some()
+                || claim.dl_verdict == Some(Verdict::Consistent)
+                    && !self.known_dl(snapshot).is_some_and(by_rules);
+            claim.ground = Some(if proven { "proven" } else { "rules" });
         }
         if let Some(cache) = header_cache {
             cache.push(match consistency_reason {

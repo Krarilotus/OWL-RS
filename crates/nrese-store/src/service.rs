@@ -229,6 +229,8 @@ pub(crate) struct PublicationBasis {
     pub(crate) bare_unreasoned: bool,
     dl_route: (bool, bool),
     dl_status: std::sync::Mutex<Option<crate::dl::DlStatus>>,
+    /// Set where the upper bound proved the version consistent for a read ([`Self::proof`]).
+    proof: std::sync::OnceLock<()>,
     upper: std::sync::Mutex<Option<crate::dl::bounds::Published>>,
     left_out: std::sync::Mutex<Option<Option<String>>>,
     pub(crate) omission: std::sync::Mutex<Option<Option<String>>>,
@@ -355,6 +357,31 @@ impl PublicationBasis {
     }
 }
 
+impl PublicationBasis {
+    /// Keeps that the upper bound proved the version consistent for a read.
+    pub(crate) fn record_proof(snapshot: &Snapshot) {
+        if let Some(basis) = Self::of(snapshot) {
+            basis.proof.get_or_init(|| ());
+        }
+    }
+
+    /// The version's proof as a status, for what the store reports of itself alone. It is no
+    /// [`Self::dl_status`]: a commit whose base has one is checked by what it touches, and a read
+    /// before a commit must not change what that commit is checked by.
+    fn proof(snapshot: &Snapshot) -> Option<crate::dl::DlStatus> {
+        Self::of(snapshot)?.proof.get()?;
+        Some(crate::dl::DlStatus {
+            revision: snapshot.revision(),
+            consistency: crate::dl::consistency::Checked {
+                verdict: crate::dl::Verdict::Consistent,
+                engine: "upper-bound",
+                elapsed: std::time::Duration::ZERO,
+            },
+            left_out: None,
+        })
+    }
+}
+
 /// A version's ill-typed literal, if any: `None` until a search ends.
 pub(crate) type IllTyped = Option<Option<nrese_engine::TermId>>;
 
@@ -452,6 +479,9 @@ pub struct UndecidedConstruct {
 /// The facts and claim reported by repository information.
 pub struct PublicationReport {
     pub claim: Claim,
+    /// Beside `consistent`, an ontology the data import that isn't loaded, as a query's answer names
+    /// it: the word speaks of the loaded data alone. For readers of every graph.
+    pub unread_import: Option<String>,
     pub undecided: Option<UndecidedReport>,
     pub quarantined: bool,
     pub violations: Option<usize>,
@@ -486,6 +516,9 @@ pub struct UndecidedReason {
 pub struct ConsistencyReport {
     pub verdict: &'static str,
     pub causes: Vec<&'static str>,
+    /// Beside `consistent`, what it rests on ([`Claim::ground`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ground: Option<&'static str>,
 }
 
 impl ConsistencyReport {
@@ -493,6 +526,7 @@ impl ConsistencyReport {
         Self {
             verdict: status.as_str(),
             causes,
+            ground: None,
         }
     }
 }
@@ -1395,6 +1429,7 @@ impl StoreService {
             bare_unreasoned,
             dl_route: (self.dl.active(), self.dl.user_rules()),
             dl_status: Default::default(),
+            proof: Default::default(),
             upper: Default::default(),
             left_out: Default::default(),
             omission: Default::default(),
@@ -1733,10 +1768,12 @@ impl StoreService {
         (self.assess(Revision::Committed(snapshot), evidence), dl)
     }
 
-    /// What a check of `snapshot`'s version under `owl2-dl` found, if one has ended; none is run.
+    /// What a check of `snapshot`'s version under `owl2-dl` found, if one has ended, or a read's
+    /// proof of it; none is run.
     fn known_dl(&self, snapshot: &Snapshot) -> Option<crate::dl::DlStatus> {
         let under_dl = Certificate::route(snapshot, &self.dl).0;
-        under_dl.then(|| PublicationBasis::dl_status(snapshot))?
+        let checked = || PublicationBasis::dl_status(snapshot);
+        under_dl.then(|| checked().or_else(|| PublicationBasis::proof(snapshot)))?
     }
 
     /// Whether a version's known OWL 2 DL `verdict` quarantines it: a clash. Never on a replica: it
@@ -1963,8 +2000,13 @@ impl StoreService {
                 _ => None,
             },
         };
+        let unread_import = (claim.consistency() == crate::ConsistencyStatus::Consistent)
+            .then(|| crate::dl::query::unread_import(&snapshot, None))
+            .flatten()
+            .map(|iri| iri.trim_matches(['<', '>']).to_owned());
         PublicationReport {
             claim,
+            unread_import,
             undecided,
             quarantined,
             violations,
