@@ -1831,13 +1831,13 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
     }
     let mut validated = None;
     if let Some(shapes) = &args.shapes {
-        let loaded = store.bulk_load(&BulkLoadRequest {
+        let request = BulkLoadRequest {
             files: vec![shapes.clone()],
             replace: false,
             graph: GraphTarget::NamedGraph(nrese_store::DEFAULT_SHAPES_GRAPH.to_owned()),
             invalid: None,
-        })?;
-        all_read(&loaded, 0)?;
+        };
+        all_read(&store.bulk_load(&request)?, 0)?;
         let mut times = Vec::new();
         let mut results = 0;
         let mut last = None;
@@ -2319,6 +2319,27 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
 #[cfg(test)]
 mod results_tests {
     use super::{Report, parse_args, run};
+
+    /// The module's words on `--load`: a statement it can't read ends the run, but for the
+    /// `--quarantined N` or more that a file is known to have.
+    #[test]
+    fn a_load_ends_the_run_unless_it_was_said_what_can_t_be_read() {
+        let file = std::env::temp_dir().join(format!("nrese-unread-{}.nt", std::process::id()));
+        std::fs::write(&file, "<e:a> <e:b> <e:c> .\nno statement\nnor this\n").expect("written");
+        let path = file.display().to_string();
+        for (said, goes_on) in [(None, false), (Some("1"), true), (Some("9"), false)] {
+            let mut raw = vec!["--load".to_owned(), path.clone()];
+            raw.extend(
+                said.map(|n| ["--quarantined".to_owned(), n.to_owned()])
+                    .into_iter()
+                    .flatten(),
+            );
+            let args = parse_args(raw).expect("arguments");
+            let ended = run(&args, &mut Report::default()).map_err(|e| e.to_string());
+            assert_eq!(ended.is_ok(), goes_on, "{said:?}: {ended:?}");
+        }
+        std::fs::remove_file(&file).expect("removed");
+    }
 
     #[test]
     fn a_query_without_an_answer_ends_neither_the_run_nor_another_query_s_answer() {

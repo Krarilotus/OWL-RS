@@ -3057,6 +3057,7 @@ est_min = 1
 
 [[case]]
 name = "vector-nobody"
+absent = { main = "vector search" }
 area = "service"
 what = "a vector search joined with 10,000 rows under a FILTER outside that none passes"
 semantics = "none"

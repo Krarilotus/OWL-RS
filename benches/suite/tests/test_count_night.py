@@ -146,7 +146,7 @@ class Job(unittest.TestCase):
         self.assertEqual((len({file.stem for file in files.values()}), len({len(file.stem) for file in files.values()})), (len(files), 1))
 
     def test_a_load_says_how_many_statements_of_its_file_can_t_be_read(self):
-        """night.toml: `quarantined` has at least so many in `data`, and twice as many in `twice`; without it any ends the run."""
+        """night.toml: `quarantined` has at least so many in `data`, and twice as many in `twice`."""
         row, files = {"load": True, "data": "d", "twice": "t", "sizes": [1, 2]}, {"d": Path("d.nt"), "t": Path("t.nt")}
         for calls, bad in ((1, "500"), (2, "1000")):
             args = night.command("row", {**row, "quarantined": 500}, "after", calls, files, Path("work"))

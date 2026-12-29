@@ -955,7 +955,7 @@ fn gate_shapes(p: &Params, out: &str) -> std::io::Result<()> {
 /// `OUT.brf` as Binary RDF, by the product's writer; and in `OUT.rdf` `nodes` RDF/XML nodes as real
 /// data has them, ten statements each: a label with a language, a text with an entity, datatypes
 /// by entity and in full, relative IRIs and a nested node. With `bad`, one node in so many has an
-/// address with a space in it, which no reader takes: its ten statements are lost.
+/// address with a space in it, which our reader doesn't take: its ten statements are lost.
 fn documents(p: &Params, nt: &mut Nt, out: &str) -> std::io::Result<Expect> {
     use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
     let (literals, nodes) = (p.get("literals", 20_000), p.get("nodes", 5_000));
