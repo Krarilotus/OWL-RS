@@ -1678,8 +1678,7 @@ fn may_equate_literals(
 ///   assessment is withheld from it, the closure alone is `sound-only`, and `owl2-dl` is
 ///   `not-certified` to every reader of some graphs: `status_for_its_reader`), is told nothing
 ///   of it. Where it is unknown since an open without a rebuild, a reader of every graph is told
-///   [`LITERAL_EQUALITY_UNKNOWN`]; one of some graphs is told what it is told otherwise, since
-///   a graph it can't read may be why it is unknown.
+///   [`LITERAL_EQUALITY_UNKNOWN`]; one of some graphs is told what it is told otherwise.
 /// - An import no loaded ontology answers ([`unread_import`]; for a reader of some graphs, in
 ///   the graphs it reads): every read.
 /// - A reader by support under `owl2-ql`: every read. It isn't told whether the data it reads is
@@ -2009,10 +2008,9 @@ const BUILT_IN_ONTOLOGIES: [&str; 4] = [
 ];
 
 /// What a read of the plain `owl2-rl` closure is told of a key without a property, which OWL 2
-/// doesn't have (Structural Specification §9.5): of several, the class whose name sorts first,
-/// so that the order the store met them in, which a graph the reader can't read may decide,
-/// doesn't show. A reader of every graph is told of `owl:hasKey rdf:nil` and of a list equal to
-/// `rdf:nil`; one of some graphs (`own`) only of the first, stated in a graph it reads: the
+/// doesn't have (Structural Specification §9.5): of several, the class whose name sorts first. A
+/// reader of every graph is told of `owl:hasKey rdf:nil` and of a list equal to `rdf:nil`; one of
+/// some graphs (`own`) only of the first, stated in a graph it reads: the
 /// equality may stand in one it can't.
 pub(crate) fn key_without_property(
     snapshot: &Snapshot,

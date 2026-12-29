@@ -2957,8 +2957,7 @@ impl StoreService {
                 status.unsound("transaction", DELETES.to_owned());
             }
         }
-        // Inside a transaction a reader of some graphs is told none of it (`status_for_its_reader`):
-        // it reads every graph, and the time it takes would tell of one the reader can't read.
+        // Inside a transaction a reader of some graphs is told none of it (`status_for_its_reader`).
         let untold = matches!(at, Revision::Pending { .. }) && prepared.access().is_some();
         if certificate.dl && !untold {
             crate::dl::query::mark(self, prepared, at, &mut status);

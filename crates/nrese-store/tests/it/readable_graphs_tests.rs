@@ -284,7 +284,7 @@ fn a_reader_is_told_the_first_unread_import_of_their_graphs() {
         let [(_, by_prefix), _] = readers(1);
         for scope in [by_prefix, ReadScope::Graphs(Arc::new(by_list))] {
             let found = told_import(&data(hidden), &scope);
-            // The ids that order the imports follow the load, which the hidden ones change.
+            // One of the reader's own, but not the one that is loaded.
             let named = |r: &String| r.contains("<http://e/o") && !r.contains("<http://e/o0>");
             assert!(
                 found.len() == 1 && named(&found[0]),

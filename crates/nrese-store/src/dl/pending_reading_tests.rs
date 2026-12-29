@@ -356,13 +356,11 @@ fn a_key_an_annotations_value_gives_or_takes_is_told_inside_the_transaction() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Spec (a reader of some graphs is told no status under `owl2-dl`, and nothing of a graph it
-/// can't read, by the work of its read either): inside a transaction such a reader's read reads
-/// no ontology, whether or not a hidden graph uses the property it writes, with another kind of
-/// value. The control: a reader of every graph, told the status, has it read where the kinds
-/// differ.
+/// Spec (a reader of some graphs is told no status under `owl2-dl`): inside a transaction such a
+/// reader's read reads no ontology, whatever other graphs hold. The control: a reader of every
+/// graph, told the status, has it read where the property has two kinds of value.
 #[test]
-fn a_limited_readers_pending_read_does_no_work_that_tells_of_a_hidden_graph() {
+fn a_limited_readers_pending_read_reads_no_ontology() {
     let everyone = crate::ReadScope::All;
     let mine = crate::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
         patterns: nrese_sparql::GraphPatterns {
