@@ -98,9 +98,22 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
 - `commits.statements_after`: those at the end, read one by one once the readers have stopped. The store's own
   number must be the same, or the run fails: so a write that was counted and lost, at once or in a later
   merge or checkpoint, is found. Both, and the look-up before a delete, use the index's subject order.
-- What neither shows: a statement missing only from the predicate or the object order; one that reads miss for
-  a while and a delete still finds; the same wrong graph or term in an insert and its delete; one statement lost
-  and one too many before the same count; what is missing on the disk alone (`disk.proof` checks that).
+- What neither shows: a statement missing only from the predicate or the object order, or one that reads miss for
+  a while and a delete still finds (`commits.read_rows` shows some of these); the same wrong graph or term in an
+  insert and its delete; one statement lost and one too many before the same count; what is missing on the disk
+  alone (`disk.proof` checks that).
+- `commits.read_rows.QUERY.least`, `.most`: without reasoning, the fewest and the most rows that a read of the
+  query found while the commits ran: by the readers beside them, and by two reads of the lab's own, untimed,
+  one before the first commit that doesn't insert and one at the end. So the most doesn't hang on when a reader
+  comes by. Reported where every query of the set names its variables and computes none; each row must have a
+  value for each, and no value holds a brace. `churn-stated` asks by predicate and object, by object and by
+  subject, so it shows a statement it asks for that one of these orders of the index lacks. It doesn't show:
+  - a statement it doesn't ask for: it asks for one added person in 500;
+  - a loss from the order by predicate, then subject: none of its queries reads that one;
+  - too few rows while people are being added, as long as the 400 stated before are there: 402 for 405 passes;
+  - a wrong term in the place of a right one: rows are counted, not compared.
+  Before these queries the readers of the same five cases asked for what only rules derive, and found nothing:
+  figures of those reads don't compare with today's.
 - `commits.refused_ms`: the time of the commit that was refused (it ends the commits, and is
   none of `commits.p50_ms`'s).
 - `first_reads.p50_ms`, `first_reads.p99_ms`: with `--first-read`, the query run right after each
