@@ -67,6 +67,23 @@ fn ill_formed_shapes_are_errors_that_name_the_shape() {
             "sh:nodeKind",
         ),
         ("ex:S sh:targetNode ex:a ; sh:pattern \"(\" .", "sh:pattern"),
+        // SHACL 1.0 §4.4.3: both are literals with datatype xsd:string.
+        (
+            "ex:S sh:targetNode ex:a ; sh:pattern \"a\"@en .",
+            "sh:pattern isn't an xsd:string literal",
+        ),
+        (
+            "ex:S sh:targetNode ex:a ; sh:pattern 1 .",
+            "sh:pattern isn't an xsd:string literal",
+        ),
+        (
+            "ex:S sh:targetNode ex:a ; sh:pattern \"a\" ; sh:flags ex:i .",
+            "sh:flags isn't an xsd:string literal",
+        ),
+        (
+            "ex:S sh:targetNode ex:a ; sh:pattern \"a\" ; sh:flags \"i\"@en .",
+            "sh:flags isn't an xsd:string literal",
+        ),
         ("ex:S sh:targetNode ex:a ; sh:class \"C\" .", "sh:class"),
         (
             "ex:S sh:targetNode ex:a ; sh:path ex:p, ex:q .",
@@ -170,6 +187,11 @@ fn a_problem_in_a_shape_without_an_iri_says_where_it_stands() {
 fn sh_pattern_matches_under_its_flags() {
     for (value, flags, conforms) in [
         ("ABCXYZ", "; sh:flags \"i\"", true),
+        (
+            "ABCXYZ",
+            "; sh:flags \"i\"^^<http://www.w3.org/2001/XMLSchema#string>",
+            true,
+        ),
         ("ABCXY", "; sh:flags \"i\"", false),
         ("ABCXYZ", "", false),
         ("ABCxyz", "", true),

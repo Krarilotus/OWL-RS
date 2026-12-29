@@ -405,6 +405,18 @@ impl<V: ReadView> Compiler<'_, V> {
         }
     }
 
+    /// A parameter whose values are literals of the datatype `xsd:string`: one with a language tag
+    /// or of another type is none.
+    fn string(&mut self, node: TermId, id: TermId, local: &str) -> Option<nrese_rdf::Literal> {
+        let string = self
+            .literal(id)
+            .filter(|literal| literal.datatype() == nrese_rdf::vocab::xsd::STRING);
+        if string.is_none() {
+            self.error(node, format!("sh:{local} isn't an xsd:string literal"));
+        }
+        string
+    }
+
     /// A non-negative integer parameter.
     fn count(&mut self, node: TermId, id: TermId, local: &str) -> Option<u64> {
         let count = self
@@ -764,15 +776,14 @@ impl<V: ReadView> Compiler<'_, V> {
         }
         let flags = self
             .one(node, "flags")
-            .and_then(|flags| self.literal(flags))
+            .and_then(|flags| self.string(node, flags, "flags"))
             .map(|flags| flags.value().to_owned())
             .unwrap_or_default();
         for pattern in self.values(node, "pattern") {
-            let regex = self
-                .literal(pattern)
-                .ok_or(PatternError::Invalid)
-                .and_then(|pattern| self.patterns.matcher(pattern.value(), &flags));
-            match regex {
+            let Some(pattern) = self.string(node, pattern, "pattern") else {
+                continue;
+            };
+            match self.patterns.matcher(pattern.value(), &flags) {
                 Ok(regex) => out.push(Constraint::Pattern(regex)),
                 Err(PatternError::Memory(refused)) => {
                     self.refused = Some(refused);
