@@ -137,7 +137,7 @@ The OWL 2 Direct Semantics over the asserted statements of every graph, read as 
 
 ## User rules with `owl2-dl`
 
-OWL 2 DL with arbitrary rules is undecidable; rules whose variables bind to named individuals only (DL-safe rules) keep it decidable. User rules (`reasoner.rules`) run with `owl2-dl` as they do with `owl2-rl`: over the RL closure, their variables bound to the store's terms (never to the anonymous individuals OWL 2 DL entails), so their conclusions are entailed under the DL-safe reading. But they never see what only OWL 2 DL entails, and U1 doesn't apply them: a conclusion drawn from such a fact is in neither bound. So with user rules, no answer is claimed complete (the reason names them); answers stay sound, and the DL engines' proofs of candidates still hold (more axioms only add entailments).
+OWL 2 DL with arbitrary rules is undecidable; rules whose variables bind to named individuals only (DL-safe rules) keep it decidable. User rules (`reasoner.rules`) run with `owl2-dl` as they do with `owl2-rl`: over the RL closure, their variables bound to the store's terms (never to the anonymous individuals OWL 2 DL entails), so their conclusions are entailed under the DL-safe reading. But they never see what only OWL 2 DL entails, and U1 doesn't apply them: a conclusion drawn from such a fact is in neither bound. So with user rules, no answer is claimed complete (the reason names them), and no statement is told not to hold: `/explain` leaves one that neither side gives undecided; answers stay sound, and the DL engines' proofs of candidates still hold (more axioms only add entailments).
 
 ## Graph scope
 

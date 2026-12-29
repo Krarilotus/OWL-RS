@@ -331,13 +331,18 @@ impl crate::StoreService {
         use crate::StoreError::Incomplete;
         scope.require_explanation_access()?;
         let program = program.into();
-        let (under_dl, _) = self.dl().mode_of(&program);
+        let (under_dl, user_rules) = self.dl().mode_of(&program);
         let regime = match under_dl {
             true => nrese_sparql::Regime::Owl2Dl,
             false => nrese_sparql::Regime::of_ruleset(&program.name()),
         };
         let snapshot = self.explanation_snapshot();
-        let undecided = || self.not_held(&snapshot, regime);
+        let undecided = || match self.not_held(&snapshot, regime)? {
+            None if user_rules => {
+                Err(self.unexplained(&snapshot, regime, "dl", super::query::USER_RULES))
+            }
+            told => Ok(told),
+        };
         let by_rules = match justify {
             Some(mode) => self
                 .justify_statement_at(&snapshot, under_dl, program, statement, mode)

@@ -361,7 +361,7 @@ pub(crate) const DL_CLASH: &str =
 /// The rules run over the RL closure only (DL-safe in effect: their variables bind to the
 /// store's terms), never over what OWL 2 DL entails beyond it nor over U1: a conclusion
 /// they'd draw from such a fact is missing from both bounds.
-const USER_RULES: &str = "user rules run with OWL 2 DL: their conclusions from what only OWL 2 \
+pub(crate) const USER_RULES: &str = "user rules run with OWL 2 DL: their conclusions from what only OWL 2 \
                           DL entails aren't computed, so no answer is claimed complete";
 
 /// The bounds' counts as a query's evaluation finds them: the shared status keeps lower,
