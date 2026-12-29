@@ -26,6 +26,8 @@ mod explain;
 mod maintain;
 mod materialise;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use nrese_engine::{
@@ -188,17 +190,35 @@ impl Program {
             };
             before.quads_for_pattern_in(ReadModel::Materialised, &pattern)
         };
-        // Whether another term is equal to `term`, of a state where some are.
+        // The terms asked for, each once, and whether another is equal to it. Where fewer
+        // statements say so than were changed, these are read in place of asking.
+        let mut known = HashMap::new();
+        let mut rest = false;
+        if let Some(same_as) = self.same_as {
+            let (inserted, deleted) = tx.pending();
+            let mut all = stated(None, same_as, None);
+            for quad in all.by_ref().take(inserted + deleted) {
+                if quad.subject != quad.object {
+                    known.extend([(quad.subject.raw(), true), (quad.object.raw(), true)]);
+                }
+            }
+            rest = all.next().is_some();
+        }
+        let some_equal = rest || !known.is_empty();
+        let known = RefCell::new(known);
         let equal = self.same_as.map(|same_as| {
             move |term: u64| {
-                (stated(Some(term), same_as, None))
-                    .chain(stated(None, same_as, Some(term)))
-                    .any(|quad| quad.subject != quad.object)
+                let mut known = known.borrow_mut();
+                if !rest {
+                    return known.contains_key(&term);
+                }
+                *known.entry(term).or_insert_with(|| {
+                    (stated(Some(term), same_as, None))
+                        .chain(stated(None, same_as, Some(term)))
+                        .any(|quad| quad.subject != quad.object)
+                })
             }
         });
-        let some_equal = self
-            .same_as
-            .is_some_and(|p| stated(None, p, None).next().is_some());
         let around = Surroundings {
             feeds_rules: &|fact| self.rules().is_program_fact(fact),
             axiom: &|fact| self.axioms.binary_search(fact).is_ok(),

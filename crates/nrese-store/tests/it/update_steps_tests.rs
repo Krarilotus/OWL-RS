@@ -21,6 +21,14 @@ const MODES: [ReasoningMode; 4] = [
     ReasoningMode::Owl2Dl,
 ];
 
+/// Forty things with a second name each, more than any request here changes, stated before the
+/// rest: which terms of a change are equal to others is then asked for each, not read at once.
+fn other_equal_names() -> String {
+    (0..40)
+        .map(|i| format!(":one{i} owl:sameAs :two{i} . "))
+        .collect()
+}
+
 fn pipeline(config: StoreConfig, mode: ReasoningMode) -> MutationPipeline {
     MutationPipeline::new(
         Arc::new(StoreService::new(config).unwrap()),
@@ -302,9 +310,11 @@ fn a_where_reads_what_follows_from_the_operations_before_it() {
             "RO",
         ),
     ];
-    for mode in MODES {
+    let others = other_equal_names();
+    for (mode, others) in (MODES.iter()).flat_map(|&mode| [(mode, ""), (mode, others.as_str())]) {
         for compact in [false, true] {
             for (name, setup, steps, under) in &cases {
+                let setup = &format!("{others}{setup}");
                 let rules = match mode {
                     ReasoningMode::Rdfs | ReasoningMode::Owl2Ql => 'R',
                     _ => 'O',
@@ -721,6 +731,9 @@ fn seeded_a_request_leaves_what_its_steps_leave_one_by_one() {
                 let mut setup: Vec<String> = (0..12).map(|_| draw.fact(false)).collect();
                 if script % 4 > 1 {
                     setup.retain(|fact| !fact.contains("sameAs") && !fact.contains("Functional"));
+                }
+                if script % 5 == 0 {
+                    setup.insert(0, other_equal_names().trim_end_matches(" . ").to_owned());
                 }
                 setup.push(":i0 :t0 :i1".to_owned());
                 let count = 2 + draw.below(if script % 3 == 0 { 14 } else { 5 }) as usize;
