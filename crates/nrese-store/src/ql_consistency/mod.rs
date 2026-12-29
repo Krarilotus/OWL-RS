@@ -458,7 +458,9 @@ impl QlAssessment {
             .iter()
             .map(|cause| cause.as_str())
             .collect();
-        let report = crate::service::ConsistencyReport::of(self.status(), causes);
+        let status = self.status();
+        let mut report = crate::service::ConsistencyReport::of(status, causes);
+        report.ground = (status == crate::ConsistencyStatus::Consistent).then_some("proven");
         Arc::get_mut(&mut self.shared)
             .expect("a new assessment")
             .report = report;

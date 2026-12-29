@@ -853,7 +853,8 @@ fn store_answer(store: &StoreService, query: &str) -> (Vec<Vec<usize>>, Complete
     let completeness = result
         .ql
         .map(|report| (*report.completeness).clone())
-        .unwrap_or_default();
+        // No report: the rows are the statements as they stand, with nothing to say about them.
+        .unwrap_or_else(|| Completeness::default().stated(nrese_sparql::Rows::Asserted));
     let text = String::from_utf8(result.payload).unwrap();
     let rows = text
         .lines()

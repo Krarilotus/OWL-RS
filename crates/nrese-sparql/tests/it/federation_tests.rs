@@ -395,6 +395,32 @@ fn count(n: u64) -> Vec<String> {
     vec![Literal::new_typed_literal(n.to_string(), nrese_rdf::vocab::xsd::INTEGER).to_string()]
 }
 
+/// Spec: Federated Query §4: an endpoint gets the block as it is written, the options of its searches
+/// too, whose meaning is the endpoint's.
+#[test]
+fn an_endpoint_gets_the_options_of_its_searches_in_the_order_written() {
+    let sent = Arc::new(Mutex::new(String::new()));
+    let kept = Arc::clone(&sent);
+    let options = QueryOptions {
+        as_written: true,
+        ..canned(move |query| {
+            query.clone_into(&mut kept.lock().unwrap());
+            ServiceResults {
+                variables: Vec::new(),
+                rows: Vec::new(),
+            }
+        })
+    };
+    let query = format!(
+        "PREFIX luc: <http://www.ontotext.com/owlim/lucene#> SELECT * {{ SERVICE <{REMOTE}> {{
+         ?x luc:idx \"a\" . ?y luc:idx \"b\" . ?y luc:score ?second . ?x luc:score ?first }} }}"
+    );
+    assert_eq!(rows(&engine(&[]), &query, &options), Ok(Vec::new()));
+    let sent = sent.lock().unwrap();
+    let at = |name: &str| sent.rfind(name).unwrap_or_else(|| panic!("{name}: {sent}"));
+    assert!(at("?second") < at("?first"), "{sent}");
+}
+
 /// A blank node label in an endpoint's answer names a node of that answer only (SPARQL 1.1
 /// Query Results JSON §3.2.2 and XML §2.3.1: labels are scoped to the results document): the
 /// same label twice in one answer is one node; in two answers, or in an answer and the store,

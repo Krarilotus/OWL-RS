@@ -67,6 +67,14 @@ ground = "https://www.w3.org/TR/sparql11-query/#variableScope"
 cases = { "owl2-dl/witness/a-subquery-s-own-variable-by-an-answer-s-name#q" = "sound-only, 1 rows 64293d1e" }
 
 [[entry]]
+says = "Where the data import an ontology that is not loaded, the lists of classes and types are no longer called complete: what it would add is not known. The entries stay."
+ground = "https://www.w3.org/TR/owl2-syntax/#Imports"
+input = "owl2-dl/w3c"
+word = "complete -> sound-only"
+number = 24
+checksum = "fc8b7d0b3b1bf317"
+
+[[entry]]
 says = "Under owl2-dl, a store that holds an impossible value of xsd:ENTITY, xsd:ENTITIES or xsd:NOTATION is no longer called consistent, nor a read of it complete."
 ground = "https://www.w3.org/TR/xmlschema11-2/#ENTITY"
 cases = { "owl2-dl/grid/xsd:NOTATION/stated-impossible#persons" = "sound-only, 1 rows 4fa6315f", "owl2-dl/grid/xsd:NOTATION/stated-impossible#ask-value" = "sound-only, 1 rows a314fedb", "owl2-dl/grid/xsd:NOTATION/stated-impossible#values" = "sound-only, 1 rows e7300122", "owl2-dl/grid/xsd:NOTATION/stated-impossible#consistency" = "unknown, 0 rows e3b0c442", "owl2-dl/grid/xsd:ENTITY/stated-impossible#persons" = "sound-only, 1 rows 4fa6315f", "owl2-dl/grid/xsd:ENTITY/stated-impossible#ask-value" = "sound-only, 1 rows a314fedb", "owl2-dl/grid/xsd:ENTITY/stated-impossible#values" = "sound-only, 1 rows dd056e35", "owl2-dl/grid/xsd:ENTITY/stated-impossible#consistency" = "unknown, 0 rows e3b0c442", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#persons" = "sound-only, 1 rows 4fa6315f", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#ask-value" = "sound-only, 1 rows a314fedb", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#values" = "sound-only, 1 rows 75c8e86b", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#consistency" = "unknown, 0 rows e3b0c442" }

@@ -1201,7 +1201,7 @@
             ]
           },
           "statements": {
-            "description": "`core`: the statements in every set; `union`: those in some set. Where `complete` is\nfalse, either may name a statement too many.",
+            "description": "`core`: the statements in every set; `union`: those in some set. Where `complete` is\nfalse, either may name a statement too many, and `union` may lack some.",
             "items": {
               "$ref": "#/components/schemas/JustifiedStatement"
             },
@@ -1625,6 +1625,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "ground": {
+            "description": "Beside `consistent`, what it rests on: `rules` or `proven`, as in the repository's info.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "verdict": {
             "description": "The consistency verdict of the published assertions.",
@@ -6424,7 +6431,7 @@
                 }
               }
             },
-            "description": "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate; with `justifications`, 4,096 distinct statements, the asserted ones too, and up to 256) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)",
+            "description": "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate; with `justifications`, 4,096 distinct statements, the asserted ones too, and up to 256) nor, under `owl2-dl`, an OWL 2 DL justification; or whether it holds isn't known: under `owl2-rl`, `owl2-ql` and `owl2-dl` where the data import an ontology that isn't loaded, which may give it, and under `owl2-dl` beside user rules, or where OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)",
             "headers": {
               "NRESE-Completeness": {
                 "$ref": "#/components/headers/NRESE-Completeness"

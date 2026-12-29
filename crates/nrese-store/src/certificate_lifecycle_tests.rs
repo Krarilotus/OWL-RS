@@ -758,7 +758,8 @@ fn a_printed_negation_on_a_quarantined_store_is_unsound() {
         Revision::Committed(&snapshot),
         super::Evidence::Printed {
             query: &query,
-            status: nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Rl),
+            status: nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Rl)
+                .stated(nrese_sparql::Rows::Rewritten),
         },
     );
     assert_eq!(claim.as_str(), "unsound", "{claim:?}");
@@ -773,15 +774,14 @@ fn a_printed_negation_on_a_quarantined_store_is_unsound() {
 fn the_reason_cap_keeps_the_publications_clash() {
     let (store, _) = certificate_record_tests::quarantined(StoreConfig::in_memory());
     let snapshot = store.engine.snapshot();
-    let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Rl);
-    for i in 0..10 {
-        status.incomplete("query", format!("branch {i} is incomplete"));
-    }
     let claim = store.assess(
         Revision::Committed(&snapshot),
-        super::Evidence::Service {
-            status,
-            verdict: None,
+        super::Evidence::Justified {
+            regime: nrese_sparql::Regime::Owl2Rl,
+            mode: crate::reasoning::JustificationMode::One,
+            cut: false,
+            under_dl: false,
+            open: (0..10).map(|i| format!("axiom {i} isn't read")).collect(),
         },
     );
     assert!(claim.header().contains("quarantine"), "{}", claim.header());

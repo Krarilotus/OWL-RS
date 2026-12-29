@@ -151,7 +151,7 @@ benches/
     ├── kept/            programs over the released versions, built once per host and kept
     ├── ask/             a program that answers the questions of a file, over any version
     ├── oxigraph-comparison/  NRESE's RDF bundle against Oxigraph's libraries
-    ├── nrese-bench-harness/  the Rust HTTP client: query-mix, write-scaling, compatibility packs
+    ├── nrese-bench-harness/  the Rust HTTP client: query-mix, write-scaling, generate
     ├── probes/          single measurements: HTTP latency, large results, memory, autocompletion
     └── cluster/         the same suite on a SLURM cluster (Apptainer)
 ```
@@ -179,7 +179,6 @@ benches/
 | [oxigraph-comparison](oxigraph-comparison/README.md) | parsers, serialisers and evaluators against Oxigraph's | `cargo test`, `cargo run --bin bench` | `oxigraph-comparison/results/` | — |
 | perf lab | the store and query engine without HTTP, per query p50; the fast suite's measuring tool, on the perf lab's datasets the `lab-*` cases | `fast.py run --cases lab-…` | — | `baselines/perf-lab/*.json` (until 27 Sep 2026; `compare` reads them) |
 | [probes](probes/README.md) | one property at a time | one script each | stdout | — |
-| [term-reads-count](term-reads-count/src/lib.rs) | instructions and allocations per row of the engine's committed term reads and a transaction's pending deltas, A against B (a count case pending its registry kind; Linux, under `perf stat`) | `term-reads-count --shape … --op …`, `--count allocs` | the job's directory | — |
 | [count, night plan](count/README.md#the-night-plan) | instructions of the catalogue's cases on the last release and on one head, by row and crate | `night.sh [HEAD] [--crates A,B]`, `night.sh report JOB` | the fleet job's results | — |
 | [release-diff](release-diff/README.md) | whether a head loses anything against the last release: its answers to random queries, also through `SERVICE`, and to some 1,160 OWL 2 stores under three regimes, and the count above; one page; no time | `run.sh [HEAD [RELEASE [INPUTS]]]`, `run.sh report SET` | the fleet jobs' results | — |
 | [kept](kept/README.md) | nothing itself: it hands a job a finished program over a released version, so that no job compiles one again; never for a timed job | `kept.sh VERSION PROGRAM [PROFILE]` | — | — |
