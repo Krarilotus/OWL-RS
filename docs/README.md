@@ -40,7 +40,6 @@ its manual.
 | W3C and other conformance suites | `scripts/fetch-w3c-tests.sh`, and each suite's runner and expected failures in its crate's `tests/` |
 | Fuzzing, seed sweeps, Miri | [fuzz/README.md](../fuzz/README.md), `scripts/check.sh seeds FIRST COUNT [CRATE...]`, and `scripts/miri.sh` |
 | Checked files and lints | `scripts/check-locks.sh` (Cargo lock files current), `scripts/check-names.sh` (Docker names), `scripts/check-doc-paths.py` (paths the docs name exist) |
-| Client compatibility | [tests/compat/README.md](../tests/compat/README.md) |
 | Plan and state | [ROADMAP.md](ROADMAP.md), [STATUS.md](STATUS.md), the merge checklist above |
 
 ## Design

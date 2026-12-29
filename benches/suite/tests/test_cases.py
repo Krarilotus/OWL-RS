@@ -59,7 +59,8 @@ class Repository(unittest.TestCase):
 class Mistakes(unittest.TestCase):
     SYSTEMS = {"nrese": {}, "jena": {}, "oxigraph": {}, "virtuoso": {}}
     GOOD = {"name": "c", "area": "query", "what": "w", "semantics": "none", "data": "volume:x.nt",
-            "metric": "sum_p50_ms", "cap_gb": 4, "systems": ["jena:plain", "oxigraph:plain"],
+            "metric": "sum_p50_ms", "cap_gb": 4, "systems": ["jena:plain", "oxigraph:plain"], "check": {"q.a.rows": 1},
+            "pinned": "the generator writes one",
             "expect": {"answers": ["jena", "oxigraph"]}, "home_turf": "jena", "levels": ["full"]}
 
     def problems(self, **changes):
@@ -80,6 +81,37 @@ class Mistakes(unittest.TestCase):
         self.assertEqual(self.problems(page_cache=["warm", "cold", "store-cold"]), [])
         for modes in (["store-cold"], ["cold", "warm"], ["store-cold", "warm"]):
             self.assertTrue(any("starts with warm" in p for p in self.problems(page_cache=modes)), modes)
+
+    def test_no_time_stands_without_a_checked_answer_or_the_words(self):
+        """README.md, "Answers before time": a case checks its answer, or says `timed_only` and why, or ends as a known
+        issue and has no time."""
+        why = "it parses and runs nothing"
+        for changes in ({"check": None, "timed_only": why}, {"check": {}, "timed_only": why},
+                        {"check": None, "outcome": "memory-limit", "known": "it doesn't spill"}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.problems(**changes), [])
+        for changes, words in (({"check": None}, "no `check` of its answer"), ({"check": {}}, "no `check` of its answer"),
+                               # The suite's run compares with the references; a run of NRESE alone compares with nobody.
+                               ({"check": None, "expect": {"answers": ["jena"]}}, "no `check` of its answer"),
+                               ({"check": None, "route": {"q.a.operators": "has Scan"}}, "no `check` of its answer"),
+                               ({"check": None, "timed_only": " "}, "timed_only: why"),
+                               ({"timed_only": why}, "timed_only beside a `check`")):
+            with self.subTest(changes=changes):
+                found = self.problems(**changes)
+                self.assertTrue(any(words in p for p in found), found)
+
+    def test_a_bare_number_says_where_it_comes_from(self):
+        """README.md `pinned`: a number or digest typed into the catalogue names its source; the generator's own answer,
+        a bound and a word need none."""
+        for check in ({"q.a.rows": 4}, {"q.a.value": "4"}, {"q.a.rows": 0}, {"log.answers": "c3e2c661d1f71079"},
+                      {"q.a.rows": "expect.a", "q.b.rows": 4}):
+            for pinned in (None, " "):
+                with self.subTest(check=check, pinned=pinned):
+                    found = self.problems(check=check, pinned=pinned)
+                    self.assertTrue(any("pinned: where the number" in p for p in found), found)
+        for check in ({"q.a.rows": "expect.a"}, {"recall": ">= 0.9"}, {"answer": "consistent"}, {"closure.equal": "true"}):
+            with self.subTest(check=check):
+                self.assertEqual(self.problems(check=check, pinned=None), [])
 
     def test_each_mistake_is_named(self):
         for changes, words in [

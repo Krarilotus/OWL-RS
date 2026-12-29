@@ -36,6 +36,31 @@ come with. What is in is on
   Protocol or with `nrese-server load` ([loading data](ops/server-setup.md#loading-data)).
 - `SERVICE` calls only the endpoints `federation.allow` names
   ([configuration](ops/config-reference.md)).
+- A path after a `FILTER`, sent to another server, can make the query fail with an error. This
+  matters only with federation switched on (`federation.allow`), and only for a `SERVICE` inside
+  an `EXISTS` or `NOT EXISTS`, an `EXISTS` inside a `SERVICE` block, or a text search together
+  with a `SERVICE`. It can happen if the part that is sent has a sequence path such as
+  `a/rdfs:subClassOf*` after a `FILTER`, and something other than plain triples earlier in the
+  same group, such as another path, an `OPTIONAL`, `VALUES` or `BIND`. One blank node label on
+  both sides of the `FILTER`, in place of such a path, has the same effect. With
+  `SERVICE SILENT` there is no error, and the rows can be wrong. In our runs it didn't happen
+  with the paths written first and the `FILTER` last, except in the case of the next point.
+  Versions 1.5.0 and 1.5.1 have this too. Not fixed yet.
+- In a `SERVICE` inside an `EXISTS` or `NOT EXISTS`, a sequence path such as
+  `a/rdfs:subClassOf*` makes the query fail where the row being tested has a blank node for the
+  variable the path starts from, with or without a `FILTER`. This too needs federation switched
+  on. With `SERVICE SILENT` there is no error, and the test can come out wrong. Neither the order
+  of the patterns nor a subquery of its own for the path helped in our runs. The path written with
+  brackets, `?x a [ rdfs:subClassOf* ?c ]`, failed there in the same way. Versions 1.5.0 and 1.5.1
+  have this too. Not fixed yet.
+- In a plain `SERVICE` block, such a path after an `OPTIONAL`, `MINUS`, `UNION`, `BIND` or
+  subquery makes the query fail, with or without a `FILTER`. So do brackets with a repeated step
+  and another triple, such as `[ ex:partOf* ?m ; ex:nick ?n ]`, after an `OPTIONAL`. This too
+  needs federation switched on. With `SERVICE SILENT` there is no error, and the rows are wrong.
+  In our runs it didn't happen with every such path written before the `OPTIONAL` or `BIND`; for
+  the other three we haven't tried a way around it. Versions 1.5.0 and 1.5.1 have this too.
+  Queries without `SERVICE` are affected by none of these three faults. In our runs the other
+  server was a second NRESE store. Not fixed yet.
 - `HAVING` may name a `SELECT` alias, in a query and in an update's `WHERE`, an extension
   ([why](ops/http-api.md#sparql)), refused alike in both where the aliases, written out, nest
   too deep or need more than the request's memory. For a query that runs the same on other
@@ -55,9 +80,6 @@ come with. What is in is on
   ([full-text search](ops/http-api.md#sparql)). Words without `AND` match as any of them, as
   `OR` would. To require words, join them with `AND` (every word is then needed), and to search
   one property, name it in `text:query`'s list.
-- Under `SELECT DISTINCT`, a vector search (`SERVICE nrv:search`) whose query vector comes from
-  outside the `SERVICE` (a `VALUES`, say) can fail with an argument error: the vector isn't
-  passed in. Not fixed yet.
 - A named graph without statements doesn't exist. `CREATE GRAPH` stores nothing, and an
   emptied graph answers 404 ([Graph Store Protocol](ops/http-api.md#graph-store-protocol)).
   Read that 404 as an empty graph.
@@ -399,12 +421,12 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   applies; a stored `owl:sameAs`, or an equality an OWL 2 RL schema concludes (a functional
   property, a key). Where an equality outside the profile, or an axiom left out for the user,
   reaches every term, such a path is given a reason. Version 1.5.0 has the same gap. A fix is
-  planned for 1.5.2.
+  planned for a later 1.5 release.
 - Under `owl2-ql`, a data `someValuesFrom` whose range is one value
   (`:A rdfs:subClassOf [ owl:onProperty :d ; owl:someValuesFrom [ owl:oneOf ("1"^^xsd:integer) ] ]`,
   `:x a :A`) gives no row for `?x :d ?v`, where `(:x, "1")` follows. With
   `reasoner.ql_consistency = "on"` the read is told `complete`; by default it is `sound-only`,
-  for the consistency check being off. A fix is planned for 1.5.2.
+  for the consistency check being off. A fix is planned for a later 1.5 release.
 - Some texts follow the order the data was loaded in. The reason for an unresolved `owl:imports`
   names one import, and with two, load order decides which; a blank-node import is named by a
   label that differs from load to load. This holds under `owl2-rl`, `owl2-dl` and `owl2-ql`, with
@@ -439,10 +461,13 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   while the store holds one, with no other clash, the store's consistency is `unknown` and no
   DL read is `complete`, the reason naming the literal once the store has found it. Under a
   range the rules check (a datatype of OWL 2's map, such as `xsd:integer`; not `xsd:date`) its
-  commit is refused. Where the literal is only an annotation's value (such as an
-  `rdfs:label`), an entailment check, classification and realisation read the ontology
-  without it, as the OWL 2 Direct Semantics does, where annotations carry no meaning; they
-  may then answer consistent and complete. A literal of
+  commit is refused. In every other mode, and without reasoning, an entailment check,
+  classification, realisation and the draft check say the same beside such a literal. Where it
+  is only an annotation's value (such as an `rdfs:label`), they read the ontology without it, as
+  the OWL 2 Direct Semantics does, where annotations carry no meaning, and may answer consistent
+  and complete; under `owl2-dl` they don't. The value of a property nothing declares counts as a
+  data property's, but for an ontology's header. Under `owl2-rl` the store's own `consistent`
+  goes on saying that its rules found no contradiction. A literal of
   a datatype the ontology names itself (`"x"^^:T`) is kept as written and never compared
   by value. A literal typed `rdfs:Literal` is ill-typed: under any range, `rdfs:Literal`
   included, its commit is refused.
@@ -717,8 +742,9 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   targets that reach a SPARQL constraint whole, after the commit and before it, to tell a new
   failure from one that was there.
 - With the gate set to `report` or `enforce`, a write that leaves an uncompilable shapes graph
-  unchanged is refused (a bulk load can store such shapes; the info's `shacl` then says why
-  they aren't counted). Repair or replace the shapes graph to restore writes. A validation
+  unchanged is refused. A bulk load can store such shapes: the import's report then says why
+  they don't compile (`shapes_problem`; not where the import ends in an error), as do a warning
+  of `nrese-server load` and the info's `shacl`. Repair or replace the shapes graph to restore writes. A validation
   stopped by its budget fails the write in either mode.
 
 ## Memory and stopping
@@ -751,7 +777,7 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   request's memory budget. Only the process-wide memory limit and the reasoning timeout stop it. It is much smaller
   than in 1.5.0: on a test corpus of about 1.3 million statements (the LUBM benchmark at 10 universities, with its
   schema), the read holds about 30 MB. In 1.5.0 it held about 610 MB, of which about 100 MB was counted. Counting it
-  fully is planned for 1.5.2.
+  fully is planned for a later 1.5 release.
 - A query's computed triple terms can take more memory than is counted for them. In one measurement, taken before
   triple-term nesting was bounded, a process held about 1.4 times what its query was charged. The cause isn't
   confirmed.

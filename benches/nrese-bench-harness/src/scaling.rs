@@ -12,14 +12,11 @@ use anyhow::{Context, Result, bail};
 use reqwest::Client;
 use serde::Serialize;
 
-use crate::compat_common::{
-    GraphWriteRequest, RequestExecutionOptions, execute_graph_write_raw, execute_query_raw,
-    execute_update_raw, require_success_http,
-};
 use crate::io::write_json_report;
 use crate::layout::ServiceTarget;
-use crate::model::{CompatGraphTarget, CompatHeaders, GenerateConfig, WriteScalingConfig};
+use crate::model::{GenerateConfig, WriteScalingConfig};
 use crate::normalize::{extract_unsigned_count, parse_json, percentile};
+use crate::request::{load, query, update};
 
 const TRIPLES_PER_ENTITY: u64 = 4;
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -161,18 +158,14 @@ async fn scale_target(
         latencies.sort_unstable();
 
         let started = Instant::now();
-        let outcome = execute_query_raw(
+        let body = query(
             client,
             target,
             "SELECT (COUNT(*) AS ?c) WHERE { ?s a <http://example.org/Person> }",
-            "application/sparql-results+json",
-            &CompatHeaders::new(),
-            RequestExecutionOptions::default(),
         )
         .await?;
-        let response = require_success_http(target, "query", &outcome)?;
         let count_query_ms = started.elapsed().as_millis();
-        let observed_persons = extract_unsigned_count(&parse_json(&response.body)?, "c")?;
+        let observed_persons = extract_unsigned_count(&parse_json(&body)?, "c")?;
         require_count("Person count", observed_persons, target_entities)?;
         // Check the exact inserted subjects, outside measured insert/count latency.
         let observed_probes = count(client, target, &format!(
@@ -226,49 +219,8 @@ fn require_count(label: &str, observed: u64, expected: u64) -> Result<()> {
     Ok(())
 }
 
-async fn count(client: &Client, target: &ServiceTarget, query: &str) -> Result<u64> {
-    let outcome = execute_query_raw(
-        client,
-        target,
-        query,
-        "application/sparql-results+json",
-        &CompatHeaders::new(),
-        RequestExecutionOptions::default(),
-    )
-    .await?;
-    let response = require_success_http(target, "query", &outcome)?;
-    extract_unsigned_count(&parse_json(&response.body)?, "c")
-}
-
-async fn update(client: &Client, target: &ServiceTarget, update: &str) -> Result<()> {
-    let outcome = execute_update_raw(
-        client,
-        target,
-        update,
-        &CompatHeaders::new(),
-        RequestExecutionOptions::default(),
-    )
-    .await?;
-    require_success_http(target, "update", &outcome)?;
-    Ok(())
-}
-
-async fn load(client: &Client, target: &ServiceTarget, payload: &[u8]) -> Result<()> {
-    let outcome = execute_graph_write_raw(
-        client,
-        target,
-        GraphWriteRequest {
-            graph_target: &CompatGraphTarget::DefaultGraph,
-            content_type: "application/n-triples",
-            payload,
-            replace: false,
-            extra_headers: &CompatHeaders::new(),
-            options: RequestExecutionOptions::default(),
-        },
-    )
-    .await?;
-    require_success_http(target, "graph write", &outcome)?;
-    Ok(())
+async fn count(client: &Client, target: &ServiceTarget, text: &str) -> Result<u64> {
+    extract_unsigned_count(&parse_json(&query(client, target, text).await?)?, "c")
 }
 
 /// Writes `config.triples` (rounded up to whole entities) as one N-Triples file.

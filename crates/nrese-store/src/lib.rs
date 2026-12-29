@@ -36,6 +36,8 @@ mod language_strings;
 mod loader;
 mod metadata;
 pub mod mutation;
+#[cfg(test)]
+mod names_on_disk_tests;
 pub mod namespaces;
 /// The reasoner's random ontologies, for the unit tests here.
 #[cfg(test)]
@@ -51,6 +53,7 @@ pub mod quarantine;
 pub mod query;
 mod query_executor;
 mod rdf_io;
+mod reader_facts;
 pub mod reasoning;
 pub mod reasoning_state;
 mod removal;

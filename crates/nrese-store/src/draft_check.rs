@@ -507,8 +507,8 @@ fn check_reasoning(
         (true, None) => None,
     };
     Ok(DraftOutcome {
-        // An undecided verdict is among the classification's reasons, so never complete.
-        complete: unsupported.is_empty(),
+        // Never more than the classification's own claim; what the rules left out lowers it.
+        complete: classification.claim.complete && unsupported.is_empty(),
         unsupported,
         logical_consistent: consistent,
         // The classification report lists none for an inconsistent ontology; nor does an

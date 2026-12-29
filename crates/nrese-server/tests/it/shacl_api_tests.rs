@@ -11,7 +11,8 @@ use tower::util::ServiceExt;
 
 use crate::access_control_tests::{policy_of, token};
 use crate::support::{
-    body_text, query_text, test_app, test_app_with_store_config, test_state_with_store_config,
+    body_is_as_described, body_text, query_text, test_app, test_app_with_store_config,
+    test_state_with_store_config,
 };
 use crate::upgrade_tests::{Server, configure};
 
@@ -2012,5 +2013,77 @@ async fn a_restart_with_malformed_shapes_warns_and_refuses_writes_until_repair()
     assert_eq!(info["shacl"]["shapes"], 0, "{info}");
     assert_eq!(info["shacl"]["vacuous"], true, "{info}");
     server.update("nrese", write).await?;
+    Ok(())
+}
+
+/// Spec (docs/ops/http-api.md, the import): `shapes_problem` says why the stored shapes don't
+/// compile, in the words of the info, whether the import waits or runs as a job: after an import
+/// that stores such shapes, and after one of data into a repository that holds them already. It is
+/// absent without shapes, with shapes that compile, and once the shapes graph is cleared; until
+/// then an enforcing gate refuses data writes with 409.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_says_where_the_stored_shapes_dont_compile() -> TestResult {
+    const REPOSITORY: &str = "/api/v1/repositories/nrese";
+    let turtle = ("content-type", "text/turtle");
+    let shapes = format!("graph={}", encode(SHAPES_GRAPH));
+    let write = "INSERT DATA { <http://example.com/x> <http://example.com/p> 1 }";
+    let mut wrong = Vec::new();
+    for job in [false, true] {
+        let app = test_app_with_store_config(
+            StoreConfig {
+                shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+                ..StoreConfig::in_memory()
+            },
+            PolicyConfig::default(),
+            ReasonerConfig::default(),
+        )?;
+        let import = async |graph: &str, body: &str| -> Result<_, Box<dyn std::error::Error>> {
+            let uri = format!("{REPOSITORY}/import?async={job}&{graph}");
+            let body = format!("{PREFIXES}{body}");
+            let response = send(&app, Method::POST, &uri, &[turtle], body).await?;
+            let answer: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+            let report = match answer["path"].as_str() {
+                Some(path) => crate::engine_api_tests::finished(&app, path).await["report"].clone(),
+                None => answer,
+            };
+            assert!(report["parsed"].is_number(), "{report}");
+            let path = "/api/v1/repositories/{id}/import";
+            assert!(body_is_as_described("post", path, &report), "{report}");
+            Ok(report.get("shapes_problem").cloned())
+        };
+        let update = async || -> Result<_, Box<dyn std::error::Error>> {
+            let update = [("content-type", "application/sparql-update")];
+            let uri = "/dataset/update";
+            Ok(send(&app, Method::POST, uri, &update, write)
+                .await?
+                .status())
+        };
+        let broken = "ex:Broken a sh:NodeShape ; sh:property [ sh:path \"bad\" ] .";
+        for (what, graph, body, named) in [
+            ("no shapes", "", "ex:a ex:p 1 .", false),
+            ("shapes that compile", shapes.as_str(), SHAPES, false),
+            ("a shape that doesn't", shapes.as_str(), broken, true),
+            ("data beside it", "", "ex:b ex:p 2 .", true),
+        ] {
+            let told = import(graph, body).await?;
+            let info = send(&app, Method::GET, "/dataset/info", &[], "").await?;
+            let info: serde_json::Value = serde_json::from_str(&body_text(info).await?)?;
+            let why = info["shacl"].get("not_counted").cloned();
+            assert_eq!(why.is_some(), named, "the setup, {what}: {info}");
+            if told != why {
+                wrong.push(format!("{what}, job {job}: {told:?}, not {why:?}"));
+            }
+        }
+        assert_eq!(update().await?, StatusCode::CONFLICT);
+        let cleared = format!("{REPOSITORY}/shapes");
+        let response = send(&app, Method::DELETE, &cleared, &[], "").await?;
+        assert!(response.status().is_success(), "{}", response.status());
+        assert!(
+            update().await?.is_success(),
+            "a write after the shapes went"
+        );
+        assert_eq!(import("", "ex:c ex:p 3 .").await?, None, "cleared");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }

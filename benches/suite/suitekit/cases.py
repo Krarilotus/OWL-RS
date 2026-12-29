@@ -84,7 +84,7 @@ KEYS = {
     "semantics", "data", "data_alt", "extra", "setup", "queries", "tool", "args", "env", "repeat", "sweep",
     "tool_loads", "fresh_scratch", "page_cache", "timeout_s", "cap_gb", "metric", "counters",
     # what a right answer and the right route are
-    "check", "older", "pinned", "route", "expect", "reference", "outcome", "known", "frontier",
+    "check", "timed_only", "older", "pinned", "route", "expect", "reference", "outcome", "known", "frontier",
     # the comparators
     "systems", "home_turf", "rewrite", "hangs", "not_run", "settings", "tracks", "guards",
     # a release-gate baseline whose product lacks what the case needs (release_gate.py family_of)
@@ -145,6 +145,21 @@ def load_at(repo: str | Path, rev: str) -> list[dict]:
     return out
 
 
+def judged(case: dict) -> bool:
+    """Whether a check judges the case's answer. Without one its time counts for nothing: two trees that agree may both
+    be wrong."""
+    return bool(case.get("check"))
+
+
+def timed_only(case: dict, unread: str = "") -> str:
+    """The words beside a time whose answer no check judged, and why; `unread`: its checks couldn't be read in this run."""
+    return f"timed only, no check judges its answer: {unread or case.get('timed_only') or 'it gives no reason'}"
+
+
+# A number or a digest typed into a check, not the generator's answer (`expect.KEY`), a bound or a word.
+NUMBER = re.compile(r"-?\d+(\.\d+)?|[0-9a-f]{16}")
+
+
 def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
              datasets: set[str] | None = None) -> list[str]:
     """One line per problem: unknown keys or values, a comparator that isn't a system, a
@@ -178,6 +193,16 @@ def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
                        "process after the first would find removed)")
         if c.get("outcome", "ok") != "ok" and not c.get("known"):
             out.append(f"{where}: an expected outcome ({c['outcome']}) names its issue in `known`")
+        why = c.get("timed_only")
+        if why is None and not judged(c) and c.get("outcome", "ok") == "ok":
+            out.append(f"{where}: no `check` of its answer: give it one from another source than NRESE, or say in "
+                       "`timed_only` why it has none (README.md, Answers before time)")
+        elif why is not None and not (isinstance(why, str) and why.strip()):
+            out.append(f"{where}: timed_only: why no check judges its answer")
+        elif why is not None and judged(c):
+            out.append(f"{where}: timed_only beside a `check`: one or the other")
+        if any(NUMBER.fullmatch(str(w)) for w in (c.get("check") or {}).values()) and not str(c.get("pinned") or "").strip():
+            out.append(f"{where}: pinned: where the number in its `check` comes from (NRESE's own is said as that)")
         compared = set()
         for entry in c["systems"]:
             system, _, semantics = entry.partition(":")
@@ -234,11 +259,17 @@ def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
 # The releases a gate's baselines can be, each by its tree (two commits can hold one release's tree). A new release
 # adds its line.
 RELEASES = {"v1.5.0": "c8fee816ad0f78f66e6242a5a367034819983b08",
-            "v1.5.1": "c4c12933f9110258179ee8290f67546498357bbe"}
+            "v1.5.1": "c4c12933f9110258179ee8290f67546498357bbe",
+            "v1.5.2": "41bb14aabe8798d327201039aa831fee735505df"}
 # What an entry naming `base` or `main` speaks of (a case's `absent`, the policy file's `side` and `against`): the build
 # it was written for, whatever a later gate calls by that name. A new entry names a release.
 ENTRY_BUILDS = {"base": "21f41249892e0b15635b522e52f284157685b4c7", "main": "e7a479a33f0bc7879b7b647e1d3373edfd61c0a9"}
 BASELINES = {*ENTRY_BUILDS, *RELEASES}
+
+
+def by_number(release: str) -> list[int]:
+    """A release's place among the others: v1.5.10 comes after v1.5.9."""
+    return [int(n) for n in release[1:].split(".")]
 
 
 def entry_names(revision: str | None, release: str | None = None) -> frozenset[str]:
@@ -246,17 +277,34 @@ def entry_names(revision: str | None, release: str | None = None) -> frozenset[s
     return frozenset({name for name, build in ENTRY_BUILDS.items() if build == revision} | ({release} & set(RELEASES)))
 
 
+# A path that not every release's tools report: the first release that does, and why the ones before don't. The case still
+# runs on those and its time counts; the value must then be missing (NOT_REPORTED), so that a tool that does report it is
+# noticed. A new release needs no line here: its number tells.
+REPORTED_FROM = {path: ("v1.5.3", "its perf lab doesn't count the statements")
+                 for path in ("commits.statements_after_adding", "commits.statements_after")}
+REPORTED_FROM |= {f"commits.read_rows.{query}.{end}": ("v1.5.3", "its perf lab doesn't say what the readers found")
+                  for query in ("advised", "linked", "person") for end in ("least", "most")}
+NOT_REPORTED = "not reported"
+
+
+def unreported(case: dict, release: str | None) -> dict[str, str]:
+    """What the case checks and RELEASE's tools don't report: path -> why. Nothing for a side that is no release."""
+    return {p: why for p, (first, why) in REPORTED_FROM.items()
+            if release and by_number(release) < by_number(first) and p in (case.get("check") or {})}
+
+
 def held_to(case: dict, release: str | None) -> dict:
     """The case as a side of RELEASE is checked: against that release's own counts (`older`) where the case gives them,
-    else as it is. A third count is wrong either way; the candidate has no release here, so only `check` holds for it."""
-    own = (case.get("older") or {}).get(release)
-    return {**case, "check": {**case["check"], **own["check"]}} if own else case
+    NOT_REPORTED where its tools are silent, else as it is. A third count is wrong either way; the candidate has no
+    release here, so only `check` holds for it."""
+    own = {**((case.get("older") or {}).get(release) or {}).get("check", {}), **dict.fromkeys(unreported(case, release), NOT_REPORTED)}
+    return {**case, "check": {**case["check"], **own}} if own else case
 
 
 def only_tell(releases: dict[str, str]) -> list[str]:
     """The baselines (name: release) that only tell: those of an earlier release, where the newest, by its version
     number, is timed beside them. Without the newest every baseline decides."""
-    newest = max(RELEASES, key=lambda release: [int(n) for n in release[1:].split(".")])
+    newest = max(RELEASES, key=by_number)
     return sorted(s for s, r in releases.items() if r != newest) if newest in releases.values() else []
 
 

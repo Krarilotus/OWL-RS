@@ -42,6 +42,8 @@ semantics = "none"
 data = "volume:watdiv-10m.nt"
 queries = "@watdiv-10m"
 metric = "sum_p50_ms"
+check = { "q.C1-1.rows" = 16, "q.C2-1.rows" = 0, "q.C3-1.rows" = 434169, "q.F1-1.rows" = 6, "q.F1-2.rows" = 0, "q.F1-3.rows" = 1, "q.F2-1.rows" = 19, "q.F2-2.rows" = 8, "q.F2-3.rows" = 9, "q.F2-4.rows" = 3, "q.F3-1.rows" = 21, "q.F3-2.rows" = 0, "q.F3-3.rows" = 24, "q.F4-1.rows" = 10, "q.F4-2.rows" = 43, "q.F5-1.rows" = 30, "q.F5-2.rows" = 42, "q.F5-3.rows" = 46, "q.F5-4.rows" = 37, "q.L1-1.rows" = 1, "q.L1-2.rows" = 5, "q.L1-3.rows" = 3, "q.L2-1.rows" = 51, "q.L2-2.rows" = 22, "q.L2-3.rows" = 25, "q.L3-1.rows" = 17, "q.L3-2.rows" = 36, "q.L3-3.rows" = 46, "q.L4-1.rows" = 57, "q.L4-2.rows" = 66, "q.L4-3.rows" = 60, "q.L5-1.rows" = 50, "q.L5-2.rows" = 22, "q.L5-3.rows" = 34, "q.S1-1.rows" = 11, "q.S1-2.rows" = 8, "q.S2-1.rows" = 16, "q.S2-2.rows" = 11, "q.S2-3.rows" = 24, "q.S2-4.rows" = 32, "q.S3-1.rows" = 0, "q.S3-2.rows" = 0, "q.S3-3.rows" = 0, "q.S3-4.rows" = 0, "q.S4-1.rows" = 4, "q.S4-2.rows" = 0, "q.S5-1.rows" = 0, "q.S5-2.rows" = 0, "q.S5-3.rows" = 0, "q.S5-4.rows" = 0, "q.S6-1.rows" = 9, "q.S6-2.rows" = 0, "q.S6-3.rows" = 0, "q.S7-1.rows" = 0, "q.S7-2.rows" = 0, "q.S7-3.rows" = 0 }
+pinned = "Oxigraph 0.5.2's answers on the same file"
 expect = { answers = ["jena", "oxigraph", "virtuoso", "qlever"] }
 systems = ["oxigraph:plain", "jena:plain", "qlever:plain", "virtuoso:plain"]
 home_turf = "oxigraph"
@@ -61,6 +63,7 @@ semantics = "none"
 data = "volume:bsbm-100m.nt"
 queries = ""
 metric = "ms per mix (3,600,000 / QMpH) per client level"
+timed_only = "a run of NRESE alone compares its answers with nobody's; the suite's run checks every system's against the reference systems' before a time counts"
 expect = { answers = ["jena", "virtuoso"] }
 systems = ["virtuoso:plain", "qlever:plain", "oxigraph:plain", "jena:plain"]
 home_turf = "virtuoso"
@@ -80,6 +83,7 @@ semantics = "none"
 data = "volume:bsbm-100m.nt"
 queries = ""
 metric = "ms per mix (3,600,000 / QMpH) per client level"
+timed_only = "a run of NRESE alone compares its answers with nobody's; the suite's run checks every system's against the reference systems' before a time counts"
 expect = { answers = ["jena", "virtuoso"] }
 systems = ["virtuoso:plain", "qlever:plain", "oxigraph:plain", "jena:plain"]
 home_turf = "virtuoso"
@@ -99,6 +103,7 @@ semantics = "none"
 data = "volume:watdiv-100m.nt"
 queries = "@watdiv-100m"
 metric = "sum_p50_ms"
+timed_only = "its counts aren't worked out yet at this size (watdiv-10m has them); the suite's own run checks every system's answers before a time counts"
 expect = { answers = ["jena", "oxigraph", "virtuoso", "qlever"] }
 systems = ["jena:plain", "oxigraph:plain", "qlever:plain", "virtuoso:plain"]
 home_turf = "jena"

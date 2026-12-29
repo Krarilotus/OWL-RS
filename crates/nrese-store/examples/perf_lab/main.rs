@@ -18,7 +18,8 @@
 //! cargo run --release -p nrese-store --example perf_lab -- generate KIND OUT [key=value]...
 //! ```
 //!
-//! - **Data:** `--load` bulk-loads files, into memory or, with `--store`, into an on-disk
+//! - **Data:** `--load` bulk-loads files (a statement it can't read ends the run, but for the
+//!   `--quarantined N` or more that a file is known to have), into memory or, with `--store`, into an on-disk
 //!   store. `--store` alone reopens a store loaded earlier, which skips the load on reruns.
 //!   After a load (and its reasoning) the planner's statistics are prepared before the
 //!   queries, as the server's load command does, timed apart (`statistics_ms`).
@@ -532,6 +533,7 @@ struct Args {
     cache_bytes: usize,
     cache_hits: bool,
     empty_cache: bool,
+    quarantined: u64,
     /// A durable store's automatic checkpoint threshold, in WAL bytes (unset: the default).
     checkpoint_after_wal_bytes: Option<u64>,
     duration: Duration,
@@ -606,6 +608,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         cache_bytes: 0,
         cache_hits: false,
         empty_cache: false,
+        quarantined: 0,
         checkpoint_after_wal_bytes: None,
         duration: Duration::from_secs(10),
         threads: None,
@@ -706,6 +709,11 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
             }
             "--cache-hits" => args.cache_hits = true,
             "--empty-cache" => args.empty_cache = true,
+            "--quarantined" => {
+                args.quarantined = value()?
+                    .parse()
+                    .map_err(|e| format!("--quarantined: {e}"))?;
+            }
             "--checkpoint-after-wal-bytes" => {
                 args.checkpoint_after_wal_bytes = Some(
                     value()?
@@ -1500,9 +1508,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// An error if `loaded` quarantined statements it couldn't read: a measurement over input
 /// that wasn't read is none. The lab loads as the store does by default (quarantine), and
 /// stops after such a load (D16-546: N-Quads named `.nt` "loaded 0 quads", no error).
-/// The lab is also built over older releases: only fields that v1.5.0 has.
-fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::error::Error>> {
-    if loaded.quarantined == 0 {
+/// The lab is also built over older releases: only fields that v1.5.0 has. `bad` is how many the file is
+/// known to have at the least (`--quarantined`): who asks also checks how many were loaded.
+fn all_read(
+    loaded: &nrese_store::BulkLoadReport,
+    bad: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if loaded.quarantined >= bad && (bad > 0 || loaded.quarantined == 0) {
         return Ok(());
     }
     let first: String = loaded
@@ -1511,7 +1523,7 @@ fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::err
         .map(|example| format!("\n  {}:{}: {}", example.file, example.line, example.reason))
         .collect();
     Err(format!(
-        "the load could not read {} statements or more (load {}), the first:{first}",
+        "the load could not read {} statements or more, not {bad} (load {}), the first:{first}",
         loaded.quarantined,
         loaded.load.as_deref().unwrap_or_default()
     )
@@ -1692,7 +1704,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         report
             .sections
             .push(("quarantined", loaded.quarantined.to_string()));
-        all_read(&loaded)?;
+        all_read(&loaded, args.quarantined)?;
         if let Some(peak) = nrese_exec::memory::window_peak_bytes() {
             report
                 .sections
@@ -1819,12 +1831,13 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
     }
     let mut validated = None;
     if let Some(shapes) = &args.shapes {
-        all_read(&store.bulk_load(&BulkLoadRequest {
+        let request = BulkLoadRequest {
             files: vec![shapes.clone()],
             replace: false,
             graph: GraphTarget::NamedGraph(nrese_store::DEFAULT_SHAPES_GRAPH.to_owned()),
             invalid: None,
-        })?)?;
+        };
+        all_read(&store.bulk_load(&request)?, 0)?;
         let mut times = Vec::new();
         let mut results = 0;
         let mut last = None;
@@ -1892,7 +1905,12 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         .iter()
         .map(std::fs::read_to_string)
         .collect::<Result<_, _>>()?;
+    let stem = |file: &PathBuf| {
+        file.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+    };
     if let Some(file) = &args.commits {
+        let names: Vec<String> = files.iter().filter_map(stem).collect();
         let phase = Phase::start();
         let pipeline = dl_pipeline.take().unwrap_or_else(|| {
             MutationPipeline::new(
@@ -1908,7 +1926,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         report.sections.extend(modes::commits(
             &pipeline,
             file,
-            &texts,
+            (&names, &texts),
             args.readers,
             args.first_read,
             receipts.as_mut(),
@@ -2247,10 +2265,6 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         println!("sum of p50: {:.1} ms", report.sum_p50);
     }
     if let Some(file) = &args.transaction {
-        let stem = |file: &PathBuf| {
-            file.file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-        };
         let named = files.iter().filter_map(stem).zip(texts.iter().cloned());
         let queries: Vec<_> = named.collect();
         let section = pending::measure(&store, file, &queries, args.runs, || Ok(()))?;
@@ -2306,6 +2320,27 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
 #[cfg(test)]
 mod results_tests {
     use super::{Report, parse_args, run};
+
+    /// The module's words on `--load`: a statement it can't read ends the run, but for the
+    /// `--quarantined N` or more that a file is known to have.
+    #[test]
+    fn a_load_ends_the_run_unless_it_was_said_what_can_t_be_read() {
+        let file = std::env::temp_dir().join(format!("nrese-unread-{}.nt", std::process::id()));
+        std::fs::write(&file, "<e:a> <e:b> <e:c> .\nno statement\nnor this\n").expect("written");
+        let path = file.display().to_string();
+        for (said, goes_on) in [(None, false), (Some("1"), true), (Some("9"), false)] {
+            let mut raw = vec!["--load".to_owned(), path.clone()];
+            raw.extend(
+                said.map(|n| ["--quarantined".to_owned(), n.to_owned()])
+                    .into_iter()
+                    .flatten(),
+            );
+            let args = parse_args(raw).expect("arguments");
+            let ended = run(&args, &mut Report::default()).map_err(|e| e.to_string());
+            assert_eq!(ended.is_ok(), goes_on, "{said:?}: {ended:?}");
+        }
+        std::fs::remove_file(&file).expect("removed");
+    }
 
     #[test]
     fn a_query_without_an_answer_ends_neither_the_run_nor_another_query_s_answer() {

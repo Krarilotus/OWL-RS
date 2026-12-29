@@ -101,6 +101,15 @@ class List(unittest.TestCase):
         with mock.patch.object(night, "release", lambda which="release": listed[which]), mock.patch.object(night, "git", lambda _, what: trees.get(what)):
             self.assertEqual([night.named(x) for x in ("tag", "head", "unknown")], ["b" * 40, "head", "unknown"])
 
+    def test_a_release_that_stepped_down_is_still_known_and_not_counted(self):
+        """benches/kept/README.md: a program is kept over any release that night.toml names; the plan has its two."""
+        listed = tomllib.loads((ROOT / "benches/count/night.toml").read_text(encoding="utf-8"))
+        for name, one in listed["released"].items():
+            with self.subTest(name), mock.patch.object(night, "git", lambda _, what: one["tree"] if what == f"{one['commit']}^{{tree}}" else None):
+                self.assertEqual((one["name"], night.released(name), night.released(one["commit"])), (name, one, one))
+        self.assertIn("v1.5.1", listed["released"])
+        self.assertNotIn(listed["released"]["v1.5.1"]["commit"], json.dumps(night.plan("all")))
+
     def test_every_row_s_texts_and_the_catalogue_s_size_are_read_from_a_commit(self):
         files = night.texts("HEAD")
         self.assertEqual([], [name for name, row in night.listed().items() if night.made_of(row, files) is None])
@@ -135,6 +144,14 @@ class Job(unittest.TestCase):
             files = night.generate(night.listed(), Path("work"))
         self.assertGreater(len(files), 10)
         self.assertEqual((len({file.stem for file in files.values()}), len({len(file.stem) for file in files.values()})), (len(files), 1))
+
+    def test_a_load_says_how_many_statements_of_its_file_can_t_be_read(self):
+        """night.toml: `quarantined` has at least so many in `data`, and twice as many in `twice`."""
+        row, files = {"load": True, "data": "d", "twice": "t", "sizes": [1, 2]}, {"d": Path("d.nt"), "t": Path("t.nt")}
+        for calls, bad in ((1, "500"), (2, "1000")):
+            args = night.command("row", {**row, "quarantined": 500}, "after", calls, files, Path("work"))
+            self.assertEqual(args[args.index("--quarantined") + 1], bad)
+        self.assertNotIn("--quarantined", night.command("row", row, "after", 1, files, Path("work")))
 
     def test_a_counted_process_sees_nothing_of_where_its_job_stands(self):
         with tempfile.TemporaryDirectory() as scratch:

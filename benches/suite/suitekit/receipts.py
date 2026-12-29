@@ -58,9 +58,9 @@ BUILD_PATHS = ("crates", "Cargo.toml", "Cargo.lock")  # a compiled NRESE server 
 # an exact read set: a change anywhere in it re-qualifies the build, though a given build may read
 # less (whole crates/ trees; the launcher, which a Docker NRESE build doesn't run, as cargo runs in
 # its image). Exact per-runtime sets, if ever wanted, are declared here, never in a reader. The
-# harness is a workspace of its own (--manifest-path, its own Cargo.lock) whose path dependencies
-# are crates/ members that inherit fields from the root Cargo.toml; it doesn't read the root
-# Cargo.lock. The launcher: scripts/cargo-guarded.sh and the two it sources for the compiler's flags
+# harness is a workspace of its own (--manifest-path, its own Cargo.lock) with no path dependency:
+# crates/ and the root Cargo.toml are in its envelope beyond need. The launcher:
+# scripts/cargo-guarded.sh and the two it sources for the compiler's flags
 # and room; on Windows it also runs scripts/lib/memory-cap.ps1, admission
 # only, which shapes no program content and isn't in the envelope.
 LAUNCHER = ("scripts/cargo-guarded.sh", "scripts/lib/target-cpu.sh", "scripts/lib/disk.sh")

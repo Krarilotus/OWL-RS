@@ -355,22 +355,27 @@ enum Off {
     Profile(nrese_owl::profile::Outside),
     /// The ontology is in OWL 2 RL, but the closure leaves out a list axiom.
     Lists,
+    /// The ontology is in OWL 2 RL, but other rules made the closure.
+    Rules,
 }
 
 /// The route the ontology's profile gives (`nrese_owl::profile::outside_rl_within`): an OWL 2
 /// RL ontology (its data's literals of RL's datatypes too) to the RL rules alone where the
 /// premise of their closure holds, the graph exactly the mapping of what the reader read
 /// (`nrese_owl::profile::premise`; `query::reads_differently` says what a break costs), and
-/// the closure, the store's own, leaves out no list axiom (`lists_left_out`, asked only on
-/// the profile's route): the rules lack that axiom's conclusions. `None`: the RL route; else
-/// why the store is off it. The profile's walk polled by `poll`: a stop is its own answer.
+/// the closure is those rules' whole one: the OWL 2 RL rules made that of `closure`, the version
+/// read or a commit's base, and it leaves out no list axiom (`lists_left_out`, asked only on the
+/// profile's route), whose conclusions the rules lack. `None`: the RL route; else why the store
+/// is off it. The profile's walk polled by `poll`: a stop is its own answer.
 fn off_route_within(
     ontology: &ReadView,
+    closure: &Snapshot,
     lists_left_out: impl FnOnce() -> bool,
     poll: &mut nrese_owl::Poll<'_>,
 ) -> Result<Option<Off>, nrese_exec::Stop> {
     let off = match nrese_owl::profile::outside_rl_within(ontology, poll)? {
         Some(outside) => Some(Off::Profile(outside)),
+        None if crate::service::Certificate::made_by_other_rules(closure) => Some(Off::Rules),
         None => lists_left_out().then_some(Off::Lists),
     };
     Ok(off)
@@ -383,19 +388,21 @@ fn routed_to_rules_within(
     ontology: &ReadView,
     poll: &mut nrese_owl::Poll<'_>,
 ) -> Result<bool, nrese_exec::Stop> {
-    Ok(off_route_within(ontology, || false, poll)?.is_none())
+    Ok(nrese_owl::profile::outside_rl_within(ontology, poll)?.is_none())
 }
 
 /// Whether the commit `tx` leaves standing `off`, the reason its base is off the RL route,
 /// so the store stays off it: no statement of the profile's reason deleted
 /// (`nrese_owl::profile::Outside::stands_without`), or the closure still leaving out a list
-/// axiom (`lists_left_out`, the commit's). An insert takes no
+/// axiom (`lists_left_out`, the commit's), or made by other rules, which the commit's inferences
+/// are too: only a rebuild changes that, and its version is read afresh. An insert takes no
 /// reason away: one that changes how the reader types a term changes the schema or retypes a
 /// property, which every carry-over reads. `None`, no reason recorded: the commit reads.
 fn stays_off(off: Option<&Off>, tx: &impl PendingView, lists_left_out: bool) -> bool {
     match off {
         Some(Off::Profile(outside)) => tx.deleted().all(|q| outside.stands_without(quad_triple(q))),
         Some(Off::Lists) => lists_left_out,
+        Some(Off::Rules) => true,
         None => false,
     }
 }
@@ -1544,7 +1551,7 @@ pub(crate) fn prepare_with_memory(
     let Ok(mut poll) = nrese_owl::Poll::new(&stop) else {
         return stopped_before_upper(base, &memory_hit);
     };
-    let Ok(off) = off_route_within(&ontology, || lists_left_out, &mut poll) else {
+    let Ok(off) = off_route_within(&ontology, tx.base(), || lists_left_out, &mut poll) else {
         return stopped_before_upper(base, &memory_hit);
     };
     let Some(off) = off else {
@@ -1998,27 +2005,27 @@ fn read(store: &StoreService, snapshot: &Snapshot, key: ReadKey) -> (Arc<View>, 
     (view, charged && keep)
 }
 
-/// The RL rules prove consistency only on a vouched DL version with a consistent assessment.
-/// An ill-typed literal can still make the DL verdict unknown ([`holds_ill_typed`]).
+/// On their route the RL rules prove consistency only on a vouched DL version with a consistent
+/// assessment.
+/// An ill-typed literal can still make the DL verdict unknown ([`ill_typed`]).
 pub(crate) fn rules_prove(snapshot: &Snapshot) -> bool {
     use crate::service::Certificate;
     Certificate::of(snapshot).is_some_and(|c| c.dl)
         && Certificate::assessment(snapshot, false).rules == crate::ConsistencyStatus::Consistent
 }
 
-/// Whether `snapshot`'s version holds an ill-typed literal, which OWL 2 doesn't admit; `None`
-/// without a certificate, or where the search stopped (`Certificate::ill_typed`), by the
-/// process's memory watch or by `stopped`: undecided.
-pub(crate) fn holds_ill_typed(
+/// The ill-typed literal `snapshot`'s version holds, which OWL 2 doesn't admit; `None` without a
+/// certificate, or where the search stopped (`Certificate::ill_typed`), by the process's memory
+/// watch or by `stopped`: undecided.
+pub(crate) fn ill_typed(
     store: &StoreService,
     snapshot: &Snapshot,
     stopped: &dyn Fn() -> bool,
-) -> Option<bool> {
+) -> crate::service::IllTyped {
     let memory = store.memory_stop();
     let certificate = crate::service::Certificate::of(snapshot)?;
     let stop = || stopped() || memory.exceeded();
-    let found = certificate.ill_typed(snapshot, &stop, memory.watch())?;
-    Some(found.is_some())
+    certificate.ill_typed(snapshot, &stop, memory.watch())
 }
 
 /// The literal `tx` leaves, starting from its base's witness. The gate's stop can leave it undecided.
@@ -2097,7 +2104,7 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
         let left_out = super::query::left_out_within(&ontology, nameless, &mut poll)?;
         PublicationBasis::record_left_out(snapshot, left_out);
         let lists_left_out = || store.lists_left_out(snapshot);
-        let Some(off) = off_route_within(&ontology, lists_left_out, &mut poll)? else {
+        let Some(off) = off_route_within(&ontology, snapshot, lists_left_out, &mut poll)? else {
             let lookup =
                 |iri: &str| snapshot.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
             return Ok(Err(Kinds::of(&ontology, &lookup, &mut poll)?));

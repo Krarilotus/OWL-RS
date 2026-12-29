@@ -25,13 +25,25 @@ pub(crate) const EXISTENTIAL: &str = ":A rdfs:subClassOf [ a owl:Restriction ; o
      :B owl:disjointWith :C .";
 
 fn rl_pipeline() -> MutationPipeline {
+    rules_pipeline(ReasoningMode::Owl2Rl)
+}
+
+fn rules_pipeline(mode: ReasoningMode) -> MutationPipeline {
     let store = StoreService::new(crate::support::in_memory_store_config()).expect("store");
     MutationPipeline::new(
         Arc::new(store),
-        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
-            ReasoningMode::Owl2Rl,
-        ))),
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(mode))),
     )
+}
+
+/// An empty store whose inferences the RDFS rules make, judged under OWL 2 DL: what only a
+/// program that embeds the store can set up.
+fn rdfs_rules_under_owl2_dl() -> MutationPipeline {
+    let rdfs = rules_pipeline(ReasoningMode::Rdfs);
+    let program = rdfs.reasoner().config().materialised_program().unwrap();
+    rdfs.store().rematerialise(program).expect("a rebuild");
+    rdfs.store().use_dl(true, false);
+    rdfs
 }
 
 fn rejected(result: Result<u64, MutationError>) -> String {
@@ -339,4 +351,98 @@ fn a_separate_clash_beside_a_read_as_one_union_is_refused_as_an_inconsistency() 
         panic!("{outcome}");
     };
     assert_eq!(reject.kind, RejectKind::Inconsistent, "{outcome}");
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, "Consistency is checked on commit": a commit that makes
+/// consistent data inconsistent under OWL 2 DL is rejected): what a read before it found changes
+/// nothing of that. The data are loaded past the gate, so no commit has checked them; the upper
+/// bound proves them consistent for the read. The engines may hold one node, which the check of
+/// the whole ontology doesn't need and one of the touched individuals would.
+#[test]
+fn a_read_before_it_doesnt_let_an_inconsistent_commit_in() {
+    for read_first in [false, true] {
+        let dl = pipeline_with(DlConfig {
+            max_nodes: Some(1),
+            ..DlConfig::default()
+        });
+        let schema = format!("{}{EXISTENTIAL}", super::PREFIXES);
+        crate::support::load_past_the_pipeline(dl.store(), &schema);
+        let program = dl.reasoner().config().materialised_program().unwrap();
+        dl.store().rematerialise(program).expect("rebuild");
+        if read_first {
+            let (rows, status) = super::queries::query(&dl, "SELECT ?x { ?x a :A }");
+            assert!(
+                rows.is_empty() && status.is_complete(),
+                "{:?}",
+                status.reasons()
+            );
+        }
+        let refused = insert(&dl, ":x a :A . :y a :A .");
+        assert!(
+            matches!(&refused, Err(MutationError::Rejected(_))),
+            "a read first: {read_first}: {refused:?}"
+        );
+        let detail = rejected(refused);
+        assert!(
+            detail.contains("context-core"),
+            "a read first: {read_first}: {detail}"
+        );
+    }
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, "Consistency is checked on commit"; the `owl2-dl` row:
+/// on an ontology in OWL 2 RL the OWL 2 RL rules decide): over another ruleset's closure a commit
+/// is checked by the engines, though the ontology is in OWL 2 RL. `:x` in the empty class is a
+/// contradiction that no RDFS rule finds; it is refused, on the empty store and after a commit
+/// the check found consistent.
+#[test]
+fn a_commit_over_an_rdfs_closure_is_checked_under_owl2_dl() {
+    let dl = rdfs_rules_under_owl2_dl();
+    rejected(insert(&dl, ":x a owl:Nothing ."));
+    insert(&dl, EXISTENTIAL).expect("a consistent commit");
+    assert_eq!(
+        status(&dl).consistency.verdict,
+        nrese_store::dl::Verdict::Consistent
+    );
+    rejected(insert(&dl, ":x a owl:Nothing ."));
+}
+
+/// Spec: as above, for a read: the RDFS rules read no `owl:SymmetricProperty`, so their closure
+/// lacks `:b :p :a`, which OWL 2 DL entails. The engines give it, and no answer without it is
+/// told complete.
+#[test]
+fn a_read_over_an_rdfs_closure_is_not_told_complete_without_an_answer() {
+    let dl = rdfs_rules_under_owl2_dl();
+    insert(&dl, ":p a owl:SymmetricProperty . :a :p :b .").expect("a consistent commit");
+    for _ in 0..2 {
+        let (rows, status) = super::queries::query(&dl, "SELECT ?x { ?x :p :a }");
+        let regime = status.shared.regime;
+        assert_eq!(regime, Some(nrese_sparql::Regime::Owl2Dl));
+        assert_eq!(rows, ["b"], "{:?}", status.reasons());
+        // The same data read afresh: the rebuild takes the mode of its rules, so it is switched
+        // on again.
+        let program = dl.reasoner().config().materialised_program().unwrap();
+        dl.store().rematerialise(program).expect("a rebuild");
+        dl.store().use_dl(true, false);
+    }
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, the `owl2-dl` row: on an ontology in OWL 2 RL the
+/// OWL 2 RL rules decide): another ruleset's closure proves nothing under OWL 2 DL. `:x` in the
+/// empty class is a contradiction that no RDFS rule finds.
+#[test]
+fn an_rdfs_closure_proves_no_consistency_under_owl2_dl() {
+    use nrese_reasoner::rulesets::Ruleset;
+    let store = StoreService::new(crate::support::in_memory_store_config()).expect("store");
+    let data = format!("{}:x a owl:Nothing .", super::PREFIXES);
+    crate::support::load_past_the_pipeline(&store, &data);
+    store
+        .rematerialise(Ruleset::Rdfs)
+        .expect("the RDFS closure");
+    store.use_dl(true, false);
+    let query = "SELECT ?x { ?x a <http://www.w3.org/2002/07/owl#Nothing> }";
+    store.execute_query_str(query).expect("an answer");
+    let claim = store.publication_report().claim;
+    assert_eq!(claim.dl_verdict().map(|v| v.as_str()), Some("inconsistent"));
+    assert_eq!(claim.consistency().as_str(), "inconsistent");
 }

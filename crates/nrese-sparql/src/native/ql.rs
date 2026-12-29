@@ -134,7 +134,8 @@ pub(crate) struct DataCheck<'a> {
 /// The query pattern rewritten. `all_needed`: the query returns every variable it binds
 /// (SELECT's projection is in the pattern; CONSTRUCT and DESCRIBE read what they read);
 /// `set`: its answer is a set (ASK, CONSTRUCT, DESCRIBE); `access`: the graphs `tbox` was
-/// read from (`None`: every graph); `stop`: the request's, polled and charged by them.
+/// read from (`None`: every graph); `stop`: the request's, polled and charged by them. Its report
+/// states the ground of `complete`: the walk notes whatever it doesn't follow.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rewrite_query(
     pattern: &GraphPattern,
@@ -185,6 +186,7 @@ pub(crate) fn rewrite_query(
         &converted
     };
     let out = rewriter.walk(pattern, &needed, set);
+    rewriter.report.completeness.state(crate::Rows::Rewritten);
     (out, rewriter.report)
 }
 

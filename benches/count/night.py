@@ -70,7 +70,8 @@ def named(commit: str) -> str:
 def released(version: str) -> dict[str, str] | None:
     """The release that VERSION is: its name, or a commit with its tree."""
     tree = (git("rev-parse", f"{version}^{{tree}}") or "").strip()
-    return next((one for one in (release(), release("first")) if one and (one["tree"] == tree or one.get("name") == version)), None)
+    earlier = tomllib.loads((HERE / "night.toml").read_text(encoding="utf-8")).get("released", {}).values()
+    return next((one for one in (release(), release("first"), *earlier) if one and (one["tree"] == tree or one.get("name") == version)), None)
 
 
 def simulated() -> dict:
@@ -124,6 +125,8 @@ def command(name: str, row: dict, side: str, calls: int, files: dict, work: Path
     args = ["./lab", "--load", data, "--threads", "1", "--timeout-s", "800", *row.get("args", [])]
     if "rules" in row:
         args += ["--rules", f"../rules/{row['rules']}.n3"]
+    if "quarantined" in row:
+        args += ["--quarantined", str(row["quarantined"] * calls)]
     if "commits" in row:
         lines = Path(f"{source}{row['commits']}").read_text(encoding="utf-8").splitlines()[:calls]
         if len(lines) != calls:
