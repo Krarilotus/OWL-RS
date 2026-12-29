@@ -595,8 +595,9 @@ impl StoreService {
         // The process's memory watch stops the check as a cancellation would, and ends it
         // as the store's memory refusal, not as an answer.
         let watch = self.memory_stop();
+        let task = self.dl_stop(Some(deadline));
         let decided = crate::dl::gate::cancellable(&|| watch.exceeded(), |cancel| {
-            let decided = self.entails_dl_read(snapshot, conclusion, deadline, cancel);
+            let decided = self.entails_dl_read(snapshot, conclusion, &task, cancel);
             #[cfg(test)]
             crate::service::hooks::run(&crate::service::hooks::AFTER_DL_WORK);
             decided
@@ -606,19 +607,28 @@ impl StoreService {
         {
             return Err(error);
         }
+        // The task's own watch may have seen what that one doesn't any more: whatever step it
+        // stopped, an answer left open is the refusal too.
+        if let Ok(DlEvidence { answer, .. }) = &decided
+            && matches!(answer, crate::dl::entailment::Entailed::Unknown(_))
+            && let Some(error) = task.memory.error(Default::default())
+        {
+            return Err(error);
+        }
         decided
     }
 
-    /// [`Self::entails_dl_at`] under its memory watch's `cancel`.
+    /// [`Self::entails_dl_at`] under its memory watch's `cancel` and the stop of its `task`.
     fn entails_dl_read(
         &self,
         snapshot: &Snapshot,
         conclusion: &[Triple],
-        deadline: Deadline,
+        task: &crate::service::DlStop,
         cancel: nrese_dl::tableau::Cancel,
     ) -> StoreResult<DlEvidence> {
         use crate::dl::entailment::{Entailed, admit_and_prepare, entails_prepared_within};
-        use crate::dl::{Verdict, consistency, gate, source};
+        use crate::dl::{Verdict, consistency, gate, query, source};
+        use nrese_exec::{Stop, memory::MemoryStopCause};
         use nrese_rdf::{NamedNodeRef, NamedOrBlankNode};
         if self.dl().replica() {
             // Reading a conclusion interns its terms, which a replica must not.
@@ -628,12 +638,12 @@ impl StoreService {
         }
         let memory = self.envelope(None);
         let treatments = &self.config().dl.treatments;
-        let task = self.dl_stop(Some(deadline));
+        let deadline = task.deadline;
         let stop = || cancel.is_cancelled() || task.reached();
         let Ok((mut premise, read_statements)) =
             source::read_premise(snapshot, treatments, true, &stop)
         else {
-            let why = source::stopped("the premise", &task);
+            let why = source::stopped("the premise", task);
             return Ok(DlEvidence {
                 answer: Entailed::Unknown(format!("the premise: {why}")),
                 premise: Verdict::Unknown(why),
@@ -656,6 +666,8 @@ impl StoreService {
         if let (false, Some(why)) = (inconsistent, doubt) {
             checked.verdict = Verdict::Unknown(why);
         }
+        #[cfg(test)]
+        crate::service::hooks::run(&crate::service::hooks::BEFORE_DL_JUDGED);
         checked.verdict = self.judged(snapshot, checked.verdict, &|| task.reached());
         // A model settles nothing beside what leaves the premise's consistency open.
         let doubt = checked.verdict.reason().map(str::to_owned);
@@ -798,17 +810,35 @@ impl StoreService {
                 premise: checked.verdict,
             });
         }
-        if let Some(bad) = statements.iter().find_map(|s| {
-            let obj = nrese_engine::TermId::from_raw(s.triple[2]);
-            crate::dl::query::is_ill_typed(obj, &decode).then_some(s.triple[2])
-        }) {
-            return Ok(DlEvidence {
-                answer: Entailed::Unknown(format!(
+        let objects = statements
+            .iter()
+            .map(|s| nrese_engine::TermId::from_raw(s.triple[2]));
+        let late = || task.reached();
+        let poll = query::polled(&late).within(task.memory.watch());
+        match query::first_ill_typed(objects, &decode, &poll) {
+            Ok(None) => {}
+            Ok(Some(bad)) => {
+                let why = format!(
                     "the conclusion isn't well-formed OWL 2 DL: ill-typed literal: {}",
-                    name(bad)
-                )),
-                premise: checked.verdict,
-            });
+                    name(bad.raw())
+                );
+                return reply(checked.verdict, Entailed::Unknown(why));
+            }
+            // As the memory watch's own stop: the store's refusal, not an answer.
+            Err(Stop::Memory(refused)) => {
+                let memory = Some(match refused.unread {
+                    true => MemoryStopCause::Unread,
+                    false => MemoryStopCause::OverLimit,
+                });
+                let error = task
+                    .memory
+                    .error(nrese_reasoner::delta::Interrupted { memory });
+                return Err(error.expect("a refusal's cause is its error"));
+            }
+            Err(_) => {
+                let why = source::stopped("the conclusion", task);
+                return reply(checked.verdict, Entailed::Unknown(why));
+            }
         }
         let prepared = match admit_and_prepare(&premise, &read, &terms, &name, &budget, deadline) {
             Ok(prepared) => prepared,

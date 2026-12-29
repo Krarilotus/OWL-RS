@@ -87,10 +87,9 @@ fn record_difference(store: &StoreService) -> Option<String> {
             .clone()
     };
     // As the bounds read it.
-    let ontology =
-        super::super::source::fold_snapshot(&snapshot, &Default::default(), None, &|| false)
-            .unwrap()
-            .ontology;
+    let ontology = super::super::source::fold_snapshot(&snapshot, &Default::default(), &|| false)
+        .unwrap()
+        .ontology;
     let mut poll = nrese_owl::Poll::unstopped();
     let rules =
         routed_to_rules_within(&ontology, &mut poll).unwrap() && !store.lists_left_out(&snapshot);
@@ -490,10 +489,9 @@ fn quad(s: &str, p: &str, o: &str, graph: &str) -> nrese_rdf::Quad {
 /// The kinds a fresh read of `snapshot` gives the RL route.
 fn kinds_at(snapshot: &nrese_engine::Snapshot) -> Arc<Kinds> {
     // As the bounds read it.
-    let ontology =
-        super::super::source::fold_snapshot(snapshot, &Default::default(), None, &|| false)
-            .unwrap()
-            .ontology;
+    let ontology = super::super::source::fold_snapshot(snapshot, &Default::default(), &|| false)
+        .unwrap()
+        .ontology;
     let lookup = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     Kinds::of(&ontology, &lookup, &mut nrese_owl::Poll::unstopped()).unwrap()
 }
