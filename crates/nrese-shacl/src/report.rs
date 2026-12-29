@@ -21,6 +21,11 @@ pub struct ValidationReport {
     /// Validation failures (SHACL §3.6.2): a SPARQL-based constraint that couldn't be
     /// evaluated or reported `?failure`. A report with failures is no verdict.
     pub failures: Vec<String>,
+    /// Whether the check found the state it validated clean: no result of any severity and no
+    /// failure in what it looked at, those a change's report leaves out for being there before
+    /// included. It speaks of nothing else: a check of a change looks only at what the change
+    /// can reach. `false` in the empty report that no validation made.
+    pub clean: bool,
     /// The report's charges to the envelope of the request that made it, held while the
     /// report (or a clone of it) lives. Declared last: the report is freed, then they go.
     _held: Option<Arc<Held>>,
@@ -200,6 +205,7 @@ pub(crate) fn decode<V: ReadView>(
     shapes: &Shapes,
     raw: Vec<RawResult>,
     failures: Failures,
+    clean: bool,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
     let budget = Arc::new(resources.memory.part());
@@ -339,6 +345,7 @@ pub(crate) fn decode<V: ReadView>(
     Ok(ValidationReport {
         results,
         failures: list,
+        clean,
         _held: Some(Arc::new(Held {
             _decoded: held,
             _failures: failures_held,

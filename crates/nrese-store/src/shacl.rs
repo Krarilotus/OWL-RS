@@ -18,7 +18,7 @@ use nrese_rdf::{GraphName, NamedNode, NamedNodeRef, Term};
 use nrese_shacl::{
     PropertyPath, Selection, ShapeError, Shapes, SparqlFreeShapes, StoredRead, ValidationReport,
     ValidationResult, ValidationView, compile_change_shapes_beside, compile_change_shapes_within,
-    compile_within, validate, validate_changes, validate_shapes_change_with_outcome,
+    compile_within, validate, validate_changes, validate_shapes_change,
 };
 use nrese_sparql::compat::{JENA_DEFAULT_GRAPH, RDFLIB_DEFAULT_GRAPH, names_default_graph};
 use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
@@ -489,7 +489,7 @@ fn introduced_in<V: ValidationView>(
             return Ok(None);
         }
         let shapes_before = shapes_before.flatten();
-        let (report, clean) = validate_shapes_change_with_outcome(
+        let report = validate_shapes_change(
             before,
             shapes_before.as_ref(),
             after,
@@ -497,7 +497,7 @@ fn introduced_in<V: ValidationView>(
             data,
             resources,
         )?;
-        if let Some(refused) = no_room.filter(|_| !clean) {
+        if let Some(refused) = no_room.filter(|_| !report.clean) {
             return Err(QueryEvaluationError::MemoryLimit(refused).into());
         }
         // A check that ran to completion is the receipt's claim, whatever the state still

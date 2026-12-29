@@ -222,6 +222,7 @@ fn validate_data_incrementally<V: ReadView + Sync>(
         .with_frontier(&frontier)
         .comparing();
     let mut introduced: BTreeSet<RawResult> = BTreeSet::new();
+    let mut clean = true;
     if !changed.is_empty() {
         let walk_budget = resources.memory.part();
         let mut before_routes = None;
@@ -356,6 +357,7 @@ fn validate_data_incrementally<V: ReadView + Sync>(
             if after_results.is_empty() {
                 continue;
             }
+            clean = false;
             compare(shape, &affected, after_results)?;
         }
         let stopped = || validator_after.stopped() || validator_before.stopped();
@@ -395,12 +397,13 @@ fn validate_data_incrementally<V: ReadView + Sync>(
     drop(earlier_failures);
     let matches = (!validator_after.has_stopped()).then_some(matches);
     let (mut failures, held_after) = validator_after.into_failures()?;
+    clean &= failures.list.is_empty();
     if let Some(matches) = matches {
         validate::subtract(&mut failures, matches, resources)?;
     }
     let raw: Vec<RawResult> = introduced.into_iter().collect();
     // The raw results are freed as they are decoded, then their charges returned.
-    let report = decode(after, shapes, raw, failures, resources);
+    let report = decode(after, shapes, raw, failures, clean, resources);
     drop((held_after, held_before));
     report.map(Some)
 }
@@ -419,9 +422,9 @@ fn validate_data_full<V: ReadView + Sync>(
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
     // Change reports are sets in raw result order ([`unique`]).
-    let ((results, failures, held), _) =
+    let ((results, failures, held), clean) =
         validate_full_difference(before, Some(shapes), after, shapes, data, resources)?;
-    let report = decode(after, shapes, results, failures, resources);
+    let report = decode(after, shapes, results, failures, clean, resources);
     drop(held);
     report
 }
@@ -454,19 +457,6 @@ pub fn validate_shapes_change<V: ValidationView>(
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    validate_shapes_change_with_outcome(before, shapes_before, after, shapes_after, data, resources)
-        .map(|(report, _)| report)
-}
-
-/// The introduced findings, and whether the full validation of `after` found nothing.
-pub fn validate_shapes_change_with_outcome<V: ValidationView>(
-    before: &V,
-    shapes_before: Option<&V::Compiled>,
-    after: &V,
-    shapes_after: &V::Compiled,
-    data: Selection,
-    resources: &Resources,
-) -> Result<(ValidationReport, bool), QueryEvaluationError> {
     let before = prepare(before)?;
     let after = prepare(after)?;
     let (before, after) = (before.reader, after.reader);
@@ -480,9 +470,9 @@ pub fn validate_shapes_change_with_outcome<V: ValidationView>(
         resources,
     )?;
     // The raw results are freed as they are decoded, then their charges returned.
-    let report = decode(after, shapes_after, later, failures, resources);
+    let report = decode(after, shapes_after, later, failures, clean, resources);
     drop(held_after);
-    report.map(|report| (report, clean))
+    report
 }
 
 fn validate_full_difference<V: ReadView + Sync>(

@@ -12,6 +12,8 @@ use nrese_engine::{GraphSelector, TermId, TermKind};
 use nrese_rdf::{Term, Variable};
 use nrese_sparql::value::{PatternError, Patterns, Value};
 use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
+use nrese_sparql_syntax::algebra::Expression;
+use nrese_sparql_syntax::visit::Node;
 use nrese_sparql_syntax::{Query, SparqlParser};
 
 use crate::graph::{GraphView, Selection};
@@ -164,16 +166,51 @@ pub(crate) fn compile_with<V: ReadView>(
             active_obligations: compiler.any_targeted || !entailments.is_empty(),
             entailments,
             has_cycles: false,
+            repeatable: true,
             patterns: compiler.patterns,
         };
         if compiler.may_have_cycles {
             shapes.has_cycles =
                 active_cycles(&shapes, cancellation).ok_or(QueryEvaluationError::Cancelled)?;
         }
+        if shapes.uses_sparql() {
+            shapes.repeatable =
+                repeatable(&shapes, cancellation).ok_or(QueryEvaluationError::Cancelled)?;
+        }
         Ok(Ok(shapes))
     } else {
         Ok(Err(compiler.errors))
     }
+}
+
+/// [`Shapes::repeatable`], by a walk from the targets; `None` once cancelled.
+fn repeatable(shapes: &Shapes, cancellation: Option<&CancellationToken>) -> Option<bool> {
+    let mut varies = |node: Node<'_>| match node {
+        Node::Expression(Expression::FunctionCall(function, _)) => function.varies(),
+        _ => false,
+    };
+    let mut seen = vec![false; shapes.len()];
+    let mut pending: Vec<ShapeRef> = shapes.targeted().collect();
+    while let Some(shape) = pending.pop() {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        for constraint in &shapes.shapes[shape].constraints {
+            match constraint {
+                Constraint::Sparql(check) if check.query.pattern().find(&mut varies) => {
+                    return Some(false);
+                }
+                Constraint::Nested(nested) => {
+                    pending.extend(nested.references().filter(|&child| {
+                        !shapes.shapes[child].deactivated
+                            && !std::mem::replace(&mut seen[child], true)
+                    }))
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(true)
 }
 
 /// Compilation visits all references for diagnostics and numbering. A data change needs
