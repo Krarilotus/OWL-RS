@@ -29,12 +29,26 @@ pub(crate) fn internal(predicate: u64) -> bool {
 #[derive(Clone, Default)]
 pub(crate) struct Predicates {
     cells: Option<Arc<HashMap<u64, u64>>>,
-    /// The list axioms compiled from one walk a member, though a cell has several firsts or
-    /// rests: whoever collects derivations misses those by the other walks.
-    pub(crate) narrowed: std::collections::HashSet<[u64; 3]>,
+    /// The list axioms compiled from one walk a member where there may be others, each with its
+    /// rules: whoever collects their derivations misses those by the other walks.
+    narrowed: HashMap<[u64; 3], Vec<String>>,
 }
 
 impl Predicates {
+    /// Notes that `rules` read the list of `axiom` by one walk a member of several.
+    pub(crate) fn narrow(&mut self, axiom: [u64; 3], rules: &[Rule]) {
+        let names = rules.iter().map(|rule| rule.name.clone());
+        self.narrowed.entry(axiom).or_default().extend(names);
+    }
+
+    /// Whether other derivations beside this one, by `rule` from `body`, may be missing
+    /// ([`Self::narrow`]). A rule that reads the axiom as a statement, not its list, has them all.
+    /// A fact that a list gives without a body is derived by `axiom`.
+    pub(crate) fn may_lack_others(&self, rule: &str, body: &[[u64; 3]]) -> bool {
+        let read = |rules: &Vec<String>| rule == "axiom" || rules.iter().any(|name| name == rule);
+        !self.narrowed.is_empty() && (body.iter()).any(|p| self.narrowed.get(p).is_some_and(read))
+    }
+
     fn index(&mut self, cell: u64) -> u64 {
         let cells = self.cells.get_or_insert_with(Arc::default);
         if let Some(&index) = cells.get(&cell) {

@@ -787,6 +787,7 @@ pub(crate) fn compile(
                 if written.is_some() {
                     covered.insert(axiom);
                 }
+                let (from, mut narrow) = (rules.len(), false);
                 let mut make_walk = |members: &[u64], mut used: Vec<[u64; 3]>, unary: bool| {
                     let before = rules.len();
                     make(subject, members, rules);
@@ -842,9 +843,7 @@ pub(crate) fn compile(
                             make_walk(&members, used, false);
                         }
                         if let Some(cells) = extra_members {
-                            if one_of_several(&cells) {
-                                predicates.narrowed.insert(axiom);
-                            }
+                            narrow = one_of_several(&cells);
                             voc.each_member(facts, &cells, head, |member, used| {
                                 if seen.insert(member) {
                                     make_walk(&[member], used, true);
@@ -854,9 +853,7 @@ pub(crate) fn compile(
                     }
                     List::Cells(cells) => {
                         if matches!(kind, ListKind::Union | ListKind::Intersection) {
-                            if one_of_several(&cells) {
-                                predicates.narrowed.insert(axiom);
-                            }
+                            narrow = one_of_several(&cells);
                             voc.each_member(facts, &cells, head, |member, used| {
                                 make_walk(&[member], used, true);
                             });
@@ -966,6 +963,9 @@ pub(crate) fn compile(
                             );
                         }
                     }
+                }
+                if narrow {
+                    predicates.narrow(axiom, &rules[from..]);
                 }
             }
         }
