@@ -54,6 +54,9 @@ pub struct PatternError {
 /// states have the same bound (`dfa`).
 const MAX_OPEN: usize = 1 << 16;
 
+/// The ranges a class collects before it first joins them.
+const RANGES: usize = 1 << 12;
+
 pub(crate) fn parse(pattern: &str) -> Result<Ast, PatternError> {
     let mut p = Parser {
         chars: pattern.chars().collect(),
@@ -305,7 +308,8 @@ impl Parser {
     /// subtracted from it (`true`), past the `-[` that starts it.
     fn group(&mut self) -> Result<(CharSet, bool), PatternError> {
         let negated = self.eat('^');
-        let mut set = CharSet::empty();
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut most = RANGES;
         let mut first = true;
         let subtracts = loop {
             match self.peek() {
@@ -325,7 +329,12 @@ impl Parser {
                 Some('\\') => match self.escape()? {
                     Escape::Char(c) => c,
                     Escape::Set(s) => {
-                        set = set.union(&s);
+                        ranges.extend(s.ranges());
+                        // Many may name the same characters.
+                        if ranges.len() > most {
+                            ranges = CharSet::from_ranges(ranges).into_ranges();
+                            most = RANGES + 2 * ranges.len();
+                        }
                         continue;
                     }
                 },
@@ -336,7 +345,7 @@ impl Parser {
             // A range, unless the '-' ends the group or starts a subtraction.
             let range = self.peek() == Some('-') && !matches!(self.peek_at(1), Some(']' | '['));
             if !range {
-                set = set.union(&CharSet::single(from));
+                ranges.push((u32::from(from), u32::from(from)));
                 continue;
             }
             self.at += 1;
@@ -353,8 +362,9 @@ impl Parser {
             if to < from {
                 return Err(self.error(format!("the range {from:?}-{to:?} is reversed")));
             }
-            set = set.union(&CharSet::from_ranges([(u32::from(from), u32::from(to))]));
+            ranges.push((u32::from(from), u32::from(to)));
         };
+        let set = CharSet::from_ranges(ranges);
         let set = if negated { set.complement() } else { set };
         Ok((set, subtracts))
     }
@@ -428,6 +438,29 @@ mod tests {
         let negated = parse("[^a-z]").unwrap();
         let Ast::Class(set) = &negated else { panic!() };
         assert!(!set.contains('q') && set.contains('Q'));
+    }
+
+    /// Spec: a class holds what its parts hold, however many there are and however often one is named.
+    #[test]
+    fn a_class_of_many_parts_holds_what_they_hold() {
+        let class = |text: &str| match &parse(text) {
+            Ok(Ast::Class(set)) => set.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(class(&format!("[{}]", r"\w".repeat(1 << 10))), class(r"\w"));
+        assert_eq!(
+            class(&format!("[-{}]", r"\w\W".repeat(1 << 6))),
+            CharSet::all()
+        );
+        // Every other letter from U+4E00 on, the last first, and then the ones between.
+        let letters = |first: u32| {
+            let all = (first..first + (1 << 13)).step_by(2);
+            all.rev().filter_map(char::from_u32).collect::<String>()
+        };
+        let half = class(&format!("[{}]", letters(0x4E00)));
+        assert_eq!(half.ranges().len(), 1 << 12);
+        let whole = class(&format!("[{}{}]", letters(0x4E00), letters(0x4E01)));
+        assert_eq!(whole.ranges(), [(0x4E00, 0x4E00 + (1 << 13) - 1)]);
     }
 
     /// Spec ([`MAX_OPEN`]): that many groups, or classes, are read, and one more is refused.

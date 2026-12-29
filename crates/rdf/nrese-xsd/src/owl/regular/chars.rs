@@ -78,6 +78,11 @@ impl CharSet {
 
     /// The characters of ranges in any order, overlapping or not, cut to `Char`.
     pub(crate) fn from_ranges(ranges: impl IntoIterator<Item = (u32, u32)>) -> Self {
+        Self::of(ranges).intersection(&Self::all())
+    }
+
+    /// The same, of any characters.
+    fn of(ranges: impl IntoIterator<Item = (u32, u32)>) -> Self {
         let mut v: Vec<(u32, u32)> = ranges.into_iter().filter(|(a, b)| a <= b).collect();
         v.sort_unstable();
         let mut merged: Vec<(u32, u32)> = Vec::with_capacity(v.len());
@@ -87,11 +92,15 @@ impl CharSet {
                 _ => merged.push((lo, hi)),
             }
         }
-        Self(merged).intersection(&Self(CHAR.to_vec()))
+        Self(merged)
     }
 
     pub(crate) fn ranges(&self) -> &[(u32, u32)] {
         &self.0
+    }
+
+    pub(crate) fn into_ranges(self) -> Vec<(u32, u32)> {
+        self.0
     }
 
     pub(crate) fn contains(&self, c: char) -> bool {
@@ -128,22 +137,31 @@ impl CharSet {
 
     /// The `Char`s not in it.
     pub(crate) fn complement(&self) -> Self {
-        let mut out = Vec::new();
-        let mut next = 0u32;
-        for &(a, b) in &self.0 {
-            if a > next {
-                out.push((next, a - 1));
-            }
-            next = b.saturating_add(1);
-        }
-        if next <= 0x10FFFF {
-            out.push((next, 0x10FFFF));
-        }
-        Self(out).intersection(&Self(CHAR.to_vec()))
+        Self::all().minus(self)
     }
 
+    /// Its characters that aren't in `o`.
     pub(crate) fn minus(&self, o: &Self) -> Self {
-        self.intersection(&o.complement())
+        let mut taken = o.0.iter().peekable();
+        let mut out = Vec::new();
+        for &(a, b) in &self.0 {
+            let mut next = a;
+            while let Some(&&(c, d)) = taken.peek().filter(|taken| taken.0 <= b) {
+                if c > next {
+                    out.push((next, c - 1));
+                }
+                next = next.max(d.saturating_add(1));
+                // It may reach into the next range too.
+                if d > b {
+                    break;
+                }
+                taken.next();
+            }
+            if next <= b {
+                out.push((next, b));
+            }
+        }
+        Self(out)
     }
 
     /// `\s`: space, tab, newline, carriage return.
@@ -278,6 +296,29 @@ mod tests {
         assert_eq!(a.union(&not_a), CharSet::all());
         assert_eq!(a.intersection(&not_a).len(), 0);
         assert_eq!(a.minus(&CharSet::single('a')).len(), 51);
+        // Each character of the one that the other doesn't hold: ranges that reach over several of
+        // the other's, touch them, and lie before or behind all of them.
+        let sets = [
+            vec![],
+            vec![(0x61, 0x7A)],
+            vec![(0x41, 0x5A), (0x61, 0x63), (0x65, 0x70)],
+            vec![(0x5A, 0x61), (0x63, 0x65), (0x70, 0x7E)],
+            vec![(0x20, 0x41), (0x62, 0x62), (0x6F, 0x71), (0x7A, 0x7A)],
+        ]
+        .map(CharSet::from_ranges);
+        for (one, other) in sets
+            .iter()
+            .flat_map(|one| sets.iter().map(move |o| (one, o)))
+        {
+            let rest = one.minus(other);
+            let left = ('\u{20}'..='\u{7F}').filter(|&c| one.contains(c) && !other.contains(c));
+            let single = |c| (u32::from(c), u32::from(c));
+            assert_eq!(
+                rest,
+                CharSet::from_ranges(left.map(single)),
+                "{one:?} {other:?}"
+            );
+        }
     }
 
     #[test]
