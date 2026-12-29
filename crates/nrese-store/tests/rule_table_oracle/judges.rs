@@ -111,7 +111,14 @@ pub fn load_past_gates(store: &Arc<StoreService>, write: &Write) -> bool {
         == 0
 }
 
-fn compact_iri(iri: &str) -> String {
+/// The IRI a fixture's name stands for.
+pub fn iri(name: &str) -> String {
+    let (prefix, local) = name.split_once(':').expect("a prefixed name");
+    let base = NAMESPACES.iter().find(|(known, _)| *known == prefix);
+    format!("{}{local}", base.expect("a known prefix").1)
+}
+
+pub fn compact_iri(iri: &str) -> String {
     NAMESPACES
         .iter()
         .find_map(|(prefix, base)| {

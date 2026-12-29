@@ -396,6 +396,8 @@ pub struct JustificationAnswer {
     /// justification was checked step by step against the rules (the proof checker:
     /// always, so a `false` is an engine error to report). `None` for `core` and `union`.
     pub verified: Option<bool>,
+    /// Whether [`justify_fact_until`]'s `stands` holds of every justification.
+    pub stand: bool,
 }
 
 /// The justifications of the fact `[s, p, o]` in `snapshot` under `program`: minimal sets
@@ -410,16 +412,26 @@ pub fn justify_fact(
     mode: JustificationMode,
     readable: Option<&dyn Fn(Triple) -> bool>,
 ) -> Option<Result<JustificationAnswer, Exhausted>> {
-    justify_fact_until(program, snapshot, fact, mode, readable, NEVER)
+    justify_fact_until(program, snapshot, fact, mode, readable, None, NEVER)
 }
 
-/// [`justify_fact`] under the caller's stop.
+/// Resolution steps to enumerate every justification take at most, where `stands` is asked of
+/// each and the answer doesn't list them.
+const STAND_BUDGET: usize = 10_000;
+
+/// What [`justify_fact_until`]'s caller asks of a justification's statements.
+pub type Stands<'a> = &'a dyn Fn(&[Triple]) -> bool;
+
+/// [`justify_fact`] under the caller's stop. `stands`: whether a justification says by itself
+/// what its caller takes it for, asked of each for [`JustificationAnswer::stand`], since a
+/// `core` or a `union` doesn't show them. More than can be enumerated: the search was cut.
 pub fn justify_fact_until(
     program: &Program,
     snapshot: &Snapshot,
     fact: Triple,
     mode: JustificationMode,
     readable: Option<&dyn Fn(Triple) -> bool>,
+    stands: Option<Stands<'_>>,
     stop: Stop<'_>,
 ) -> Option<Result<JustificationAnswer, Exhausted>> {
     let base = SnapshotBase {
@@ -439,7 +451,7 @@ pub fn justify_fact_until(
             branches: DERIVATIONS,
         }));
     }
-    let (sets, complete) = match mode {
+    let (sets, mut complete) = match mode {
         JustificationMode::One => (graph.one().into_iter().collect(), graph.complete),
         JustificationMode::Core => (vec![graph.core()], graph.complete),
         JustificationMode::Union => {
@@ -456,6 +468,19 @@ pub fn justify_fact_until(
             let complete = found.complete
                 || matches!(mode, JustificationMode::Top(k) if found.found.len() == k && found.ranked);
             (found.found, complete)
+        }
+    };
+    // Each may cost a run of units; a stop between two is one within the search, seen below.
+    let units = nrese_exec::POLL_UNITS as usize;
+    let stand = match stands {
+        None => true,
+        Some(stands) if mode == JustificationMode::All => {
+            (sets.iter()).all(|set| !poll.attempt(units) && stands(set))
+        }
+        Some(stands) => {
+            let every = graph.justifications(JUSTIFICATIONS_AT_MOST, STAND_BUDGET);
+            complete &= every.complete;
+            (every.found.iter()).all(|set| !poll.attempt(units) && stands(set))
         }
     };
     let verified = match mode {
@@ -499,6 +524,7 @@ pub fn justify_fact_until(
             .collect(),
         complete,
         verified,
+        stand,
     }))
 }
 
