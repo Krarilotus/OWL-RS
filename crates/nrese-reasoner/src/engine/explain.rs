@@ -419,6 +419,9 @@ pub fn justify_fact(
 /// each and the answer doesn't list them.
 const STAND_BUDGET: usize = 10_000;
 
+/// What [`justify_fact_until`]'s caller asks of a justification's statements.
+pub type Stands<'a> = &'a dyn Fn(&[Triple]) -> bool;
+
 /// [`justify_fact`] under the caller's stop. `stands`: whether a justification says by itself
 /// what its caller takes it for, asked of each for [`JustificationAnswer::stand`], since a
 /// `core` or a `union` doesn't show them. More than can be enumerated: the search was cut.
@@ -428,7 +431,7 @@ pub fn justify_fact_until(
     fact: Triple,
     mode: JustificationMode,
     readable: Option<&dyn Fn(Triple) -> bool>,
-    stands: Option<&dyn Fn(&[Triple]) -> bool>,
+    stands: Option<Stands<'_>>,
     stop: Stop<'_>,
 ) -> Option<Result<JustificationAnswer, Exhausted>> {
     let base = SnapshotBase {
