@@ -811,7 +811,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   Operators of 2007, 7.6.1, which SPARQL 1.1 names): `[a-z-[aeiou]]` leaves out the vowels, `[a&&b]` holds three
   characters, `\p{IsGreek}` is a block, and the flag `i` is of characters and ranges, not of `\p{Lu}`.
   - **What differs:** `\w` is letters, marks, digits and `_`, and `\s` every space of Unicode. For another set write it
-    out, such as `[A-Za-z0-9_]`.
+    out, such as `[A-Za-z0-9_]`. An `xsd:pattern` in an ontology has XML Schema's: its `\w` holds signs such as `+`, but
+    not `_`, and its `\s` four characters.
   - **Read beside the standard:** `\b`, `\B`, `\A`, `\z`, `\a`, `\f`, `\xHH`, `\uHHHH`, `\pL`, properties that only Unicode
     names (`\p{Alphabetic}`), a sign of ASCII after `\`, `}` and `]` by themselves, `(?i)`, `(?m)` and `(?s)`, also for
     one group (`(?i:a)`), and named groups.
@@ -823,12 +824,12 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (by default 256 KiB, a list of about 29,000
   words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. So is one whose character classes
   (`\W`, `\p{L}`, `[…]`) and alternatives take more work than
-  [`budgets.pattern_work`](ops/config-reference.md#budgets.pattern_work), by default 134 million steps, which are counted
+  [`budgets.pattern_work`](ops/config-reference.md#budgets.pattern_work), by default 537 million steps, which are counted
   while it is read: 64 for each range of characters in each class, and 16 each time that ranges are put in order or
-  gone through. Some 1,700 alternatives `\W` are past it.
+  gone through. Some 7,000 alternatives `\W` are past it, or a list of some 7,000 entries with a `\w` in each.
 - Compiled patterns count toward the memory of their request. While it compiles one, a request needs about 5 MiB
   free, 10 MiB for a text of more than 128 bytes or one that compiles to more than 128 KiB, and about 1 KiB for each
-  byte of its text; many large classes take up to 60 MiB more, and more with a higher `budgets.pattern_work`. With
+  byte of its text; many large classes take up to 230 MiB more, and more with a higher `budgets.pattern_work`. With
   plenty of memory free it can take the 10 MiB for
   a short text too, until the pattern is compiled.
 - The tables that the searches of a regular expression fill don't count against the memory of their request: some 20

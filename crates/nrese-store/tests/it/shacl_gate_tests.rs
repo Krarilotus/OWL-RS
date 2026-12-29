@@ -874,7 +874,11 @@ fn a_shape_with_many_large_classes_follows_the_stores_limit() {
         "INSERT DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{
             ex:S sh:targetNode ex:a ; sh:pattern \"{classes}[ab]\" }} }}"
     );
-    for (work, accepted) in [(0, true), (PatternLimits::DEFAULT.work, false)] {
+    for (work, accepted) in [
+        (0, true),
+        (PatternLimits::DEFAULT.work, true),
+        (1 << 26, false),
+    ] {
         let pipeline = pipeline_with(StoreConfig {
             pattern_limits: PatternLimits {
                 work,

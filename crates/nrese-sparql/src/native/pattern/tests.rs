@@ -529,9 +529,9 @@ fn each_limit_refuses_by_its_name() {
             "",
             PatternLimit::Nesting,
         ),
-        (r"\W".repeat(3000), "", PatternLimit::Work),
+        (r"\W".repeat(12_000), "", PatternLimit::Work),
         // One range, and thousands of cases to look up.
-        ("[ -\u{20000}]".repeat(3_500), "i", PatternLimit::Work),
+        ("[ -\u{20000}]".repeat(14_000), "i", PatternLimit::Work),
         (r"\w{1,30}".to_owned(), "", PatternLimit::Program),
     ] {
         let error = refused(&text, flags);
@@ -550,7 +550,7 @@ fn each_limit_refuses_by_its_name() {
 fn each_limit_has_its_setting_and_zero_is_none() {
     // The library joins alternatives that are all classes to one.
     let classes = r"\W|".repeat(2_400) + "[ab]";
-    let PatternLimits { text, work } = PatternLimits::DEFAULT;
+    let (text, work) = (PatternLimits::DEFAULT.text, 1 << 27);
     let long = "-".to_owned() + &" ".repeat(text);
     // Little work, but more than a lower limit.
     let small = "-".to_owned() + &"[ab]?".repeat(40);

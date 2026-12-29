@@ -45,7 +45,7 @@ impl PatternLimits {
     /// measurement of the slowest found.
     pub const DEFAULT: Self = Self {
         text: 1 << 18,
-        work: 1 << 27,
+        work: 1 << 29,
     };
 }
 

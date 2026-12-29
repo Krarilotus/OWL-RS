@@ -221,20 +221,20 @@ fn seeded_alternatives_are_taken_in_order() {
 /// place. A list whose entries begin alike may be as long as one that shares nothing.
 #[test]
 fn a_list_of_alternatives_that_begin_alike_may_be_long() {
-    let list = |entry: &str| {
-        let all = (1..=1_500).map(|i| entry.replace('#', &i.to_string()));
+    let list = |entry: &str, entries: u32| {
+        let all = (1..=entries).map(|i| entry.replace('#', &i.to_string()));
         Vec::from_iter(all).join("|")
     };
     let asked = [Wanted::Match, Wanted::Place, Wanted::Groups];
-    for (entry, text) in [
-        (r"[\w.-]+@host#\.org", "to: a.b@host1499.org"),
-        (r"\d+-#x", "12-1500x"),
-        (r"\s*word#,", " word77,"),
-        (r"\w+ing#,", "xing1500,"),
-        (".*word#,", "a word1200,"),
+    for (entry, entries, text) in [
+        (r"[\w.-]+@host#\.org", 2_800, "to: a.b@host2799.org"),
+        (r"\w+ing#", 4_600, "xing4600"),
+        (r"\d+-#x", 1_500, "12-1500x"),
+        (r"\s*word#,", 1_500, " word77,"),
+        (".*word#,", 1_500, "a word1200,"),
     ] {
         for wanted in asked {
-            let built = patterns().find(&list(entry), "", wanted, 0);
+            let built = patterns().find(&list(entry, entries), "", wanted, 0);
             let matches = built.as_ref().is_ok_and(|p| p.is_match(text));
             assert!(matches, "{entry}, {wanted:?}: {:?}", built.err());
         }
