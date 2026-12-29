@@ -3,7 +3,7 @@
 //! once, by the rebuild that finds it or at the start of a repository that is in it; the
 //! rebuild names its first contradiction. A start that derives says so first, at `INFO`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, StatusCode};
@@ -56,6 +56,10 @@ impl Log {
     }
 
     fn dispatch_at(&self, level: tracing::Level) -> tracing::Dispatch {
+        /// Kept beside every log: where `tracing` knows one log alone, a line first met on a
+        /// thread without a log, another test's, is written to no log from then on.
+        static SECOND: OnceLock<tracing::Dispatch> = OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
         let writer = self.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(level)
@@ -352,6 +356,62 @@ async fn a_quarantine_is_told_once_by_the_rebuild_and_once_by_a_later_start() ->
             if !told {
                 wrong.push(format!("{what}, {when}: {lines:?}"));
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Spec (`Catalog::create`): a creation derives its repository's inferences once, before it
+/// is given its name; the open under its name finds them current and derives nothing, under
+/// each reasoning: its own mode, its own rules alone, and the server's mode where it names none.
+#[test]
+fn a_creation_derives_its_inferences_once() -> TestResult {
+    let mut wrong = Vec::new();
+    let rules = nrese_store::catalog::RepositoryRules {
+        name: "own.n3".to_owned(),
+        format: "n3".to_owned(),
+        text: "{ ?x <http://example.org/p> ?y } => { ?x <http://example.org/q> ?y } .".to_owned(),
+    };
+    let named = |reasoning: &str| RepositorySettings {
+        reasoning: Some(reasoning.to_owned()),
+        ..RepositorySettings::default()
+    };
+    let servers = |mode| ReasonerConfig { mode, rules: None };
+    for (reasoning, server, settings) in [
+        ("owl2-rl", ReasonerConfig::default(), named("owl2-rl")),
+        ("owl2-dl", ReasonerConfig::default(), named("owl2-dl")),
+        ("owl2-ql", ReasonerConfig::default(), named("owl2-ql")),
+        (
+            "custom",
+            ReasonerConfig::default(),
+            RepositorySettings {
+                rules: Some(rules.clone()),
+                ..named("custom")
+            },
+        ),
+        (
+            "the server's",
+            servers(ReasoningMode::Owl2Rl),
+            RepositorySettings::default(),
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let state = test_state_with_store_config(
+            StoreConfig::on_disk(dir.path()),
+            PolicyConfig::default(),
+            server,
+        )?;
+        let (log, guard) = Log::start_at(tracing::Level::INFO);
+        state.repositories().create("made", settings)?;
+        drop(guard);
+        let lines = log.lines();
+        let derived = lines
+            .iter()
+            .filter(|line| line.contains("deriving the inferences"))
+            .count();
+        if derived != 1 {
+            wrong.push(format!("{reasoning}: derived {derived} times: {lines:#?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

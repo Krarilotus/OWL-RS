@@ -210,13 +210,13 @@ def fast_data_name(spec: str) -> str:
     if spec.startswith("volume:"):
         return spec[len("volume:"):]
     kind, *params = spec.split()
-    # The multi-graph kinds write N-Quads (perf_lab generate geo4, social4, support-stress),
+    # The multi-graph kinds write N-Quads (perf_lab generate geo4, listed, social4, support-stress),
     # `turtle` and `entities-turtle` Turtle.
     suffix = ".nq" if kind in QUAD_KINDS else ".ttl" if kind in TURTLE_KINDS else ".nt"
     return "-".join([kind, *[p.replace("=", "") for p in params]]) + suffix
 
 
-QUAD_KINDS = ("geo4", "social4", "support-stress")
+QUAD_KINDS = ("geo4", "listed", "social4", "support-stress")
 TURTLE_KINDS = ("turtle", "entities-turtle")
 
 
@@ -266,13 +266,18 @@ def fast(root: Path, tier: str, settings: dict) -> Plan:
     return plan
 
 
+# Names under which systems read different axioms: what NRESE's rules reach there is a check of NRESE, and a system whose
+# own rules find more is right. RDFS and OWL 2 RL are fixed by W3C's tables.
+OWN_RULES = {"owl-horst", "owl2-ql"}
+
+
 def fast_answers(case: dict, semantics: str, settings: dict) -> dict[str, dict]:
     """A fast case's checks of single query answers (`q.NAME.value`, `q.NAME.rows`) as known
     answers, where they hold for the comparator: under the case's own semantics, or on NRESE's
-    closure of it. `expect.KEY` is the generator's answer, read from the file FAST_EXPECT names
+    closure of it, but not for a system's own rules of a name in OWN_RULES. `expect.KEY` is the generator's answer, read from the file FAST_EXPECT names
     (compete.py writes it); without that file those checks are left out."""
     import json
-    if semantics != "closure" and FAST_REGIMES.get(semantics) != FAST_REGIMES.get(case["semantics"], case["semantics"]):
+    if semantics in OWN_RULES or semantics != "closure" and FAST_REGIMES.get(semantics) != FAST_REGIMES.get(case["semantics"], case["semantics"]):
         return {}
     expect = {}
     if settings.get("FAST_EXPECT"):

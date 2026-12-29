@@ -21,6 +21,14 @@ pub struct ReadyResponse {
     pub status: &'static str,
     /// `consistent`, `inconsistent`, `undecided` or `unknown` (no current assessment).
     pub consistency: &'static str,
+    /// Beside `consistent`, what it rests on: `rules`, the rules in use found no contradiction;
+    /// `proven`, a check found that the data can all be true together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consistency_ground: Option<&'static str>,
+    /// Beside `consistent`, an ontology the data import that isn't loaded: the word speaks of the
+    /// loaded data alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_import: Option<String>,
     /// Violations found by the materialisation rules, when reported: 0 where only OWL 2 DL finds
     /// the data inconsistent, `null` there until the rules have checked the version.
     pub violations: Option<usize>,
@@ -85,8 +93,8 @@ pub struct ShaclReady {
     pub revision: u64,
     /// The shapes in the shapes graph, nested ones included; null where they don't compile.
     pub shapes: Option<usize>,
-    /// Whether there is no shape and no `sh:entailment` (an enforcing gate then accepts
-    /// every write); null where they don't compile.
+    /// Whether no active shape has a target and there is no `sh:entailment` (an enforcing
+    /// gate then checks no data write); null where they don't compile.
     pub vacuous: Option<bool>,
     /// Why the shapes weren't counted.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -289,6 +297,8 @@ pub fn build_ready_response(
     Ok(ReadyResponse {
         status: readiness_status(state, || publication.quarantined, diverged.is_some()),
         consistency: consistency.as_str(),
+        consistency_ground: publication.claim.ground(),
+        unread_import: publication.unread_import,
         violations: publication.violations,
         consistency_reason: if publication.rule_policy_held {
             Some("the asserted data violate the user rule policy".to_owned())

@@ -70,7 +70,7 @@ fn told(store: &StoreService) -> (Option<String>, [usize; 2]) {
 fn told_at(store: &StoreService, snapshot: &Snapshot) -> (Option<String>, [usize; 2]) {
     let ontology = read_ontology(store, snapshot, &|| false).unwrap();
     ASKED.set([0; 2]);
-    let equal = equal_terms(snapshot);
+    let equal = equal_terms(snapshot, None);
     let why = by_ontology_within(snapshot, ontology.value(), equal, &|| false);
     (why.expect("never stopped"), ASKED.get())
 }
@@ -230,7 +230,7 @@ fn equalities_beside_a_named_graph_are_counted_before_they_are_looked_for() {
             let snapshot = pending(&store, equalities);
             let ontology = read_ontology(&store, &snapshot, &|| false).unwrap();
             // The classes are built here, before the keys are counted.
-            assert!(equal_terms(&snapshot));
+            assert!(equal_terms(&snapshot, None));
             OF_EVERY_NAME.set(every_name);
             let before = passed();
             let ends = || stop(passed() - before);

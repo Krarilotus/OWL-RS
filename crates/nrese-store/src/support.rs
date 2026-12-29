@@ -62,6 +62,7 @@ use nrese_reasoner::graph_sets::{
 use nrese_reasoner::ir::Triple;
 use nrese_sparql::{CancellationToken, GraphAccess};
 
+use crate::reader_facts::ReaderFacts;
 use crate::reasoning::Program;
 
 #[cfg(test)]
@@ -1850,8 +1851,12 @@ impl Rederived {
 /// One revision's re-derived facts, computed once (a failure kept until it is forgotten).
 type Rederiving = Shared<Slot<Result<Shared<Rederived>, Unavailable>>>;
 
+/// A reader's view of one revision, and what it tells them ([`crate::reader_facts`]): one pair, so
+/// that no facts are taken for another view than the one they are about.
+pub(crate) type Viewed = (Snapshot, Arc<ReaderFacts>);
+
 /// A reader's view of one revision, computed once.
-type ViewCell = Shared<Slot<Result<Snapshot, Unavailable>>>;
+type ViewCell = Shared<Slot<Result<Viewed, Unavailable>>>;
 
 /// The views of one revision, by access.
 type View = (Arc<GraphAccess>, ViewCell);
@@ -2323,7 +2328,7 @@ impl Supports {
         compilation: Compilation,
         memory: &Envelope,
         cancellation: Option<&CancellationToken>,
-    ) -> Result<Snapshot, Unavailable> {
+    ) -> Result<Viewed, Unavailable> {
         loop {
             match self.view_once(snapshot, access, compilation, memory, cancellation) {
                 Err(Unavailable::Cancelled)
@@ -2341,7 +2346,7 @@ impl Supports {
         compilation: Compilation,
         memory: &Envelope,
         cancellation: Option<&CancellationToken>,
-    ) -> Result<Snapshot, Unavailable> {
+    ) -> Result<Viewed, Unavailable> {
         let (cell, rederiving, view, generation) = {
             let mut state = self.state();
             let generation = self.generation_at(snapshot);
@@ -2383,7 +2388,7 @@ impl Supports {
         // A build this read waits for, another reader's or the background's, is left at this
         // read's cancellation: it goes on, and keeps what it makes.
         let stop = || working.cancelled();
-        let made = get_or_build(&view, &stop, || match access.inferred_by_support {
+        let build = || match access.inferred_by_support {
             true => {
                 let Some(sets) = get_or_build(&cell, &stop, || {
                     self.compute(snapshot, &generation, compilation, &working)
@@ -2413,6 +2418,11 @@ impl Supports {
                     Err(unavailable) => Err(*unavailable),
                 }
             }
+        };
+        let made = get_or_build(&view, &stop, || {
+            let view = build()?;
+            let facts = ReaderFacts::of(&view);
+            Ok((view, facts))
         });
         let Some(made) = made else {
             // Left another reader's build of this view: it goes on, so nothing is forgotten.

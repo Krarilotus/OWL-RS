@@ -3016,26 +3016,28 @@ impl<'a> Context<'a> {
 
     /// `pattern` under `filter`, which the group with a SERVICE in it is given ([`Self::service_join`]).
     /// Past a BIND, an OPTIONAL or a MINUS it isn't: the rows there are read ahead of a call.
-    fn eval_under(&self, pattern: &GraphPattern, filter: &Expression) -> NativeResult<Solutions> {
+    fn eval_under(
+        &self,
+        pattern: &GraphPattern,
+        filter: passing::Handed<'_>,
+    ) -> NativeResult<Solutions> {
         let part = std::slice::from_ref(pattern);
         if with_service(pattern) {
             self.eval_by(pattern, |_| self.eval_with_service(pattern, Some(filter)))
-        } else if !self.as_written
-            && passing::calls_endpoint(pattern)
-            && self.none_passes(part, filter, false)?
-        {
-            self.eval_by(pattern, |_| self.emptied(part, false))
+        } else if passing::calls_endpoint(pattern) && self.none_passes(part, filter.0, false)? {
+            self.eval_by(pattern, |_| self.emptied(part, None))
         } else {
             self.eval(pattern)
         }
     }
 
     /// A pattern [`with_service`]: the SERVICE gets the values that the rest binds. A search in an
-    /// OPTIONAL ranks the rows on its left, so the `filter` stays above, and they are given it.
+    /// OPTIONAL ranks the rows on its left, so the `filter` stays above, and they are given it: those
+    /// that don't pass go before the search only where it finds the same without them.
     fn eval_with_service(
         &self,
         pattern: &GraphPattern,
-        filter: Option<&Expression>,
+        filter: Option<passing::Handed<'_>>,
     ) -> NativeResult<Solutions> {
         match pattern {
             GraphPattern::Join { inputs } => self.service_join(inputs, filter),
@@ -3052,7 +3054,15 @@ impl<'a> Context<'a> {
                 else {
                     unreachable!("a pattern with a SERVICE")
                 };
-                let left = filter.map_or_else(|| self.eval(left), |f| self.eval_under(left, f))?;
+                let left = match filter {
+                    Some((filter, above)) => {
+                        let each = |rows: &Solutions| above(rows) && self.finds_each(right, rows);
+                        let mut rows = self.eval_under(left, (filter, &each))?;
+                        self.some_pass(&mut rows, left, (filter, &each))?;
+                        rows
+                    }
+                    None => self.eval(left)?,
+                };
                 let attach = federation::Attach::Optional(expression.as_ref());
                 self.service_attached(name, inner, *silent, left, attach)
             }
@@ -3170,8 +3180,9 @@ impl<'a> Context<'a> {
                     self.filter(solutions, expr)
                 }
                 other => {
-                    let solutions = match with_service(other) {
-                        true => self.eval_under(other, expr)?,
+                    // As written, the filter is asked of the group's rows alone.
+                    let solutions = match with_service(other) && !self.as_written {
+                        true => self.eval_under(other, (expr, &|_| true))?,
                         false => self.eval(other)?,
                     };
                     self.filter(solutions, expr)

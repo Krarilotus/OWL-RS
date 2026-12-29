@@ -1,0 +1,3 @@
+PREFIX e: <http://example.org/fast/>
+PREFIX nrv: <urn:nrese:vector:>
+SELECT ?item ?kind WHERE { ?item e:kind ?kind ; e:embedding ?v . SERVICE nrv:search { ?v nrv:near "[1,0,1,0]"^^nrv:vector ; nrv:k 10 } }

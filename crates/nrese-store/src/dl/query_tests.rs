@@ -6,7 +6,8 @@ use nrese_reasoner::rulesets::Ruleset;
 
 /// [`by_ontology_within`], never stopped.
 fn by_ontology(snapshot: &Snapshot, ontology: &Ontology) -> Option<String> {
-    by_ontology_within(snapshot, ontology, equal_terms(snapshot), &|| false).expect("never stops")
+    by_ontology_within(snapshot, ontology, equal_terms(snapshot, None), &|| false)
+        .expect("never stops")
 }
 
 /// The check tier (`NRESE_CHECK_TIER`): `landing` (the default) or `nightly`.
@@ -1480,6 +1481,8 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
                     snapshot: &pending,
                     deletes: false,
                     cancel: &CancellationToken::new(),
+                    facts: None,
+                    memory: None,
                 };
                 let own = reads_differently(&store, at);
                 if !own.as_ref().is_some_and(|why| why.contains("two kinds")) {
@@ -1504,6 +1507,8 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
             snapshot: &pending,
             deletes: !deleted.is_empty(),
             cancel: &CancellationToken::new(),
+            facts: None,
+            memory: None,
         };
         let told = reads_differently(&store, at);
         let own = super::pending_reading_tests::alone(|| reads_differently(&store, at));
@@ -1947,6 +1952,8 @@ fn seeded_the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_st
             snapshot: &pending,
             deletes: true,
             cancel: &CancellationToken::new(),
+            facts: None,
+            memory: None,
         };
         let reads = [
             ("committed", Revision::Committed(&snapshot), &snapshot),
@@ -2176,6 +2183,8 @@ fn seeded_a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
                 snapshot: &pending,
                 deletes: !removed.is_empty(),
                 cancel: &CancellationToken::new(),
+                facts: None,
+                memory: None,
             };
             let told = reads_differently(&store, at);
             let own = super::pending_reading_tests::alone(|| reads_differently(&store, at));
@@ -3614,4 +3623,167 @@ fn a_read_that_ends_undecided_never_undoes_a_writes_decided_check() {
     );
     let kept = PublicationBasis::dl_status(&snapshot).expect("a record");
     assert_eq!(kept.consistency.verdict, Verdict::Consistent);
+}
+
+/// Spec (docs/spec/reasoning-semantics.md: a version no record vouches for is `not-certified`):
+/// there the plan of a query doesn't take a proof of the upper bound for the data's consistency,
+/// as the run doesn't.
+#[test]
+fn the_plan_of_a_version_nobody_vouches_for_knows_no_consistency() {
+    let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+    store
+        .update_str_ungated("INSERT DATA { <urn:test:a> a <urn:test:A> }")
+        .unwrap();
+    store.use_dl(true, false);
+    let snapshot = store.engine().snapshot();
+    assert!(crate::service::Certificate::of(&snapshot).is_none());
+    let mut view = unproved_view(&snapshot);
+    view.proves_consistency = true;
+    let known = consistency_known(&store, &snapshot, &view, &CancellationToken::new());
+    assert!(matches!(known, Some(Verdict::Unknown(_))), "{known:?}");
+}
+
+/// Spec (*OWL 2 Structural Specification* §5.7, and `StoreService::classify_until`: a report ended
+/// by its stop says nothing it didn't find): a stop heard once ends the search for a literal of no
+/// value undecided, also where the next question says to go on, as a reading of memory can.
+#[test]
+fn a_stop_heard_once_leaves_the_axioms_literals_undecided() {
+    let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+    store
+        .update_str_ungated("INSERT DATA { <urn:test:a> <urn:test:p> 1 }")
+        .unwrap();
+    let snapshot = store.engine().snapshot();
+    let ontology = source::read_snapshot(&snapshot, &Default::default(), &|| false).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let once = || asked.replace(asked.get() + 1) == 0;
+    let search = |stop: &dyn Fn() -> bool| axiom_holds_ill_typed(&ontology, &snapshot, stop, None);
+    assert_eq!(search(&once), Err(Stop::Cancelled));
+    assert_eq!(search(&|| false), Ok(false), "with nothing to stop it");
+}
+
+/// Spec ([`polled`]): an engine's read asks before the work it counts, so after a grant of a
+/// poll's units the next visit hears the stop, whatever it counts; a literal's read tells work
+/// it has done, which counts at once.
+#[test]
+fn a_poll_hears_its_stop_at_the_first_question_past_its_units() {
+    let fired = std::cell::Cell::new(false);
+    let stop = || fired.get();
+    for next in [0, 1] {
+        fired.set(false);
+        let poll = polled(&stop);
+        assert!(!poll.spend(4096), "granted");
+        fired.set(true);
+        assert!(poll.spend(next), "a visit of {next} after a full grant");
+    }
+    fired.set(false);
+    let poll = polled(&stop);
+    assert!(!poll.ask(), "a step before the literal's");
+    fired.set(true);
+    assert_eq!(poll.want(4096, 0), Err(Stop::Cancelled));
+}
+
+/// What a search for an ill-typed literal answers ([`ill_typed`]).
+type Found = Result<Option<TermId>, Stop>;
+
+/// One valid `rdf:JSON` literal of a megabyte, an object whose members each have a name of their
+/// own, searched as what a commit brings and then as stored data, under a stop that says yes from
+/// its question `from` on and the process watch `room`: what each search found and how often it
+/// asked; and the literal's bytes.
+fn searched_a_long_json_literal(
+    from: usize,
+    room: Option<&MemoryWatch>,
+) -> ([(Found, usize); 2], usize) {
+    fn search(from: usize, search: impl Fn(&dyn Fn() -> bool) -> Found) -> (Found, usize) {
+        let asked = std::cell::Cell::new(0);
+        let found = search(&|| {
+            asked.set(asked.get() + 1);
+            asked.get() >= from
+        });
+        (found, asked.get())
+    }
+    let (_, literal) = crate::service::test_memory_watch::long_json();
+    let name = NamedNodeRef::new_unchecked("urn:test:a");
+    let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    tx.insert(nrese_rdf::QuadRef::new(
+        name,
+        name,
+        &literal,
+        nrese_rdf::GraphNameRef::DefaultGraph,
+    ));
+    let brought = search(from, |stop| ill_typed_after(&tx, None, stop, room));
+    tx.commit().unwrap();
+    let stored = search(from, |stop| ill_typed(&engine.snapshot(), stop, room));
+    ([brought, stored], literal.value().len())
+}
+
+/// Spec: the search asks its stop about once for each 4,096 units of work ([`polled`]), and the
+/// bytes of a long literal are work: within one literal as well.
+#[test]
+fn an_ill_typed_search_asks_its_stop_within_a_long_json_literal() {
+    let (searches, bytes) = searched_a_long_json_literal(usize::MAX, None);
+    let about = bytes / 4096 / 2..=bytes / 4096 * 2;
+    let asked = searches.map(|(found, asked)| {
+        assert_eq!(found, Ok(None), "the literal is well-typed");
+        asked
+    });
+    assert!(
+        asked.iter().all(|asked| about.contains(asked)),
+        "asked {asked:?} times over {bytes} bytes, must be within {about:?}"
+    );
+}
+
+/// Spec: a stop that comes inside a literal ends the search there, and whether the data hold an
+/// ill-typed literal isn't known.
+#[test]
+fn a_stop_within_a_long_json_literal_leaves_the_search_unknown() {
+    let (searches, _) = searched_a_long_json_literal(4, None);
+    let stopped = Err(Stop::Cancelled);
+    assert_eq!(searches, [(stopped, 4), (stopped, 4)]);
+}
+
+/// Spec: a list a literal's read has no room for ends the search as a refusal, with its amounts,
+/// though no stop fires; with room the same literal is judged.
+#[test]
+fn a_long_json_literal_without_room_leaves_the_search_unknown() {
+    const LIMIT: u64 = 1 << 30;
+    let little = MemoryWatch::with_reader(LIMIT, || Ok(LIMIT - (1 << 20) + 1));
+    let (searches, _) = searched_a_long_json_literal(usize::MAX, Some(&little));
+    for (found, _) in searches {
+        assert!(
+            matches!(found, Err(Stop::Memory(refused)) if refused.requested >= 1 << 20),
+            "{found:?}"
+        );
+    }
+    assert!(!little.exceeded(), "the watch goes on");
+    let ample = MemoryWatch::with_reader(LIMIT, || Ok(0));
+    let (searches, _) = searched_a_long_json_literal(usize::MAX, Some(&ample));
+    assert_eq!(searches.map(|(found, _)| found), [Ok(None), Ok(None)]);
+}
+
+/// Spec: as above for the search in the ontology's axioms ([`axiom_holds_ill_typed`]), which holds
+/// the literal as a property's value: a stop within it ends the search, and so does a list it has
+/// no room for; neither is an answer.
+#[test]
+fn a_long_json_literal_in_an_axiom_is_searched_by_the_same_rule() {
+    const LIMIT: u64 = 1 << 30;
+    let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+    let written = crate::service::test_memory_watch::long_json().0;
+    let insert = format!("INSERT DATA {{ <urn:test:a> <urn:test:p> {written} }}");
+    store.update_str_ungated(&insert).unwrap();
+    let snapshot = store.engine().snapshot();
+    let ontology = source::read_snapshot(&snapshot, &Default::default(), &|| false).unwrap();
+    assert_eq!(ontology.data.literals.len(), 1, "the value is an axiom's");
+    let search = |stop: &dyn Fn() -> bool, room: Option<&MemoryWatch>| {
+        axiom_holds_ill_typed(&ontology, &snapshot, stop, room)
+    };
+    let asked = std::cell::Cell::new(0);
+    let fourth = || asked.replace(asked.get() + 1) == 3;
+    assert_eq!(search(&fourth, None), Err(Stop::Cancelled));
+    assert_eq!(asked.get(), 4, "within the literal");
+    let little = MemoryWatch::with_reader(LIMIT, || Ok(LIMIT - (1 << 20) + 1));
+    let refused = search(&|| false, Some(&little));
+    assert!(matches!(refused, Err(Stop::Memory(_))), "{refused:?}");
+    let ample = MemoryWatch::with_reader(LIMIT, || Ok(0));
+    assert_eq!(search(&|| false, Some(&ample)), Ok(false));
 }

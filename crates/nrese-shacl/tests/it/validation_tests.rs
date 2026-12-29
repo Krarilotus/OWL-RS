@@ -89,6 +89,81 @@ fn ill_formed_shapes_are_errors_that_name_the_shape() {
     }
 }
 
+/// Spec ([`nrese_shacl::ShapeError`]): a problem in a shape without an IRI says where the shape stands: its
+/// path, if that is a property, and the nearest shape above it that has an IRI, whatever stands between.
+#[test]
+fn a_problem_in_a_shape_without_an_iri_says_where_it_stands() {
+    let (p, in_s) = (
+        format!("sh:path {}", ex("p")),
+        format!("in shape {}", ex("S")),
+    );
+    let both = format!("{p}, {in_s}");
+    let long = "n".repeat(300);
+    let bad = "sh:path ex:p ; sh:class \"C\"";
+    for (shapes, place) in [
+        ("ex:S sh:targetNode ex:a ; sh:class \"C\" .".to_owned(), None),
+        (format!("ex:S sh:targetNode ex:a ; sh:property [ {bad} ] ."), Some(&both)),
+        (
+            "ex:S sh:targetNode ex:a ; sh:property [ sh:path [ sh:inversePath ex:p ] ; sh:class \"C\" ] .".to_owned(),
+            Some(&in_s),
+        ),
+        // Below others without an IRI, and in a list.
+        (
+            format!("ex:S sh:targetNode ex:a ; sh:node [ sh:not [ sh:property [ {bad} ] ] ] ."),
+            Some(&both),
+        ),
+        (
+            "ex:S sh:targetNode ex:a ; sh:or ( ex:T [ sh:class \"C\" ] ) . ex:T sh:class ex:D .".to_owned(),
+            Some(&in_s),
+        ),
+        // Below none, also in a ring of shapes.
+        (format!("[] a sh:PropertyShape ; {bad} ."), Some(&p)),
+        ("_:a sh:targetNode ex:a ; sh:node _:b . _:b sh:node _:a ; sh:class \"C\" .".to_owned(), None),
+        // The nearest of two, whichever is read first.
+        (
+            format!("ex:R sh:targetNode ex:a ; sh:node [ sh:property _:b ] . ex:S sh:targetNode ex:a ; sh:property _:b . _:b {bad} ."),
+            Some(&both),
+        ),
+        (
+            format!("ex:S sh:targetNode ex:a ; sh:property _:b . ex:Z sh:targetNode ex:a ; sh:node [ sh:property _:b ] . _:b {bad} ."),
+            Some(&both),
+        ),
+        // A qualified shape stands below its own property shape, not below that one's neighbour.
+        (
+            "ex:S sh:targetNode ex:a ; sh:property ex:N , [ sh:path ex:p ; sh:qualifiedMinCount 1 ;
+                sh:qualifiedValueShape [ sh:class \"C\" ] ] .
+             ex:N sh:path ex:p ; sh:qualifiedValueShape [ sh:class ex:D ] ; sh:qualifiedMinCount 1 ;
+                sh:qualifiedValueShapesDisjoint true .".to_owned(),
+            Some(&in_s),
+        ),
+        // A name as long as this one floods whatever tells it.
+        (format!("ex:{long} sh:targetNode ex:a ; sh:property [ {bad} ] ."), Some(&p)),
+    ] {
+        let engine = engine("ex:a ex:p ex:b .", &shapes);
+        let snapshot = engine.snapshot();
+        let errors = compile(&snapshot, shapes_selection(&snapshot)).expect_err(&shapes);
+        let [error] = &errors[..] else {
+            panic!("one problem: {errors:?}")
+        };
+        assert_eq!(error.place.as_ref(), place, "{shapes}");
+        let told = error.to_string();
+        assert!(place.is_none_or(|place| told.ends_with(&format!(" ({place})"))), "{told}");
+    }
+    // Below two as near: always the same.
+    let shapes = format!(
+        "ex:S sh:targetNode ex:a ; sh:property _:b . ex:T sh:targetNode ex:a ; sh:property _:b . _:b {bad} ."
+    );
+    let engine = engine("ex:a ex:p ex:b .", &shapes);
+    let snapshot = engine.snapshot();
+    let places = [(); 3].map(|()| {
+        let errors = compile(&snapshot, shapes_selection(&snapshot)).expect_err(&shapes);
+        errors[0].place.clone().expect("a place")
+    });
+    let one = ["S", "T"].map(|shape| format!("{p}, in shape {}", ex(shape)));
+    assert!(one.contains(&places[0]), "{places:?}");
+    assert!(places.iter().all(|place| *place == places[0]), "{places:?}");
+}
+
 /// SHACL 1.0 §4.4.3: a value conforms to `sh:pattern` if SPARQL's REGEX with `sh:flags`
 /// matches it, so a flag also holds for the fixed text a pattern ends in.
 #[test]
@@ -783,9 +858,10 @@ fn failure_component(values: usize, named: bool) -> String {
 }
 
 /// The failures a validation keeps are charged once, and the report takes
-/// them over with their charge. 8192 failures of 85 bytes are charged 133 bytes each kept:
-/// 1,089,536 bytes, which a 1.5 MiB envelope affords once (not twice). The report is
-/// returned, with every failure.
+/// them over with their charge. 8192 failures of 85 bytes are charged 133 bytes each kept
+/// (the text's slot twice and the text; no key, as nothing compares them): 1,089,536
+/// bytes, which a 1.5 MiB envelope affords once (not twice). The report is returned, with
+/// every failure.
 #[test]
 fn a_failure_report_that_fits_once_is_returned() {
     let store = engine("ex:b ex:q ex:c .", &failure_component(8192, false));
@@ -799,13 +875,14 @@ fn a_failure_report_that_fits_once_is_returned() {
     assert!(matches!(outcome, Ok((0, 8192))), "{outcome:?}");
 }
 
-/// Incremental: a change's validation keeps the failures of the state after
-/// (charged once, taken over by the report) and drops those of the state before with their
-/// charge. 4096 failures in each state (544,768 bytes each): both states fit a 1.25 MiB
-/// envelope while they are validated; the state after's, charged a second time beside the
-/// state before's, would not.
+/// Incremental: a change's validation keeps the failures of the state after with their keys,
+/// charged once, and matches the state before's against them by key in a charged index,
+/// making none of its own. 4096 failures in each state at the node the change has the walk
+/// evaluate, the same on both sides, so none is the change's: the later ones (277 bytes
+/// each, 1,134,592) and the index (17 bytes each, 69,632) fit a 1.25 MiB envelope at once;
+/// the later ones charged a second time would not.
 #[test]
-fn a_change_s_failures_are_charged_once_and_the_earlier_ones_returned() {
+fn a_change_s_failures_are_charged_once_beside_their_comparison() {
     let store = engine("ex:b ex:q ex:c .", &failure_component(4096, true));
     let before = store.snapshot();
     let compiled_before = compiled(&before);
@@ -831,7 +908,7 @@ fn a_change_s_failures_are_charged_once_and_the_earlier_ones_returned() {
         &resources,
     )
     .map(|report| (report.results.len(), report.failures.len()));
-    assert!(matches!(outcome, Ok((0, 4096))), "{outcome:?}");
+    assert!(matches!(outcome, Ok((0, 0))), "{outcome:?}");
 }
 
 /// RSH-07: a validation runs on its caller's resources, its SHACL-SPARQL queries included,
@@ -984,6 +1061,36 @@ fn an_unsupported_entailment_is_a_failure() {
         report.failures
     );
     assert!(!report.conforms());
+}
+
+/// The same failure has no focus node, so a change's validation reports it whatever the
+/// change reaches: here a change with no statement at all.
+#[test]
+fn an_unsupported_entailment_fails_a_change_that_reaches_nothing() {
+    let engine = engine(
+        "ex:a ex:name \"A\" .",
+        "ex:S sh:entailment <http://www.w3.org/ns/entailment/RDFS> .",
+    );
+    let before = engine.snapshot();
+    let shapes = compiled(&before);
+    let after = engine.snapshot();
+    let report = nrese_shacl::validate_changes(
+        &before,
+        &after,
+        &shapes,
+        DEFAULT,
+        &[],
+        &Resources::default(),
+    )
+    .expect("the change's validation");
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("http://www.w3.org/ns/entailment/RDFS")),
+        "{:?}",
+        report.failures
+    );
 }
 
 /// Whether anything applies (the vacuous-pass flag) follows what can fail (SYN-56, B-1406): a

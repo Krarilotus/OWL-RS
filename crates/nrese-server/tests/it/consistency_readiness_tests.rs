@@ -193,3 +193,281 @@ async fn the_check_that_finds_an_owl2_dl_clash_is_one_line_of_the_log() -> TestR
     assert_eq!(log.lines(), Vec::<String>::new(), "a commit");
     Ok(())
 }
+
+/// Spec (docs/spec/reasoning-semantics.md, "Consistency"): beside `consistent`, and only there, the
+/// report says what the word rests on: `rules`, the rules in use found no contradiction, or
+/// `proven`, a check found that the data can all be true together. Where the data import an
+/// ontology that isn't loaded (OWL 2 Structural Specification §3.4), it names it, since the word
+/// then speaks of the loaded data alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn consistent_says_what_it_rests_on_and_which_import_is_missing() -> TestResult {
+    const IMPORT: &str = ":o a owl:Ontology ; owl:imports <http://example.com/absent> .";
+    let plain = ":Dog rdfs:subClassOf :Animal . :rex a :Dog .";
+    let union = ":Dog rdfs:subClassOf [ owl:unionOf ( :Big :Small ) ] . :rex a :Dog .";
+    let ql = StoreConfig::in_memory().with_ql_consistency(QlConsistency::On);
+    let memory = StoreConfig::in_memory;
+    let mut wrong = Vec::new();
+    for (case, config, mode, data, read, due) in [
+        (
+            "rules",
+            memory(),
+            ReasoningMode::Owl2Rl,
+            plain,
+            false,
+            "consistent rules -",
+        ),
+        (
+            "a clash",
+            memory(),
+            ReasoningMode::Owl2Rl,
+            ":A owl:disjointWith :B . :x a :A , :B .",
+            false,
+            "inconsistent - -",
+        ),
+        (
+            "no check asked yet",
+            memory(),
+            ReasoningMode::Owl2Dl,
+            union,
+            false,
+            "consistent rules -",
+        ),
+        (
+            "checked by the engines",
+            memory(),
+            ReasoningMode::Owl2Dl,
+            union,
+            true,
+            "consistent proven -",
+        ),
+        (
+            "decided by the rules alone",
+            memory(),
+            ReasoningMode::Owl2Dl,
+            plain,
+            true,
+            "consistent rules -",
+        ),
+        (
+            "OWL 2 QL's own check",
+            ql,
+            ReasoningMode::Owl2Ql,
+            plain,
+            false,
+            "consistent proven -",
+        ),
+        (
+            "without that check",
+            memory(),
+            ReasoningMode::Owl2Ql,
+            plain,
+            false,
+            "not-assessed - -",
+        ),
+    ] {
+        for (import, missing) in [("", "-"), (IMPORT, "http://example.com/absent")] {
+            // An import that isn't loaded leaves OWL 2 QL's check undecided.
+            let due = match (import, due) {
+                ("", due) => due.to_owned(),
+                (_, due) if case.starts_with("OWL 2 QL") => {
+                    due.replace("consistent proven", "undecided -")
+                }
+                (_, due) if due.starts_with("consistent") => {
+                    due.replace(" -", &format!(" {missing}"))
+                }
+                (_, due) => due.to_owned(),
+            };
+            let app = build_app(loaded(config.clone(), mode, &format!("{data} {import}"))?);
+            if read {
+                let ask = Some((
+                    "query",
+                    "SELECT ?x WHERE { ?x a <http://example.com/Animal> }",
+                ));
+                send(&app, (Method::POST, "/dataset/query"), ask).await?;
+            }
+            let info = readiness(&app).await?.1;
+            let field = |name: &str| info[name].as_str().unwrap_or("-").to_owned();
+            let told = ["consistency", "consistency_ground", "unread_import"]
+                .map(field)
+                .join(" ");
+            if told != due {
+                wrong.push(format!("{case}, import {missing}: {told}, due {due}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// A rebuild's report says what its word rests on too, the rules (as above).
+#[test]
+fn a_rebuilds_report_says_what_consistent_rests_on() -> TestResult {
+    let program = ReasonerConfig::for_mode(ReasoningMode::Owl2Rl).materialised_program();
+    let data = ":o a owl:Ontology ; owl:imports <http://example.com/absent> . :rex a :Dog .";
+    let state = loaded(StoreConfig::in_memory(), ReasoningMode::Owl2Rl, data)?;
+    let report = state
+        .store()
+        .rematerialise(program.expect("a rules program"))?;
+    let told = serde_json::to_value(&report.consistency)?;
+    let due = serde_json::json!({
+        "verdict": "consistent",
+        "causes": [],
+        "ground": "rules",
+    });
+    assert_eq!(told, due);
+    Ok(())
+}
+
+/// Spec (OWL 2 Direct Semantics §2.1, §2.5): `:C` asks each of its instances for a value of `:T`.
+/// Where nothing defines `:T`, a literal of it is all that shows it has one, so a delete of that
+/// literal's statement, which takes away no other axiom, can take the data's last model. `proven`
+/// is therefore never told by the version before; with `xsd:string` for `:T` it is right on both
+/// sides of the delete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_of_the_only_value_of_an_undefined_datatype_proves_nothing() -> TestResult {
+    let mut wrong = Vec::new();
+    for (datatype, declared, due) in [
+        (":T", ":T a rdfs:Datatype .", "consistent rules unknown"),
+        ("xsd:string", "", "consistent proven consistent"),
+    ] {
+        let data = format!(
+            "{declared} :p a owl:DatatypeProperty . :C a owl:Class ; rdfs:subClassOf \
+             [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom {datatype} ] . \
+             :x a :C ; :p \"a\"^^{datatype} ."
+        );
+        let app = build_app(loaded(
+            StoreConfig::in_memory(),
+            ReasoningMode::Owl2Dl,
+            &data,
+        )?);
+        let query = (Method::POST, "/dataset/query");
+        send(&app, query.clone(), Some(("query", READ))).await?;
+        let mut told = vec![readiness(&app).await?.1];
+        let delete = "PREFIX : <http://example.com/> DELETE WHERE { :x :p ?value }";
+        let update = (Method::POST, "/dataset/update");
+        let (code, body) = send(&app, update, Some(("update", delete))).await?;
+        assert!((200..300).contains(&code), "{code}: {body}");
+        told.push(readiness(&app).await?.1);
+        send(&app, query, Some(("query", READ))).await?;
+        told.push(readiness(&app).await?.1);
+        for (when, info) in ["before the delete", "after it", "read after it"]
+            .iter()
+            .zip(told)
+        {
+            let fields = [
+                &info["consistency"],
+                &info["consistency_ground"],
+                &info["dl"]["consistency"],
+            ];
+            let told = fields.map(|field| field.as_str().unwrap_or("-")).join(" ");
+            if told != due {
+                wrong.push(format!("{datatype}, {when}: {told}, due {due}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, "Consistency": `proven` says that the data can all be
+/// true together): on an ontology in OWL 2 RL the rules decide, and they don't judge a value the
+/// store can't represent, nor one of a datatype the ontology names itself. The first three stores
+/// have no model, the fourth has one only if two values nobody knows are one. So the word rests on
+/// `rules` there, also where every value is judged; and a read after a restart, which checks
+/// nothing, leaves OWL 2 DL's own word unknown. Off that profile a check proves it: `proven`, but
+/// for a restart until a read.
+#[tokio::test(flavor = "multi_thread")]
+async fn proven_is_not_told_where_the_rules_alone_decide() -> TestResult {
+    const ONE: &str = ":p a owl:DatatypeProperty , owl:FunctionalProperty .";
+    let digits = "9".repeat(60);
+    let ranged = |range: &str| format!(":p a owl:DatatypeProperty ; rdfs:range xsd:{range} .");
+    let by_rules = "rules consistent, rules consistent, rules consistent, rules unknown, \
+                    rules unknown, rules consistent, rules unknown, rules unknown";
+    let checked = "proven consistent, proven consistent, proven consistent, rules unknown, \
+                   proven consistent, proven consistent, rules unknown, proven consistent";
+    let mut wrong = Vec::new();
+    for (case, schema, values, due) in [
+        (
+            "60 digits under xsd:byte",
+            ranged("byte"),
+            format!(":a :p \"{digits}\"^^xsd:integer ."),
+            by_rules,
+        ),
+        (
+            "19 digits of a second under xsd:integer",
+            ranged("integer"),
+            ":a :p \"2000-01-01T00:00:00.1234567890123456789Z\"^^xsd:dateTime .".to_owned(),
+            by_rules,
+        ),
+        (
+            "two values of 60 digits where one may be",
+            ONE.to_owned(),
+            format!(":a :p \"{digits}\"^^xsd:integer , \"{digits}8\"^^xsd:integer ."),
+            by_rules,
+        ),
+        (
+            "two values of the ontology's own datatype where one may be",
+            ONE.to_owned(),
+            ":a :p \"x\"^^:T , \"y\"^^:T .".to_owned(),
+            by_rules,
+        ),
+        (
+            "a small number under xsd:byte",
+            ranged("byte"),
+            ":a :p 7 .".to_owned(),
+            by_rules,
+        ),
+        (
+            "a union, outside OWL 2 RL",
+            ":A rdfs:subClassOf [ owl:unionOf ( :C :D ) ] .".to_owned(),
+            ":a a :A ; :p 7 .".to_owned(),
+            checked,
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let start = || -> TestResult<axum::Router> {
+            let reasoner = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl);
+            let config = StoreConfig::on_disk(dir.path());
+            let state = test_state_with_store_config(config, PolicyConfig::default(), reasoner)?;
+            Ok(build_app(state))
+        };
+        let write = |text: String| {
+            let prefixes = PREFIXES.replace("@prefix", "PREFIX").replace("> .", ">");
+            format!("{prefixes}{text}")
+        };
+        let insert = write(format!("INSERT DATA {{ {schema} {values} }}"));
+        let another = write("INSERT DATA { :b a :B }".to_owned());
+        let delete = write("DELETE WHERE { :a :p ?value }".to_owned());
+        let mut told = Vec::new();
+        let mut app = start()?;
+        for step in [
+            Some(("update", insert.as_str())),
+            Some(("query", READ)),
+            Some(("update", another.as_str())),
+            None,
+            Some(("query", READ)),
+            Some(("update", delete.as_str())),
+            None,
+            Some(("query", READ)),
+        ] {
+            if let Some((kind, _)) = step {
+                let uri = format!("/dataset/{kind}");
+                let (code, body) = send(&app, (Method::POST, &uri), step).await?;
+                assert!((200..300).contains(&code), "{case}: {code}: {body}");
+            } else {
+                drop(app);
+                app = start()?;
+            }
+            let info = readiness(&app).await?.1;
+            assert_eq!(info["consistency"], "consistent", "{case}: {info}");
+            let words = [&info["consistency_ground"], &info["dl"]["consistency"]];
+            told.push(words.map(|word| word.as_str().unwrap_or("-")).join(" "));
+        }
+        let told = told.join(", ");
+        if told != due {
+            wrong.push(format!("{case}: {told}; due {due}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}

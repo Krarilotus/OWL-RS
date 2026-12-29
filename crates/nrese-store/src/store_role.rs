@@ -61,6 +61,14 @@ pub(crate) fn claim(dir: &Path, role: StoreRole) -> StoreResult<(StoreLock, bool
     }
     let lock = StoreLock::acquire(dir)?;
     check_unfinished_restore(dir)?;
+    // Not a store whose removal is decided, by the path given or where it lies: the next start
+    // would delete what it takes. Other marks hold it, and a start deletes nothing there.
+    crate::image_backup::check_marks(dir, false)?;
+    // What a cut-off change renamed into the folder and this open shows (its settings, its
+    // prefixes) is made durable before it is shown. The names above it wait, as before.
+    if let Err(error) = crate::metadata::sync_dir(dir) {
+        tracing::warn!(dir = %dir.display(), %error, "store folder not synced: what this open shows may not survive a power cut");
+    }
     Ok((lock, says(dir, role)?))
 }
 

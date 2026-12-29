@@ -48,7 +48,7 @@ reason. `fleet results SET-answers` has its report.txt, differences.tsv and answ
 |---|---|---|---|
 | `plain/dump`, `union/dump`, `owl2-rl/dump`, `owl2-ql/dump` | the random data sets of the differential tests ([the dump](../oracle/README.md)); under `union` in two named graphs; under a regime with a few schema statements | reasoning off, off with the union default graph, `owl2-rl`, `owl2-ql` | the tests' random queries |
 | `plain/service` | the same | reasoning off | each query through `SERVICE` to the server itself, held against its own direct answer; its word is compared too |
-| `plain/witness`, `owl2-ql/witness` | a small store each, in `known.toml` | reasoning off, `owl2-ql` | single questions beside the drawn ones |
+| `MODE/witness`, `MODE/witness-since-RELEASE` | a small store each, in `known.toml` | reasoning off, or any regime | single questions beside the drawn ones: what a `write` answers, then a `query`, then the store's `consistency`. Those of a repair say `since` which release has it, and aren't held against an earlier one |
 | `plain/replayed`, `owl2-rl/replayed` | the same by writes: some loaded, the rest inserted, other statements put in and taken out again; no `owl:inverseOf`, as OWL 2 has none for literals | reasoning off, `owl2-rl` | the same, also held against the same data loaded at once |
 | `plain/shipped` | the same as `plain/dump` | as shipped, in memory: only the port, the folder and the reasoning are given beside that | the same |
 | `MODE/grid` | every datatype in up to eight small stores: named, with a value, with an impossible one, beside a class hierarchy | `owl2-dl`, `owl2-rl`, `owl2-ql` | reads, the store's consistency; under `owl2-dl` also `/classification` and `/realisation`; `/explain` in the hierarchy stores |
@@ -69,7 +69,8 @@ The checkout that starts the job makes the cases, once for both sides. Whether a
 - **A server that ends right after an answer has ended on it,** or on the next question if it takes a moment. Where that is
   the next store, the store is loaded and asked all the same. A candidate that can't start, or ended or hung 20 times, isn't
   started again: every later store says "the server ended".
-- **What was late on some of the four servers is asked there once more,** since they share a host. Late again is late.
+- **What was late on some of the four servers is asked there once more,** since they share a host. Late again is late. A case with a
+  write is asked again whole, and only the second try counts: the report names it.
 - **Not compared:** the texts of errors and reasons, the order of rows where the query doesn't fix it, which statements an
   explanation of the same size names, whether it is verified and minimal, and a blank node beyond its own row. Questions neither
   release answered are named and counted, up to a limit in `known.toml`.

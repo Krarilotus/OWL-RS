@@ -773,15 +773,14 @@ fn a_printed_negation_on_a_quarantined_store_is_unsound() {
 fn the_reason_cap_keeps_the_publications_clash() {
     let (store, _) = certificate_record_tests::quarantined(StoreConfig::in_memory());
     let snapshot = store.engine.snapshot();
-    let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Rl);
-    for i in 0..10 {
-        status.incomplete("query", format!("branch {i} is incomplete"));
-    }
     let claim = store.assess(
         Revision::Committed(&snapshot),
-        super::Evidence::Service {
-            status,
-            verdict: None,
+        super::Evidence::Justified {
+            regime: nrese_sparql::Regime::Owl2Rl,
+            mode: crate::reasoning::JustificationMode::One,
+            cut: false,
+            under_dl: false,
+            open: (0..10).map(|i| format!("axiom {i} isn't read")).collect(),
         },
     );
     assert!(claim.header().contains("quarantine"), "{}", claim.header());
@@ -1218,7 +1217,7 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
         &crate::ReadScope::of(None),
         &memory,
         &cancel,
-        |snapshot| {
+        |(snapshot, _)| {
             Ok(store
                 .status_outside_dl(&prepared, None, Revision::Committed(snapshot), None)
                 .into_report())
@@ -1247,7 +1246,7 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
         &restricted,
         &memory,
         &cancel,
-        |snapshot| {
+        |(snapshot, _)| {
             Ok(store
                 .status_outside_dl(&prepared, None, Revision::Committed(snapshot), None)
                 .into_report())
@@ -1823,7 +1822,7 @@ fn a_readers_pending_view_scans_a_key_through_an_alias_of_has_key() {
         &reader,
         &memory,
         &CancellationToken::new(),
-        scan,
+        |(view, _)| scan(view),
     ))
     .expect("the reader's pending view");
     let full = store.engine.snapshot();
@@ -2039,6 +2038,72 @@ fn an_ill_typed_search_stopped_at_an_upper_bound_commit_leaves_the_verdict_for_t
     );
 }
 
+/// Spec: a commit of a valid literal the process has no room to judge is applied, its
+/// consistency not known, and the store goes on answering and writing; with room again, the next
+/// read judges it.
+#[test]
+fn a_literal_without_room_to_judge_is_committed_and_its_consistency_unknown() {
+    use crate::service::test_memory_watch::{long_json, with_little_room};
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    commit(&dl, DATA);
+    let before = store.current_revision();
+    let told = with_little_room(|| {
+        commit(&dl, &format!(":fido rdfs:comment {} .", long_json().0));
+        let told = (status(&store, READ), store.consistency());
+        commit(&dl, ":fido a :Dog .");
+        told
+    });
+    assert_eq!(store.current_revision(), before + 2);
+    assert!(
+        !told.0.starts_with("complete") && told.1 == crate::ConsistencyStatus::Unknown,
+        "without room: {told:?}"
+    );
+    let read = (status(&store, READ), store.consistency());
+    assert!(
+        read.0.starts_with("complete") && read.1 == crate::ConsistencyStatus::Consistent,
+        "with room again: {read:?}"
+    );
+}
+
+/// Spec (`StoreService::entails_dl`: memory's stop ends a check as its refusal, not as an
+/// answer): past the limit for one reading, which the check's own watch takes while the premise's
+/// literals are searched, also where the conclusion, one with a triple term, is left open
+/// without another question. A stopped commit leaves that search to the check.
+#[test]
+fn an_entailment_stopped_while_its_premise_is_judged_is_refused_for_memory() {
+    use crate::StoreError;
+    thread_local!(static PAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    const LIMIT: u64 = 1 << 30;
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    commit(&dl, DATA);
+    with_stopped_witness_search(|| commit(&dl, ":fido a :Dog ."));
+    let name = nrese_rdf::NamedNode::new_unchecked("http://example.com/rex");
+    let inner = nrese_rdf::Triple::new(name.clone(), name.clone(), name.clone());
+    let conclusion = [nrese_rdf::Triple::new(name.clone(), name, inner)];
+    hooks::BEFORE_DL_JUDGED.set(Some(Box::new(|| {
+        // The next poll reads the memory again.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        PAST.set(true);
+    })));
+    let read = || Ok(if PAST.take() { LIMIT + 1 } else { 0 });
+    let result =
+        crate::service::test_memory_watch::with(LIMIT, read, || store.entails_dl(&conclusion));
+    hooks::BEFORE_DL_JUDGED.set(None);
+    assert!(!PAST.get(), "premise: a watch took the reading");
+    assert!(
+        matches!(result, Err(StoreError::ProcessMemoryLimit { limit: LIMIT })),
+        "{:?}",
+        result.map(|r| r.answer)
+    );
+    let answered = store.entails_dl(&conclusion).expect("answered").answer;
+    assert!(
+        matches!(answered, crate::dl::entailment::Entailed::Unknown(_)),
+        "with room it is left open: {answered:?}"
+    );
+}
+
 /// Let the reasoning and bounds finish, then stop the commit's witness search. The revision
 /// has no verdict. Once memory is readable, its next read searches and is complete and consistent.
 fn check_stopped_dl_commit(data: &str, route: &str) {
@@ -2097,7 +2162,7 @@ fn a_dl_read_does_not_record_consistency_for_an_ill_typed_literal() {
     let snapshot = store.engine().snapshot();
     let witness = super::Certificate::of(&snapshot)
         .expect("the read has a certified revision")
-        .ill_typed(&snapshot, &|| false)
+        .ill_typed(&snapshot, &|| false, None)
         .flatten();
     assert!(
         witness.is_some(),
@@ -2142,6 +2207,69 @@ fn a_dl_witness_search_is_shared_when_the_last_ill_typed_literal_is_removed() {
     assert_eq!(recorded.consistency.verdict, crate::dl::Verdict::Consistent);
     assert_eq!(store.consistency(), crate::ConsistencyStatus::Consistent);
     assert!(status(&store, READ).starts_with("complete"));
+}
+
+/// Spec (*OWL 2 Direct Semantics*: annotations have no meaning; *Mapping to RDF* Table 10: which
+/// statements are annotations): outside `owl2-dl` a literal of no value counts where an axiom
+/// holds it. The value of a property nothing declares is a data assertion's, but for a header's
+/// and an annotated axiom's.
+#[test]
+fn a_literal_of_no_value_counts_where_an_axiom_holds_it() {
+    let bad = "\"abc\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let mut wrong = Vec::new();
+    for (case, data, counts) in [
+        ("a label", format!(":a rdfs:label {bad} ."), false),
+        (
+            "an annotation property",
+            format!(":p a owl:AnnotationProperty . :a :p {bad} ."),
+            false,
+        ),
+        (
+            "a data property",
+            format!(":p a owl:DatatypeProperty . :a :p {bad} ."),
+            true,
+        ),
+        ("an undeclared property", format!(":a :p {bad} ."), true),
+        (
+            "a header by an undeclared property",
+            format!(":o a owl:Ontology ; :p {bad} ."),
+            false,
+        ),
+        (
+            "an annotated axiom",
+            format!(
+                ":A rdfs:subClassOf :B . _:x a owl:Axiom ; owl:annotatedSource :A ; \
+                 owl:annotatedProperty rdfs:subClassOf ; owl:annotatedTarget :B ; :p {bad} ."
+            ),
+            false,
+        ),
+        (
+            "a restriction's value",
+            format!(
+                ":p a owl:DatatypeProperty . :A rdfs:subClassOf \
+                 [ a owl:Restriction ; owl:onProperty :p ; owl:hasValue {bad} ] ."
+            ),
+            true,
+        ),
+        (
+            "a label and a data property",
+            format!(":p a owl:DatatypeProperty . :a rdfs:label {bad} ; :p {bad} ."),
+            true,
+        ),
+    ] {
+        // Whether the list of classes is complete: beside a number, which no case minds, and beside
+        // the literal.
+        let told = [data.replace("abc", "29"), data].map(|data| {
+            let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+            commit(&pipeline(&store, ReasoningMode::Owl2Rl), &data);
+            let report = store.classify(&crate::ReadScope::All).expect("the classes");
+            report.complete()
+        });
+        if told != [true, !counts] {
+            wrong.push(format!("{case}: {told:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Even if the tableau finds a model, the commit gate must withhold consistency when its
@@ -2290,7 +2418,7 @@ fn an_ill_typed_search_past_deleted_occurrences_stops_within_its_poll() {
         asked.set(asked.get() + 1);
         asked.get() > 1
     };
-    let found = crate::dl::query::ill_typed_after(&tx, Some(any.object), &stop);
+    let found = crate::dl::query::ill_typed_after(&tx, Some(any.object), &stop, None).ok();
     assert_eq!((found, asked.get()), (None, 2), "found, and the stop asked");
 }
 
@@ -2546,4 +2674,33 @@ fn a_rebuild_tells_the_quarantine_it_published_whatever_follows_it() {
     let told = told.0.lock().unwrap();
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("the data is inconsistent"), "{told:?}");
+}
+
+/// Spec (`StoreService::classify_until`: "one it runs itself stops at `stop` and answers
+/// incomplete"): a report whose request ends once the ontology is read isn't told `complete`,
+/// neither the first of a revision nor one that finds the lists kept.
+#[test]
+fn a_report_stopped_after_the_ontology_is_read_is_not_told_complete() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    for (case, kept) in [("the first", false), ("with the lists kept", true)] {
+        let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+        let data = ":o a owl:Ontology . :A rdfs:subClassOf :B . :o :note \"abc\"^^<http://www.w3.org/2001/XMLSchema#integer> .";
+        commit(&pipeline(&store, ReasoningMode::Owl2Rl), data);
+        let ended = Arc::new(AtomicBool::new(false));
+        if kept {
+            let report = store.classify(&crate::ReadScope::All).expect("the classes");
+            assert!(report.complete(), "{case}: {:?}", report.incomplete);
+            // A version of its own beside the kept lists, as a new registration leaves.
+            store.use_dl(false, false);
+        }
+        let end = Arc::clone(&ended);
+        hooks::AFTER_ONTOLOGY.set(Some(Box::new(move || end.store(true, Relaxed))));
+        let report = store.classify_until(&crate::ReadScope::All, &|| ended.load(Relaxed));
+        drop(hooks::AFTER_ONTOLOGY.take());
+        let complete = report.is_ok_and(|report| report.complete());
+        assert!(
+            !(ended.load(Relaxed) && complete),
+            "{case}: complete after its end"
+        );
+    }
 }

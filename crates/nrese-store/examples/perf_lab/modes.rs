@@ -2,11 +2,13 @@
 //! commits through the mutation pipeline with readers alongside, clients running the query
 //! set concurrently, blank-node canonicalisation, and Turtle parsing alone.
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use nrese_engine::{QuadPattern, ReadModel};
 use nrese_store::{
     CancellationToken, MutationCommand, MutationPipeline, MutationTicket, PreparedQuery, ReadScope,
     Requester, ShaclGate, ShaclValidation, ShaclValidationRequest, SparqlUpdateRequest,
@@ -29,14 +31,84 @@ fn at_share(sorted: &[Duration], share: f64) -> f64 {
     time.map_or(0.0, |time| time.as_secs_f64() * 1e3)
 }
 
-/// Readers cycling through `queries` until `stop`, each from its own offset; their
-/// latencies.
+/// Counts the objects of a JSON answer as it is written, discarding the data: the work of a
+/// [`CountingSink`], so that a reader's time stays comparable with an earlier perf lab's.
+#[derive(Default)]
+struct ObjectSink(u64);
+
+impl Write for ObjectSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.iter().filter(|&&b| b == b'{').count() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// How many variables `query` names in its head, where the rows of its answer can be counted by
+/// [`rows`]: `SELECT ?a ?b WHERE`, nothing computed.
+fn named(query: &str) -> Option<u64> {
+    let (head, _) = query.split_once("WHERE")?;
+    let variables = head.matches('?').count() as u64;
+    (variables > 0 && !head.contains('(')).then_some(variables)
+}
+
+/// The rows of `query`'s JSON answer of so many `objects`: three enclose the rows, and a row is one
+/// and holds one for each variable. None where they don't come out even (a row without a value for each).
+fn rows(query: &str, objects: u64) -> Option<u64> {
+    let each = 1 + named(query)?;
+    let inner = objects.checked_sub(3)?;
+    (inner % each == 0).then_some(inner / each)
+}
+
+/// What readers saw: their latencies, and the fewest and the most objects in each query's answers.
+struct Reads {
+    times: Vec<Duration>,
+    objects: Vec<(u64, u64)>,
+}
+
+impl Reads {
+    fn of(queries: usize) -> Self {
+        Self {
+            times: Vec::new(),
+            objects: vec![(u64::MAX, 0); queries],
+        }
+    }
+
+    fn saw(&mut self, query: usize, (least, most): (u64, u64)) {
+        let seen = &mut self.objects[query];
+        *seen = (seen.0.min(least), seen.1.max(most));
+    }
+
+    fn add(&mut self, other: Self) {
+        self.times.extend(other.times);
+        for (query, seen) in other.objects.into_iter().enumerate() {
+            self.saw(query, seen);
+        }
+    }
+
+    /// One read of each query by this thread, untimed.
+    fn read_each(&mut self, store: &StoreService, queries: &[PreparedQuery]) -> Result<(), String> {
+        for (query, prepared) in queries.iter().enumerate() {
+            let mut sink = ObjectSink::default();
+            store
+                .run_query(prepared, &CancellationToken::new(), &mut sink)
+                .map_err(|e| e.to_string())?;
+            self.saw(query, (sink.0, sink.0));
+        }
+        Ok(())
+    }
+}
+
+/// Readers cycling through `queries` until `stop`, each from its own offset, and what they saw.
 fn spawn_readers(
     store: &Arc<StoreService>,
     queries: &[String],
     readers: usize,
     stop: &Arc<AtomicBool>,
-) -> Vec<std::thread::JoinHandle<Result<Vec<Duration>, String>>> {
+) -> Vec<std::thread::JoinHandle<Result<Reads, String>>> {
     (0..readers)
         .map(|reader| {
             let (store, stop) = (Arc::clone(store), Arc::clone(stop));
@@ -47,38 +119,49 @@ fn spawn_readers(
                     .map(|q| PreparedQuery::parse(&crate::request(q)))
                     .collect::<Result<_, _>>()
                     .map_err(|e| e.to_string())?;
-                let mut times = Vec::new();
+                let mut reads = Reads::of(prepared.len());
                 let mut i = reader;
                 while !stop.load(Ordering::Relaxed) && !prepared.is_empty() {
+                    let query = i % prepared.len();
+                    let mut sink = ObjectSink::default();
                     let started = Instant::now();
                     store
-                        .run_query(
-                            &prepared[i % prepared.len()],
-                            &CancellationToken::new(),
-                            &mut CountingSink::default(),
-                        )
+                        .run_query(&prepared[query], &CancellationToken::new(), &mut sink)
                         .map_err(|e| e.to_string())?;
-                    times.push(started.elapsed());
+                    reads.times.push(started.elapsed());
+                    reads.saw(query, (sink.0, sink.0));
                     i += 1;
                 }
-                Ok(times)
+                Ok(reads)
             })
         })
         .collect()
 }
 
 fn join_readers(
-    handles: Vec<std::thread::JoinHandle<Result<Vec<Duration>, String>>>,
-) -> Result<Vec<Duration>, String> {
-    let mut all = Vec::new();
+    handles: Vec<std::thread::JoinHandle<Result<Reads, String>>>,
+    queries: usize,
+) -> Result<Reads, String> {
+    let mut all = Reads::of(queries);
     for handle in handles {
-        all.extend(
-            handle
-                .join()
-                .map_err(|_| "a reader panicked".to_owned())??,
-        );
+        let one = handle
+            .join()
+            .map_err(|_| "a reader panicked".to_owned())??;
+        all.add(one);
     }
     Ok(all)
+}
+
+/// `commits.read_rows`: the fewest and the most rows of each query (by its `names`) that a read found.
+fn read_rows(names: &[String], queries: &[String], reads: &Reads) -> String {
+    let members = names.iter().zip(queries).zip(&reads.objects);
+    let members = members.filter_map(|((name, query), &(least, most))| {
+        let (least, most) = (rows(query, least)?, rows(query, most)?);
+        Some(format!(
+            "\"{name}\": {{\"least\": {least}, \"most\": {most}}}"
+        ))
+    });
+    members.collect::<Vec<_>>().join(", ")
 }
 
 /// The store a query set was measured on (`--then-commits`): as loaded, or as a file's commits
@@ -160,13 +243,15 @@ impl State {
 }
 
 /// The commits applied, those that moved the store's revision, and those of them that the SHACL
-/// gate checked, by the receipt each left: an update that changes nothing leaves the one before.
+/// gate checked or found no active shape for, by the receipt each left: an update that changes
+/// nothing leaves the one before.
 /// `kept`: whether the store has receipts at all.
 #[derive(Default)]
 pub struct Receipts {
     pub commits: usize,
     pub moved: usize,
     pub checked: usize,
+    pub without_shapes: usize,
     pub kept: bool,
 }
 
@@ -210,7 +295,8 @@ pub fn verdict(failed: &[String], kept: bool) -> String {
 /// The `gate` section, after the commits of `receipts`: whether the SHACL gate did what `policy`
 /// says. `proof` is `held`, or says which of three points failed:
 /// 1. the receipts: every commit changed the store, and was checked under a gate that is on, none
-///    under one that is off;
+///    under one that is off. With the second of `probes` the commits may take the last active
+///    shape away, which leaves the gate nothing to check with, and the receipt says so;
 /// 2. the update of the first of `probes`, which violates a shape: refused at its node, the first
 ///    it names, or let through by a gate that is off; and that of the second, which violated a
 ///    shape until the commits changed it: let through. One let through must change the store;
@@ -230,10 +316,12 @@ pub fn gate(
         commits,
         moved,
         checked,
+        without_shapes,
         kept,
     } = *receipts;
     let mut failed = Vec::new();
-    if moved != commits || (kept && checked != if on { commits } else { 0 }) {
+    let answered = checked + usize::from(probes[1].is_some()) * without_shapes;
+    if moved != commits || (kept && answered != if on { commits } else { 0 }) {
         failed.push(format!(
             "1 the receipts: {checked} of {commits} commits checked, {moved} changed the store"
         ));
@@ -298,6 +386,26 @@ pub fn gate(
     ))
 }
 
+/// How many asserted statements a reader finds in the store, one by one ([`agreed`] with the store's
+/// own number).
+fn statements(store: &StoreService) -> Result<u64, Box<dyn std::error::Error>> {
+    let snapshot = store.read_snapshot(None)?;
+    let all = snapshot.quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all());
+    let said = snapshot.len_in(ReadModel::Asserted);
+    Ok(agreed(all.count() as u64, said)?)
+}
+
+/// The statements a read `found`, where the store `said` the same number. A merge and a checkpoint
+/// carry the store's number over unread: where the two differ, a write was counted and lost.
+fn agreed(found: u64, said: u64) -> Result<u64, String> {
+    match found == said {
+        true => Ok(found),
+        false => Err(format!(
+            "a read finds {found} statements, the store says {said}"
+        )),
+    }
+}
+
 /// Applies every line of `file` (one SPARQL update each) as a commit through `pipeline`,
 /// with `readers` threads running `queries` meanwhile. The `commits` section: commit and read
 /// latencies, whether every commit was maintained incrementally (no full rematerialisation
@@ -308,10 +416,16 @@ pub fn gate(
 /// lags behind its commit finds too few after the ones and too many after the others. `receipts`
 /// counts the commits and those the SHACL gate checked, read after each commit's time is taken.
 /// `watch` sees each commit's syncs of a file's data, and probes the disk between the commits.
+/// Without reasoning, `statements_after_adding`: the store's own number of asserted statements before
+/// the first commit that doesn't insert (one addition, between two commits' times), and
+/// `statements_after`: those a read finds once the readers have stopped ([`statements`]); and
+/// [`read_rows`] of the readers' reads and of this thread's own at those two moments, so that a query
+/// is read with all that the commits add, whether a reader came by or not. Neither for a query set
+/// whose rows can't be counted ([`named`]).
 pub fn commits(
     pipeline: &MutationPipeline,
     file: &Path,
-    queries: &[String],
+    (names, queries): (&[String], &[String]),
     readers: usize,
     first_read: bool,
     mut receipts: Option<&mut Receipts>,
@@ -339,6 +453,15 @@ pub fn commits(
     let (mut times, mut inserted, mut deleted, mut rounds) = (Vec::new(), 0u64, 0u64, 0usize);
     // The maintenance's work over the commits, in counts (equality cases compare these).
     let mut work = [0u64; 9];
+    let counted = pipeline.reasoner().mode() == nrese_reasoner::ReasoningMode::Disabled;
+    let mut added = None;
+    let rows_counted = counted && queries.iter().all(|q| named(q).is_some());
+    let mut own = Reads::of(queries.len());
+    let own_queries: Vec<PreparedQuery> = queries
+        .iter()
+        .filter(|_| rows_counted)
+        .map(|q| PreparedQuery::parse(&crate::request(q)))
+        .collect::<Result<_, _>>()?;
     let started = Instant::now();
     let mut failure = None;
     let mut revision = store.current_revision();
@@ -346,6 +469,10 @@ pub fn commits(
         receipts.kept = receipt(&store) != format!("{NoReceipt:?}");
     }
     for update in &updates {
+        if counted && added.is_none() && !update.starts_with("INSERT") {
+            added = Some(store.read_snapshot(None)?.len_in(ReadModel::Asserted));
+            own.read_each(&store, &own_queries)?;
+        }
         let syncs_before = crate::disk::syncs();
         let at = Instant::now();
         match pipeline.apply(
@@ -366,10 +493,11 @@ pub fn commits(
         if let Some(receipts) = &mut receipts {
             let before = std::mem::replace(&mut revision, store.current_revision());
             let moved = revision != before;
-            let checked = receipt(&store) == "Checked";
+            let receipt = receipt(&store);
             receipts.commits += 1;
             receipts.moved += usize::from(moved);
-            receipts.checked += usize::from(moved && checked);
+            receipts.checked += usize::from(moved && receipt == "Checked");
+            receipts.without_shapes += usize::from(moved && receipt == "Marked(NoShapes)");
         }
         if !after.is_empty() {
             let query = &after[first_reads.len() % after.len()];
@@ -415,7 +543,22 @@ pub fn commits(
     // Written by the time the commits ended, before the readers stop: overlapping both.
     let checkpoints = store.engine_stats().checkpoints - checkpoints_before;
     stop.store(true, Ordering::Relaxed);
-    let mut reads = join_readers(handles)?;
+    let mut reads = join_readers(handles, queries.len())?;
+    let mut kept = String::new();
+    if counted {
+        let left = statements(&store)?;
+        let adding = added.unwrap_or(left);
+        own.read_each(&store, &own_queries)?;
+        reads.add(own);
+        let read_rows = match rows_counted {
+            true => read_rows(names, queries, &reads),
+            false => String::new(),
+        };
+        kept = format!(
+            "\"statements_after_adding\": {adding}, \"statements_after\": {left}, \"read_rows\": {{{read_rows}}}, "
+        );
+    }
+    let mut reads = reads.times;
     let read_qps = reads.len() as f64 / whole.as_secs_f64();
     let incremental = store.last_materialisation().map(|m| m.revision) == rematerialised_before;
     let (p50, p99, max) = percentiles(&mut times);
@@ -450,7 +593,7 @@ pub fn commits(
          \"inferred_inserted\": {inserted}, \"inferred_deleted\": {deleted}, \"max_rounds\": {rounds}, \
          \"incremental\": {incremental}, \"readers\": {readers}, \"reads\": {}, \"read_p50_ms\": {r50:.TIME_DIGITS$}, \
          \"read_p99_ms\": {r99:.TIME_DIGITS$}, \"read_qps\": {read_qps:.1}, \"checkpoints\": {checkpoints}, \
-         \"samples_ms\": [{}], \"work\": {{{}}}{}}}",
+         {kept}\"samples_ms\": [{}], \"work\": {{{}}}{}}}",
         times.len(),
         whole.as_secs_f64(),
         reads.len(),
@@ -507,7 +650,7 @@ pub fn clients(
     let handles = spawn_readers(store, queries, clients, &stop);
     std::thread::sleep(duration);
     stop.store(true, Ordering::Relaxed);
-    let mut times = join_readers(handles)?;
+    let mut times = join_readers(handles, queries.len())?.times;
     let qps = times.len() as f64 / duration.as_secs_f64();
     let (p50, p99, max) = percentiles(&mut times);
     eprintln!(
@@ -984,7 +1127,6 @@ pub fn catch_up<E: std::error::Error + 'static>(
 
 /// Every asserted statement `snapshot` holds, decoded, as N-Quads lines, sorted.
 pub fn contents(snapshot: &nrese_engine::Snapshot) -> Result<Vec<String>, String> {
-    use nrese_engine::{QuadPattern, ReadModel};
     let mut lines = snapshot
         .quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all())
         .map(|q| {
@@ -1131,23 +1273,43 @@ pub fn upload(
 #[cfg(test)]
 mod commit_tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
-    use nrese_store::{MutationPipeline, StoreConfig, StoreService};
+    use nrese_store::{
+        MutationCommand, MutationPipeline, MutationTicket, Requester, SparqlUpdateRequest,
+        StoreConfig, StoreService,
+    };
+
+    use super::{agreed, rows, spawn_readers};
 
     const EX: &str = "http://example.org/fast/";
 
-    /// `updates`, one commit each, on an empty store under OWL 2 RL, `query` read after each:
-    /// the report's sections.
-    fn run(name: &str, updates: &[String], query: Option<String>) -> serde_json::Value {
+    /// `updates`, one commit each, on an empty store under `mode`, `query` read after each: the
+    /// report's sections.
+    fn run(
+        name: &str,
+        mode: ReasoningMode,
+        updates: &[String],
+        query: Option<String>,
+    ) -> serde_json::Value {
         let store = StoreService::new(StoreConfig::in_memory()).expect("an in-memory store");
-        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Rl));
+        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(mode));
         let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(reasoner));
         let file = std::env::temp_dir().join(format!("nrese-{name}-{}.ru", std::process::id()));
         std::fs::write(&file, updates.join("\n")).expect("the updates written");
         let queries: Vec<String> = query.into_iter().collect();
         let first_read = !queries.is_empty();
-        let measured = super::commits(&pipeline, &file, &queries, 0, first_read, None, None);
+        let measured = super::commits(
+            &pipeline,
+            &file,
+            (&["q".to_owned()], &queries),
+            0,
+            first_read,
+            None,
+            None,
+        );
         std::fs::remove_file(&file).expect("the updates removed");
         let sections = measured.expect("measured").into_iter();
         let section = |json: String| serde_json::from_str(&json).expect("a JSON object");
@@ -1165,6 +1327,7 @@ mod commit_tests {
         );
         let sections = run(
             "first-read",
+            ReasoningMode::Owl2Rl,
             &[
                 format!(
                     "INSERT DATA {{ {member} {sub} <{EX}worksWith> . <{EX}x> {member} <{EX}d> }}"
@@ -1188,11 +1351,100 @@ mod commit_tests {
         assert_eq!(sections["commits"]["commits"], 3);
     }
 
+    /// Two readers of a query: the fewest and the most rows of either. Then rows out of objects, for
+    /// one variable, two, a query of none by name, and an answer in which a row lacks a value.
+    #[test]
+    fn the_readers_fewest_and_most_rows_are_kept() {
+        let mut seen = super::Reads::of(1);
+        seen.saw(0, (803, 843));
+        seen.saw(0, (801, 803));
+        assert_eq!(seen.objects, [(801, 843)]);
+        let one = "SELECT ?s WHERE { ?s ?p ?o }";
+        assert_eq!((rows(one, 801), rows(one, 843)), (Some(399), Some(420)));
+        assert_eq!(rows("SELECT ?s ?o WHERE { ?s ?p ?o }", 9), Some(2));
+        assert_eq!(rows("SELECT * WHERE { ?s ?p ?o }", 9), None);
+        assert_eq!((rows(one, 804), rows(one, 2)), (None, None));
+        assert_eq!(rows("SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }", 5), None);
+    }
+
+    /// What the readers found themselves, apart from the lab's own reads: a store of three statements.
+    #[test]
+    fn a_reader_s_own_answers_are_counted() {
+        let store = StoreService::new(StoreConfig::in_memory()).expect("an in-memory store");
+        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
+        let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(reasoner));
+        let insert = format!("INSERT DATA {{ <{EX}a> <{EX}p> <{EX}b>, <{EX}c>, <{EX}d> }}");
+        let insert = MutationCommand::Update(SparqlUpdateRequest::new(insert));
+        pipeline
+            .apply(insert, &Requester::all(), &MutationTicket::new())
+            .expect("inserted");
+        let queries = ["SELECT ?o WHERE { ?s ?p ?o }".to_owned()];
+        let mut reads = super::Reads::of(1);
+        while reads.times.is_empty() {
+            let stop = Arc::new(AtomicBool::new(false));
+            let readers = spawn_readers(pipeline.store(), &queries, 2, &stop);
+            std::thread::sleep(Duration::from_millis(5));
+            stop.store(true, Ordering::Relaxed);
+            reads.add(super::join_readers(readers, 1).expect("the readers' reads"));
+        }
+        let (least, most) = reads.objects[0];
+        assert_eq!(
+            (rows(&queries[0], least), rows(&queries[0], most)),
+            (Some(3), Some(3))
+        );
+    }
+
+    #[test]
+    fn a_counted_statement_that_a_read_does_not_find_ends_the_run() {
+        assert_eq!(agreed(6, 6), Ok(6));
+        assert!(agreed(6, 7).is_err());
+        assert!(agreed(7, 6).is_err());
+    }
+
+    #[test]
+    fn the_statements_are_counted_after_the_adding_commits_and_after_the_last() {
+        // Added and removed again: a lost insert and its lost delete leave no trace at the end, so
+        // the count between them shows it. What was there before, and stays, counts in both.
+        let said = |verb: &str, s: u64| format!("{verb} DATA {{ <{EX}s{s}> <{EX}p> 1, 2 }}");
+        let all = [
+            said("INSERT", 0),
+            said("INSERT", 1),
+            said("INSERT", 2),
+            said("DELETE", 1),
+            said("DELETE", 2),
+        ];
+        for (updates, adding, last) in [(&all[..], 6, 2), (&all[..3], 6, 6), (&all[..4], 6, 4)] {
+            let commits = &run("counted", ReasoningMode::Disabled, updates, None)["commits"];
+            let n = updates.len();
+            assert_eq!(commits["commits"], n);
+            assert_eq!(commits["statements_after_adding"], adding, "of {n}");
+            assert_eq!(commits["statements_after"], last, "of {n}");
+        }
+        // The lab's own two reads, where no reader ran: all that was added, and what is left.
+        let query = Some("SELECT ?s ?o WHERE { ?s ?p ?o }".to_owned());
+        let commits = &run("read", ReasoningMode::Disabled, &all, query)["commits"];
+        assert_eq!(
+            commits["read_rows"]["q"],
+            serde_json::json!({"least": 2, "most": 6})
+        );
+        // A query that computes its value has no rows to count, and nothing is read for it.
+        let query = Some("SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }".to_owned());
+        let commits = &run("computed", ReasoningMode::Disabled, &all, query)["commits"];
+        assert_eq!(commits["read_rows"], serde_json::json!({}));
+        // Under rules the closure is checked instead.
+        let commits = &run("uncounted", ReasoningMode::Owl2Rl, &all, None)["commits"];
+        assert_eq!(commits["commits"], 5);
+        assert!(commits["statements_after_adding"].is_null());
+        assert!(commits["statements_after"].is_null());
+        assert!(commits["read_rows"].is_null());
+    }
+
     #[test]
     fn a_refused_commit_s_time_is_its_own_reading_and_no_commit_s() {
         let disjoint = "<http://www.w3.org/2002/07/owl#disjointWith>";
         let sections = run(
             "refused",
+            ReasoningMode::Owl2Rl,
             &[
                 format!("INSERT DATA {{ <{EX}A> {disjoint} <{EX}B> . <{EX}x> a <{EX}A> }}"),
                 format!("INSERT DATA {{ <{EX}x> a <{EX}B> }}"),
@@ -1313,7 +1565,8 @@ mod gate_tests {
         format!("INSERT DATA {{ GRAPH <{graph}> {{ <e:S> {off} }} }}")
     }
 
-    /// Spec: the proof holds when every commit was checked with the gate on and none with it off,
+    /// Spec: the proof holds when every commit was checked with the gate on, but for the one that
+    /// switches the last shape off and says so by its receipt, and none with it off,
     /// when the gate refuses an update that violates a shape at its node, or lets it through where
     /// it is off or the commits switched the shape off, and when a validation of the whole store
     /// finds after the commits exactly what it found before, an old violation included.
@@ -1325,7 +1578,7 @@ mod gate_tests {
             ("on", "enforce", "", TWO, REFUSED, (2, 2, 0)),
             ("off", "off", "", TWO, REFUSED, (2, 0, 0)),
             ("old", "enforce", OLD, touched, REFUSED, (2, 2, 1)),
-            ("switched", "enforce", "", off.as_str(), PASSES, (1, 1, 0)),
+            ("switched", "enforce", "", off.as_str(), PASSES, (1, 0, 0)),
         ] {
             let gate = gate(name, policy, more, commits, probe);
             assert_eq!(gate["proof"], "held", "{name}: {gate}");
@@ -1379,12 +1632,14 @@ mod gate_tests {
         assert_eq!(proofs, ["failed: 1", "failed: 1", "failed: 2", "failed: 2"]);
     }
 
-    /// Spec: a proof that fails says which point did.
+    /// Spec: a proof that fails says which point did; that the last shape is gone is a failure where
+    /// the run doesn't say that its commits change the shapes.
     #[test]
     fn a_proof_that_fails_names_the_point() {
         let harmless = ("--gate-probe", "INSERT DATA { <e:a> <e:note> 2 }");
         let elsewhere = "INSERT DATA { <e:a> <e:note> 2 . <e:new> a <e:Person> }";
         let nameless = NAMELESS.replace("new", "newer");
+        let off = switched_off();
         for (name, policy, commits, probe, point) in [
             ("harmless", "enforce", TWO, harmless, "2 the update"),
             (
@@ -1395,6 +1650,7 @@ mod gate_tests {
                 "2 the update",
             ),
             ("still-on", "enforce", TWO, PASSES, "2 the update"),
+            ("gone", "enforce", off.as_str(), REFUSED, "1 the receipts"),
             ("violated", "off", nameless.as_str(), REFUSED, "3 the data"),
         ] {
             let gate = gate(name, policy, "", commits, probe);
@@ -1412,6 +1668,7 @@ mod gate_tests {
             moved: 2,
             checked: 1,
             kept: true,
+            ..Default::default()
         };
         let gate = super::gate(&pipeline, ShaclGate::Off, &receipts, None, [None, None])
             .expect("measured");

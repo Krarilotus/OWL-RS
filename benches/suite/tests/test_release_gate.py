@@ -1481,8 +1481,11 @@ class Verdicts(unittest.TestCase):
                                             {"sweep": 0, "repeat": 0, "cache": "warm"})
             o.update(exit=0, checks=[], routes=[])
             return [{**record(case="parse-large", samples=o["samples"]), "observations": [o], "counters": o["counters"]}]
-        summary = run_gate(passes(records_of, sides=("base", "cand")), sides=("cand", "base"), require=("base",))
+        summary = run_gate(passes(records_of, sides=("base", "cand")), sides=("cand", "base"), require=("base",),
+                           catalog=[{**case, "timed_only": "it runs no query"}])
         self.assertEqual(summary["blocking"], [])
+        # Its answer is judged by no check, and the row says so (benches/cases/README.md, "Answers before time").
+        self.assertIn("timed only, no check judges its answer: it runs no query", summary["comparisons"]["base"]["parse-large"]["notes"])
         time = summary["comparisons"]["base"]["parse-large"]["dimensions"]["time/union-500"]
         self.assertAlmostEqual(time["ratio"], 0.851 / 1.107)  # the medians of the recorded samples
         self.assertTrue(summary["passed"])
@@ -3467,7 +3470,7 @@ class MeasurementSides(unittest.TestCase):
 
     def without_flock(self, tmp: Path) -> str:
         """A PATH of this one's commands but flock, as on a host without it (Git Bash): ns.sh then
-        locks with suitekit/lock.py."""
+        locks with suitekit/lock.py. A program that this user may not read is left out."""
         if shutil.which("flock") is None:
             return os.environ.get("PATH", "")
         farm = tmp / "no-flock"
@@ -3475,7 +3478,7 @@ class MeasurementSides(unittest.TestCase):
         for entry in os.environ.get("PATH", "").split(os.pathsep):
             for name in os.listdir(entry) if os.path.isdir(entry) else ():
                 target = Path(entry, name)
-                if name != "flock" and not os.path.lexists(farm / name) and target.is_file() \
+                if name != "flock" and not os.path.lexists(farm / name) and os.path.isfile(target) \
                         and os.access(target, os.X_OK):
                     (farm / name).symlink_to(target)
         return farm.as_posix()

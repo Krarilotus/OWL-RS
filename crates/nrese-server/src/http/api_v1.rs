@@ -173,7 +173,7 @@ fn reasons_with(
     request_body(content = Option<crate::repository_config::RepositorySettings>, description = "Its settings; none for the server's"),
     responses((status = 201, description = "Created: its `id` and `path`", body = serde_json::Value, headers(("Location"))),
         (status = 400, description = "Invalid id or settings", body = crate::http::openapi::Problem), (status = 404, description = "Administration is switched off in this deployment", body = crate::http::openapi::Problem),
-        (status = 409, description = "It exists already, or is being created or removed", body = crate::http::openapi::Problem)))]
+        (status = 409, description = "It exists already or is being created or removed; its directory holds something else, or an earlier try's leftover that can't be deleted; or the folder of repositories isn't this server's to change (another server holds its lock, or this one couldn't take it at its start)", body = crate::http::openapi::Problem)))]
 /// Creates repository `id`, empty, with the settings in the JSON body (`title`,
 /// `reasoning` by mode name, `rules`; an empty body for the server's): 201 with its path,
 /// 409 if it exists.
@@ -207,7 +207,7 @@ pub async fn repository_put(
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}", tag = "repositories", params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)")),
     responses((status = 204, description = "Removed with its data"),
         (status = 400, description = "The default repository stays", body = crate::http::openapi::Problem), (status = 404, description = "No such repository", body = crate::http::openapi::Problem),
-        (status = 409, description = "It is being created or removed", body = crate::http::openapi::Problem)))]
+        (status = 409, description = "It is being created or removed; or the folder of repositories isn't this server's to change (this one couldn't take its lock at its start, and a lock file is there)", body = crate::http::openapi::Problem)))]
 /// Removes repository `id` and its data; the default repository stays.
 pub async fn repository_delete(
     authenticated: crate::auth::Authenticated,
@@ -760,6 +760,9 @@ struct ReasoningConsistency {
     verdict: &'static str,
     /// Causes recorded by the assessment.
     causes: Vec<&'static str>,
+    /// Beside `consistent`, what it rests on: `rules` or `proven`, as in the repository's info.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ground: Option<&'static str>,
 }
 
 #[derive(Clone, Serialize, utoipa::ToSchema)]
@@ -786,6 +789,7 @@ impl From<&nrese_store::MaterialisationReport> for ReasoningRun {
             consistency: ReasoningConsistency {
                 verdict: report.consistency.verdict,
                 causes: report.consistency.causes.clone(),
+                ground: report.consistency.ground,
             },
             violations: report.violations,
             violations_at_least: report.violations_at_least,
@@ -850,6 +854,11 @@ struct ImportReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     examples: Vec<QuarantineExample>,
     elapsed_ms: u128,
+    /// Why the stored shapes don't compile, as they are when the report is written and whichever
+    /// write stored them: while the SHACL gate is on, data writes are refused until the shapes
+    /// graph is repaired or cleared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shapes_problem: Option<String>,
     /// The inferences recomputed after the load, where the repository reasons.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<ReasoningRun>,
@@ -1027,7 +1036,8 @@ pub async fn import(
         super::mutation::publication_headers(state.store().config().shacl_gate, true, load);
     let response = match outcome {
         Ok(Ok((loaded, reasoning))) => {
-            Json(import_report(&loaded, reasoning.as_ref(), load)).into_response()
+            let store = state.store();
+            Json(import_report(&store, &loaded, reasoning.as_ref(), load)).into_response()
         }
         Ok(Err(issue)) => {
             let error = match issue.as_ref() {
@@ -1173,6 +1183,7 @@ fn import_worker(
 }
 
 fn import_report(
+    store: &nrese_store::StoreService,
     loaded: &nrese_store::BulkLoadReport,
     reasoning: Option<&nrese_store::MaterialisationReport>,
     load_effect: WriteEffect,
@@ -1203,6 +1214,7 @@ fn import_report(
             })
             .collect(),
         elapsed_ms: loaded.elapsed.as_millis(),
+        shapes_problem: store.shacl_gate_state().dont_compile().map(str::to_owned),
         reasoning: reasoning.map(ReasoningRun::from),
     }
 }
@@ -1244,7 +1256,8 @@ fn start_import(
         let load = progress.load_effect();
         let outcome = match outcome {
             Ok((loaded, reasoning)) => {
-                serde_json::to_value(import_report(&loaded, reasoning.as_ref(), load))
+                let store = state.store();
+                serde_json::to_value(import_report(&store, &loaded, reasoning.as_ref(), load))
                     .map_err(|error| JobFailure::Failed(error.to_string()))
             }
             Err(ImportIssue::Load(error)) => Err(match after_load(progress, retry, Some(&error)) {

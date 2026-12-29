@@ -269,6 +269,10 @@ pub struct Omissions {
     role_regularity: usize,
     /// Its caller's: why what is found may not hold, names of two kinds read as one.
     pub joined_kinds: Option<String>,
+    /// Its caller's: an axiom holds a literal of no value (OWL 2 Structural Specification §5.7),
+    /// which nothing here reads where no value is compared with it. The lists stand; that the
+    /// ontology has a model doesn't.
+    pub ill_typed: bool,
 }
 
 impl Omissions {
@@ -363,6 +367,7 @@ pub fn left_out_within(
         fatal,
         role_regularity,
         joined_kinds: None,
+        ill_typed: false,
     })
 }
 

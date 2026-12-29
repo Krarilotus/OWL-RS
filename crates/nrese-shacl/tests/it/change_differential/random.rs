@@ -13,9 +13,9 @@ use super::{draw, matrix, shrink, witnesses};
 const DRAWS: u64 = 128;
 
 pub(super) enum Verdict {
-    /// With the number of evaluations whose change introduces a result (draws that never do
-    /// test little), and whether the known gap excused a repeat ([`draw::excuse_repeats`]).
-    Pass { introducing: usize, excused: bool },
+    /// With the numbers of evaluations whose change introduces a result, and a focus-node
+    /// failure: draws that never do test little.
+    Pass { introducing: usize, failing: usize },
     /// The first deviation, stop or error: its step, entry point and delta.
     Fail(String),
 }
@@ -23,21 +23,18 @@ pub(super) enum Verdict {
 /// Runs every step of `case` through both entry points and compares each exactly with full
 /// validation, in a store that names the terms as they occur and in one given a second order
 /// of the fresh names. Only a verified entry of `gaps` at `location`, the case's own selector,
-/// accepts a deviation, and an entry there that accepts none is closed; a repeat in a shapes
-/// change is excused by its count alone ([`draw::excuse_repeats`]). Last, the two stores must
-/// validate alike ([`by_order`]), except with equality: a stack then holds the closure over each
-/// class's lowest id, which a drawn stack isn't in both (`nrese-store`'s
+/// accepts a deviation, and an entry there that accepts none is closed. Last, the two stores
+/// must validate alike ([`by_order`]), except with equality: a stack then holds the closure over
+/// each class's lowest id, which a drawn stack isn't in both (`nrese-store`'s
 /// `order_of_names_tests` compares the orders over real closures).
 pub(super) fn check(case: &Case, location: &str, gaps: &[Gap]) -> Verdict {
     let [evaluations, reversed] = match case.run_in_both_orders() {
         Ok(evaluations) => evaluations,
         Err(error) => return Verdict::Fail(format!("error: {error}")),
     };
-    let mut excused = false;
     for (order, evaluations) in [("", &evaluations), ("in the second order, ", &reversed)] {
-        match against_full(evaluations, location, gaps) {
-            Ok(repeats) => excused |= repeats,
-            Err(deviation) => return Verdict::Fail(format!("{order}{deviation}")),
+        if let Err(deviation) = against_full(evaluations, location, gaps) {
+            return Verdict::Fail(format!("{order}{deviation}"));
         }
     }
     if !case.equality
@@ -49,25 +46,29 @@ pub(super) fn check(case: &Case, location: &str, gaps: &[Gap]) -> Verdict {
         let new = |key| !evaluation.before.results.contains_key(key);
         evaluation.after.results.keys().any(new)
     };
+    let fails = |evaluation: &&Evaluation| {
+        let before = &evaluation.before.failures;
+        let more = |(failure, count): (&String, &usize)| {
+            *count > before.get(failure).copied().unwrap_or_default()
+        };
+        evaluation.after.failures.iter().any(more)
+    };
     Verdict::Pass {
         introducing: evaluations.iter().filter(introduces).count(),
-        excused,
+        failing: evaluations.iter().filter(fails).count(),
     }
 }
 
-/// Each change report of one store against full validation of the same store: whether a repeat
-/// was excused, or the first deviation no entry of `gaps` accepts, or the entry that accepted
-/// none.
-fn against_full(evaluations: &[Evaluation], location: &str, gaps: &[Gap]) -> Result<bool, String> {
+/// Each change report of one store against full validation of the same store: the first deviation
+/// no entry of `gaps` accepts, or the entry that accepted none.
+fn against_full(evaluations: &[Evaluation], location: &str, gaps: &[Gap]) -> Result<(), String> {
     let mut allowance = Allowances::default();
-    let mut excused = false;
     for evaluation in evaluations {
         let at = format!("step {}, {:?}", evaluation.step, evaluation.entry);
         let Outcome::Report(actual) = &evaluation.actual else {
             return Err(format!("{at}: unexpected stop {:?}", evaluation.actual));
         };
-        let mut deviation = compare(&evaluation.before, &evaluation.after, actual);
-        excused |= draw::excuse_repeats(evaluation, &mut deviation);
+        let deviation = compare(&evaluation.before, &evaluation.after, actual);
         let here = Location {
             case: location,
             step: evaluation.step,
@@ -84,7 +85,7 @@ fn against_full(evaluations: &[Evaluation], location: &str, gaps: &[Gap]) -> Res
     let ran = BTreeSet::from([location.to_owned()]);
     match allowance.unused(gaps, &ran).first() {
         Some(closed) => Err(format!("{closed} shows nothing: fixed, delete the entry")),
-        None => Ok(excused),
+        None => Ok(()),
     }
 }
 
@@ -190,10 +191,10 @@ pub(super) fn run() {
         Vec::new()
     };
     let (mut equality, mut shapes_edits, mut inferred_edits, mut introducing) = (0, 0, 0, 0);
-    let (mut count, mut controls, mut repeating) = (0, 0, 0);
+    let (mut count, mut controls, mut failing) = (0, 0, 0);
     let mut failures = Vec::new();
     for draw in draws {
-        if !replaying && count >= DRAWS && introducing > 0 {
+        if !replaying && count >= DRAWS && introducing > 0 && failing > 0 {
             break;
         }
         count += 1;
@@ -215,11 +216,11 @@ pub(super) fn run() {
         }
         match verdict {
             Verdict::Pass {
-                introducing: evaluations,
-                excused,
+                introducing: results,
+                failing: brought,
             } => {
-                introducing += evaluations;
-                repeating += usize::from(excused);
+                introducing += results;
+                failing += brought;
             }
             Verdict::Fail(signature) => {
                 let replay = replay("seeded_random_changes", &outer, selector);
@@ -265,8 +266,7 @@ pub(super) fn run() {
     println!(
         "{count} draws: {equality} with equality, {shapes_edits} shapes edits, {controls} \
          ordinary edits of the shapes graph, {inferred_edits} inferred edits, {introducing} \
-         evaluations introducing results; none left out, {repeating} with a repeat in a shapes \
-         change excused by its count"
+         evaluations introducing results, {failing} introducing focus-node failures"
     );
     if let Some(first) = failures.first() {
         panic!("{first}\n{} of {count} draws deviate", failures.len());
@@ -274,5 +274,9 @@ pub(super) fn run() {
     assert!(
         replaying || introducing > 0,
         "no draw of {count} introduced a result: the batch compared nothing new"
+    );
+    assert!(
+        replaying || failing > 0,
+        "no draw of {count} introduced a focus-node failure: the batch compared none"
     );
 }

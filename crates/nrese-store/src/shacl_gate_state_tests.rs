@@ -15,7 +15,8 @@ use crate::{
     WriteEffect,
 };
 
-const SHAPE: &str = "<urn:shape> a <http://www.w3.org/ns/shacl#NodeShape> .";
+const SHAPE: &str = "<urn:shape> a <http://www.w3.org/ns/shacl#NodeShape> ; \
+                     <http://www.w3.org/ns/shacl#targetNode> <urn:s> .";
 const DATA: &str = "<urn:s> <urn:p> <urn:o> .";
 
 fn shapes_insert() -> SparqlUpdateRequest {
@@ -340,10 +341,11 @@ fn shacl_receipt_title_patch_keeps_the_reading_at_the_same_revision() {
     assert_receipt(&store, "NotAWrite");
 }
 
-/// The full report after a shape edit can have an old finding that admits the edit,
-/// but cannot vouch for the new shapes, under either policy.
+/// A shape edit checked in full over a store with an old finding, seeded with the gate off
+/// and the store reopened, is checked under either policy (design 9a §5): the receipt
+/// claims the edit's own check, not a clean store.
 #[test]
-fn shacl_receipt_shape_edit_with_an_existing_finding_is_marked() {
+fn shacl_receipt_shape_edit_with_an_existing_finding_is_checked() {
     let dir = tempfile::tempdir().unwrap();
     let shape = "<urn:bad> a <http://www.w3.org/ns/shacl#PropertyShape> ;
         <http://www.w3.org/ns/shacl#targetNode> <urn:named> ;
@@ -352,13 +354,14 @@ fn shacl_receipt_shape_edit_with_an_existing_finding_is_marked() {
     let request = shapes_load(dir.path(), shape, "", false);
     let mut config = with_gate(
         StoreConfig::on_disk(dir.path().join("store")),
-        ENFORCE,
+        ShaclGate::Off,
         UndecidedPolicy::Mark,
     );
     StoreService::new(config.clone())
         .unwrap()
         .bulk_load(&request)
         .unwrap();
+    config.shacl_gate = ENFORCE;
     for policy in [UndecidedPolicy::Mark, UndecidedPolicy::Refuse] {
         config.gates_undecided = policy;
         let store = Arc::new(StoreService::new(config.clone()).unwrap());
@@ -366,7 +369,7 @@ fn shacl_receipt_shape_edit_with_an_existing_finding_is_marked() {
         let before = store.current_revision();
         write(&pipeline, SparqlUpdateRequest::new(format!("INSERT DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ <urn:{policy:?}> a <http://www.w3.org/ns/shacl#NodeShape> }} }}"))).unwrap();
         assert_eq!(store.current_revision(), before + 1);
-        assert_receipt(&store, "Marked(ShapesChange)");
+        assert_receipt(&store, "Checked");
     }
 }
 
@@ -744,6 +747,7 @@ fn the_kept_diagnostic_is_bounded() {
         .unwrap();
     let state = store.shacl_gate_state();
     assert_eq!(state.shapes, None, "{state:?}");
+    assert_eq!(state.dont_compile(), state.not_counted.as_deref());
     let why = state.not_counted.unwrap();
     assert!(why.len() <= SHAPES_DIAGNOSTIC_BYTES, "{} bytes", why.len());
     assert!(why.contains("don't compile"), "{why}");
@@ -782,6 +786,7 @@ fn stopped_writers_leave_the_shapes_for_the_next_refresh() {
         assert_eq!(state.shapes, None, "{path}: {state:?}");
         assert_eq!(state.vacuous, None, "{path}");
         assert_eq!(state.revision, first, "{path}");
+        assert_eq!(state.dont_compile(), None, "{path}: only stopped");
         assert!(state.not_counted.unwrap().contains("stopped"), "{path}");
         if let Some(primary) = primary {
             primary.update_ungated(&data_insert()).unwrap();

@@ -21,7 +21,8 @@ const QL_UNDECIDED: &str = "consistency under OWL 2 QL is undecided (";
 const QL_PREMISE_UNDECIDED: &str = "the OWL 2 QL premise is undecided (";
 
 /// The store's assessment of an answer, composed once from the publication and its route.
-/// A route supplies evidence ([`Completeness`]); only `StoreService::assess` issues a claim.
+/// A route supplies evidence ([`Completeness`]); only `StoreService::assess` issues a claim, but for
+/// a read of data nothing was ever reasoned over.
 ///
 /// ```compile_fail
 /// use nrese_sparql::Completeness;
@@ -42,6 +43,7 @@ pub struct Claim {
     status: Completeness,
     reported: bool,
     consistency: ConsistencyStatus,
+    ground: Option<&'static str>,
     ql: Option<super::ConsistencyReport>,
     dl_verdict: Option<Verdict>,
     entailment: Option<Entailment>,
@@ -58,13 +60,14 @@ impl std::ops::Deref for Claim {
 }
 
 impl Claim {
-    /// The unreported claim of a bare, unreasoned published query (no certificate, no QL
-    /// assessment, no reasoner ever registered, empty inferred stack, and no QL rewriting).
-    pub(crate) fn bare_unreported() -> Self {
+    /// The claim of a read without the QL rewriting of data nothing was ever reasoned over, as its
+    /// check says: none, unreported. The one claim [`StoreService::assess`] doesn't make.
+    pub(crate) fn unreasoned(_checked: Unreasoned) -> Self {
         Self {
-            status: Completeness::default(),
             reported: false,
+            status: Completeness::default(),
             consistency: ConsistencyStatus::Unknown,
+            ground: None,
             ql: None,
             dl_verdict: None,
             entailment: None,
@@ -133,15 +136,25 @@ impl Claim {
         self.consistency
     }
 
+    /// What [`Self::consistency`]'s `Consistent` rests on, where this is a publication's. `proven`: a
+    /// check of this version found that its data can all be true together (OWL 2 DL's, or OWL 2 QL's
+    /// own). `rules`: the rules in use found no contradiction, also where they alone decide the
+    /// ontology under OWL 2 DL.
+    pub fn ground(&self) -> Option<&'static str> {
+        self.ground
+    }
+
     /// The OWL 2 QL assessment of this publication, where it applies.
     pub fn ql_report(&self) -> Option<&super::ConsistencyReport> {
         self.ql.as_ref()
     }
 
     pub(crate) fn consistency_report(&self) -> super::ConsistencyReport {
-        self.ql
-            .clone()
-            .unwrap_or_else(|| super::ConsistencyReport::of(self.consistency, Vec::new()))
+        let report = super::ConsistencyReport::of(self.consistency, Vec::new());
+        super::ConsistencyReport {
+            ground: self.ground,
+            ..self.ql.clone().unwrap_or(report)
+        }
     }
 
     /// The Direct Semantics verdict, where the route has one.
@@ -171,12 +184,29 @@ impl Claim {
     }
 }
 
+/// That nothing was ever reasoned over what a read reads: made by the check alone.
+pub(crate) struct Unreasoned(());
+
+impl Unreasoned {
+    pub(crate) fn check(at: Revision<'_>) -> Option<Self> {
+        use super::PublicationBasis;
+        let (snapshot, basis) = (at.snapshot(), at.base());
+        let bare = |of| PublicationBasis::of(of).is_some_and(|b| b.bare_unreasoned);
+        (bare(basis)
+            && snapshot.shared_state().is_some()
+            && snapshot.len_in(crate::ReadModel::Inferred) == 0
+            && (snapshot.same_version(basis) || bare(snapshot)))
+        .then_some(Self(()))
+    }
+}
+
 pub(crate) enum Evidence<'a> {
+    /// A read by support before it runs: its status is its view's.
+    Unviewed,
     Query {
         prepared: &'a PreparedQuery,
-        /// Its route's status, worked out only where the read's own rests on it.
-        route: &'a dyn Fn() -> Option<Completeness>,
-        rewritten: bool,
+        /// The QL rewriting's certified report, where it answered.
+        rewriting: Option<&'a nrese_sparql::ql::QlReport>,
         cache: Option<&'a mut Vec<u8>>,
     },
     DlQuery {
@@ -185,9 +215,22 @@ pub(crate) enum Evidence<'a> {
         verdict: Option<Verdict>,
         cache: Option<(crate::DlAnswers, &'a mut Vec<u8>)>,
     },
-    Service {
-        status: Completeness,
-        verdict: Option<Verdict>,
+    /// Justifications of a statement, found by the rules or the engines.
+    Justified {
+        regime: nrese_sparql::Regime,
+        mode: crate::reasoning::JustificationMode,
+        /// Whether a limit cut the search.
+        cut: bool,
+        /// Whether OWL 2 DL may have others ([`crate::dl::explain::limit_claim`]).
+        under_dl: bool,
+        /// What the engines' proof leaves open.
+        open: Vec<String>,
+    },
+    /// No answer on a statement: which `source` can't give one, and why.
+    Unexplained {
+        regime: nrese_sparql::Regime,
+        source: &'static str,
+        why: String,
     },
     Classification {
         incomplete: &'a [String],
@@ -224,7 +267,8 @@ impl StoreService {
         let basis = at.base();
         let ql = super::Certificate::of(basis)
             .and_then(|_| super::PublicationBasis::ql_at(basis).map(AsRef::as_ref));
-        let ql_report = matches!(&evidence, Evidence::Publication(_))
+        let publication = matches!(&evidence, Evidence::Publication(_));
+        let ql_report = publication
             .then(|| ql.map(|ql| ql.report().clone()))
             .flatten();
         let printing = match &evidence {
@@ -255,12 +299,21 @@ impl StoreService {
         let mut dl_answer = None;
         let mut header_cache = None;
         let (status, consistency, dl_verdict) = match evidence {
+            Evidence::Unviewed => (
+                Some(Completeness::not_certified()),
+                ConsistencyStatus::Unknown,
+                None,
+            ),
             Evidence::Query {
                 prepared,
-                route,
-                rewritten,
+                rewriting,
                 cache,
             } => {
+                let rewritten = rewriting.is_some();
+                let route = || match rewriting {
+                    Some(report) => Some(report.completeness.clone()),
+                    None => self.status_without_dl_at(prepared, at),
+                };
                 let mut status = self.compose_query_status(prepared, at, route, rewritten);
                 if !restricted && let (Some(ql), Some(status)) = (ql, status.as_mut()) {
                     ql.mark(basis, status, prepared.reads());
@@ -304,8 +357,28 @@ impl StoreService {
                 let verdict = verdict.filter(|_| prepared.access().is_none());
                 (told, ConsistencyStatus::Unknown, verdict)
             }
-            Evidence::Service { status, verdict } => {
-                (Some(status), ConsistencyStatus::Unknown, verdict)
+            Evidence::Justified {
+                regime,
+                mode,
+                cut,
+                under_dl,
+                open,
+            } => {
+                let mut status = Completeness::under(regime);
+                for why in open {
+                    status.incomplete("dl", why);
+                }
+                crate::dl::explain::limit_claim(&mut status, mode, cut, under_dl);
+                (Some(status), ConsistencyStatus::Unknown, None)
+            }
+            Evidence::Unexplained {
+                regime,
+                source,
+                why,
+            } => {
+                let mut status = Completeness::under(regime);
+                status.incomplete(source, why);
+                (Some(status), ConsistencyStatus::Unknown, None)
             }
             Evidence::Classification {
                 incomplete,
@@ -335,7 +408,7 @@ impl StoreService {
                 crate::dl::query::certify_report(
                     Some(&mut status),
                     (query, &reads),
-                    Some(snapshot),
+                    Some((basis, snapshot)),
                     false,
                     self,
                     None,
@@ -433,10 +506,12 @@ impl StoreService {
                 (Some(status), ConsistencyStatus::Unknown, Some(premise))
             }
         };
+        // Every field by name: one added later has to be decided here.
         let mut claim = Claim {
             reported: status.is_some(),
             status: status.unwrap_or_default(),
             consistency,
+            ground: None,
             ql: ql_report,
             dl_verdict,
             entailment,
@@ -510,6 +585,14 @@ impl StoreService {
             } else {
                 claim.note(source, reason);
             }
+        }
+        if publication && claim.consistency == ConsistencyStatus::Consistent {
+            // On an ontology in OWL 2 RL the rules decide, past a value they don't judge too.
+            let by_rules = |status: crate::dl::DlStatus| status.consistency.engine == "rules";
+            let proven = ql.is_some()
+                || claim.dl_verdict == Some(Verdict::Consistent)
+                    && !self.known_dl(snapshot).is_some_and(by_rules);
+            claim.ground = Some(if proven { "proven" } else { "rules" });
         }
         if let Some(cache) = header_cache {
             cache.push(match consistency_reason {
