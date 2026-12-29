@@ -21,7 +21,14 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
   `wal-archive/`, with [`store.wal_archive`](config-reference.md#store.wal_archive) on).
 - One process at a time opens a data directory. A second server or offline command on it fails
   at start ([data directory locked](#err-data-directory-locked)). Don't put a data directory on
-  NFS, where Linux emulates the lock in a way any other close of the file releases.
+  NFS, where Linux emulates the lock in a way any other close of the file releases. Its folder
+  `repositories/` has a lock of its own, `~lock`, so two data directories that share that folder
+  (by a link, say) aren't served twice: the second server doesn't start, or, where the folder
+  came after its start, can't create a repository there; its message names the folder. Where
+  `~lock` can't be taken at the start (a full disk, a folder the server may read but not write),
+  the server starts as before, but deletes nothing left there and finishes no removal (that
+  repository is listed as unavailable until a start can take the lock). Until a restart it then
+  creates no repository there, and a `DELETE` works only while no `~lock` is in the folder.
 - Opening a store creates the data directory and any missing directory above it, and syncs
   each one's name. If a holding directory can't be synced (one this process can't read, for
   example), the open is refused, so create the data directory beforehand.
@@ -326,7 +333,7 @@ A read replica's store gets neither the ontology nor the new format.
 
 | Command | Arguments and options (defaults) | What it does | Fails when |
 |---|---|---|---|
-| (none) | | *store*. Opens the store, brings the inferred statements up to date, then serves HTTP on `server.bind_address` until SIGTERM or SIGINT ([stopping](#stopping)) | the configuration is invalid; the directory is locked; the address can't be bound ([`failed to bind`](#err-failed-to-bind)); reasoning at start fails; the folder `repositories/` is there but can't be listed, a link there whose target is missing too ([what runs](#what-runs)) |
+| (none) | | *store*. Opens the store, brings the inferred statements up to date, then serves HTTP on `server.bind_address` until SIGTERM or SIGINT ([stopping](#stopping)) | the configuration is invalid; the directory is locked; the address can't be bound ([`failed to bind`](#err-failed-to-bind)); reasoning at start fails; the folder `repositories/` is there but can't be listed, a link there whose target is missing too, or another server holds its `~lock` ([what runs](#what-runs)) |
 | `load` | `FILE...` (format by extension); `--replace` (default: add); `--graph IRI` (triple formats; default: the default graph); `--strict` or `--quarantine` (older `--skip-errors`; default: `store.invalid_statements`) | *store*. Commits the files' statements, then, with reasoning on, derives the inferences again, and prepares the planner's statistics ([loading data](#loading-data)) | no file; a file can't be read or parsed (with `--strict`: any bad statement); the data is inconsistent under the ruleset (exit `1`, the data stays loaded, and the server starts in quarantine); the record of the statements it couldn't read can't be kept (exit `1`; where the message names a published revision, the data stays loaded and the inferences are derived) |
 | `query` | `QUERY` or `--file FILE`; `--format` `json`, `xml`, `csv`, `tsv`, or for CONSTRUCT and DESCRIBE `nt`, `ttl`, `nq`, `trig`, `rdf`, `jsonld` (default JSON, N-Triples) | *store*. Answers one query over every graph, to standard output. The first one on a store of an earlier version [upgrades](#upgrading) it, with no way back | both or neither of `QUERY` and `--file`; an unknown format; the query doesn't parse or fails |
 | `print-query` | `QUERY` or `--file FILE`; `--form paths\|values` (default `paths`); `--schema FILE` (repeatable; default: the configured store) | *store* without `--schema`. Prints the query as plain SPARQL 1.1. Upgrades no store, but [opening it can write](#what-an-open-writes) | exit `2`: it can't be written exactly, with the reasons on standard error. Exit `1`: both or neither of `QUERY` and `--file`; another `--form`; the query doesn't parse; without `--schema`, the directory is locked |

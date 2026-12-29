@@ -421,11 +421,12 @@ fn a_held_repository_is_never_called_removed() {
     assert!(!why.contains(FLAG), "{why}");
 }
 
-/// The names in the repositories' folder, sorted.
+/// The names in the repositories' folder but its lock file (`~lock`), sorted.
 fn names(root: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(root)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "~lock")
         .collect();
     names.sort();
     names

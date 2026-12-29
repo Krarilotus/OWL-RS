@@ -636,15 +636,20 @@ impl Certificate {
 
     /// The ill-typed literal `data`, this certificate's version, holds: found once, on the first
     /// need of a published snapshot, by one scan (`dl::query::ill_typed`; concurrent needs wait)
-    /// that `stop` may end, `None` then, kept unset, so the need fails closed. A pending state
-    /// reads the cell as it is. `Some(None)` outside `owl2-dl`.
-    pub(crate) fn ill_typed(&self, data: &Snapshot, stop: &dyn Fn() -> bool) -> IllTyped {
+    /// that `stop` or the lack of `room` may end, `None` then, kept unset, so the need fails
+    /// closed. A pending state reads the cell as it is. `Some(None)` outside `owl2-dl`.
+    pub(crate) fn ill_typed(
+        &self,
+        data: &Snapshot,
+        stop: &dyn Fn() -> bool,
+        room: Option<&nrese_exec::memory::MemoryWatch>,
+    ) -> IllTyped {
         let Some(cell) = &self.ill_typed else {
             return Some(None);
         };
         let mut cell = cell.lock().unwrap_or_else(|p| p.into_inner());
         if cell.is_none() && data.shared_state().is_some() {
-            *cell = crate::dl::query::ill_typed(data, stop);
+            *cell = crate::dl::query::ill_typed(data, stop, room).ok();
         }
         *cell
     }
@@ -1191,13 +1196,14 @@ impl StoreService {
         #[cfg(feature = "fault-points")]
         crate::ql_consistency::witness_skipped("asserted identity reservation", false);
         let publication = tx.asserted_identity_after();
+        let room = stop.room();
         let local = stop.run(|stop| {
             Ok(match previous {
-                Some(assessment) if assessment.unchanged(tx, stop)? => {
+                Some(assessment) if assessment.unchanged(tx, stop, room)? => {
                     Some(assessment.for_publication(publication)?)
                 }
                 Some(assessment) => assessment
-                    .maintain(tx, publication, stop)?
+                    .maintain(tx, publication, stop, room)?
                     .map(std::sync::Arc::new),
                 None => None,
             })
@@ -1218,7 +1224,7 @@ impl StoreService {
             Some(local)
         } else {
             let invalid = stop.run(|stop| match previous {
-                Some(assessment) => assessment.invalid_after(tx, stop),
+                Some(assessment) => assessment.invalid_after(tx, stop, room),
                 None => Ok(None),
             })?;
             let Ok(invalid) = invalid else {
@@ -1305,7 +1311,8 @@ impl StoreService {
             let next = witness.unwrap_or_else(|| {
                 let cell = *cell.lock().unwrap_or_else(|p| p.into_inner());
                 cell.and_then(|cell| {
-                    crate::dl::query::ill_typed_after(tx, cell, &|| commit_memory.exceeded())
+                    let (stop, room) = (|| commit_memory.exceeded(), commit_memory.watch());
+                    crate::dl::query::ill_typed_after(tx, cell, &stop, room).ok()
                 })
             });
             std::sync::Mutex::new(next)
@@ -1810,7 +1817,7 @@ impl StoreService {
         };
         let found = witness.unwrap_or_else(|| {
             let memory = self.memory_stop();
-            certificate.ill_typed(snapshot, &|| memory.exceeded())
+            certificate.ill_typed(snapshot, &|| memory.exceeded(), memory.watch())
         });
         match found {
             Some(None) => status,
@@ -5064,6 +5071,24 @@ pub(crate) mod test_memory_watch {
         MADE.get()
     }
 
+    /// `run` in a process just within its limit: no poll fires, and an allocation of a
+    /// megabyte has no room.
+    pub(crate) fn with_little_room<T>(run: impl FnOnce() -> T) -> T {
+        const LIMIT: u64 = 1 << 30;
+        with(LIMIT, || Ok(LIMIT - (1 << 20) + 1), run)
+    }
+
+    /// A valid literal of a megabyte, `rdf:JSON`, in SPARQL's syntax and on its own: an object
+    /// whose members each have a name of their own. Reading it takes a list of a megabyte.
+    pub(crate) fn long_json() -> (String, nrese_rdf::Literal) {
+        let members: Vec<String> = (0..65_000).map(|n| format!("\"n{n:06}\":{n}")).collect();
+        let text = format!("{{{}}}", members.join(","));
+        let json = nrese_rdf::vocab::rdf::JSON;
+        let written = format!("'{text}'^^<{}>", json.as_str());
+        let literal = nrese_rdf::Literal::new_typed_literal(text, json);
+        (written, literal)
+    }
+
     /// Installs `read` under `limit` for watches created on this thread while `run` executes.
     pub(crate) fn with<T>(limit: u64, read: fn() -> Reading, run: impl FnOnce() -> T) -> T {
         struct Guard(Option<Override>, bool);
@@ -5176,6 +5201,9 @@ pub(crate) mod hooks {
         /// An entailment check has read the closure for the positive statements and is about
         /// to refute the negative ones.
         pub(crate) static BETWEEN_ENTAILMENT_HALVES: Hook = const { RefCell::new(None) };
+        /// An `owl2-dl` entailment check's engines have checked the premise, whose literals are
+        /// about to be judged.
+        pub(crate) static BEFORE_DL_JUDGED: Hook = const { RefCell::new(None) };
         /// An `owl2-dl` entailment check has checked the premise and is about to test the
         /// conclusion.
         pub(crate) static AFTER_DL_PREMISE: Hook = const { RefCell::new(None) };

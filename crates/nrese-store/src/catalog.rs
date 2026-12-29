@@ -25,7 +25,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::removal::{self, Decision, Mark, TRASH};
+use crate::removal::{self, Decision, TRASH};
+
+mod creation;
+#[cfg(test)]
+mod creation_tests;
+
+use creation::Folder;
 
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, RuleFormat, UserRules};
 use parking_lot::{Mutex, RwLock};
@@ -474,22 +480,6 @@ fn settle(
     }
 }
 
-/// A failed creation's `error`, `removed` saying whether what it made is durably gone: as it
-/// is when it is; else the server's fault naming the cleanup too, never a stop to send again
-/// while the id may stay taken.
-fn after_cleanup(error: CatalogError, removed: Result<(), String>) -> CatalogError {
-    match removed {
-        // Whatever may have been stored is gone.
-        Ok(()) if matches!(error, CatalogError::Unsettled(_)) => {
-            CatalogError::Store(error.to_string())
-        }
-        Ok(()) => error,
-        Err(why) => CatalogError::Store(format!(
-            "{error}; what it made couldn't be removed durably ({why})"
-        )),
-    }
-}
-
 /// How a removal ended ([`Catalog::delete`]): the repository is gone either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Removal {
@@ -518,6 +508,10 @@ pub struct Catalog {
     unavailable: RwLock<BTreeMap<String, (String, Option<String>)>>,
     /// Ids (ASCII lowercase) being created or removed.
     reserved: Mutex<BTreeSet<String>>,
+    /// The lock on `root` ([`creation::FOLDER_LOCK`]), held as long as the catalogue lives:
+    /// taken by the open where the folder is there, else by the first creation; never later by
+    /// one whose open couldn't take it.
+    folder: Mutex<Folder>,
     /// One-shot test hold placed after a rebuild chooses its program and before it takes
     /// the writer slot.
     #[cfg(feature = "fault-points")]
@@ -630,7 +624,7 @@ impl Catalog {
     /// target is missing too; an entry with a repository's name of which it can't be told whether
     /// it is a folder (a link whose target is missing, a folder that can't be searched) is decided
     /// by its removal marks as any other, and where it would be opened, listed unavailable, with
-    /// its path and why.
+    /// its path and why. A folder whose `~lock` another server holds is an error too.
     pub fn open(store: StoreService, reasoner: ReasonerService) -> Result<Self, CatalogError> {
         let template = store.config().clone();
         let runtime = Arc::clone(store.runtime());
@@ -661,14 +655,29 @@ impl Catalog {
             others: RwLock::default(),
             unavailable: RwLock::default(),
             reserved: Mutex::default(),
+            folder: Mutex::default(),
             #[cfg(feature = "fault-points")]
             rebuild_hold: Arc::default(),
         };
+        // Locked before it is listed: no other server makes or removes anything here between
+        // the listing and what this start decides by it. Only a lock another server holds stops
+        // the start; one that can't be taken (a full disk, a folder this server may read but not
+        // write) leaves the start as it was, clearing and finishing nothing, for without it this
+        // start doesn't know whether another makes something here. Where it saw no folder, it
+        // lists none.
+        let folder = Folder::at_start(repositories.root.as_deref())?;
+        let (held, none) = (
+            matches!(folder, Folder::Locked { .. }),
+            matches!(folder, Folder::None),
+        );
+        *repositories.folder.lock() = folder;
         if let Some(root) = &repositories.root
+            && !none
             && let Some(entries) = listing(root)?
         {
             // Once, before anything is cleared or swept: what earlier runs did here is durable.
-            let synced = crate::metadata::sync(root)
+            let synced = held
+                && crate::metadata::sync(root)
                 .inspect_err(|error| tracing::warn!(dir = %root.display(), %error, "folder not synced: no old trash deleted and no removal mark beside no directory cleared at this start"))
                 .is_ok();
             let name = |entry: &std::fs::DirEntry| entry.file_name().to_str().map(str::to_owned);
@@ -710,7 +719,7 @@ impl Catalog {
                 if folder.as_ref().is_ok_and(|kind| !kind.is_dir()) || !decided.insert(key(&id)) {
                     continue;
                 }
-                match removal::decide(root, &id, synced) {
+                match removal::decide(root, &id, synced, held) {
                     Decision::Open => {}
                     Decision::Gone => continue,
                     Decision::Unavailable(why) => {
@@ -788,7 +797,7 @@ impl Catalog {
             }
             // Marks of no listed directory: cleared, or held where the probe finds one.
             for id in marks.into_iter().filter(|id| decided.insert(key(id))) {
-                if let Decision::Unavailable(why) = removal::decide(root, &id, synced) {
+                if let Decision::Unavailable(why) = removal::decide(root, &id, synced, held) {
                     unavailable(id, why);
                 }
             }
@@ -810,14 +819,32 @@ impl Catalog {
     /// Opens (or creates) repository `id`'s store and brings its inferences in line with
     /// its reasoning, as the server does for the default store at start.
     fn start(&self, id: &str, settings: RepositorySettings) -> Result<Repository, CatalogError> {
-        let effective = Effective::of(&settings, &self.template, self.reasoner.config())
+        let dir = (self.root.as_ref())
+            .map_or_else(|| self.template.data_dir.clone(), |root| root.join(id));
+        let (store, reasoner) = self.store_in(dir, &settings)?;
+        // Its SERVICE calls go where the default repository's may: the server's client.
+        let services = self.default.pipeline.read().store().services();
+        if let Some(services) = services {
+            store.set_service_client(services.0);
+        }
+        let pipeline = MutationPipeline::open(Arc::new(store), Arc::new(reasoner))
+            .map_err(|error| CatalogError::of_store(&error))?;
+        pipeline.store().log_shacl_gate_state(id);
+        pipeline.store().log_quarantine(id);
+        Ok(Repository::new(pipeline, settings))
+    }
+
+    /// The store of a repository with `settings` in `dir`, opened, and the reasoner it runs.
+    fn store_in(
+        &self,
+        dir: PathBuf,
+        settings: &RepositorySettings,
+    ) -> Result<(StoreService, ReasonerService), CatalogError> {
+        let effective = Effective::of(settings, &self.template, self.reasoner.config())
             .map_err(|error| CatalogError::Store(error.to_string()))?;
         let reasoner = effective.reasoner(&self.reasoner);
         let config = StoreConfig {
-            data_dir: self
-                .root
-                .as_ref()
-                .map_or_else(|| self.template.data_dir.clone(), |root| root.join(id)),
+            data_dir: dir,
             ontology_path: None,
             ql_rewriting: effective.ql_rewriting,
             search_scope: effective.search_scope,
@@ -837,16 +864,7 @@ impl Catalog {
                     error => CatalogError::Store(error.to_string()),
                 }
             })?;
-        // Its SERVICE calls go where the default repository's may: the server's client.
-        let services = self.default.pipeline.read().store().services();
-        if let Some(services) = services {
-            store.set_service_client(services.0);
-        }
-        let pipeline = MutationPipeline::open(Arc::new(store), Arc::new(reasoner))
-            .map_err(|error| CatalogError::of_store(&error))?;
-        pipeline.store().log_shacl_gate_state(id);
-        pipeline.store().log_quarantine(id);
-        Ok(Repository::new(pipeline, settings))
+        Ok((store, reasoner))
     }
 
     /// Where repository `id`'s settings are kept (`None` in memory).
@@ -1503,11 +1521,18 @@ impl Catalog {
     }
 
     /// Creates repository `id`, empty, with `settings`: its id reserved, `repositories/` synced
-    /// (so that no earlier removal's tombstone can come back over it), its settings written,
-    /// then its store opened. A failed start removes what was made. An id an open repository
-    /// has is refused as [`CatalogError::Exists`]; one taken otherwise (another case of it, a
-    /// repository of it that can't serve, its creation or removal under way, a directory of
-    /// its name) as [`CatalogError::Conflict`]. On a read replica refused
+    /// (so that no earlier removal's tombstone can come back over it), and on disk made whole
+    /// under a name no start opens, then given its name by one rename, which
+    /// `repositories/` is synced after; then its store is opened. So after any stop or failure
+    /// a start finds either no such repository or the whole one, with `settings`. A failure
+    /// before the rename leaves nothing visible and is answered as it is. From the rename on,
+    /// nothing is deleted or renamed back: a failed sync is [`CatalogError::Unsettled`], a failed
+    /// open a [`CatalogError::Store`] that says it is created, and either way it is listed as
+    /// unavailable until a start opens it ([`Self::delete`] removes it). An id an open
+    /// repository has is refused as [`CatalogError::Exists`]; one taken otherwise (another case
+    /// of it, a repository of it that can't serve, its creation or removal under way, a
+    /// directory of its name, an empty one too, an earlier try's leftover that can't be
+    /// deleted) as [`CatalogError::Conflict`]. On a read replica refused
     /// ([`CatalogError::Conflict`]) before anything is made: its repositories are its
     /// primary's.
     pub fn create(&self, id: &str, settings: RepositorySettings) -> Result<(), CatalogError> {
@@ -1530,84 +1555,9 @@ impl Catalog {
             return Err(self.taken_refusal(id, &other));
         }
         if let Some(root) = &self.root {
-            let dir = root.join(id);
-            // The directory is gone, its store not yet: the last request that holds it ends it.
-            if !dir.exists() && nrese_engine::StoreLock::held_here(&dir) {
-                return Err(CatalogError::Conflict(format!(
-                    "repository '{id}' is still being removed (a request holds its store); try again later"
-                )));
-            }
-            // An earlier removal of the id may have unlinked its tombstone without making that
-            // durable, in this run or one before it (a restart doesn't make it durable): a crash
-            // could bring it back, and the next start would reclaim the new repository. A sync
-            // of the directory makes every such unlink durable, else nothing is created.
-            // (A new directory holds no tombstone: its first sync is as good.)
-            let synced = nrese_engine::place::create_dir_all(root)
-                .and_then(|()| crate::metadata::sync(root));
-            if let Err(error) = synced {
-                return Err(CatalogError::Store(format!(
-                    "{}: {error}; no repository is created until the directory can be synced (a removal's tombstone may not be durably gone)",
-                    root.display()
-                )));
-            }
-            // A removal whose files weren't deleted: done now, or the id stays taken. An earlier
-            // version's mark beside no directory is cleared; what can't be read refuses.
-            let conflict =
-                |why: &str| Err(CatalogError::Conflict(format!("repository '{id}' {why}")));
-            match removal::mark(root, id) {
-                Ok(Mark::None) => {}
-                Ok(Mark::Decided) if removal::reclaim(root, id) == Removal::Pending => {
-                    return conflict(
-                        "is still being removed (its files are held); try again later",
-                    );
-                }
-                Ok(Mark::Decided) => {}
-                Ok(Mark::Foreign) => {
-                    return conflict(&format!(
-                        "can't be created: {} is there and is no removal mark this version makes; stop the server, move it out of the folder, and start the server",
-                        removal::mark_path(root, id).display()
-                    ));
-                }
-                Ok(Mark::Held) => {
-                    let mark = removal::held_path(root, id);
-                    let held = match removal::present(&dir) {
-                        Ok(false) => crate::metadata::remove(&mark).err(),
-                        Ok(true) => Some(std::io::Error::other("its directory is beside it")),
-                        Err(error) => Some(error),
-                    };
-                    if let Some(error) = held {
-                        return conflict(&format!(
-                            "is held by {}, an earlier version's removal mark ({error}); stop the server, move it out of the folder, and start the server",
-                            mark.display()
-                        ));
-                    }
-                }
-                Err(error) => {
-                    return conflict(&format!(
-                        "can't be created: its removal mark can't be read ({error})"
-                    ));
-                }
-            }
-            // Claimed: a directory that exists already is no repository of the catalogue.
-            nrese_engine::place::create_dir(&dir).map_err(|error| match error.kind() {
-                std::io::ErrorKind::AlreadyExists => CatalogError::Conflict(format!(
-                    "{} exists already and is no repository of the catalogue",
-                    dir.display()
-                )),
-                _ => CatalogError::Store(format!("{}: {error}", dir.display())),
-            })?;
-            write_settings(&dir.join(SETTINGS_FILE), &settings)?;
+            return self.create_on_disk(root, id, settings);
         }
-        let repository = match self.start(id, settings) {
-            Ok(repository) => repository,
-            Err(error) => {
-                let removed = match &self.root {
-                    Some(root) => self.remove_files(root, id),
-                    None => Ok(()),
-                };
-                return Err(after_cleanup(error, removed));
-            }
-        };
+        let repository = self.start(id, settings)?;
         self.others.write().insert(id.to_owned(), repository);
         Ok(())
     }
@@ -1650,6 +1600,9 @@ impl Catalog {
         if repository.is_none() && !self.unavailable.read().contains_key(id) {
             return Err(CatalogError::NotFound(format!("no repository '{id}'")));
         }
+        if let Some(root) = &self.root {
+            self.may_remove(root, id)?;
+        }
         // Through its own handle: the repository's is dropped before the move.
         let lifecycle = repository.as_ref().map(|r| Arc::clone(&r.lifecycle));
         let _lifecycle = lifecycle.as_ref().map(|lifecycle| lifecycle.lock());
@@ -1688,25 +1641,6 @@ impl Catalog {
             self.unavailable.write().insert(id.to_owned(), (why, title));
         }
         Ok(answer)
-    }
-
-    /// Removes the files of repository `id`, which isn't in the catalogue: tombstoned,
-    /// then reclaimed. `Ok` only once its absence is durable: its files reclaimed, whose
-    /// removal is synced, tombstone or not; else why not.
-    fn remove_files(&self, root: &std::path::Path, id: &str) -> Result<(), String> {
-        let written = removal::write_mark(root, id).map_err(|error| {
-            tracing::warn!(repository = %id, %error, "removal mark not written, or not durable");
-            format!("{}: {error}", removal::mark_path(root, id).display())
-        });
-        let dir = root.join(id);
-        match (removal::reclaim(root, id), written) {
-            (Removal::Reclaimed, _) => Ok(()),
-            (Removal::Pending, Ok(())) => Err(format!(
-                "removing {} is retried at each start",
-                dir.display()
-            )),
-            (Removal::Pending, Err(why)) => Err(format!("{why}; its files weren't all removed")),
-        }
     }
 }
 
@@ -1898,106 +1832,6 @@ mod tests {
             .execute_query_str("ASK { <urn:a> <urn:p> <urn:b> }")
             .unwrap();
         assert!(String::from_utf8(answer.payload).unwrap().contains("true"));
-    }
-
-    /// A creation the process's memory limit stops is told as that stop, to send again, only
-    /// once what it made is durably gone. Here its tombstone can't be removed (held or
-    /// protected): the id stays taken until a start, so the creation sent again would be
-    /// refused, and the answer is the server's fault, naming the stop and the cleanup.
-    #[test]
-    fn a_stopped_creation_whose_files_stay_is_not_told_to_send_again() {
-        use super::CatalogError;
-        if !nrese_exec::memory::READS_MEMORY {
-            // No process limit can be enforced on this target: nothing to stop.
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let (catalog, settings) = stopping(dir.path());
-        crate::metadata::tests::FAIL_REMOVE.set(true);
-        let created = catalog.create("made", settings);
-        crate::metadata::tests::FAIL_REMOVE.set(false);
-        // The premise: stopped at the limit, and its tombstone kept.
-        let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
-        assert!(told.contains("memory limit"), "{told}");
-        let root = dir.path().join("repositories");
-        assert!(root.join("~deleted-made").exists(), "the tombstone went");
-        assert!(
-            matches!(&created, Err(CatalogError::Store(why)) if why.contains("removed")),
-            "a stopped creation whose files stay told as a stop to send again: {created:?}"
-        );
-    }
-
-    /// A stopped creation whose tombstone couldn't be made, but whose files were reclaimed, left
-    /// nothing a start could open (the directory's removal is synced), and the stop is told as
-    /// it is. Where the make failed and left nothing, the id is free: it is made again. Where an
-    /// entry that is no tombstone was there (a file with content), it stays as it was, and a
-    /// creation of the id is refused with how to move it aside.
-    #[test]
-    fn a_stopped_creation_reclaimed_without_its_tombstone_is_told_as_the_stop() {
-        use super::CatalogError;
-        if !nrese_exec::memory::READS_MEMORY {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let (catalog, settings) = stopping(dir.path());
-        let root = dir.path().join("repositories");
-        for (id, foreign) in [("failed", false), ("blocked", true)] {
-            let tombstone = root.join(format!("~deleted-{id}"));
-            let at = tombstone.clone();
-            crate::removal::tests::AT_MARK.set(Some(Box::new(move |made| {
-                drop(made?);
-                match foreign {
-                    true => std::fs::write(&at, b"x")?,
-                    false => std::fs::remove_file(&at)?,
-                }
-                Err(std::io::ErrorKind::PermissionDenied.into())
-            })));
-            let created = catalog.create(id, settings.clone());
-            crate::removal::tests::AT_MARK.set(None);
-            // The premise: stopped at the limit, and its directory gone.
-            let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
-            assert!(told.contains("memory limit"), "{told}");
-            assert!(!root.join(id).exists(), "{id}: its directory stayed");
-            assert!(
-                matches!(&created, Err(CatalogError::MemoryStopped { .. })),
-                "{id}: a stopped creation whose files were reclaimed told as a fault: {created:?}"
-            );
-            let entry = std::fs::read(&tombstone).ok();
-            assert_eq!(
-                entry,
-                foreign.then(|| b"x".to_vec()),
-                "{id}: at its tombstone's name"
-            );
-            assert!(catalog.unavailable(id).is_none(), "{id} listed");
-        }
-        // Free: made again, with settings whose start doesn't recompute the inferences.
-        let made = catalog.create("failed", super::RepositorySettings::default());
-        assert!(made.is_ok(), "failed not made again: {made:?}");
-        let again = catalog.create("blocked", settings);
-        assert!(
-            matches!(&again, Err(CatalogError::Conflict(why)) if why.contains("move it out of the folder")),
-            "{again:?}"
-        );
-    }
-
-    /// A catalogue on disk in `dir` whose creations the process's memory limit stops (a limit
-    /// of one byte on its stores), and settings whose start recomputes the inferences.
-    fn stopping(dir: &std::path::Path) -> (super::Catalog, super::RepositorySettings) {
-        let store = crate::StoreService::new(crate::StoreConfig {
-            process_memory_bytes: crate::ProcessMemory::Bytes(1),
-            ..crate::StoreConfig::on_disk(dir)
-        })
-        .unwrap();
-        let catalog = super::Catalog::open(
-            store,
-            nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default()),
-        )
-        .unwrap();
-        let settings = super::RepositorySettings {
-            reasoning: Some("owl2-rl".to_owned()),
-            ..super::RepositorySettings::default()
-        };
-        (catalog, settings)
     }
 
     /// A removal whose mark can't be made durable (the folder can't be synced) is no success:
