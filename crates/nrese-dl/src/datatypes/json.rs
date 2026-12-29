@@ -1,10 +1,9 @@
 //! `rdf:JSON`'s lexical space (RDF 1.2 Concepts: RFC 8259's JSON grammar and I-JSON): whether a
 //! form is in it, read once, for the store's ill-typed check and the datatype theory alike.
 
-use std::cell::Cell;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hasher, RandomState};
 
-use hashbrown::hash_table::{Entry, HashTable};
+use hashbrown::HashTable;
 use nrese_exec::{POLL_UNITS, Stop};
 
 /// What a read asks before it goes on: the units of work done since it last asked (a byte read
@@ -43,118 +42,127 @@ fn room<T>(list: &mut Vec<T>, ask: &mut Ask<'_>) -> Result<(), Stop> {
 /// The names an object holds before its next ones are looked up in the table.
 const FEW: usize = 16;
 
-/// The member names of the open objects, each a piece of the form, its escapes unread: an inner
-/// object's stand after those of the objects around it and go when it closes, so the names of
-/// the innermost object are always the last ones.
+/// A member's name: a piece of the form, its escapes unread.
+#[derive(Clone, Copy)]
+struct Name<'a> {
+    text: &'a str,
+    /// Its hash ([`Names::hash`]) once it is in the table: kept here, so that neither a table
+    /// that grows nor an object that closes hashes a name again.
+    hash: u32,
+    /// Whether it holds an escape: two names without one are equal where their texts are.
+    escaped: bool,
+}
+
+/// The member names of the open objects: an inner object's stand after those of the objects
+/// around it and go when it closes, so the names of the innermost object are always the last ones.
 #[derive(Default)]
 struct Names<'a> {
-    all: Vec<&'a str>,
+    all: Vec<Name<'a>>,
     /// Where each open object's names begin in `all`.
     begins: Vec<usize>,
-    /// The places in `all` of the names of every open object with more than [`FEW`], by the
-    /// object's beginning and the name: equal names of two objects don't meet.
+    /// The places in `all` of the names of every open object with more than [`FEW`].
     table: HashTable<usize>,
     /// The table's key, random for each read: the names are whoever wrote the form's, who could
     /// choose them to meet in one place of a table with a key that is known.
     key: RandomState,
     /// The bytes of names compared since they were last asked for.
-    compared: Cell<usize>,
-    /// Whether a name with an escape was met: until then, equal names are equal texts.
-    escaped: bool,
+    compared: usize,
 }
 
 impl<'a> Names<'a> {
-    /// The hash of `name` in the object that begins at `begin`. The place is mixed in after the
-    /// name was hashed under the secret key, which is as good and shorter.
-    fn hash(&self, begin: usize, name: &str) -> u64 {
-        let place = (begin as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        if self.escaped && name.contains('\\') {
-            let mut read = String::with_capacity(name.len());
-            read.extend(characters(name));
-            return self.key.hash_one(read.as_str()) ^ place;
-        }
-        self.key.hash_one(name) ^ place
-    }
-
-    /// The hash of the name at place `i`.
-    fn hash_at(&self, i: usize) -> u64 {
-        let object = self.begins.partition_point(|&begin| begin <= i) - 1;
-        self.hash(self.begins[object], self.all[i])
-    }
-
-    fn same(&self, a: &str, b: &str) -> bool {
-        let count = |bytes| self.compared.set(self.compared.get() + bytes);
-        // Most names of one length end otherwise: told apart without a comparison.
-        if a.len() == b.len() && a.as_bytes().last() == b.as_bytes().last() {
-            count(a.len());
-            if a == b {
-                return true;
-            }
-        }
-        if !self.escaped || !(a.contains('\\') || b.contains('\\')) {
-            return false;
-        }
-        count(a.len() + b.len());
-        characters(a).eq(characters(b))
-    }
-
-    /// Puts `name` among the innermost object's: false where it has it already.
-    fn put(&mut self, name: &'a str, ask: &mut Ask<'_>) -> Result<bool, Stop> {
-        if name.contains('\\') {
-            self.escaped = true;
-            ask(0, name.len())?; // What reading it for its hash takes, for that moment.
-        }
-        let begin = *self.begins.last().expect("a member's object is open");
-        let held = self.all.len() - begin;
-        let new = if held < FEW {
-            !self.all[begin..].iter().any(|old| self.same(old, name))
-        } else {
-            if held == FEW {
-                // The first that goes into the table takes the few before it along.
-                for i in begin..self.all.len() {
-                    self.enter(begin, i, self.all[i], ask)?;
+    /// The hash of `name` in the object that begins at `begin`: equal names of two objects don't
+    /// meet. Its text is hashed under the secret key, escapes read, in blocks that it asks
+    /// after; then the object's place goes in and the whole is mixed once more, so that how one
+    /// name's entries for several objects lie to each other stays as secret as the key.
+    fn hash(&self, begin: usize, name: Name<'_>, ask: &mut Ask<'_>) -> Result<u32, Stop> {
+        #[cfg(test)]
+        tests::HASHED.set(tests::HASHED.get() + 1);
+        let mut own = self.key.build_hasher();
+        if name.escaped {
+            let (mut block, mut filled) = ([0; POLL_UNITS as usize], 0);
+            for c in characters(name.text) {
+                for &byte in c.encode_utf8(&mut [0; 4]).as_bytes() {
+                    block[filled] = byte;
+                    filled += 1;
+                    if filled == block.len() {
+                        own.write(&block);
+                        ask(filled, 0)?;
+                        filled = 0;
+                    }
                 }
             }
-            self.enter(begin, self.all.len(), name, ask)?
-        };
-        if self.compared.get() >= POLL_UNITS as usize {
-            ask(self.compared.take(), 0)?;
+            if filled > 0 {
+                own.write(&block[..filled]);
+            }
+        } else {
+            for block in name.text.as_bytes().chunks(POLL_UNITS as usize) {
+                own.write(block);
+                if block.len() == POLL_UNITS as usize {
+                    ask(block.len(), 0)?;
+                }
+            }
         }
-        if new {
-            room(&mut self.all, ask)?;
-            self.all.push(name);
-        }
-        Ok(new)
+        let mixed = u128::from(own.finish() ^ begin as u64) * 0x9E37_79B9_7F4A_7C15;
+        Ok(((mixed >> 64) as u64 ^ mixed as u64) as u32)
     }
 
-    /// Puts `name`, for place `i` in `all`, in the table: false where the object that begins at
-    /// `begin` has it there already. One hash for both.
-    fn enter(
-        &mut self,
-        begin: usize,
-        i: usize,
-        name: &str,
-        ask: &mut Ask<'_>,
-    ) -> Result<bool, Stop> {
-        let mut table = std::mem::take(&mut self.table);
-        if table.len() == table.capacity() {
-            // At most twice the table: hashbrown doubles it, or clears what was removed. The
-            // first has room for a usual object's names, so that they are hashed once.
-            ask(table.len(), (2 * table.allocation_size()).max(1024))?;
-            let more = if table.capacity() == 0 { 2 * FEW } else { 1 };
-            table.reserve(more, |&at| self.hash_at(at));
-        }
-        let same = |&at: &usize| at >= begin && self.same(self.all[at], name);
-        let hash = self.hash(begin, name);
-        let new = match table.entry(hash, same, |&at| self.hash_at(at)) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(free) => {
-                free.insert(i);
-                true
-            }
+    /// Puts the name `text` among the innermost object's: false where it has it already.
+    fn put(&mut self, text: &'a str, ask: &mut Ask<'_>) -> Result<bool, Stop> {
+        let begin = *self.begins.last().expect("a member's object is open");
+        let held = self.all.len() - begin;
+        let mut name = Name {
+            text,
+            hash: 0,
+            escaped: text.contains('\\'),
         };
-        self.table = table;
-        Ok(new)
+        if held < FEW {
+            for &old in &self.all[begin..] {
+                if same(old, name, &mut self.compared, ask)? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            if held == FEW {
+                // The first that is looked up in the table takes the few before it along.
+                for at in begin..self.all.len() {
+                    self.all[at].hash = self.hash(begin, self.all[at], ask)?;
+                    self.enter(at, ask)?;
+                }
+            }
+            name.hash = self.hash(begin, name, ask)?;
+            for &at in self.table.iter_hash(spread(name.hash)) {
+                let old = self.all[at];
+                let candidate = old.hash == name.hash && at >= begin;
+                if candidate && same(old, name, &mut self.compared, ask)? {
+                    return Ok(false);
+                }
+            }
+        }
+        room(&mut self.all, ask)?;
+        self.all.push(name);
+        if held >= FEW {
+            self.enter(self.all.len() - 1, ask)?;
+        }
+        Ok(true)
+    }
+
+    /// Puts the name at place `at`, its hash known, in the table, which doesn't have it.
+    fn enter(&mut self, at: usize, ask: &mut Ask<'_>) -> Result<(), Stop> {
+        let hash = |&at: &usize| spread(self.all[at].hash);
+        if self.table.len() == self.table.capacity() {
+            // At most twice the table: hashbrown doubles it, or clears what was removed. The
+            // first has room for a usual object's names.
+            let size = self.table.allocation_size();
+            ask(self.table.len(), (2 * size).max(1024))?;
+            let more = if self.table.capacity() == 0 {
+                2 * FEW
+            } else {
+                1
+            };
+            self.table.reserve(more, hash);
+        }
+        self.table.insert_unique(hash(&at), at, hash);
+        Ok(())
     }
 
     /// The innermost object closes: its names go, out of the table too, where a later object's
@@ -169,9 +177,9 @@ impl<'a> Names<'a> {
             if self.table.len() == held && self.table.capacity() <= 4 * held {
                 self.table.clear();
             } else {
-                for i in begin..self.all.len() {
-                    let hash = self.hash(begin, self.all[i]);
-                    let entry = self.table.find_entry(hash, |&at| at == i);
+                for at in begin..self.all.len() {
+                    let hash = spread(self.all[at].hash);
+                    let entry = self.table.find_entry(hash, |&other| other == at);
                     entry.expect("a name of the table").remove();
                 }
             }
@@ -179,6 +187,41 @@ impl<'a> Names<'a> {
         self.all.truncate(begin);
         self.begins.pop();
         Ok(())
+    }
+}
+
+/// A kept hash as the table wants it, which takes a place from its low bits and a mark from its
+/// high ones.
+fn spread(hash: u32) -> u64 {
+    u64::from(hash).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// Whether two names are equal once their escapes are read. What it compares is added to
+/// `compared`, which it asks for once a poll's units are there.
+fn same(a: Name<'_>, b: Name<'_>, compared: &mut usize, ask: &mut Ask<'_>) -> Result<bool, Stop> {
+    let mut count = |bytes: usize| {
+        *compared += bytes;
+        match *compared >= POLL_UNITS as usize {
+            true => ask(std::mem::take(compared), 0),
+            false => Ok(()),
+        }
+    };
+    if !a.escaped && !b.escaped {
+        let (a, b) = (a.text.as_bytes(), b.text.as_bytes());
+        // Most names of one length end otherwise: told apart without a comparison.
+        if a.len() != b.len() || a.last() != b.last() {
+            return Ok(false);
+        }
+        count(a.len())?;
+        return Ok(a == b);
+    }
+    let (mut a, mut b) = (characters(a.text), characters(b.text));
+    loop {
+        let (x, y) = (a.next(), b.next());
+        if x != y || x.is_none() {
+            return Ok(x == y);
+        }
+        count(1)?;
     }
 }
 
@@ -392,7 +435,13 @@ impl<'a> Read<'a, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FEW, Names, Stop, json_lexical_space};
+    use super::{FEW, Names, POLL_UNITS, Stop, json_lexical_space};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The names hashed on this thread.
+        pub(super) static HASHED: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn in_space(form: &str) -> bool {
         json_lexical_space(form, &mut |_, _| Ok(())).expect("nothing stops it")
@@ -526,6 +575,64 @@ mod tests {
         }
     }
 
+    /// Spec: the work goes with the form's length however objects nest and tables grow: each name
+    /// is hashed once, none in an object of few. Objects within each other, each the value of the
+    /// last name of the one around it, few and many of them.
+    #[test]
+    fn a_name_is_hashed_once_however_objects_nest() {
+        for (names, hashed) in [(FEW, 0), (FEW + 1, FEW + 1)] {
+            let before: String = (1..names).map(|n| format!(r#""n{n}":0,"#)).collect();
+            for depth in [40, 400] {
+                let form = [
+                    format!(r#"{{{before}"n0":"#).repeat(depth),
+                    "0".to_owned(),
+                    "}".repeat(depth),
+                ]
+                .concat();
+                HASHED.set(0);
+                let mut units = 0;
+                let read = json_lexical_space(&form, &mut |work, _| {
+                    units += work;
+                    Ok(())
+                });
+                assert_eq!(read, Ok(true));
+                assert_eq!(HASHED.get(), hashed * depth, "{names} names, {depth} deep");
+                assert!(units <= 2 * form.len(), "{units} for {} bytes", form.len());
+            }
+        }
+    }
+
+    /// Spec: a name's escapes are read without room of their own, however long it is, so a read
+    /// with none left ends as it would with room; and equal names meet whichever way they are
+    /// written, over several blocks and where a block ends within a character. An object of one
+    /// name, and of so many that the table holds them.
+    #[test]
+    fn a_long_name_with_an_escape_wants_no_room_and_meets_its_like() {
+        let block = POLL_UNITS as usize;
+        let read = |form: &str| {
+            json_lexical_space(form, &mut |_, bytes| match bytes >= block {
+                true => Err(Stop::Cancelled),
+                false => Ok(()),
+            })
+        };
+        for (at, unit) in [(0, "x"), (block - 1, "x"), (block, "x"), (0, "\u{e9}")] {
+            let rest = unit.repeat(3 * block);
+            let (plain, escaped) = (
+                format!("{}a{rest}", "x".repeat(at)),
+                format!(r"{}\u0061{rest}", "x".repeat(at)),
+            );
+            for few in [0, FEW] {
+                let others: String = (0..few).map(|n| format!(r#","n{n}":0"#)).collect();
+                for (first, last) in [(&plain, &escaped), (&escaped, &plain)] {
+                    let alone = read(&format!(r#"{{"{first}":0{others}}}"#));
+                    assert_eq!(alone, Ok(true), "escape at {at}, {few} others");
+                    let twice = read(&format!(r#"{{"{first}":0{others},"{last}":0}}"#));
+                    assert_eq!(twice, Ok(false), "escape at {at}, {few} others");
+                }
+            }
+        }
+    }
+
     /// Spec: a read asks at least once for every [`super::POLL_UNITS`] units of its work, up to
     /// one step past them, whatever it reads; the answer that stops it ends it there, and is told
     /// as the stop it is, never as a verdict.
@@ -534,6 +641,12 @@ mod tests {
         let bytes = 1 << 18;
         let count = bytes / 16;
         let members = object(count, None, "0");
+        // So many that the table takes them, of one length, and alike at their end.
+        let long_names = |start: &str| {
+            let rest = "x".repeat(bytes / (FEW + 1));
+            let names = (0..=FEW).map(|n| format!(r#""{start}{n:02}{rest}":0"#));
+            format!("{{{}}}", names.collect::<Vec<_>>().join(","))
+        };
         // The longest step of a read: a character written as two escapes, with what follows it.
         let most = super::POLL_UNITS as usize + 16;
         for (what, form) in [
@@ -542,6 +655,8 @@ mod tests {
             ("blanks", format!("{}1", " ".repeat(bytes))),
             ("values", format!("[1{}]", ",1".repeat(bytes / 2))),
             ("names", members),
+            ("long names", long_names("")),
+            ("long names with escapes", long_names(r"\u0061")),
         ] {
             let mut units = 0;
             let read = json_lexical_space(&form, &mut |work, _| {
@@ -565,19 +680,25 @@ mod tests {
                 assert_eq!(read, Err(Stop::Cancelled), "{what}, stopped at {stop_at}");
             }
         }
-        // Names of one length that end alike: each is compared with all before it.
+        let told = |names: Vec<String>| {
+            let mut units = 0;
+            let read = json_lexical_space(&format!("{{{}}}", names.join(",")), &mut |work, _| {
+                units += work;
+                Ok(())
+            });
+            assert_eq!(read, Ok(true));
+            units
+        };
         let long = "x".repeat(bytes);
-        let names: Vec<String> = (0..FEW).map(|n| format!(r#""{n:02}{long}":0"#)).collect();
-        let mut units = 0;
-        let read = json_lexical_space(&format!("{{{}}}", names.join(",")), &mut |work, _| {
-            units += work;
-            Ok(())
-        });
-        assert_eq!(read, Ok(true));
+        // Names of one length that end alike: each is compared with all before it.
+        let units = told((0..FEW).map(|n| format!(r#""{n:02}{long}":0"#)).collect());
         let pairs = FEW * (FEW - 1) / 2;
-        assert!(
-            units >= (FEW + pairs) * bytes,
-            "{units} for names of {bytes}"
-        );
+        assert!(units >= (FEW + pairs) * bytes, "{units} units, compared");
+        // So many that the table takes them, told apart at once: each is read and hashed.
+        for escape in ["", r"\u0061"] {
+            let name = |c: char| format!(r#""{c}{escape}{long}{c}":0"#);
+            let units = told(('a'..).take(FEW + 1).map(name).collect());
+            assert!(units >= 2 * (FEW + 1) * bytes, "{units} units, hashed");
+        }
     }
 }

@@ -634,6 +634,9 @@ impl StoreService {
         let Ok((mut premise, read_statements)) =
             source::read_premise(snapshot, treatments, true, &stop)
         else {
+            if let Some(error) = task.memory.error(Default::default()) {
+                return Err(error);
+            }
             let why = source::stopped("the premise", &task);
             return Ok(DlEvidence {
                 answer: Entailed::Unknown(format!("the premise: {why}")),
@@ -824,7 +827,11 @@ impl StoreService {
                     .error(nrese_reasoner::delta::Interrupted { memory });
                 return Err(error.expect("a refusal's cause is its error"));
             }
+            // The task's own watch may have seen what the check's around it doesn't any more.
             Err(_) => {
+                if let Some(error) = task.memory.error(Default::default()) {
+                    return Err(error);
+                }
                 let why = source::stopped("the conclusion", &task);
                 return reply(checked.verdict, Entailed::Unknown(why));
             }

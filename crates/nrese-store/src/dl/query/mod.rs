@@ -252,7 +252,7 @@ fn consistency_at(
     if cancellation.is_cancelled() {
         return Verdict::Unknown("cancelled".to_owned());
     }
-    if let Some(known) = consistency_known(store, snapshot, view) {
+    if let Some(known) = consistency_known(store, snapshot, view, cancellation) {
         return known;
     }
     let stopped = || {
@@ -316,14 +316,19 @@ fn consistency_at(
 /// recorded by its commit, or proved by U1, or by the rules for this snapshot's revision, unknown
 /// there where it holds an ill-typed literal ([`gate::ILL_TYPED`]) or the search for one stopped
 /// ([`UNCHECKED`], never recorded: a later read searches again).
-fn consistency_known(store: &StoreService, snapshot: &Snapshot, view: &View) -> Option<Verdict> {
+fn consistency_known(
+    store: &StoreService,
+    snapshot: &Snapshot,
+    view: &View,
+    cancellation: &CancellationToken,
+) -> Option<Verdict> {
     match crate::service::PublicationBasis::dl_status(snapshot) {
         Some(status) => Some(status.consistency.verdict),
         _ if !(view.proves_consistency || view.rules && super::bounds::rules_prove(snapshot)) => {
             None
         }
         _ => Some(
-            match super::bounds::holds_ill_typed(store, snapshot, &|| false) {
+            match super::bounds::holds_ill_typed(store, snapshot, &|| cancellation.is_cancelled()) {
                 Some(false) => Verdict::Consistent,
                 Some(true) => Verdict::Unknown(gate::ILL_TYPED.to_owned()),
                 None => Verdict::Unknown(UNCHECKED.to_owned()),
@@ -1902,11 +1907,11 @@ impl<'a> Polled<'a> {
         Ok(self.room.map_or(Ok(()), |watch| watch.admit(bytes))?)
     }
     pub(super) fn spend(&self, units: u64) -> bool {
+        self.spent.set(self.spent.get() + units);
         if !self.stopped.get() && self.spent.get() >= self.due.get() {
             self.stopped.set((self.stop)());
             self.due.set(self.spent.get() + 4096);
         }
-        self.spent.set(self.spent.get() + units);
         self.stopped.get()
     }
 }
@@ -2232,7 +2237,7 @@ fn plan_status_built(
     // What the run adds whatever path decides ([`decide_answers`]); a consistency the run
     // would check is not known yet.
     let mut status = Status::complete();
-    if let Some(known) = consistency_known(store, snapshot, view) {
+    if let Some(known) = consistency_known(store, snapshot, view, cancellation) {
         status.set_verdict(known);
     } else {
         status.add(
