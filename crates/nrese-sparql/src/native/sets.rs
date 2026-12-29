@@ -50,8 +50,8 @@ use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 
 use super::{
-    Context, NativeResult, Solutions, as_path, bound_variables, expression_variables, pushdown,
-    search, triple_variables, vectors,
+    Context, NativeResult, Solutions, as_path, bound_variables, exists, expression_variables,
+    pushdown, search, triple_variables, vectors,
 };
 use crate::QueryEvaluationError;
 
@@ -62,6 +62,12 @@ fn asks_its_rows(part: &GraphPattern) -> bool {
         if matches!(name, NamedNodePattern::Variable(_)) || vectors::is_search(name))
 }
 
+/// Whether the OPTIONAL `right` of `left` does, or is a call to one endpoint beside a search in `left`, which leaves
+/// it few rows: alone, it is asked for all it has.
+fn asks_for_the_left(left: &GraphPattern, right: &GraphPattern) -> bool {
+    asks_its_rows(right) || matches!(right, GraphPattern::Service { .. }) && pushdown::ranks(left)
+}
+
 /// Whether `pattern` joins such a part, or braces with a search, which then isn't evaluated apart from the
 /// others: its rows are those of the query that keeps duplicates.
 fn joins_a_search(pattern: &GraphPattern) -> bool {
@@ -69,7 +75,7 @@ fn joins_a_search(pattern: &GraphPattern) -> bool {
         GraphPattern::Join { inputs } => {
             (inputs.iter()).any(|p| asks_its_rows(p) || pushdown::ranks(p))
         }
-        GraphPattern::LeftJoin { right, .. } => asks_its_rows(right),
+        GraphPattern::LeftJoin { left, right, .. } => asks_for_the_left(left, right),
         _ => false,
     }
 }
@@ -456,7 +462,7 @@ impl Context<'_> {
         having: Option<&Expression>,
     ) -> NativeResult<Option<Solutions>> {
         // The chain of OPTIONALs on top of the group's pattern, in the order they apply.
-        let mut branches = Vec::new();
+        let (mut branches, mut asks) = (Vec::new(), Vec::new());
         let mut base = inner;
         while let GraphPattern::LeftJoin {
             left,
@@ -465,11 +471,13 @@ impl Context<'_> {
         } = base
         {
             branches.push((&**right, expression.as_ref()));
+            asks.push(asks_for_the_left(left, right));
             base = left;
         }
         branches.reverse();
-        // What each OPTIONAL reads (its pattern's variables and its condition's) and what
-        // it introduces.
+        asks.reverse();
+        // What each OPTIONAL reads (its pattern's variables, its condition's, those in an EXISTS too, and
+        // the one that names its endpoint) and what it introduces.
         let mut scope = in_scope(base);
         // An OPTIONAL that shares a variable which may be unbound on its left binds it
         // where it is: it changes rows, and stays in the core.
@@ -485,8 +493,13 @@ impl Context<'_> {
             joins_bound.push(read.iter().all(|v| new.contains(v) || certain.contains(v)));
             add(
                 &mut read,
-                expression.iter().flat_map(|e| expression_variables(e)),
+                expression.iter().flat_map(|e| exists::deep_variables(e)),
             );
+            if let GraphPattern::Service { name, .. } = right
+                && let NamedNodePattern::Variable(endpoint) = name
+            {
+                add(&mut read, [endpoint.clone()]);
+            }
             add(&mut scope, new.iter().cloned());
             reads.push(read);
             introduces.push(new);
@@ -494,7 +507,7 @@ impl Context<'_> {
         let mut detached: Vec<bool> = (0..branches.len())
             .map(|i| {
                 let read = || arguments.iter().any(|a| shares(&introduces[i], a));
-                !(asks_its_rows(branches[i].0) && read())
+                !(asks[i] && read())
                     && !introduces[i].is_empty()
                     && joins_bound[i]
                     && !shares(&introduces[i], variables)

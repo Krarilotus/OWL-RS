@@ -28,6 +28,8 @@ fn ex(local: &str) -> NamedNode {
 struct Endpoints {
     data: Engine,
     requests: Mutex<usize>,
+    /// The rows given.
+    given: Mutex<usize>,
 }
 
 impl ServiceClient for Endpoints {
@@ -51,7 +53,8 @@ impl ServiceClient for Endpoints {
         let variables = solutions.variables().to_vec();
         let rows = solutions
             .map(|s| s.map(|s| variables.iter().map(|v| s.get(v).cloned()).collect()))
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
+        *self.given.lock().unwrap() += rows.len();
         Ok(ServiceResults { variables, rows })
     }
 }
@@ -99,11 +102,15 @@ impl World {
                 remote.push(Quad::new(ex(item), ex(p), o, GraphName::DefaultGraph));
             }
         }
-        let requests = Mutex::default();
+        let (requests, given) = (Mutex::default(), Mutex::default());
         let data = engine(remote);
         World {
             local: engine(local),
-            far: Arc::new(Endpoints { data, requests }),
+            far: Arc::new(Endpoints {
+                data,
+                requests,
+                given,
+            }),
         }
     }
 
@@ -855,6 +862,21 @@ fn a_search_under_distinct_or_a_grouping_ranks_the_rows_of_its_group() {
             "f of",
             1,
         ),
+        // The endpoint's name comes from an OPTIONAL of its own.
+        (
+            format!(
+                "{listed} OPTIONAL {{ ?a :ep ?from }} OPTIONAL {{ SERVICE ?from {{ ?a :q ?c }} }}"
+            ),
+            "f of",
+            1,
+        ),
+        (
+            format!(
+                "{listed} OPTIONAL {{ ?a :ep ?from }} OPTIONAL {{ SERVICE SILENT ?from {{ ?a :q ?c }} }}"
+            ),
+            "f of",
+            1,
+        ),
         (
             format!("{{ {listed} {named} {SEARCH} }} UNION {{ ?a :other ?c }}"),
             "f of",
@@ -874,6 +896,13 @@ fn a_search_under_distinct_or_a_grouping_ranks_the_rows_of_its_group() {
             );
         }
     }
+    // An aggregate that only orders or chooses the groups reads the call too, and with it the endpoint's name.
+    let group =
+        "VALUES ?a { :f } OPTIONAL { ?a :ep ?from } OPTIONAL { SERVICE ?from { ?a :q ?c } }";
+    for end in ["HAVING (SAMPLE(?c) = :of)", "ORDER BY MIN(?c)"] {
+        let query = format!("SELECT ?a {{ {group} }} GROUP BY ?a {end}");
+        assert_eq!(world.answer(&query, None), (Ok("f".into()), 1), "{query}");
+    }
 }
 
 /// Spec: as above, and what stands outside a search's group chooses among what it finds: braces with a BIND find
@@ -892,6 +921,29 @@ fn a_filter_around_braces_with_a_search_does_not_narrow_it_under_distinct() {
                 (Ok(answer.to_owned()), 0),
                 "{query}"
             );
+        }
+    }
+}
+
+/// Spec: docs/ops/config-reference.md: a `SERVICE` joined to a pattern is sent the pattern's values. The search leaves
+/// one row, so a call after it, joined or OPTIONAL, gets back what belongs to that row alone, not all 22 items'.
+#[test]
+fn a_call_after_a_search_is_sent_its_rows_under_distinct_or_a_grouping() {
+    let world = World::new(UP, None, 20);
+    let call = format!("SERVICE <{UP}> {{ ?a :q ?c }}");
+    for call in [call.clone(), format!("OPTIONAL {{ {call} }}")] {
+        let group = format!("?a :emb ?v . {SEARCH} {call}");
+        for query in [
+            format!("SELECT DISTINCT ?a ?c {{ {group} }}"),
+            format!("SELECT ?a (SAMPLE(?c) AS ?d) {{ {group} }} GROUP BY ?a"),
+        ] {
+            *world.far.given.lock().unwrap() = 0;
+            assert_eq!(
+                world.answer(&query, None),
+                (Ok("n on".into()), 1),
+                "{query}"
+            );
+            assert_eq!(*world.far.given.lock().unwrap(), 1, "{query}");
         }
     }
 }
