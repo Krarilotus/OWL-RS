@@ -271,11 +271,27 @@ def entry_names(revision: str | None, release: str | None = None) -> frozenset[s
     return frozenset({name for name, build in ENTRY_BUILDS.items() if build == revision} | ({release} & set(RELEASES)))
 
 
+# What a release's own tools don't report, by path, and why. The case still runs on that release and its time counts; the
+# value must then be missing (NOT_REPORTED), so that a tool that does report it, or stops doing so, is noticed.
+_NO_COUNT = "its perf lab doesn't count the statements"
+UNREPORTED = {
+    "v1.5.0": {"commits.statements_after_adding": _NO_COUNT, "commits.statements_after": _NO_COUNT},
+    "v1.5.1": {"commits.statements_after_adding": _NO_COUNT, "commits.statements_after": _NO_COUNT},
+}
+NOT_REPORTED = "not reported"
+
+
+def unreported(case: dict, release: str | None) -> dict[str, str]:
+    """What the case checks and RELEASE's tools don't report: path -> why."""
+    return {p: why for p, why in UNREPORTED.get(release, {}).items() if p in (case.get("check") or {})}
+
+
 def held_to(case: dict, release: str | None) -> dict:
     """The case as a side of RELEASE is checked: against that release's own counts (`older`) where the case gives them,
-    else as it is. A third count is wrong either way; the candidate has no release here, so only `check` holds for it."""
-    own = (case.get("older") or {}).get(release)
-    return {**case, "check": {**case["check"], **own["check"]}} if own else case
+    NOT_REPORTED where its tools are silent, else as it is. A third count is wrong either way; the candidate has no
+    release here, so only `check` holds for it."""
+    own = {**((case.get("older") or {}).get(release) or {}).get("check", {}), **dict.fromkeys(unreported(case, release), NOT_REPORTED)}
+    return {**case, "check": {**case["check"], **own}} if own else case
 
 
 def only_tell(releases: dict[str, str]) -> list[str]:

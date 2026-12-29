@@ -72,7 +72,7 @@ est_min = 20
 | `expect` | `{ answers = [SYSTEM, ...] }`: the reference systems the comparators' captured answers are checked against, in order (the first with a complete, stable answer, confirmed by the next; never NRESE: [../suite/suitekit/answers.py](../suite/suitekit/answers.py)); default jena, oxigraph, virtuoso, qlever. Single answers the case checks (`q.NAME.value`, `q.NAME.rows`) are known answers to every system, but for one that runs its own rules of a name in `OWN_RULES` (below) |
 | `reference` | a reference taxonomy file for the classification cases |
 | `phases` | a classifier tool's case (`classify-el`, `classify-horn`): the phases it is compared by; default all the tool prints and `wall`, the process's whole run as the harness times it (below, "What the tool can resolve"). A case that leaves one out declares `wall` too. The others stay in each record and report. A server's case (`endpoint-classify`, `endpoint-consistency`) has its request alone and no `wall`: it declares `["request"]` |
-| `older` | `{ "v1.5.0" = { check = { "reason.inferred" = N }, why = "REASON" } }`: the count an earlier release gives where `check` pins another, a number and never a query's rows. A release gate checks that release's side against it, and no other side ([../PROTOCOL.md](../PROTOCOL.md) §5) |
+| `older` | `{ "v1.5.0" = { check = { "reason.inferred" = N }, why = "REASON" } }`: the count an earlier release gives where `check` pins another, a number and never a query's rows. A release gate checks that release's side against it, and no other side ([../PROTOCOL.md](../PROTOCOL.md) §5). What a release's tools don't report at all stands once, at the release (`UNREPORTED`, [../suite/suitekit/cases.py](../suite/suitekit/cases.py)) |
 | `absent` | `{ "v1.5.0" = "CAPABILITY" }`: a release-gate baseline, by its release (`base` and `main` mean the two builds before v1.5.0), whose product lacks what the case needs; the gate declares no hypothesis against it and the verdict names it "main has no CAPABILITY" ([../PROTOCOL.md](../PROTOCOL.md) §5). A baseline that has it but whose measurement build can't run it is absent only by the maintainer's entry in [../release-tradeoffs.toml](../release-tradeoffs.toml) |
 | `outcome`, `known`, `frontier` | a known product issue: the outcome a run ends as (`memory-limit`, `gave-up`, `timeout`, `unsupported`, `wrong`), what the issue is (required with an outcome), and the settings to run it once more past its limit (`cap_gb`, `timeout_s`) |
 | `systems` | the comparators, `SYSTEM:SEMANTICS`: `plain` (the same SPARQL on the same data), `closure` (NRESE's closure, for stores without reasoning), `rewritten` (NRESE's rewritten queries), or the system's own `rdfs`, `rdfs-plus`, `owl-horst`, `owl2-rl`, `owl2-ql`, `custom`, `el`, `dl`, `shacl`, `text`, `geosparql`, `federation`, `vector`. A system is a key of [../suite/systems.toml](../suite/systems.toml). `[]`: NRESE only. Required |
@@ -92,6 +92,10 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
 `whole_ms`, their telemetry's counters (`branch_points`, `clauses`, `nodes_created`, ...),
 `hash`.
 
+- `commits.statements_after_adding`, `commits.statements_after`: the asserted statements in the store,
+  read one by one before the first commit that doesn't insert, and at the end. The commits' data are
+  added and removed again, so a lost insert and its lost delete leave no trace at the end: only the first
+  count shows them. Neither is in a commit's time.
 - `commits.refused_ms`: the time of the commit that was refused (it ends the commits, and is
   none of `commits.p50_ms`'s).
 - `first_reads.p50_ms`, `first_reads.p99_ms`: with `--first-read`, the query run right after each
