@@ -3,8 +3,9 @@
 //! The engine alone knows, and says it at each point where it is decided. So nobody works it out
 //! afterwards from silence or from an error's kind. *Unknown* lasts from just before the step can
 //! have an effect until its version is in, or until the engine has proven that nothing of it was
-//! kept: a panic, a failed sync or a lost worker leaves it there. The log is poisoned meanwhile. It
-//! can also be poisoned by a step that is "not applied": one for which no new segment could start.
+//! kept: a panic, a failed sync or a lost worker leaves it there. On disk the log is poisoned
+//! meanwhile. It can also be poisoned by a step that is "not applied", such as one for which no new
+//! segment could start.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 

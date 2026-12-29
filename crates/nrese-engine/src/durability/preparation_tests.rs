@@ -192,7 +192,7 @@ fn adoption_installs_the_supplied_certificate() {
 }
 
 /// Spec: adopting an unchanged load drops its new certificate, preserves the
-/// published revision and leaves the publication note uncalled.
+/// published revision and says "unchanged".
 #[test]
 fn unchanged_load_adoption_keeps_the_published_certificate() {
     let dir = tempfile::tempdir().unwrap();

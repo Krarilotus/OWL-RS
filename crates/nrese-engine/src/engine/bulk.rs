@@ -936,6 +936,8 @@ fn adopt_staged(
             tracing::error!(%error, revision = data.revision, "a committed bulk load's checkpoint could not be mapped");
             let revision = data.revision;
             say(told, Outcome::StoredUnserved { revision });
+            // The file has its name, so the log closes here: nothing is left to prove at the drop.
+            drop(image.pending.take());
             EngineError::CommitUnsettled { revision }
         })?;
         data.asserted = asserted;
