@@ -127,7 +127,7 @@ def main() -> int:
                          "merge it in first")
     made, skipped = jobs(cases, nrese, runs=args.runs, cpus=args.cpus, start_within_min=args.start_within,
                          host=args.host, harness=harness,
-                         systems=set(args.systems.split(",")) if args.systems else None, est_min=args.est_min)
+                         systems=compete.asked(args.systems), est_min=args.est_min)
     args.out.mkdir(parents=True, exist_ok=True)
     overlay = hosts.overlay_env()
     for job in made:

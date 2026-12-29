@@ -56,6 +56,7 @@ class List(unittest.TestCase):
                 # A path among the args would be sought where the process starts, and its text not be known.
                 self.assertNotIn("--rules", row.get("args", []))
                 if "rules" in row:
+                    self.assertIn("inferred", row, "a head that derives nothing would pass")
                     self.assertTrue((ROOT / f"benches/fast/rules/{row['rules']}.n3").is_file())
                     self.assertIn(f"/src/benches/fast/rules/{row['rules']}.n3", case["args"])
 

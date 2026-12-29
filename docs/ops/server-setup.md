@@ -92,6 +92,17 @@ The image's entrypoint is `nrese-server`, so a [command](#commands) runs as
 `docker run --rm nrese check-config`. On Kubernetes, use `/readyz` as the readiness probe,
 `/healthz` as the liveness probe and a persistent volume for the data.
 
+A start that has to derive a repository's inferences (there is no usable record of them, or the
+recorded ones don't fit its rules or their settings) says so first, once, in the log at `INFO`:
+the data directory (for a store on disk), the number of stated statements, the rules and the
+reason. The store serves nothing until that is done, and the port opens only after every
+repository has been opened or listed as unavailable, one after another, so give the liveness
+probe a start-up time longer than all their derivations together. A start whose inferences are
+current says nothing of it. Where the derivation ends in quarantine, the log line that says so
+names the first contradiction, where it has one: the rule's, where the rules decide, else the
+OWL 2 QL clash, and the statements or terms it is about, where the rule keeps them, at most
+2,000 bytes of it. It is only in the log, since a reader may not see every graph.
+
 ## Under systemd
 
 There is no published binary yet: `cargo build --release -p nrese-server` builds it as
@@ -324,7 +335,7 @@ A read replica's store gets neither the ontology nor the new format.
 | `config-schema` | | Prints the JSON Schema of the configuration file | |
 | `--version` | (alone, first) | Prints `nrese-server VERSION`, and the source revision the build was given (`NRESE_BUILD_REVISION`) after it, then exits | |
 | `backup` | `DIR` | *store*. Writes an [image](backups.md#image-backups) of the default repository's store into `DIR` | the directory is locked; `DIR` already holds a backup; another backup is being written into `DIR`, or one was cut off there: its `manifest.tmp` is in `DIR` ([image backups](backups.md#image-backups)); writing fails |
-| `restore` | `DIR`; `--wal LOGDIR` (repeatable; default: no replay); `--until-revision N`, `--until-time T`, or both | Places the image in `DIR` in the configured data directory, then replays the log ([point-in-time restore](backups.md#point-in-time-restore)) | the data directory holds a store, or something of a removed one (`reasoning.state`, `store.hold`, `quarantine/converted-*`), or, with `--wal`, `--until-revision` or `--until-time`, anything but `LOCK`, `store.role` and an empty `wal/`; its `store.role` says that it is the server's own store; the directory is locked, or holds an unfinished point-in-time restore; the image fails its manifest check; the image is newer than `N`, or the log ends before `N`; `T` comes before the image's last commit, or the image has no commit times |
+| `restore` | `DIR`; `--wal LOGDIR` (repeatable; default: no replay); `--until-revision N`, `--until-time T`, or both | Places the image in `DIR` in the configured data directory, then replays the log ([point-in-time restore](backups.md#point-in-time-restore)) | the data directory holds a store, or something of a removed one (`reasoning.state`, `store.hold`, `quarantine/converted-*`), or, with `--wal`, `--until-revision` or `--until-time`, anything but `LOCK`, `store.role` and an empty `wal/`; its `store.role` says that it is the server's own store; the directory is locked, or holds an unfinished restore of another image or a point-in-time restore (the same restore again finishes one of its own); the image fails its manifest check; the image is newer than `N`, or the log ends before `N`; `T` comes before the image's last commit, or the image has no commit times |
 | `prune-archive` | `REVISION` | Removes the segments in `wal-archive/` whose records all come before `REVISION`. Safe while the server runs | no revision, or not a number |
 
 `query` first brings the inferred statements up to date, as a start does, and derives them again
@@ -499,10 +510,11 @@ What changes on purpose:
   them. A commit that adds one is now refused, and a store from the earlier `main` that holds one starts
   in quarantine: `/readyz` answers 503 `quarantined`, and
   `GET /api/v1/repositories/{id}/info` says `inconsistent` with the number of violations.
-  Reads are still answered, never `complete`, and so are writes. Nothing names the statement,
-  so look for such
-  literals before you upgrade, or after, among the values of properties that have a range,
-  and delete them: the store is ready again at once, and stays so across restarts.
+  Reads are still answered, never `complete`, and so are writes. The start that derives the
+  inferences names the first contradiction in its log, such a literal's value where that is the
+  first, in the line that tells the quarantine ([above](#in-a-container)); look for such
+  literals before you upgrade, or after, among the values of properties that have a range, and
+  delete them: the store is ready again at once, and stays so across restarts.
 - Under `owl2-ql`, answers come through existentials. The QL rewriting is on by default there
   (`reasoner.ql_rewriting = "auto"`), so a query can find individuals that only an existential
   axiom makes match: with `Employee ⊑ ∃worksFor`, an employee with no stated employer now works

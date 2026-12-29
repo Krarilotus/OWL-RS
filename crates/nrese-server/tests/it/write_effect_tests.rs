@@ -1,5 +1,5 @@
-//! What a client is told of a write whose steps don't all succeed: an import whose quarantine
-//! record fails after the load, and a refusal in the first write after a load.
+//! What a client is told of a write whose steps don't all succeed: an import that fails after
+//! its load, and a refusal in the first write after a load.
 
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
@@ -72,11 +72,11 @@ async fn ended_job(app: &Router, started: &str) -> Value {
     }
 }
 
-/// An import's load is installed, then its quarantine record can't be kept: the inferences are
-/// still recomputed before the answer, so a query misses nothing, and the answer still names
-/// the load and the quarantine's failure.
+/// An import's load is installed, then a later step of it fails: the inferences are still
+/// recomputed before the answer, so a query misses nothing, and the answer still names the
+/// load and says not to send it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_import_whose_quarantine_record_fails_still_recomputes_the_inferences() {
+async fn an_import_failing_after_its_install_still_recomputes_the_inferences() {
     for asynchronous in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state_with_store_config(
@@ -91,19 +91,21 @@ async fn an_import_whose_quarantine_record_fails_still_recomputes_the_inferences
         let (status, body) = send(&app, Method::POST, IMPORT, ntriples, BASELINE).await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
-        store.quarantine().fail_next_placement_sync();
+        let fault = nrese_engine::fault_points::BulkInstallFailure::arm(dir.path());
         let load_revision = store.current_revision() + 1;
         let uri = format!("{IMPORT}?async={asynchronous}");
         let (status, body) = send(&app, Method::POST, &uri, ntriples, MIXED_ADDITION).await;
         let (load_effect, told) = if asynchronous {
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
             let job = ended_job(&app, &body).await;
-            let report = &job["report"];
-            (report["load_effect"].clone(), report["warning"].clone())
+            (job["report"]["load_effect"].clone(), job["error"].clone())
         } else {
             let problem: Value = serde_json::from_str(&body).unwrap();
             (problem["load_effect"].clone(), problem["detail"].clone())
         };
+        // Held until the job has ended: an armed fault that its load never reached would go
+        // to a later one.
+        drop(fault);
 
         let expected = ["fido", "rex"].map(|name| format!("http://example.org/{name}"));
         assert_eq!(
@@ -115,7 +117,7 @@ async fn an_import_whose_quarantine_record_fails_still_recomputes_the_inferences
         assert!(
             told.as_str()
                 .unwrap_or_default()
-                .contains("quarantine record couldn't be kept"),
+                .contains("Don't send it again"),
             "async={asynchronous}: {told}"
         );
     }
@@ -489,12 +491,11 @@ async fn an_import_that_changed_nothing_claims_no_publication() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// An import whose quarantine record and whose rebuild both fail names both, with the load it
-/// installed and the quarantine's load id; as a job it ends failed, not done. Where only the
-/// rebuild fails, the load and the quarantine it kept are named all the same.
+/// An import whose rebuild fails names the load it installed and the quarantine it kept, and
+/// the rebuild's failure; as a job it ends failed, not done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_import_names_its_quarantine_failure_and_its_rebuilds() {
-    for (asynchronous, kept) in [(false, false), (true, false), (false, true), (true, true)] {
+async fn an_import_names_its_quarantine_and_its_failed_rebuild() {
+    for asynchronous in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state_with_store_config(
             StoreConfig::on_disk(dir.path()),
@@ -505,9 +506,6 @@ async fn an_import_names_its_quarantine_failure_and_its_rebuilds() {
         let store = state.store();
         let app = crate::support::build_app(state);
         let revision = store.current_revision() + 1;
-        if !kept {
-            store.quarantine().fail_next_placement_sync();
-        }
         // The rebuild can't record its inferences: their file's name is taken.
         std::fs::create_dir(dir.path().join("reasoning.state.tmp")).unwrap();
         let addition = format!("{BASELINE}{MIXED_ADDITION}");
@@ -527,8 +525,6 @@ async fn an_import_names_its_quarantine_failure_and_its_rebuilds() {
         assert_eq!(effect["revision"], revision, "{effect}");
         let listed = store.quarantine().list(&Default::default()).unwrap();
         let told = told.as_str().unwrap();
-        let unkept = told.contains("quarantine record couldn't be kept");
-        assert_eq!(unkept, !kept, "async={asynchronous}: {told}");
         for part in [
             format!("published revision {revision}"),
             format!("load ID {}", listed[0].statement.load),
@@ -537,7 +533,7 @@ async fn an_import_names_its_quarantine_failure_and_its_rebuilds() {
         ] {
             assert!(
                 told.contains(&part),
-                "async={asynchronous}, kept={kept}: no {part:?} in {told}"
+                "async={asynchronous}: no {part:?} in {told}"
             );
         }
     }

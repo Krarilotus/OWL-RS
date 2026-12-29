@@ -139,6 +139,10 @@ pub struct BlankNodeRef<'a> {
 /// Whether `id` is a blank node label of N-Triples, Turtle and SPARQL (`BLANK_NODE_LABEL`
 /// without its `_:`).
 fn valid_blank_id(id: &str) -> bool {
+    // Nearly every label is ASCII letters and digits, and most characters of the others.
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return true;
+    }
     let mut chars = id.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -146,11 +150,7 @@ fn valid_blank_id(id: &str) -> bool {
     if !(is_pn_chars_u(first) || first.is_ascii_digit()) {
         return false;
     }
-    let rest: Vec<char> = chars.collect();
-    if rest.last() == Some(&'.') {
-        return false;
-    }
-    rest.iter().all(|&c| is_pn_chars(c) || c == '.')
+    !id.ends_with('.') && chars.all(|c| c.is_ascii_alphanumeric() || is_pn_chars(c) || c == '.')
 }
 
 fn is_pn_chars_base(c: char) -> bool {
@@ -1448,11 +1448,17 @@ mod tests {
 
     #[test]
     fn identifiers_and_tags_are_checked() {
-        assert!(BlankNode::new("a1").is_ok());
-        assert!(BlankNode::new("1a").is_ok());
-        assert!(BlankNode::new("").is_err());
-        assert!(BlankNode::new("a.").is_err());
-        assert!(BlankNode::new("a b").is_err());
+        // BLANK_NODE_LABEL (RDF 1.1 N-Triples §7): (PN_CHARS_U | [0-9]) ((PN_CHARS | '.')* PN_CHARS)?
+        for label in [
+            "a1", "1a", "1", "a-", "a_", "_a", "a.b", "\u{e9}", "a\u{e9}1", "a\u{b7}",
+        ] {
+            assert!(BlankNode::new(label).is_ok(), "{label}");
+        }
+        for label in [
+            "", ".", "a.", ".a", "-a", "\u{b7}a", "a b", "a1/", "a\u{d7}",
+        ] {
+            assert!(BlankNode::new(label).is_err(), "{label}");
+        }
         assert!(BlankNode::default().as_str().as_bytes()[0].is_ascii_alphabetic());
         assert!(Literal::new_language_tagged_literal("x", "en-").is_err());
         assert!(Literal::new_language_tagged_literal("x", "123").is_err());

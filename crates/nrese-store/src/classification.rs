@@ -72,7 +72,7 @@ impl RealisationReport {
 }
 
 /// An IRI's text; `None` for any other term.
-fn iri(snapshot: &Snapshot, id: u64) -> Option<String> {
+pub(crate) fn iri(snapshot: &Snapshot, id: u64) -> Option<String> {
     match snapshot.decode(TermId::from_raw(id)) {
         Some(nrese_rdf::Term::NamedNode(n)) => Some(n.into_string()),
         _ => None,

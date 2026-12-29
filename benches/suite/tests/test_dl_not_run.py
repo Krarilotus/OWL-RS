@@ -514,6 +514,25 @@ class ReferenceRunner(unittest.TestCase):
                 self.assertEqual(cpu_limits(starts[0]), [cpus])
 
 
+    def test_rows_of_two_clocks_never_come_into_one_file(self):
+        """A row's time once held our work too, and nothing in it said so: a table over both would compare unlike times. NRESE's own
+        rows, which lie in the same file, aren't the runner's."""
+        with patch.object(hosts, "image", return_value="nrese-bench/dl-reference"):
+            reference = load("reference_clock_contract", DL / "reference.py")
+        for row, refused in (("t1\thermit\tclassify\tclassified\t5\th\n", True), ("t1\tkonclude\tclassify\tclassified\t5\th\tconvert=4ms\n", True),
+                             ("t1\thermit\tclassify\tclassified\t5\th\tclock=answer\n", False), ("t1\tnrese-dl\tclassify\tclassified\t5\th\n", False)):
+            with self.subTest(row=row), tempfile.TemporaryDirectory() as tmp, patch.object(ns, "pin_images", return_value={}), \
+                    patch.object(reference.subprocess, "run", return_value=ok()):
+                cases = Path(tmp)
+                for name in ("manifest.tsv", "results.tsv"):
+                    (cases / name).write_text(row, encoding="utf-8")
+                if refused:
+                    with self.assertRaisesRegex(SystemExit, "older clock"):
+                        reference.run(cases, 60, "8", "12g")
+                else:
+                    reference.run(cases, 60, "8", "12g")
+
+
 def cpu_limits(argv):
     """Every CPU limit a `docker run` argv gives, in either of Docker's spellings (`--cpus N`, `--cpus=N`)."""
     return [b for a, b in zip(argv, argv[1:]) if a == "--cpus"] + [a[len("--cpus="):] for a in argv
