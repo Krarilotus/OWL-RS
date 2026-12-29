@@ -1116,10 +1116,10 @@ impl StoreService {
             PublicationBasis::of(tx.base()),
             receipt,
         );
-        tx.install_noted(
+        tx.install_telling(
             reading,
             Some(basis),
-            publication.map(|record| record.note(receipt)),
+            publication.map(|record| record.cell(receipt)),
         );
     }
 
@@ -1136,7 +1136,7 @@ impl StoreService {
         let reading = tx.reading();
         let Some(base) = record.filter(|c| c.exact) else {
             let receipt = self.republication_receipt(reading, reading);
-            tx.install_noted(
+            tx.install_telling(
                 reading,
                 Some(self.read_basis(
                     Self::without_verdict(record),
@@ -1145,7 +1145,7 @@ impl StoreService {
                     None,
                     receipt,
                 )),
-                publication.map(|record| record.note(receipt)),
+                publication.map(|record| record.cell(receipt)),
             );
             return;
         };
@@ -2151,7 +2151,7 @@ impl StoreService {
                 base.certificate().cloned()
             } else {
                 let receipt = self.rebuild_receipt();
-                rematerialisation.note_publication(record.note(receipt));
+                rematerialisation.tell(record.cell(receipt));
                 let generation = self.supports.generation();
                 let basis = self.read_basis(None, generation, None, None, receipt);
                 Some(basis.under((false, false)))
@@ -3977,7 +3977,7 @@ impl StoreService {
         if let Some(withheld) = withheld {
             tx.vouch(withheld);
         }
-        tx.note_publication(publication.note(receipt));
+        tx.tell(publication.cell(receipt));
         let summary = tx.commit()?;
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);
@@ -4738,7 +4738,7 @@ impl StoreService {
         let record = record.under(mode);
         let own = RecordPublication::default();
         let publication = publication.unwrap_or(&own);
-        rematerialisation.note_publication(publication.note(receipt));
+        rematerialisation.tell(publication.cell(receipt));
         let finished = (rematerialisation.prepare(closure.inferred, reading, Some(record.clone())))
             .and_then(|prepared| prepared.adopt(Some(record)));
         let finished = publication.told(finished.map_err(StoreError::from))?;

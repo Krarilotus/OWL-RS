@@ -10,7 +10,7 @@ use super::fault::{self, CheckpointCut};
 use super::tests::{commit, config, contents, quad};
 use crate::{
     BulkLoad, BulkMode, Certificate, EncodedQuad, EncodedTriple, Engine, EngineConfig, EngineError,
-    Prepared, QuadPattern, ReadModel, TermId,
+    Outcome, OutcomeCell, Prepared, QuadPattern, ReadModel, TermId,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -203,9 +203,9 @@ fn unchanged_load_adoption_keeps_the_published_certificate() {
 
     let load = engine.bulk_load(BulkMode::Append);
     load.add(&[quad(1)]);
-    let mut noted = false;
+    let told = Arc::<OutcomeCell>::default();
     let mut prepared = load.prepare().unwrap();
-    prepared.note_publication(Box::new(|_| noted = true));
+    prepared.tell(Arc::clone(&told));
     prepared.adopt(Some(Arc::new(18_u64))).unwrap();
 
     let live = engine.snapshot();
@@ -214,7 +214,7 @@ fn unchanged_load_adoption_keeps_the_published_certificate() {
         "unchanged adoption must retain the published certificate"
     );
     assert_eq!(live.revision(), revision);
-    assert!(!noted);
+    assert_eq!(told.read(), Outcome::Unchanged { revision });
 }
 
 fn temporary_count(root: &Path) -> usize {
@@ -697,7 +697,8 @@ fn crash(route: Route, root: &Path, cut: &str, point: Option<CheckpointCut>) -> 
     })));
     let mut prepared = route.prepare(&engine, inference(&engine, 9876));
     if cut == "note" {
-        prepared.note_publication(Box::new(|_| std::process::exit(CRASHED + 1)));
+        prepared.tell(Arc::default());
+        fault::AFTER_OUTCOME.set(Some(Box::new(|_| std::process::exit(CRASHED + 1))));
     }
     prepared.adopt(None).unwrap();
     panic!("the process cut was not reached: {route:?} {cut}");
