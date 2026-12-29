@@ -1,9 +1,10 @@
 //! What the RDF4J protocol's write paths admit: an update past the policy's update limit is
 //! refused (413) through every path that takes one, not only `/dataset/update`; a payload
-//! past the upload limit is refused before it is read; a graph-store write is answered for its
-//! repository (unknown, unavailable, deleted meanwhile) however large its body is; and a read
-//! inside a transaction that can't see the transaction's changes (EXPLAIN) is refused rather
-//! than answered about the committed data.
+//! past the upload limit is refused before it is read; the repository of a graph-store write is
+//! looked up before the body is taken in, shown here in four cases (a name that can't be
+//! decoded, an unknown repository, an unavailable one, one deleted meanwhile); and a read inside
+//! a transaction that can't see the transaction's changes (EXPLAIN) is refused rather than
+//! answered about the committed data.
 
 use axum::Router;
 use axum::body::{Body, Bytes};
