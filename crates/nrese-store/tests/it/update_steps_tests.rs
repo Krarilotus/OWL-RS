@@ -397,6 +397,47 @@ fn a_request_reads_and_keeps_what_one_rule_of_equality_gives() {
     );
 }
 
+/// An operation may take back what an earlier one said, with a clause between them that had to be told.
+/// Then the request leaves what its net change leaves, also where an inference rests on a fact no
+/// store holds (here: that `1` is an integer), which can't be derived again.
+#[test]
+fn a_change_taken_back_leaves_what_was_there() {
+    let restriction = ":p rdfs:range xsd:integer . \
+        :R owl:onProperty :p ; owl:someValuesFrom xsd:integer ; rdfs:subClassOf :C . :x :p 1";
+    let clash = ":p rdfs:domain :C ; rdfs:range :A . :q rdfs:range :B . :A owl:disjointWith :B";
+    let there_and_back = [
+        (
+            vec![restriction],
+            "INSERT DATA { :x a :R }",
+            "DELETE { :x a :R } WHERE { :x a :C }",
+        ),
+        // A clash the store holds unseen, through two commits.
+        (
+            vec![clash, ":x :p 1", ":x :q 1"],
+            "DELETE DATA { :x :p 1 ; :q 1 }",
+            "INSERT { :x :p 1 ; :q 1 } WHERE { FILTER NOT EXISTS { :x a :C } }",
+        ),
+    ];
+    for (setup, there, back) in &there_and_back {
+        for beside in ["", "INSERT DATA { :z :note 1 } ; "] {
+            let pipeline = open(ReasoningMode::Owl2Rl, false, "");
+            for facts in setup {
+                update(&pipeline, &format!("INSERT DATA {{ {facts} }}")).unwrap();
+            }
+            let before = statements(&pipeline);
+            assert!(
+                before
+                    .iter()
+                    .any(|row| row.contains("http://e/C\"") && row.contains("e/x\""))
+            );
+            update(&pipeline, &format!("{beside}{there} ; {back}")).unwrap();
+            let mut after = statements(&pipeline);
+            after.retain(|row| !row.contains("http://e/note"));
+            assert_eq!(after, before, "{beside}{there}");
+        }
+    }
+}
+
 /// A literal's class is a fact no store holds: one that an operation derives still clashes with what
 /// a later one says, as when all are said at once.
 #[test]

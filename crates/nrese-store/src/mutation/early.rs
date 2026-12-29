@@ -12,7 +12,8 @@
 //! - **Judged as a whole.** Only the state the request ends in is judged. Where every early run
 //!   found nothing, nothing was introduced up to its state, and the commit goes on from there; one
 //!   that found something is forgotten, and the commit works from the base. So a request may
-//!   break a rule between two operations.
+//!   break a rule between two operations. The same where it took back a change of its own: what the
+//!   change moved and maintenance can't bring back (a premise no store holds) is as it was.
 
 use std::sync::Arc;
 
@@ -99,6 +100,8 @@ pub(super) struct EarlyRuns {
     /// The base's ground program, where it is at hand.
     ground: Option<Arc<GroundProgram>>,
     last: Option<Left>,
+    /// The net asserted changes the first run found, and the mark it left.
+    first: (usize, usize),
     /// What the asserted changes since the last run may have moved, of those up to `asked`.
     reach: Reach,
     asked: Option<usize>,
@@ -109,6 +112,7 @@ impl EarlyRuns {
         Self {
             ground,
             last: None,
+            first: (0, 0),
             reach: Reach::default(),
             asked: None,
         }
@@ -143,6 +147,9 @@ impl EarlyRuns {
             !violations.consistent() || report.diagnostics_total > 0 || literal || report.unstored;
         let state = tx.pending_snapshot_within(budget)?;
         let mark = tx.follow_changes();
+        if last.is_none() {
+            self.first = (net_changes(tx), mark);
+        }
         self.reach = Reach::default();
         self.asked = Some(mark);
         self.last = Some(Left {
@@ -194,7 +201,10 @@ impl EarlyRuns {
         ground: Option<&GroundProgram>,
         tx: &mut Transaction<'_>,
     ) -> Result<Done, Stopped> {
-        let Some(last) = self.last.filter(|last| last.clean) else {
+        // Each change since the first run is still there, so none was taken back.
+        let (found, mark) = self.first;
+        let all_stand = net_changes(tx) == found + tx.changes_since(mark).len();
+        let Some(last) = self.last.filter(|last| last.clean && all_stand) else {
             tx.forget_inferred();
             return Ok(step.run(ground, tx)?);
         };
@@ -209,6 +219,12 @@ impl EarlyRuns {
             .filter(|now| !ground.is_some_and(|before| std::ptr::eq(Arc::as_ptr(now), before)));
         Ok((violations, report, changed.or(regrounded), literal))
     }
+}
+
+/// How many quads `tx` asserts anew or retracts.
+fn net_changes(tx: &Transaction<'_>) -> usize {
+    let (inserted, deleted) = tx.pending();
+    inserted + deleted
 }
 
 impl Left {
@@ -239,7 +255,7 @@ impl Left {
 /// may be a search's; one that may be computed reads statements it doesn't name; and a path that can
 /// match no step between two open ends reads every node there is.
 fn may_read(pattern: &GraphPattern, tx: &Transaction<'_>, reach: &Reach) -> bool {
-    let id = |iri: &String| tx.lookup(NamedNodeRef::new_unchecked(iri.as_str()).into());
+    let id = |iri: &str| tx.lookup(NamedNodeRef::new_unchecked(iri).into());
     let open =
         |end: &TermPattern| !matches!(end, TermPattern::NamedNode(_) | TermPattern::Literal(_));
     let reads_anything = pattern.find(&mut |node| match node {
@@ -253,12 +269,12 @@ fn may_read(pattern: &GraphPattern, tx: &Transaction<'_>, reach: &Reach) -> bool
     });
     reads_anything
         || crate::dl::query::reads_of(pattern)
-            .iter()
+            .into_iter()
             .any(|(predicate, class)| {
                 let Some(predicate) = predicate else {
                     return true;
                 };
-                let class = class.as_ref().and_then(id).map(|class| class.raw());
+                let class = class.and_then(id).map(|class| class.raw());
                 nrese_sparql::may_be_computed(predicate)
                     || id(predicate).is_none_or(|predicate| reach.holds(predicate.raw(), class))
             })

@@ -117,7 +117,7 @@ pub(super) struct Shape {
 
 /// What a triple pattern or a path step reads, as [`Analysis::reads`] keeps it, in the query's
 /// own strings.
-type Read<'a> = (Option<&'a str>, Option<&'a str>);
+pub(crate) type Read<'a> = (Option<&'a str>, Option<&'a str>);
 
 fn owned((predicate, class): Read<'_>) -> (Option<String>, Option<String>) {
     (predicate.map(str::to_owned), class.map(str::to_owned))
@@ -1012,7 +1012,7 @@ fn denied_path(path: &PropertyPathExpression) -> Option<String> {
 
 /// What the patterns and paths in `pattern` read, those in `EXISTS` and subqueries included: the
 /// predicate (`None`: any), and the class of an `rdf:type` read that names one.
-pub(crate) fn reads_of(pattern: &GraphPattern) -> Vec<(Option<String>, Option<String>)> {
+pub(crate) fn reads_of(pattern: &GraphPattern) -> Vec<Read<'_>> {
     let mut reads = Vec::new();
     pattern.find(&mut |node| {
         match node {
