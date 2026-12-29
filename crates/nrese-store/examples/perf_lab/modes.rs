@@ -1364,7 +1364,7 @@ mod commit_tests {
         assert_eq!(rows("SELECT ?s ?o WHERE { ?s ?p ?o }", 9), Some(2));
         assert_eq!(rows("SELECT * WHERE { ?s ?p ?o }", 9), None);
         assert_eq!((rows(one, 804), rows(one, 2)), (None, None));
-        assert_eq!(rows("SELECT (COUNT(?s) AS ?n) WHERE { ?s ?p ?o }", 5), None);
+        assert_eq!(rows("SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }", 5), None);
     }
 
     /// What the readers found themselves, apart from the lab's own reads: a store of three statements.
@@ -1428,7 +1428,7 @@ mod commit_tests {
             serde_json::json!({"least": 2, "most": 6})
         );
         // A query that computes its value has no rows to count, and nothing is read for it.
-        let query = Some("SELECT (COUNT(?s) AS ?n) WHERE { ?s ?p ?o }".to_owned());
+        let query = Some("SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }".to_owned());
         let commits = &run("computed", ReasoningMode::Disabled, &all, query)["commits"];
         assert_eq!(commits["read_rows"], serde_json::json!({}));
         // Under rules the closure is checked instead.
