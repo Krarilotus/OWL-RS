@@ -895,7 +895,7 @@ impl State {
         });
         check_stop(stop)?;
         Ok(Refutation::Clash(nrese_reasoner::RejectExplanation {
-            summary: format!("OWL 2 QL clash: {}", key.denial),
+            summary: super::clash_summary(key),
             violated_constraint: key.denial.clone(),
             focus_resource: key.individuals.join(", "),
             evidence,

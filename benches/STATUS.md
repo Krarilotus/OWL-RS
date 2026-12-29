@@ -166,7 +166,7 @@ ready, performance; tasks RT1, RT3; kit `benches/reasoning` (suite driver); chec
 
 ### ldbc-spb: LDBC Semantic Publishing Benchmark 2.0 (BBC): queries under inference with continuous updates
 
-partial, performance; tasks RT3, RT5; kit `benches/reasoning/spb` (suite driver); checked by: the benchmark's own validation of query results and of its OWL 2 RL rules.
+partial, performance; tasks RT3, RT5; kit `benches/reasoning/spb` (suite driver); checked by: the benchmark's own validation of query results.
 
 | Tier | nrese | graphdb |
 |---|---|---|
@@ -616,7 +616,7 @@ partial, performance; tasks vector; kit `benches/breadth/vectors` (outside the d
 
 ### Workloads not ready
 
-- **ldbc-spb** (partial): LDBC Semantic Publishing Benchmark 2.0 (BBC): queries under inference with continuous updates. The industry's audited reasoning benchmark (GraphDB publishes audited results). Its advanced query mix also needs fulltext and geosparql; the kit runs the basic mix with the benchmark's own ruleset on both systems. The build host's GraphDB licence is Free (1 CPU core, two concurrent queries; checked 12 Oct 2026): the comparison is the matched one-CPU scenario, and the audited Enterprise results can't be reproduced with it
+- **ldbc-spb** (partial): LDBC Semantic Publishing Benchmark 2.0 (BBC): queries under inference with continuous updates. The industry's audited reasoning benchmark (GraphDB publishes audited results). Its advanced query mix also needs fulltext and geosparql; the kit runs the basic mix with the benchmark's own ruleset on both systems. NRESE's program also writes out the five rules of owl:sameAs, which the benchmark's README asks for and GraphDB adds by itself. The build host's GraphDB licence is Free (1 CPU core, two concurrent queries; checked 12 Oct 2026): the comparison is the matched one-CPU scenario, and the audited Enterprise results can't be reproduced with it
 - **integration-rg-gs-gnd** (partial): RG x GS x GND integration: identity reasoning over real links, 10 competency questions. NRESE and Fuseki run; cohort and full tiers and the other systems are open
 - **real-ontologies** (planned): DBpedia and YAGO with their ontologies: materialisation over real hierarchies.
 - **consistency** (planned): Injected contradictions: detection and explanation.
