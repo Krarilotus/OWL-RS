@@ -5201,6 +5201,9 @@ pub(crate) mod hooks {
         /// An entailment check has read the closure for the positive statements and is about
         /// to refute the negative ones.
         pub(crate) static BETWEEN_ENTAILMENT_HALVES: Hook = const { RefCell::new(None) };
+        /// An `owl2-dl` entailment check's engines have checked the premise, whose literals are
+        /// about to be judged.
+        pub(crate) static BEFORE_DL_JUDGED: Hook = const { RefCell::new(None) };
         /// An `owl2-dl` entailment check has checked the premise and is about to test the
         /// conclusion.
         pub(crate) static AFTER_DL_PREMISE: Hook = const { RefCell::new(None) };

@@ -595,8 +595,9 @@ impl StoreService {
         // The process's memory watch stops the check as a cancellation would, and ends it
         // as the store's memory refusal, not as an answer.
         let watch = self.memory_stop();
+        let task = self.dl_stop(Some(deadline));
         let decided = crate::dl::gate::cancellable(&|| watch.exceeded(), |cancel| {
-            let decided = self.entails_dl_read(snapshot, conclusion, deadline, cancel);
+            let decided = self.entails_dl_read(snapshot, conclusion, &task, cancel);
             #[cfg(test)]
             crate::service::hooks::run(&crate::service::hooks::AFTER_DL_WORK);
             decided
@@ -606,15 +607,23 @@ impl StoreService {
         {
             return Err(error);
         }
+        // The task's own watch may have seen what that one doesn't any more: whatever step it
+        // stopped, an answer left open is the refusal too.
+        if let Ok(DlEvidence { answer, .. }) = &decided
+            && matches!(answer, crate::dl::entailment::Entailed::Unknown(_))
+            && let Some(error) = task.memory.error(Default::default())
+        {
+            return Err(error);
+        }
         decided
     }
 
-    /// [`Self::entails_dl_at`] under its memory watch's `cancel`.
+    /// [`Self::entails_dl_at`] under its memory watch's `cancel` and the stop of its `task`.
     fn entails_dl_read(
         &self,
         snapshot: &Snapshot,
         conclusion: &[Triple],
-        deadline: Deadline,
+        task: &crate::service::DlStop,
         cancel: nrese_dl::tableau::Cancel,
     ) -> StoreResult<DlEvidence> {
         use crate::dl::entailment::{Entailed, admit_and_prepare, entails_prepared_within};
@@ -629,15 +638,12 @@ impl StoreService {
         }
         let memory = self.envelope(None);
         let treatments = &self.config().dl.treatments;
-        let task = self.dl_stop(Some(deadline));
+        let deadline = task.deadline;
         let stop = || cancel.is_cancelled() || task.reached();
         let Ok((mut premise, read_statements)) =
             source::read_premise(snapshot, treatments, true, &stop)
         else {
-            if let Some(error) = task.memory.error(Default::default()) {
-                return Err(error);
-            }
-            let why = source::stopped("the premise", &task);
+            let why = source::stopped("the premise", task);
             return Ok(DlEvidence {
                 answer: Entailed::Unknown(format!("the premise: {why}")),
                 premise: Verdict::Unknown(why),
@@ -660,6 +666,8 @@ impl StoreService {
         if let (false, Some(why)) = (inconsistent, doubt) {
             checked.verdict = Verdict::Unknown(why);
         }
+        #[cfg(test)]
+        crate::service::hooks::run(&crate::service::hooks::BEFORE_DL_JUDGED);
         checked.verdict = self.judged(snapshot, checked.verdict, &|| task.reached());
         // A model settles nothing beside what leaves the premise's consistency open.
         let doubt = checked.verdict.reason().map(str::to_owned);
@@ -827,12 +835,8 @@ impl StoreService {
                     .error(nrese_reasoner::delta::Interrupted { memory });
                 return Err(error.expect("a refusal's cause is its error"));
             }
-            // The task's own watch may have seen what the check's around it doesn't any more.
             Err(_) => {
-                if let Some(error) = task.memory.error(Default::default()) {
-                    return Err(error);
-                }
-                let why = source::stopped("the conclusion", &task);
+                let why = source::stopped("the conclusion", task);
                 return reply(checked.verdict, Entailed::Unknown(why));
             }
         }

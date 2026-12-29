@@ -2067,6 +2067,44 @@ fn a_literal_without_room_to_judge_is_committed_and_its_consistency_unknown() {
     );
 }
 
+/// Spec (`StoreService::entails_dl`: memory's stop ends a check as its refusal, not as an
+/// answer): past the limit for one reading, which the check's own watch takes while the premise's
+/// literals are searched, also where the conclusion, one with a triple term, is left open
+/// without another question. A stopped commit leaves that search to the check.
+#[test]
+fn an_entailment_stopped_while_its_premise_is_judged_is_refused_for_memory() {
+    use crate::StoreError;
+    thread_local!(static PAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    const LIMIT: u64 = 1 << 30;
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let dl = pipeline(&store, ReasoningMode::Owl2Dl);
+    commit(&dl, DATA);
+    with_stopped_witness_search(|| commit(&dl, ":fido a :Dog ."));
+    let name = nrese_rdf::NamedNode::new_unchecked("http://example.com/rex");
+    let inner = nrese_rdf::Triple::new(name.clone(), name.clone(), name.clone());
+    let conclusion = [nrese_rdf::Triple::new(name.clone(), name, inner)];
+    hooks::BEFORE_DL_JUDGED.set(Some(Box::new(|| {
+        // The next poll reads the memory again.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        PAST.set(true);
+    })));
+    let read = || Ok(if PAST.take() { LIMIT + 1 } else { 0 });
+    let result =
+        crate::service::test_memory_watch::with(LIMIT, read, || store.entails_dl(&conclusion));
+    hooks::BEFORE_DL_JUDGED.set(None);
+    assert!(!PAST.get(), "premise: a watch took the reading");
+    assert!(
+        matches!(result, Err(StoreError::ProcessMemoryLimit { limit: LIMIT })),
+        "{:?}",
+        result.map(|r| r.answer)
+    );
+    let answered = store.entails_dl(&conclusion).expect("answered").answer;
+    assert!(
+        matches!(answered, crate::dl::entailment::Entailed::Unknown(_)),
+        "with room it is left open: {answered:?}"
+    );
+}
+
 /// Let the reasoning and bounds finish, then stop the commit's witness search. The revision
 /// has no verdict. Once memory is readable, its next read searches and is complete and consistent.
 fn check_stopped_dl_commit(data: &str, route: &str) {

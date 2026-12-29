@@ -1938,17 +1938,19 @@ impl<'a> Polled<'a> {
         self.spend(1)
     }
     pub(crate) fn want(&self, units: usize, bytes: usize) -> Result<(), Stop> {
-        if self.spend(units as u64) {
+        // They are done already; an engine asks before it reads what it counts.
+        self.spent.set(self.spent.get() + units as u64);
+        if self.spend(0) {
             return Err(Stop::Cancelled);
         }
         Ok(self.room.map_or(Ok(()), |watch| watch.admit(bytes))?)
     }
     pub(super) fn spend(&self, units: u64) -> bool {
-        self.spent.set(self.spent.get() + units);
         if !self.stopped.get() && self.spent.get() >= self.due.get() {
             self.stopped.set((self.stop)());
             self.due.set(self.spent.get() + 4096);
         }
+        self.spent.set(self.spent.get() + units);
         self.stopped.get()
     }
 }

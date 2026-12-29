@@ -20,7 +20,11 @@ pub type Ask<'a> = dyn FnMut(usize, usize) -> Result<(), Stop> + 'a;
 /// stop it is told is no verdict on the form.
 pub fn json_lexical_space(lexical: &str, ask: &mut Ask<'_>) -> Result<bool, Stop> {
     let mut read = Read {
-        at: Cursor { lexical, i: 0 },
+        at: Cursor {
+            lexical,
+            i: 0,
+            escaped: false,
+        },
         counted: 0,
         ask,
     };
@@ -106,15 +110,10 @@ impl<'a> Names<'a> {
         Ok(((mixed >> 64) as u64 ^ mixed as u64) as u32)
     }
 
-    /// Puts the name `text` among the innermost object's: false where it has it already.
-    fn put(&mut self, text: &'a str, ask: &mut Ask<'_>) -> Result<bool, Stop> {
+    /// Puts `name` among the innermost object's: false where it has it already.
+    fn put(&mut self, mut name: Name<'a>, ask: &mut Ask<'_>) -> Result<bool, Stop> {
         let begin = *self.begins.last().expect("a member's object is open");
         let held = self.all.len() - begin;
-        let mut name = Name {
-            text,
-            hash: 0,
-            escaped: text.contains('\\'),
-        };
         if held < FEW {
             for &old in &self.all[begin..] {
                 if same(old, name, &mut self.compared, ask)? {
@@ -212,8 +211,13 @@ fn same(a: Name<'_>, b: Name<'_>, compared: &mut usize, ask: &mut Ask<'_>) -> Re
         if a.len() != b.len() || a.last() != b.last() {
             return Ok(false);
         }
-        count(a.len())?;
-        return Ok(a == b);
+        for (a, b) in (a.chunks(POLL_UNITS as usize)).zip(b.chunks(POLL_UNITS as usize)) {
+            count(a.len())?;
+            if a != b {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
     }
     let (mut a, mut b) = (characters(a.text), characters(b.text));
     loop {
@@ -236,6 +240,7 @@ fn characters(inside: &str) -> impl Iterator<Item = char> + '_ {
     let mut at = Cursor {
         lexical: inside,
         i: 0,
+        escaped: false,
     };
     std::iter::from_fn(move || at.character())
 }
@@ -244,6 +249,8 @@ fn characters(inside: &str) -> impl Iterator<Item = char> + '_ {
 struct Cursor<'a> {
     lexical: &'a str,
     i: usize,
+    /// Whether an escape was read since this was last cleared.
+    escaped: bool,
 }
 
 impl Cursor<'_> {
@@ -276,20 +283,21 @@ impl Cursor<'_> {
     fn character(&mut self) -> Option<char> {
         let c = self.lexical[self.i..].chars().next()?;
         self.i += c.len_utf8();
-        match c {
-            '\\' if self.eat(b'u') => {
-                let mut unit = self.hex();
-                if let Some(high @ 0xD800..=0xDBFF) = unit {
-                    let low = self.word("\\u").then(|| self.hex()).flatten();
-                    unit = (low.filter(|l| (0xDC00..=0xDFFF).contains(l)))
-                        .map(|low| 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00));
-                }
-                unit.and_then(char::from_u32)
-            }
-            '\\' => (b"\"\\/bfnrt".iter().position(|&e| self.eat(e)))
-                .map(|k| ['"', '\\', '/', '\u{8}', '\u{c}', '\n', '\r', '\t'][k]),
-            c => (c >= ' ').then_some(c),
+        if c != '\\' {
+            return (c >= ' ').then_some(c);
         }
+        self.escaped = true;
+        if !self.eat(b'u') {
+            return (b"\"\\/bfnrt".iter().position(|&e| self.eat(e)))
+                .map(|k| ['"', '\\', '/', '\u{8}', '\u{c}', '\n', '\r', '\t'][k]);
+        }
+        let mut unit = self.hex();
+        if let Some(high @ 0xD800..=0xDBFF) = unit {
+            let low = self.word("\\u").then(|| self.hex()).flatten();
+            unit = (low.filter(|l| (0xDC00..=0xDFFF).contains(l)))
+                .map(|low| 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00));
+        }
+        unit.and_then(char::from_u32)
     }
 }
 
@@ -424,18 +432,23 @@ impl<'a> Read<'a, '_> {
     }
 
     /// A member's name, as written between its quotes; `None` where none is there.
-    fn name(&mut self) -> Result<Option<&'a str>, Stop> {
+    fn name(&mut self) -> Result<Option<Name<'a>>, Stop> {
         let from = self.at.i + 1;
+        self.at.escaped = false;
         if self.at.peek() != Some(b'"') || !self.string(true)? {
             return Ok(None);
         }
-        Ok(Some(&self.at.lexical[from..self.at.i - 1]))
+        Ok(Some(Name {
+            text: &self.at.lexical[from..self.at.i - 1],
+            hash: 0,
+            escaped: self.at.escaped,
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FEW, Names, POLL_UNITS, Stop, json_lexical_space};
+    use super::{FEW, Name, Names, POLL_UNITS, Stop, json_lexical_space};
     use std::cell::Cell;
 
     thread_local! {
@@ -551,27 +564,33 @@ mod tests {
     /// next object may have them again, each once.
     #[test]
     fn a_closed_objects_names_leave_the_table() {
-        let names_of = |count: usize| (0..count).map(|n| format!("n{n}")).collect::<Vec<_>>();
-        let (large, usual) = (names_of(1_000), names_of(FEW + 4));
+        let texts: Vec<String> = (0..1_000).map(|n| format!("n{n}")).collect();
+        let name = |text| Name {
+            text,
+            hash: 0,
+            escaped: false,
+        };
+        let large: Vec<Name<'_>> = texts.iter().map(|text| name(text)).collect();
+        let usual = &large[..FEW + 4];
         for after_large in [false, true] {
             let ask = &mut |_: usize, _: usize| Ok::<(), Stop>(());
             let mut names = Names::default();
             if after_large {
                 names.begins.push(0);
-                assert!(large.iter().all(|name| names.put(name, ask) == Ok(true)));
+                assert!(large.iter().all(|&name| names.put(name, ask) == Ok(true)));
                 names.close(ask).unwrap();
             }
             for _ in 0..2 {
                 names.begins.push(0);
-                assert!(usual.iter().all(|name| names.put(name, ask) == Ok(true)));
+                assert!(usual.iter().all(|&name| names.put(name, ask) == Ok(true)));
                 let small = names.table.capacity() <= 4 * usual.len();
                 assert_eq!(small, !after_large, "premise: the way they leave");
                 names.close(ask).unwrap();
                 assert!(names.table.is_empty() && names.all.is_empty());
             }
             names.begins.push(0);
-            assert!(usual.iter().all(|name| names.put(name, ask) == Ok(true)));
-            assert!(usual.iter().all(|name| names.put(name, ask) == Ok(false)));
+            assert!(usual.iter().all(|&name| names.put(name, ask) == Ok(true)));
+            assert!(usual.iter().all(|&name| names.put(name, ask) == Ok(false)));
         }
     }
 
@@ -641,10 +660,10 @@ mod tests {
         let bytes = 1 << 18;
         let count = bytes / 16;
         let members = object(count, None, "0");
-        // So many that the table takes them, of one length, and alike at their end.
+        // So many that the table takes them, of one length, and other only near their end.
         let long_names = |start: &str| {
             let rest = "x".repeat(bytes / (FEW + 1));
-            let names = (0..=FEW).map(|n| format!(r#""{start}{n:02}{rest}":0"#));
+            let names = (0..=FEW).map(|n| format!(r#""{start}{rest}{n:02}x":0"#));
             format!("{{{}}}", names.collect::<Vec<_>>().join(","))
         };
         // The longest step of a read: a character written as two escapes, with what follows it.
@@ -659,9 +678,11 @@ mod tests {
             ("long names with escapes", long_names(r"\u0061")),
         ] {
             let mut units = 0;
+            // A list that grows moves its names in one step; else a block is compared after what
+            // was left of a poll's units.
+            let longest = if what == "names" { count } else { 2 * most };
             let read = json_lexical_space(&form, &mut |work, _| {
-                // A list that grows moves its names in one step.
-                assert!(work <= most.max(count), "{what}: {work} units unasked");
+                assert!(work <= longest, "{what}: {work} units unasked");
                 units += work;
                 Ok(())
             });
@@ -683,6 +704,7 @@ mod tests {
         let told = |names: Vec<String>| {
             let mut units = 0;
             let read = json_lexical_space(&format!("{{{}}}", names.join(",")), &mut |work, _| {
+                assert!(work < 2 * POLL_UNITS as usize, "{work} units unasked");
                 units += work;
                 Ok(())
             });
@@ -690,8 +712,8 @@ mod tests {
             units
         };
         let long = "x".repeat(bytes);
-        // Names of one length that end alike: each is compared with all before it.
-        let units = told((0..FEW).map(|n| format!(r#""{n:02}{long}":0"#)).collect());
+        // Names of one length, other only near their end: each is compared with all before it.
+        let units = told((0..FEW).map(|n| format!(r#""{long}{n:02}x":0"#)).collect());
         let pairs = FEW * (FEW - 1) / 2;
         assert!(units >= (FEW + pairs) * bytes, "{units} units, compared");
         // So many that the table takes them, told apart at once: each is read and hashed.

@@ -3616,6 +3616,27 @@ fn a_read_that_ends_undecided_never_undoes_a_writes_decided_check() {
     assert_eq!(kept.consistency.verdict, Verdict::Consistent);
 }
 
+/// Spec ([`polled`]): an engine's read asks before the work it counts, so after a grant of a
+/// poll's units the next visit hears the stop, whatever it counts; a literal's read tells work
+/// it has done, which counts at once.
+#[test]
+fn a_poll_hears_its_stop_at_the_first_question_past_its_units() {
+    let fired = std::cell::Cell::new(false);
+    let stop = || fired.get();
+    for next in [0, 1] {
+        fired.set(false);
+        let poll = polled(&stop);
+        assert!(!poll.spend(4096), "granted");
+        fired.set(true);
+        assert!(poll.spend(next), "a visit of {next} after a full grant");
+    }
+    fired.set(false);
+    let poll = polled(&stop);
+    assert!(!poll.ask(), "a step before the literal's");
+    fired.set(true);
+    assert_eq!(poll.want(4096, 0), Err(Stop::Cancelled));
+}
+
 /// What a search for an ill-typed literal answers ([`ill_typed`]).
 type Found = Result<Option<TermId>, Stop>;
 
