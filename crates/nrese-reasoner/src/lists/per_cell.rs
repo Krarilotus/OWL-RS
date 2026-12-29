@@ -27,11 +27,16 @@ pub(crate) fn internal(predicate: u64) -> bool {
 
 /// Predicate IDs stay stable while a ground program is extended.
 #[derive(Clone, Default)]
-pub(crate) struct Predicates(Option<Arc<HashMap<u64, u64>>>);
+pub(crate) struct Predicates {
+    cells: Option<Arc<HashMap<u64, u64>>>,
+    /// The list axioms compiled from one walk a member, though a cell has several firsts or
+    /// rests: whoever collects derivations misses those by the other walks.
+    pub(crate) narrowed: std::collections::HashSet<[u64; 3]>,
+}
 
 impl Predicates {
     fn index(&mut self, cell: u64) -> u64 {
-        let cells = self.0.get_or_insert_with(Arc::default);
+        let cells = self.cells.get_or_insert_with(Arc::default);
         if let Some(&index) = cells.get(&cell) {
             return index;
         }
@@ -42,14 +47,18 @@ impl Predicates {
     }
 
     pub(crate) fn remap(&mut self, lost: u64, to: u64) -> Option<[(u64, u64); 2]> {
-        let from = *self.0.as_ref()?.get(&lost)?;
+        let from = *self.cells.as_ref()?.get(&lost)?;
         let to = self.index(to);
         Some([(CHAIN | from, CHAIN | to), (KEY | from, KEY | to)])
     }
 
     #[cfg(test)]
     pub(crate) fn by_cell(&self) -> (Vec<u64>, impl Fn(u64) -> u64) {
-        let mut cells: Vec<_> = self.0.iter().flat_map(|indices| indices.iter()).collect();
+        let mut cells: Vec<_> = self
+            .cells
+            .iter()
+            .flat_map(|indices| indices.iter())
+            .collect();
         cells.sort_unstable_by_key(|(cell, _)| **cell);
         let mut canonical = vec![0; cells.len()];
         for (rank, (_, index)) in cells.iter().enumerate() {

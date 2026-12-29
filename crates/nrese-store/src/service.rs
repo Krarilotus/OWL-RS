@@ -4255,6 +4255,7 @@ impl StoreService {
         statement: [nrese_rdf::TermRef<'_>; 3],
         mode: crate::reasoning::JustificationMode,
     ) -> StoreResult<Option<StatementJustification>> {
+        use crate::dl::explain::{PART, definition, limit_claim, why_not_every_reason};
         let envelope = self.explanation_envelope();
         self.view_of(snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
@@ -4262,17 +4263,26 @@ impl StoreService {
         let Some(fact) = Self::fact_of(snapshot, statement) else {
             return Ok(None);
         };
+        // `one` asks for no more than it gets.
+        let of_all = under_dl && mode != crate::reasoning::JustificationMode::One;
+        let beyond = of_all
+            .then(|| why_not_every_reason(snapshot, user_rules, statement))
+            .flatten();
+        let defined = |node| definition(snapshot, node);
+        let defined: Option<&dyn Fn(u64) -> Vec<[u64; 3]>> = match of_all && beyond.is_none() {
+            true => Some(&defined),
+            false => None,
+        };
         let found = self.proof_within(|stop| {
-            nrese_reasoner::engine::justify_fact_until(&program, snapshot, fact, mode, None, stop)
+            nrese_reasoner::engine::justify_fact_until(
+                &program, snapshot, fact, mode, None, defined, stop,
+            )
         })?;
         let found = (found.transpose())
             .map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))?;
         Ok(found.map(|answer| {
-            use crate::dl::explain::{limit_claim, why_not_every_reason};
             let mut status = nrese_sparql::Completeness::under(regime);
-            let beyond = under_dl
-                .then(|| why_not_every_reason(snapshot, user_rules, statement))
-                .flatten();
+            let beyond = beyond.or_else(|| (!answer.whole).then(|| PART.to_owned()));
             limit_claim(&mut status, mode, !answer.complete, beyond);
             let claim = self.assess(
                 Revision::Committed(snapshot),

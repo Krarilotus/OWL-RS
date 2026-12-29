@@ -4,7 +4,7 @@
 //! entail it. The judge is the DL engines: they are asked of parts of the statements until every
 //! minimal one that entails the membership is found ([`Asked::every`]), without the rules.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId};
@@ -55,13 +55,25 @@ fn store_with(reasoner: ReasonerConfig, data: &str, compact: bool) -> Option<Arc
         ..StoreConfig::in_memory()
     };
     let store = Arc::new(StoreService::new(config).unwrap());
-    let reasoner = Arc::new(ReasonerService::new(reasoner));
-    let pipeline = MutationPipeline::new(Arc::clone(&store), reasoner);
-    let insert = format!("PREFIX rdf: <{RDF}> {MARK_PREFIXES}INSERT DATA {{ {data} }}");
-    let insert = SparqlUpdateRequest::new(insert);
-    let (command, ticket) = (MutationCommand::Update(insert), MutationTicket::new());
-    (pipeline.apply(command, &Requester::all(), &ticket).ok()).map(|_| store)
+    commit(&store, reasoner, data).then_some(store)
 }
+
+/// Commits `data` by a pipeline of its own; whether the commit is taken.
+fn commit(store: &Arc<StoreService>, reasoner: ReasonerConfig, data: &str) -> bool {
+    let reasoner = Arc::new(ReasonerService::new(reasoner));
+    let pipeline = MutationPipeline::new(Arc::clone(store), reasoner);
+    let insert = format!("PREFIX rdf: <{RDF}> {MARK_PREFIXES}INSERT DATA {{ {data} }}");
+    let command = MutationCommand::Update(SparqlUpdateRequest::new(insert));
+    (pipeline.apply(command, &Requester::all(), &MutationTicket::new())).is_ok()
+}
+
+/// The modes whose answer is about every justification.
+const OF_ALL: [JustificationMode; 4] = [
+    JustificationMode::All,
+    JustificationMode::Top(2),
+    JustificationMode::Core,
+    JustificationMode::Union,
+];
 
 /// Whether `store`'s version is one the claim speaks of: on the rules' route, and consistent.
 fn on_the_route(store: &StoreService) -> bool {
@@ -213,30 +225,36 @@ impl<'a> Asked<'a> {
         Some((answer.sets.iter().map(set).collect(), answer))
     }
 
-    /// Where the rules' `all`, `core` and `union` differ from what the engines find: a line
-    /// each. `None` where the engines were asked too often.
-    fn differences(&mut self) -> Option<Vec<String>> {
+    /// Where the rules' `all`, `core` and `union` are told complete and differ from what the
+    /// engines find, or aren't told so though the rules know every justification: a line each,
+    /// with the sets of `all` and whether they are right. `None` where the engines were asked
+    /// too often.
+    fn differences(&mut self) -> Option<(Vec<String>, Vec<Shown>, bool)> {
         let every = self.every()?;
         let core = every.iter().cloned().reduce(|a, b| &a & &b);
         let union = every.iter().cloned().reduce(|a, b| &a | &b);
         let one = |set: Option<Shown>| set.into_iter().collect::<BTreeSet<Shown>>();
+        let (all, _) = self.by_the_rules(JustificationMode::All)?;
+        let known = all.iter().cloned().collect::<BTreeSet<Shown>>() == every;
         let mut wrong = Vec::new();
         for (mode, wanted) in [
             (JustificationMode::All, every),
             (JustificationMode::Core, one(core)),
             (JustificationMode::Union, one(union)),
         ] {
-            let sets = self.by_the_rules(mode).map_or(Vec::new(), |(sets, _)| sets);
+            let (sets, answer) = self.by_the_rules(mode)?;
             let sets: BTreeSet<Shown> = sets.into_iter().collect();
-            if sets != wanted {
+            let complete = answer.claim.complete;
+            if complete != known || (complete && sets != wanted) {
                 wrong.push(format!(
-                    "{mode:?}: only the rules {:?}; only the engines {:?}",
+                    "{mode:?}: {:?}; only the rules {:?}; only the engines {:?}",
+                    answer.claim,
                     sets.difference(&wanted).collect::<Vec<_>>(),
                     wanted.difference(&sets).collect::<Vec<_>>()
                 ));
             }
         }
-        Some(wrong)
+        Some((wrong, all, known))
     }
 }
 
@@ -271,7 +289,11 @@ fn below(draw: &mut Draw) -> String {
         draw.pick(&INDIVIDUALS),
     );
     match draw.below(12) {
-        0 | 1 => format!("[ a owl:Class ; owl:intersectionOf ( {c} {d} ) ]"),
+        0 => format!("[ a owl:Class ; owl:intersectionOf ( {c} {d} ) ]"),
+        1 => format!(
+            "[ a owl:Class ; owl:intersectionOf ( {c} [ a owl:Restriction ; owl:onProperty {p} ; \
+             owl:someValuesFrom {d} ] ) ]"
+        ),
         2 => format!("[ a owl:Class ; owl:unionOf ( {c} {d} ) ]"),
         3 => format!("[ a owl:Class ; owl:oneOf ( {i} {j} ) ]"),
         4 | 5 => {
@@ -287,8 +309,12 @@ fn below(draw: &mut Draw) -> String {
 fn above(draw: &mut Draw) -> String {
     let (c, d) = (draw.pick(&CLASSES), draw.pick(&CLASSES));
     let (p, i) = (draw.pick(&PROPERTIES), draw.pick(&INDIVIDUALS));
-    match draw.below(10) {
+    match draw.below(11) {
         0 => format!("[ a owl:Class ; owl:intersectionOf ( {c} {d} ) ]"),
+        10 => format!(
+            "[ a owl:Class ; owl:intersectionOf ( {c} [ a owl:Restriction ; owl:onProperty {p} ; \
+             owl:hasValue {i} ] ) ]"
+        ),
         1 | 2 => format!("[ a owl:Restriction ; owl:onProperty {p} ; owl:allValuesFrom {c} ]"),
         3 => format!("[ a owl:Restriction ; owl:onProperty {p} ; owl:hasValue {i} ]"),
         4 => format!(
@@ -348,7 +374,7 @@ fn ontology(draw: &mut Draw) -> String {
 fn the_rules_know_every_reason_of_a_membership_on_their_route() {
     let cases = if nightly() { 1_500 } else { 120 };
     let (mut wrong, mut compared, mut given_up) = (Vec::new(), 0, 0);
-    let (mut several, mut equal) = (0, 0);
+    let (mut several, mut equal, mut in_part) = (0, 0, 0);
     for case in 0..cases {
         let mut draw = Draw(case);
         let data = ontology(&mut draw);
@@ -360,6 +386,7 @@ fn the_rules_know_every_reason_of_a_membership_on_their_route() {
         if held.is_empty() {
             continue;
         }
+        ask_a_query(&store);
         // Every other time the one with the most justifications: few have several.
         let ways = |(s, c): &&(String, String)| {
             let all = Asked::of(&store, s, c).by_the_rules(JustificationMode::All);
@@ -370,12 +397,12 @@ fn the_rules_know_every_reason_of_a_membership_on_their_route() {
             _ => &held[draw.below(held.len())],
         };
         let mut asked = Asked::of(&store, s, c);
-        let Some(differences) = asked.differences() else {
+        let Some((differences, all, known)) = asked.differences() else {
             given_up += 1;
             continue;
         };
         compared += 1;
-        let all = asked.by_the_rules(JustificationMode::All).expect("held").0;
+        in_part += usize::from(!known);
         several += usize::from(all.len() > 1);
         let same_as = format!("{OWL}sameAs");
         let stated = all.iter().flatten().any(|[_, p, o]| {
@@ -392,7 +419,8 @@ fn the_rules_know_every_reason_of_a_membership_on_their_route() {
     }
     println!(
         "{compared} compared of {cases}, {several} with several justifications, {equal} by an \
-         equality, {given_up} given up, {} different",
+         equality, {in_part} not told for an expression named in part, {given_up} given up, {} \
+         different",
         wrong.len()
     );
     assert!(
@@ -403,8 +431,12 @@ fn the_rules_know_every_reason_of_a_membership_on_their_route() {
     );
     // The draws reach what the claim is about.
     assert!(
-        compared * 5 >= cases as usize && several * 5 >= compared && equal * 20 >= compared,
-        "{compared} compared of {cases}, {several} with several, {equal} by an equality"
+        compared * 5 >= cases as usize
+            && several * 6 >= compared
+            && equal * 20 >= compared
+            && in_part > 0,
+        "{compared} compared of {cases}, {several} with several, {equal} by an equality, \
+         {in_part} in part"
     );
 }
 
@@ -487,7 +519,16 @@ fn a_list_longer_than_a_rule_is_named_whole() {
 fn odd_lists_and_equal_names_are_known_whole_on_the_route() {
     let two = [":B".to_owned(), ":C".to_owned()];
     let both = ":a a :B , :C . ";
-    let cases: BTreeMap<&str, (String, bool)> = BTreeMap::from([
+    let cases: [(&str, (String, bool)); 7] = [
+        (
+            "names equal within a list",
+            (
+                "[ a owl:Class ; owl:oneOf ( :a :b :c :e :f ) ] rdfs:subClassOf :D . \
+                 :b owl:sameAs :c . :e owl:sameAs :f ."
+                    .to_owned(),
+                true,
+            ),
+        ),
         (
             "a list that returns to itself",
             (
@@ -548,20 +589,20 @@ fn odd_lists_and_equal_names_are_known_whole_on_the_route() {
                 true,
             ),
         ),
-    ]);
+    ];
     let mut wrong = Vec::new();
     for (what, (data, route)) in cases {
         for compact in [false, true] {
             let store = store(&format!("{DECLARED}{data}"), compact).expect("consistent");
             let found = on_the_route(&store);
-            println!("{what} (compact {compact}): on the route {found}");
             if found != route {
                 wrong.push(format!("{what} (compact {compact}): on the route {found}"));
             }
             if found {
+                ask_a_query(&store);
                 let mut asked = Asked::of(&store, ":a", ":D");
                 match asked.differences() {
-                    Some(differences) if differences.is_empty() => {}
+                    Some((differences, _, true)) if differences.is_empty() => {}
                     differences => {
                         let told = format!("{what} (compact {compact}): {differences:?}");
                         wrong.push(told.chars().take(4_000).collect());
@@ -573,29 +614,152 @@ fn odd_lists_and_equal_names_are_known_whole_on_the_route() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The answers v1.5.1 told complete, rightly, are told so: `core`, `union`, `all` and the
-/// smallest, of a membership on the route.
+/// Whether one of the reasons in `answer`'s claim holds `text`.
+fn says(answer: &StatementJustification, text: &str) -> bool {
+    answer
+        .claim
+        .reasons
+        .iter()
+        .any(|reason| reason.text.contains(text))
+}
+
+/// The rules can do with a part of a class expression, which OWL 2 DL reads only whole: their
+/// justification then entails nothing, so no answer about all of them is told complete. `core`
+/// and `union` don't show it, and a second justification may hold what the first leaves out. An
+/// expression used whole keeps the word. `one` is as before.
 #[test]
-fn every_reason_of_a_membership_on_the_route_is_told_complete() {
-    let data = ":s a :A , :B . :A rdfs:subClassOf :C . :B rdfs:subClassOf :C .";
-    let store = store(&format!("{DECLARED}{data}"), false).expect("consistent");
-    ask_a_query(&store);
-    assert!(on_the_route(&store));
-    let asked = Asked::of(&store, ":s", ":C");
+fn a_justification_that_names_an_expression_in_part_keeps_the_word_away() {
+    let nested = "[ a owl:Class ; owl:intersectionOf ( :D [ a owl:Restriction ; \
+         owl:onProperty :p ; owl:hasValue :t ] ) ]";
+    let cases = [
+        ("asserted", format!(":s a {nested} ."), false),
+        (
+            "in a superclass",
+            format!(":s a :A . :A rdfs:subClassOf {nested} ."),
+            false,
+        ),
+        (
+            "held whole by a second",
+            format!(":s a {nested} . :p rdfs:domain :D ."),
+            false,
+        ),
+        (
+            "beside a whole one",
+            format!(":s a :A , {nested} . :A rdfs:subClassOf :D ."),
+            false,
+        ),
+        (
+            "used whole",
+            ":o a :A ; :p :s . :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
+             owl:allValuesFrom :D ] ."
+                .to_owned(),
+            true,
+        ),
+    ];
     let mut wrong = Vec::new();
-    for mode in [
-        JustificationMode::All,
-        JustificationMode::Core,
-        JustificationMode::Union,
-        JustificationMode::Top(2),
-        JustificationMode::One,
-    ] {
-        let claim = asked.by_the_rules(mode).expect("held").1.claim;
-        if !(claim.complete && claim.sound) {
-            wrong.push(format!("{mode:?}: {claim:?}"));
+    for (what, data, told) in cases {
+        let store = store(&format!("{DECLARED}{data}"), false).expect("consistent");
+        ask_a_query(&store);
+        assert!(on_the_route(&store), "{what}");
+        let asked = Asked::of(&store, ":s", ":D");
+        for mode in OF_ALL {
+            let answer = asked.by_the_rules(mode).expect("held").1;
+            if answer.claim.complete != told || says(&answer, "leaves out part") == told {
+                wrong.push(format!("{what}, {mode:?}: {:?}", answer.claim));
+            }
+        }
+        let one = asked.by_the_rules(JustificationMode::One).expect("held").1;
+        assert!(one.claim.complete, "{what}: {:?}", one.claim);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Equal names copied into a list can be read in more ways than are compiled each; past those
+/// one name stands for its position, and a justification without the equality is missed. The
+/// search says that it was cut, under `owl2-rl` too.
+#[test]
+fn a_list_of_many_equal_names_is_told_cut() {
+    let pairs = 1..=4;
+    let names: String = pairs.clone().map(|i| format!(" :a{i} :b{i}")).collect();
+    let equal: String = pairs
+        .map(|i| format!(":a{i} owl:sameAs :b{i} . "))
+        .collect();
+    let data =
+        format!("{DECLARED}[ a owl:Class ; owl:oneOf ( :s{names} ) ] rdfs:subClassOf :D . {equal}");
+    let mut wrong = Vec::new();
+    for mode in [ReasoningMode::Owl2Dl, ReasoningMode::Owl2Rl] {
+        let config = ReasonerConfig::for_mode(mode);
+        let program = config.materialised_program().expect("a program");
+        let store = store_with(config, &data, false).expect("consistent");
+        ask_a_query(&store);
+        let [s, p, o] = [
+            ":s".replacen(':', EX, 1),
+            RDF_TYPE.to_owned(),
+            ":D".replacen(':', EX, 1),
+        ]
+        .map(NamedNode::new_unchecked);
+        let statement = [s.as_ref().into(), p.as_ref().into(), o.as_ref().into()];
+        for asked in OF_ALL {
+            let answer = (store.justify_statement(&program, &ReadScope::All, statement, asked))
+                .expect("an answer")
+                .expect("held");
+            if answer.claim.complete || !says(&answer, "could not finish enumerating") {
+                wrong.push(format!("{mode:?}, {asked:?}: {:?}", answer.claim));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The word is about the version read: a program without user rules, asked with over a version
+/// that has some (they were put in meanwhile), gets no word of that version.
+#[test]
+fn a_program_of_before_the_user_rules_gets_no_word() {
+    let rules = "@prefix : <urn:test:> . { ?x a :A } => { ?x a :D } .";
+    let rules = Arc::new(UserRules::n3("own", rules).expect("rules"));
+    let with_rules = owl2_dl()
+        .with_rules(Some(rules))
+        .expect("rules beside a mode");
+    let store = store_with(with_rules, &format!("{DECLARED}:s a :A , :D ."), false).expect("taken");
+    ask_a_query(&store);
+    let asked = Asked::of(&store, ":s", ":D");
+    for mode in OF_ALL {
+        let answer = asked.by_the_rules(mode).expect("held").1;
+        assert!(!answer.claim.complete, "{mode:?}: {:?}", answer.claim);
+    }
+}
+
+/// `dl.consistency = off` (docs/ops/config-reference.md): every answer says that the consistency
+/// is unknown.
+#[test]
+fn with_the_consistency_unchecked_the_answer_says_so() {
+    let store = Arc::new(
+        StoreService::new(StoreConfig {
+            dl: crate::DlConfig {
+                consistency: crate::DlConsistency::Off,
+                ..crate::DlConfig::default()
+            },
+            ..StoreConfig::in_memory()
+        })
+        .expect("a store"),
+    );
+    assert!(commit(&store, owl2_dl(), DECLARED));
+    assert!(commit(
+        &store,
+        owl2_dl(),
+        ":s a :A . :A rdfs:subClassOf :D ."
+    ));
+    ask_a_query(&store);
+    let asked = Asked::of(&store, ":s", ":D");
+    for mode in OF_ALL {
+        let answer = asked.by_the_rules(mode).expect("held").1;
+        let said = says(&answer, "consistency under OWL 2 DL isn't known");
+        assert!(
+            !answer.claim.complete && said,
+            "{mode:?}: {:?}",
+            answer.claim
+        );
+    }
 }
 
 /// Where a condition is missing the word stays away: OWL 2 DL may have a justification that the
@@ -659,18 +823,13 @@ fn without_one_of_its_conditions_the_word_stays_away() {
         let store = store_with(reasoner, &data, false).expect("taken");
         ask_a_query(&store);
         let statement = [s.as_ref().into(), p.as_ref().into(), o.as_ref().into()];
-        for mode in [
-            JustificationMode::All,
-            JustificationMode::Top(2),
-            JustificationMode::Core,
-            JustificationMode::Union,
-        ] {
+        for mode in OF_ALL {
             let answer = (store.justify_statement(&program, &ReadScope::All, statement, mode))
                 .expect("an answer")
                 .expect("held");
             let listed = matches!(mode, JustificationMode::All | JustificationMode::Top(_));
-            let known = !(answer.claim.reasons.iter()).any(|r| r.text.contains("known yet"));
-            if answer.claim.complete || answer.claim.sound != listed || !known {
+            let beyond = says(&answer, "beyond those given");
+            if answer.claim.complete || answer.claim.sound != listed || !beyond {
                 wrong.push(format!("{what}, {mode:?}: {:?}", answer.claim));
             }
         }
@@ -720,7 +879,7 @@ fn load(store: &StoreService, dir: &std::path::Path, data: &str) {
 
 /// A query with reasoning, which finds out what the version holds for its own word.
 fn ask_a_query(store: &StoreService) {
-    let ask = format!("{MARK_PREFIXES}ASK {{ :s a :D }}");
+    let ask = format!("{MARK_PREFIXES}ASK {{ ?x a :D }}");
     let prepared = store
         .prepare_query(&crate::SparqlQueryRequest::all(ask))
         .expect("a query");
@@ -748,12 +907,6 @@ fn looked_for(store: &StoreService) -> (bool, bool) {
 #[test]
 fn after_a_load_or_a_start_the_word_waits_for_a_query_or_a_commit() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let modes = [
-        JustificationMode::All,
-        JustificationMode::Top(2),
-        JustificationMode::Core,
-        JustificationMode::Union,
-    ];
     let mut wrong = Vec::new();
     for started in [false, true] {
         for by_query in [false, true] {
@@ -761,7 +914,11 @@ fn after_a_load_or_a_start_the_word_waits_for_a_query_or_a_commit() {
             let dir = tempfile::tempdir().expect("a folder");
             let at = dir.path().join("store");
             let mut store = opened(&at);
-            load(&store, dir.path(), ":s a :A . :A rdfs:subClassOf :D .");
+            load(
+                &store,
+                dir.path(),
+                ":s a :A , :B . :A rdfs:subClassOf :D . :B rdfs:subClassOf :D .",
+            );
             if started {
                 drop(store);
                 store = opened(&at);
@@ -776,7 +933,7 @@ fn after_a_load_or_a_start_the_word_waits_for_a_query_or_a_commit() {
                 },
             );
             let asked = Asked::of(&store, ":s", ":D");
-            for mode in modes {
+            for mode in OF_ALL {
                 let claim = asked.by_the_rules(mode).expect("held").1.claim;
                 let reasons: Vec<&str> = claim.reasons.iter().map(|r| r.text.as_str()).collect();
                 let said = matches!(reasons[..], [why] if why.starts_with("it isn't known yet"));
@@ -798,17 +955,12 @@ fn after_a_load_or_a_start_the_word_waits_for_a_query_or_a_commit() {
                     "{what}: a query builds a view"
                 );
             } else {
-                let reasoner = Arc::new(ReasonerService::new(owl2_dl()));
-                let pipeline = MutationPipeline::new(Arc::clone(&store), reasoner);
-                let insert = format!("{MARK_PREFIXES}INSERT DATA {{ :x a :A }}");
-                let command = MutationCommand::Update(SparqlUpdateRequest::new(insert));
-                (pipeline.apply(command, &Requester::all(), &MutationTicket::new()))
-                    .expect("committed");
+                assert!(commit(&store, owl2_dl(), ":x a :A"), "{what}");
             }
             // An unfired hook would fire for another store at this one's address.
             bounds::seam::set(&store.dl().bounds, bounds::seam::Point::Eligible, || {});
             let asked = Asked::of(&store, ":s", ":D");
-            for mode in modes {
+            for mode in OF_ALL.into_iter().chain([JustificationMode::One]) {
                 let claim = asked.by_the_rules(mode).expect("held").1.claim;
                 if !(claim.complete && claim.sound) {
                     wrong.push(format!("{what}, {mode:?}, after: {claim:?}"));

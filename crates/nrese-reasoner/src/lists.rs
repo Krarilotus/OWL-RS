@@ -812,6 +812,9 @@ pub(crate) fn compile(
                         premises.push(used.clone());
                     }
                 };
+                let one_walk = |cells: &HashMap<u64, Cell>| {
+                    (cells.values()).any(|cell| cell.firsts.len() > 1 || cell.rests.len() > 1)
+                };
                 match list {
                     List::Walks(walks, extra_members) => {
                         let mut seen = HashSet::new();
@@ -833,6 +836,9 @@ pub(crate) fn compile(
                             make_walk(&members, used, false);
                         }
                         if let Some(cells) = extra_members {
+                            if one_walk(&cells) {
+                                predicates.narrowed.insert(axiom);
+                            }
                             voc.each_member(facts, &cells, head, |member, used| {
                                 if seen.insert(member) {
                                     make_walk(&[member], used, true);
@@ -842,6 +848,9 @@ pub(crate) fn compile(
                     }
                     List::Cells(cells) => {
                         if matches!(kind, ListKind::Union | ListKind::Intersection) {
+                            if one_walk(&cells) {
+                                predicates.narrowed.insert(axiom);
+                            }
                             voc.each_member(facts, &cells, head, |member, used| {
                                 make_walk(&[member], used, true);
                             });

@@ -265,7 +265,8 @@ pub(crate) const DERIVATIONS: usize = 256;
 /// its own (`asserted`) besides its derivations, so a justification may avoid it.
 /// Justifications, cores, unions and proofs are computed on it ([`nrese_owl::proof`]).
 /// `None` if `fact` doesn't hold; at most `budget` facts examined, past which the graph
-/// is marked incomplete.
+/// is marked incomplete, as it is by a list whose walks aren't all compiled
+/// (`Predicates::narrowed`).
 pub(crate) fn proof_graph<B: Base + ?Sized>(
     base: &B,
     program: &GroundProgram,
@@ -309,6 +310,8 @@ pub(crate) fn proof_graph<B: Base + ?Sized>(
                 .ok()?;
         }
         for (rule, body) in found {
+            let narrowed = |premise| program.list_predicates.narrowed.contains(premise);
+            graph.complete &= !body.iter().any(narrowed);
             // Facts of the ruleset hold without premises: axioms as well.
             graph.add(rule, &body, &[], next);
             queue.extend(body.iter().copied().filter(|premise| *premise != next));

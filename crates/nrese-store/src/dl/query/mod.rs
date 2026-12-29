@@ -331,7 +331,7 @@ fn consistency_known(store: &StoreService, snapshot: &Snapshot, view: &View) -> 
 }
 
 /// Why an answer isn't complete for the data's consistency, if it isn't.
-fn consistency_reason(verdict: &Verdict) -> Option<String> {
+pub(crate) fn consistency_reason(verdict: &Verdict) -> Option<String> {
     match verdict {
         Verdict::Consistent => None,
         Verdict::Inconsistent => Some(DL_CLASH.to_owned()),

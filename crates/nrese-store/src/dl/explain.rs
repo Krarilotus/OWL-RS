@@ -245,14 +245,16 @@ pub enum HeldBecause {
 /// they are. So it is for a membership in a class of the data's own, of a consistent ontology on
 /// the rules' route, read whole and without user rules: each part of it is on the route and
 /// consistent too, so the rules derive the membership from exactly the parts that entail it
-/// (theorem PR1, OWL 2 Profiles §4.3). The route and whether a literal is ill-typed are taken as
-/// a commit or a query left them with the version ([`NOT_YET`] where neither has), never looked
-/// for here: after a load or a start that would read the whole store.
+/// (theorem PR1, OWL 2 Profiles §4.3), but for parts that break an expression off ([`PART`]). The
+/// route and whether a literal is ill-typed are taken as a commit or a query left them with the
+/// version ([`NOT_YET`] where neither has), never looked for here: after a load or a start that
+/// would read the whole store. `user_rules`: the program asked with has some; the version may
+/// be of another.
 pub(crate) fn why_not_every_reason(
     snapshot: &Snapshot,
     user_rules: bool,
     [_, predicate, class]: [nrese_rdf::TermRef<'_>; 3],
-) -> Option<&'static str> {
+) -> Option<String> {
     use crate::service::{Certificate, PublicationBasis};
     use nrese_rdf::{TermRef::NamedNode, vocab::rdf};
     let membership = matches!(predicate, NamedNode(p) if p == rdf::TYPE)
@@ -260,26 +262,69 @@ pub(crate) fn why_not_every_reason(
     let on_the_route = PublicationBasis::upper(snapshot)
         .filter(|upper| !upper.refused())
         .map(|upper| upper.on_the_route());
-    let ill_typed = Certificate::of(snapshot).and_then(Certificate::known_ill_typed);
+    let certificate = Certificate::of(snapshot);
+    let ill_typed = certificate.and_then(Certificate::known_ill_typed);
+    let checked = PublicationBasis::dl_status(snapshot);
+    let unknown = checked.and_then(|s| super::query::consistency_reason(&s.consistency.verdict));
     let possible = membership
         && !user_rules
+        && certificate.is_some_and(|version| !version.user_rules)
         && on_the_route != Some(false)
         && !matches!(ill_typed, Some(Some(_)))
         && super::bounds::rules_prove(snapshot)
         && super::query::unread_import(snapshot, None).is_none();
     match (on_the_route, ill_typed) {
-        _ if !possible => Some(BEYOND),
+        _ if !possible => Some(BEYOND.to_owned()),
+        _ if unknown.is_some() => unknown,
         (Some(true), Some(None)) => None,
-        _ => Some(NOT_YET),
+        _ => Some(NOT_YET.to_owned()),
     }
+}
+
+/// The statements that define the class expression or list cell the blank node `node` stands
+/// for: what is said of it in the reserved vocabularies but its type and the axioms about it.
+/// None of any other node.
+pub(crate) fn definition(snapshot: &Snapshot, node: u64) -> Vec<[u64; 3]> {
+    use nrese_owl::vocab::{OWL, RDF, XSD};
+    const AXIOMS: [&str; 7] = [
+        "type",
+        "sameAs",
+        "differentFrom",
+        "equivalentClass",
+        "disjointWith",
+        "disjointUnionOf",
+        "hasKey",
+    ];
+    let node = TermId::from_raw(node);
+    if node.kind() != nrese_engine::TermKind::BlankNode {
+        return Vec::new();
+    }
+    let defines = |predicate: TermId| match snapshot.decode(predicate) {
+        Some(nrese_rdf::Term::NamedNode(iri)) => ([OWL, RDF, XSD].iter())
+            .find_map(|namespace| iri.as_str().strip_prefix(namespace))
+            .is_some_and(|local| !AXIOMS.contains(&local)),
+        _ => false,
+    };
+    let said = QuadPattern {
+        subject: Some(node),
+        ..super::source::ANY
+    };
+    (snapshot.quads_for_pattern_in(ReadModel::Asserted, &said))
+        .filter(|quad| defines(quad.predicate))
+        .map(super::bounds::quad_triple)
+        .collect()
 }
 
 /// Why justifications may be missing under `owl2-dl`: the rules know their own only, and the
 /// engines look for one.
 const BEYOND: &str = "OWL 2 DL may have justifications beyond those given";
 /// Or nobody has looked yet whether the rules know them all.
-const NOT_YET: &str = "it isn't known yet whether these are all justifications; the next query \
-                       with reasoning finds out";
+const NOT_YET: &str = "it isn't known yet whether these are all justifications: no commit or \
+                       query has checked this version for it";
+/// Or the rules did with a part of a class expression, which OWL 2 DL reads only whole
+/// ([`definition`]).
+pub(crate) const PART: &str = "a justification leaves out part of a class expression's \
+                               definition, which OWL 2 DL reads only whole";
 
 /// What an answer to `mode` can claim, noted in `status`, whoever gave it. Justifications may be
 /// missing where the rules' search was `cut`, and under `owl2-dl` for the reason `beyond`
@@ -290,13 +335,13 @@ pub(crate) fn limit_claim(
     status: &mut nrese_sparql::Completeness,
     mode: JustificationMode,
     cut: bool,
-    beyond: Option<&'static str>,
+    beyond: Option<String>,
 ) {
     let mut missing = Vec::new();
     if cut {
         missing.push((
             "rules",
-            "the search could not finish enumerating justifications",
+            "the search could not finish enumerating justifications".to_owned(),
         ));
     }
     if let Some(why) = beyond.filter(|_| mode != JustificationMode::One) {
@@ -306,9 +351,9 @@ pub(crate) fn limit_claim(
     for (source, why) in missing {
         match mode {
             JustificationMode::Core | JustificationMode::Union => {
-                status.unsound(source, why.to_owned());
+                status.unsound(source, why);
             }
-            _ => status.incomplete(source, why.to_owned()),
+            _ => status.incomplete(source, why),
         }
     }
 }
@@ -514,7 +559,7 @@ impl crate::StoreService {
         if let Some(why) = doubt {
             status.incomplete("dl", why);
         }
-        limit_claim(&mut status, mode, false, Some(BEYOND));
+        limit_claim(&mut status, mode, false, Some(BEYOND.to_owned()));
         let claim = self.assess(
             super::query::Revision::Committed(snapshot),
             crate::service::Evidence::Service {
