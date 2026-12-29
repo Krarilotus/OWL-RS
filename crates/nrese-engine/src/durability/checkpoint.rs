@@ -50,6 +50,7 @@
 //! checkpoint, never a partial one. Leftover `checkpoint-*.tmp` files are deleted on open.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{BufWriter, Seek, Write};
 use std::ops::Deref;
@@ -636,12 +637,6 @@ pub(crate) fn exists(dir: &Path, revision: u64) -> bool {
     checkpoint_path(dir, revision, EXTENSION).exists()
 }
 
-/// Whether the checkpoint of `revision` is in place under its name; an error where that
-/// can't be told.
-pub(crate) fn placed(dir: &Path, revision: u64) -> std::io::Result<bool> {
-    checkpoint_path(dir, revision, EXTENSION).try_exists()
-}
-
 /// A checkpoint's times: its version's (`None`: it holds commits of unknown time) and the
 /// store's commit clock, no earlier than any commit in it.
 pub(crate) type Times = (Option<u64>, u64);
@@ -681,16 +676,18 @@ pub(crate) fn write(
     admission: Option<&Arc<SharedBudget>>,
 ) -> EngineResult<PathBuf> {
     let committed_micros = snapshot.version().committed_micros;
-    write_stamped(dir, snapshot, admission, &mut || (committed_micros, clock))
+    let mut stamp = || (committed_micros, clock);
+    write_stamped(dir, snapshot, admission, &mut stamp, &Cell::default())
 }
 
 /// [`write`] of a revision this checkpoint commits: its times are `stamp`'s, asked for once
-/// everything else is written ([`write_parts`]).
+/// everything else is written ([`write_parts`]); `named` as [`Prefix::complete`] says.
 pub(crate) fn write_stamped(
     dir: &Path,
     snapshot: &Snapshot,
     admission: Option<&Arc<SharedBudget>>,
     stamp: &mut dyn FnMut() -> Times,
+    named: &Cell<bool>,
 ) -> EngineResult<PathBuf> {
     // A private snapshot's own ids mean terms the dictionary doesn't have.
     let Some(dictionary) = snapshot.shared_dictionary() else {
@@ -704,6 +701,7 @@ pub(crate) fn write_stamped(
         admission,
         snapshot.revision(),
         stamp,
+        named,
         dictionary,
         snapshot.dictionary_len(),
         [version.asserted.layout(), version.inferred.layout()],
@@ -732,6 +730,7 @@ pub(crate) fn write_parts<'a>(
     admission: Option<&Arc<SharedBudget>>,
     revision: u64,
     stamp: &mut dyn FnMut() -> Times,
+    named: &Cell<bool>,
     dictionary: &Dictionary,
     dictionary_len: u64,
     layouts: [Layout; 2],
@@ -748,7 +747,13 @@ pub(crate) fn write_parts<'a>(
         asserted,
         &mut |p| packed(Stack::Asserted, p),
     )?
-    .complete(dir, inferred, &mut |p| packed(Stack::Inferred, p), stamp)
+    .complete(
+        dir,
+        inferred,
+        &mut |p| packed(Stack::Inferred, p),
+        stamp,
+        named,
+    )
 }
 
 /// The asserted part of an image, with its output position and CRC ready for the inferred part.
@@ -953,17 +958,20 @@ impl Prefix {
         self.image.tmp.remove = false;
     }
 
+    /// Writes the rest and gives the file its name. `named` is set where it has it, or may have:
+    /// an error with it unset left nothing that an open would find.
     pub(crate) fn complete<'a>(
         mut self,
         dir: &Path,
         layout: Layout,
         packed: &mut dyn FnMut(Permutation) -> EngineResult<Cow<'a, PackedKeys>>,
         stamp: &mut dyn FnMut() -> Times,
+        named: &Cell<bool>,
     ) -> EngineResult<PathBuf> {
         self.out._held.charge(BUFFER_CHARGE)?;
         let mut prefix = self.map_inner(|file| BufWriter::with_capacity(WRITER, file.0));
         prefix.out.buffer = Vec::with_capacity(2 * BUFFER);
-        prefix.complete(dir, layout, packed, stamp)
+        prefix.complete(dir, layout, packed, stamp, named)
     }
 }
 
@@ -995,6 +1003,7 @@ impl Prefix<BufWriter<File>> {
         layout: Layout,
         packed: &mut dyn FnMut(Permutation) -> EngineResult<Cow<'a, PackedKeys>>,
         stamp: &mut dyn FnMut() -> Times,
+        named: &Cell<bool>,
     ) -> EngineResult<PathBuf> {
         #[cfg(test)]
         super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforeAppend)?;
@@ -1034,7 +1043,17 @@ impl Prefix<BufWriter<File>> {
         #[cfg(test)]
         super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforeRename)?;
         let path = checkpoint_path(dir, revision, EXTENSION);
-        super::place::rename(&tmp.path, &path)?;
+        if let Err(error) = super::place::rename(&tmp.path, &path) {
+            // Once it is removed nothing gives the file its name, also no rename that a network
+            // share carries out late. Whether a name is there says nothing: the folder itself may be
+            // gone, and an old name be known from memory. But on Windows another program that holds
+            // the file for a moment refuses both the rename and the removal.
+            let removed = fs::remove_file(&tmp.path);
+            tmp.remove = removed.is_err();
+            named.set(removed.is_err() && (cfg!(unix) || File::open(&tmp.path).is_err()));
+            return Err(error.into());
+        }
+        named.set(true);
         tmp.remove = false;
         #[cfg(test)]
         super::fault::check(&super::fault::FAIL_DIR_SYNC, "directory sync")?;
