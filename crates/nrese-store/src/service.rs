@@ -648,6 +648,16 @@ impl Certificate {
         }
         *cell
     }
+
+    /// [`Self::ill_typed`] as far as a need before has found it out: no search, and no wait for
+    /// one that runs (`None` then too).
+    pub(crate) fn known_ill_typed(&self) -> IllTyped {
+        match self.ill_typed.as_ref()?.try_lock() {
+            Ok(cell) => *cell,
+            Err(std::sync::TryLockError::Poisoned(cell)) => *cell.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
 }
 
 /// The memory stop of one operation ([`StoreService::memory_stop`]).
@@ -4216,7 +4226,7 @@ impl StoreService {
     /// [`StoreError::Incomplete`] if they do and the search found none within its limits. Under
     /// `owl2-dl` OWL 2 DL may have justifications the rules don't know: only [`One`] can be
     /// complete then, and `Core` and `Union` aren't sound; nor where a limit cut the search. Of a
-    /// membership on the rules' route they know every one (`rules_know_every_reason`). Whether
+    /// membership on the rules' route they know every one (`why_not_every_reason`). Whether
     /// OWL 2 DL entails the statement is [`Self::explain_held`]'s to say.
     /// Requires a grant to read every graph.
     ///
@@ -4258,12 +4268,12 @@ impl StoreService {
         let found = (found.transpose())
             .map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))?;
         Ok(found.map(|answer| {
-            use crate::dl::explain::{limit_claim, rules_know_every_reason};
+            use crate::dl::explain::{limit_claim, why_not_every_reason};
             let mut status = nrese_sparql::Completeness::under(regime);
-            let under_dl = under_dl
-                && mode != crate::reasoning::JustificationMode::One
-                && !rules_know_every_reason(self, snapshot, user_rules, statement);
-            limit_claim(&mut status, mode, !answer.complete, under_dl);
+            let beyond = under_dl
+                .then(|| why_not_every_reason(snapshot, user_rules, statement))
+                .flatten();
+            limit_claim(&mut status, mode, !answer.complete, beyond);
             let claim = self.assess(
                 Revision::Committed(snapshot),
                 Evidence::Service {

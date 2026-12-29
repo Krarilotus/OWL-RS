@@ -459,6 +459,7 @@ fn a_list_longer_than_a_rule_is_named_whole() {
     ];
     for (what, data, ways) in cases {
         let store = store(&format!("{DECLARED}{data}"), false).expect("consistent");
+        ask_a_query(&store);
         assert!(on_the_route(&store), "{what}");
         let asked = Asked::of(&store, ":a", ":D");
         let all = asked.shown(&asked.others);
@@ -576,6 +577,7 @@ fn odd_lists_and_equal_names_are_known_whole_on_the_route() {
 fn every_reason_of_a_membership_on_the_route_is_told_complete() {
     let data = ":s a :A , :B . :A rdfs:subClassOf :C . :B rdfs:subClassOf :C .";
     let store = store(&format!("{DECLARED}{data}"), false).expect("consistent");
+    ask_a_query(&store);
     assert!(on_the_route(&store));
     let asked = Asked::of(&store, ":s", ":C");
     let mut wrong = Vec::new();
@@ -595,7 +597,7 @@ fn every_reason_of_a_membership_on_the_route_is_told_complete() {
 }
 
 /// Where a condition is missing the word stays away: OWL 2 DL may have a justification that the
-/// rules don't know, or nothing says that it hasn't. Off the route `all` is `sound-only`, also
+/// rules don't know, and the answer says that, not that nobody has looked yet. Off the route `all` is `sound-only`, also
 /// where, by chance, nothing is missing.
 #[test]
 fn without_one_of_its_conditions_the_word_stays_away() {
@@ -653,6 +655,7 @@ fn without_one_of_its_conditions_the_word_stays_away() {
         let program = reasoner.materialised_program().expect("a program");
         let data = format!("{DECLARED}{plain}{data}");
         let store = store_with(reasoner, &data, false).expect("taken");
+        ask_a_query(&store);
         let statement = [s.as_ref().into(), p.as_ref().into(), o.as_ref().into()];
         for mode in [
             JustificationMode::All,
@@ -664,7 +667,8 @@ fn without_one_of_its_conditions_the_word_stays_away() {
                 .expect("an answer")
                 .expect("held");
             let listed = matches!(mode, JustificationMode::All | JustificationMode::Top(_));
-            if answer.claim.complete || answer.claim.sound != listed {
+            let known = !(answer.claim.reasons.iter()).any(|r| r.text.contains("known yet"));
+            if answer.claim.complete || answer.claim.sound != listed || !known {
                 wrong.push(format!("{what}, {mode:?}: {:?}", answer.claim));
             }
         }
@@ -677,14 +681,30 @@ fn without_one_of_its_conditions_the_word_stays_away() {
 #[test]
 fn beside_a_contradiction_the_word_stays_away() {
     let dir = tempfile::tempdir().expect("a folder");
-    let file = dir.path().join("data.ttl");
     let data = ":s a :A . :A rdfs:subClassOf :D . :x a :B , :C . :B owl:disjointWith :C .";
+    let store = opened(&dir.path().join("store"));
+    load(&store, dir.path(), data);
+    ask_a_query(&store);
+    assert!(!on_the_route(&store), "the rules find no contradiction");
+    let asked = Asked::of(&store, ":s", ":D");
+    let answer = asked.by_the_rules(JustificationMode::All).expect("held").1;
+    assert!(!answer.claim.complete, "{:?}", answer.claim);
+}
+
+/// A store in the folder `at`, whether it is new or holds one, with `owl2-dl`'s rules registered.
+fn opened(at: &std::path::Path) -> Arc<StoreService> {
+    let store = Arc::new(StoreService::new(StoreConfig::on_disk(at)).expect("a store"));
+    let reasoner = Arc::new(ReasonerService::new(owl2_dl()));
+    let _registers = MutationPipeline::new(Arc::clone(&store), reasoner);
+    store
+}
+
+/// Loads `data` past the commits, by a file in `dir`, and reasons over them.
+fn load(store: &StoreService, dir: &std::path::Path, data: &str) {
+    let file = dir.join("data.ttl");
     let prefixes = "@prefix : <urn:test:> . @prefix owl: <http://www.w3.org/2002/07/owl#> . \
          @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .";
     std::fs::write(&file, format!("{prefixes} {DECLARED}{data}")).expect("written");
-    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("a store"));
-    let reasoner = Arc::new(ReasonerService::new(owl2_dl()));
-    let _pipeline = MutationPipeline::new(Arc::clone(&store), reasoner);
     let load = crate::BulkLoadRequest {
         files: vec![file],
         replace: false,
@@ -694,8 +714,105 @@ fn beside_a_contradiction_the_word_stays_away() {
     store.bulk_load(&load).expect("loaded");
     let program = owl2_dl().materialised_program().expect("a program");
     store.rematerialise(program).expect("reasoned");
-    assert!(!on_the_route(&store), "the rules find no contradiction");
-    let asked = Asked::of(&store, ":s", ":D");
-    let answer = asked.by_the_rules(JustificationMode::All).expect("held").1;
-    assert!(!answer.claim.complete, "{:?}", answer.claim);
+}
+
+/// A query with reasoning, which finds out what the version holds for its own word.
+fn ask_a_query(store: &StoreService) {
+    let ask = format!("{MARK_PREFIXES}ASK {{ :s a :D }}");
+    let prepared = store
+        .prepare_query(&crate::SparqlQueryRequest::all(ask))
+        .expect("a query");
+    let never = crate::CancellationToken::new();
+    store
+        .run_query_reporting(&prepared, &never, Vec::new(), |_, _| None)
+        .expect("an answer");
+}
+
+/// What `store`'s version has of the two things a query looks for: the route, and a literal of
+/// no value.
+fn looked_for(store: &StoreService) -> (bool, bool) {
+    use crate::service::{Certificate, PublicationBasis};
+    let snapshot = store.engine().snapshot();
+    let ill_typed = Certificate::of(&snapshot).and_then(Certificate::known_ill_typed);
+    (
+        PublicationBasis::upper(&snapshot).is_some(),
+        ill_typed.is_some(),
+    )
+}
+
+/// Asking for reasons costs no more than the list: after a load or a start nobody knows yet
+/// whether the rules know them all, and the answer says so and looks for nothing. A query or a
+/// commit finds it out for itself, and then the word is there.
+#[test]
+fn after_a_load_or_a_start_the_word_waits_for_a_query_or_a_commit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let modes = [
+        JustificationMode::All,
+        JustificationMode::Top(2),
+        JustificationMode::Core,
+        JustificationMode::Union,
+    ];
+    let mut wrong = Vec::new();
+    for started in [false, true] {
+        for by_query in [false, true] {
+            let what = format!("started {started}, by a query {by_query}");
+            let dir = tempfile::tempdir().expect("a folder");
+            let at = dir.path().join("store");
+            let mut store = opened(&at);
+            load(&store, dir.path(), ":s a :A . :A rdfs:subClassOf :D .");
+            if started {
+                drop(store);
+                store = opened(&at);
+            }
+            let views = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&views);
+            bounds::seam::set(
+                &store.dl().bounds,
+                bounds::seam::Point::Eligible,
+                move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            let asked = Asked::of(&store, ":s", ":D");
+            for mode in modes {
+                let claim = asked.by_the_rules(mode).expect("held").1.claim;
+                let reasons: Vec<&str> = claim.reasons.iter().map(|r| r.text.as_str()).collect();
+                let said = matches!(reasons[..], [why] if why.starts_with("it isn't known yet"));
+                if claim.complete || !said {
+                    wrong.push(format!("{what}, {mode:?}, before: {claim:?}"));
+                }
+            }
+            let one = asked.by_the_rules(JustificationMode::One).expect("held").1;
+            assert!(one.claim.complete, "{what}: {:?}", one.claim);
+            let built = (views.load(Ordering::SeqCst), looked_for(&store));
+            if built != (0, (false, false)) {
+                wrong.push(format!("{what}: asking for reasons built {built:?}"));
+            }
+            if by_query {
+                ask_a_query(&store);
+                assert_eq!(
+                    views.load(Ordering::SeqCst),
+                    1,
+                    "{what}: a query builds a view"
+                );
+            } else {
+                let reasoner = Arc::new(ReasonerService::new(owl2_dl()));
+                let pipeline = MutationPipeline::new(Arc::clone(&store), reasoner);
+                let insert = format!("{MARK_PREFIXES}INSERT DATA {{ :x a :A }}");
+                let command = MutationCommand::Update(SparqlUpdateRequest::new(insert));
+                (pipeline.apply(command, &Requester::all(), &MutationTicket::new()))
+                    .expect("committed");
+            }
+            // An unfired hook would fire for another store at this one's address.
+            bounds::seam::set(&store.dl().bounds, bounds::seam::Point::Eligible, || {});
+            let asked = Asked::of(&store, ":s", ":D");
+            for mode in modes {
+                let claim = asked.by_the_rules(mode).expect("held").1.claim;
+                if !(claim.complete && claim.sound) {
+                    wrong.push(format!("{what}, {mode:?}, after: {claim:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

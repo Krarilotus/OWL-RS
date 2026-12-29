@@ -241,42 +241,56 @@ pub enum HeldBecause {
     Dl(Box<DlExplanation>),
 }
 
-/// Whether the rules know every justification that OWL 2 DL has of `statement`, which they
-/// derive. So it is for a membership in a class of the data's own, of a consistent ontology on
+/// Why the rules' justifications of `statement` may not be all that OWL 2 DL has; `None` where
+/// they are. So it is for a membership in a class of the data's own, of a consistent ontology on
 /// the rules' route, read whole and without user rules: each part of it is on the route and
 /// consistent too, so the rules derive the membership from exactly the parts that entail it
-/// (theorem PR1, OWL 2 Profiles §4.3). Where no read has built the bounds of `snapshot` yet, the
-/// route is asked by building them, as the first query does.
-pub(crate) fn rules_know_every_reason(
-    store: &crate::StoreService,
+/// (theorem PR1, OWL 2 Profiles §4.3). The route and whether a literal is ill-typed are taken as
+/// a commit or a query left them with the version ([`NOT_YET`] where neither has), never looked
+/// for here: after a load or a start that would read the whole store.
+pub(crate) fn why_not_every_reason(
     snapshot: &Snapshot,
     user_rules: bool,
     [_, predicate, class]: [nrese_rdf::TermRef<'_>; 3],
-) -> bool {
+) -> Option<&'static str> {
+    use crate::service::{Certificate, PublicationBasis};
     use nrese_rdf::{TermRef::NamedNode, vocab::rdf};
     let membership = matches!(predicate, NamedNode(p) if p == rdf::TYPE)
         && matches!(class, NamedNode(c) if !nrese_owl::diagnostics::reserved_vocabulary(c.as_str()));
-    let task = store.dl_stop(None);
-    let stop = || task.reached();
-    membership
+    let on_the_route = PublicationBasis::upper(snapshot)
+        .filter(|upper| !upper.refused())
+        .map(|upper| upper.on_the_route());
+    let ill_typed = Certificate::of(snapshot).and_then(Certificate::known_ill_typed);
+    let possible = membership
         && !user_rules
+        && on_the_route != Some(false)
+        && !matches!(ill_typed, Some(Some(_)))
         && super::bounds::rules_prove(snapshot)
-        && super::query::unread_import(snapshot, None).is_none()
-        && super::bounds::holds_ill_typed(store, snapshot, &stop) == Some(false)
-        && matches!(super::bounds::view_until(store, snapshot, None, Some(&stop)),
-            Some(Ok(view)) if view.rules)
+        && super::query::unread_import(snapshot, None).is_none();
+    match (on_the_route, ill_typed) {
+        _ if !possible => Some(BEYOND),
+        (Some(true), Some(None)) => None,
+        _ => Some(NOT_YET),
+    }
 }
 
+/// Why justifications may be missing under `owl2-dl`: the rules know their own only, and the
+/// engines look for one.
+const BEYOND: &str = "OWL 2 DL may have justifications beyond those given";
+/// Or nobody has looked yet whether the rules know them all.
+const NOT_YET: &str = "it isn't known yet whether these are all justifications; the next query \
+                       with reasoning finds out";
+
 /// What an answer to `mode` can claim, noted in `status`, whoever gave it. Justifications may be
-/// missing where the rules' search was `cut`, and `under_dl`, where the rules know their own only
-/// and the engines look for one (which is all that `One` asks for). Each set given still entails
+/// missing where the rules' search was `cut`, and under `owl2-dl` for the reason `beyond`
+/// ([`why_not_every_reason`]), but for `One`, which asks for no more. Each set given still entails
 /// the statement, but a missing one may do with less of it: a core or a union may then name a
 /// statement too many.
 pub(crate) fn limit_claim(
     status: &mut nrese_sparql::Completeness,
     mode: JustificationMode,
     cut: bool,
-    under_dl: bool,
+    beyond: Option<&'static str>,
 ) {
     let mut missing = Vec::new();
     if cut {
@@ -285,9 +299,9 @@ pub(crate) fn limit_claim(
             "the search could not finish enumerating justifications",
         ));
     }
-    if under_dl && mode != JustificationMode::One {
+    if let Some(why) = beyond.filter(|_| mode != JustificationMode::One) {
         status.regime = Some(nrese_sparql::Regime::Owl2Dl);
-        missing.push(("dl", "OWL 2 DL may have justifications beyond those given"));
+        missing.push(("dl", why));
     }
     for (source, why) in missing {
         match mode {
@@ -500,7 +514,7 @@ impl crate::StoreService {
         if let Some(why) = doubt {
             status.incomplete("dl", why);
         }
-        limit_claim(&mut status, mode, false, true);
+        limit_claim(&mut status, mode, false, Some(BEYOND));
         let claim = self.assess(
             super::query::Revision::Committed(snapshot),
             crate::service::Evidence::Service {
