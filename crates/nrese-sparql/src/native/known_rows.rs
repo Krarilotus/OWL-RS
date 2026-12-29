@@ -126,7 +126,6 @@ impl Context<'_> {
     /// triple brings one name at most that isn't `shared` with them, and of three or more all bring the
     /// same: two would multiply before a third ties them.
     fn reach_little(&self, known: &Solutions, pattern: &GraphPattern, shared: &[Variable]) -> bool {
-        let count = |s: &ScanPattern| self.snapshot.estimate_in(self.model, &s.quad_pattern());
         let rows = known.table.len();
         let mut much = |node: Node<'_>| {
             let Node::Pattern(GraphPattern::Bgp { patterns }) = node else {
@@ -147,7 +146,7 @@ impl Context<'_> {
                     2 => own.len() > 1,
                     _ => own.len() != 1 || own.iter().any(another),
                 };
-                let all = count(&scan);
+                let all = self.counted(&scan);
                 // A name twice in a triple narrows no read of the index.
                 if multiply
                     || scan.repeats_variable()
@@ -174,7 +173,8 @@ impl Context<'_> {
                         *slot = Slot::Const(TermId::from_raw(known.table.get(row, column)));
                     }
                 }
-                count(&scan)
+                // Not kept: each row's is another pattern, which nothing asks for again.
+                self.snapshot.estimate_in(self.model, &scan.quad_pattern())
             };
             let mut reached = 0u64;
             (0..rows).any(|row| {

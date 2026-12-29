@@ -749,15 +749,14 @@ impl Context<'_> {
         }
         let touches =
             |rows: &Solutions, vars: &[Variable]| vars.iter().any(|v| rows.column(v).is_some());
-        // Whether each lies beside the tables, not between them, its statements and variables.
+        // Whether each lies beside the tables, not between them, its statements and variables; and as it is read.
         let mut patterns: Vec<_> = (triples.into_iter())
-            .map(|t| ((false, 0), super::triple_variables(&t), t))
+            .map(|t| ((false, 0), super::triple_variables(&t), t, None))
             .collect();
         if tables.len() > 1 {
-            for (order, _, triple) in &mut patterns {
-                order.1 = self.scan_pattern(triple).map_or(0, |s| {
-                    self.snapshot.estimate_in(self.model, &s.quad_pattern())
-                });
+            for (order, _, triple, scan) in &mut patterns {
+                *scan = self.scan_pattern(triple);
+                order.1 = scan.as_ref().map_or(0, |s| self.counted(s));
             }
             // Beside them: at most one variable is a table's or another pattern's between them.
             // Each variable with how many hold it, a table as two, a pattern once; and the places
@@ -765,7 +764,7 @@ impl Context<'_> {
             let mut held: Vec<(&Variable, usize)> = Vec::with_capacity(4 * patterns.len());
             held.extend(tables.iter().flat_map(|t| &t.vars).map(|v| (v, 2)));
             let mut own = Vec::with_capacity(patterns.len());
-            for (_, vars, _) in &patterns {
+            for (_, vars, ..) in &patterns {
                 let (mut count, mut places) = (0, [0; 3]);
                 for v in vars {
                     let known = held.iter().position(|(other, _)| *other == v);
@@ -786,7 +785,7 @@ impl Context<'_> {
             while left != patterns.iter().filter(|p| !p.0.0).count() {
                 self.check()?;
                 left = patterns.iter().filter(|p| !p.0.0).count();
-                for ((order, _, _), (count, places)) in patterns.iter_mut().zip(&own) {
+                for ((order, ..), (count, places)) in patterns.iter_mut().zip(&own) {
                     let places = &places[..*count];
                     if !order.0 && places.iter().filter(|&&at| held[at] > 1).count() < 2 {
                         order.0 = true;
@@ -800,7 +799,7 @@ impl Context<'_> {
                 .filter(|&at| tables.iter().any(|t| touches(t, &patterns[at].1)))
                 .min_by_key(|&at| patterns[at].0);
             let Some(next) = next else { break };
-            let (_, vars, next) = patterns.remove(next);
+            let (_, vars, next, scan) = patterns.remove(next);
             let at = tables.iter().position(|t| touches(t, &vars)).expect("one");
             let mut from = at + 1;
             while let Some(other) = (from..tables.len()).find(|&i| touches(&tables[i], &vars)) {
@@ -808,7 +807,8 @@ impl Context<'_> {
                 from = other + usize::from(!self.meet(&mut tables, at, other, most)?);
             }
             let table = tables.remove(at);
-            tables.push(self.stated_from(table, &[next], &mut Vec::new())?);
+            let scan = scan.into_iter().collect();
+            tables.push(self.stated_from(table, &[next], scan, &mut Vec::new())?);
         }
         // An empty table first, then those that share the most variables, the fewest pairs. While
         // a third can restrict them, two are joined only for no more rows than the larger has;
@@ -838,9 +838,17 @@ impl Context<'_> {
             times = if met { 1 } else { times.saturating_mul(2) };
         }
         let last = tables.pop().expect("a search's table");
-        rest.extend(patterns.into_iter().map(|(_, _, triple)| triple));
+        let mut scans = Vec::with_capacity(patterns.len());
+        for (_, _, triple, scan) in patterns {
+            rest.push(triple);
+            scans.extend(scan);
+        }
+        // One without a scan has a constant nobody knows: the places would be others'.
+        if scans.len() < rest.len() {
+            scans.clear();
+        }
         // The conditions left wait for the whole pattern: a search may leave what they read unbound.
-        let mut result = self.stated_from(last, &rest, &mut Vec::new())?;
+        let mut result = self.stated_from(last, &rest, scans, &mut Vec::new())?;
         for (x, term) in named {
             let column = match term {
                 TermPattern::Variable(v) => {

@@ -686,7 +686,7 @@ impl Context<'_> {
             scans.push((0, scan, places));
         }
         for (count, scan, _) in &mut scans {
-            *count = (self.snapshot).estimate_in(self.model, &scan.quad_pattern());
+            *count = self.counted(scan);
             if !few(*count) {
                 return Ok(None);
             }
