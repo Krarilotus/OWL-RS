@@ -74,9 +74,7 @@ fn the_enumeration_equals_a_brute_force_mus_enumerator() {
         .and_then(|v| v.parse().ok());
     // Case 5 catches a fault that stops enumeration after the first justification.
     let witnesses = [(1, 1), (3, 0), (5, 6)];
-    let pinned = !full
-        && std::env::var_os("NRESE_FUZZ_CASES").is_none()
-        && std::env::var_os("NRESE_FUZZ_SEED").is_none();
+    let pinned = !full && std::env::var_os("NRESE_FUZZ_CASES").is_none() && !nrese_seed::is_given();
     let cases = if pinned { 6 } else { count.unwrap_or(3_000u64) };
     let mut next = rng(0x2026_1003_0240);
     let mut arities = BTreeSet::new();
@@ -203,6 +201,35 @@ fn budgets_and_limits_report_incompleteness() {
     let starved = g.justifications(usize::MAX, 4);
     assert!(!starved.complete);
     assert!(starved.found.len() < 12);
+    // A goal that is derived has a justification, and one is listed on any budget; a goal that
+    // isn't derived has none.
+    let one = g.justifications(usize::MAX, 0);
+    assert_eq!((one.found.len(), one.complete), (1, false));
+    assert_eq!(
+        one.found[0].len(),
+        1,
+        "any one of the axioms gives the goal"
+    );
+    let mut underived = ProofGraph::new(0u32);
+    underived.add("from what nothing derives", &[1], &[0u32], 0);
+    let none = underived.justifications(usize::MAX, 0);
+    assert_eq!((none.found.len(), none.complete), (0, false));
+    // The one listed for want of budget needn't be the smallest, and the list says so: the
+    // shallowest proof of the goal takes four axioms, a deeper one three.
+    let mut deep = ProofGraph::new(0u32);
+    deep.add("shallow", &[], &[1u32, 2, 3, 4], 0);
+    deep.add("deep", &[10], &[5, 6], 0);
+    deep.add("deeper", &[], &[7], 10);
+    let smallest = deep.justifications(1, usize::MAX);
+    assert_eq!(
+        (smallest.found, smallest.ranked),
+        (vec![vec![5, 6, 7]], true)
+    );
+    let listed = deep.justifications(1, 0);
+    assert_eq!(
+        (listed.found, listed.ranked),
+        (vec![vec![1, 2, 3, 4]], false)
+    );
     // A graph its engine didn't finish collecting is never complete.
     g.complete = false;
     assert!(!g.justifications(usize::MAX, usize::MAX).complete);

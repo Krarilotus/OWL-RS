@@ -248,3 +248,48 @@ fn an_open_during_restore_finds_the_store_locked() {
     fault_points::fail_dir_sync_after(None);
     assert!(error.to_string().contains("fault point"), "{error}");
 }
+
+/// Spec (`docs/ops/backups.md`, restoring): what a stopped point-in-time restore leaves keeps
+/// the next one out until the named things are deleted: `restore.pending`, `checkpoint-*.nck`,
+/// `checkpoint-*.nck.placing`, `wal/` and, for this kind of restore, `wal-cut/` (here one that
+/// its last stretch can leave, made beside the stop's own leftovers). With all but `wal-cut/`
+/// deleted the restore is refused; with it deleted too, it serves the requested revision.
+#[test]
+fn a_stopped_point_in_time_restore_goes_again_once_the_named_leftovers_are_deleted() {
+    let root = tempdir().unwrap();
+    let (backup, logs) = history(root.path());
+    let target = root.path().join("target");
+    fault_points::stop_in_cut_after(Some(0));
+    let stopped = nrese_store::restore_until(&backup, &target, &logs, Some(CUTOFF), None);
+    fault_points::stop_in_cut_after(None);
+    assert!(
+        stopped.is_err_and(|error| error.to_string().contains("fault point")),
+        "the set-up: stopped in the cut"
+    );
+    fs::create_dir_all(target.join("wal-cut")).unwrap();
+    fs::write(
+        target.join("wal-cut").join("00000000000000000006.wal.40"),
+        b"cut",
+    )
+    .unwrap();
+    let delete = |with_cut: bool| {
+        for entry in fs::read_dir(&target).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let checkpoint = name.starts_with("checkpoint-")
+                && (name.ends_with(".nck") || name.ends_with(".nck.placing"));
+            match name.as_str() {
+                "wal" => fs::remove_dir_all(&path).unwrap(),
+                "wal-cut" if with_cut => fs::remove_dir_all(&path).unwrap(),
+                "restore.pending" => fs::remove_file(&path).unwrap(),
+                _ if checkpoint => fs::remove_file(&path).unwrap(),
+                _ => {}
+            }
+        }
+    };
+    delete(false);
+    let beside = nrese_store::restore_until(&backup, &target, &logs, Some(CUTOFF), None);
+    assert!(beside.is_err(), "restored beside a wal-cut/");
+    delete(true);
+    check_completed_restore(&backup, &target, &logs);
+}

@@ -496,3 +496,50 @@ fn a_materialisation_stops_at_the_process_memory_limit() -> Result<(), Box<dyn s
     assert!(store.process_memory_bytes().expect("the limit reads here") > 0);
     Ok(())
 }
+
+/// Spec (`RdfParser::with_preload_names`): the startup preload gives the names it has always given,
+/// so that the same file adds nothing at a second start, nor at the first one after an upgrade: the
+/// names here are those that stores of earlier versions hold. A JSON-LD node without an `@id` and
+/// one with a label; and a Binary RDF label that N-Triples can't write, `a.`.
+#[test]
+fn an_ontology_keeps_its_names_at_a_second_start() -> Result<(), Box<dyn std::error::Error>> {
+    use nrese_rdf_io::{RdfFormat, RdfSerializer};
+    let json = r#"[{"http://e/p": "x"}, {"@id": "_:jane", "http://e/p": "y"}]"#;
+    let mut binary = RdfSerializer::from_format(RdfFormat::BinaryRdf).for_writer(Vec::new());
+    binary.serialize_quad(&nrese_rdf::Quad::new(
+        nrese_rdf::BlankNode::new_unchecked("a."),
+        nrese_rdf::NamedNode::new_unchecked("http://e/p"),
+        nrese_rdf::Literal::new_simple_literal("x"),
+        nrese_rdf::GraphName::DefaultGraph,
+    ))?;
+    let mut wrong = Vec::new();
+    for (name, document, names) in [
+        (
+            "ontology.jsonld",
+            json.as_bytes().to_vec(),
+            vec!["_:jg0", "_:jx6a616e65"],
+        ),
+        ("ontology.brf", binary.finish()?, vec!["_:a."]),
+    ] {
+        let temp = tempdir()?;
+        let ontology = temp.path().join(name);
+        fs::write(&ontology, document)?;
+        let config = StoreConfig::on_disk(temp.path().join("data")).with_ontology(ontology);
+        for start in 1..=2 {
+            let store = StoreService::new(config.clone())?;
+            let quads = store.statements(
+                &nrese_store::ReadContext::all(),
+                &nrese_store::StatementPattern::default(),
+            )?;
+            let mut subjects: Vec<String> = quads.iter().map(|q| q.subject.to_string()).collect();
+            subjects.sort();
+            if subjects != names {
+                wrong.push(format!(
+                    "{name}, start {start}: {subjects:?}, not {names:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}

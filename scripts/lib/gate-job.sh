@@ -218,7 +218,7 @@ release=$(rustc -vV | sed -n 's/^release: //p')
 export CARGO_TARGET_DIR="$home/target-$tag-$release"
 export NRESE_TARGET_BUDGET_GB=${NRESE_GATE_BUDGET_GB:-40}
 mkdir -p "$CARGO_TARGET_DIR" && echo "$EPOCHSECONDS" > "$CARGO_TARGET_DIR/.last-used"
-# bin-* after 7 days unused, target-*, py-* and node-* after 14, then the least recently used targets until
+# bin-* after 7 days unused, target-*, py-*, node-* and kept/*/* (benches/kept) after 14, then the least recently used targets until
 # the root fits NRESE_HOST_CACHE_GB: never a tool for that, as a job without this lock may be using it and it
 # relieves nothing; never this run's target (nor wt, bin, rustup, cargo, tools). Miri's build in the worktree
 # (wt/target) is a target too. This mode's entries only (push's at the root,
@@ -244,7 +244,7 @@ def used(path):
         return float(open(os.path.join(path, ".last-used")).read())
     except (OSError, ValueError):
         return os.stat(path).st_mtime
-candidates = [p for pattern in ("bin-*", "target-*", "py-*", "node-*") for p in glob.glob(os.path.join(home, pattern))]
+candidates = [p for pattern in ("bin-*", "target-*", "py-*", "node-*", "kept/*/*") for p in glob.glob(os.path.join(home, pattern))]
 candidates.append(os.path.join(home, "wt", "target"))
 entries = sorted((p for p in candidates if os.path.isdir(p) and p != sys.argv[4]), key=used)
 total = size(cache)

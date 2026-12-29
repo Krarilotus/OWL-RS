@@ -10,13 +10,13 @@ mod witnesses;
 
 // Spec: the SHACL change differential checks each hand-pinned matrix row.
 #[test]
-fn matrix() {
+fn pinned_matrix() {
     matrix::run();
 }
 
 // Spec: under drawn data, inferred and shapes changes, each change report holds exactly
 // the introduced keys and the later validation's failures, in two orders of the fresh names.
 #[test]
-fn random_changes() {
+fn seeded_random_changes() {
     random::run();
 }

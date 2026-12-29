@@ -618,7 +618,8 @@ impl<V: ReadView> Compiler<'_, V> {
         for datatype in self.values(node, "datatype") {
             match self.graph.decode(datatype) {
                 Some(Term::NamedNode(datatype)) => {
-                    out.push(Constraint::Datatype(datatype.into_string()));
+                    let of_the_map = nrese_xsd::owl::Datatype::from_iri(datatype.as_str());
+                    out.push(Constraint::Datatype(datatype.into_string(), of_the_map));
                 }
                 _ => self.error(node, "sh:datatype isn't an IRI"),
             }

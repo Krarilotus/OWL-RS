@@ -152,7 +152,7 @@ fn regions_are_the_text_regions() {
 #[test]
 fn language_ranges_filter_as_rfc_4647_says() {
     // RFC 4647 §3.3.2's example.
-    let de_de = lang_range("de-*-DE");
+    let de_de = lang_range("de-*-DE").unwrap();
     for tag in [
         "de-de",
         "de-latn-de",
@@ -166,11 +166,11 @@ fn language_ranges_filter_as_rfc_4647_says() {
     for tag in ["de", "de-x-de", "de-deva", "fr-de"] {
         assert!(!de_de.dfa.matches(tag), "{tag}");
     }
-    let en = lang_range("en");
+    let en = lang_range("en").unwrap();
     assert!(en.dfa.matches("en") && en.dfa.matches("en-gb") && !en.dfa.matches("eng"));
-    assert!(lang_range("*").dfa.matches("zh-hant"));
-    assert!(lang_range("EN").matches("x", Some("en-us")));
-    assert!(!lang_range("en").matches("x", None));
+    assert!(lang_range("*").unwrap().dfa.matches("zh-hant"));
+    assert!(lang_range("EN").unwrap().matches("x", Some("en-us")));
+    assert!(!lang_range("en").unwrap().matches("x", None));
 }
 
 #[test]

@@ -46,7 +46,7 @@ come with. What is in is on
   where SPARQL's RDF merge keeps them apart ([why](ops/http-api.md#sparql)). No setting
   gives the standard merge. Where it matters, read with `GRAPH ?g { … }` and keep `?g` in
   the answer.
-- GeoSPARQL measures in metres only in CRS84 and a listed set of projected systems, and reads
+- GeoSPARQL measures in metres only in CRS84, EPSG:4326 and a listed set of projected systems, and reads
   no GML arcs or 3D solids: such a measure or literal gives no value. Convert coordinates and
   approximate arcs before loading ([GeoSPARQL](ops/http-api.md#sparql)).
 - Full-text query strings drop Lucene's `OR`, `+`, field names and boosts
@@ -104,9 +104,10 @@ come with. What is in is on
 - Notation3 is read in the library only (not over HTTP), and only what RDF can hold. N3
   rules go to the reasoner through `reasoner.rules`
   ([configuration](ops/config-reference.md#reasoner)).
-- Blank nodes are scoped to one write, so every request gets fresh ones
+- Blank nodes are scoped to one write by default, so every request gets fresh ones
   ([storage](spec/02-storage-and-transactions.md#data-model)). Give a node an IRI where a
-  later write must name it.
+  later write must name it, or send RDF4J statement writes with `preserveNodeId=true`, which
+  keeps the labels N-Triples can write ([RDF4J protocol](ops/http-api.md#rdf4j-protocol)).
 - <a id="triple-term-nesting"></a>A triple term nests at most 128 levels deep, and this limit
   has no unlimited value: the server walks a term by recursion, so
   [`rdf.max_triple_term_depth`](ops/config-reference.md#rdf.max_triple_term_depth) can only

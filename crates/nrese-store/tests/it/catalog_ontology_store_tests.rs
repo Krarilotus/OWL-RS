@@ -2,7 +2,7 @@ use crate::support::catalog_fixture_path;
 use nrese_store::{QueryResultKind, StoreConfig, StoreService};
 
 #[test]
-fn store_preload_accepts_official_prov_turtle_fixture_with_relative_base_iri()
+fn checkout_store_preload_accepts_official_prov_turtle_fixture_with_relative_base_iri()
 -> Result<(), Box<dyn std::error::Error>> {
     let service = StoreService::new(
         StoreConfig::in_memory().with_ontology(catalog_fixture_path("prov.ttl")),

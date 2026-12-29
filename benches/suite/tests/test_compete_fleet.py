@@ -123,7 +123,7 @@ class CompeteJobs(unittest.TestCase):
         self.assertLess(script.index("docker build"), script.index("fast.py compete"))
         self.assertIn(f"docker image rm {own}", script[script.index("trap "):script.index(" EXIT")])
         with patch.dict(os.environ, {"NRESE_DL_IMAGE": "nrese-bench/dl-reference:x"}):
-            self.assertEqual(fast.dl_image(), "nrese-bench/dl-reference:x")
+            self.assertEqual(fast.dl_image.__wrapped__(), "nrese-bench/dl-reference:x")  # not the name another test asked for before
 
     def test_a_job_takes_one_git_input_its_checkout(self):
         # The fleet stages one git input per job, its checkout (F150): a second would never be staged.
@@ -161,7 +161,33 @@ class CompeteJobs(unittest.TestCase):
         self.assertGreater(len(licensed), 3)
         for name in licensed:
             jobs, (entry,) = made({**CASE, "systems": [f"{name}:plain"]})
-            self.assertEqual((jobs, entry), ([], f"mixed {name}:plain (licensed; fast.py compete --licensed)"))
+            why = "licensed; fast.py compete --licensed" if name in compete_fleet.compete.SUITE_SYSTEMS else compete_fleet.compete.NOT_STARTED
+            self.assertEqual((jobs, entry), ([], f"mixed {name}:plain ({why})"))
+
+    def test_a_system_compete_cannot_start_is_never_compared_and_the_reason_says_so(self):
+        # The stores run through the suite's adapters. A system may stand in the registry for its published figures alone:
+        # no licence makes it comparable, so the reason isn't the licence.
+        import tomllib
+        compete = compete_fleet.compete
+        self.assertEqual(compete.SUITE_SYSTEMS - set(adapters.ADAPTERS), set())
+        registry = tomllib.loads((fast.ROOT / "benches/suite/systems.toml").read_text(encoding="utf-8"))
+        refused = [name for name, system in registry.items() if system.get("refused")]
+        self.assertGreater(len(refused), 1)
+        for name in refused:
+            for licensed in (False, True):
+                with self.subTest(system=name, licensed=licensed):
+                    of, why = compete.runner(CASE, name, "plain", licensed)
+                    self.assertIsNone(of)
+                    self.assertEqual(why, "compete can't start it, so it isn't compared")
+
+    def test_asking_for_a_system_compete_cannot_start_ends_with_that_sentence(self):
+        # Asked for by name it would else be left out without a word: no case declares it.
+        asked = compete_fleet.compete.asked
+        for systems in ("nosuch", "jena,nosuch:plain"):
+            with self.subTest(systems=systems), self.assertRaisesRegex(SystemExit, "^nosuch: compete can't start it, so it isn't compared$"):
+                asked(systems)
+        self.assertEqual(asked("jena,hermit:dl"), {"jena", "hermit:dl"})
+        self.assertIsNone(asked(None))
 
     def test_a_case_with_no_runner_writes_no_job_and_is_listed_with_its_reason(self):
         # Spec: PROTOCOL.md section 3, a pairing that can't run is reported as such. A job for it would only take a

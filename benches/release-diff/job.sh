@@ -20,17 +20,18 @@ build() { # SIDE COMMIT: that commit's release build, as bin/SIDE
 }
 build last "$release" && build candidate "$candidate"
 
-tests=native_differential_tests all=$work/all.rdf
+tests=native_differential_tests all=$work/all.rdf drawn='dump|service|replayed|shipped'
+asked() { [ "$inputs" = all ] || [[ $inputs =~ /($1) ]]; } # SOURCE|SOURCE...: only what is asked is written
 cp benches/release-diff/ontologies.rs crates/nrese-owl/examples/release_diff.rs
-timeout -k 15 1200 cargo run --locked -p nrese-owl --example release_diff > "$work/ontologies" 2> "$out/logs/ontologies.log" \
+! asked random || timeout -k 15 1200 cargo run --locked -p nrese-owl --example release_diff > "$work/ontologies" 2> "$out/logs/ontologies.log" \
   || no_verdict "the random ontologies weren't written"
-NRESE_ORACLE_DUMP=$work/dump timeout -k 15 2700 bash scripts/tests-ran.sh cargo test --locked -p nrese-sparql --test it -- --exact \
-  $tests::native_results_equal_the_reference_on_random_queries $tests::pushed_filters_equal_the_reference \
-  $tests::computed_values_equal_the_reference > "$out/logs/dump.log" 2>&1 || no_verdict "the random queries weren't written"
+! asked "$drawn" || NRESE_ORACLE_DUMP=$work/dump timeout -k 15 2700 bash scripts/tests-ran.sh cargo test --locked -p nrese-sparql --test it -- --exact \
+  $tests::seeded_native_results_equal_the_reference_on_random_queries $tests::seeded_pushed_filters_equal_the_reference \
+  $tests::seeded_computed_values_equal_the_reference > "$out/logs/dump.log" 2>&1 || no_verdict "the random queries weren't written"
 # Each test writes a folder of its own. tests-ran.sh passes where one was renamed and another ran.
-[ "$(ls "$work/dump" | wc -l)" = 3 ] || no_verdict "random queries of three tests expected, written: $(ls "$work/dump" | tr '\n' ' ')"
-curl -sSfL --max-time 300 -o "$all" https://www.w3.org/2009/11/owl-test/all.rdf \
-  && echo "$(sed -n 's/^OWL_TESTS_SHA256=//p' scripts/fetch-w3c-tests.sh)  $all" | sha256sum -c --quiet - \
+! asked "$drawn" || [ "$(ls "$work/dump" | wc -l)" = 3 ] || no_verdict "random queries of three tests expected, written: $(ls "$work/dump" | tr '\n' ' ')"
+! asked w3c || { curl -sSfL --max-time 300 -o "$all" https://www.w3.org/2009/11/owl-test/all.rdf \
+  && echo "$(sed -n 's/^OWL_TESTS_SHA256=//p' scripts/fetch-w3c-tests.sh)  $all" | sha256sum -c --quiet -; } \
   || no_verdict "the W3C OWL 2 test cases don't match their pin"
 
 python3 benches/release-diff/cases.py "$work/dump" "$all" "$work/ontologies" "$work" "$inputs" 2>&1 || no_verdict "no cases"
@@ -43,8 +44,9 @@ for log in "$work"/run/*/*.log; do # SETTINGS/ARM.log
 done
 [ "$end" = 0 ] || no_verdict "a server or the driver failed (logs/ask.log)"
 awk '{ printf "peak %d MiB\n", $1 / 1048576 }' "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.peak" >> "$out/builds.txt"
-python3 benches/release-diff/verdict.py "$out/answers.jsonl.gz" "$out/asked.json" "$release" > "$out/report.txt" 2> "$out/logs/verdict.log"
+python3 benches/release-diff/verdict.py "$out/answers.jsonl.gz" "$out/asked.json" "$release" "$candidate" > "$out/report.txt" 2> "$out/logs/verdict.log"
 end=$?
 [ -s "$out/logs/verdict.log" ] && no_verdict "the comparison failed: $(tail -1 "$out/logs/verdict.log")"
+case $end in 0 | 1 | 75) ;; *) no_verdict "the comparison ended with $end" ;; esac
 head -c 20000 "$out/report.txt"
 exit $end

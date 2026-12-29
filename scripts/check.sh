@@ -15,6 +15,10 @@
 #   stack [COMMIT]    the stack guard on Windows, on the fleet, in the release profile
 #   nightly [COMMIT]  on the line's head after changes land, on the fleet: every test in its full form
 #   [all]             milestones, or a machine without the fleet: everything
+#   seeds FIRST COUNT [CRATE...]
+#                     a sweep, as a fleet job's command: the random tests (of every crate that has one) with COUNT
+#                     seeds from FIRST; CARGO_PROFILE_DEV_OPT_LEVEL=3 in front gives them release speed with the
+#                     debug checks. The same command with a failing seed and 1 replays it
 #   crates FILE...    the workspace crates the push tier lints and tests for these changed files, one per
 #                     line; nothing else runs
 # The fleet's jobs: scripts/lib/fleet-gate.sh. What a pass is keyed by and stands for: scripts/lib/gate-key.sh.
@@ -200,15 +204,14 @@ lint() {
 
 # Tests of `all` crates, with the slow binaries of `fast_only` left out. Python's output is
 # read without carriage returns: Windows writes them, and cargo rejects names with them.
-# The quick tier's options, named first: `--in TARGET
-# FILTER`, the tests of their test binary TARGET whose names hold FILTER. A run of no test
-# fails, but with `--empty none-there` where the crates hold none.
+# The options, named first: `--named WORD`, the tests whose names hold WORD. A run of no test fails, but with
+# `--empty none-there` where the crates hold none.
 run_tests() {
   local -a all=() fast_only=()
-  local into=all arg target="" name="" empty="" none=""
+  local into=all arg name="" empty="" none=""
   while :; do
     case ${1:-} in
-      --in) target=$2 name=$3; shift 3 ;;
+      --named) name=$2; shift 2 ;;
       --empty) empty=$2; shift 2 ;;
       *) break ;;
     esac
@@ -222,11 +225,7 @@ run_tests() {
   if nextest; then
     local filter=""
     [ ${#fast_only[@]} -gt 0 ] && filter=$(python scripts/lib/test-targets.py exclude "${fast_only[@]}" | tr -d '\r')
-    if [ -n "$target" ]; then
-      local -a binaries=()
-      for arg in "${all[@]}"; do binaries+=("binary_id($arg::$target)"); done
-      filter="($(IFS='|'; echo "${binaries[*]}")) & test($name)"
-    fi
+    [ -z "$name" ] || filter="test($name)"
     # shellcheck disable=SC2046
     NRESE_NO_TESTS=$none "$guarded" nextest run --locked --no-fail-fast ${empty:+--no-tests=$empty} $(package_args "${all[@]}") \
       ${filter:+-E "$filter"}
@@ -235,8 +234,8 @@ run_tests() {
     declare -A fast=()
     for arg in "${fast_only[@]}"; do fast[$arg]=1; done
     for arg in "${all[@]}"; do
-      if [ -n "$target" ]; then
-        "$guarded" test --locked --no-fail-fast -p "$arg" --test "$target" -- "$name" || code=$?
+      if [ -n "$name" ]; then
+        "$guarded" test --locked --no-fail-fast -p "$arg" --lib --bins --tests -- "$name" || code=$?
       elif [ -n "${fast[$arg]:-}" ]; then
         line=$(python scripts/lib/test-targets.py fast "$arg") || return 2
         line=$(printf '%s' "$line" | tr -d '\r')
@@ -394,157 +393,76 @@ receipt() {
     python scripts/lib/nightly-receipt.py "$receipts" "$@"
 }
 
-# The random tests of the given crates (scripts/lib/fuzz-targets.txt) with COUNT more seeds than the one they run
-# with otherwise, the same for every commit (push 3; quick 1, the first of push's; the nightly push's 3 for every
-# crate). A new seed can happen on an old fault of the line and stop a sound change (in 14 days to 24 Dec 2026 the
-# seeds step alone stopped three gates of 324, each so), so new seeds are the nightly's (fresh_seeds) and the sweeps'.
-run_seeds() {
-  local count=$1 seeds
-  shift
-  seeds=$(seq -s ' ' 1000 $((999 + count))) && [ -n "$seeds" ] || return 2
-  run_targets "random tests" scripts/lib/fuzz-targets.txt "$seeds" "$@"
+# The crates with a test whose name holds WORD, one a line; fails (2) where none has.
+crates_naming() {
+  local files
+  # shellcheck disable=SC2086
+  files=$(git grep -lE "\bfn [a-z0-9_]*$1" -- crates) && files=$(crates_of $files) && [ -n "$files" ] && echo "$files" && return
+  echo "no test is named $1*: not run" >&2
+  return 2
 }
-# The same tests with COUNT new seeds, drawn from the commit and the run's day (NRESE_GATE_DAY, its submitter's: a
-# confirming run on another host draws the same), clear of the fixed ones and 1,000 apart, as a test may take its
-# seed as the start of a range: the nightly's. One that fails has found a fault. The next commit's run draws
-# others, so the finding is kept by hand that day: the fault mended, or its witness put into
-# scripts/lib/known-faults.tsv.
+# The tests whose names hold WORD, of the given crates that have one (without a crate, of every one that has).
+# A test's name says what the gate must know of it, so no list has to:
+#   seeded_*    it draws its cases from NRESE_FUZZ_SEED, which only a test of this name can read (crates/nrese-seed)
+#   checkout_*  it reads files outside its own crate; nothing refuses one that doesn't say so
+# A word that no crate has fails (2): never a pass that ran nothing.
+named_tests() {
+  local word=$1 own
+  shift
+  own=$(crates_naming "$word") || return 2
+  if [ $# -gt 0 ] && ! own=$(grep -Fxf <(printf '%s\n' "$@") <<< "$own"); then
+    echo "no test named $word* in $*"
+    return 0
+  fi
+  # shellcheck disable=SC2086
+  run_tests --empty fail --named "$word" $own
+}
+# The random tests (seeded_*) of the given crates, or of every crate, once with each of SEEDS.
+seeded() {
+  local seeds=$1 seed code=0
+  shift
+  [ -n "$seeds" ] || { echo "random tests: no seeds drawn" >&2; return 2; }
+  for seed in $seeds; do
+    echo "--- NRESE_FUZZ_SEED=$seed"
+    NRESE_FUZZ_SEED=$seed NEXTEST_STATUS_LEVEL=slow named_tests seeded_ "$@" || code=1
+  done
+  return $code
+}
+# With COUNT more seeds than the one they run with otherwise, the same for every commit (push 3; quick 1, the first of
+# push's; the nightly push's 3 for every crate). A new seed can happen on an old fault of the line and stop a sound
+# change (in 14 days to 24 Dec 2026 the seeds step alone stopped three gates of 324, each so), so new seeds are the
+# nightly's (fresh_seeds) and a sweep's (`check.sh seeds`).
+run_seeds() {
+  local count=$1
+  shift
+  seeded "$(seq -s ' ' 1000 $((999 + count)))" "$@"
+}
+# With COUNT new seeds, drawn from the commit and the run's day (NRESE_GATE_DAY, its submitter's: a confirming run on
+# another host draws the same), clear of the fixed ones and 1,000 apart, as a test may take its seed as the start of a
+# range: the nightly's. One that fails has found a fault. The next commit's run draws others, so the finding is kept
+# by hand that day: the fault mended, or its witness put into scripts/lib/known-faults.tsv.
 fresh_seeds() {
-  local count=$1 first seeds
+  local count=$1 first
   shift
   first=$(git rev-parse HEAD) && first=$(printf '%s %s' "$first" "${NRESE_GATE_DAY:-$(date -u +%F)}" | sha256sum)
   [[ $first =~ ^[0-9a-f]{6} ]] || { echo "random tests: no new seeds drawn" >&2; return 2; }
   first=$((1000000 + 16#${first:0:6}))
-  seeds=$(seq -s ' ' $first 1000 $((first + 1000 * (count - 1)))) && [ -n "$seeds" ] || return 2
-  run_targets "random tests" scripts/lib/fuzz-targets.txt "$seeds" "$@"
+  seeded "$(seq -s ' ' $first 1000 $((first + 1000 * (count - 1))))" "$@"
 }
 
-# The tests a target list names (LIST, read by its one parser, scripts/lib/target_list.py: crate:target:filter,
-# target `lib` for the unit tests) of the given crates: once for each seed of SEEDS, or once as they are for
-# none. WHAT names them in a failure. A list the parser refuses or can't read fails (2): it never selects
-# nothing. Before any seed, each line must select a test its binary runs, by the compiled inventory (nextest's
-# list; without nextest, the line's own run must run one): an ignored test, one a `cfg` leaves out, a target
-# Cargo no longer builds fail here, the line named. The list is read once, into a copy both the check and the
-# runs read: the lines checked are the lines run, whatever changes the file meanwhile.
-run_targets() {
-  local what=$1 list=$2 seeds=$3
-  shift 3
-  [ $# -gt 0 ] || return 0
-  snapshot_of "$list" || { echo "$what: the list $list is refused (can't read it)" >&2; return 2; }
-  listed_targets "$what" "$list" "$snapshot" "$seeds" "$@"
-}
-
-# A private copy of LIST, read once, at $snapshot (its own directory, the same file name). A reader runs on
-# a checkout nothing else edits; the copy keeps what a step checks and what it runs one read of the list even
-# so. It goes with the run (temps).
-snapshot_of() {
-  local dir
-  dir=$(mktemp -d) || return 2
-  temps+=("$dir")
-  snapshot=$dir/${1##*/}
-  cat -- "$1" > "$snapshot"
-}
-
-# run_targets on its copy (COPY) of the list LIST.
-listed_targets() {
-  local what=$1 list=$2 copy=$3 seeds=$4
-  shift 4
-  local -a crates=() targets=() filters=() exprs=()
-  local crate target filter memory seed binary code=0 expr out i how lines inventory
-  lines=$(python scripts/lib/target_list.py lines "$copy" "$@") || { echo "$what: the list $list is refused" >&2; return 2; }
-  # The parser's checked output, read here in the shell, then an end mark no list line can be: a read that
-  # failed (the loop ends early, or never starts) never reaches the mark, and the step fails having run
-  # nothing, never a pass on fewer lines than were checked.
-  local whole=""
-  while IFS=$'\t' read -r crate target filter memory; do
-    [ "$crate" != "#end" ] || { whole=1; break; }
-    [ -n "$crate" ] || continue
-    crates+=("$crate") targets+=("$target") filters+=("$filter")
-    binary=$crate
-    [ "$target" = lib ] || binary="$crate::$target"
-    exprs+=("(binary_id($binary) & test($filter))")
-  done <<< "${lines//$'\r'/}"$'\n#end'
-  [ -n "$whole" ] || { echo "$what: the list $list wasn't read whole" >&2; return 2; }
-  [ ${#exprs[@]} -gt 0 ] || return 0
-  expr=$(IFS='|'; echo "${exprs[*]}")
-  # The runner, chosen once for the whole list: the one whose inventory checked the lines is the one that
-  # runs them (a second probe could pick nextest after the inventory was skipped).
-  local runner=cargo
-  if nextest; then runner=nextest; fi
-  if [ $runner = nextest ]; then
-    inventory=$(mktemp) || return 2
-    # shellcheck disable=SC2046
-    if ! "$guarded" nextest list --locked --message-format json $(package_args "${crates[@]}") > "$inventory" \
-        || ! python scripts/lib/target_list.py runnable "$copy" --nextest "$inventory" "$@"; then
-      echo "$what: a line of $list selects no test that runs (above), or the inventory failed"
-      rm -f -- "$inventory"
-      return 1
-    fi
-    rm -f -- "$inventory"
-  fi
-  for seed in ${seeds:-none}; do
-    local -a with=()
-    how=""
-    [ "$seed" = none ] || { with=("NRESE_FUZZ_SEED=$seed"); how="NRESE_FUZZ_SEED=$seed "; }
-    if [ $runner = nextest ]; then
-      # The pinned nextest asked again right before each run: another version there now ends the run with
-      # 3, no verdict (nextest()); one gone since the inventory fails the list, never a run by cargo test.
-      nextest || { echo "$what: cargo-nextest is gone since it checked $list" >&2; return 2; }
-      # One run per seed: every listed test of every given crate in parallel.
-      # shellcheck disable=SC2046
-      if ! out=$(env "${with[@]}" "$guarded" nextest run --locked --no-fail-fast \
-          $(package_args "${crates[@]}") -E "$expr" 2>&1); then
-        echo "$what fail${how:+ with ${how% }}:"
-        # A test that ends by a signal or at a limit isn't a FAIL to nextest; the whole output is kept.
-        printf '%s\n' "$out" | grep -E '^ +(FAIL|SIG[A-Z]+|ABORT|TIMEOUT) |panicked at' -A1 | grep -v '^--' | sort -u | head -20
-        [ -z "${FLEET_OUT:-}" ] || { mkdir -p "$FLEET_OUT/seeds" && printf '%s\n' "$out" > "$FLEET_OUT/seeds/${what// /-}-$seed.log"; }
-        code=1
-      fi
-      printf '%s\n' "$out" | sed -n "s/^TESTS RUN:/$how&/p"
-      continue
-    fi
-    for i in "${!crates[@]}"; do
-      local kind=(--test "${targets[i]}")
-      [ "${targets[i]}" = lib ] && kind=(--lib)
-      # shellcheck disable=SC2086
-      if ! out=$(env "${with[@]}" "$guarded" test --locked -q -p "${crates[i]}" "${kind[@]}" -- ${filters[i]} 2>&1); then
-        echo "$what fail: ${list}: ${crates[i]}:${targets[i]}:${filters[i]}: ${how}cargo test -p ${crates[i]} ${kind[*]} -- ${filters[i]}"
-        code=1
-      fi
-      printf '%s\n' "$out" | sed -n "s/^TESTS RUN:/$how&/p"
-    done
-  done
-  return $code
-}
-
-# The crates whose state-explorer targets (LIST: quick's copy of scripts/lib/explorer-targets.txt, which
-# its run then reads too) a change of the given crates runs: each listed crate that is one of them or
-# depends on one (dependents_of). Fails (2) where the list is refused (its one parser,
-# scripts/lib/target_list.py) or the dependents can't be told.
-explorer_crates() {
-  local list=$1 dependents lines
-  shift
-  local -a listed=()
-  lines=$(python scripts/lib/target_list.py lines "$list") || { echo "the list $list is refused" >&2; return 2; }
-  mapfile -t listed < <(printf '%s\n' "$lines" | cut -f1 | grep . | sort -u)
-  [ ${#listed[@]} -gt 0 ] || return 0
+# The walk of the store's session states (crates/nrese-store/src/session_step_tests.rs) for a change of a crate the
+# store depends on: quick runs no other test of a dependent. A change of the store has run it with the store's tests.
+explorer() {
+  local dependents
   dependents=$(dependents_of "$@") || return 2
-  printf '%s\n' "$@" "$dependents" | sort -u | grep -Fx -f <(printf '%s\n' "${listed[@]}")
-  return 0
+  ! grep -qx nrese-store <<< "$dependents" || run_tests --empty fail --named session_step_tests:: nrese-store
 }
 
-# The tests that read files outside their own crate (scripts/lib/source-scans.txt), every one on every run,
-# whatever crates changed: the crate selection follows a crate's own files and what it depends on, never what its
-# tests read (20 Dec 2026: a store change broke nrese-engine's scan of the store's sources, and the store's push
-# tier ran no engine test). Their measured cost is in the list's header. A list refused or unreadable fails the
-# step.
-source_scans() {
-  if snapshot_of scripts/lib/source-scans.txt; then
-    step "source scans" listed_targets "source scans" scripts/lib/source-scans.txt "$snapshot" ""
-  else
-    step "source scans" false
-  fi
-}
+# The tests that read files outside their own crate (checkout_*), every one on every run, whatever crates changed: the
+# crate selection follows a crate's own files and what it depends on, never what its tests read (20 Dec 2026: a store
+# change broke nrese-engine's scan of the store's sources, and the store's push tier ran no engine test). Measured
+# that day: 6 s with nothing they read changed, 57 s after a store change's push of 517 s.
+source_scans() { step "source scans" named_tests checkout_; }
 
 # The W3C suites' data, required unless NRESE_W3C_OPTIONAL (the release gate's first W3C part,
 # 13 Oct 2026, skipped every suite for want of it and passed).
@@ -1009,11 +927,12 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
 fi
 
 # The commit tier runs here, always: it builds nothing, so no build host or guard applies to it.
+# A sweep (seeds) runs where it is called too: it names its crates, and no pass stands for its range.
 # For the other tiers this machine selects the changed files. With a build host
 # (scripts/lib/remote.sh), the host runs every step on a snapshot of this working tree; without
 # one, or with NRESE_BUILD_HOST=local, this script runs them here. Either way a passed tier is
 # remembered.
-if [ "$mode" != commit ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
+if [ "$mode" != commit ] && [ "$mode" != seeds ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
   build_host=${NRESE_BUILD_HOST:-$(git config --get nrese.buildHost)}
   # A machine's guard marks it busy (low memory or disk); then a local build goes to the build host.
   if [ "$build_host" = local ] && [ -f "${NRESE_GUARD_BUSY:-$HOME/owlrs-guard/BUSY}" ]; then
@@ -1129,19 +1048,9 @@ case "$mode" in
       w3c_data
       step test run_tests --empty none-there "${changed[@]}"
     fi
-    # The committed generated views against the code that generates them (nrese-server's
-    # generated_views_tests.rs): always, as a changed document can drift as well as the code; and
-    # failing where that test is gone.
-    step "generated views" run_tests --empty fail --in it generated_views nrese-server
     if [ ${#changed[@]} -gt 0 ]; then
       step seeds run_seeds 1 "${changed[@]}"
-      # One read of the explorer list: the crates found and the lines run come from the same copy.
-      if ! snapshot_of scripts/lib/explorer-targets.txt || ! found=$(explorer_crates "$snapshot" "${changed[@]}"); then
-        step explorer false  # its targets couldn't be told (above): never a pass that ran none
-      elif [ -n "$found" ]; then
-        mapfile -t explored <<< "$found"
-        step explorer listed_targets "explorer tests" scripts/lib/explorer-targets.txt "$snapshot" "" "${explored[@]}"
-      fi
+      step explorer explorer "${changed[@]}"
       # Each changed crate compiled on its own, as push has it (push's dependents are built by its test
       # step, which quick doesn't run).
       step "crates alone" crates_alone "${changed[@]}"
@@ -1292,8 +1201,15 @@ case "$mode" in
       --config deny.toml --all-features check
     console
     ;;
+  seeds)
+    [[ "${2:-} ${3:-}" =~ ^[0-9]+\ [1-9][0-9]*$ ]] || { echo "usage: scripts/check.sh seeds FIRST COUNT [CRATE...]" >&2; exit 2; }
+    for name in "${@:4}"; do
+      crates_naming seeded_ | grep -qxF "$name" || { echo "no crate $name with a test named seeded_*" >&2; exit 2; }
+    done
+    step seeds seeded "$(seq -s ' ' "$2" $(($2 + $3 - 1)))" "${@:4}"
+    ;;
   *)
-    echo "usage: scripts/check.sh commit|push|quick|windows [COMMIT]|stack [COMMIT]|nightly [COMMIT]|nightly-outside|all" >&2
+    echo "usage: scripts/check.sh commit|push|quick|windows [COMMIT]|stack [COMMIT]|nightly [COMMIT]|nightly-outside|seeds FIRST COUNT [CRATE...]|all" >&2
     exit 2
     ;;
 esac
