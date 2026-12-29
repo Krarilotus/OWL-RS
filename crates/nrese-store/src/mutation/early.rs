@@ -163,16 +163,17 @@ impl EarlyRuns {
                 None => tx.pending() != (0, 0),
             };
         };
+        let before = self.last.as_ref().map_or(tx.base(), |last| &last.state);
         match self.asked {
             Some(mark) => {
                 let changes = tx.changes_since(mark).iter().copied();
-                program.moved_by(ground, tx, changes, &mut self.reach);
+                program.moved_by(ground, before, tx, changes, &mut self.reach);
             }
             None if tx.pending() == (0, 0) => return false,
             None => {
                 let added = tx.inserted().map(|quad| (quad, true));
                 let changes = added.chain(tx.deleted().map(|quad| (quad, false)));
-                program.moved_by(ground, tx, changes, &mut self.reach);
+                program.moved_by(ground, before, tx, changes, &mut self.reach);
             }
         }
         self.asked = Some(tx.follow_changes());

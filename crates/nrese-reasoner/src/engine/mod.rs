@@ -158,11 +158,11 @@ impl Program {
     }
 
     /// Adds to `reach` what `changes` of `tx` may move of its inferred statements, by `ground`,
-    /// the rules as the state before them has them. Asked of a state whose own inferences are
-    /// right but for `reach`.
+    /// the rules of the state `before` them, whose own inferences are right but for `reach`.
     pub fn moved_by(
         &self,
         ground: &GroundProgram,
+        before: &Snapshot,
         tx: &Transaction<'_>,
         changes: impl IntoIterator<Item = (EncodedQuad, bool)>,
         reach: &mut Reach,
@@ -175,6 +175,10 @@ impl Program {
             // Which classes are left out is asked of the whole state.
             return reach.give_up();
         }
+        // Which terms are equal is asked of the state before, whose indexes find it: a change that
+        // could make or part two moves everything. (`tx` is searched change by change, for each.)
+        // As stored, each term with an equal one stands at an end of such a statement.
+        let before = before.stored();
         let stated = |subject: Option<u64>, predicate: u64, object: Option<u64>| {
             let pattern = QuadPattern {
                 subject: subject.map(TermId::from_raw),
@@ -182,7 +186,7 @@ impl Program {
                 object: object.map(TermId::from_raw),
                 ..QuadPattern::all()
             };
-            tx.quads_for_pattern_in(ReadModel::Materialised, &pattern)
+            before.quads_for_pattern_in(ReadModel::Materialised, &pattern)
         };
         // Whether another term is equal to `term`, of a state where some are.
         let equal = self.same_as.map(|same_as| {
