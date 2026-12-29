@@ -54,3 +54,11 @@ row-lost-in-service = { new = "complete, 0 rows e3b0c442", data = ":rex a :Dog .
 says = "Under owl2-dl, a subquery's variable that it doesn't return is another than the query's of the same name. An answer that lacks rows by the mix-up is no longer called complete."
 ground = "https://www.w3.org/TR/sparql11-query/#variableScope"
 cases = { "owl2-dl/witness/a-subquery-s-own-variable-by-an-answer-s-name#q" = "sound-only, 1 rows 64293d1e" }
+
+[[entry]]
+says = "Where the data import an ontology that is not loaded, the lists of classes and types are no longer called complete: what it would add is not known. The entries stay."
+ground = "https://www.w3.org/TR/owl2-syntax/#Imports"
+input = "owl2-dl/w3c"
+word = "complete -> sound-only"
+number = 24
+checksum = "fc8b7d0b3b1bf317"
