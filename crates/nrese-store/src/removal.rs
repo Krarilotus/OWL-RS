@@ -198,8 +198,10 @@ pub(crate) enum Decision {
 
 /// Decides id `id` by probing its marks and directory by path: open it, nothing (gone), or
 /// list it unavailable. `synced`: the start's sync of the folder held, so that clearing a
-/// mark without a directory can be made durable.
-pub(crate) fn decide(root: &Path, id: &str, synced: bool) -> Decision {
+/// mark without a directory can be made durable. `locked`: the start holds the folder's lock,
+/// so that no other server makes or removes anything there meanwhile; without it no removal is
+/// finished.
+pub(crate) fn decide(root: &Path, id: &str, synced: bool, locked: bool) -> Decision {
     let mark_file = mark_path(root, id);
     let probed = mark(root, id).and_then(|mark| Ok((mark, present(&root.join(id))?)));
     match probed {
@@ -210,6 +212,10 @@ pub(crate) fn decide(root: &Path, id: &str, synced: bool) -> Decision {
         )),
         Ok((Mark::None, true)) => Decision::Open,
         Ok((Mark::None, false)) => Decision::Gone,
+        Ok((Mark::Decided, true)) if !locked => Decision::Unavailable(format!(
+            "being removed; finished at a start that can lock the folder of repositories {}: nothing is moved until then",
+            root.display()
+        )),
         // Moved aside, its trash or mark left for later, it is gone; else it stays listed.
         Ok((Mark::Decided, true)) => match reclaim(root, id) {
             Removal::Pending if present(&root.join(id)).unwrap_or(true) => {
