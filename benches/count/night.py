@@ -484,6 +484,13 @@ def labs(out: Path) -> str:
     return f"The perf labs don't have the same features: {'; '.join(alone)}." if alone else "The perf labs have the same features on both sides; the server is built with fewer."
 
 
+def unpacked(given: dict) -> Path | None:
+    """The run's files: its own folder, else the job's where the fleet says that it holds this very run; nothing where neither does."""
+    same = (given.get("run") or {}).get("incarnation", "") == given["result"].get("id", "").partition("#")[2] != ""
+    where = given.get("run_path") or (given.get("path") if same else None)
+    return where and Path(where)
+
+
 def night(job_id: str, given: object, best: list[str] = ()) -> dict:
     """The report of JOB from the fleet's answer, as data: its pair, tools, and every row in the table's order, each held
     against its best in the files BEST, earlier reports."""
@@ -493,9 +500,10 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
     state = (given.get("result") or {}).get("state")
     if state != "done":
         found = report.alike(f"no count: the job is {state or 'not known'}", rows)
+    elif not (out := unpacked(given)):
+        found = report.alike("no count: this run's files aren't unpacked here", rows)
     else:
         try:
-            out = Path(given["run_path"])
             # A refused job was asked nothing, and has no plan and no programs.
             ended = (out / "refused.txt").exists() or (out / "broken.txt").exists()
             plan = {"runs": RUNS, "release": release(), "rows": rows} if ended else json.loads((out / "plan.json").read_text(encoding="utf-8"))
