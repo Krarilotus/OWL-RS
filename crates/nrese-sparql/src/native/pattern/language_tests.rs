@@ -272,6 +272,21 @@ fn a_list_of_alternatives_that_begin_alike_may_be_long() {
     assert_eq!(place.unwrap().replace_all("xing1ing2", "#"), "#ing2");
 }
 
+/// Spec ([`Wanted`]): what all alternatives begin with is held once where only a match is asked for, and for a
+/// place too where it ends in one: a pattern is no larger than what is asked of it needs.
+#[test]
+fn what_alternatives_share_is_held_once() {
+    let size = |entry: &str, wanted| {
+        let all = Vec::from_iter((1..=12).map(|i| entry.replace('#', &i.to_string())));
+        let built = patterns().find(&all.join("|"), "", wanted, 0).unwrap();
+        built.regex.memory_usage()
+    };
+    let (run, apart) = (r"\w+ing#", r"[\w.-]+@host#");
+    // Which one matches is clear only from the whole.
+    assert!(4 * size(run, Wanted::Match) < size(run, Wanted::Place));
+    assert!(size(apart, Wanted::Place) < 2 * size(apart, Wanted::Match));
+}
+
 /// Spec (`docs/limits.md`): a stop is heard while a pattern is read, of plain characters too.
 #[test]
 fn a_stop_is_heard_while_a_pattern_is_read() {
