@@ -142,6 +142,7 @@ fn ql_stage(
     if tbox.is_empty() && !tbox.has_concerns() {
         let mut report = crate::ql::QlReport::<crate::Completeness>::default();
         report.completeness.regime = Some(regime);
+        report.completeness.state(crate::Rows::Rewritten);
         return (None, Some(report));
     }
     let (needed, set) = match form {

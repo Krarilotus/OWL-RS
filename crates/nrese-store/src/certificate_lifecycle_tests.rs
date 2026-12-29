@@ -758,7 +758,8 @@ fn a_printed_negation_on_a_quarantined_store_is_unsound() {
         Revision::Committed(&snapshot),
         super::Evidence::Printed {
             query: &query,
-            status: nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Rl),
+            status: nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Rl)
+                .stated(nrese_sparql::Rows::Rewritten),
         },
     );
     assert_eq!(claim.as_str(), "unsound", "{claim:?}");
