@@ -1,5 +1,7 @@
 # A second oracle: Jena
 
+Reads under `owl2-dl` beside individuals without a name have [an evaluator of their own](unnamed/README.md).
+
 The differential tests (`crates/nrese-sparql/tests/it/native_differential_tests.rs`)
 compare NRESE's native executor with `nrese-sparql-reference` on the same data. The
 reference independently evaluates algebra but shares expression and aggregate-value
