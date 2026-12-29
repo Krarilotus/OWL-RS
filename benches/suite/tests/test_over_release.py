@@ -15,11 +15,11 @@ import tomllib
 import unittest
 
 import isolation  # the suite's git environment policy (inherit())
+from test_job_namespace import BASH  # Git's bash on Windows, not WSL's launcher
 
-READS = ("scripts/lib/over-release.sh", "benches/count/night.toml")
+READS = ("scripts/lib/over-release.sh", "benches/count/night.toml", "benches/suite/tests/test_job_namespace.py")
 
 ROOT = Path(__file__).resolve().parents[3]
-BASH = shutil.which("bash")
 LAB = "crates/nrese-store/examples/perf_lab/main.rs"
 # The build admission, called in the release's source: each call one line in $CALLS, then what it found there. It says of our
 # crates what cargo does, except of STALE: a crate that cargo takes for compiled. A call holding FAIL_AT ends with FAIL_AS, one

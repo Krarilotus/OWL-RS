@@ -192,7 +192,8 @@ class Answers(unittest.TestCase):
         self.assertEqual(judged(said("complete"), said("complete"), said("complete", "<a>"))["direction"], "OTHER")
 
     def test_a_question_after_a_write_is_asked_again_only_with_it(self):
-        with mock.patch("builtins.print"):
+        """README.md: "asked there once more", and the report names a case of which only the second try counts."""
+        with mock.patch("builtins.print") as told_of:
             ask.ENDS.clear()
             server = Stand("candidate", {"ASK": (408, {})})
             case = {"id": "a/b/c", "settings": {"reasoning": "owl2-dl"}, "data": [["default", "t", "data"]], "asks": [{"id": "write", "update": "INSERT"}, {"id": "q", "query": "ASK"}]}
@@ -200,6 +201,7 @@ class Answers(unittest.TestCase):
             server.asked.clear()
             server.tell_late(case, told, [{**told, "q": said("sound-only")}])
         self.assertEqual([a.rpartition("/")[2] for a in server.asked if a.endswith(("INSERT", "ASK"))], ["updateINSERT", "queryASK"])
+        self.assertEqual([c.args[0].split(":")[0] for c in told_of.call_args_list], ["left out, candidate's first try of a case with a write, as an answer was late"])
 
     def test_a_last_release_that_ends_on_a_store_has_answered_so_and_runs_on(self):
         """README.md, "What counts as a difference": where the last release ended and the candidate answers, the candidate answers more."""

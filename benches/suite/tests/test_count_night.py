@@ -108,7 +108,7 @@ class List(unittest.TestCase):
             with self.subTest(name), mock.patch.object(night, "git", lambda _, what: one["tree"] if what == f"{one['commit']}^{{tree}}" else None):
                 self.assertEqual((one["name"], night.released(name), night.released(one["commit"])), (name, one, one))
         self.assertIn("v1.5.1", listed["released"])
-        self.assertLessEqual({night.plan("all")[x]["name"] for x in ("release", "first")}, {listed["release"]["name"], listed["first"]["name"]})
+        self.assertNotIn(listed["released"]["v1.5.1"]["commit"], json.dumps(night.plan("all")))
 
     def test_every_row_s_texts_and_the_catalogue_s_size_are_read_from_a_commit(self):
         files = night.texts("HEAD")
