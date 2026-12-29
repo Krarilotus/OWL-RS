@@ -64,8 +64,9 @@ impl StoredReadView<'_> {
 
 impl<'a> StoredRead<'a> {
     /// Reads the snapshot's asserted rows in graphs admitted by `allows` until `stopped`. A
-    /// validation or a compilation that it ends a read of is
-    /// [`QueryEvaluationError::Cancelled`].
+    /// validation or a compilation that rests on a read it ended is
+    /// [`QueryEvaluationError::Cancelled`], and so is every later one with the same stored
+    /// read: give each a new one.
     pub fn new(
         snapshot: &'a Snapshot,
         allows: &'a (dyn Fn(TermId) -> bool + Sync),

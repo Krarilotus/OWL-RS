@@ -84,8 +84,11 @@ fn prepare(
 /// both full reports. Both views must share one dictionary (a
 /// transaction and its base snapshot do), and `shapes` must be compiled from it.
 ///
-/// Both validations run on `resources` and stop as [`crate::validate`] does: a stop in
-/// either state is the outcome, never a difference of partial results.
+/// Both validations run on `resources` and stop as [`crate::validate`] does: a stop there is the
+/// outcome, whichever state it met. A read of a view that ended early
+/// ([`ReadView::cut_short`]) is the outcome where the report rests on that reading: a
+/// comparison of both full reports starts over, and reads the state before only where the one
+/// after has a finding. The outcome is never a difference of partial results.
 pub fn validate_changes<V: ValidationView>(
     before: &V,
     after: &V,
