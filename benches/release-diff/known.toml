@@ -46,3 +46,23 @@ exists-in-a-sum = { against = ["1.5.0"], new = "refused 400 bad-request, 0 rows 
 path-in-service = { against = ["1.5.1"], new = "complete, 2 rows d9003b4b", data = ":rex a :Dog . :Dog rdfs:subClassOf :Mammal ; rdfs:label 'dog' . :Mammal rdfs:label 'mammal' .", query = "SELECT * { SERVICE <@HERE@/query> { ?x a/rdfs:subClassOf* ?c . ?c rdfs:label ?l } }" }
 path-in-silent-service = { against = ["1.5.1"], new = "complete, 2 rows d9003b4b", data = ":rex a :Dog . :Dog rdfs:subClassOf :Mammal ; rdfs:label 'dog' . :Mammal rdfs:label 'mammal' .", query = "SELECT * { SERVICE SILENT <@HERE@/query> { ?x a/rdfs:subClassOf* ?c . ?c rdfs:label ?l } }" }
 row-lost-in-service = { new = "complete, 0 rows e3b0c442", data = ":rex a :Dog . :Dog rdfs:subClassOf :Mammal ; rdfs:label 'dog' . :Mammal rdfs:label 'mammal' .", query = "SELECT * { SERVICE <@HERE@/query> { ?x a ?c } }", planted = "SELECT * { SERVICE <@HERE@/query> { ?x a ?c FILTER(?c != :Dog) } }" }
+
+[[entry]]
+says = "Under `owl2-dl`, `/explain` with `justifications=one` gives the reason of a statement that only OWL 2 DL entails; 1.5.1 answered that it doesn't hold, and explained it without the parameter."
+ground = "docs/ops/http-api.md: a statement the rules don't derive but OWL 2 DL entails is explained by `owl2_dl`"
+[entry.cases]
+"owl2-dl/grid/xsd:integer/hierarchy#explain D one" = "complete, 1 rows 2a47c5b3, 4 statements"
+"owl2-dl/grid/xsd:date/hierarchy#explain D one" = "complete, 1 rows 2a47c5b3, 4 statements"
+"owl2-dl/grid/rdf:langString/hierarchy#explain D one" = "complete, 1 rows 2a47c5b3, 4 statements"
+"owl2-dl/grid/:Undefined/hierarchy#explain D one" = "complete, 1 rows 2a47c5b3, 4 statements"
+"owl2-dl/grid/xsd:anySimpleType/hierarchy#explain D one" = "sound-only, 1 rows 2a47c5b3, 4 statements"
+
+[[entry]]
+says = "Under `owl2-dl`, `/explain` with `justifications=all` says `complete` only where the rules alone decide the ontology. Elsewhere OWL 2 DL may have justifications that they don't know; 1.5.1 said `complete` there without looking."
+ground = "https://www.w3.org/TR/owl2-profiles/#Reasoning_in_OWL_2_RL_and_RDF_Graphs_using_Rules"
+[entry.cases]
+"owl2-dl/grid/xsd:integer/hierarchy#explain Agent all" = "sound-only, 1 rows 2a47c5b3, 2 statements"
+"owl2-dl/grid/xsd:date/hierarchy#explain Agent all" = "sound-only, 1 rows 2a47c5b3, 2 statements"
+"owl2-dl/grid/rdf:langString/hierarchy#explain Agent all" = "sound-only, 1 rows 2a47c5b3, 2 statements"
+"owl2-dl/grid/:Undefined/hierarchy#explain Agent all" = "sound-only, 1 rows 2a47c5b3, 2 statements"
+"owl2-dl/grid/xsd:anySimpleType/hierarchy#explain Agent all" = "sound-only, 1 rows 2a47c5b3, 2 statements"
