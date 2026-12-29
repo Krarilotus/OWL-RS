@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT * { { ?l e:named e:k BIND(YEAR(?l) AS ?y) } UNION { SELECT ?c (COUNT(?o) AS ?n) { ?s e:own ?o . ?s e:in ?c } GROUP BY ?c } }

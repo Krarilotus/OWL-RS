@@ -3031,6 +3031,22 @@ systems = []
 est_min = 1
 
 [[case]]
+name = "room"
+area = "memory"
+what = "five queries that hold much of a small store at once: a text search, sorted and joined; a LATERAL after a GROUP BY; a CONSTRUCT and a GROUP BY beside a name of 20,000 characters. The night count asks each on its own data under a memory limit"
+semantics = "none"
+data = "room texts=4000 rows=2000 long=20000"
+args = ["--runs", "5", "--threads", "1"]
+queries = "room"
+metric = "sum_p50_ms"
+check = { "q.search-sorted.rows" = 3, "q.search-joined.rows" = 4000, "q.lateral-after-group.value" = 2000, "q.constructed.rows" = 2000, "q.grouped.rows" = 5 }
+pinned = "a LIMIT of 3; as many as the generator writes; four classes and the one long name; four groups of 500"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "ten-patterns"
 area = "query"
 what = "one query of ten triple patterns around one subject, one row, repeated with the result cache on. What is timed is the key of a query of ten patterns and its lookup, without parsing and planning. A watch"
