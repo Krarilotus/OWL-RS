@@ -3170,6 +3170,22 @@ systems = []
 est_min = 1
 
 [[case]]
+name = "two-searches"
+area = "query"
+what = "two text searches in one query, each in a group of its own, joined with three patterns over the same text and its subject, one row: what a second search adds to preparing and joining"
+semantics = "none"
+data = "tiny things=2000 scarce=1"
+args = ["--runs", "50", "--batch", "20"]
+queries = "two-searches"
+metric = "sum_p50_ms"
+check = { "q.groups.rows" = 1 }
+pinned = "of the three texts with the word rare, one belongs to a subject of the class with a stated value"
+route = { "q.groups.operators" = "has text search" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "tiny-ql-axioms"
 area = "query"
 what = "tiny-ql's three questions beside 900 more axioms that none of them asks about: whether preparing a tiny one costs by the size of the ontology"

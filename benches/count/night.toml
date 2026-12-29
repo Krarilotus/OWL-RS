@@ -157,6 +157,7 @@ search-scores-ql = { case = "search-forms-ql", crates = "query", query = "search
 search-outputs-ql = { case = "search-forms-ql", crates = "query", query = "search-forms-ql/outputs", data = "tiny things=2000 scarce=1", args = ["--reason", "owl2-ql"], calls = 100, compare = "bag", rows = 3060, route = ["union", "text search"] }
 # search-ql beside 900 more axioms: what the size of the schema adds to preparing a search.
 search-axioms-ql = { case = "tiny-ql-axioms", crates = "query", query = "tiny-ql/search", data = "tiny things=2000 axioms=300", args = ["--reason", "owl2-ql"], calls = 4000, compare = "bag", rows = 2, route = ["union", "text search"] }
+two-searches = { case = "two-searches", crates = "query", query = "two-searches/groups", data = "tiny things=2000 scarce=1", calls = 2000, compare = "bag", rows = 1, route = ["text search", "join"] }
 replace-short = { case = "replace-short", crates = "query", query = "replace-short/replace", data = "labels rows=5000", calls = 1, compare = "bag", rows = 1, value = "272626", route = ["group"], bound = -0.95 }
 fits = { case = "fits", crates = "query", query = "fits/both", data = "pages rows=0 both=131072", args = ["--reason", "rdfs"], after = "one", fits = 2760000, compare = "bag", rows = 131072, route = ["scan"] }
 rules-commit = { crates = "reason", landing = "commit" }
