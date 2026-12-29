@@ -97,14 +97,14 @@ const LOOPS: usize = 25;
 /// `n` groups after a label on both sides of a `BIND`, and before it, `n` `BIND`s, a condition
 /// on each triple, `n` labels that nothing ties, a subquery that hands out `n` names, a `MINUS` that
 /// shares them, `n` groups beside an `EXISTS` that a predicate from outside may open, an
-/// `OPTIONAL`'s `n` conditions, and `n` groups beside two searches of a node from outside.
+/// `OPTIONAL`'s `n` conditions, and `n` groups beside two searches of a node from outside, a score before both.
 fn queries(n: usize) -> [String; 16] {
     let chain: String = (0..n)
         .map(|i| format!("_:b{i} :q _:b{} . ", i + 1))
         .collect();
     let star: String = (0..n).map(|i| format!("?x :q ?y{i} . ")).collect();
     let known = "VALUES ?x { :a }";
-    let index = "<http://www.ontotext.com/owlim/lucene#idx>";
+    let luc = "<http://www.ontotext.com/owlim/lucene#";
     let each = |text: &dyn Fn(usize) -> String| (0..n).map(text).collect::<String>();
     let made = each(&|i| format!("BIND({i} AS ?k{i}) "));
     let asked = each(&|i| format!("FILTER(isIRI(?y{i})) "));
@@ -133,7 +133,7 @@ fn queries(n: usize) -> [String; 16] {
         ),
         format!("SELECT ?x {{ ?x :p ?o OPTIONAL {{ {star} {asked} }} }}"),
         format!(
-            "SELECT ?x {{ {known} LATERAL {{ ?x {index} \"a\", \"b\" }} {} }}",
+            "SELECT ?x {{ {known} LATERAL {{ ?x {luc}score> ?r ; {luc}idx> \"a\", \"b\" }} {} }}",
             "{ ?x :q ?y } ".repeat(n)
         ),
     ]

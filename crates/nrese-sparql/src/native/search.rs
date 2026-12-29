@@ -414,7 +414,21 @@ pub(super) fn in_place(pattern: &mut Cow<'_, GraphPattern>, ctx: &Context<'_>) {
         going.for_each(|child| place(child, ctx));
     }
     let calls = |all: &[TriplePattern]| all.iter().filter(|t| named(t)).count();
-    let mut several = |node: Node<'_>| matches!(node, Node::Pattern(GraphPattern::Bgp { patterns }) if calls(patterns) > 1);
+    // Whether an option may have to move. Most stand alone of their kind right behind their searches, and keep them there.
+    let loose = |all: &[TriplePattern]| {
+        let vocabulary = |t: &TriplePattern| (bds(t).is_some(), luc(t).is_some());
+        let mut call = 0;
+        all.iter().enumerate().any(|(at, t)| {
+            if named(t) || vocabulary(t) == (false, false) {
+                call = at;
+                return false;
+            }
+            let (own, before) = (&all[call], &all[call..at]);
+            let its = named(own) && own.subject == t.subject && vocabulary(own) == vocabulary(t);
+            !its || before.len() > 8 || before.iter().any(|o| o.predicate == t.predicate)
+        })
+    };
+    let mut several = |node: Node<'_>| matches!(node, Node::Pattern(GraphPattern::Bgp { patterns }) if calls(patterns) > 1 && loose(patterns));
     if ctx.as_written && pattern.find(&mut several) {
         place(NodeMut::Pattern(pattern.to_mut()), ctx);
     }
