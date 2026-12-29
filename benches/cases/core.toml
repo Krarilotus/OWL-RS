@@ -447,8 +447,8 @@ data = "churn people=200000 changes=10000"
 args = ["--commits", "{data}.commits.ru", "--readers", "4"]
 queries = "churn"
 metric = "commits.p50_ms"
-check = { "commits.commits" = 20000 }
-pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
+check = { "commits.commits" = 20000, "commits.statements_after_adding" = 630008, "commits.statements_after" = 600008 }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added"
 route = {}
 cap_gb = 4
 systems = ["rdf4j:plain", "oxigraph:plain", "jena:plain"]
@@ -3599,8 +3599,8 @@ args = ["--commits", "{data}.commits.ru"]
 sweep = [["--readers", "0"], ["--readers", "8"], ["--readers", "32"]]
 queries = "churn"
 metric = "commits.p99_ms"
-check = { "commits.commits" = 10000 }
-pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
+check = { "commits.commits" = 10000, "commits.statements_after_adding" = 615008, "commits.statements_after" = 600008 }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added"
 route = {}
 cap_gb = 6
 systems = []
@@ -3668,8 +3668,8 @@ setup = ["--store", "{scratch}/store", "--load", "{data}"]
 args = ["--store", "{scratch}/store", "--commits", "{data}.commits.ru", "--readers", "8", "--checkpoint-after-wal-bytes", "131072"]
 queries = "churn"
 metric = "commits.read_p99_ms"
-check = { "commits.commits" = 5000, "commits.checkpoints" = ">= 4" }
-pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
+check = { "commits.commits" = 5000, "commits.statements_after_adding" = 607508, "commits.statements_after" = 600008, "commits.checkpoints" = ">= 4" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added"
 route = {}
 cap_gb = 6
 systems = []
@@ -3684,8 +3684,8 @@ setup = ["--store", "{scratch}/store", "--load", "{data}"]
 args = ["--store", "{scratch}/store", "--commits", "{data}.commits.ru", "--readers", "8", "--checkpoint-after-wal-bytes", "131072"]
 queries = "churn"
 metric = "commits.p99_ms"
-check = { "commits.commits" = 5000, "commits.checkpoints" = ">= 4" }
-pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
+check = { "commits.commits" = 5000, "commits.statements_after_adding" = 607508, "commits.statements_after" = 600008, "commits.checkpoints" = ">= 4" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added"
 route = {}
 cap_gb = 6
 systems = []
@@ -3700,8 +3700,8 @@ setup = ["--store", "{scratch}/store", "--load", "{data}"]
 args = ["--store", "{scratch}/store", "--commits", "{data}.commits.ru", "--readers", "8", "--checkpoint-after-wal-bytes", "131072", "--threads", "1"]
 queries = "churn"
 metric = "commits.read_p99_ms"
-check = { "commits.commits" = 5000, "commits.checkpoints" = ">= 4" }
-pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
+check = { "commits.commits" = 5000, "commits.statements_after_adding" = 607508, "commits.statements_after" = 600008, "commits.checkpoints" = ">= 4" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added"
 route = {}
 cap_gb = 6
 systems = []

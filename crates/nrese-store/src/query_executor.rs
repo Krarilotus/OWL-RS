@@ -434,11 +434,15 @@ impl PreparedQuery {
     /// Decides the data's half of the announcement on `view`, the snapshot the run reads
     /// as its reader reads it: a triple term in a graph the reader reads. Only the first call
     /// decides (the preparation's for a reader of every graph, else the first run's of the
-    /// query or any of its clones); later ones keep that decision.
-    pub(crate) fn announce_on(&self, view: &nrese_engine::Snapshot) {
-        let access = self.access.as_deref();
-        let read = |graph| access.is_none_or(|a| a.patterns.allows_id(view, graph));
-        let holds = || view.holds_triple_terms(self.read_model, read);
+    /// query or any of its clones); later ones keep that decision. `own`: the graphs of a reader
+    /// of some.
+    pub(crate) fn announce_on(
+        &self,
+        view: &nrese_engine::Snapshot,
+        own: Option<&crate::dl::query::Own<'_>>,
+    ) {
+        debug_assert_eq!(self.access.is_some(), own.is_some());
+        let holds = || crate::dl::query::holds_triple_term(view, self.read_model, own);
         self.holds_rdf12.get_or_init(holds);
     }
 

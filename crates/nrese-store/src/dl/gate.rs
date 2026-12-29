@@ -125,6 +125,16 @@ fn budget_of(
 pub(crate) const ILL_TYPED: &str =
     "no clash is found, but the data hold an ill-typed literal, which OWL 2 doesn't admit";
 
+/// What a proof with no clash says of data whose ill-typed literal is `found`: consistent only
+/// where they hold none.
+pub(crate) fn consistent_beside(found: crate::service::IllTyped) -> Verdict {
+    match found {
+        Some(None) => Verdict::Consistent,
+        Some(Some(_)) => Verdict::Unknown(ILL_TYPED.to_owned()),
+        None => Verdict::Unknown(super::query::UNCHECKED.to_owned()),
+    }
+}
+
 /// Checks the state `tx` would commit. Where U1 after the commit proves it consistent
 /// ([`super::bounds::Preparation`]), the cost is U1's change and the ill-typed witness search.
 /// Otherwise O(asserted statements) for reading the stored ontology, plus the engine's work.
@@ -224,11 +234,7 @@ pub(crate) fn check_commit_with_memory(
     if gate.checked.verdict == Verdict::Consistent {
         let found = super::bounds::find_ill_typed_after(tx, &stop, commit_memory);
         gate.ill_typed = Some(found);
-        gate.checked.verdict = match found {
-            Some(None) => Verdict::Consistent,
-            Some(Some(_)) => Verdict::Unknown(ILL_TYPED.to_owned()),
-            None => Verdict::Unknown(super::query::UNCHECKED.to_owned()),
-        };
+        gate.checked.verdict = consistent_beside(found);
         // An unfinished search leaves the verdict for the next read.
         gate.record_verdict = found.is_some();
     }

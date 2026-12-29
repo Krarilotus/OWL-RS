@@ -2004,26 +2004,25 @@ fn read(store: &StoreService, snapshot: &Snapshot, key: ReadKey) -> (Arc<View>, 
 }
 
 /// The RL rules prove consistency only on a vouched DL version with a consistent assessment.
-/// An ill-typed literal can still make the DL verdict unknown ([`holds_ill_typed`]).
+/// An ill-typed literal can still make the DL verdict unknown ([`ill_typed`]).
 pub(crate) fn rules_prove(snapshot: &Snapshot) -> bool {
     use crate::service::Certificate;
     Certificate::of(snapshot).is_some_and(|c| c.dl)
         && Certificate::assessment(snapshot, false).rules == crate::ConsistencyStatus::Consistent
 }
 
-/// Whether `snapshot`'s version holds an ill-typed literal, which OWL 2 doesn't admit; `None`
-/// without a certificate, or where the search stopped (`Certificate::ill_typed`), by the
-/// process's memory watch or by `stopped`: undecided.
-pub(crate) fn holds_ill_typed(
+/// The ill-typed literal `snapshot`'s version holds, which OWL 2 doesn't admit; `None` without a
+/// certificate, or where the search stopped (`Certificate::ill_typed`), by the process's memory
+/// watch or by `stopped`: undecided.
+pub(crate) fn ill_typed(
     store: &StoreService,
     snapshot: &Snapshot,
     stopped: &dyn Fn() -> bool,
-) -> Option<bool> {
+) -> crate::service::IllTyped {
     let memory = store.memory_stop();
     let certificate = crate::service::Certificate::of(snapshot)?;
     let stop = || stopped() || memory.exceeded();
-    let found = certificate.ill_typed(snapshot, &stop, memory.watch())?;
-    Some(found.is_some())
+    certificate.ill_typed(snapshot, &stop, memory.watch())
 }
 
 /// The literal `tx` leaves, starting from its base's witness. The gate's stop can leave it undecided.

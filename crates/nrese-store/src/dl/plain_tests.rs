@@ -284,6 +284,8 @@ impl Judge<'_> {
             snapshot: &pending,
             deletes: !deleted.is_empty(),
             cancel: &CancellationToken::new(),
+            facts: None,
+            memory: None,
         };
         let told = || reads_differently(self.store, at);
         let own = || alone(|| reads_differently(self.store, at));

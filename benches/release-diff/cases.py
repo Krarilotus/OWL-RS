@@ -168,27 +168,41 @@ def ontologies(path):
         yield seed, NT, text, asks
 
 
-def every(dumped, all_rdf, written, only):
+def state(mode):
+    return {"id": "consistency", "get": "info", "field": "dl.consistency" if mode == "owl2-dl" else "consistency"}
+
+
+def number(release):
+    return [int(n) for n in re.findall(r"\d+", release)]
+
+
+def every(dumped, all_rdf, written, only, release):
     known = tomllib.loads(Path(__file__).with_name("known.toml").read_text(encoding="utf-8"))
     for name, c in known["control"].items():
         planted = {"planted": SPARQL + c["planted"]} if "planted" in c else {}
         yield "plain/control", name, [["default", TTL, TURTLE + c["data"]]], [query("q", SPARQL + c["query"], ordered="ORDER BY" in c["query"], **planted)]
     for name, w in known["witness"].items():  # their texts bring their own prefixes beside these
-        yield f"{w['mode']}/witness", name, [["default", TTL, TURTLE + w["data"]]], [query("q", SPARQL + w["query"])]
+        since = w.get("since", "")
+        if since and number(release) < number(since):
+            continue  # it had the fault: nothing to hold a candidate against
+        w = {k: re.sub(r"@(\d+)\*(.*?)@", lambda m: m[2] * int(m[1]), v) if isinstance(v, str) else v for k, v in w.items()}
+        asks = [{"id": "write", "update": SPARQL + w["write"]}] if "write" in w else []
+        asks += [query("q", SPARQL + w["query"])] if "query" in w else []
+        for nth in [f" {n + 1}" for n in range(w["times"])] if "times" in w else [""]:
+            yield f"{w['mode']}/witness{since and '-since-' + since}", name + nth, [["default", TTL, TURTLE + w["data"]]], asks + [state(w["mode"])] * w.get("consistency", False)
     yield from dump(dumped)
     for source, stores in (("grid", grid()), ("w3c", w3c(all_rdf)), ("random", ontologies(written))):
         if only != "all" and f"/{source}" not in only:
             continue  # its files needn't be there
         for name, kind, text, asks in stores:
             for mode in STORES:
-                field, trees = ("dl.consistency", ("classification", "realisation")) if mode == "owl2-dl" else ("consistency", ())
-                more = [{"id": "consistency", "get": "info", "field": field}] + [{"id": tree, "get": tree} for tree in trees]
+                more = [state(mode)] + [{"id": tree, "get": tree} for tree in ("classification", "realisation") * (mode == "owl2-dl")]
                 yield f"{mode}/{source}", name, [["default", kind, text]], asks + more
 
 
-def main(dumped, all_rdf, written, out, only="all"):
+def main(dumped, all_rdf, written, out, only="all", release=""):
     asked, cases = {}, []
-    for source, name, data, asks in every(Path(dumped), Path(all_rdf), Path(written), only):
+    for source, name, data, asks in every(Path(dumped), Path(all_rdf), Path(written), only, release):
         if only == "all" or source in ["plain/control", *only.split(",")]:
             mode = source.split("/")[0]
             settings = {"reasoning": mode if mode in STORES else "disabled", "graph": "union" if mode == "union" else "default"}
