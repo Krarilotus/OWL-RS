@@ -437,13 +437,13 @@ impl Pending {
         changed
     }
 
-    /// Takes the inferred changes back, their tables' room kept: the inferred stack is the
-    /// base's again.
+    /// Takes the inferred changes back, and the list of asserted ones ([`Self::follow`]), with
+    /// their memory: the inferred stack is the base's again.
     pub(in crate::engine) fn forget_inferred(&mut self) {
+        self.trail = None;
         if !self.inferred.is_empty() {
             self.changed();
-            self.inferred.inserts.clear();
-            self.inferred.deletes.clear();
+            self.inferred = Delta::default();
         }
     }
 

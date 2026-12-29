@@ -96,7 +96,18 @@ fn both(
 #[test]
 fn a_where_reads_what_follows_from_the_operations_before_it() {
     let flag = "INSERT { :s :flag :yes } WHERE";
-    let cases: [(&str, &str, Vec<String>, &str); 20] = [
+    let cases: [(&str, &str, Vec<String>, &str); 21] = [
+        (
+            "a fact of an axiom that an earlier clause was told of",
+            ":c :wrote :w",
+            vec![
+                "INSERT DATA { :wrote rdfs:domain :Doc }".into(),
+                "INSERT { :s :one :yes } WHERE { :c a :Doc }".into(),
+                "INSERT DATA { :a :wrote :w }".into(),
+                format!("{flag} {{ :a a :Doc }}"),
+            ],
+            "RO",
+        ),
         (
             "inferred, then stated in a named graph alone",
             ":wrote rdfs:domain :Doc . :a :wrote :w",

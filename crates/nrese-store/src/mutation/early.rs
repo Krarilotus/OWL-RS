@@ -187,9 +187,9 @@ impl EarlyRuns {
         ground: Option<&GroundProgram>,
         tx: &mut Transaction<'_>,
     ) -> Result<Done, Stopped> {
-        if self.last.is_some() {
-            tx.forget_inferred();
-        }
+        // What they hold goes first: the run has the memory it would have without them.
+        drop(self);
+        tx.forget_inferred();
         Ok(step.run(ground, tx)?)
     }
 }

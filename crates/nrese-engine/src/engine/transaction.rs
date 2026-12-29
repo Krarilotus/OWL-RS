@@ -759,8 +759,9 @@ impl<'e> Transaction<'e> {
         self.pending.changes_since(mark)
     }
 
-    /// Takes the pending inferred changes back: the inferred stack is the base's again. For the
-    /// reasoner's caller, before it maintains the stack anew.
+    /// Takes the pending inferred changes back, and the list of asserted ones
+    /// ([`Self::follow_changes`]): the inferred stack is the base's again. For the reasoner's
+    /// caller, before it maintains the stack anew.
     pub fn forget_inferred(&mut self) {
         self.pending.forget_inferred();
     }
