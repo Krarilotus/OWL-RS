@@ -11,9 +11,9 @@ cargo run --release --manifest-path benches/nrese-bench-harness/Cargo.toml -- <c
 |---|---|---|
 | `query-mix` | runs a directory of queries against an endpoint: warm-up, repeated runs, fixed or seeded shuffled order, timings and result counts | the suite (`benches/suite`) |
 | `write-scaling` | batch-load throughput, single inserts and sequential COUNT latency as the store grows | the suite |
-| `generate` | writes the synthetic dataset of `write-scaling` as an N-Triples file | `benches/competitors/prepare-entities.sh` |
+| `generate` | writes entities of the form `write-scaling` loads as an N-Triples file | `benches/competitors/prepare-entities.sh` |
 
-`fixtures/catalog-cache/` holds the published vocabularies the store's tests read ([sources and licences](fixtures/catalog-cache/README.md)).
+`fixtures/catalog-cache/` holds published vocabularies ([sources and licences](fixtures/catalog-cache/README.md)); a test of the store reads PROV's.
 
 `cargo run … -- help` prints every option. Reports go where `--report-json` says; nothing is
 written into the repository.

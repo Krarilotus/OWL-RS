@@ -18,8 +18,12 @@ Copies of published vocabularies, committed so that tests are hermetic. Tests mu
 
 - Refresh deliberately: fetch a file from its source with that `Accept` header (several W3C namespaces use content negotiation), review the diff, and re-run the tests.
 - As to provenance and licences, each file is an unmodified copy of its source, redistributed under the original publisher's terms:
-  - W3C vocabularies (ORG, Time, PROV-O, SKOS, SOSA, SSN, DCAT, vCard, ODRL): W3C Software and Document License
-  - FOAF: Creative Commons Attribution 1.0
-  - DCMI Metadata Terms: Creative Commons Attribution 4.0
+  - DCAT, Time: Creative Commons Attribution 4.0, as the files say; Time's names W3C's and OGC's rights too
+  - ORG: Open Data Commons Public Domain Dedication and License 1.0, as the file says
+  - SOSA, SSN: W3C Software and Document License and OGC Software License, as the files say
+  - ODRL: the W3C notice the file links
+  - PROV-O, SKOS, vCard, whose files name none: W3C Software and Document License
+  - FOAF, whose file names none: Creative Commons Attribution 1.0
+  - DCMI Metadata Terms, whose file names none: Creative Commons Attribution 4.0
 
 Last full refresh: 2026-09-25.

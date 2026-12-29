@@ -229,7 +229,7 @@ pub fn print_usage() {
 USAGE:
   cargo run --manifest-path benches/nrese-bench-harness/Cargo.toml -- generate --out <PATH> [--triples <N>]
   cargo run --manifest-path benches/nrese-bench-harness/Cargo.toml -- query-mix --endpoint <URL> --queries <DIR> [--label <NAME>] [--warmup <N>] [--runs <N>] [--order fixed|shuffled [--seed <N>]] [--timeout-s <S>] [--clients <N> --duration-s <S> --interactive-ms <MS> [--update-endpoint <URL> --write-interval-ms <MS> --write-graph <IRI>]] [--report-json <PATH>]
-  cargo run --manifest-path benches/nrese-bench-harness/Cargo.toml -- write-scaling [--nrese-base-url <URL>] [--reference-kind <fuseki|graphdb|qlever> --reference-base-url <URL>] [--steps <triples,...>] [--chunk-triples <N>] [--samples <N>] [--reset <true|false>] [--report-json <PATH>] (at least one target required)
+  cargo run --manifest-path benches/nrese-bench-harness/Cargo.toml -- write-scaling [--nrese-base-url <URL>] [--reference-kind <fuseki|graphdb|qlever> --reference-base-url <URL> [--reference-basic-auth <USER:PASSWORD>]] [--steps <triples,...>] [--chunk-triples <N>] [--samples <N>] [--reset <true|false>] [--report-json <PATH>] (at least one target required)
 "
     );
 }
