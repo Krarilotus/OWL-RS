@@ -334,8 +334,8 @@ class OwnCount(Bases):
         with patch.object(cases, "REPORTED_FROM", self.TABLE):
             text = self.verdict(self.rounds(against({}), catalog=(self.SILENT,)))[1]
         self.assertEqual(text.count("- not checked: "), 2)  # both baselines come before the first release that reports it
-        for side in ("base (v1.5.1)", "main (v1.5.0)"):
-            self.assertIn(f"- not checked: lab-olympics against {side}: commits.statements_after (its perf lab doesn't count them)", text)
+        for side, release in BOTH.items():
+            self.assertIn(f"- not checked: lab-olympics against {side} ({release}): commits.statements_after (its perf lab doesn't count them)", text)
 
     def test_the_table_holds_versions_and_paths_that_a_case_checks(self):
         self.assertLessEqual(set(cases.REPORTED_FROM), {p for c in cases.load() for p in c.get("check") or {}})

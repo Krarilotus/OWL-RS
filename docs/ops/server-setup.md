@@ -26,9 +26,11 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
   (by a link, say) aren't served twice: the second server doesn't start, or, where the folder
   came after its start, can't create a repository there; its message names the folder. Where
   `~lock` can't be taken at the start (a full disk, a folder the server may read but not write),
-  the server starts as before, but deletes nothing left there and finishes no removal (that
-  repository is listed as unavailable until a start can take the lock). Until a restart it then
-  creates no repository there, and a `DELETE` works only while no `~lock` is in the folder.
+  the server still starts, but that start deletes nothing there and finishes no removal (such a
+  repository is listed unavailable until a start takes the lock). Until a restart it creates no
+  repository there, and a `DELETE` works only while no `~lock` is in the folder. Give each
+  server a folder `repositories/` of its own: the lock is a safeguard, not a way for two servers
+  to share one.
 - Opening a store creates the data directory and any missing directory above it, and syncs
   each one's name. If a holding directory can't be synced (one this process can't read, for
   example), the open is refused, so create the data directory beforehand.
