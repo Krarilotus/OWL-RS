@@ -51,8 +51,7 @@ impl StoreLock {
     /// Locks the store in `root` (created), or [`EngineError::Locked`] if another engine, in
     /// this process or another, has it open.
     pub fn acquire(root: &Path) -> EngineResult<Self> {
-        let dir = root.canonicalize()?;
-        Self::take(root, dir.clone(), dir.join("LOCK"), dir)
+        Self::take(root, None)
     }
 
     /// Locks the file `name` in `root` (created), which is no store: a folder that one process
@@ -60,12 +59,16 @@ impl StoreLock {
     /// is. Its entry in the registry is the file, so that no store's open is refused for it, nor
     /// is it taken for an open store ([`Self::held_here`]).
     pub fn acquire_file(root: &Path, name: &str) -> EngineResult<Self> {
-        let dir = root.canonicalize()?;
-        let file = dir.join(name);
-        Self::take(root, dir, file.clone(), file)
+        Self::take(root, Some(name))
     }
 
-    fn take(root: &Path, dir: PathBuf, path: PathBuf, key: PathBuf) -> EngineResult<Self> {
+    fn take(root: &Path, name: Option<&str>) -> EngineResult<Self> {
+        let dir = root.canonicalize()?;
+        let by = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        let (key, path, by) = match name {
+            None => (dir.clone(), dir.join("LOCK"), by),
+            Some(name) => (dir.join(name), dir.join(name), by.join(name)),
+        };
         let locked = || EngineError::Locked(root.to_path_buf());
         let mut open = OPEN
             .lock()
@@ -83,7 +86,6 @@ impl StoreLock {
             Err(std::fs::TryLockError::WouldBlock) => return Err(locked()),
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
-        let by = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
         open.insert(key.clone(), by);
         Ok(Self {
             file: Some(file),
@@ -113,11 +115,16 @@ impl StoreLock {
 
     /// Whether another process holds the store of `dir` open: its `LOCK` is locked, and not by
     /// this process. A missing or unreadable lock file is no sign of it; none is made.
+    /// Ours is told by its exact place; the file is opened for reading, as another account's is.
     pub fn held_elsewhere(dir: &Path) -> bool {
-        if Self::held_here(dir) {
+        let open = OPEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if dir.canonicalize().is_ok_and(|dir| open.contains_key(&dir)) {
             return false;
         }
-        let Ok(file) = OpenOptions::new().write(true).open(dir.join("LOCK")) else {
+        drop(open);
+        let Ok(file) = File::open(dir.join("LOCK")) else {
             return false;
         };
         matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))

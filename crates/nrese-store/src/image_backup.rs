@@ -215,7 +215,7 @@ pub fn restore_until_within(
     let name = manifest.image_name()?;
     let image = backup.join(name);
     check_image(&image, &manifest)?;
-    check_marks(data_dir)?;
+    check_marks(data_dir, true)?;
     // Segments are named by their first revision; one ends where the next begins. Chosen
     // before the target is created or locked: a refusal leaves it as it was.
     let mut segments: Vec<(u64, PathBuf)> = Vec::new();
@@ -445,7 +445,7 @@ pub fn place_image(
 ) -> StoreResult<ImageManifest> {
     let name = manifest.image_name()?;
     check_image(image, &manifest)?;
-    check_marks(data_dir)?;
+    check_marks(data_dir, true)?;
     // Every new level durably named, as the placement owns it. Locked to the end: no store
     // begins there meanwhile.
     place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
@@ -487,13 +487,17 @@ fn check_holds_no_store(data_dir: &Path) -> StoreResult<()> {
 }
 
 /// Refuses a restore or an offline load into `data_dir` before anything is made there, while a
-/// removal's mark of its name lies beside it or can't be read: the removal comes first.
-pub fn check_marks(data_dir: &Path) -> StoreResult<()> {
+/// removal's mark of its name lies beside it or can't be read: the removal comes first. Unless
+/// `every`, only a mark whose removal is decided: the next start deletes what is written there.
+pub fn check_marks(data_dir: &Path, every: bool) -> StoreResult<()> {
     let dir = std::path::absolute(data_dir).map_err(|e| io(e, data_dir))?;
     let name = dir.file_name().and_then(|name| name.to_str());
     let (Some(root), Some(id)) = (dir.parent(), name) else {
         return Ok(());
     };
+    if !every && !matches!(removal::mark(root, id), Ok(Mark::Decided)) {
+        return Ok(());
+    }
     // A start finishes only a removal of this version's.
     let (mark, once) =
         match removal::mark(root, id).map_err(|e| io(e, &removal::mark_path(root, id)))? {

@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use crate::catalog::{Catalog, CatalogError, Removal, RepositorySettings};
+use crate::catalog::{Catalog, RepositorySettings};
 
 /// The id the tests make.
 const ID: &str = "made";
@@ -36,16 +36,16 @@ fn with_a_repository() -> tempfile::TempDir {
 fn an_open_syncs_the_stores_folder() {
     let dir = tempfile::tempdir().unwrap();
     drop(crate::StoreService::new(crate::StoreConfig::on_disk(dir.path())).unwrap());
-    crate::metadata::tests::SYNCED.take();
-    drop(crate::StoreService::new(crate::StoreConfig::on_disk(dir.path())).unwrap());
-    let synced = crate::metadata::tests::SYNCED.take();
-    let store = dir.path().canonicalize().unwrap();
+    let synced = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = std::rc::Rc::clone(&synced);
+    nrese_engine::fault_points::inspect_failed_dir_sync(dir.path(), 0, move || seen.set(true));
+    let opened = crate::StoreService::new(crate::StoreConfig::on_disk(dir.path()));
     assert!(
-        synced
-            .iter()
-            .any(|d| d.canonicalize().ok() == Some(store.clone())),
-        "synced: {synced:?}"
+        opened.is_ok(),
+        "a failed sync refused the open: {:?}",
+        opened.err()
     );
+    assert!(synced.get(), "the open didn't sync its store's folder");
 }
 
 /// Spec: a removal mark speaks only of the folder spelled exactly like it. `made`
@@ -109,10 +109,12 @@ fn a_mark_of_another_spelling_deletes_no_folder() {
 
 /// Spec: a repository whose folder is a link is asked for by the path it was opened
 /// by, too: removed while a request holds its store, its id isn't created again until that
-/// request lets go, so that no late write reaches the new one.
+/// request lets go, so that no late write reaches the new one; in another case neither, as ids
+/// are reserved without regard to case.
 #[cfg(unix)]
 #[test]
 fn a_linked_repository_still_held_isnt_created_again() {
+    use crate::catalog::{CatalogError, Removal};
     let dir = with_a_repository();
     let elsewhere = tempfile::tempdir().unwrap();
     let (folder, target) = (
@@ -123,17 +125,16 @@ fn a_linked_repository_still_held_isnt_created_again() {
     std::os::unix::fs::symlink(&target, &folder).unwrap();
     let catalog = on_disk(dir.path());
     let held = std::sync::Arc::clone(catalog.get(ID).unwrap().pipeline.read().store());
-    assert_eq!(
-        catalog.delete(ID).unwrap(),
-        Removal::Reclaimed,
-        "the set-up"
-    );
-    let created = catalog.create(ID, RepositorySettings::default());
+    let removed = catalog.delete(ID).unwrap();
+    assert_eq!(removed, Removal::Reclaimed, "the set-up");
+    let created = [ID, "MADE"].map(|id| catalog.create(id, RepositorySettings::default()));
     drop(held);
-    assert!(
-        matches!(&created, Err(CatalogError::Conflict(why)) if why.contains("still being removed")),
-        "created while a request holds the old store: {created:?}"
-    );
+    for created in created {
+        assert!(
+            matches!(&created, Err(CatalogError::Conflict(why)) if why.contains("still being removed")),
+            "created while a request holds the old store: {created:?}"
+        );
+    }
 }
 
 /// The variable that makes [`a_store_held_elsewhere`] act: the store's folder and the file it
@@ -214,15 +215,22 @@ fn a_store_another_process_holds_isnt_moved() {
 }
 
 /// Spec: the library doesn't open a store whose removal waits (its mark
-/// beside its folder): it would take writes that the next start deletes.
+/// beside its folder): it would take writes that the next start deletes; nor
+/// by a link to it from another folder.
 #[test]
 fn a_store_whose_removal_waits_isnt_opened() {
     let dir = with_a_repository();
     let root = dir.path().join("repositories");
     std::fs::File::create(crate::removal::mark_path(&root, ID)).unwrap();
-    let opened = crate::StoreService::new(crate::StoreConfig::on_disk(root.join(ID)));
-    match opened {
-        Err(error) => assert!(error.to_string().contains("~deleted-made"), "{error}"),
-        Ok(_) => panic!("opened beside its removal's mark"),
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join(ID), dir.path().join("link")).unwrap();
+    for path in [root.join(ID), dir.path().join("link")]
+        .into_iter()
+        .filter(|p| p.exists())
+    {
+        match crate::StoreService::new(crate::StoreConfig::on_disk(path.clone())) {
+            Err(error) => assert!(error.to_string().contains("~deleted-made"), "{error}"),
+            Ok(_) => panic!("opened beside its removal's mark by {}", path.display()),
+        }
     }
 }

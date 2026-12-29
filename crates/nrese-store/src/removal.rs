@@ -165,11 +165,12 @@ pub(crate) fn unmovable(root: &Path, id: &str) -> String {
     )
 }
 
-/// Why a folder beside the mark of `mark`, another spelling of its name on a volume that folds
-/// case, is held: the mark may mean it.
-pub(crate) fn other_spelling(mark: &str) -> String {
+/// Why a folder beside the removal mark `mark`, of another spelling of its name on a volume that
+/// folds case, is held: the mark may mean it.
+pub(crate) fn other_spelling(mark: &Path) -> String {
     format!(
-        "held: a removal mark of '{mark}' lies beside it, another spelling, which this volume can't tell from its own: neither opened nor deleted. To keep the repository, stop the server, move that mark out of the folder, and start the server"
+        "held: {} lies beside it, a removal mark of another spelling, which this volume can't tell from its own: neither opened nor deleted. To keep the repository, stop the server, move that mark out of the folder, and start the server",
+        mark.display()
     )
 }
 
