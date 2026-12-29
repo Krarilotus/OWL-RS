@@ -4,6 +4,7 @@
 //! cell says "unknown", also where the step never returned.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::Arc;
 
 use super::fault::{self, CheckpointCut};
@@ -233,6 +234,142 @@ fn a_step_on_disk_says_what_became_of_it() {
             wrong.push(format!(
                 "{name}: {said:?}, but {before:?}, {served:?}, {reopened:?}"
             ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What a test does to the store's folder at a load's or rebuild's file.
+type Meddle = fn(&Path);
+
+/// Moves the store's folder away, or back.
+#[cfg(unix)]
+fn away(dir: &Path, back: bool) {
+    let elsewhere = dir.with_extension("away");
+    let (from, to) = if back {
+        (&*elsewhere, dir)
+    } else {
+        (dir, &*elsewhere)
+    };
+    std::fs::rename(from, to).unwrap();
+}
+
+/// Spec: a load's or rebuild's file commits it by its name. So up to an error before the name, or of
+/// a rename that left the file under its temporary one, nothing happened: that is said, whatever the
+/// folder shows, and the store takes the next commit. From then on, or where the temporary name is
+/// gone, it is unknown, also where the folder shows no file: no commit is taken before a new open,
+/// which tells by the file.
+#[test]
+fn how_far_a_file_came_says_what_became_of_its_step() {
+    use Outcome::{NotApplied, Unknown};
+    let named = |dir: &Path| dir.join("checkpoint-00000000000000000002.nck");
+    let blocked: Meddle = |dir| {
+        let name = dir.join("checkpoint-00000000000000000002.nck");
+        fault::CHECKPOINT_CUT.set(Some(Box::new(move |here| {
+            if here == CheckpointCut::BeforeRename {
+                std::fs::create_dir(&name)?;
+            }
+            Ok(())
+        })));
+    };
+    let lost: Meddle = |dir| {
+        let dir = dir.to_owned();
+        fault::CHECKPOINT_CUT.set(Some(Box::new(move |here| {
+            if here == CheckpointCut::BeforeRename {
+                for entry in std::fs::read_dir(&dir)? {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|extension| extension == "tmp") {
+                        std::fs::remove_file(path)?;
+                    }
+                }
+            }
+            Ok(())
+        })));
+    };
+    #[cfg(unix)]
+    let unasked: Meddle = |dir| {
+        let dir = dir.to_owned();
+        fault::CHECKPOINT_CUT.set(Some(Box::new(move |here| {
+            if here != CheckpointCut::BeforeRename {
+                return Ok(());
+            }
+            away(&dir, false);
+            std::fs::write(&dir, "no folder")?;
+            Err(EngineError::Io(std::io::Error::other("cut")))
+        })));
+    };
+    #[cfg(unix)]
+    let gone: Meddle = |dir| {
+        let dir = dir.to_owned();
+        fault::ON_DIR_SYNC.set(Some(Box::new(move |_| {
+            if dir.join("checkpoint-00000000000000000002.nck").exists() {
+                away(&dir, false);
+            }
+        })));
+    };
+    // With what became of it, and whether the file has its name in the end.
+    let rows: Vec<(&str, Meddle, Outcome, bool)> = vec![
+        (
+            "a rename that left the file as it was",
+            blocked,
+            NotApplied,
+            false,
+        ),
+        ("a rename that failed, the file gone", lost, Unknown, false),
+        #[cfg(unix)]
+        (
+            "an error before the name, the folder no folder",
+            unasked,
+            NotApplied,
+            false,
+        ),
+        #[cfg(unix)]
+        ("the folder gone right after the name", gone, Unknown, true),
+    ];
+    let mut wrong = Vec::new();
+    for (name, meddle, expected, kept) in rows {
+        for (what, step) in [("load", load as Step), ("rebuild", rebuild)] {
+            let parent = tempfile::tempdir().unwrap();
+            let dir = &parent.path().join("store");
+            let engine = Engine::open(dir, mapped()).unwrap();
+            commit(&engine, 1).unwrap();
+            let (mut then, before) = (contents(&engine), engine.snapshot().len());
+            let told = Told::default();
+            meddle(dir);
+            let ended = step(&engine, Arc::clone(&told)).unwrap_err();
+            fault::CHECKPOINT_CUT.set(None);
+            fault::ON_DIR_SYNC.set(None);
+            #[cfg(unix)]
+            if dir.with_extension("away").exists() {
+                let _ = std::fs::remove_file(dir);
+                away(dir, true);
+            }
+            let _ = std::fs::remove_dir(named(dir));
+            let unsettled = matches!(ended, EngineError::CommitUnsettled { revision: 2 });
+            let next = commit(&engine, 3).is_ok();
+            let known = expected == NotApplied;
+            let said = (told.read(), !unsettled, next);
+            if said != (expected, known, known) {
+                wrong.push(format!("{what}, {name}: {said:?}, {ended}"));
+            }
+            drop(engine);
+            let engine = Engine::open(dir, mapped()).unwrap();
+            // The next commit's statement, or the file's: the load's, or the rebuild's inference.
+            if known {
+                then.insert(quad(3));
+            } else if kept && what == "load" {
+                then.insert(quad(2));
+            } else if kept {
+                let object = nrese_rdf::Literal::from(7).into();
+                then.insert(nrese_rdf::Quad { object, ..quad(1) });
+            }
+            let more = u64::from(known || kept);
+            let then = (then, before + more, 1 + more);
+            let snapshot = engine.snapshot();
+            let reopened = (contents(&engine), snapshot.len(), snapshot.revision());
+            if reopened != then {
+                wrong.push(format!("{what}, {name}: {reopened:?}, not {then:?}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
