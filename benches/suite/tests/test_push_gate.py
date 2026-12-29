@@ -975,15 +975,23 @@ esac
 
     def test_a_job_compiles_and_tests_on_the_cores_it_asks_for(self):
         """A host shared under a presence cap (the shared host, the development machine) limits memory, not CPUs: the job's
-        compilers and test runners use the cores it asks for (remote-gates, uncommitted, 21 Oct)."""
-        (self.fake / "status-gate-1").write_text(json.dumps({"state": "pending", "host": "-"}))
+        compilers and test runners use the cores it asks for (remote-gates, uncommitted, 21 Oct). The Windows part
+        has at most four compilers, all that its memory has room for."""
         self.env["NRESE_GATE_START_S"] = "0"
-        self.gate()
-        job = (self.fake / "job-1.toml").read_text()
-        for var in ("CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS", "RUST_TEST_THREADS"):
-            self.assertIn(f'{var} = "8"', job, "SPEC job-cores")
-        self.assertIn("cores = 8", job)
-        self.assertIn(f'rev = "{self.tip}"', job, "the job isn't for the commit")
+        for mode, asked, cores, compilers in (("push", None, 8, 8), ("windows", "2", 2, 2), ("windows", "8", 8, 4),
+                                              ("stack", None, 4, 4), ("stack", "8", 8, 8)):
+            with self.subTest(mode, asked=asked):
+                self.reset()
+                (self.fake / "status-gate-1").write_text(json.dumps({"state": "pending", "host": "-"}))
+                self.env.pop("NRESE_GATE_CORES", None)
+                if asked:
+                    self.env["NRESE_GATE_CORES"] = asked
+                self.gate(mode)
+                job = (self.fake / "job-1.toml").read_text()
+                for line in (f"cores = {cores}", f'CARGO_BUILD_JOBS = "{compilers}"', f'NEXTEST_TEST_THREADS = "{cores}"',
+                             f'RUST_TEST_THREADS = "{cores}"'):
+                    self.assertIn(line, job, "SPEC job-cores")
+                self.assertIn(f'rev = "{self.tip}"', job, "the job isn't for the commit")
 
     def test_a_rerun_after_a_failure_outside_the_tree_says_what_was_repaired(self):
         """The fleet refuses a failed job's rerun unless the job says what was repaired, with its
@@ -1516,8 +1524,9 @@ class WindowsCheck(Repo):
     def test_it_is_the_commits_own_job_on_a_host_that_can_run_the_suite(self):
         """Without a verdict there is no pass, and the exit says so (75, not a failure's 1): the job
         is cancelled and nothing runs here. The job is COMMIT's own (its checkout, its launcher, its
-        tree); it states what it needs (a Windows host with rustup, in the fleet's name `rust`, 4
-        cores, its memory held to the ask) and picks no host, nor a host named for the project."""
+        tree); it states what it needs (a Windows host with rustup, in the fleet's name `rust`, 6
+        cores, its memory held to the ask, which has room for 4 compilers) and picks no host, nor a host named
+        for the project."""
         older = self.commit("a.txt", "a changed\n")
         self.commit("b.txt", "b changed\n")
         self.fleet("pending")
@@ -1529,8 +1538,9 @@ class WindowsCheck(Repo):
         steps = json.loads(re.search(r"^steps = (.*)$", text, re.M).group(1))
         self.assertEqual(steps, [["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
                                   "scripts/lib/windows-job.ps1", self.tree(older)]], "SPEC windows-job")
-        for line in ('os = "windows"', 'kind = "owlrs.any"', 'has = ["rust"]', "cores = 4",
-                     'CARGO_BUILD_JOBS = "4"', f'rev = "{older}"', "ram_gb = 9", 'NRESE_MEMORY_CAP_GB = "9"'):
+        for line in ('os = "windows"', 'kind = "owlrs.any"', 'has = ["rust"]', "cores = 6",
+                     'CARGO_BUILD_JOBS = "4"', 'NEXTEST_TEST_THREADS = "6"', f'rev = "{older}"', "ram_gb = 9",
+                     'NRESE_MEMORY_CAP_GB = "9"'):
             self.assertIn(line, text, "SPEC windows-job")
         self.assertNotIn("hosts =", text, "SPEC windows-job: the tool picked a host")
 

@@ -516,10 +516,27 @@ impl QlRewriting {
     /// what it reads in its own version (dictionary 3.0c), so a pending
     /// snapshot read again reads its schema once, and the store's entries stay as they were.
     pub(crate) fn tbox(&self, snapshot: &Snapshot, access: Option<&GraphAccess>) -> Arc<Tbox> {
-        let access = access.filter(|a| a.inferred_by_support);
+        self.tbox_within(snapshot, access, &nrese_exec::Envelope::unlimited())
+    }
+
+    /// [`Self::tbox`], the list of a reader's graphs charged to `memory`.
+    pub(crate) fn tbox_within(
+        &self,
+        snapshot: &Snapshot,
+        access: Option<&GraphAccess>,
+        memory: &nrese_exec::Envelope,
+    ) -> Arc<Tbox> {
+        let graphs = access.filter(|a| a.inferred_by_support).map(|access| {
+            // Without the request's stop: a schema cut short by one would be kept.
+            let resources = crate::Resources {
+                memory: memory.clone(),
+                ..Default::default()
+            };
+            ReadableGraphs::new(snapshot, access, resources)
+        });
         match snapshot.admission() {
-            Admission::Shared(state) => self.shared_tbox(&state, access),
-            Admission::Own(own) => self.own_tbox(&own, access),
+            Admission::Shared(state) => self.shared_tbox(&state, graphs.as_ref()),
+            Admission::Own(own) => self.own_tbox(&own, graphs.as_ref()),
         }
     }
 
@@ -565,7 +582,12 @@ impl QlRewriting {
     }
 
     /// [`Self::tbox`] of the published snapshot `state` gives, kept in the store's entries.
-    fn shared_tbox(&self, state: &SharedState<'_>, access: Option<&GraphAccess>) -> Arc<Tbox> {
+    fn shared_tbox(
+        &self,
+        state: &SharedState<'_>,
+        graphs: Option<&ReadableGraphs<'_>>,
+    ) -> Arc<Tbox> {
+        let access = graphs.map(|graphs| graphs.access);
         let snapshot = state.snapshot();
         let key = snapshot.identity();
         let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
@@ -579,7 +601,7 @@ impl QlRewriting {
             thing,
             core,
             equality,
-        } = Schema::of(snapshot, access);
+        } = Schema::of(snapshot, graphs);
         let asserted = snapshot.asserted_identity();
         // An entry of this reader whose core and view mode are this snapshot's, with notes
         // from its memberships' asserted state to this one: its memberships are brought
@@ -597,11 +619,11 @@ impl QlRewriting {
                 .then(|| self.changes_between(c.members.at, asserted))
                 .flatten();
             if let Some(changes) = changes {
-                return self.bring_forward(state, c, changes, &core, access);
+                return self.bring_forward(state, c, changes, &core, graphs);
             }
         }
         // Otherwise every expression's membership, read afresh.
-        let (expressions, members) = fresh_members(snapshot, &core, access);
+        let (expressions, members) = fresh_members(snapshot, &core, graphs);
         let schema = Schema {
             thing,
             core,
@@ -642,7 +664,8 @@ impl QlRewriting {
     /// The version's entries are locked only to look up and to install: the schema is read
     /// and compiled outside the lock (DICT2, 9 Nov), and a read of the same view installed
     /// meanwhile stands.
-    fn own_tbox(&self, own: &OwnState<'_>, access: Option<&GraphAccess>) -> Arc<Tbox> {
+    fn own_tbox(&self, own: &OwnState<'_>, graphs: Option<&ReadableGraphs<'_>>) -> Arc<Tbox> {
+        let access = graphs.map(|graphs| graphs.access);
         let snapshot = own.snapshot();
         let key = snapshot.identity();
         let mine = own.get_or_insert_with(QlOwn::default);
@@ -659,8 +682,8 @@ impl QlRewriting {
         if let Some(tbox) = exact(&mine.entries.lock().unwrap_or_else(|p| p.into_inner())) {
             return tbox;
         }
-        let schema = Schema::of(snapshot, access);
-        let (expressions, members) = fresh_members(snapshot, &schema.core, access);
+        let schema = Schema::of(snapshot, graphs);
+        let (expressions, members) = fresh_members(snapshot, &schema.core, graphs);
         let kept = mine
             .entries
             .lock()
@@ -726,11 +749,13 @@ impl QlRewriting {
         c: &mut Cached,
         changes: Vec<MembershipChange>,
         core: &[nrese_owl::Statement],
-        access: Option<&GraphAccess>,
+        graphs: Option<&ReadableGraphs<'_>>,
     ) -> Arc<Tbox> {
         let snapshot = state.snapshot();
+        // By the grant: the list has no graph the changes emptied.
         let keep = |graph: u64| {
-            access.is_none_or(|access| access.patterns.allows_id(snapshot, TermId::from_raw(graph)))
+            let graph = TermId::from_raw(graph);
+            graphs.is_none_or(|own| own.access.patterns.allows_id(snapshot, graph))
         };
         // Each expression of the core the changes touch, with whether a fresh read finds it
         // present after them, `None` where only a scan says; a change to any other node is
@@ -758,7 +783,7 @@ impl QlRewriting {
             .map(|(node, next)| {
                 (
                     node,
-                    next.unwrap_or_else(|| member_of(snapshot, node, &keep)),
+                    next.unwrap_or_else(|| member_of(snapshot, node, graphs)),
                 )
             })
             .collect();
@@ -903,13 +928,13 @@ struct Schema {
 }
 
 impl Schema {
-    fn of(snapshot: &Snapshot, access: Option<&GraphAccess>) -> Self {
+    fn of(snapshot: &Snapshot, graphs: Option<&ReadableGraphs<'_>>) -> Self {
         Self {
             thing: snapshot
                 .lookup(nrese_rdf::vocab::owl::THING.into())
                 .map(TermId::raw),
-            core: read_core(snapshot, access),
-            equality: has_equality(snapshot, access),
+            core: read_core(snapshot, graphs),
+            equality: has_equality(snapshot, graphs),
         }
     }
 
@@ -946,23 +971,20 @@ impl Schema {
 }
 
 /// The class expressions of `core` and each one's membership in `snapshot`, read afresh,
-/// in the graphs `access` admits.
+/// in a reader's `graphs` (`None`: every graph).
 fn fresh_members(
     snapshot: &Snapshot,
     core: &[nrese_owl::Statement],
-    access: Option<&GraphAccess>,
+    graphs: Option<&ReadableGraphs<'_>>,
 ) -> (Vec<u64>, Members) {
     #[cfg(test)]
     building();
-    let keep = |graph: u64| {
-        access.is_none_or(|access| access.patterns.allows_id(snapshot, TermId::from_raw(graph)))
-    };
     let expressions = expressions_of(snapshot, core);
     #[cfg(any(test, all(feature = "witness", debug_assertions)))]
     count(&EXPRESSIONS_WALKED, expressions.len());
     let of = expressions
         .iter()
-        .map(|&node| (node, member_of(snapshot, node, &keep)))
+        .map(|&node| (node, member_of(snapshot, node, graphs)))
         .collect();
     let key = snapshot.identity();
     let members = Members {
@@ -996,18 +1018,16 @@ fn admit(state: &SharedState<'_>, cached: &mut Vec<Cached>, at: Option<usize>, e
     });
 }
 
-/// Whether the schema's readable graphs assert an equality of individuals (`owl:sameAs`).
-fn has_equality(snapshot: &Snapshot, access: Option<&GraphAccess>) -> bool {
+/// Whether the schema's graphs assert an equality of individuals (`owl:sameAs`).
+fn has_equality(snapshot: &Snapshot, graphs: Option<&ReadableGraphs<'_>>) -> bool {
     iri(snapshot, OWL, "sameAs").is_some_and(|same_as| {
         let mut stated = QuadPattern::all();
         stated.predicate = Some(same_as);
-        match access {
+        match graphs {
             None => (snapshot.quads_for_pattern_in(ReadModel::Asserted, &stated))
                 .next()
                 .is_some(),
-            Some(access) => {
-                ReadableGraphs::new(snapshot, access, crate::Resources::default()).asserts(&stated)
-            }
+            Some(own) => own.asserts(&stated),
         }
     })
 }
@@ -1055,12 +1075,12 @@ fn named(snapshot: &Snapshot, iri: &str) -> Option<TermId> {
 
 /// The asserted statements of the schema, in every graph, sorted: the schema properties',
 /// the declarations', the cells of the lists they name, and per class expression with a
-/// member in a graph `keep` admits, a stand-in's membership ([`with_members`]).
-fn schema_statements(snapshot: &Snapshot, keep: &dyn Fn(u64) -> bool) -> Vec<nrese_owl::Statement> {
+/// member, a stand-in's membership ([`with_members`]).
+fn schema_statements(snapshot: &Snapshot) -> Vec<nrese_owl::Statement> {
     let core = read_core(snapshot, None);
     let expressions = expressions_of(snapshot, &core);
     with_members(snapshot, &core, &expressions, |e| {
-        member_of(snapshot, e, keep)
+        member_of(snapshot, e, None)
     })
 }
 
@@ -1121,21 +1141,24 @@ fn replay(now: bool, change: &MembershipChange, keep: &dyn Fn(u64) -> bool) -> O
     }
 }
 
-/// The schema without its memberships, sorted, in the graphs `access` admits (`None`:
+/// The schema without its memberships, sorted, in a reader's `graphs` (`None`:
 /// every graph): the schema properties', the declarations', and the cells of the lists
 /// they name, along every `rdf:rest` of each cell.
-fn read_core(snapshot: &Snapshot, access: Option<&GraphAccess>) -> Vec<nrese_owl::Statement> {
+fn read_core(
+    snapshot: &Snapshot,
+    graphs: Option<&ReadableGraphs<'_>>,
+) -> Vec<nrese_owl::Statement> {
     let mut out = Vec::new();
     let scan = |pattern: QuadPattern, out: &mut Vec<nrese_owl::Statement>| {
-        out.extend(
-            snapshot
-                .quads_for_pattern_in(ReadModel::Asserted, &pattern)
-                .filter(|q| access.is_none_or(|a| a.patterns.allows_id(snapshot, q.graph)))
-                .map(|q| nrese_owl::Statement {
-                    triple: [q.subject.raw(), q.predicate.raw(), q.object.raw()],
-                    graph: q.graph.raw(),
-                }),
-        );
+        let statement = |q: nrese_engine::EncodedQuad| nrese_owl::Statement {
+            triple: [q.subject.raw(), q.predicate.raw(), q.object.raw()],
+            graph: q.graph.raw(),
+        };
+        let every = || snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern);
+        match graphs {
+            None => out.extend(every().map(statement)),
+            Some(own) => out.extend(own.stated(pattern).map(statement)),
+        }
     };
     let pattern = |predicate: TermId, object: Option<TermId>| QuadPattern {
         subject: None,
@@ -1223,8 +1246,8 @@ fn expressions_of(snapshot: &Snapshot, core: &[nrese_owl::Statement]) -> Vec<u64
 
 /// Whether class expression `node` has a member the schema reads (design §7: individuals
 /// asserted to be in it have anonymous individuals of their own): an `rdf:type` statement
-/// in a graph `keep` admits, the scan stopping at the first.
-fn member_of(snapshot: &Snapshot, node: u64, keep: &dyn Fn(u64) -> bool) -> bool {
+/// in a reader's `graphs` (`None`: any), the scan stopping at the first.
+fn member_of(snapshot: &Snapshot, node: u64, graphs: Option<&ReadableGraphs<'_>>) -> bool {
     #[cfg(any(test, all(feature = "witness", debug_assertions)))]
     count(&MEMBER_SCANS, 1);
     let Some(rdf_type) = iri(snapshot, RDF, "type") else {
@@ -1236,13 +1259,17 @@ fn member_of(snapshot: &Snapshot, node: u64, keep: &dyn Fn(u64) -> bool) -> bool
         object: Some(TermId::from_raw(node)),
         graph: GraphSelector::Any,
     };
+    if let Some(own) = graphs {
+        return own.asserts(&pattern);
+    }
     snapshot
         .quads_for_pattern_in(ReadModel::Asserted, &pattern)
         .inspect(|_| {
             #[cfg(any(test, all(feature = "witness", debug_assertions)))]
             count(&MEMBER_ROWS, 1);
         })
-        .any(|q| keep(q.graph.raw()))
+        .next()
+        .is_some()
 }
 
 /// The last blank node id.

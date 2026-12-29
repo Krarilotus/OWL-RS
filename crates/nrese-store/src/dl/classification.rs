@@ -247,6 +247,16 @@ fn run<T>(
         .map(|limit| limit.saturating_sub(started.elapsed()));
     match read {
         Ok(mut ontology) => {
+            // Asked of the reading the engines get, and kept with their result.
+            let room = task.memory.watch();
+            let found = super::query::axiom_holds_ill_typed(&ontology, snapshot, &stop, room);
+            let ill_typed = match found {
+                Ok(ill_typed) => ill_typed,
+                Err(nrese_exec::Stop::Memory(room)) => {
+                    return refused(format!("reading the revision's literals: {room}"));
+                }
+                Err(_) => return refused(source::stopped("the revision", &task)),
+            };
             let joined = consistency::join_kinds(&mut ontology, snapshot);
             let why = consistency::set_aside(&mut ontology, snapshot);
             let mut found = super::gate::cancellable(&stop, |cancel| {
@@ -255,6 +265,7 @@ fn run<T>(
             });
             let taxonomy = taxonomy(&mut found);
             taxonomy.left_out.joined_kinds.clone_from(&joined);
+            taxonomy.left_out.ill_typed = ill_typed;
             for why in why.into_iter().chain(joined) {
                 in_doubt(taxonomy, why);
             }
@@ -519,7 +530,9 @@ pub(crate) fn el_answer(
         }
         _ => None,
     });
-    let doubt = consistency::set_aside(&mut ontology, snapshot);
+    let ill_typed = taxonomy.left_out.ill_typed;
+    let doubt = consistency::set_aside(&mut ontology, snapshot)
+        .or_else(|| ill_typed.then(|| super::gate::ILL_TYPED.to_owned()));
     let unproven = doubt.clone().or(unproven);
     drop(ontology);
     let room = || memory_stop.room();

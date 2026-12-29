@@ -720,7 +720,7 @@ fn read(
     let (answer, answered) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let made = supports.view(&snapshot, &access, compilation, &memory, Some(&token));
-        let _ = answer.send(made);
+        let _ = answer.send(made.map(|(view, _)| view));
     });
     answered
 }
@@ -772,7 +772,7 @@ fn a_reader_waiting_on_anothers_build_leaves_at_its_cancellation_and_the_build_g
             || store.support_statistics().computed == 1,
             "the background build never ended",
         );
-        let view = supports
+        let (view, _) = supports
             .view(
                 &snapshot,
                 &g16,

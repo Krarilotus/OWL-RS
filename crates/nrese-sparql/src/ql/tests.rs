@@ -820,7 +820,7 @@ fn a_noted_commit_rescans_only_the_memberships_it_touched() {
             MEMBERS_WRITTEN.get(),
         ]
     };
-    let fresh = |snapshot: &Snapshot| schema_statements(snapshot, &|_| true);
+    let fresh = |snapshot: &Snapshot| schema_statements(snapshot);
     let mut wrong = Vec::new();
     let all = scans(&engine.snapshot());
     if all != [restrictions; 3] {
@@ -1324,9 +1324,44 @@ fn kept_and_fresh(
         .members
         .of[&e.raw()];
     drop(cached);
-    let keep =
-        |graph: u64| access.is_none_or(|a| a.patterns.allows_id(snapshot, TermId::from_raw(graph)));
-    (kept, member_of(snapshot, e.raw(), &keep))
+    let own = access.map(|a| ReadableGraphs::new(snapshot, a, crate::Resources::default()));
+    (kept, member_of(snapshot, e.raw(), own.as_ref()))
+}
+
+/// Spec (the schema is what a fresh read of a reader's graphs gives): the only member of an
+/// expression, in a graph the reader is given by a prefix, is deleted, which leaves that graph
+/// empty; the kept schema holds the expression present no longer. Beside 40 class axioms in
+/// another graph, past which the reader's graphs are listed.
+#[test]
+fn a_member_deleted_with_its_graph_leaves_the_kept_schema() {
+    let mut names: Vec<String> = (0..40).map(|i| format!("{EX}h{i}")).collect();
+    names.extend(["m", "mine/g", "theirs"].map(|s| format!("{EX}{s}")));
+    names.push("http://www.w3.org/2000/01/rdf-schema#subClassOf".to_owned());
+    let (engine, e, rdf_type, ids) = intersection(&names);
+    let [m, mine, theirs, below] = ids[40..] else {
+        panic!("four names");
+    };
+    let member = EncodedQuad::new(m, rdf_type, e, mine);
+    let mut tx = engine.transaction();
+    assert!(tx.insert_encoded(member));
+    for &class in &ids[..40] {
+        assert!(tx.insert_encoded(EncodedQuad::new(class, below, m, theirs)));
+    }
+    tx.commit().unwrap();
+    let mut reader = reader_of("");
+    reader.patterns.graphs.clear();
+    reader.patterns.prefixes = vec![format!("{EX}mine/")];
+    let ql = QlRewriting::new(Closure { lists: false });
+    let kept = |ql: &QlRewriting| {
+        let snapshot = engine.snapshot();
+        ql.tbox(&snapshot, Some(&reader));
+        kept_and_fresh(ql, &snapshot, Some(&reader), e)
+    };
+    assert_eq!(kept(&ql), (true, true), "setup: (kept, fresh)");
+    let mut tx = engine.transaction();
+    assert!(tx.remove_encoded(member));
+    ql.commit(tx).unwrap();
+    assert_eq!(kept(&ql), (false, false), "(kept, fresh)");
 }
 
 /// A noted commit adding a member costs the next read no membership row, however many
@@ -1791,8 +1826,8 @@ fn introducing_owl_thing_without_changing_the_schema_matches_fresh_preparation()
     };
     let pending = tx.pending_snapshot();
     assert_eq!(
-        schema_statements(&engine.snapshot(), &|_| true),
-        schema_statements(&pending, &|_| true)
+        schema_statements(&engine.snapshot()),
+        schema_statements(&pending)
     );
     let expected = answers(&pending, &options());
     assert_eq!(expected, ["<http://example.org/ann>"]);
@@ -2017,7 +2052,8 @@ fn a_readers_equality_is_asked_of_their_graphs() {
         let snapshot = engine.snapshot();
         let work = || [Site::ScanSteps, Site::RunProbes, Site::SearchWork].map(get);
         let before = work();
-        assert!(!has_equality(&snapshot, Some(&access)), "{access:?}");
+        let graphs = ReadableGraphs::new(&snapshot, &access, crate::Resources::default());
+        assert!(!has_equality(&snapshot, Some(&graphs)), "{access:?}");
         let after = work();
         let [keys, runs, compared] = std::array::from_fn(|i| after[i] - before[i]);
         assert!(
@@ -2027,6 +2063,7 @@ fn a_readers_equality_is_asked_of_their_graphs() {
         let mut tx = engine.transaction();
         same(&mut tx, 1_000, "mine");
         let own = tx.pending_snapshot();
-        assert!(has_equality(&own, Some(&access)), "{access:?}");
+        let graphs = ReadableGraphs::new(&own, &access, crate::Resources::default());
+        assert!(has_equality(&own, Some(&graphs)), "{access:?}");
     }
 }

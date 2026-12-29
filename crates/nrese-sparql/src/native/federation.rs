@@ -17,7 +17,7 @@ use nrese_rdf::{BlankNode, NamedOrBlankNode, Term, Triple, Variable};
 
 use crate::results::{CancellationToken, QueryEvaluationError};
 
-use super::passing::{FEW, Handed, calls_endpoint};
+use super::passing::{FEW, Handed, calls_endpoint, out_of_room};
 use super::{Context, NativeError, NativeResult, Solutions, bound_variables};
 use crate::service::{BIND_CHUNK, BIND_LIMIT, ServiceCall};
 
@@ -30,7 +30,7 @@ pub(super) enum Attach<'e> {
 
 /// The rows of a `SERVICE SILENT ?e` with no endpoint to call: those whose value in
 /// `column` is one of `values` (no IRI, or unbound).
-struct Uncalled {
+pub(super) struct Uncalled {
     column: usize,
     values: HashSet<u64>,
 }
@@ -172,11 +172,14 @@ impl Context<'_> {
         }
         // Unless a search goes first, the rest is evaluated whole, before any call but one inside.
         let in_hand = start.is_none() && !others.iter().any(|p| calls_endpoint(p));
+        // The filter, where a row of a small part passes it and the group wasn't asked.
+        let mut unasked = None;
         if let Some((filter, _)) = filter {
             let told = match in_hand && others_estimate <= FEW as f64 {
                 true => (self.asked(|| self.few_tell(&first_rest, filter))?).flatten(),
                 false => None,
             };
+            unasked = told.map(|_| filter);
             let ahead = || (self.none_passes(inputs, filter, in_hand)).map(|none| !none);
             if !told.map_or_else(ahead, Ok)? {
                 return self.emptied(inputs, None);
@@ -186,7 +189,19 @@ impl Context<'_> {
             Some((s, search, estimate)) => (self.vector_probe(&rest(s), &search, estimate)?, s + 1),
             None if alone => (self.eval(&inputs[services[0]])?, 1),
             None => {
-                let mut rows = self.eval(&first_rest)?;
+                let point = unasked.map(|filter| (filter, self.save()));
+                let read = self.eval(&first_rest);
+                match (point, &read) {
+                    // Too large to hold: its rows are let go, and it is asked now, whatever that takes.
+                    (Some((filter, point)), Err(refused)) if out_of_room(refused) => {
+                        self.restore(point);
+                        if self.asked(|| self.read_under(inputs, filter, true))? == Some(true) {
+                            return self.emptied(inputs, None);
+                        }
+                    }
+                    (point, _) => point.into_iter().for_each(|(_, point)| self.keep(point)),
+                }
+                let mut rows = read?;
                 if let Some((filter, above)) = filter {
                     let each = |rows: &Solutions| {
                         let mut own = services.iter().map(|&at| &inputs[at]);
@@ -195,6 +210,17 @@ impl Context<'_> {
                     if !self.some_pass(&mut rows, &first_rest, (filter, &each))? {
                         self.consumed(rows);
                         return self.emptied(inputs, Some(0));
+                    }
+                }
+                // A call, then a search: the call is asked about the nearest rows alone. Without a
+                // filter it is not used.
+                if let (Some(filter), [call, search]) = (filter, &services[..])
+                    && in_hand
+                {
+                    let both = (service(&inputs[*call]), service(&inputs[*search]));
+                    match self.nearest_known(rows, &first_rest, both, filter)? {
+                        Ok(found) => return Ok(found),
+                        Err(whole) => rows = whole,
                     }
                 }
                 (rows, 0)
@@ -297,7 +323,7 @@ impl Context<'_> {
 
     /// The endpoints' answer to `SERVICE name { inner }`, joined to `bound` if given, and
     /// the rows of `bound` that SILENT keeps without a call, if any.
-    fn service_found(
+    pub(super) fn service_found(
         &self,
         name: &NamedNodePattern,
         inner: &GraphPattern,
@@ -699,7 +725,7 @@ impl Context<'_> {
 }
 
 /// A stored term as a `VALUES` term; `None` for a blank node (no bind join then).
-fn ground(ctx: &Context<'_>, id: u64) -> Option<GroundTerm> {
+pub(super) fn ground(ctx: &Context<'_>, id: u64) -> Option<GroundTerm> {
     Some(match ctx.term(id)? {
         Term::NamedNode(n) => GroundTerm::NamedNode(n),
         Term::Literal(l) => GroundTerm::Literal(l),

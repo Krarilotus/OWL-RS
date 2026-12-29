@@ -44,6 +44,17 @@ use super::{
     search, shared_columns, sort_scratch_bytes, supported,
 };
 
+/// What [`Context::looked_up`] gives.
+pub(super) enum Looked {
+    /// The values it found a solution for.
+    Found(Solutions),
+    /// Nothing: the rows aren't few beside a triple's statements, so no start from them is shorter; or there is
+    /// nothing to read, with no triple or a constant nobody knows.
+    Many,
+    /// Nothing: the pattern or the rows can't be looked up so.
+    Not,
+}
+
 /// Whether a table of `rows` rows can be sorted: its last row has a row number.
 pub(super) fn sortable(rows: usize) -> bool {
     row_index(rows.saturating_sub(1)).is_ok()
@@ -582,19 +593,18 @@ impl Context<'_> {
             // A canonical read passes over no value: of many rows it would ask each.
             let each = self.snapshot.reads_canonically() && solutions.table.len() > ASKED_ROWS;
             let looked = match each {
-                true => None,
+                true => Looked::Not,
                 false => self.looked_up(&solutions, pattern)?,
             };
-            let from_rows = match looked.is_none() && in_default && !self.as_written {
-                true => self.set_from(&solutions, pattern, &shared)?,
-                false => None,
+            let (how, found) = match looked {
+                Looked::Found(found) => ("by index looks", Some(found)),
+                Looked::Not if in_default && !self.as_written => {
+                    let set = self.set_from(&solutions, pattern, &shared)?;
+                    (set.as_ref().map_or("once", |_| "from the rows"), set)
+                }
+                _ => ("once", None),
             };
-            let how = match (&looked, &from_rows) {
-                (Some(_), _) => "by index looks",
-                (None, Some(_)) => "from the rows",
-                (None, None) => "once",
-            };
-            let found = match looked.or(from_rows) {
+            let found = match found {
                 Some(found) => found,
                 None if self.as_written || shared.is_empty() || !in_default => {
                     self.eval(pattern)?
@@ -624,7 +634,7 @@ impl Context<'_> {
 
     /// The distinct values of the variables `rows` share with `pattern` for which it has a
     /// solution, each looked up in the index: what a semi- or anti-join of `rows` with
-    /// `pattern` needs of it. `None` where it is to be evaluated instead:
+    /// `pattern` needs of it. It is to be evaluated instead where:
     ///
     /// - the rows aren't few against each triple pattern (by their number, before any value
     ///   is read), are too many to sort, or a shared variable is unbound in one. A look costs
@@ -641,60 +651,61 @@ impl Context<'_> {
         &self,
         rows: &Solutions,
         pattern: &GraphPattern,
-    ) -> NativeResult<Option<Solutions>> {
+    ) -> NativeResult<Looked> {
         let triples = match pattern {
             GraphPattern::Project { inner, .. } => &**inner,
             other => other,
         };
-        let GraphPattern::Bgp { patterns } = triples else {
-            return Ok(None);
+        let (GraphPattern::Bgp { patterns }, false) = (triples, self.as_written) else {
+            return Ok(Looked::Not);
         };
         let few = |count: u64| self.index_join(rows.table.len().saturating_mul(3), count);
         // No triple pattern has more statements than the store.
         let all = self.snapshot.len_in(self.model);
         // An empty group binds nothing, so there is nothing to look for.
-        if patterns.is_empty() || self.as_written || !few(all) || !sortable(rows.table.len()) {
-            return Ok(None);
+        if patterns.is_empty() || !few(all) || !sortable(rows.table.len()) {
+            return Ok(Looked::Many);
         }
         let start = std::time::Instant::now();
         let mut shared = Vec::new();
-        bound_variables(pattern, &mut shared);
-        shared.retain(|v| rows.column(v).is_some());
         // Each triple pattern with its count, and the places of the shared variables in it.
         let mut scans = Vec::with_capacity(patterns.len());
         let mut own: Vec<Variable> = Vec::new();
         for triple in patterns {
             if search::is_search(triple, patterns) || self.is_spatial(triple) {
-                return Ok(None);
+                return Ok(Looked::Not);
             }
             let Some(scan) = self.scan_pattern(triple) else {
-                return Ok(None);
+                return Ok(Looked::Many);
             };
+            // Asked before any name is collected: most small patterns end here.
+            let count = self.counted(&scan);
+            if !few(count) {
+                return Ok(Looked::Many);
+            }
+            if scans.is_empty() {
+                bound_variables(pattern, &mut shared);
+                shared.retain(|v| rows.column(v).is_some());
+            }
             let mut places = Vec::new();
             for (place, slot) in scan.slots.iter().enumerate() {
                 let Slot::Var(v) = slot else { continue };
                 match shared.iter().position(|s| s == v) {
                     Some(key) => places.push((place, key)),
-                    None if own.contains(v) => return Ok(None),
+                    None if own.contains(v) => return Ok(Looked::Not),
                     None => own.push(v.clone()),
                 }
             }
             let one_graph = matches!(scan.slots[3], Slot::Const(_));
             if !one_graph || places.is_empty() || (patterns.len() > 1 && shared.len() > 1) {
-                return Ok(None);
+                return Ok(Looked::Not);
             }
-            scans.push((0, scan, places));
-        }
-        for (count, scan, _) in &mut scans {
-            *count = (self.snapshot).estimate_in(self.model, &scan.quad_pattern());
-            if !few(*count) {
-                return Ok(None);
-            }
+            scans.push((count, scan, places));
         }
         scans.sort_by_key(|&(count, ..)| count);
         let columns: Vec<usize> = shared.iter().filter_map(|v| rows.column(v)).collect();
         if columns.is_empty() || has_undef(&rows.table, &columns) {
-            return Ok(None);
+            return Ok(Looked::Not);
         }
         // The rows' distinct values, ascending.
         let bytes = rows.table.len().saturating_mul(8 * columns.len());
@@ -767,7 +778,7 @@ impl Context<'_> {
                 start,
             );
         }
-        Ok(Some(keys))
+        Ok(Looked::Found(keys))
     }
 
     /// Whether a top filter conjunct of `pattern` reads only variables that the filtered
@@ -944,8 +955,8 @@ impl Context<'_> {
             .partition(|c| self.local(c, pattern) || !self.reads_outer(c, solutions));
         if correlated.is_empty() {
             let found = match self.looked_up(solutions, pattern)? {
-                Some(found) => found,
-                None => self.eval(pattern)?,
+                Looked::Found(found) => found,
+                _ => self.eval(pattern)?,
             };
             let (lk, rk) = shared_columns(solutions, &found);
             let mask = compatible_mask(&solutions.table, &found.table, &lk, &rk, false)

@@ -225,7 +225,7 @@ fn enter(
 /// Whether a vector search ranks the rows of `group`'s own patterns: one joined to them, or the
 /// OPTIONAL of them. Braces alone make no group of their own; a subquery, a UNION or a GRAPH in
 /// it is asked when it is entered.
-fn ranks(group: &GraphPattern) -> bool {
+pub(super) fn ranks(group: &GraphPattern) -> bool {
     match group {
         GraphPattern::Service { name, .. } => super::vectors::is_search(name),
         GraphPattern::Join { inputs } => inputs.iter().any(ranks),

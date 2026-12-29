@@ -74,6 +74,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "5"]
 queries = "clique"
 metric = "reason.p50_ms"
 check = { "q.pairs.value" = "expect.pairs", "q.one-component.value" = "300" }
+pinned = "the component's 300 nodes, itself among them"
 route = { "reason.rounds" = "<= 3" }
 cap_gb = 6
 systems = ["nemo:owl2-rl", "jena:owl-horst", "graphdb:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -90,6 +91,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "16"]
 queries = "sameas"
 metric = "reason.p50_ms"
 check = { "q.values.value" = "expect.values", "q.same-as.value" = "expect.same_as_pairs", "q.knows.value" = "expect.knows", "q.group-values.rows" = 10 }
+pinned = "q.group-values.rows: one value for each of the ten in a group"
 route = {}
 cap_gb = 6
 systems = ["nemo:owl2-rl", "graphdb:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -106,6 +108,7 @@ env = { NRESE_REASONING_EQUALITY = "compact" }
 queries = "sameas"
 metric = "reason.p50_ms"
 check = { "q.values.value" = "expect.values", "q.same-as.value" = "expect.same_as_pairs", "q.knows.value" = "expect.knows", "q.group-values.rows" = 10 }
+pinned = "q.group-values.rows: one value for each of the ten in a group"
 route = { "held.inferred" = "<= 2000000" }
 cap_gb = 6
 systems = ["qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -123,6 +126,7 @@ queries = "sameas"
 metric = "reason.p50_ms"
 # The closure is the same under either equality (crates/nrese-store/src/config.rs).
 check = { "q.values.value" = "expect.values", "q.same-as.value" = "expect.same_as_pairs", "q.knows.value" = "expect.knows", "q.group-values.rows" = 10 }
+pinned = "q.group-values.rows: one value for each of the ten in a group"
 route = {}
 cap_gb = 6
 systems = []
@@ -136,6 +140,7 @@ args = ["--reason", "owl2-rl", "--reason-runs", "8"]
 queries = "chain"
 metric = "reason.p50_ms"
 check = { "q.pairs.value" = "expect.pairs", "q.from-start.value" = "2499" }
+pinned = "q.from-start.value: the 2,499 nodes behind the first"
 route = { "reason.rounds" = "<= 3" }
 cap_gb = 6
 systems = ["nemo:owl2-rl", "jena:owl-horst", "graphdb:owl2-rl", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -215,8 +220,8 @@ route = {}
 cap_gb = 4
 systems = ["qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 
-# No answer check: RDFS-Plus is a named selection of rules, not a specification, so no other engine's rules
-# could be written for it but from ours, and they would only repeat us.
+# The queries' answers are checked, not how many statements it infers: RDFS-Plus is a named selection of rules, not a
+# specification, so no other engine's rules could be written for it but from ours, and they would only repeat us.
 [[case]]
 name = "rdfs-plus-lubm10"
 area = "reasoning"
@@ -227,16 +232,18 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "rdfs-plus", "--reason-runs", "60", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+pinned = "LUBM(10,0)'s published counts (ql-lubm10 names them): the complete ones for q01-q05, q11, q13 and q14; the RDFS-level ones for q06-q10 and q12, whose Student and Chair are defined by an intersection, which these rules don't read"
+check = { "q.q01.rows" = 4, "q.q02.rows" = 28, "q.q03.rows" = 6, "q.q04.rows" = 34, "q.q05.rows" = 719, "q.q06.rows" = 75547, "q.q07.rows" = 59, "q.q08.rows" = 5916, "q.q09.rows" = 1233, "q.q10.rows" = 0, "q.q11.rows" = 224, "q.q12.rows" = 0, "q.q13.rows" = 33, "q.q14.rows" = 75547 }
 route = {}
 cap_gb = 4
 systems = ["graphdb:rdfs-plus", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 
-# No answer check: NRESE leaves out kinds of statement that ter Horst's rules derive, as others print them:
-# every term `sameAs` itself and a `Resource`; classes, properties and lists declared as such; each class and
-# property a subclass, subproperty or equivalent of itself, and each class a subclass of `Resource`; and RDFS's
-# own axioms with what they say of its datatypes. What NRESE infers on LUBM 1 those rules derive too. The
-# paper with his axioms for the OWL words isn't at hand, so whether they would add more isn't known.
+# The queries' answers are checked, not how many statements it infers: NRESE leaves out kinds of statement that
+# ter Horst's rules derive, as others print them: every term `sameAs` itself and a `Resource`; classes, properties
+# and lists declared as such; each class and property a subclass, subproperty or equivalent of itself, and each
+# class a subclass of `Resource`; and RDFS's own axioms with what they say of its datatypes. What NRESE infers on
+# LUBM 1 those rules derive too. The paper with his axioms for the OWL words isn't at hand, so whether they would
+# add more isn't known. The 14 counts are RDFS-Plus's too: a run without the rules that OWL-Horst adds would pass.
 [[case]]
 name = "horst-lubm10"
 area = "reasoning"
@@ -247,7 +254,8 @@ extra = ["volume:univ-bench.nt"]
 args = ["--reason", "owl-horst", "--reason-runs", "50", "--runs", "10"]
 queries = "lubm"
 metric = "reason.p50_ms"
-check = {}
+pinned = "as rdfs-plus-lubm10"
+check = { "q.q01.rows" = 4, "q.q02.rows" = 28, "q.q03.rows" = 6, "q.q04.rows" = 34, "q.q05.rows" = 719, "q.q06.rows" = 75547, "q.q07.rows" = 59, "q.q08.rows" = 5916, "q.q09.rows" = 1233, "q.q10.rows" = 0, "q.q11.rows" = 224, "q.q12.rows" = 0, "q.q13.rows" = 33, "q.q14.rows" = 75547 }
 route = {}
 cap_gb = 4
 systems = ["jena:owl-horst", "graphdb:owl-horst", "anzograph:owl-horst", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
@@ -372,6 +380,7 @@ args = ["--reason", "owl2-rl", "--commits", "{data}.commits.ru", "--readers", "8
 queries = "churn"
 metric = "commits.p50_ms"
 check = { "closure_after_commits.equal" = "true", "commits.commits" = 4000, "q.students.value" = "200500" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); q.students.value: its 200,000 people and 500 professors"
 route = { "commits.incremental" = "== true" }
 cap_gb = 6
 systems = ["graphdb:owl2-rl"]
@@ -386,6 +395,7 @@ args = ["--reason", "rdfs", "--commits", "{data}.commits.ru"]
 queries = "churn"
 metric = "commits.p50_ms"
 check = { "closure_after_commits.equal" = "true", "commits.commits" = 4000 }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
 route = { "commits.incremental" = "== true" }
 cap_gb = 6
 systems = ["graphdb:rdfs"]
@@ -405,6 +415,7 @@ metric = "first_reads.p99_ms"
 # follows from them, change one or both. What two sums can't show: errors within a half that cancel out, and most
 # rare, single late reads: only one commit in 50 changes this club, so after the others an old answer is a right one.
 check = { "commits.commits" = 2000, "first_reads.rows_after_adding" = "expect.club7_read_after_adding", "first_reads.rows_after_removing" = "expect.club7_read_after_removing", "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
 route = { "commits.incremental" = "== true" }
 cap_gb = 2
 est_min = 1
@@ -421,6 +432,7 @@ queries = "churn-first-read"
 repeat = 5
 metric = "first_reads.p99_ms"
 check = { "commits.commits" = 2000, "first_reads.rows_after_adding" = "expect.club7_read_after_adding", "first_reads.rows_after_removing" = "expect.club7_read_after_removing", "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
 route = { "commits.incremental" = "== true" }
 cap_gb = 2
 est_min = 1
@@ -433,9 +445,10 @@ what = "20,000 commits without reasoning: the store's own write path, 4 readers 
 semantics = "none"
 data = "churn people=200000 changes=10000"
 args = ["--commits", "{data}.commits.ru", "--readers", "4"]
-queries = "churn"
+queries = "churn-stated"
 metric = "commits.p50_ms"
-check = { "commits.commits" = 20000 }
+check = { "commits.commits" = 20000, "commits.statements_after_adding" = 630008, "commits.statements_after" = 600008, "commits.read_rows.advised.least" = 400, "commits.read_rows.advised.most" = 420, "commits.read_rows.linked.least" = 400, "commits.read_rows.linked.most" = 420, "commits.read_rows.person.least" = 3, "commits.read_rows.person.most" = 3, "q.advised.rows" = 400, "q.linked.rows" = 400, "q.person.rows" = 3 }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added; the rows: one person in 500 has the professor asked for, a person has three statements"
 route = {}
 cap_gb = 4
 systems = ["rdf4j:plain", "oxigraph:plain", "jena:plain"]
@@ -494,6 +507,7 @@ args = ["--reason", "owl2-rl", "--commits", "{data}.commits.ru"]
 queries = "churn"
 metric = "commits.p50_ms"
 check = { "closure_after_commits.equal" = "true", "commits.commits" = 5000 }
+pinned = "commits.commits: the generator adds its `changes` one by one (delete=0)"
 route = { "commits.incremental" = "== true" }
 cap_gb = 4
 systems = []
@@ -1540,7 +1554,8 @@ data = "horn classes=1500"
 tool = "classify-horn"
 repeat = 3
 metric = "whole_ms"
-check = {}
+pinned = "worked out from the data without a reasoner (benches/probes/horn-oracle.py)"
+check = { "subsumptions" = 284399 }
 route = {}
 cap_gb = 6
 systems = ["hermit:dl", "konclude:dl", "openllet:dl"]
@@ -1574,6 +1589,7 @@ env = { NRESE_BULK_LOAD_MEMORY = "268435456" }
 queries = ""
 metric = "load_s"
 check = { "loaded" = 10000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = { "peak_mib" = "<= 1700" }
 cap_gb = 2
 systems = []
@@ -1589,6 +1605,7 @@ env = { NRESE_BULK_LOAD_MEMORY = "536870912" }
 queries = ""
 metric = "load_s"
 check = { "loaded" = 20000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = {}
 cap_gb = 2
 systems = []
@@ -1612,6 +1629,7 @@ env = { NRESE_BULK_LOAD_MEMORY = "268435456" }
 queries = ""
 metric = "load_s"
 check = { "loaded" = 10000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = { "peak_mib" = "<= 925" }
 cap_gb = 2
 systems = []
@@ -1629,6 +1647,7 @@ env = { NRESE_BULK_LOAD_MEMORY = "536870912" }
 queries = ""
 metric = "load_s"
 check = { "loaded" = 20000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = { "peak_mib" = "<= 1700" }
 cap_gb = 2
 systems = []
@@ -1678,6 +1697,7 @@ args = []
 queries = ""
 metric = "load_s"
 check = { "loaded" = 20000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = {}
 cap_gb = 8
 systems = ["jena:plain", "qlever:plain", "oxigraph:plain", "virtuoso:plain"]
@@ -1696,6 +1716,7 @@ args = ["--upload", "{data}", "--upload-format", "ntriples"]
 queries = ""
 metric = "upload.p50_ms"
 check = { "upload.statements" = 1000000 }
+pinned = "four statements for each of the generator's 250,000 entities"
 route = {}
 cap_gb = 4
 systems = []
@@ -1712,6 +1733,7 @@ args = ["--upload", "{data}", "--upload-format", "turtle"]
 queries = ""
 metric = "upload.p50_ms"
 check = { "upload.statements" = 1000000 }
+pinned = "four statements for each of the generator's 250,000 entities"
 route = {}
 cap_gb = 4
 systems = []
@@ -1728,6 +1750,7 @@ args = ["--upload", "{data}", "--upload-format", "ntriples", "--upload-as", "sta
 queries = ""
 metric = "upload.p50_ms"
 check = { "upload.statements" = 3000000 }
+pinned = "four statements for each of the generator's 250,000 entities, in three graphs"
 route = {}
 cap_gb = 4
 systems = []
@@ -1744,6 +1767,7 @@ args = ["--upload", "{data}", "--upload-format", "ntriples", "--upload-as", "del
 queries = ""
 metric = "upload.p50_ms"
 check = { "upload.statements" = 0 }
+pinned = "every statement of the graph is deleted"
 route = {}
 cap_gb = 4
 systems = []
@@ -1761,6 +1785,7 @@ repeat = 20
 page_cache = ["warm", "cold", "store-cold"]
 metric = "cold_ms"
 check = { "q.name.rows" = 1 }
+pinned = "the person's one name"
 route = {}
 cap_gb = 2
 systems = ["oxigraph:plain"]
@@ -1832,7 +1857,7 @@ route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 args = ["--runs", "4000"]
-pinned = "NRESE 5 Oct 2026; cross-checked in fast.py compete"
+pinned = "chain-4: everybody follows eight, so 8 to the fourth; chain-posts: Oxigraph 0.5.2 (plan-estimates, the same query and data)"
 [[case]]
 name = "q-cycles"
 area = "query"
@@ -1847,7 +1872,7 @@ cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 guards = ["worst-case-optimal joins for cyclic patterns"]
 args = ["--runs", "2"]
-pinned = "NRESE 5 Oct 2026; cross-checked in fast.py compete"
+pinned = "NRESE's own; no second source yet (5 Oct 2026)"
 [[case]]
 name = "q-snowflake"
 area = "query"
@@ -1861,7 +1886,7 @@ route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 args = ["--runs", "6000"]
-pinned = "NRESE 5 Oct 2026; cross-checked in fast.py compete"
+pinned = "Oxigraph 0.5.2 (plan-estimates, the same query and data)"
 [[case]]
 name = "q-paths"
 area = "query"
@@ -1871,6 +1896,7 @@ data = "social people=300000"
 queries = "q-paths"
 metric = "sum_p50_ms"
 check = { "q.follows-reach.value" = "expect.people", "q.follows-closure-count.value" = "90000000000", "q.tag-descendants.value" = "1000", "q.broader-closure.rows" = 4 }
+pinned = "worked out from the generator: the people follow each other in a ring, so all 300,000 reach all; of its 2,000 tags, each under the one of a tenth its number, 1,000 lie at or under t1, and four above t1999"
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
@@ -1940,6 +1966,7 @@ queries = "moves"
 metric = "commits.p50_ms"
 # An update that moves nobody leaves the group short of the last stage.
 check = { "commits.commits" = "expect.move1_updates", "q.last.value" = 1, "q.before-last.value" = 0 }
+pinned = "every update moves the same person on"
 route = {}
 cap_gb = 6
 systems = []
@@ -1956,6 +1983,7 @@ queries = "moves"
 metric = "commits.p50_ms"
 # An update that moves nobody leaves the group short of the last stage.
 check = { "commits.commits" = "expect.move1000_updates", "q.last.value" = 1000, "q.before-last.value" = 0 }
+pinned = "every update moves the same 1,000 people on"
 route = {}
 cap_gb = 6
 systems = []
@@ -1974,6 +2002,7 @@ queries = "moves"
 metric = "commits.p50_ms"
 # An update that moves nobody leaves the group short of the last stage.
 check = { "commits.commits" = "expect.move100000_updates", "q.last.value" = 100000, "q.before-last.value" = 0 }
+pinned = "every update moves the same 100,000 people on"
 route = {}
 cap_gb = 6
 systems = []
@@ -1993,7 +2022,7 @@ cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 guards = ["sideways information passing", "LIMIT pushdown", "a VALUES always seeds", "EXISTS as sets"]
 args = ["--runs", "700"]
-pinned = "NRESE 5 Oct 2026; cross-checked in fast.py compete"
+pinned = "limit-join and values-star: Oxigraph 0.5.2 (plan-estimates, the same queries and data); exists: NRESE's own; no second source yet (5 Oct 2026)"
 [[case]]
 name = "q-large-result"
 area = "query"
@@ -2019,6 +2048,7 @@ data = "social people=300000"
 queries = "q-topk"
 metric = "sum_p50_ms"
 check = { "q.top-scores.rows" = 100 }
+pinned = "the query's LIMIT, among 600,000 posts"
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
@@ -2129,6 +2159,7 @@ data = "social people=300000"
 queries = "op-group"
 metric = "sum_p50_ms"
 check = { "q.tag-counts.rows" = "expect.tags_used", "q.untitled.value" = "400000" }
+pinned = "q.untitled.value: two of every three of the generator's 600,000 posts"
 route = { "q.tag-counts.operators" = "has group count", "q.untitled.operators" = "has group walk" }
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
@@ -2147,7 +2178,7 @@ route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 args = ["--runs", "300"]
-pinned = "NRESE 5 Oct 2026; cross-checked in fast.py compete"
+pinned = "Oxigraph 0.5.2 (plan-estimates, the same queries and data)"
 [[case]]
 name = "op-group-concat"
 area = "operator"
@@ -2192,7 +2223,7 @@ route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 args = ["--runs", "1000"]
-pinned = "NRESE 5 Oct 2026; cross-checked in fast.py compete"
+pinned = "minus: Oxigraph 0.5.2 (plan-estimates, the same query and data); not-exists: NRESE's own; no second source yet (5 Oct 2026)"
 [[case]]
 name = "op-strings"
 area = "operator"
@@ -2245,6 +2276,7 @@ queries = "lookups"
 args = ["--clients", "32", "--duration-s", "20"]
 metric = "clients.p99_ms"
 check = { "q.name.rows" = 1 }
+pinned = "the person's one name"
 route = {}
 cap_gb = 6
 systems = ["virtuoso:plain", "qlever:plain", "oxigraph:plain", "jena:plain"]
@@ -2373,7 +2405,7 @@ check = { "shacl.results" = 24343 }
 route = {}
 cap_gb = 4
 systems = ["jena:shacl", "rdf4j:shacl"]
-pinned = "NRESE 5 Oct 2026; to cross-check with Jena's and RDF4J's SHACL"
+pinned = "NRESE's own; no second source yet (5 Oct 2026)"
 [[case]]
 name = "geo-within"
 area = "service"
@@ -2482,6 +2514,7 @@ args = ["--runs", "50", "--batch", "5"]
 queries = "listed-graphs"
 metric = "sum_p50_ms"
 check = { "q.join.rows" = "expect.in_two", "q.limit.rows" = 10, "loaded" = "expect.statements" }
+pinned = "q.limit.rows: the query's LIMIT; the two listed graphs hold 200 such things"
 route = {}
 cap_gb = 4
 systems = []
@@ -2601,7 +2634,8 @@ data = "rdf12 statements=1000000 sources=100"
 queries = "rdf12-join"
 args = ["--runs", "1", "--warmup", "0"]
 metric = "sum_p50_ms"
-check = {}
+pinned = "Oxigraph 0.5.2's answers on the same file; the statements' lines, counted without a store, give the same"
+check = { "q.asserted-and-sourced.value" = "10000" }
 route = {}
 cap_gb = 2
 outcome = "ok"
@@ -2698,6 +2732,7 @@ args = ["--reason", "owl2-rl", "--commits", "{data}.commits.ru", "--reason-runs"
 queries = "churn"
 metric = "commits.whole_s"
 check = { "closure_after_commits.equal" = "true", "commits.commits" = 12 }
+pinned = "commits.commits: the generator's six batches, added and removed again"
 route = { "commits.incremental" = "== true" }
 cap_gb = 6
 systems = []
@@ -2731,6 +2766,7 @@ repeat = 6
 queries = ""
 metric = "load_s"
 check = { "loaded" = 10000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = {}
 cap_gb = 6
 systems = []
@@ -2786,6 +2822,7 @@ args = ["--reason", "owl2-rl", "--commits", "{data}.commits.ru"]
 queries = "churn"
 metric = "commits.p99_ms"
 check = { "closure_after_commits.equal" = "true", "commits.commits" = 3000 }
+pinned = "commits.commits: 3,000 of the data's people, one deleted per commit"
 route = { "commits.incremental" = "== true" }
 cap_gb = 6
 systems = ["graphdb:owl2-rl"]
@@ -2816,7 +2853,7 @@ data = "social people=40000"
 queries = "@parse"
 args = ["--parse-only", "--runs", "100"]
 metric = "sum_p50_ms"
-check = {}
+timed_only = "it parses and plans and runs no query; a text that is refused fails the run"
 route = {}
 cap_gb = 4
 systems = []
@@ -3056,6 +3093,23 @@ systems = []
 est_min = 1
 
 [[case]]
+name = "vector-nobody"
+absent = { main = "vector search" }
+area = "service"
+what = "a vector search joined with 10,000 rows under a FILTER outside that none passes"
+semantics = "none"
+data = "vectors items=10000 dim=4 kinds=10"
+args = ["--runs", "20"]
+queries = "vector-nobody"
+metric = "sum_p50_ms"
+check = { "q.none.rows" = 0 }
+pinned = "no item is e:none, the one the FILTER asks for"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "exists-ql"
 area = "query"
 what = "FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL, beside 200,000 statements that it doesn't touch: what preparing a tiny one costs in a store like a user's. Five rows have a value that isn't inside, and fail"
@@ -3246,7 +3300,8 @@ data = "social people=300000"
 queries = "plan-mix"
 args = ["--qerror", "--runs", "200"]
 metric = "sum_p50_ms"
-check = {}
+pinned = "Oxigraph 0.5.2's answers on the same file"
+check = { "q.chain-posts.rows" = 62, "q.likes-per-city.rows" = 10, "q.limit-join.rows" = 1000, "q.minus.value" = "40520", "q.optional-chain.rows" = 638, "q.score-by-tag.rows" = 797, "q.snowflake.value" = "90", "q.star-city.rows" = 300, "q.values-star.rows" = 35 }
 route = {}
 cap_gb = 6
 counters = ["qerror.all.median", "qerror.all.p90", "qerror.all.within_2x"]
@@ -3404,7 +3459,8 @@ data = "entities entities=2500000"
 queries = "index-join"
 args = ["--runs", "120", "--count-allocations"]
 metric = "sum_p50_ms"
-check = {}
+pinned = "Oxigraph 0.5.2's answers on the same file; the entities' lines, counted without a store, give the same"
+check = { "q.keys-25k.value" = "25000", "q.keys-2m.value" = "24872" }
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain"]
@@ -3440,6 +3496,7 @@ sweep = [["--threads", "1"], ["--threads", "2"], ["--threads", "4"], ["--threads
 queries = ""
 metric = "load_s"
 check = { "loaded" = 10000000 }
+pinned = "loaded: four statements for each of the generator's entities"
 route = {}
 cap_gb = 6
 systems = []
@@ -3542,6 +3599,7 @@ queries = "lookups"
 args = ["--clients", "1,2,4,8,16,32,64", "--duration-s", "4", "--runs", "3"]
 metric = "clients.p99_ms"
 check = { "q.name.rows" = 1 }
+pinned = "the person's one name"
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "virtuoso:plain", "oxigraph:plain", "jena:plain"]
@@ -3556,9 +3614,10 @@ semantics = "none"
 data = "churn people=200000 changes=5000"
 args = ["--commits", "{data}.commits.ru"]
 sweep = [["--readers", "0"], ["--readers", "8"], ["--readers", "32"]]
-queries = "churn"
+queries = "churn-stated"
 metric = "commits.p99_ms"
-check = { "commits.commits" = 10000 }
+check = { "commits.commits" = 10000, "commits.statements_after_adding" = 615008, "commits.statements_after" = 600008, "commits.read_rows.advised.least" = 400, "commits.read_rows.advised.most" = 410, "commits.read_rows.linked.least" = 400, "commits.read_rows.linked.most" = 410, "commits.read_rows.person.least" = 3, "commits.read_rows.person.most" = 3, "q.advised.rows" = 400, "q.linked.rows" = 400, "q.person.rows" = 3 }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added; the rows: one person in 500 has the professor asked for, a person has three statements"
 route = {}
 cap_gb = 6
 systems = []
@@ -3581,6 +3640,7 @@ queries = ""
 repeat = 3
 metric = "views.private_read_p50_ms"
 check = { "view_checks.answers_ok" = "true", "view_checks.levels" = 3, "staggered_views.views" = 8 }
+pinned = "the arguments: three levels of held views, eight staggered ones"
 route = {}
 cap_gb = 4
 systems = []
@@ -3601,6 +3661,7 @@ repeat = 5
 page_cache = ["warm", "cold"]
 metric = "recovery.restore_ms"
 check = { "recovery.answers_ok" = "true", "recovery.records" = 100 }
+pinned = "the arguments: 100 commits"
 route = {}
 cap_gb = 4
 systems = []
@@ -3622,9 +3683,10 @@ semantics = "none"
 data = "churn people=200000 changes=2500"
 setup = ["--store", "{scratch}/store", "--load", "{data}"]
 args = ["--store", "{scratch}/store", "--commits", "{data}.commits.ru", "--readers", "8", "--checkpoint-after-wal-bytes", "131072"]
-queries = "churn"
+queries = "churn-stated"
 metric = "commits.read_p99_ms"
-check = { "commits.commits" = 5000, "commits.checkpoints" = ">= 4" }
+check = { "commits.commits" = 5000, "commits.statements_after_adding" = 607508, "commits.statements_after" = 600008, "commits.read_rows.advised.least" = 400, "commits.read_rows.advised.most" = 405, "commits.read_rows.linked.least" = 400, "commits.read_rows.linked.most" = 405, "commits.read_rows.person.least" = 3, "commits.read_rows.person.most" = 3, "q.advised.rows" = 400, "q.linked.rows" = 400, "q.person.rows" = 3, "commits.checkpoints" = ">= 4" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added; the rows: one person in 500 has the professor asked for, a person has three statements"
 route = {}
 cap_gb = 6
 systems = []
@@ -3637,9 +3699,10 @@ semantics = "none"
 data = "churn people=200000 changes=2500"
 setup = ["--store", "{scratch}/store", "--load", "{data}"]
 args = ["--store", "{scratch}/store", "--commits", "{data}.commits.ru", "--readers", "8", "--checkpoint-after-wal-bytes", "131072"]
-queries = "churn"
+queries = "churn-stated"
 metric = "commits.p99_ms"
-check = { "commits.commits" = 5000, "commits.checkpoints" = ">= 4" }
+check = { "commits.commits" = 5000, "commits.statements_after_adding" = 607508, "commits.statements_after" = 600008, "commits.read_rows.advised.least" = 400, "commits.read_rows.advised.most" = 405, "commits.read_rows.linked.least" = 400, "commits.read_rows.linked.most" = 405, "commits.read_rows.person.least" = 3, "commits.read_rows.person.most" = 3, "q.advised.rows" = 400, "q.linked.rows" = 400, "q.person.rows" = 3, "commits.checkpoints" = ">= 4" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added; the rows: one person in 500 has the professor asked for, a person has three statements"
 route = {}
 cap_gb = 6
 systems = []
@@ -3652,9 +3715,10 @@ semantics = "none"
 data = "churn people=200000 changes=2500"
 setup = ["--store", "{scratch}/store", "--load", "{data}"]
 args = ["--store", "{scratch}/store", "--commits", "{data}.commits.ru", "--readers", "8", "--checkpoint-after-wal-bytes", "131072", "--threads", "1"]
-queries = "churn"
+queries = "churn-stated"
 metric = "commits.read_p99_ms"
-check = { "commits.commits" = 5000, "commits.checkpoints" = ">= 4" }
+check = { "commits.commits" = 5000, "commits.statements_after_adding" = 607508, "commits.statements_after" = 600008, "commits.read_rows.advised.least" = 400, "commits.read_rows.advised.most" = 405, "commits.read_rows.linked.least" = 400, "commits.read_rows.linked.most" = 405, "commits.read_rows.person.least" = 3, "commits.read_rows.person.most" = 3, "q.advised.rows" = 400, "q.linked.rows" = 400, "q.person.rows" = 3, "commits.checkpoints" = ">= 4" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the statements: three for each person, eight of the schema, three more for each one added; the rows: one person in 500 has the professor asked for, a person has three statements"
 route = {}
 cap_gb = 6
 systems = []
@@ -3706,6 +3770,7 @@ queries = "kept-answers"
 args = ["--runs", "50", "--batch", "20", "--cache-bytes", "default", "--cache-hits", "--empty-cache"]
 metric = "sum_p50_ms"
 check = { "q.computed.rows" = 2000, "q.computed.cache_hits" = 0, "q.computed.cache_entries" = ">= 1", "q.plain.rows" = 2000, "q.plain.cache_hits" = 0, "q.plain.cache_entries" = ">= 1", "q.times.rows" = 10000 }
+pinned = "the generator's 2,000 tags with one label each and its 10,000 posts; cache_hits: the cache is emptied before each run"
 route = {}
 cap_gb = 4
 systems = []
@@ -3720,7 +3785,8 @@ data = "social people=300000"
 queries = "@cache-log"
 args = ["--warmup", "0", "--runs", "1", "--cache-bytes", "268435456"]
 metric = "sum_p50_ms"
-check = { "cache.hits" = ">= 1" }
+check = { "cache.hits" = ">= 1", "log.answers" = "c3e2c661d1f71079" }
+pinned = "log.answers: as cache-replay"
 route = {}
 cap_gb = 6
 counters = ["cache.hits"]
@@ -3779,6 +3845,7 @@ args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
 queries = "churn"
 metric = "commits.p50_ms"
 check = { "commits.commits" = 4000, "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
 route = { "commits.incremental" = "== true" }
 cap_gb = 4
 # No comparator: the others maintain OWL 2 RL, not a DL consistency check per commit.
@@ -3800,6 +3867,7 @@ queries = "churn"
 # read's stall), where one commit's p50 doesn't.
 metric = "commits.whole_s"
 check = { "commits.commits" = 4000, "commits.error" = "has inconsistent under OWL 2 DL" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
 # Only the DL gate rejects the last commit: the ontology took the U1 route, not the RL one.
 route = { "commits.error" = "has touched-islands" }
 cap_gb = 4
@@ -3819,6 +3887,7 @@ repeat = 3
 metric = "first_reads.p99_ms"
 # The last commit is refused (inconsistent only under OWL 2 DL), as in dlmode-commits-readers; no read follows it.
 check = { "commits.commits" = 2000, "first_reads.rows_after_adding" = "expect.club7_read_after_adding", "first_reads.rows_after_removing" = "expect.club7_read_after_removing", "commits.error" = "has inconsistent under OWL 2 DL" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
 route = { "commits.error" = "has touched-islands" }
 cap_gb = 4
 est_min = 1
@@ -3839,6 +3908,7 @@ metric = "first_reads.p50_ms"
 # Nothing is the right answer after every commit, so this check sees rows that shouldn't be there, but not a
 # read that lags: dlmode-commits-first-read does.
 check = { "commits.commits" = 40, "first_reads.reads" = 40, "first_reads.rows_after_adding" = 0, "first_reads.rows_after_removing" = 0, "commits.error" = "has inconsistent under OWL 2 DL" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted, a read after each; no statement names the club it asks for"
 route = { "commits.error" = "has touched-islands" }
 cap_gb = 4
 est_min = 1
@@ -3855,6 +3925,7 @@ args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
 queries = "churn"
 metric = "commits.p50_ms"
 check = { "commits.commits" = 400, "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn)"
 route = { "commits.incremental" = "== true" }
 cap_gb = 4
 systems = []
@@ -3870,6 +3941,7 @@ args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
 queries = ""
 metric = "commits.p50_ms"
 check = { "commits.commits" = 200, "commits.error" = "has violates 1 consistency check" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
 # Decided by the RL check, before any DL engine.
 route = { "commits.error" = "lacks OWL 2 DL" }
 cap_gb = 4
@@ -3887,6 +3959,7 @@ queries = ""
 repeat = 5
 metric = "commits.refused_ms"
 check = { "commits.commits" = 200, "commits.error" = "has violates 1 consistency check", "held.quads" = "expect.statements", "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
 route = { "commits.error" = "lacks OWL 2 DL" }
 cap_gb = 2
 est_min = 1
@@ -3904,6 +3977,7 @@ queries = ""
 repeat = 5
 metric = "commits.refused_ms"
 check = { "commits.commits" = 200, "commits.error" = "has violates 1 consistency check", "held.quads" = "expect.statements", "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
 route = { "commits.error" = "lacks OWL 2 DL" }
 cap_gb = 2
 est_min = 1
@@ -3921,6 +3995,7 @@ queries = ""
 repeat = 5
 metric = "commits.refused_ms"
 check = { "commits.commits" = 200, "commits.error" = "has inconsistent under OWL 2 DL", "held.quads" = "expect.statements", "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
 route = { "commits.error" = "has touched-islands" }
 cap_gb = 2
 est_min = 1
@@ -3938,6 +4013,7 @@ queries = ""
 repeat = 5
 metric = "commits.refused_ms"
 check = { "commits.commits" = 200, "commits.error" = "has inconsistent under OWL 2 DL", "held.quads" = "expect.statements", "closure_after_commits.equal" = "true" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
 route = { "commits.error" = "has touched-islands" }
 cap_gb = 4
 est_min = 2
@@ -3953,12 +4029,12 @@ data = "horn classes=3000"
 args = ["--classify", "--runs", "1"]
 queries = ""
 metric = "classification.max_ms"
+pinned = "subsumptions: worked out from the data without a reasoner (benches/probes/horn-oracle.py)"
 check = { "classification.consistency" = "consistent", "classification.subsumptions" = 1161634 }
 route = { "classification.engine" = "== context-core" }
 cap_gb = 6
 systems = ["hermit:dl", "konclude:dl"]
 repeat = 5
-pinned = "subsumptions: NRESE 6 Oct 2026, after the declared Horn generator"
 [[case]]
 name = "classify-store-tableau"
 absent = { main = "Horn or tableau store classification" }
@@ -3970,6 +4046,7 @@ args = ["--classify", "--runs", "1"]
 queries = ""
 metric = "classification.max_ms"
 check = { "classification.consistency" = "consistent", "classification.subsumptions" = 2 }
+pinned = "classification.subsumptions: B is the union of B1 and B2, so both are below it, and nothing else is"
 route = { "classification.engine" = "== tableau" }
 cap_gb = 6
 systems = ["hermit:dl", "konclude:dl"]
@@ -3985,6 +4062,7 @@ args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
 queries = ""
 metric = "commits.p50_ms"
 check = { "commits.commits" = 200, "commits.error" = "has inconsistent under OWL 2 DL" }
+pinned = "commits.commits: the generator adds its `changes` one by one and removes them again (perf_lab generate churn); the refused one isn't counted"
 route = { "commits.error" = "has touched-islands" }
 cap_gb = 4
 systems = []
@@ -4003,6 +4081,7 @@ data = "volume:olympics.nt"
 queries = "@olympics"
 metric = "sum_p50_ms"
 check = { "q.q01-point-lookup.rows" = 5, "q.q02-star-team.rows" = 7155, "q.q03-gold-by-team.rows" = 20, "q.q04-top-medallists.rows" = 10, "q.q05-numeric-range.rows" = 1527, "q.q06-text-filter.rows" = 1033, "q.q07-games-by-year.rows" = 51, "q.q08-event-hierarchy.rows" = 765, "q.q09-no-medal.rows" = 1, "q.q10-ask.rows" = 1, "q.q11-count-all.rows" = 1, "q.q12-all-labels.rows" = 137026, "q.q13-avg-age-by-games.rows" = 51 }
+pinned = "NRESE's own; no second source yet"
 route = {}
 cap_gb = 4
 systems = []
@@ -4016,6 +4095,7 @@ data = "volume:yago-tiny.nt"
 queries = "@yago-tiny"
 metric = "sum_p50_ms"
 check = { "q.q01-label-lookup.rows" = 0, "q.q02-persons-born.rows" = 21, "q.q03-taxon-path.rows" = 1, "q.q04-movie-actors.rows" = 203, "q.q05-population.rows" = 20, "q.q06-alt-names.rows" = 564, "q.q07-class-count.rows" = 20, "q.q08-subclass-path.rows" = 1, "q.q09-count-all.rows" = 1, "q.q10-labels-en.rows" = 407456 }
+pinned = "NRESE's own; no second source yet"
 route = {}
 cap_gb = 12
 systems = []
@@ -4029,6 +4109,7 @@ data = "volume:dbpedia-core.nt"
 queries = "@dbpedia-core"
 metric = "sum_p50_ms"
 check = { "q.q01-point-lookup.rows" = 31, "q.q02-born-in-berlin.rows" = 2126, "q.q03-top-birthplaces.rows" = 20, "q.q04-date-range.rows" = 1, "q.q05-population.rows" = 50, "q.q06-film-cast.rows" = 1587, "q.q07-subdivision-path.rows" = 21, "q.q08-label-text.rows" = 445, "q.q09-optional-death.rows" = 100000, "q.q10-types-count.rows" = 25, "q.q11-count-all.rows" = 1, "q.q12-goals-per-team.rows" = 20, "q.q13-no-death.rows" = 1 }
+pinned = "Oxigraph 0.4.11 on the same file: reopen-dbpedia, the same queries"
 route = {}
 cap_gb = 20
 systems = []
@@ -4042,6 +4123,7 @@ data = "volume:entities-10000000.nt"
 queries = "@entities"
 metric = "sum_p50_ms"
 check = { "q.q01-point-lookup.rows" = 4, "q.q02-two-hop.rows" = 1, "q.q03-count-type.rows" = 1, "q.q04-date-range.rows" = 1, "q.q05-group-born.rows" = 10, "q.q06-label-prefix.rows" = 11, "q.q07-inbound.rows" = 1, "q.q08-count-all.rows" = 1, "q.q09-labels-limit.rows" = 100000 }
+pinned = "NRESE's own; no second source yet"
 route = {}
 cap_gb = 6
 systems = []

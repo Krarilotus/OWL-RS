@@ -263,7 +263,8 @@ def pooled(report: dict) -> dict[str, dict]:
                                            "cache_peaks": [], "client_case": False,
                                            "expected": [], "declared": [], "invalid": False, "expected_reps": report.get("reps", 0),
                                            "checks": {}, "frontiers": [], "answers": {}, "memory_kind": set(),
-                                           "whole": []})
+                                           "whole": [], "unjudged": False})
+        entry["unjudged"] |= "checks" in r and all(c.get("ok") is None for c in r["checks"])
         entry["expected"].append(r.get("expected_outcome", "ok"))
         entry["declared"].append(as_declared(r))
         # ok None: a check the tool couldn't report (fast.py run --no-routes), unchecked, not failed.
@@ -442,6 +443,8 @@ def compare_cases(base: dict[str, dict], new: dict[str, dict], min_ms: float, ou
                     f"{threshold:>6.0%}  {verdict}", slower)
             if verdict.startswith(("SLOWER", "faster")) and len(series) > 1:
                 out.add("Time", f"{'':<28}by series: " + ", ".join(series_ratios(b["reps"], n["reps"], series)[:3]))
+            if n["unjudged"]:
+                out.add("Time", f"{'':<28}timed only: no check judged its answer")
             lacking = [sum(w is None for w in e["whole"]) for e in (b, n)]
             if any(len(e["whole"]) > k for e, k in zip((b, n), lacking)) and any(lacking):
                 # One side has the whole process and a repetition of either side lacks it: no line

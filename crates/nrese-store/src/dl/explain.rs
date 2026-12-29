@@ -264,12 +264,20 @@ pub(crate) fn limit_claim(
         missing.push(("dl", "OWL 2 DL may have justifications beyond those given"));
     }
     for (source, why) in missing {
-        match mode {
-            JustificationMode::Core | JustificationMode::Union => {
-                status.unsound(source, why.to_owned());
-            }
-            _ => status.incomplete(source, why.to_owned()),
-        }
+        others_missing(status, mode, source, why.to_owned());
+    }
+}
+
+/// That justifications may be missing from an answer to `mode`, and `why` ([`limit_claim`]).
+pub(crate) fn others_missing(
+    status: &mut nrese_sparql::Completeness,
+    mode: JustificationMode,
+    source: &'static str,
+    why: String,
+) {
+    match mode {
+        JustificationMode::Core | JustificationMode::Union => status.unsound(source, why),
+        _ => status.incomplete(source, why),
     }
 }
 
@@ -310,7 +318,9 @@ impl crate::StoreService {
     /// doesn't hold. A statement the rules hold stays
     /// [`crate::StoreError::Incomplete`] when their search didn't reach its derivation and
     /// OWL 2 DL gives none: the rules hold more than OWL 2 DL reads (user rules), so OWL 2
-    /// DL's "doesn't hold" or "undecided" doesn't decide it.
+    /// DL's "doesn't hold" or "undecided" doesn't decide it. "Doesn't hold" is told where nothing
+    /// known may give the statement: no import that isn't loaded, where the regime reads imports;
+    /// else it is [`crate::StoreError::Incomplete`] too.
     pub fn explain_held(
         &self,
         program: impl Into<nrese_reasoner::RuleProgram>,
@@ -321,8 +331,18 @@ impl crate::StoreService {
         use crate::StoreError::Incomplete;
         scope.require_explanation_access()?;
         let program = program.into();
-        let (under_dl, _) = self.dl().mode_of(&program);
+        let (under_dl, user_rules) = self.dl().mode_of(&program);
+        let regime = match under_dl {
+            true => nrese_sparql::Regime::Owl2Dl,
+            false => nrese_sparql::Regime::of_ruleset(&program.name()),
+        };
         let snapshot = self.explanation_snapshot();
+        let undecided = || match self.not_held(&snapshot, regime)? {
+            None if user_rules => {
+                Err(self.unexplained(&snapshot, regime, "dl", super::query::USER_RULES))
+            }
+            told => Ok(told),
+        };
         let by_rules = match justify {
             Some(mode) => self
                 .justify_statement_at(&snapshot, under_dl, program, statement, mode)
@@ -334,13 +354,15 @@ impl crate::StoreService {
         let held = match by_rules {
             Ok(None) if under_dl => None,
             Err(Incomplete(held)) if under_dl => Some(held),
+            Ok(None) => return undecided(),
             decided => return decided,
         };
         let mode = justify.unwrap_or(JustificationMode::One);
         match (self.explain_dl_at(&snapshot, statement, mode), held) {
             (Ok(Some(dl)), _) => Ok(Some(HeldBecause::Dl(Box::new(dl)))),
             (Ok(None) | Err(Incomplete(_)), Some(held)) => Err(Incomplete(held)),
-            (dl, _) => dl.map(|_| None),
+            (Ok(None), None) => undecided(),
+            (Err(error), _) => Err(error),
         }
     }
 
@@ -348,9 +370,9 @@ impl crate::StoreService {
     /// of the asserted ontology's axioms entailing it, with where each was read from
     /// (the module docs); `None` if it doesn't hold. [`crate::StoreError::Incomplete`]
     /// where that isn't decided: the first entailment test stopped at a budget or the
-    /// engines didn't decide it, the statement isn't an OWL 2 DL axiom over the store's
-    /// terms, or a replica hasn't received the tests' terms yet. Refused to a reader who
-    /// doesn't see every graph (DL answers are only theirs).
+    /// engines didn't decide it, an import that isn't loaded may give it, the statement isn't an
+    /// OWL 2 DL axiom over the store's terms, or a replica hasn't received the tests' terms yet.
+    /// Refused to a reader who doesn't see every graph (DL answers are only theirs).
     pub fn explain_dl(
         &self,
         scope: &crate::ReadScope,
@@ -359,11 +381,24 @@ impl crate::StoreService {
         // Before any term is looked up: the refusal is the same whatever the statement, so
         // the reader can't tell a term of a hidden graph from one the store doesn't hold.
         scope.require_explanation_access()?;
-        self.explain_dl_at(
-            &self.explanation_snapshot(),
-            statement,
-            JustificationMode::One,
-        )
+        let snapshot = self.explanation_snapshot();
+        match self.explain_dl_at(&snapshot, statement, JustificationMode::One)? {
+            None => self.not_held(&snapshot, nrese_sparql::Regime::Owl2Dl),
+            held => Ok(held),
+        }
+    }
+
+    /// The answer for a statement nothing at `snapshot` gives: that it doesn't hold, but where an
+    /// import that isn't loaded may give it, which `regime` reads.
+    fn not_held<T>(
+        &self,
+        snapshot: &Snapshot,
+        regime: nrese_sparql::Regime,
+    ) -> crate::StoreResult<Option<T>> {
+        match super::query::import_beside(snapshot, Some(regime)) {
+            Some((source, why)) => Err(self.unexplained(snapshot, regime, source, why)),
+            None => Ok(None),
+        }
     }
 
     /// [`Self::explain_dl`] at `snapshot`, for a reader of every graph who asked for `mode`: one
@@ -376,21 +411,8 @@ impl crate::StoreService {
     ) -> crate::StoreResult<Option<DlExplanation>> {
         use nrese_rdf::NamedNodeRef;
         let started = Instant::now();
-        let undecided = |why: String| {
-            let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Dl);
-            status.incomplete("dl", why);
-            let claim = self.assess(
-                super::query::Revision::Committed(snapshot),
-                crate::service::Evidence::Service {
-                    status,
-                    verdict: None,
-                },
-            );
-            crate::StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
-                status: claim,
-                unresolved: Vec::new(),
-            }))
-        };
+        let undecided =
+            |why: String| self.unexplained(snapshot, nrese_sparql::Regime::Owl2Dl, "dl", why);
         let [s, p, o] = statement.map(|t| snapshot.lookup(t).map(TermId::raw));
         // A term the store doesn't hold can still be in an entailed statement (every
         // individual is an owl:Thing); the tests have no id to ask with.
@@ -462,24 +484,23 @@ impl crate::StoreService {
                 .decode(TermId::from_raw(t))
                 .map_or_else(|| format!("#{t}"), |term| term.to_string())
         };
-        let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Dl);
+        let mut open = Vec::new();
         if !justification.minimal || !justification.verified {
-            status.incomplete(
-                "dl",
+            open.push(
                 "the proof search stopped before proving minimality and verification".to_owned(),
             );
         }
         // An axiom the engines don't read may do alone what the set is found to need.
         let minimal = justification.minimal && doubt.is_none();
-        if let Some(why) = doubt {
-            status.incomplete("dl", why);
-        }
-        limit_claim(&mut status, mode, false, true);
+        open.extend(doubt);
         let claim = self.assess(
             super::query::Revision::Committed(snapshot),
-            crate::service::Evidence::Service {
-                status,
-                verdict: None,
+            crate::service::Evidence::Justified {
+                regime: nrese_sparql::Regime::Owl2Dl,
+                mode,
+                cut: false,
+                under_dl: true,
+                open,
             },
         );
         Ok(Some(DlExplanation {

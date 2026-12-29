@@ -14,6 +14,8 @@ unanswered = 3 # questions neither release answers
 "plain/witness" = { questions = 2, checksum = "f1715bd91d0f0217", with_rows = 0 }
 "owl2-ql/witness" = { questions = 4, checksum = "caeee37a04364377", with_rows = 2 }
 "owl2-dl/witness" = { questions = 2, checksum = "8e64484a5b886b5a", with_rows = 1 }
+"plain/witness-since-v1.5.2" = { questions = 10, checksum = "c13158966c101fe7", with_rows = 5 }
+"owl2-dl/witness-since-v1.5.2" = { questions = 60, checksum = "a61eaab6d1b0f80a", with_rows = 10 }
 "plain/service" = { questions = 9660, checksum = "da183fb4ad8817ec", with_rows = 4489 }
 "plain/replayed" = { questions = 9660, checksum = "b05df3bb11836ba5", with_rows = 4489 }
 "owl2-rl/replayed" = { questions = 9660, checksum = "088816fc0d2ef346", with_rows = 4489 }
@@ -32,11 +34,20 @@ unanswered = 3 # questions neither release answers
 "owl2-ql/random" = { questions = 1492, checksum = "7753e3cea84d6369", with_rows = 463 }
 
 # Single questions beside the drawn ones, each with its small store; `mode`: `plain`, or a regime. Asked and compared like any other.
+# `since`: the release that repaired it; `@128*(@` stands for 128 brackets; `times`: so many stores, each asked of both servers
+# of a release, for a fault that shows only now and then. A write to be refused has its question after it, which finds nothing.
 [witness]
 call-behind-a-filter-nobody-passes = { mode = "plain", data = "@prefix nrv: <urn:nrese:vector:> . :x :embedding '[1,0]'^^nrv:vector ; :o 1 . :y :embedding '[0,1]'^^nrv:vector ; :o 2 .", query = "PREFIX nrv: <urn:nrese:vector:> SELECT * { { SELECT * { ?x :embedding ?v . SERVICE nrv:search { ?v nrv:near '[1,0]'^^nrv:vector ; nrv:k 10 } SERVICE <http://127.0.0.1:9/query> { ?x :o ?o } } } FILTER(?x = :none) }" }
 a-search-and-a-score-in-an-exists = { mode = "owl2-ql", data = "@prefix luc: <http://www.ontotext.com/owlim/lucene#> . :C a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] . :a a :C ; :label 'alpha' . :b a :C ; :label 'beta' .", query = "PREFIX luc: <http://www.ontotext.com/owlim/lucene#> SELECT ?z { VALUES ?z { :a } FILTER EXISTS { ?z :p _:m ; luc:idx 'alpha' . :a :p _:m ; luc:score ?r } }" }
 a-search-and-a-score-in-a-not-exists = { mode = "owl2-ql", data = "@prefix luc: <http://www.ontotext.com/owlim/lucene#> . :C a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] . :a a :C ; :label 'alpha' . :b a :C ; :label 'beta' .", query = "PREFIX luc: <http://www.ontotext.com/owlim/lucene#> SELECT ?z { VALUES ?z { :a :b } FILTER NOT EXISTS { ?z :p _:m ; luc:idx 'alpha' . :a :p _:m ; luc:score ?r } }" }
 a-subquery-s-own-variable-by-an-answer-s-name = { mode = "owl2-dl", data = ":p a owl:ObjectProperty . :A a owl:Class . :D a owl:Class . :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :D ] . :a a :A . :d a :D . :e a owl:NamedIndividual ; :p :d .", query = "SELECT ?x ?z { ?x a :D . { SELECT ?z { ?z :p ?x } } }" }
+wkt-of-128-brackets = { mode = "plain", since = "v1.5.2", data = "", query = "PREFIX geo: <http://www.opengis.net/ont/geosparql#> PREFIX geof: <http://www.opengis.net/def/function/geosparql/> SELECT (geof:dimension('@127*GeometryCollection (@POINT(1 2@128*)@'^^geo:wktLiteral) AS ?d) {}" }
+wkt-of-129-brackets = { mode = "plain", since = "v1.5.2", data = "", query = "PREFIX geo: <http://www.opengis.net/ont/geosparql#> PREFIX geof: <http://www.opengis.net/def/function/geosparql/> SELECT (geof:dimension('@128*GeometryCollection (@POINT(1 2@129*)@'^^geo:wktLiteral) AS ?d) {}" }
+gml-of-128-elements = { mode = "plain", since = "v1.5.2", data = "", query = "PREFIX geo: <http://www.opengis.net/ont/geosparql#> PREFIX geof: <http://www.opengis.net/def/function/geosparql/> SELECT (geof:dimension('@63*<MultiGeometry><geometryMember>@<Point><pos>1 2</pos></Point>@63*</geometryMember></MultiGeometry>@'^^geo:gmlLiteral) AS ?d) {}" }
+gml-of-130-elements = { mode = "plain", since = "v1.5.2", data = "", query = "PREFIX geo: <http://www.opengis.net/ont/geosparql#> PREFIX geof: <http://www.opengis.net/def/function/geosparql/> SELECT (geof:dimension('@64*<MultiGeometry><geometryMember>@<Point><pos>1 2</pos></Point>@64*</geometryMember></MultiGeometry>@'^^geo:gmlLiteral) AS ?d) {}" }
+stored-wkt-about-the-limit = { mode = "plain", since = "v1.5.2", data = "@prefix geo: <http://www.opengis.net/ont/geosparql#> . :plain geo:asWKT 'POINT(1 2)'^^geo:wktLiteral . :deep geo:asWKT '@127*GeometryCollection (@POINT(1 2@128*)@'^^geo:wktLiteral . :deeper geo:asWKT '@128*GeometryCollection (@POINT(1 2@129*)@'^^geo:wktLiteral .", query = "PREFIX geo: <http://www.opengis.net/ont/geosparql#> SELECT ?x { :plain geo:sfIntersects ?x }" }
+a-contradiction-beside-a-key = { mode = "owl2-dl", since = "v1.5.2", times = 10, data = "", write = "INSERT DATA { :s a owl:NamedIndividual , :SF . :y a owl:NamedIndividual , :F ; :d 2 ; :e 7 . :x a owl:NamedIndividual , :TH ; :d 1 ; :e 7 . :R a owl:ObjectProperty , owl:FunctionalProperty . :T a owl:ObjectProperty . :d a owl:DatatypeProperty . :e a owl:DatatypeProperty . :H a owl:Class . :F a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :T ; owl:allValuesFrom [ a owl:Class ; owl:complementOf :H ] ] . :SF a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :R ; owl:someValuesFrom :F ] . :TH a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :T ; owl:someValuesFrom :H ] . :s :R :x . owl:Thing owl:hasKey ( :d :e ) . }", query = "SELECT ?v { ?v a :F }" }
+two-that-share-one-value-of-a-key = { mode = "owl2-dl", since = "v1.5.2", times = 10, data = ":x a owl:NamedIndividual , :D , :E . :y a owl:NamedIndividual , :D , :E . :a a owl:NamedIndividual , :P . :z a owl:NamedIndividual , :P . owl:Thing owl:hasKey ( :d :e ) . :d a owl:DatatypeProperty . :e a owl:DatatypeProperty . :p a owl:ObjectProperty . :B a owl:Class . :D a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom [ a rdfs:Datatype ; owl:onDatatype xsd:integer ; owl:withRestrictions ( [ xsd:minInclusive 5 ] [ xsd:maxInclusive 5 ] ) ] ] . :E a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :e ; owl:someValuesFrom xsd:integer ] . :P a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] . :x owl:differentFrom :y .", query = "SELECT ?v { ?v a :D }", consistency = true }
 
 # Known differences with the candidate's exact answer. `against`: the releases that show it. `planted`: what the candidate
 # is asked in place of `query`, so it shows against every release and proves that the run can see a loss.
@@ -54,3 +65,11 @@ row-lost-in-service = { new = "complete, 0 rows e3b0c442", data = ":rex a :Dog .
 says = "Under owl2-dl, a subquery's variable that it doesn't return is another than the query's of the same name. An answer that lacks rows by the mix-up is no longer called complete."
 ground = "https://www.w3.org/TR/sparql11-query/#variableScope"
 cases = { "owl2-dl/witness/a-subquery-s-own-variable-by-an-answer-s-name#q" = "sound-only, 1 rows 64293d1e" }
+
+[[entry]]
+says = "Where the data import an ontology that is not loaded, the lists of classes and types are no longer called complete: what it would add is not known. The entries stay."
+ground = "https://www.w3.org/TR/owl2-syntax/#Imports"
+input = "owl2-dl/w3c"
+word = "complete -> sound-only"
+number = 24
+checksum = "fc8b7d0b3b1bf317"

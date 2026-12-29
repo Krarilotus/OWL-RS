@@ -369,7 +369,7 @@ class Survives(fixture.Repo):
         for tier, env, want in (("push", {"NRESE_GATE_START_S": "2400", "NRESE_GATE_MAX_S": "3000"}, 40),
                                 ("push", {"NRESE_GATE_START_S": "100", "NRESE_GATE_MAX_S": "100"}, 2),
                                 ("push", {"NRESE_GATE_START_S": "0", "NRESE_GATE_MAX_S": "10"}, 1),
-                                ("windows", {}, 141)):  # 10,800 s less 39 min; its window is 30 min
+                                ("windows", {}, 135)):  # 10,800 s less 45 min; its window is 30 min
             with self.subTest(tier=tier, **env):
                 self.stands(f"gate-{len(self.sent()) + 1}", "blocked")
                 _, said = self.call(tier, NRESE_GATE_RERUN="1", **env)

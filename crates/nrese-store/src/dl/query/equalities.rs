@@ -2,9 +2,19 @@
 
 use super::*;
 
-/// Whether `snapshot` holds `owl:sameAs` between two different terms.
-pub(super) fn equal_terms(snapshot: &Snapshot) -> bool {
-    Equalities::of(snapshot).is_some_and(|equalities| equalities.any())
+/// Whether `snapshot` holds `owl:sameAs` between two different terms; for a reader of some graphs
+/// (`own`), in their view.
+pub(super) fn equal_terms(snapshot: &Snapshot, own: Option<&Own<'_>>) -> bool {
+    let Some(own) = own else {
+        return Equalities::of(snapshot).is_some_and(|equalities| equalities.any());
+    };
+    let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into());
+    same_as.is_some_and(|p| {
+        let pattern = any_graph(None, Some(p), None);
+        let differ = |q: nrese_engine::EncodedQuad| q.object != q.subject;
+        let inferred = || snapshot.quads_for_pattern_in(ReadModel::Inferred, &pattern);
+        own.stated(pattern).any(differ) || (own.sees_inferred() && inferred().any(differ))
+    })
 }
 
 /// Which terms a snapshot holds equal to another, its own pending ones too. Where it reads

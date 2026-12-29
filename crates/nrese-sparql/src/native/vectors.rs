@@ -42,6 +42,8 @@ use crate::results::QueryEvaluationError;
 
 use super::{Context, NativeResult, Solutions};
 
+mod known;
+
 /// The virtual endpoint.
 pub(super) const SEARCH: &str = "urn:nrese:vector:search";
 
