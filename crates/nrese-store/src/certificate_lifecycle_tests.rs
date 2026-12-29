@@ -2210,6 +2210,69 @@ fn a_dl_witness_search_is_shared_when_the_last_ill_typed_literal_is_removed() {
     assert!(status(&store, READ).starts_with("complete"));
 }
 
+/// Spec (*OWL 2 Direct Semantics*: annotations have no meaning; *Mapping to RDF* Table 10: which
+/// statements are annotations): outside `owl2-dl` a literal of no value counts where an axiom
+/// holds it. The value of a property nothing declares is a data assertion's, but for a header's
+/// and an annotated axiom's.
+#[test]
+fn a_literal_of_no_value_counts_where_an_axiom_holds_it() {
+    let bad = "\"abc\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let mut wrong = Vec::new();
+    for (case, data, counts) in [
+        ("a label", format!(":a rdfs:label {bad} ."), false),
+        (
+            "an annotation property",
+            format!(":p a owl:AnnotationProperty . :a :p {bad} ."),
+            false,
+        ),
+        (
+            "a data property",
+            format!(":p a owl:DatatypeProperty . :a :p {bad} ."),
+            true,
+        ),
+        ("an undeclared property", format!(":a :p {bad} ."), true),
+        (
+            "a header by an undeclared property",
+            format!(":o a owl:Ontology ; :p {bad} ."),
+            false,
+        ),
+        (
+            "an annotated axiom",
+            format!(
+                ":A rdfs:subClassOf :B . _:x a owl:Axiom ; owl:annotatedSource :A ; \
+                 owl:annotatedProperty rdfs:subClassOf ; owl:annotatedTarget :B ; :p {bad} ."
+            ),
+            false,
+        ),
+        (
+            "a restriction's value",
+            format!(
+                ":p a owl:DatatypeProperty . :A rdfs:subClassOf \
+                 [ a owl:Restriction ; owl:onProperty :p ; owl:hasValue {bad} ] ."
+            ),
+            true,
+        ),
+        (
+            "a label and a data property",
+            format!(":p a owl:DatatypeProperty . :a rdfs:label {bad} ; :p {bad} ."),
+            true,
+        ),
+    ] {
+        // Whether the list of classes is complete: beside a number, which no case minds, and beside
+        // the literal.
+        let told = [data.replace("abc", "29"), data].map(|data| {
+            let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+            commit(&pipeline(&store, ReasoningMode::Owl2Rl), &data);
+            let report = store.classify(&crate::ReadScope::All).expect("the classes");
+            report.complete()
+        });
+        if told != [true, !counts] {
+            wrong.push(format!("{case}: {told:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Even if the tableau finds a model, the commit gate must withhold consistency when its
 /// RDF data contain an ill-typed literal. The real tableau also has its own approximation guard.
 #[test]
