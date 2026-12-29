@@ -27,6 +27,7 @@ use regex_automata::{Input, meta};
 use regex_syntax::hir::HirKind;
 
 use self::fixed::Told;
+pub(super) use self::read::refused_as_written;
 use crate::{CancellationToken, Resources};
 
 /// How large one regular expression may be; 0 is no limit.

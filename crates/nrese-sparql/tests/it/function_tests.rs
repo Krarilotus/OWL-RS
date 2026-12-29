@@ -290,6 +290,13 @@ fn a_cast_from_a_string_collapses_its_white_space() {
 /// How many of the two resources labelled "word" and "two words" `condition` keeps, a FILTER
 /// over their label `?l`; or the query's error.
 fn labels_kept(condition: &str) -> Result<usize, String> {
+    rows_over_labels(&format!(
+        "SELECT ?s {{ ?s <http://example.org/label> ?l FILTER({condition}) }}"
+    ))
+}
+
+/// The number of rows `text` gives over the two labels, or its error.
+fn rows_over_labels(text: &str) -> Result<usize, String> {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
     let iri =
@@ -300,9 +307,8 @@ fn labels_kept(condition: &str) -> Result<usize, String> {
         tx.insert(nrese_rdf::Quad::new(iri(subject), iri("label"), label, graph).as_ref());
     }
     tx.commit().unwrap();
-    let text = format!("SELECT ?s {{ ?s <http://example.org/label> ?l FILTER({condition}) }}");
     let query = SparqlParser::new()
-        .parse_query(&text)
+        .parse_query(text)
         .unwrap_or_else(|e| panic!("{e}: {text}"));
     let snapshot = engine.snapshot();
     match evaluate_query(&snapshot, &query, &QueryOptions::default()) {
@@ -377,6 +383,32 @@ fn a_pattern_within_the_size_limit_is_matched_and_an_invalid_one_is_an_error() {
     ] {
         assert_eq!(labels_kept(condition), Ok(kept), "{condition}");
     }
+    // One with what no search here can do is refused before a row is read, wherever it stands in the
+    // query; from the data it is an error of its row, also where the row is one that a join leaves out.
+    for condition in [
+        r#"REGEX(?l, "(o)\\1")"#,
+        r#"COALESCE(REGEX(?l, "(o)\\1"), true)"#,
+        r#"?l = "word" || REGEX(?l, "(?=w)")"#,
+        r#"REPLACE(?l, "[[:alpha:]]", "x") = "x""#,
+        r#"EXISTS { ?s ?p ?o FILTER REGEX(?o, "(o)\\1") }"#,
+        r#"?l = "none" && REGEX(?l, "o*+")"#,
+    ] {
+        let refused = labels_kept(condition).unwrap_err();
+        assert!(
+            refused.starts_with("not supported: a REGEX or REPLACE"),
+            "{condition}: {refused}"
+        );
+    }
+    for (condition, kept) in [
+        (r#"REGEX(?l, CONCAT("(o)", "\\1"))"#, 0),
+        (r#"COALESCE(REGEX(?l, CONCAT("(o)", "\\1")), true)"#, 2),
+        (r#"REGEX(?l, "(o)\\1", "q")"#, 0),
+    ] {
+        assert_eq!(labels_kept(condition), Ok(kept), "{condition}");
+    }
+    let left_out = "SELECT ?s { { SELECT ?s ?l { ?s <http://example.org/label> ?l ; <urn:none> ?x } } \
+                    VALUES ?p { \"(o)\\\\1\" } FILTER REGEX(?l, ?p) }";
+    assert_eq!(rows_over_labels(left_out), Ok(0));
     // So is one with an unknown flag, however long it is.
     for (pattern, flags) in [
         (".".repeat((1 << 17) + 1), "zq"),

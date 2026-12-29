@@ -1098,6 +1098,13 @@ fn unsupported_part(pattern: &GraphPattern) -> Option<String> {
     if supported(pattern) {
         return None;
     }
+    let refused = pattern.find_local(|node| match node {
+        nrese_sparql_syntax::visit::Node::Expression(expr) => pattern::refused_as_written(expr),
+        nrese_sparql_syntax::visit::Node::Pattern(_) => None,
+    });
+    if let Some(refused) = refused {
+        return Some(format!("a REGEX or REPLACE whose pattern {refused}"));
+    }
     let text = pattern.to_string();
     Some(format!(
         "the pattern {}",

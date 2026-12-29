@@ -26,7 +26,8 @@ use nrese_xsd::{
 use super::calendar;
 use super::numeric::{Numeric, Operator};
 use super::pattern::{
-    Matcher, Pattern, PatternError, PatternLimits, Patterns, names_a_group, xpath_replacement,
+    Matcher, Pattern, PatternError, PatternLimits, Patterns, names_a_group, refused_as_written,
+    xpath_replacement,
 };
 use super::value::{
     Value, boolean_term, canonical, compare_rel, effective_boolean, equals, is_lang_string,
@@ -61,6 +62,7 @@ pub(crate) fn supported(expr: &Expression) -> bool {
         // evaluator can't answer either.
         Expression::FunctionCall(function, args) => {
             args.iter().all(supported)
+                && refused_as_written(expr).is_none()
                 && (matches!(
                     function,
                     Function::Str

@@ -8,6 +8,9 @@ use regex_syntax::hir::{
     self, Capture, Class, ClassUnicode, ClassUnicodeRange, Hir, HirKind, Repetition,
 };
 
+use nrese_rdf::vocab::xsd;
+use nrese_sparql_syntax::algebra::{Expression, Function};
+
 use super::{PatternError, PatternLimit};
 
 /// How deep the parts of a pattern may nest: the library's recursions follow it.
@@ -65,6 +68,36 @@ pub(super) fn read(
     let Node { hir, .. } = xpath::read(text, flags, DEEPEST, &mut reader)?;
     let groups = reader.groups;
     Ok(Read { hir, groups })
+}
+
+/// The longest pattern that [`construct`] looks at: what reading it holds isn't charged.
+const JUDGED: usize = 4 << 10;
+
+/// What a pattern written in a query has that is refused by its name, whatever the rows: such a query is
+/// told before it runs, so that no plan decides whether a row meets it.
+fn construct(text: &str, letters: &str) -> Option<PatternError> {
+    let none = text.len() > JUDGED || !text.contains(['\\', '[', '?', '+']);
+    let flags = flags(letters).filter(|_| !none)?;
+    let read = read(text, flags, 1 << 20, &mut |_| Ok(()), &|| false);
+    read.err()
+        .filter(|error| matches!(error, PatternError::Construct(_)))
+}
+
+/// Why the pattern that a `REGEX` or `REPLACE` is written with is refused by name, if it is.
+pub(in crate::native) fn refused_as_written(expr: &Expression) -> Option<PatternError> {
+    let (pattern, flags) = match expr {
+        Expression::FunctionCall(Function::Regex, args) => (args.get(1), args.get(2)),
+        Expression::FunctionCall(Function::Replace, args) => (args.get(1), args.get(3)),
+        _ => return None,
+    };
+    let written = |arg: &'_ Expression| match arg {
+        Expression::Literal(l) if l.language().is_none() && l.datatype() == xsd::STRING => {
+            Some(l.value().to_owned())
+        }
+        _ => None,
+    };
+    let flags = flags.map_or(Some(String::new()), written)?;
+    construct(&written(pattern?)?, &flags)
 }
 
 struct Reader<'a> {
