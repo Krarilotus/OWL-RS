@@ -177,6 +177,9 @@ type Planning<'p> =
 /// to order, three to join so).
 const NOT_COUNTED: u64 = u64::MAX;
 
+/// The most patterns whose counts a query keeps ([`Context::counted`]), some 1.2 KB.
+const COUNTS_KEPT: usize = 16;
+
 /// Rows of the first pattern in the first (and smallest) morsel of a basic graph pattern
 /// under LIMIT.
 const MIN_MORSEL: usize = 1024;
@@ -680,10 +683,11 @@ pub(crate) fn delete_insert<'w>(
     let as_written = search::as_written(&pattern, options);
     let found = sideways::calls(&pattern);
     let ctx = Context::in_mode(snapshot, options, using, base, as_written, found);
-    let pattern = match as_written {
+    let mut pattern = match as_written {
         true => pattern,
         false => optimised(pattern, &mut Vec::new(), &ctx)?,
     };
+    search::in_place(&mut pattern, &ctx);
     ctx.check_scoped_operators(&pattern)?;
     let solutions = ctx.eval(&pattern)?;
     let mut changes = QuadChanges::new(&Arc::new(writes.part()), writable);
@@ -874,7 +878,7 @@ fn native_pattern<'q>(
 ) -> Result<NativePattern<'q>, QueryEvaluationError> {
     let (_, form) = pattern_and_form(query);
     let mut rewrites = Vec::new();
-    let (pattern, ql_report) = semantic_pattern(&ctx.snapshot, query, options, &mut rewrites)?;
+    let (mut pattern, ql_report) = semantic_pattern(&ctx.snapshot, query, options, &mut rewrites)?;
     let template_supported = match &form {
         Form::Construct(template) => template.iter().all(supported_template_triple),
         _ => true,
@@ -884,6 +888,7 @@ fn native_pattern<'q>(
             unsupported_part(&pattern).unwrap_or_else(|| "a construct of the query".to_owned()),
         ));
     }
+    search::in_place(&mut pattern, ctx);
     // The query's own pattern is copied only where a step below changes it: a copy and its
     // drop were about 0.8k of a one-row lookup's instructions (11 November 2026). Canonical
     // answers rewrite every constant, or refuse ([`Context::canonical_query`]).
@@ -1052,8 +1057,8 @@ fn optimised<'q>(
 thread_local! {
     /// The rewrite passes [`optimise`] ran on this thread.
     static PASSES_RUN: Cell<usize> = const { Cell::new(0) };
-    /// The patterns [`Context::bgp`] counted on this thread (exact or within a hint's ranges).
-    static BGP_ESTIMATES: Cell<usize> = const { Cell::new(0) };
+    /// The patterns that the index was asked to count on this thread ([`Context::counted`], [`Context::count_ranges`]).
+    static INDEX_COUNTS: Cell<usize> = const { Cell::new(0) };
     /// The lists [`Context::overlaps`] read on this thread ([`Context::read_list`]).
     static LIST_READS: Cell<usize> = const { Cell::new(0) };
     /// The column reads [`Context::scan`] made on this thread (its column path).
@@ -1081,10 +1086,10 @@ thread_local! {
 #[cfg(test)]
 type DistinctAsked = Box<dyn Fn(u64)>;
 
-/// One more pattern counted by [`Context::bgp`] ([`BGP_ESTIMATES`]).
+/// One more pattern that the index was asked to count ([`Context::counted`], [`INDEX_COUNTS`]).
 #[cfg(test)]
-fn bgp_estimated() {
-    BGP_ESTIMATES.set(BGP_ESTIMATES.get() + 1);
+fn index_asked() {
+    INDEX_COUNTS.set(INDEX_COUNTS.get() + 1);
 }
 
 /// The lists read on this thread so far ([`LIST_READS`]).
@@ -1747,6 +1752,8 @@ struct Context<'a> {
     /// and order, charged to `budget` and freed with the query: a pattern planned again (an
     /// EXISTS per outer key) walks once, though a view keeps nothing beyond the query.
     distinct_counts: RefCell<ChargedMap<(QuadPattern, Permutation), Option<u64>>>,
+    /// The patterns counted last, each with its count ([`Self::counted`]): of one size, so not charged.
+    counts: RefCell<Vec<(QuadPattern, u64)>>,
     /// Stored terms decoded for expressions, orders and aggregates (EXPLAIN's `decoded`;
     /// the output's aren't counted).
     decodes: AtomicU64,
@@ -2062,6 +2069,7 @@ impl<'a> Context<'a> {
                 1,
             )),
             distinct_counts: RefCell::new(ChargedMap::new(Arc::clone(&budget))),
+            counts: RefCell::default(),
             decodes: AtomicU64::new(0),
             numbers: RefCell::default(),
             since: RefCell::default(),
@@ -3229,8 +3237,8 @@ impl<'a> Context<'a> {
             GraphPattern::Minus { left, right } => {
                 let mut left = self.eval(left)?;
                 let right = match self.looked_up(&left, right)? {
-                    Some(found) => found,
-                    None => self.eval(right)?,
+                    exists::Looked::Found(found) => found,
+                    _ => self.eval(right)?,
                 };
                 let (lk, rk) = shared_columns(&left, &right);
                 if lk.is_empty() {
@@ -3851,8 +3859,6 @@ impl<'a> Context<'a> {
                 scans
                     .iter()
                     .map(|s| {
-                        #[cfg(test)]
-                        bgp_estimated();
                         let hinted = match &s.slots[2] {
                             Slot::Var(object) if s.in_default_graph() && !s.repeats_variable() => {
                                 hints
@@ -3867,9 +3873,7 @@ impl<'a> Context<'a> {
                             }
                             _ => None,
                         };
-                        hinted.unwrap_or_else(|| {
-                            self.snapshot.estimate_in(self.model, &s.quad_pattern())
-                        })
+                        hinted.unwrap_or_else(|| self.counted(s))
                     })
                     .min()
                     .unwrap_or(0)
@@ -3892,9 +3896,7 @@ impl<'a> Context<'a> {
                 ) else {
                     continue;
                 };
-                #[cfg(test)]
-                bgp_estimated();
-                let rows = self.snapshot.estimate_in(self.model, &s.quad_pattern());
+                let rows = self.counted(s);
                 if !condition.worth_a_pass(&self.snapshot, rows)
                     || (scans.len() > 1
                         && rows
@@ -3960,15 +3962,11 @@ impl<'a> Context<'a> {
                 if !counted {
                     return NOT_COUNTED;
                 }
-                #[cfg(test)]
-                bgp_estimated();
                 match ranged {
                     // One pattern: nothing to order, and the ranges are read once anyway.
-                    Some(_) if scans.len() == 1 => {
-                        self.snapshot.estimate_in(self.model, &s.quad_pattern())
-                    }
+                    Some(_) if scans.len() == 1 => self.counted(s),
                     Some((permutation, ranges)) => self.count_ranges(s, *permutation, ranges),
-                    None => self.snapshot.estimate_in(self.model, &s.quad_pattern()),
+                    None => self.counted(s),
                 }
             })
             .collect();
@@ -4501,18 +4499,39 @@ impl<'a> Context<'a> {
                 .collect();
             return self.filter_among(result, filters, &bound);
         }
-        self.stated_from(result, triples, filters)
+        self.stated_from(result, triples, Vec::new(), filters)
     }
 
-    /// [`Self::bgp_from`] of stored statements, whatever the predicates.
+    /// The matches of `scan`, for planning. The index is asked once for a pattern that one step after another
+    /// plans with, an `EXISTS` for each value too: the last [`COUNTS_KEPT`] are kept.
+    fn counted(&self, scan: &ScanPattern) -> u64 {
+        let pattern = scan.quad_pattern();
+        let mut counts = self.counts.borrow_mut();
+        if let Some((_, count)) = counts.iter().rev().find(|(known, _)| *known == pattern) {
+            return *count;
+        }
+        #[cfg(test)]
+        index_asked();
+        let count = self.snapshot.estimate_in(self.model, &pattern);
+        match counts.len() {
+            0 => counts.reserve_exact(COUNTS_KEPT),
+            COUNTS_KEPT => _ = counts.remove(0),
+            _ => {}
+        }
+        counts.push((pattern, count));
+        count
+    }
+
+    /// [`Self::bgp_from`] of stored statements, whatever the predicates; `scans`: the first of them, prepared.
     fn stated_from(
         &self,
         mut result: Solutions,
         triples: &[TriplePattern],
+        mut scans: Vec<ScanPattern>,
         filters: &mut Vec<(&Expression, Vec<Variable>)>,
     ) -> NativeResult<Solutions> {
-        let mut scans = Vec::with_capacity(triples.len());
-        for triple in triples {
+        scans.reserve_exact(triples.len() - scans.len());
+        for triple in &triples[scans.len()..] {
             match self.scan_pattern(triple) {
                 Some(scan) => scans.push(scan),
                 None => {
@@ -4535,10 +4554,7 @@ impl<'a> Context<'a> {
                 }
             }
         }
-        let counts: Vec<u64> = scans
-            .iter()
-            .map(|s| self.snapshot.estimate_in(self.model, &s.quad_pattern()))
-            .collect();
+        let counts: Vec<u64> = scans.iter().map(|s| self.counted(s)).collect();
         // A conjunct runs once its variables are bound: by a scan, or by the seed where no
         // row leaves them unbound (a column alone isn't enough: an OPTIONAL may have left
         // it empty).
@@ -4665,6 +4681,8 @@ impl<'a> Context<'a> {
         permutation: Permutation,
         ranges: &[(TermId, TermId)],
     ) -> u64 {
+        #[cfg(test)]
+        index_asked();
         let pattern = scan.quad_pattern();
         let count = |&(low, high): &(TermId, TermId)| {
             self.snapshot

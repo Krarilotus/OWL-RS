@@ -2952,6 +2952,104 @@ fn a_same_as_statement_elsewhere_leaves_a_node_its_own_name() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec: a search's score is the one written on its own node. Two searches on two names keep theirs whatever the order
+/// of their four statements, also where both names get one value: from outside, by a `BIND` or out of an `OPTIONAL`, in
+/// a `LATERAL`, an `EXISTS` or joined, with the OWL 2 QL rewriting and without it, and where it makes the names one.
+#[test]
+fn two_searches_keep_their_scores_in_any_order_of_their_statements() {
+    let owl = "http://www.w3.org/2002/07/owl#";
+    let labels = [
+        ("a", "alpha"),
+        ("a", "beta gamma delta"),
+        ("b", "alpha one two"),
+        ("b", "beta"),
+    ];
+    let labels =
+        labels.map(|(node, label)| format!("<http://e/{node}> <http://e/label> \"{label}\" .\n"));
+    let snapshot = engine(&format!(
+        "{}<{owl}Thing> <http://www.w3.org/2000/01/rdf-schema#subClassOf> _:r .\n_:r {TYPE} <{owl}Restriction> .\n\
+         _:r <{owl}onProperty> <http://e/p> .\n_:r <{owl}someValuesFrom> <{owl}Thing> .\n",
+        labels.concat()
+    ))
+    .snapshot();
+    let ask = |text: &str, on: bool| {
+        let options = QueryOptions {
+            ql: ql(on),
+            ..QueryOptions::default()
+        };
+        evaluate(&snapshot, &parse(text).unwrap(), &options).map(|a| a.rows)
+    };
+    let score = |node: &str, word: &str| {
+        let rows = ask(
+            &format!("SELECT ?r {{ {node} luc:idx \"{word}\" ; luc:score ?r }}"),
+            false,
+        );
+        rows.unwrap().concat().concat()
+    };
+    let searches = [
+        "?x luc:idx \"alpha\" .",
+        "?x luc:score ?r .",
+        "?y luc:idx \"beta\" .",
+        "?y luc:score ?t .",
+    ];
+    let orders = (0..256).map(|n| [n % 4, n / 4 % 4, n / 16 % 4, n / 64]);
+    let orders: Vec<[usize; 4]> = orders
+        .filter(|order| (0..4).all(|i| order.contains(&i)))
+        .collect();
+    assert_eq!(orders.len(), 24);
+    let (mut asked, mut wrong) = (0, Vec::new());
+    for y in [":a", ":b"] {
+        let (r, t) = (score(":a", "alpha"), score(y, "beta"));
+        assert_eq!(r == t, y == ":b", "{r} and {t}");
+        for (order, one) in orders
+            .iter()
+            .flat_map(|order| [(order, false), (order, true)])
+        {
+            // One nameless successor makes both names one node.
+            let successor = if one { "?x :p _:m . ?y :p _:m" } else { "" };
+            let pattern = format!("{} {successor}", order.map(|i| searches[i]).join(" "));
+            let given = [
+                format!("VALUES (?x ?y) {{ (:a {y}) }}"),
+                format!("BIND(:a AS ?x) BIND({y} AS ?y)"),
+                format!("OPTIONAL {{ BIND(:a AS ?x) BIND({y} AS ?y) }}"),
+            ];
+            for given in &given {
+                let own = format!("FILTER(?r = {r} && ?t = {t})");
+                for (query, exists) in [
+                    (
+                        format!("SELECT ?r ?t {{ {given} LATERAL {{ {pattern} }} }}"),
+                        false,
+                    ),
+                    (format!("SELECT ?r ?t {{ {given} {{ {pattern} }} }}"), false),
+                    (
+                        format!("SELECT ?x {{ {given} FILTER EXISTS {{ {pattern} {own} }} }}"),
+                        true,
+                    ),
+                ] {
+                    for on in [false, true].into_iter().filter(|on| *on || !one) {
+                        let mut right = vec![vec![r.clone(), t.clone()]];
+                        if one && y == ":b" {
+                            right.clear();
+                        }
+                        let found = ask(&query, on);
+                        let same = match exists {
+                            true => found.as_ref().is_ok_and(|rows| rows.len() == right.len()),
+                            false => found.as_ref() == Ok(&right),
+                        };
+                        asked += 1;
+                        if !same {
+                            wrong
+                                .push(format!("rewriting {on}: {found:?}, not {right:?}: {query}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let first = &wrong[..wrong.len().min(6)];
+    assert!(wrong.is_empty(), "{} of {asked}: {first:#?}", wrong.len());
+}
+
 const RECORDS: &str = include_str!("ql_pattern/records.txt");
 
 /// Spec: the settings differential's QL records answer their oracle's rows, each on its
@@ -3189,4 +3287,93 @@ fn a_vector_search_keeps_no_label_apart_at_a_bind() {
             );
         }
     }
+}
+
+/// Spec: a value that a `LATERAL` puts in is read as if it were written there (docs/ops/http-api.md, Full-text search), so
+/// a search with two scores answers as the query with the values in it. And what is no search, a stored statement with a
+/// predicate of the vocabulary, changes nothing between searches that have one score each. Each in any order.
+#[test]
+fn a_value_put_in_leaves_two_searches_the_scores_they_have_with_it_written() {
+    let luc = "http://www.ontotext.com/owlim/lucene#";
+    let labels = [("a", "alpha"), ("a", "beta gamma delta"), ("b", "beta")];
+    let labels =
+        labels.map(|(node, label)| format!("<http://e/{node}> <http://e/label> \"{label}\" .\n"));
+    let snapshot = engine(&format!(
+        "{}<http://e/a> <{luc}snippet> <http://e/c> .\n<http://e/a> <{luc}idx> <http://e/c> .\n",
+        labels.concat()
+    ))
+    .snapshot();
+    let ask = |text: &str| {
+        let query = parse(text).unwrap();
+        let mut rows = evaluate(&snapshot, &query, &QueryOptions::default())
+            .map(|a| a.rows)
+            .unwrap();
+        rows.sort();
+        rows
+    };
+    let (x, y) = ("?x luc:idx \"alpha\" .", "?y luc:idx \"beta\" .");
+    let (mut asked, mut wrong) = (0, Vec::new());
+    for (statements, written) in [
+        (vec![x, y, "?x luc:score ?r .", "?x luc:score ?t ."], true),
+        (
+            vec![
+                x,
+                y,
+                "?x luc:score ?r .",
+                "?y luc:score ?t .",
+                "?x luc:score ?q .",
+            ],
+            true,
+        ),
+        (
+            vec![
+                x,
+                y,
+                "?x luc:score ?r .",
+                "?y luc:score ?t .",
+                "?x luc:snippet :c .",
+            ],
+            false,
+        ),
+        (
+            vec![
+                x,
+                y,
+                "?x luc:score ?r .",
+                "?y luc:score ?t .",
+                "?x luc:idx :c .",
+            ],
+            false,
+        ),
+    ] {
+        let n = statements.len();
+        for order in 0..n.pow(n as u32) {
+            let order: Vec<usize> = (0..n).map(|i| order / n.pow(i as u32) % n).collect();
+            if !(0..n).all(|i| order.contains(&i)) {
+                continue;
+            }
+            let pattern: Vec<&str> = order.iter().map(|i| statements[*i]).collect();
+            let pattern = pattern.join(" ");
+            for node in [":a", ":b"] {
+                let put_in = format!(
+                    "SELECT ?r ?t {{ VALUES (?x ?y) {{ (:a {node}) }} LATERAL {{ {pattern} }} }}"
+                );
+                let right = match written {
+                    true => pattern.replace("?x", ":a").replace("?y", node),
+                    // By the names each has its own score, in whatever order.
+                    false => format!("{x} ?x luc:score ?r . {y} ?y luc:score ?t .")
+                        .replace("?x", ":a")
+                        .replace("?y", node),
+                };
+                let (found, right) = (ask(&put_in), ask(&format!("SELECT ?r ?t {{ {right} }}")));
+                asked += 1;
+                if found != right {
+                    wrong.push(format!("{found:?}, not {right:?}: {put_in}"));
+                }
+            }
+        }
+    }
+    assert_eq!(asked, 2 * (24 + 3 * 120));
+    let first = &wrong[..wrong.len().min(6)];
+    assert!(wrong.is_empty(), "{} of {asked}: {first:#?}", wrong.len());
 }
