@@ -65,3 +65,8 @@ row-lost-in-service = { new = "complete, 0 rows e3b0c442", data = ":rex a :Dog .
 says = "Under owl2-dl, a subquery's variable that it doesn't return is another than the query's of the same name. An answer that lacks rows by the mix-up is no longer called complete."
 ground = "https://www.w3.org/TR/sparql11-query/#variableScope"
 cases = { "owl2-dl/witness/a-subquery-s-own-variable-by-an-answer-s-name#q" = "sound-only, 1 rows 64293d1e" }
+
+[[entry]]
+says = "Under owl2-dl, a store that holds an impossible value of xsd:ENTITY, xsd:ENTITIES or xsd:NOTATION is no longer called consistent, nor a read of it complete."
+ground = "https://www.w3.org/TR/xmlschema11-2/#ENTITY"
+cases = { "owl2-dl/grid/xsd:NOTATION/stated-impossible#persons" = "sound-only, 1 rows 4fa6315f", "owl2-dl/grid/xsd:NOTATION/stated-impossible#ask-value" = "sound-only, 1 rows a314fedb", "owl2-dl/grid/xsd:NOTATION/stated-impossible#values" = "sound-only, 1 rows e7300122", "owl2-dl/grid/xsd:NOTATION/stated-impossible#consistency" = "unknown, 0 rows e3b0c442", "owl2-dl/grid/xsd:ENTITY/stated-impossible#persons" = "sound-only, 1 rows 4fa6315f", "owl2-dl/grid/xsd:ENTITY/stated-impossible#ask-value" = "sound-only, 1 rows a314fedb", "owl2-dl/grid/xsd:ENTITY/stated-impossible#values" = "sound-only, 1 rows dd056e35", "owl2-dl/grid/xsd:ENTITY/stated-impossible#consistency" = "unknown, 0 rows e3b0c442", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#persons" = "sound-only, 1 rows 4fa6315f", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#ask-value" = "sound-only, 1 rows a314fedb", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#values" = "sound-only, 1 rows 75c8e86b", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#consistency" = "unknown, 0 rows e3b0c442" }

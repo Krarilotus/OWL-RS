@@ -256,7 +256,7 @@ impl Value {
 }
 
 /// Whether `lexical` is no form of the datatype `iri`, one of XML Schema 1.1 outside the map;
-/// `false` too for a datatype whose forms aren't read here (`xsd:NOTATION`, `rdf:JSON`).
+/// `false` too for a datatype whose forms aren't read here (`rdf:JSON`).
 pub fn is_ill_typed_outside_map(iri: &str, lexical: &str) -> bool {
     // A form its parser takes is valid. One it refuses may only be past what is represented, so
     // it is read again with its numbers shortened.
@@ -287,10 +287,12 @@ pub fn is_ill_typed_outside_map(iri: &str, lexical: &str) -> bool {
         Some("duration") => bad_duration::<crate::Duration>(lexical),
         Some("yearMonthDuration") => bad_duration::<crate::YearMonthDuration>(lexical),
         Some("dayTimeDuration") => bad_duration::<crate::DayTimeDuration>(lexical),
-        Some("ID" | "IDREF") => !text::is_ncname(lexical),
-        Some("IDREFS") => !lexical.split(' ').all(text::is_ncname),
+        Some("ID" | "IDREF" | "ENTITY") => !text::is_ncname(lexical),
+        Some("IDREFS" | "ENTITIES") => !lexical.split(' ').all(text::is_ncname),
         Some("NMTOKENS") => !lexical.split(' ').all(text::is_nmtoken),
-        Some("QName") => lexical.split(':').count() > 2 || !lexical.split(':').all(text::is_ncname),
+        Some("QName" | "NOTATION") => {
+            lexical.split(':').count() > 2 || !lexical.split(':').all(text::is_ncname)
+        }
         _ => false,
     }
 }

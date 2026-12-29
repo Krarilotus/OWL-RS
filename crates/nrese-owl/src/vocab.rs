@@ -33,7 +33,9 @@ pub use nrese_xsd::owl::DATA_IRIS;
 pub use nrese_xsd::owl::VALUED_DATATYPES;
 
 /// Whether an impossible literal of the datatype `iri` outside the map is noticed, or there is
-/// none: any text may be a form of a user's own, not of another name of `xsd:` or `rdf:`.
+/// none: any text may be a form of a user's own, not of another name of `xsd:` or `rdf:`. Not said
+/// of `xsd:ENTITY`, `xsd:ENTITIES` and `xsd:NOTATION`: which of their forms have a value, a document
+/// declares for the first two and a schema for the third.
 pub(crate) fn literals_judged(iri: &str) -> bool {
     !(iri.starts_with(XSD) || iri.starts_with(RDF))
         || iri == concat!(namespace!(XSD), "error")
