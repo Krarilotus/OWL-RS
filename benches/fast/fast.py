@@ -1693,6 +1693,10 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
             record["status"] = QUERY_MEMORY_LIMIT
         elif any(r["ok"] is False for r in record["routes"] + [r for o in observations for r in o.get("routes", [])]):
             record["status"] = "off-route"
+    if record["status"] in ("ok", "off-route") and all(c["ok"] is None for c in record["checks"]):
+        # No check, or none that this run could read. A family's own case may lack the reason too.
+        record["notes"].append(cases_registry.timed_only(
+            case, f"its checks went unread, {record['checks'][0]['note']}" if record["checks"] else ""))
     record["expected_outcome"] = wanted
     record["verdict"] = verdict(case, record)
     record["result"] = slim(result)
@@ -2621,7 +2625,8 @@ def suite_rows(report: dict, cases: list[dict]) -> list:
                       else "ok" if o.get("exit") == 0 else "failed")
             note = "; ".join([f"page cache {o['identity']['cache']}",
                               *(f"{q} refused at its memory limit" for q in sorted(refused)),
-                              *(f"{c['path']} {c['got']} (expected {c['expected']})" for c in checks)])
+                              *(f"{c['path']} {c['got']} (expected {c['expected']})" for c in checks),
+                              *(n for n in record.get("notes", []) if n.startswith("timed only"))])
             rows.append(Result(**where, item=" ".join([case["name"], *sweep[o["identity"]["sweep"]]]),
                                status=status, ms="" if o.get("metric") is None else o["metric"],
                                peak_mib=o.get("peak_mib") or "", note=note))

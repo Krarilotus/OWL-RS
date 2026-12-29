@@ -54,7 +54,7 @@ impl Default for PatternLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PatternLimit {
     #[error(
-        "is a regular expression of more than {0} bytes (budgets.pattern_text): a limit of this engine, not an error in the expression"
+        "is a regular expression of more than {0} bytes (budgets.pattern_text, which the server's operator can raise): a limit of this engine, not an error in the expression"
     )]
     Text(usize),
     #[error(
@@ -62,7 +62,7 @@ pub enum PatternLimit {
     )]
     Nesting,
     #[error(
-        "is a regular expression whose character classes (such as \\W or \\p{{L}}) and alternatives take too much work to compile (budgets.pattern_work): a limit of this engine, not an error in the expression"
+        "is a regular expression whose character classes (such as \\W or \\p{{L}}) and alternatives take too much work to compile (budgets.pattern_work, which the server's operator can raise): a limit of this engine, not an error in the expression"
     )]
     Work,
     #[error("is a regular expression that compiles to more than {} MiB: a limit of this engine, not an error in the expression", build::PROGRAM >> 20)]

@@ -224,6 +224,14 @@ impl NestedConstraint {
         }
     }
 
+    /// The shapes that stand below this one: a qualified shape's siblings stand elsewhere.
+    pub(crate) fn below(&self) -> &[ShapeRef] {
+        match self.kind {
+            Nesting::Qualified { .. } => &self.shapes[..1],
+            _ => &self.shapes,
+        }
+    }
+
     /// References in validation order: the primary qualified shape before its siblings.
     pub(crate) fn references(&self) -> impl Iterator<Item = ShapeRef> + '_ {
         self.shapes.iter().copied()

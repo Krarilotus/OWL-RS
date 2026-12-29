@@ -633,7 +633,7 @@ fn one_class_repeated_in_many_brackets_is_refused_as_a_limit() {
     assert!(plain.is_ok_and(|p| p.is_match("7") && !p.is_match("a")));
     let refused = patterns.get(&text, "i", false).unwrap_err();
     assert!(matches!(refused, PatternError::Limit(PatternLimit::Work)));
-    assert!(refused.to_string().contains("(budgets.pattern_work)"));
+    assert!(refused.to_string().contains("(budgets.pattern_work, "));
 }
 
 /// Spec: a list of dates or fields is no list of large classes under the flag `i` either: a digit,

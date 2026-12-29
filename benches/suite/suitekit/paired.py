@@ -379,12 +379,6 @@ def said(passes: list[dict], case: str) -> tuple[dict[int, set], set]:
 SILENT = "settings not checked (a process of a tree prints none)"
 
 
-def judged(case: dict) -> bool:
-    """Whether a case's answer will be judged. Two trees that agree may both be wrong, so one without a check clears
-    nothing; of a look's results the reader asks what each pass recorded."""
-    return bool(case.get("check"))
-
-
 def read(rg, catalog: list[dict], declared: dict, passes: list[dict], errors: list[str], silent: list[str] = ()) -> dict:
     """One look: `passes` as release_gate.load_passes() gives them, `errors` what its report already refuses, `silent`
     the controls whose settings couldn't be checked before the first block. A look with any problem has no rows: no ratio
