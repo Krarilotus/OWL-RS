@@ -932,6 +932,9 @@ fn after_a_load_or_a_start_the_word_waits_for_a_query_or_a_commit() {
                     counted.fetch_add(1, Ordering::SeqCst);
                 },
             );
+            // A load may have looked at the literals itself; the route nobody has asked for.
+            let had = looked_for(&store);
+            assert!(!had.0, "{what}: the route is known already");
             let asked = Asked::of(&store, ":s", ":D");
             for mode in OF_ALL {
                 let claim = asked.by_the_rules(mode).expect("held").1.claim;
@@ -943,9 +946,9 @@ fn after_a_load_or_a_start_the_word_waits_for_a_query_or_a_commit() {
             }
             let one = asked.by_the_rules(JustificationMode::One).expect("held").1;
             assert!(one.claim.complete, "{what}: {:?}", one.claim);
-            let built = (views.load(Ordering::SeqCst), looked_for(&store));
-            if built != (0, (false, false)) {
-                wrong.push(format!("{what}: asking for reasons built {built:?}"));
+            let has = (views.load(Ordering::SeqCst), looked_for(&store));
+            if has != (0, had) {
+                wrong.push(format!("{what}: asking made {had:?} {has:?}"));
             }
             if by_query {
                 ask_a_query(&store);
