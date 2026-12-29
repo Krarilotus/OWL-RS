@@ -55,10 +55,8 @@ seconds = 30.0
 power = 0.086
 
 [case.commits-plain]
-noise = 0.0
-passes = 4
-seconds = 0.4
-power = 1.0
+# By hand: its readers' queries have changed since the calibration, so only a pass's time is known.
+seconds = 2.1
 
 [case.commits-rdfs]
 noise = 0.0
@@ -735,7 +733,5 @@ seconds = 10.3
 power = 0.0
 
 [case.writes-under-readers]
-noise = 0.0
-passes = 4
-seconds = 0.9
-power = 1.0
+# By hand: its readers' queries have changed since the calibration, so only a pass's time is known.
+seconds = 4.2

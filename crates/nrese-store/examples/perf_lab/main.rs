@@ -1892,7 +1892,12 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         .iter()
         .map(std::fs::read_to_string)
         .collect::<Result<_, _>>()?;
+    let stem = |file: &PathBuf| {
+        file.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+    };
     if let Some(file) = &args.commits {
+        let names: Vec<String> = files.iter().filter_map(stem).collect();
         let phase = Phase::start();
         let pipeline = dl_pipeline.take().unwrap_or_else(|| {
             MutationPipeline::new(
@@ -1908,7 +1913,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         report.sections.extend(modes::commits(
             &pipeline,
             file,
-            &texts,
+            (&names, &texts),
             args.readers,
             args.first_read,
             receipts.as_mut(),
@@ -2247,10 +2252,6 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         println!("sum of p50: {:.1} ms", report.sum_p50);
     }
     if let Some(file) = &args.transaction {
-        let stem = |file: &PathBuf| {
-            file.file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-        };
         let named = files.iter().filter_map(stem).zip(texts.iter().cloned());
         let queries: Vec<_> = named.collect();
         let section = pending::measure(&store, file, &queries, args.runs, || Ok(()))?;

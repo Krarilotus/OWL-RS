@@ -70,7 +70,8 @@ def named(commit: str) -> str:
 def released(version: str) -> dict[str, str] | None:
     """The release that VERSION is: its name, or a commit with its tree."""
     tree = (git("rev-parse", f"{version}^{{tree}}") or "").strip()
-    return next((one for one in (release(), release("first")) if one and (one["tree"] == tree or one.get("name") == version)), None)
+    earlier = tomllib.loads((HERE / "night.toml").read_text(encoding="utf-8")).get("released", {}).values()
+    return next((one for one in (release(), release("first"), *earlier) if one and (one["tree"] == tree or one.get("name") == version)), None)
 
 
 def simulated() -> dict:

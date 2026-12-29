@@ -30,7 +30,7 @@ LEVEL = ("fits", "fewer", "no more", "more, within its bound", "planted")
 CONTROLS = "plain/control"
 # What neither part asks: the page names it every time, as a silent gap reads as "all is well".
 UNASKED = ("time, where a count is blind: threads that wait for each other, many clients, disk, a cold start, several cores",
-           "peak and held memory, size on disk", "the number of requests to other servers", "SHACL, access rules, what a write answers",
+           "peak and held memory, size on disk", "the number of requests to other servers", "SHACL, access rules, what a write answers, but for one that is refused",
            "a store on disk, and one that the last release wrote and the head opens", "long runs",
            "the library's entailment questions, a /classification stopped early, /explain beyond the hierarchy stores, logs",
            "a change of .cargo/config.toml by count: it takes its own checkout's for both sides")

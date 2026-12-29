@@ -1564,9 +1564,13 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
                 continue
             row = compare_case(cand, evidence(by_side[side], case), side, checks.get(case, set()),
                                ((floor or {}).get("cases") or {}).get(case), entries.get(case), names[side])
+            if case in entries and not cases_registry.judged(entries[case]):
+                row["notes"].append(cases_registry.timed_only(entries[case]))
             if own := (entries.get(case, {}).get("older") or {}).get(releases.get(side)):
                 row["own_count"] = ", ".join(f"{p} {n} there, {entries[case]['check'][p]} here" for p, n in own["check"].items()) \
                     + f" ({own['why']})"
+            if silent := cases_registry.unreported(entries.get(case, {}), releases.get(side)):
+                row["not_checked"] = ", ".join(f"{p} ({why})" for p, why in silent.items())
             summary["comparisons"].setdefault(side, {})[case] = row
     summary["case_seconds"] = {}
     for p in passes:
@@ -3818,7 +3822,7 @@ def paired_command(args) -> int:
           f"{sum(s[2:3] == ['block'] for s in job['steps'])} blocks on {declared['host']}, est {job['est_min']} min\n"
           f"  {path}: not submitted")
     controls = {c["case"] for c in declared["controls"]}
-    if unjudged := [c["name"] for c in catalog if c["name"] in controls and not paired.judged(c)]:
+    if unjudged := [c["name"] for c in catalog if c["name"] in controls and not cases_registry.judged(c)]:
         print(f"  a diagnostic, which clears nothing: no check judges the answer of {', '.join(unjudged)}")
     return 0
 
@@ -4213,8 +4217,9 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
     lines += [f"- decided below the counter's step: {h.split('|')[1]} against {h.split('|')[0]}: {h.split('|', 2)[2]}: "
               f"{', '.join(s)}{known_note(policy, names.get(h.split('|')[0], frozenset()), *h.split('|', 2)[1:], latest(parts, *h.split('|', 2)) if policy.accepted else None)}"
               for h, s in d["outside"].items()]
-    lines += sorted({f"- held to its own count: {case} against {side} ({r['releases'][side]}): {row['own_count']}" for r in timed
-                     for side, rows in (r.get("comparisons") or {}).items() for case, row in rows.items() if "own_count" in row})
+    lines += sorted({f"- {what}: {case} against {side} ({r['releases'][side]}): {row[key]}" for r in timed
+                     for side, rows in (r.get("comparisons") or {}).items() for case, row in rows.items()
+                     for key, what in (("own_count", "held to its own count"), ("not_checked", "not checked")) if key in row})
     evidence = list(evidence or [])
     lines += [f"- **not the candidate's**: {e}" for e in evidence]
     lines += [f"- **policy**: {POLICY_FILE}: {e}" for e in policy.errors] or [
