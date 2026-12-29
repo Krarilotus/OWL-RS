@@ -697,7 +697,9 @@ fn a_set_stands_alone_with_every_statement_of_its_expressions() {
          [ a owl:Restriction ; owl:onProperty :p ; owl:allValuesFrom :D ] ) ] .";
     let store = store(&format!("{DECLARED}{data}"), false).expect("consistent");
     let asked = Asked::of(&store, ":s", ":D");
-    let stands = crate::dl::explain::stands_alone;
+    let stands = |snapshot: &Snapshot, set: &[Triple]| {
+        crate::dl::explain::stands_alone(snapshot, set, &|| false)
+    };
     let whole: Vec<Triple> = asked.others.iter().copied().collect();
     assert!(stands(&asked.snapshot, &whole));
     let blank = |t: u64| TermId::from_raw(t).kind() == nrese_engine::TermKind::BlankNode;

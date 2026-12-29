@@ -4275,10 +4275,10 @@ impl StoreService {
         let beyond = of_all
             .then(|| why_not_every_reason(snapshot, user_rules, statement))
             .flatten();
-        let stands = |set: &[[u64; 3]]| stands_alone(snapshot, set);
-        let stands =
-            (of_all && beyond.is_none()).then_some(&stands as &dyn Fn(&[[u64; 3]]) -> bool);
         let found = self.proof_within(|stop| {
+            let stands = |set: &[[u64; 3]]| stands_alone(snapshot, set, stop);
+            let stands =
+                (of_all && beyond.is_none()).then_some(&stands as &dyn Fn(&[[u64; 3]]) -> bool);
             nrese_reasoner::engine::justify_fact_until(
                 &program, snapshot, fact, mode, None, stands, stop,
             )

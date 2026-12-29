@@ -284,8 +284,13 @@ pub(crate) fn why_not_every_reason(
 /// Whether `set` says by itself, beside the declarations of its terms, what the rules take it
 /// for: the reader finds it on their route. Of a part of an ontology that needn't be so: the
 /// rules can do without a statement that a class expression is defined by, or that says which
-/// kind a property has, and OWL 2 DL reads the rest otherwise or not at all.
-pub(crate) fn stands_alone(snapshot: &Snapshot, set: &[[u64; 3]]) -> bool {
+/// kind a property has, and OWL 2 DL reads the rest otherwise or not at all. `false` where
+/// `stop` ends the reading: the search it belongs to ends then too.
+pub(crate) fn stands_alone(
+    snapshot: &Snapshot,
+    set: &[[u64; 3]],
+    stop: nrese_reasoner::eval::Stop<'_>,
+) -> bool {
     use nrese_rdf::{NamedNodeRef, vocab::rdf};
     const DECLARED: [&str; 7] = [
         "http://www.w3.org/2002/07/owl#Class",
@@ -317,11 +322,9 @@ pub(crate) fn stands_alone(snapshot: &Snapshot, set: &[[u64; 3]]) -> bool {
         lookup: &lookup,
     };
     let ontology = nrese_owl::read(&statements, &terms);
-    let mut unpolled = nrese_owl::Poll::unstopped();
-    matches!(
-        nrese_owl::profile::outside_rl_within(&ontology, &mut unpolled),
-        Ok(None)
-    )
+    let outside = nrese_owl::Poll::new(stop)
+        .and_then(|mut poll| nrese_owl::profile::outside_rl_within(&ontology, &mut poll));
+    matches!(outside, Ok(None))
 }
 
 /// Why justifications may be missing under `owl2-dl`: the rules know their own only, and the
