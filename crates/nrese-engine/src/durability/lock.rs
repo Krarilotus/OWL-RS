@@ -21,7 +21,7 @@
 //!   - On NFS, Linux emulates `flock` with record locks, so another close releases the lock
 //!     there: don't put a data directory on NFS.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -32,8 +32,9 @@ use crate::term::Dictionary;
 
 use super::{DurabilityConfig, Durable, RestoreReport};
 
-/// The directories of the stores this process has open.
-static OPEN: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// The stores this process has open, by their canonical directory (or a lock file of another
+/// kind), each with the path it was opened by.
+static OPEN: Mutex<BTreeMap<PathBuf, PathBuf>> = Mutex::new(BTreeMap::new());
 
 /// The lock of an open store, released when dropped.
 pub struct StoreLock {
@@ -69,7 +70,7 @@ impl StoreLock {
         let mut open = OPEN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if open.contains(&key) {
+        if open.contains_key(&key) {
             return Err(locked());
         }
         let file = OpenOptions::new()
@@ -82,7 +83,8 @@ impl StoreLock {
             Err(std::fs::TryLockError::WouldBlock) => return Err(locked()),
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
-        open.insert(key.clone());
+        let by = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        open.insert(key.clone(), by);
         Ok(Self {
             file: Some(file),
             dir,
@@ -91,15 +93,34 @@ impl StoreLock {
     }
 
     /// Whether this process has the store of `dir` open, also where the directory is gone: a
-    /// store keeps its path until it is dropped.
+    /// store keeps its path until it is dropped. Asked by where it lies and by the path it was
+    /// opened by (a link), each without regard to case.
     pub fn held_here(dir: &Path) -> bool {
         let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
             return false;
         };
+        let lies = parent.canonicalize().ok().map(|parent| parent.join(name));
+        let by = std::path::absolute(dir).ok();
+        let same = |a: &Path, b: Option<&PathBuf>| {
+            b.is_some_and(|b| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+        };
         let open = OPEN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (parent.canonicalize()).is_ok_and(|parent| open.contains(&parent.join(name)))
+        open.iter()
+            .any(|(key, opened)| same(key, lies.as_ref()) || same(opened, by.as_ref()))
+    }
+
+    /// Whether another process holds the store of `dir` open: its `LOCK` is locked, and not by
+    /// this process. A missing or unreadable lock file is no sign of it; none is made.
+    pub fn held_elsewhere(dir: &Path) -> bool {
+        if Self::held_here(dir) {
+            return false;
+        }
+        let Ok(file) = OpenOptions::new().write(true).open(dir.join("LOCK")) else {
+            return false;
+        };
+        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
     }
 
     /// Replays and cuts a restore target under this lock, its merges within

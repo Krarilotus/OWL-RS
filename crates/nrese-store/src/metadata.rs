@@ -129,7 +129,8 @@ pub(crate) fn name(dir: &Path) -> std::io::Result<()> {
     nrese_engine::place::name_existing(dir)
 }
 
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+/// Makes what was renamed in `dir` durable, `dir`'s own path not named ([`sync`] does that).
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     tests::SYNCED.with_borrow_mut(|synced| synced.push(dir.to_path_buf()));
     #[cfg(test)]
