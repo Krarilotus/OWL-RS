@@ -1158,11 +1158,16 @@ mod commit_tests {
 
     const EX: &str = "http://example.org/fast/";
 
-    /// `updates`, one commit each, on an empty store under OWL 2 RL, `query` read after each:
-    /// the report's sections.
-    fn run(name: &str, updates: &[String], query: Option<String>) -> serde_json::Value {
+    /// `updates`, one commit each, on an empty store under `mode`, `query` read after each: the
+    /// report's sections.
+    fn run(
+        name: &str,
+        mode: ReasoningMode,
+        updates: &[String],
+        query: Option<String>,
+    ) -> serde_json::Value {
         let store = StoreService::new(StoreConfig::in_memory()).expect("an in-memory store");
-        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Rl));
+        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(mode));
         let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(reasoner));
         let file = std::env::temp_dir().join(format!("nrese-{name}-{}.ru", std::process::id()));
         std::fs::write(&file, updates.join("\n")).expect("the updates written");
@@ -1186,6 +1191,7 @@ mod commit_tests {
         );
         let sections = run(
             "first-read",
+            ReasoningMode::Owl2Rl,
             &[
                 format!(
                     "INSERT DATA {{ {member} {sub} <{EX}worksWith> . <{EX}x> {member} <{EX}d> }}"
@@ -1222,12 +1228,17 @@ mod commit_tests {
             said("DELETE", 2),
         ];
         for (updates, adding, last) in [(&all[..], 6, 2), (&all[..3], 6, 6), (&all[..4], 6, 4)] {
-            let commits = &run("counted", updates, None)["commits"];
+            let commits = &run("counted", ReasoningMode::Disabled, updates, None)["commits"];
             let n = updates.len();
             assert_eq!(commits["commits"], n);
             assert_eq!(commits["statements_after_adding"], adding, "of {n}");
             assert_eq!(commits["statements_after"], last, "of {n}");
         }
+        // Under rules the closure is checked instead.
+        let commits = &run("uncounted", ReasoningMode::Owl2Rl, &all, None)["commits"];
+        assert_eq!(commits["commits"], 5);
+        assert!(commits["statements_after_adding"].is_null());
+        assert!(commits["statements_after"].is_null());
     }
 
     #[test]
@@ -1235,6 +1246,7 @@ mod commit_tests {
         let disjoint = "<http://www.w3.org/2002/07/owl#disjointWith>";
         let sections = run(
             "refused",
+            ReasoningMode::Owl2Rl,
             &[
                 format!("INSERT DATA {{ <{EX}A> {disjoint} <{EX}B> . <{EX}x> a <{EX}A> }}"),
                 format!("INSERT DATA {{ <{EX}x> a <{EX}B> }}"),
