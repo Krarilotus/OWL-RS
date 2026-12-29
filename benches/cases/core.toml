@@ -2789,7 +2789,7 @@ args = ["--reason", "owl2-rl", "--commits", "{data}.commits.ru"]
 queries = "churn"
 metric = "commits.p99_ms"
 check = { "closure_after_commits.equal" = "true", "commits.commits" = 3000 }
-pinned = "commits.commits: the 3,000 people of the data, one deleted per commit"
+pinned = "commits.commits: 3,000 of the data's people, one deleted per commit"
 route = { "commits.incremental" = "== true" }
 cap_gb = 6
 systems = ["graphdb:owl2-rl"]
