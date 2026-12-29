@@ -17,7 +17,7 @@ use nrese_rdf::{BlankNode, NamedOrBlankNode, Term, Triple, Variable};
 
 use crate::results::{CancellationToken, QueryEvaluationError};
 
-use super::passing::{FEW, Handed, calls_endpoint};
+use super::passing::{FEW, Handed, calls_endpoint, out_of_room};
 use super::{Context, NativeError, NativeResult, Solutions, bound_variables};
 use crate::service::{BIND_CHUNK, BIND_LIMIT, ServiceCall};
 
@@ -172,11 +172,14 @@ impl Context<'_> {
         }
         // Unless a search goes first, the rest is evaluated whole, before any call but one inside.
         let in_hand = start.is_none() && !others.iter().any(|p| calls_endpoint(p));
+        // The filter, where a row of a small part passes it and the group wasn't asked.
+        let mut unasked = None;
         if let Some((filter, _)) = filter {
             let told = match in_hand && others_estimate <= FEW as f64 {
                 true => (self.asked(|| self.few_tell(&first_rest, filter))?).flatten(),
                 false => None,
             };
+            unasked = told.map(|_| filter);
             let ahead = || (self.none_passes(inputs, filter, in_hand)).map(|none| !none);
             if !told.map_or_else(ahead, Ok)? {
                 return self.emptied(inputs, None);
@@ -186,7 +189,19 @@ impl Context<'_> {
             Some((s, search, estimate)) => (self.vector_probe(&rest(s), &search, estimate)?, s + 1),
             None if alone => (self.eval(&inputs[services[0]])?, 1),
             None => {
-                let mut rows = self.eval(&first_rest)?;
+                let point = unasked.map(|filter| (filter, self.save()));
+                let read = self.eval(&first_rest);
+                match (point, &read) {
+                    // Too large to hold: its rows are let go, and it is asked now, whatever that takes.
+                    (Some((filter, point)), Err(refused)) if out_of_room(refused) => {
+                        self.restore(point);
+                        if self.asked(|| self.read_under(inputs, filter, true))? == Some(true) {
+                            return self.emptied(inputs, None);
+                        }
+                    }
+                    (point, _) => point.into_iter().for_each(|(_, point)| self.keep(point)),
+                }
+                let mut rows = read?;
                 if let Some((filter, above)) = filter {
                     let each = |rows: &Solutions| {
                         let mut own = services.iter().map(|&at| &inputs[at]);

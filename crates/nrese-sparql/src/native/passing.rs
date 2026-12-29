@@ -138,7 +138,8 @@ impl Context<'_> {
         filter: &Expression,
         in_hand: bool,
     ) -> NativeResult<bool> {
-        let none = self.asked(|| self.read_under(inputs, filter, !in_hand))?;
+        let need = !in_hand && inputs.iter().any(calls_endpoint);
+        let none = self.asked(|| self.read_under(inputs, filter, need))?;
         Ok(none.unwrap_or(false))
     }
 
@@ -272,9 +273,9 @@ impl Context<'_> {
     }
 
     /// [`Self::none_passes`]: `inputs`, without their SERVICE clauses, are read under what they
-    /// decide of `filter`, triple patterns until a row passes. Of a group whose call doesn't `need`
-    /// it, its triple patterns and VALUES are read, and only where `filter` is estimated to pick few.
-    fn read_under(
+    /// decide of `filter`, triple patterns until a row passes. Where nothing makes that a `need`, its triple
+    /// patterns and VALUES are read, and only where `filter` is estimated to pick few.
+    pub(super) fn read_under(
         &self,
         inputs: &[GraphPattern],
         filter: &Expression,
@@ -286,7 +287,6 @@ impl Context<'_> {
         let copied = inputs.iter().map(|p| Node::Pattern(p).held_bytes());
         charge(copied.sum::<usize>() + Node::Expression(filter).held_bytes())
             .map_err(QueryEvaluationError::MemoryLimit)?;
-        let need = need && inputs.iter().any(calls_endpoint);
         let asked = |p: &&GraphPattern| {
             need || matches!(p, GraphPattern::Bgp { .. } | GraphPattern::Values { .. })
         };

@@ -1329,6 +1329,42 @@ fn an_optional_search_ranks_every_row_that_a_call_before_a_search_leaves() {
     }
 }
 
+/// Spec: docs/ops/http-api.md, `budgets.query_memory`: a query that needs more than it is refused. Of two kinds `:item` has
+/// 1,000 parts and 1,000 tags, a million rows together; `:empty`, which passes, has none, so its answer needs no room.
+#[test]
+fn a_group_too_large_to_hold_is_asked_whether_a_row_passes() {
+    let world = World::new(UP, None, 0);
+    let mut tx = world.local.transaction();
+    for i in 0..1_000 {
+        let datatype = Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap();
+        let part = Literal::new_typed_literal(lexical(&[1.0, i as f32]), datatype);
+        tx.insert(Quad::new(ex("item"), ex("part"), part, GraphName::DefaultGraph).as_ref());
+        let tag = ex(&format!("t{i}"));
+        tx.insert(Quad::new(ex("item"), ex("tag"), tag, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let group = format!("?i :named :one ; :part ?v ; :tag ?t . {SEARCH}");
+    for (filter, answers) in [
+        ("?i = :empty", true),
+        ("?i != :item", true),
+        ("?i = :item", false),
+    ] {
+        let query = format!("SELECT ?i {{ {{ SELECT * {{ {group} }} }} FILTER({filter}) }}");
+        let options = QueryOptions {
+            resources: nrese_sparql::Resources {
+                memory: nrese_exec::Envelope::new(Some(4 << 20), None),
+                ..Default::default()
+            },
+            ..QueryOptions::default()
+        };
+        let (answer, _) = world.answer_by(&query, options);
+        match answers {
+            true => assert_eq!(answer, Ok(String::new()), "{filter}"),
+            false => assert!(answer.unwrap_err().contains("memory"), "{filter}"),
+        }
+    }
+}
+
 /// Spec: docs/ops/config-reference.md, `federation`: a `SERVICE` joined to a pattern is sent its values, 200 a request. A name that the
 /// block may leave open joins each of them, and vectors make a long request: the 1,302 rows go as they stand, not the nearest first.
 #[test]
