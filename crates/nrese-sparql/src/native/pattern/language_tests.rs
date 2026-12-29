@@ -104,6 +104,8 @@ fn what_the_standard_does_not_have_is_read_or_refused_by_name() {
         ("[[:alpha:]]", "a '[' in a class"),
         ("[a[b]]", "a '[' in a class"),
         (r"\v", "'\\v'"),
+        (r"\p{age=16.0}", "the property 'age'"),
+        (r"\P{Is_A-ge:3.0}", "the property 'age'"),
         ("(?x)a b", "a flag other than"),
     ] {
         let refused = matches(pattern, "", "ab").unwrap_err();

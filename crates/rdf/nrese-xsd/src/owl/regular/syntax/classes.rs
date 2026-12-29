@@ -5,6 +5,18 @@ use super::{Build, CharSet, Escape, Look, Parser};
 /// The ranges a class collects before it first joins them.
 const RANGES: usize = 1 << 12;
 
+/// Whether `name` asks for the characters of a version of Unicode, however it is spelled:
+/// the library makes such a class of those of every version before, each time.
+fn by_age(name: &str) -> bool {
+    let key = name
+        .split(['=', ':'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    let key = key.replace(|c: char| !c.is_ascii_alphanumeric(), "");
+    key.strip_prefix("is").unwrap_or(&key) == "age"
+}
+
 impl<B: Build> Parser<'_, B> {
     /// After `\`: a single character, a class or an anchor.
     pub(super) fn escape(&mut self) -> Result<Escape, B::Error> {
@@ -114,6 +126,9 @@ impl<B: Build> Parser<'_, B> {
             'd' => CharSet::digit(),
             'w' => CharSet::word(),
             _ => {
+                if self.xpath && by_age(&name) {
+                    return Err(self.construct("the property 'age'"));
+                }
                 let known = CharSet::property(&name);
                 let known =
                     known.or_else(|| self.xpath.then(|| CharSet::unicode_property(&name))?);

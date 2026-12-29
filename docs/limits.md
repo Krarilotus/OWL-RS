@@ -787,7 +787,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
     names (`\p{Alphabetic}`), a sign of ASCII after `\`, `}` and `]` by themselves, `(?i)`, `(?m)` and `(?s)`, also for
     one group (`(?i:a)`), and named groups.
   - **Refused by name:** back-references (`\1`), look-arounds (`(?=`), possessive quantifiers (`*+`), a `[` in a class
-    that isn't escaped (`[[:alpha:]]`), `\v`, and other flags in `(?…)`. In a pattern that the query is written with
+    that isn't escaped (`[[:alpha:]]`), `\v`, `\p{age=…}`, and other flags in `(?…)`. In a pattern that the query is
+    written with
     (up to 4 KiB) they refuse the query before it runs. In one from the data they are an error of its row, as in an
     expression that isn't valid.
 - A regular expression is refused by name where its text is longer than
