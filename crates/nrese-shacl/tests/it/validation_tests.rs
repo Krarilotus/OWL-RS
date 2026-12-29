@@ -525,8 +525,9 @@ fn problems(shapes: &str) -> Vec<String> {
 
 /// `MINUS`, `VALUES`, `SERVICE` and `AS` of a pre-bound variable make a query ill-formed
 /// wherever they stand (SHACL Appendix A): here in an `EXISTS`, in each place that takes an
-/// expression and under the patterns that hold others. The same places take an `EXISTS`
-/// without them, its subquery projecting `$this` or, unlike SHACL 1.0, not.
+/// expression and under the patterns that hold others. So does a subquery of a subquery there
+/// that leaves out `$this`. The same places take an `EXISTS` without them, whose outermost
+/// subqueries project `$this` or, unlike SHACL 1.0, not.
 #[test]
 fn forbidden_forms_are_ill_formed_in_every_place_of_a_query() {
     let places = [
@@ -563,7 +564,10 @@ fn forbidden_forms_are_ill_formed_in_every_place_of_a_query() {
         ("$this ex:p ?x", None),
         ("{ SELECT $this { $this ex:p ?y } }", None),
         ("{ SELECT ?x { $this ex:p ?x } }", None),
-        ("{ SELECT ?x { { SELECT ?x { $this ex:p ?x } } } }", None),
+        (
+            "{ SELECT ?x { { SELECT ?x { $this ex:p ?x } } } }",
+            Some("project ?this "),
+        ),
     ];
     let mut wrong = Vec::new();
     for place in places {
@@ -592,7 +596,7 @@ fn forbidden_forms_are_ill_formed_in_every_place_of_a_query() {
 
 /// Every subquery of an `ASK` validator projects `$this`, `$value` and the component's
 /// parameters (SHACL Appendix A), its first and one that is all of its pattern included, but
-/// for one in an `EXISTS`; the `ASK` itself projects nothing and needn't name them.
+/// for the outermost in an `EXISTS`; the `ASK` itself projects nothing and needn't name them.
 #[test]
 fn an_ask_validators_subqueries_project_what_is_pre_bound() {
     for (query, problem) in [
@@ -619,6 +623,10 @@ fn an_ask_validators_subqueries_project_what_is_pre_bound() {
         (
             "ASK { FILTER EXISTS { SELECT ?y { $this ex:p ?y } } }",
             None,
+        ),
+        (
+            "ASK { FILTER EXISTS { SELECT ?y { { SELECT ?y { $this ex:p ?y } } } } }",
+            Some("?this"),
         ),
     ] {
         let found = problems(&format!(
@@ -670,6 +678,36 @@ fn a_subquery_of_the_querys_own_pattern_projects_this() {
     }
 }
 
+/// In an `EXISTS`, a subquery below another projects `$this`, whether that one does or not;
+/// the outermost ones needn't, side by side, nor those of an `EXISTS` inside, which starts anew.
+#[test]
+fn a_subquery_below_another_in_an_exists_projects_this() {
+    for (exists, problem) in [
+        ("SELECT ?x { $this ex:p ?x }", None),
+        ("{ SELECT ?x { $this ex:p ?x } } { SELECT ?y { $this ex:p ?y } }", None),
+        ("{ SELECT ?x { $this ex:p ?x } } UNION { SELECT ?y { $this ex:p ?y } }", None),
+        ("SELECT ?x { { SELECT $this ?x { $this ex:p ?x } } }", None),
+        ("SELECT ?x { $this ex:p ?x FILTER EXISTS { SELECT ?y { $this ex:p ?y } } }", None),
+        ("SELECT ?x { { SELECT ?x { $this ex:p ?x } } }", Some("?this")),
+        ("SELECT $this ?x { { SELECT ?x { $this ex:p ?x } } }", Some("?this")),
+        ("SELECT ?x { { SELECT ?x { ?s ex:p ?x FILTER(?s = $this) } } }", Some("?this")),
+        ("SELECT ?x { ?x ex:p ?z LATERAL { SELECT ?y { $this ex:p ?y } } }", Some("?this")),
+        ("SELECT ?x { ?x ex:p ?z FILTER EXISTS { SELECT ?y { { SELECT ?y { $this ex:p ?y } } } } }", Some("?this")),
+        ("SELECT ?value { { SELECT DISTINCT ?value ?score { $this ex:item ?value . ?value ex:score ?score }
+            ORDER BY DESC(?score) LIMIT 2 } } GROUP BY ?value HAVING(COUNT(?score) = 2 && MIN(?score) >= 5)", Some("?this")),
+    ] {
+        let found = problems(&format!(
+            "ex:S sh:targetNode ex:a ; sh:sparql [ sh:select '''PREFIX ex: <http://example.com/>
+               SELECT $this ?value {{ $this ex:item ?value FILTER NOT EXISTS {{ {exists} }} }}''' ] ."
+        ));
+        let right = match problem {
+            Some(missing) => matches!(&found[..], [one] if one.contains(&format!("project {missing} "))),
+            None => found.is_empty(),
+        };
+        assert!(right, "{exists}: {found:?}");
+    }
+}
+
 /// A refused query's message says where the standard restricts it.
 #[test]
 fn a_refused_query_cites_the_restrictions() {
@@ -687,12 +725,13 @@ fn this_is_put_into_a_subquery_of_an_exists_that_does_not_project_it() {
     for pattern in [
         "FILTER NOT EXISTS { SELECT ?x { $this ex:p ?x } }",
         "FILTER NOT EXISTS { { SELECT ?x { $this ex:p ?x } LIMIT 1 } }",
-        "FILTER NOT EXISTS { SELECT ?x { { SELECT ?x { $this ex:p ?x } } } }",
-        "FILTER NOT EXISTS { SELECT ?x { { SELECT ?x { ?s ex:p ?x FILTER(?s = $this) } } } }",
+        "FILTER NOT EXISTS { SELECT ?x { ?s ex:p ?x FILTER(?s = $this) } }",
+        "FILTER NOT EXISTS { { SELECT ?x { $this ex:p ?x } } { SELECT ?y { $this ex:p ?y } } }",
+        "FILTER NOT EXISTS { SELECT ?x { { SELECT $this ?x { $this ex:p ?x } } } }",
+        "FILTER NOT EXISTS { SELECT ?x { ?s ex:p ?x FILTER EXISTS { SELECT ?y { $this ex:p ?y } } } }",
         "FILTER NOT EXISTS { { SELECT (COUNT(?x) AS ?n) { $this ex:p ?x } HAVING(COUNT(?x) > 0) } }",
         "FILTER NOT EXISTS { ?s ex:p ?o FILTER EXISTS { SELECT ?x { $this ex:p ?x } } }",
         "$this ex:q ?value FILTER NOT EXISTS { SELECT ?x { $this ex:p ?x } }",
-        "$this ex:q ?value FILTER NOT EXISTS { SELECT ?x { { SELECT ?x { $this ex:p ?x } } } }",
     ] {
         let engine = engine(
             "ex:a ex:p ex:b ; ex:q 1 . ex:c ex:q 1 .",

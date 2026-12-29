@@ -17,8 +17,8 @@
 //! query is parsed, as if the path were written there; any other use is ill-formed. The
 //! restrictions of Appendix A make a query ill-formed: `MINUS`, `VALUES`, `SERVICE`,
 //! binding a pre-bound variable (`AS ?this`), and a subquery that doesn't project every
-//! pre-bound variable (`$shapesGraph` and `$currentShape` aside). Departing from it, a
-//! subquery in an `EXISTS` needn't project them: their values are put in there too.
+//! pre-bound variable (`$shapesGraph` and `$currentShape` aside). Departing from it, an
+//! outermost subquery in an `EXISTS` needn't project them: their values are put in there too.
 //!
 //! **Results** map solutions as §5.3.2 says: `sh:focusNode` the focus node, `sh:resultPath`
 //! `?path` if it is an IRI else the shape's path, `sh:value` `?value` if bound else, for a
@@ -37,7 +37,7 @@ use nrese_sparql::{
     QueryEvaluationError, QueryOptions, QueryResults, QuerySolution, QuerySolutionIter, ReadView,
     Resources,
 };
-use nrese_sparql_syntax::algebra::{GraphPattern, PropertyPathExpression};
+use nrese_sparql_syntax::algebra::{Expression, GraphPattern, PropertyPathExpression};
 use nrese_sparql_syntax::visit::Node;
 
 use crate::graph::Selection;
@@ -55,19 +55,39 @@ const MESSAGE: &str = "message";
 pub(crate) const PATH: &str = "PATH";
 
 /// Why `pattern`, a query's, can't be pre-bound with `pre_bound` (Appendix A), if it can't:
-/// anywhere in it, the patterns of `EXISTS` included, `MINUS`, `VALUES`, `SERVICE` or a
-/// pre-bound variable bound by `AS`; or a subquery that leaves one out ([`unprojected`]).
+/// `MINUS`, `VALUES`, `SERVICE` or a pre-bound variable bound by `AS`, anywhere in it, the
+/// patterns of `EXISTS` included; or a subquery below another projection, the query's own
+/// too, that leaves out one of `pre_bound` other than `$shapesGraph` and `$currentShape`.
+/// Each `EXISTS` starts anew: the outermost projection of a branch in it may leave them out,
+/// which SHACL 1.0 doesn't allow.
 pub(crate) fn prebinding_problem(pattern: &GraphPattern, pre_bound: &[String]) -> Option<String> {
-    let forbidden = pattern.find_local(|node| match node {
-        Node::Expression(_) => None,
-        Node::Pattern(GraphPattern::Minus { .. }) => Some("uses MINUS".into()),
-        Node::Pattern(GraphPattern::Values { .. }) => Some("uses VALUES".into()),
-        Node::Pattern(GraphPattern::Service { .. }) => Some("uses SERVICE".into()),
-        Node::Pattern(GraphPattern::Extend { bindings, .. }) => bindings
-            .iter()
-            .find(|(variable, _)| pre_bound.iter().any(|v| v == variable.as_str()))
-            .map(|(variable, _)| format!("binds the pre-bound variable {variable}")),
-        Node::Pattern(
+    // The nodes to look at, each with whether it is below a projection.
+    let mut nodes = vec![(Node::Pattern(pattern), false)];
+    while let Some((node, below)) = nodes.pop() {
+        let pattern = match node {
+            Node::Pattern(pattern) => pattern,
+            Node::Expression(expression) => {
+                let below = below && !matches!(expression, Expression::Exists(_));
+                expression.each_child(|child| nodes.push((child, below)));
+                continue;
+            }
+        };
+        let problem = match pattern {
+            GraphPattern::Minus { .. } => Some("uses MINUS".into()),
+            GraphPattern::Values { .. } => Some("uses VALUES".into()),
+            GraphPattern::Service { .. } => Some("uses SERVICE".into()),
+            GraphPattern::Extend { bindings, .. } => bindings
+                .iter()
+                .find(|(variable, _)| pre_bound.iter().any(|v| v == variable.as_str()))
+                .map(|(variable, _)| format!("binds the pre-bound variable {variable}")),
+            GraphPattern::Project { variables, .. } if below => pre_bound
+                .iter()
+                .find(|v| {
+                    v.as_str() != SHAPES_GRAPH
+                        && v.as_str() != CURRENT_SHAPE
+                        && !variables.iter().any(|x| x.as_str() == v.as_str())
+                })
+                .map(|missing| format!("has a subquery that doesn't project ?{missing}")),
             GraphPattern::Bgp { .. }
             | GraphPattern::Path { .. }
             | GraphPattern::Join { .. }
@@ -81,38 +101,13 @@ pub(crate) fn prebinding_problem(pattern: &GraphPattern, pre_bound: &[String]) -
             | GraphPattern::Distinct { .. }
             | GraphPattern::Reduced { .. }
             | GraphPattern::Slice { .. }
-            | GraphPattern::Group { .. },
-        ) => None,
-    });
-    forbidden.or_else(|| {
-        unprojected(pattern, pre_bound)
-            .map(|missing| format!("has a subquery that doesn't project ?{missing}"))
-    })
-}
-
-/// The first of `pre_bound`, `$shapesGraph` and `$currentShape` aside, that a subquery of a
-/// query's own `pattern` leaves out. One in an `EXISTS` isn't looked at: SHACL 1.0 wants the
-/// variables there too, but their values are put in whether it projects them or not
-/// ([`QueryOptions::pre_bound`]).
-fn unprojected<'a>(pattern: &GraphPattern, pre_bound: &'a [String]) -> Option<&'a String> {
-    // The outermost projection, met first, is the query's own.
-    let mut subquery = false;
-    let mut own = vec![pattern];
-    while let Some(pattern) = own.pop() {
-        if let GraphPattern::Project { variables, .. } = pattern
-            && std::mem::replace(&mut subquery, true)
-            && let Some(missing) = pre_bound.iter().find(|v| {
-                v.as_str() != SHAPES_GRAPH
-                    && v.as_str() != CURRENT_SHAPE
-                    && !variables.iter().any(|x| x.as_str() == v.as_str())
-            })
-        {
-            return Some(missing);
+            | GraphPattern::Group { .. } => None,
+        };
+        if problem.is_some() {
+            return problem;
         }
-        pattern.each_child(|child| match child {
-            Node::Pattern(inner) => own.push(inner),
-            Node::Expression(_) => {}
-        });
+        let below = below || matches!(pattern, GraphPattern::Project { .. });
+        pattern.each_child(|child| nodes.push((child, below)));
     }
     None
 }
