@@ -542,6 +542,13 @@ impl Certificate {
         self.state.ruleset.split('+').next() == Some("owl2-ql")
     }
 
+    /// Whether other rules than OWL 2 RL's made the closure `snapshot` is read with, going by its
+    /// record; a user's beside them don't count. A pending snapshot has its base's.
+    pub(crate) fn made_by_other_rules(snapshot: &Snapshot) -> bool {
+        Self::record(snapshot)
+            .is_some_and(|c| c.exact && c.state.ruleset.split('+').next() != Some("owl2-rl"))
+    }
+
     /// Whether `snapshot` carries an exact, unheld, non-compact closure under a ruleset that
     /// closes named-class `rdfs:subClassOf` memberships (`cax-sco` / `rdfs9`).
     pub(crate) fn closes_subclass_memberships(snapshot: &Snapshot) -> bool {
