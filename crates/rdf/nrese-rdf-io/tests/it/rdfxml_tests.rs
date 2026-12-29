@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use nrese_rdf::{Dataset, Quad};
+use nrese_rdf::vocab::rdf;
+use nrese_rdf::{Dataset, GraphName, NamedNode, Quad, Term, Triple};
 use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
 
 use crate::turtle_tests::Trickle;
@@ -173,6 +174,119 @@ fn what_rdf_xml_cant_hold_is_an_error() {
     assert!(write(&parse("<http://e/s> <http://e/123> <http://e/o> .")[0]).is_err());
     assert!(write(&parse("<http://e/s> <http://e/p> \"\\u0001\" .")[0]).is_err());
     assert!(write(&parse("<http://e/s> <http://e/p> \"fine\" .")[0]).is_ok());
+}
+
+/// The names RDF/XML gives another meaning than a property's (RDF 1.1 XML Syntax §6.2.2 to
+/// §6.2.6): the syntax's own, `rdf:Description`, the withdrawn ones, and `rdf:li`, which an
+/// element has to stand for the next `rdf:_n`.
+const NO_PROPERTIES: [&str; 12] = [
+    "RDF",
+    "ID",
+    "about",
+    "parseType",
+    "resource",
+    "nodeID",
+    "datatype",
+    "Description",
+    "aboutEach",
+    "aboutEachPrefix",
+    "bagID",
+    "li",
+];
+
+/// The statement `ex:s rdf:NAME ex:o`, and one whose object is a triple term of it, `depth`
+/// terms deep.
+fn with_predicate(name: &str, depth: usize) -> Quad {
+    let ex = |local: &str| NamedNode::new_unchecked(format!("http://e/{local}"));
+    let predicate = NamedNode::new_unchecked(format!("{}{name}", rdf::NAMESPACE));
+    let mut statement = Triple::new(ex("s"), predicate, ex("o"));
+    for _ in 0..depth {
+        statement = Triple::new(ex("t"), ex("says"), Term::from(statement));
+    }
+    statement.in_graph(GraphName::DefaultGraph)
+}
+
+fn written(quad: &Quad) -> std::io::Result<Vec<u8>> {
+    let mut writer = RdfSerializer::from_format(RdfFormat::RdfXml)
+        .with_prefix("r", rdf::NAMESPACE)
+        .expect("a prefix")
+        .for_writer(Vec::new());
+    writer.serialize_quad(quad)?;
+    writer.finish()
+}
+
+/// A statement whose predicate can't be a property element is an error that names the
+/// predicate, also inside a triple term: written, it would read back as another statement or
+/// not at all.
+#[test]
+fn a_predicate_that_can_not_be_a_property_element_is_an_error() {
+    for name in NO_PROPERTIES {
+        for depth in 0..3 {
+            let error = written(&with_predicate(name, depth)).expect_err(name);
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");
+            let named = format!("<{}{name}>", rdf::NAMESPACE);
+            let message = error.to_string();
+            assert!(message.contains(&named), "{name}, {depth} deep: {message}");
+        }
+    }
+}
+
+/// Every other name of the RDF namespace is a property like any: it goes out and comes back the
+/// same, also inside a triple term. No name comes back as another.
+#[test]
+fn a_name_of_the_rdf_namespace_comes_back_the_same_or_is_an_error() {
+    let others = [
+        "type",
+        "value",
+        "first",
+        "rest",
+        "nil",
+        "subject",
+        "predicate",
+        "object",
+        "reifies",
+        "_1",
+        "_2",
+        "_10",
+        "Alt",
+        "Bag",
+        "Seq",
+        "List",
+        "Property",
+        "Statement",
+        "CompoundLiteral",
+        "language",
+        "direction",
+        "langString",
+        "dirLangString",
+        "HTML",
+        "JSON",
+        "XMLLiteral",
+        "PlainLiteral",
+        "annotation",
+        "annotationNodeID",
+        "version",
+        "lis",
+        "abouts",
+    ];
+    for name in others.into_iter().chain(NO_PROPERTIES) {
+        for depth in 0..3 {
+            let quad = with_predicate(name, depth);
+            let back = written(&quad).map(|text| {
+                let parser = RdfParser::from_format(RdfFormat::RdfXml).for_slice(&text);
+                parser.collect::<Result<Vec<_>, _>>().expect(name)
+            });
+            match back {
+                Ok(back) => assert_eq!(back, [quad], "{name}, {depth} deep"),
+                Err(error) => {
+                    assert!(
+                        NO_PROPERTIES.contains(&name),
+                        "{name}, {depth} deep: {error}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// A blank node label N-Triples allows reads back from our own RDF/XML: U+2070, U+200C and
