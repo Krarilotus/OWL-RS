@@ -716,6 +716,29 @@ fn a_set_stands_alone_with_every_statement_of_its_expressions() {
     }
 }
 
+/// Reading one justification hears its stop at whichever step it comes: beside a name of many
+/// types while its declarations are looked for, while the statements are mapped, and after.
+#[test]
+fn a_stop_while_a_justification_is_read_ends_the_reading() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let types: String = (0..5_000).map(|i| format!(", :T{i} ")).collect();
+    let store = store(&format!("{DECLARED}:s a :D {types}."), false).expect("consistent");
+    let asked = Asked::of(&store, ":s", ":D");
+    let stands = |after: usize| {
+        let polls = AtomicUsize::new(0);
+        let stop = || polls.fetch_add(1, Ordering::SeqCst) >= after;
+        let set = [asked.membership];
+        let stands = crate::dl::explain::stands_alone(&asked.snapshot, &set, &stop);
+        (stands, polls.load(Ordering::SeqCst))
+    };
+    let (whole, polls) = stands(usize::MAX);
+    assert!(whole, "it stands alone");
+    assert!(polls > 3, "asked {polls} times: scan, mapping and profile");
+    for after in 0..polls {
+        assert!(!stands(after).0, "stopped after {after} of {polls}");
+    }
+}
+
 /// A stop between two justifications ends the answer, as one within the search does: it isn't
 /// told that a justification leaves something out.
 #[test]

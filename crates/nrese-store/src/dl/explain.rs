@@ -305,15 +305,22 @@ pub(crate) fn stands_alone(
     let rdf_type = lookup(rdf::TYPE.as_str());
     let kinds: Vec<TermId> = DECLARED.iter().filter_map(|kind| lookup(kind)).collect();
     let mut triples: BTreeSet<[u64; 3]> = set.iter().copied().collect();
+    let poll = super::query::polled(stop);
+    let visit = |units| !poll.spend(units);
     for term in set.iter().flatten().map(|&term| TermId::from_raw(term)) {
         let declared = QuadPattern {
             subject: Some(term),
             predicate: rdf_type,
             ..super::source::ANY
         };
-        let quads = snapshot.quads_for_pattern_in(ReadModel::Asserted, &declared);
-        let of_a_kind = quads.filter(|quad| kinds.contains(&quad.object));
-        triples.extend(of_a_kind.map(super::bounds::quad_triple));
+        for quad in (snapshot.counted()).quads(ReadModel::Asserted, &declared, &visit) {
+            let Ok(quad) = quad else {
+                return false;
+            };
+            if kinds.contains(&quad.object) {
+                triples.insert(super::bounds::quad_triple(quad));
+            }
+        }
     }
     let statement = |triple| nrese_owl::Statement { triple, graph: 0 };
     let statements: Vec<_> = triples.into_iter().map(statement).collect();
@@ -321,9 +328,12 @@ pub(crate) fn stands_alone(
         decode: &|id| snapshot.decode(id),
         lookup: &lookup,
     };
-    let ontology = nrese_owl::read(&statements, &terms);
-    let outside = nrese_owl::Poll::new(stop)
-        .and_then(|mut poll| nrese_owl::profile::outside_rl_within(&ontology, &mut poll));
+    let canonical = nrese_owl::DisjointReading::Canonical;
+    let read = nrese_owl::read_within(&statements, &[], &terms, true, canonical, stop);
+    let outside = read.and_then(|ontology| {
+        let mut poll = nrese_owl::Poll::new(stop)?;
+        nrese_owl::profile::outside_rl_within(&ontology, &mut poll)
+    });
     matches!(outside, Ok(None))
 }
 
