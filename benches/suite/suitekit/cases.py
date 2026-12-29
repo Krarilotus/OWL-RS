@@ -281,6 +281,8 @@ def entry_names(revision: str | None, release: str | None = None) -> frozenset[s
 # noticed. A new release needs no line here: its number tells.
 REPORTED_FROM = {path: ("v1.5.3", "its perf lab doesn't count the statements")
                  for path in ("commits.statements_after_adding", "commits.statements_after")}
+REPORTED_FROM |= {f"commits.read_rows.{query}.{end}": ("v1.5.3", "its perf lab doesn't say what the readers found")
+                  for query in ("advised", "linked", "person") for end in ("least", "most")}
 NOT_REPORTED = "not reported"
 
 

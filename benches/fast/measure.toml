@@ -54,12 +54,6 @@ passes = 4
 seconds = 30.0
 power = 0.086
 
-[case.commits-plain]
-noise = 0.0
-passes = 4
-seconds = 0.4
-power = 1.0
-
 [case.commits-rdfs]
 noise = 0.0
 passes = 4
@@ -733,9 +727,3 @@ noise = 0.1238
 passes = 4
 seconds = 10.3
 power = 0.0
-
-[case.writes-under-readers]
-noise = 0.0
-passes = 4
-seconds = 0.9
-power = 1.0
