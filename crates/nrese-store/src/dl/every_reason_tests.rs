@@ -458,6 +458,7 @@ fn list(name: &str, items: &[String], tail: &str) -> String {
 /// the rules read cell by cell: a justification names the whole list, as the axiom is all of
 /// it. The engines take no more than 256 parts either, so here the reasons are known by hand:
 /// every statement but the declarations, or, of two ways on from a member, all but the other's.
+/// The chain is asked nightly: reasoning over a long one is slow in an unoptimised build.
 #[test]
 fn a_list_longer_than_a_rule_is_named_whole() {
     let long = 260;
@@ -465,14 +466,9 @@ fn a_list_longer_than_a_rule_is_named_whole() {
     let each = |text: &dyn Fn(usize) -> String| (0..long).map(text).collect::<String>();
     let cells = list("l", &items, "rdf:nil");
     let classes = each(&|i| format!(":K{i} a owl:Class . ")) + &cells;
-    let properties = each(&|i| format!(":K{i} a owl:ObjectProperty . ")) + &cells;
     let members = each(&|i| format!(":a a :K{i} . "));
-    let steps = each(&|i| match i + 1 == long {
-        true => format!(":n{i} :K{i} :a . "),
-        false => format!(":n{i} :K{i} :n{} . ", i + 1),
-    });
     let whole = "[ a owl:Class ; owl:intersectionOf _:l0 ]";
-    let cases = [
+    let mut cases = vec![
         (
             "an intersection, from its parts",
             format!("{classes}{members} {whole} rdfs:subClassOf :D ."),
@@ -486,12 +482,16 @@ fn a_list_longer_than_a_rule_is_named_whole() {
             ),
             vec!["urn:test:K7", "urn:test:K250"],
         ),
-        (
-            "a chain",
-            format!("{properties}{steps} :p owl:propertyChainAxiom _:l0 ; rdfs:range :D ."),
-            vec![],
-        ),
     ];
+    if nightly() {
+        let properties = each(&|i| format!(":K{i} a owl:ObjectProperty . ")) + &cells;
+        let steps = each(&|i| match i + 1 == long {
+            true => format!(":n{i} :K{i} :a . "),
+            false => format!(":n{i} :K{i} :n{} . ", i + 1),
+        });
+        let chain = ":p owl:propertyChainAxiom _:l0 ; rdfs:range :D .";
+        cases.push(("a chain", format!("{properties}{steps} {chain}"), vec![]));
+    }
     for (what, data, ways) in cases {
         let store = store(&format!("{DECLARED}{data}"), false).expect("consistent");
         ask_a_query(&store);
