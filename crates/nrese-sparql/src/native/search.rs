@@ -201,6 +201,14 @@ pub(super) fn is_stated(triple: &TriplePattern) -> bool {
     luc(triple) == Some("score") && matches!(triple.object, TermPattern::BlankNode(_))
 }
 
+/// Whether a pattern with the predicate `iri` may be computed, not read as statements: a text or
+/// vector search's, or a GeoSPARQL relation (answered from the geometries too).
+pub fn may_be_computed(iri: &str) -> bool {
+    names_search(iri)
+        || iri.starts_with(nrese_engine::vector::NAMESPACE)
+        || iri.starts_with(super::spatial::GEO)
+}
+
 /// Whether a pattern with the predicate `iri` finds a literal as its subject: a text search's
 /// `bds:search`, or a vector search's `nrv:near`. (`text:query` and `luc:` find resources.)
 pub fn finds_literal(iri: &str) -> bool {

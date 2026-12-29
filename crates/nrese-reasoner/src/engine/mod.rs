@@ -30,13 +30,14 @@ use std::sync::Arc;
 
 use nrese_engine::{
     EncodedQuad, EncodedTriple, GraphSelector, QuadPattern, ReadModel, Snapshot, TermId, TermKind,
+    Transaction,
 };
 use nrese_rdf::{DatatypeRef, LiteralRef, NamedNodeRef, TermRef};
 
 use crate::RuleProgram;
 use crate::batch::Schema;
 use crate::delta;
-use crate::eval::GroundProgram;
+use crate::eval::{GroundProgram, Reach, Surroundings};
 use crate::ir::{Rule, Triple, Vocabulary};
 use crate::lists::ListVocabulary;
 use crate::unnamed::UnnamedVocabulary;
@@ -154,6 +155,72 @@ impl Program {
             schema: &self.schema,
             equality: self.same_as,
         }
+    }
+
+    /// Adds to `reach` what `changes` of `tx` may move of its inferred statements, by `ground`,
+    /// the rules as the state before them has them. Asked of a state whose own inferences are
+    /// right but for `reach`.
+    pub fn moved_by(
+        &self,
+        ground: &GroundProgram,
+        tx: &Transaction<'_>,
+        changes: impl IntoIterator<Item = (EncodedQuad, bool)>,
+        reach: &mut Reach,
+    ) {
+        if self.hide_unnamed_classes {
+            // Which classes are left out is asked of the whole state.
+            return reach.give_up();
+        }
+        let stated = |subject: Option<u64>, predicate: u64, object: Option<u64>| {
+            let pattern = QuadPattern {
+                subject: subject.map(TermId::from_raw),
+                predicate: Some(TermId::from_raw(predicate)),
+                object: object.map(TermId::from_raw),
+                ..QuadPattern::all()
+            };
+            tx.quads_for_pattern_in(ReadModel::Materialised, &pattern)
+        };
+        // Whether another term is equal to `term`, of a state where some are.
+        let equal = self.same_as.map(|same_as| {
+            move |term: u64| {
+                (stated(Some(term), same_as, None))
+                    .chain(stated(None, same_as, Some(term)))
+                    .any(|quad| quad.subject != quad.object)
+            }
+        });
+        let some_equal = self
+            .same_as
+            .is_some_and(|p| stated(None, p, None).next().is_some());
+        let around = Surroundings {
+            feeds_rules: &|fact| self.rules().is_program_fact(fact),
+            axiom: &|fact| self.axioms.binary_search(fact).is_ok(),
+            rdf_type: self.rdf_type,
+            same_as: self.same_as,
+            equal: (equal.as_ref().filter(|_| some_equal))
+                .map(|equal| equal as &dyn Fn(u64) -> bool),
+        };
+        let changes = changes
+            .into_iter()
+            .map(|(quad, added)| (triple(quad), added));
+        ground.reached_by(&around, changes, reach);
+    }
+
+    /// Whether `changes` of `tx` move none of its inferred statements and take part in no
+    /// violation: maintenance after them would find nothing. As [`Self::moved_by`], never a
+    /// "yes" that isn't sure.
+    pub fn leaves_as_is(
+        &self,
+        ground: &GroundProgram,
+        tx: &Transaction<'_>,
+        changes: &[(EncodedQuad, bool)],
+    ) -> bool {
+        let mut reach = Reach::default();
+        self.moved_by(ground, tx, changes.iter().copied(), &mut reach);
+        let added = changes
+            .iter()
+            .filter(|change| change.1)
+            .map(|change| triple(change.0));
+        reach.is_empty() && !ground.may_clash(added)
     }
 
     /// Compiles `program` against the engine dictionary; `intern` gives ids to the

@@ -57,7 +57,7 @@ pub mod expression {
 }
 
 pub use completeness::{Completeness, Outside, Regime};
-pub use native::search::finds_literal;
+pub use native::search::{finds_literal, may_be_computed};
 pub use native::typed_results::{AlignedSolutions, SolutionTable, TypedResults};
 pub use native::{ResultsFormat, geometry_literal};
 pub use nrese_exec::{BudgetExceeded, SharedBudget};
@@ -72,8 +72,8 @@ pub use results::{
 };
 pub use service::{ServiceCall, ServiceClient, ServiceResults, Services};
 pub use update::{
-    ReadSource, UpdateError, UpdateOptions, UpdateTarget, apply_update, apply_update_with_writes,
-    graph_label,
+    BeforeWhere, ReadSource, UpdateError, UpdateOptions, UpdateTarget, apply_update,
+    apply_update_with_writes, graph_label,
 };
 pub use view::{PendingRead, ReadView};
 

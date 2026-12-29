@@ -52,6 +52,7 @@ mod analysis;
 mod equalities;
 mod exact;
 mod gap;
+pub(crate) use analysis::reads_of;
 use analysis::*;
 use equalities::{Equalities, equal_terms};
 pub(crate) use exact::{Ids, ground_axiom};
