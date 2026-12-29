@@ -334,6 +334,33 @@ class Ratchet(unittest.TestCase):
         plain = self.commit({reasons("x"): WHY})
         self.passes("plain commits", self.merge(plain, self.commit({"b.txt": "b\n"}, side)), landing=self.base)
 
+    def test_a_published_release_is_judged_by_what_its_merge_changes_on_the_line(self):
+        # The release grew by 2 without a reason that counts today; the line has the same change with its reason.
+        main, two = "refs/remotes/origin/main", "lint-exceptions\t+2"
+        both = {SRC + "x.rs": grown(2)}
+        line = self.commit({**both, reasons("x"): f"{two}\ta reason\n"}, self.base)
+        release = self.commit(both, self.base)
+        landing = self.merge(line, release)
+        self.git("update-ref", main + "/topic", release)
+        self.asks("release: main doesn't have it", landing, two, landing=line)
+        self.git("update-ref", "-d", main + "/topic")
+        self.addCleanup(self.git, "update-ref", "-d", main)
+        self.git("update-ref", main, release)
+        self.assertIn("is published", self.passes("release", landing, landing=line), "SPEC release: it says so")
+        package = self.commit({SRC + "p.rs": grown(1)}, self.base)
+        self.asks("release: a package beside it", self.merge(line, release, package), "lint-exceptions\t+1",
+                  landing=line)
+        saves = self.commit({SRC + "old.rs": "fn f() {}\n"}, self.base)
+        tree = self.git("rev-parse", self.merge(line, release, saves) + "^{tree}")
+        at_once = self.git("commit-tree", tree, "-p", line, "-p", release, "-p", saves, "-m", "both")
+        self.asks("release: merged at once with a package that saves", at_once, two, landing=line)
+        after = self.commit({SRC + "y.rs": grown(3)}, release)
+        more = self.merge(line, after)
+        self.asks("release: work after it", more, "lint-exceptions\t+5", landing=line)
+        self.git("update-ref", main, after)
+        self.asks("release: what the line lacks", more, "lint-exceptions\t+3", landing=line)
+        self.passes("release: an older one", landing, landing=line)
+
     def test_a_landing_whose_base_is_not_on_its_chain_is_to_be_rebuilt(self):
         train = self.merge(self.base, self.commit({"a.txt": "a\n"}, self.base))
         moved = self.commit({"line.txt": "moved\n"}, self.base)
