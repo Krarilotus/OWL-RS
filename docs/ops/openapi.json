@@ -1012,6 +1012,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "shapes_problem": {
+            "description": "Why the stored shapes don't compile, as they are when the report is written and whichever\nwrite stored them: while the SHACL gate is on, data writes are refused until the shapes\ngraph is repaired or cleared.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "skipped": {
             "description": "`quarantined`, by its older name.",
             "format": "int64",
@@ -1618,6 +1625,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "ground": {
+            "description": "Beside `consistent`, what it rests on: `rules` or `proven`, as in the repository's info.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "verdict": {
             "description": "The consistency verdict of the published assertions.",

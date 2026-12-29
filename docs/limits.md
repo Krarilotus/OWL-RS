@@ -745,8 +745,9 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   targets that reach a SPARQL constraint whole, after the commit and before it, to tell a new
   failure from one that was there.
 - With the gate set to `report` or `enforce`, a write that leaves an uncompilable shapes graph
-  unchanged is refused (a bulk load can store such shapes; the info's `shacl` then says why
-  they aren't counted). Repair or replace the shapes graph to restore writes. A validation
+  unchanged is refused. A bulk load can store such shapes: the import's report then says why
+  they don't compile (`shapes_problem`; not where the import ends in an error), as do a warning
+  of `nrese-server load` and the info's `shacl`. Repair or replace the shapes graph to restore writes. A validation
   stopped by its budget fails the write in either mode.
 
 ## Memory and stopping

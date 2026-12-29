@@ -473,13 +473,12 @@ impl crate::StoreService {
         use nrese_rdf::NamedNodeRef;
         let started = Instant::now();
         let undecided = |why: String| {
-            let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Dl);
-            status.incomplete("dl", why);
             let claim = self.assess(
                 super::query::Revision::Committed(snapshot),
-                crate::service::Evidence::Service {
-                    status,
-                    verdict: None,
+                crate::service::Evidence::Unexplained {
+                    regime: nrese_sparql::Regime::Owl2Dl,
+                    source: "dl",
+                    why,
                 },
             );
             crate::StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
@@ -558,24 +557,23 @@ impl crate::StoreService {
                 .decode(TermId::from_raw(t))
                 .map_or_else(|| format!("#{t}"), |term| term.to_string())
         };
-        let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Dl);
+        let mut open = Vec::new();
         if !justification.minimal || !justification.verified {
-            status.incomplete(
-                "dl",
+            open.push(
                 "the proof search stopped before proving minimality and verification".to_owned(),
             );
         }
         // An axiom the engines don't read may do alone what the set is found to need.
         let minimal = justification.minimal && doubt.is_none();
-        if let Some(why) = doubt {
-            status.incomplete("dl", why);
-        }
-        limit_claim(&mut status, mode, false, Some(BEYOND.to_owned()));
+        open.extend(doubt);
         let claim = self.assess(
             super::query::Revision::Committed(snapshot),
-            crate::service::Evidence::Service {
-                status,
-                verdict: None,
+            crate::service::Evidence::Justified {
+                regime: nrese_sparql::Regime::Owl2Dl,
+                mode,
+                cut: false,
+                beyond: Some(BEYOND.to_owned()),
+                open,
             },
         );
         Ok(Some(DlExplanation {
