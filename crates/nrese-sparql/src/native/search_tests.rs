@@ -8,6 +8,11 @@ use nrese_sparql_syntax::{
 
 const E: &str = "http://e/";
 
+thread_local! {
+    /// The steps [`list`] took along lists on this thread.
+    pub(super) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn engine_of(turtle: &str) -> Engine {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
@@ -272,4 +277,31 @@ fn split_returns_none_for_plain_bgp_and_preserves_search_vocabularies() {
     assert_eq!(luc_searches.len(), 1);
     assert!(luc_rest.is_empty(), "{luc_rest:?}");
     assert_eq!(luc_private.len(), 2, "{luc_private:?}");
+}
+
+/// Spec: options are put behind their searches in time that grows with the query: a list beside two
+/// searches is no one's node, so nothing walks it for each of its items.
+#[test]
+fn a_list_beside_two_searches_is_not_walked_for_each_item() {
+    let engine = engine_of(&format!(
+        "@prefix : <{E}> . :a :label \"alpha\", \"beta\" ."
+    ));
+    let text = format!(
+        "PREFIX : <{E}> PREFIX luc: <http://www.ontotext.com/owlim/lucene#>
+         SELECT * {{ VALUES (?x ?y) {{ (:a :a) }} LATERAL {{
+         ?x luc:idx \"alpha\" . ?y luc:idx \"beta\" . ({}) :p ?z }} }}",
+        "1 ".repeat(50)
+    );
+    let query = nrese_sparql_syntax::SparqlParser::new()
+        .parse_query(&text)
+        .unwrap();
+    STEPS.set(0);
+    let snapshot = engine.snapshot();
+    let answer = crate::evaluate_query(&snapshot, &query, &Default::default()).unwrap();
+    let crate::QueryResults::Solutions(rows) = answer else {
+        panic!("solutions")
+    };
+    assert_eq!(rows.count(), 0);
+    let steps = STEPS.get();
+    assert!(steps <= 100, "{steps} steps for 50 items");
 }

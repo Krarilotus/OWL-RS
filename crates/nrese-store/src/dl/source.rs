@@ -401,7 +401,10 @@ pub(crate) fn read_snapshot(
     treatments: &Treatments,
     stop: &dyn Fn() -> bool,
 ) -> Result<Ontology, Stop> {
-    Ok(read_premise(snapshot, treatments, true, stop)?.0)
+    let ontology = read_premise(snapshot, treatments, true, stop)?.0;
+    #[cfg(test)]
+    crate::service::hooks::run(&crate::service::hooks::AFTER_ONTOLOGY);
+    Ok(ontology)
 }
 
 /// [`read_snapshot`], with the statements it read, which a conclusion is read beside

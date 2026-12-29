@@ -10,6 +10,8 @@ use std::cell::Cell;
 thread_local! {
     /// How often this thread read a whole ontology ([`read_ontology`]).
     pub(super) static ONTOLOGY_READS: Cell<usize> = const { Cell::new(0) };
+    /// How often a status was asked what OWL 2 DL reads otherwise ([`mark`]).
+    pub(super) static MARKS: Cell<usize> = const { Cell::new(0) };
     /// Whether this thread's reads take and keep nothing of a pending state ([`alone`]).
     pub(super) static ALONE: Cell<bool> = const { Cell::new(false) };
 }
@@ -285,6 +287,8 @@ fn the_changed_statements_are_charged_until_the_answer_is_known() {
             snapshot: &pending,
             deletes: false,
             cancel,
+            facts: None,
+            memory: None,
         };
         PendingAnswers::plain(&open.store, at)
     };
@@ -356,24 +360,25 @@ fn a_key_an_annotations_value_gives_or_takes_is_told_inside_the_transaction() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Spec (a reader of some graphs is told no status under `owl2-dl`, and nothing of a graph it
-/// can't read, by the work of its read either): inside a transaction such a reader's read reads
-/// no ontology, whether or not a hidden graph uses the property it writes, with another kind of
-/// value. The control: a reader of every graph, told the status, has it read where the kinds
-/// differ.
+/// Spec (a reader of some graphs is told no status under `owl2-dl`): inside a transaction nothing
+/// is asked for such a reader, who sees the inferences their graphs support or every one, and their
+/// read reads no ontology, whatever other graphs hold. The control: a reader of every graph, told
+/// the status, has it read where the property has two kinds of value.
 #[test]
-fn a_limited_readers_pending_read_does_no_work_that_tells_of_a_hidden_graph() {
+fn a_limited_readers_pending_read_reads_no_ontology() {
     let everyone = crate::ReadScope::All;
-    let mine = crate::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
-        patterns: nrese_sparql::GraphPatterns {
-            graphs: vec!["urn:test:mine".to_owned()],
-            default_graph: true,
-            ..nrese_sparql::GraphPatterns::default()
-        },
-        inferred: true,
-        inferred_by_support: true,
-        ..nrese_sparql::GraphAccess::default()
-    }));
+    let mine = |inferred_by_support| {
+        crate::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
+            patterns: nrese_sparql::GraphPatterns {
+                graphs: vec!["urn:test:mine".to_owned()],
+                default_graph: true,
+                ..nrese_sparql::GraphPatterns::default()
+            },
+            inferred: true,
+            inferred_by_support,
+            ..nrese_sparql::GraphAccess::default()
+        }))
+    };
     let read = |hidden: &str, scope: &crate::ReadScope| {
         let open = Open::on(&format!("GRAPH :theirs {{ {hidden} }} "));
         open.insert(":x :salary \"v\" .");
@@ -385,6 +390,7 @@ fn a_limited_readers_pending_read_does_no_work_that_tells_of_a_hidden_graph() {
             session: Some(open.session.clone()),
         };
         ONTOLOGY_READS.set(0);
+        MARKS.set(0);
         let (mut told, cancel) = (None, CancellationToken::new());
         let report = |status: Option<crate::Claim>, _| {
             told = status.map(|status| status.header());
@@ -393,16 +399,28 @@ fn a_limited_readers_pending_read_does_no_work_that_tells_of_a_hidden_graph() {
         (open.store)
             .run_query_pending_reporting(&pending, &prepared, &cancel, Vec::new(), report)
             .unwrap();
-        (told, ONTOLOGY_READS.get())
+        (told, [MARKS.get(), ONTOLOGY_READS.get()])
     };
     let (unused, used) = (":y :age 3 .", ":y :salary :z .");
-    let [without, with] = [unused, used].map(|hidden| read(hidden, &mine));
-    assert_eq!(without, with, "without a hidden use, and with one");
-    assert_eq!(
-        with.1, 0,
-        "whole ontologies read for a reader told no status"
-    );
-    assert_eq!(read(used, &everyone).1, 1, "setup: the kinds differ");
+    for by_support in [true, false] {
+        let mine = mine(by_support);
+        let [without, with] = [unused, used].map(|other| read(other, &mine));
+        assert_eq!(
+            without, with,
+            "same pending-read status and work under this policy"
+        );
+        let told = with.0.as_deref();
+        assert!(
+            told.is_some_and(|told| told.starts_with("not-certified")),
+            "{told:?}"
+        );
+        assert_eq!(
+            with.1,
+            [0, 0],
+            "marks and whole ontologies read, {by_support}"
+        );
+    }
+    assert_eq!(read(used, &everyone).1, [1, 1], "setup: the kinds differ");
 }
 
 /// Spec (the same: nothing unknown is kept): a read whose ontology didn't fit the bounds'
@@ -437,6 +455,8 @@ fn an_ontology_a_read_had_no_memory_for_is_asked_again() {
         snapshot: &pending,
         deletes: false,
         cancel: &CancellationToken::new(),
+        facts: None,
+        memory: None,
     };
     let kept = Arc::clone(store.dl().bounds.kept());
     let rest = kept.remaining();

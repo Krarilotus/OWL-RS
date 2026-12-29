@@ -130,7 +130,8 @@ fn ql_stage(
     };
     #[cfg(test)]
     QL_STAGES.set(QL_STAGES.get() + 1);
-    let tbox = ql.tbox(snapshot, options.access.as_deref());
+    let access = options.access.as_deref();
+    let tbox = ql.tbox_within(snapshot, access, &options.resources.memory);
     // What its `complete` refers to: the closure it rewrites over.
     let regime = match ql.closure().lists {
         true => crate::Regime::Owl2Rl,
@@ -141,6 +142,7 @@ fn ql_stage(
     if tbox.is_empty() && !tbox.has_concerns() {
         let mut report = crate::ql::QlReport::<crate::Completeness>::default();
         report.completeness.regime = Some(regime);
+        report.completeness.state(crate::Rows::Rewritten);
         return (None, Some(report));
     }
     let (needed, set) = match form {

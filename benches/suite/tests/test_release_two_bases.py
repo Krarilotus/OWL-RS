@@ -321,6 +321,38 @@ class OwnCount(Bases):
         self.assertIn(f"- held to its own count: lab-olympics against base ({NEW}): reason.inferred 90 there, 115 here "
                       "(a fault since repaired)", text)
 
+    # A path that this case checks and that the tools report from v1.5.9 on: not v1.5.1's, but v1.5.10's.
+    SILENT = {**CASE, "check": {"reason.inferred": 115, "commits.statements_after": 8}}
+    TABLE = {"commits.statements_after": ("v1.5.9", "its perf lab doesn't count them")}
+
+    def test_a_missing_value_is_right_only_for_a_release_before_the_first_that_reports_it(self):
+        # Spec: a program that stops printing a value never passes unseen, on a baseline's side either. A side
+        # that is no release is held to every value.
+        with patch.object(cases, "REPORTED_FROM", self.TABLE):
+            for release, reported, right in (("v1.5.1", None, True), ("v1.5.1", 8, False), ("v1.5.9", None, False), ("v1.5.9", 8, True),
+                                             ("v1.5.10", None, False), ("v1.5.10", 8, True), (None, None, False), (None, 8, True)):
+                with self.subTest(release=release, reported=reported):
+                    case = cases.held_to(self.SILENT, release)
+                    result = {"reason": {"inferred": 115}, "commits": {} if reported is None else {"statements_after": reported}}
+                    said = {p: fast.check(p, want, result, {}, {})["ok"] for p, want in case["check"].items()}
+                    self.assertEqual(said, {"reason.inferred": True, "commits.statements_after": right})
+            # A value whose source couldn't be read is a failure, declared or not.
+            unread = {"_unreadable": {"commits.statements_after": "no file"}}
+            self.assertIs(fast.check("commits.statements_after", cases.NOT_REPORTED, unread, {}, {})["ok"], False)
+
+    def test_the_verdict_names_what_a_release_was_not_checked_for(self):
+        with patch.object(cases, "REPORTED_FROM", self.TABLE):
+            text = self.verdict(self.rounds(against({}), catalog=(self.SILENT,)))[1]
+        self.assertEqual(text.count("- not checked: "), 2)  # both baselines come before the first release that reports it
+        for side, release in BOTH.items():
+            self.assertIn(f"- not checked: lab-olympics against {side} ({release}): commits.statements_after (its perf lab doesn't count them)", text)
+
+    def test_the_table_holds_versions_and_paths_that_a_case_checks(self):
+        self.assertLessEqual(set(cases.REPORTED_FROM), {p for c in cases.load() for p in c.get("check") or {}})
+        for path, (first, why) in cases.REPORTED_FROM.items():
+            self.assertRegex(first, r"\Av\d+\.\d+\.\d+\Z", path)
+            self.assertTrue(why.strip(), path)
+
     def test_a_run_held_to_a_release_its_side_isn_t_is_an_error(self):
         for side in ("cand", "base"):
             def held(at, r):

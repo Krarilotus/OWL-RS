@@ -461,7 +461,7 @@ async fn run() -> Result<()> {
         None
     };
     state.mark_ready();
-    let app = build_app(state);
+    let app = build_app(state.clone());
 
     let listener = TcpListener::bind(config.bind_address)
         .await
@@ -525,6 +525,8 @@ async fn run() -> Result<()> {
         let (signal, started) = stopped_by.try_recv().ok()?;
         Some((signal, started, false))
     });
+    state.repositories().end_bounds();
+    drop(state);
     stop_step(1);
     if let Some(follower) = follower {
         follower.stop().await;
@@ -824,6 +826,11 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
         for example in &report.repaired.examples {
             eprintln!("  {example}");
         }
+    }
+    if let Some(why) = store.shacl_gate_state().dont_compile() {
+        eprintln!(
+            "warning: {why}. While the SHACL gate is on, data writes are refused until the shapes graph is repaired or cleared"
+        );
     }
     if report.quarantined_records > 0 {
         eprintln!("warning: {}, the first:", report.lost());

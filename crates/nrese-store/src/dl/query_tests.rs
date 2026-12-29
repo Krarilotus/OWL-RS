@@ -6,7 +6,8 @@ use nrese_reasoner::rulesets::Ruleset;
 
 /// [`by_ontology_within`], never stopped.
 fn by_ontology(snapshot: &Snapshot, ontology: &Ontology) -> Option<String> {
-    by_ontology_within(snapshot, ontology, equal_terms(snapshot), &|| false).expect("never stops")
+    by_ontology_within(snapshot, ontology, equal_terms(snapshot, None), &|| false)
+        .expect("never stops")
 }
 
 /// The check tier (`NRESE_CHECK_TIER`): `landing` (the default) or `nightly`.
@@ -1480,6 +1481,8 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
                     snapshot: &pending,
                     deletes: false,
                     cancel: &CancellationToken::new(),
+                    facts: None,
+                    memory: None,
                 };
                 let own = reads_differently(&store, at);
                 if !own.as_ref().is_some_and(|why| why.contains("two kinds")) {
@@ -1504,6 +1507,8 @@ fn a_pending_read_takes_its_bases_record_only_for_plain_changes() {
             snapshot: &pending,
             deletes: !deleted.is_empty(),
             cancel: &CancellationToken::new(),
+            facts: None,
+            memory: None,
         };
         let told = reads_differently(&store, at);
         let own = super::pending_reading_tests::alone(|| reads_differently(&store, at));
@@ -1947,6 +1952,8 @@ fn seeded_the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_st
             snapshot: &pending,
             deletes: true,
             cancel: &CancellationToken::new(),
+            facts: None,
+            memory: None,
         };
         let reads = [
             ("committed", Revision::Committed(&snapshot), &snapshot),
@@ -2176,6 +2183,8 @@ fn seeded_a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
                 snapshot: &pending,
                 deletes: !removed.is_empty(),
                 cancel: &CancellationToken::new(),
+                facts: None,
+                memory: None,
             };
             let told = reads_differently(&store, at);
             let own = super::pending_reading_tests::alone(|| reads_differently(&store, at));
@@ -3616,6 +3625,42 @@ fn a_read_that_ends_undecided_never_undoes_a_writes_decided_check() {
     assert_eq!(kept.consistency.verdict, Verdict::Consistent);
 }
 
+/// Spec (docs/spec/reasoning-semantics.md: a version no record vouches for is `not-certified`):
+/// there the plan of a query doesn't take a proof of the upper bound for the data's consistency,
+/// as the run doesn't.
+#[test]
+fn the_plan_of_a_version_nobody_vouches_for_knows_no_consistency() {
+    let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+    store
+        .update_str_ungated("INSERT DATA { <urn:test:a> a <urn:test:A> }")
+        .unwrap();
+    store.use_dl(true, false);
+    let snapshot = store.engine().snapshot();
+    assert!(crate::service::Certificate::of(&snapshot).is_none());
+    let mut view = unproved_view(&snapshot);
+    view.proves_consistency = true;
+    let known = consistency_known(&store, &snapshot, &view, &CancellationToken::new());
+    assert!(matches!(known, Some(Verdict::Unknown(_))), "{known:?}");
+}
+
+/// Spec (*OWL 2 Structural Specification* §5.7, and `StoreService::classify_until`: a report ended
+/// by its stop says nothing it didn't find): a stop heard once ends the search for a literal of no
+/// value undecided, also where the next question says to go on, as a reading of memory can.
+#[test]
+fn a_stop_heard_once_leaves_the_axioms_literals_undecided() {
+    let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+    store
+        .update_str_ungated("INSERT DATA { <urn:test:a> <urn:test:p> 1 }")
+        .unwrap();
+    let snapshot = store.engine().snapshot();
+    let ontology = source::read_snapshot(&snapshot, &Default::default(), &|| false).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let once = || asked.replace(asked.get() + 1) == 0;
+    let search = |stop: &dyn Fn() -> bool| axiom_holds_ill_typed(&ontology, &snapshot, stop, None);
+    assert_eq!(search(&once), Err(Stop::Cancelled));
+    assert_eq!(search(&|| false), Ok(false), "with nothing to stop it");
+}
+
 /// Spec ([`polled`]): an engine's read asks before the work it counts, so after a grant of a
 /// poll's units the next visit hears the stop, whatever it counts; a literal's read tells work
 /// it has done, which counts at once.
@@ -3714,4 +3759,31 @@ fn a_long_json_literal_without_room_leaves_the_search_unknown() {
     let ample = MemoryWatch::with_reader(LIMIT, || Ok(0));
     let (searches, _) = searched_a_long_json_literal(usize::MAX, Some(&ample));
     assert_eq!(searches.map(|(found, _)| found), [Ok(None), Ok(None)]);
+}
+
+/// Spec: as above for the search in the ontology's axioms ([`axiom_holds_ill_typed`]), which holds
+/// the literal as a property's value: a stop within it ends the search, and so does a list it has
+/// no room for; neither is an answer.
+#[test]
+fn a_long_json_literal_in_an_axiom_is_searched_by_the_same_rule() {
+    const LIMIT: u64 = 1 << 30;
+    let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+    let written = crate::service::test_memory_watch::long_json().0;
+    let insert = format!("INSERT DATA {{ <urn:test:a> <urn:test:p> {written} }}");
+    store.update_str_ungated(&insert).unwrap();
+    let snapshot = store.engine().snapshot();
+    let ontology = source::read_snapshot(&snapshot, &Default::default(), &|| false).unwrap();
+    assert_eq!(ontology.data.literals.len(), 1, "the value is an axiom's");
+    let search = |stop: &dyn Fn() -> bool, room: Option<&MemoryWatch>| {
+        axiom_holds_ill_typed(&ontology, &snapshot, stop, room)
+    };
+    let asked = std::cell::Cell::new(0);
+    let fourth = || asked.replace(asked.get() + 1) == 3;
+    assert_eq!(search(&fourth, None), Err(Stop::Cancelled));
+    assert_eq!(asked.get(), 4, "within the literal");
+    let little = MemoryWatch::with_reader(LIMIT, || Ok(LIMIT - (1 << 20) + 1));
+    let refused = search(&|| false, Some(&little));
+    assert!(matches!(refused, Err(Stop::Memory(_))), "{refused:?}");
+    let ample = MemoryWatch::with_reader(LIMIT, || Ok(0));
+    assert_eq!(search(&|| false, Some(&ample)), Ok(false));
 }

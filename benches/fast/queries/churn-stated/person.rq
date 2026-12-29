@@ -1,0 +1,3 @@
+# By subject: a person whom no commit touches.
+PREFIX e: <http://example.org/fast/>
+SELECT ?o WHERE { e:s7 ?any ?o }

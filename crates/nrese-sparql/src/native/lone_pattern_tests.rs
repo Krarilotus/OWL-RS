@@ -21,7 +21,7 @@ fn engine() -> Engine {
 const ONE: &str = "SELECT ?s WHERE { ?s <http://e/p> <http://e/b> }";
 const TWO: &str = "SELECT ?s ?o WHERE { ?s <http://e/p> ?m . ?m <http://e/q> ?o }";
 
-/// The patterns `text`'s BGPs counted while it was evaluated, and its solutions.
+/// The patterns the index was asked to count while `text` was evaluated, and its solutions.
 fn counted(snapshot: &Snapshot, text: &str) -> (usize, usize) {
     let query = Query::parse(text, None).unwrap_or_else(|e| panic!("{e}: {text}"));
     let options = QueryOptions::default();
@@ -32,14 +32,14 @@ fn counted(snapshot: &Snapshot, text: &str) -> (usize, usize) {
         query_base(&query),
     );
     let (pattern, ..) = native_pattern(&query, &options, &ctx, false).unwrap();
-    BGP_ESTIMATES.set(0);
+    INDEX_COUNTS.set(0);
     let rows = ctx
         .eval_root(&pattern, None)
         .map_err(QueryEvaluationError::from)
         .unwrap()
         .table
         .len();
-    (BGP_ESTIMATES.get(), rows)
+    (INDEX_COUNTS.get(), rows)
 }
 
 /// Spec: a BGP's patterns are counted to order its joins, to size the later ones and to
@@ -603,4 +603,78 @@ fn lone_pattern_fast_path_and_identity_project_match_cached_and_reordered_paths(
         crate::evaluate_query(&snapshot, &query, &cancelled),
         Err(QueryEvaluationError::Cancelled)
     ));
+}
+
+/// Spec: the index is asked once for the count of a pattern, however many steps of a query plan with it:
+/// the order of what stands between two searches and the join that follows it, an `EXISTS` that looks
+/// its patterns up and declines, and the pattern of a `LATERAL` that is the same for each row.
+#[test]
+fn the_index_counts_a_pattern_once_for_a_query() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut data = String::from("@prefix : <http://e/> . ");
+    for i in 0..40 {
+        data.push_str(&format!(
+            ":x{i} :label \"alpha {i}\" ; :p :y{i} . :y{i} :label \"beta {i}\" ; :q :z{} . ",
+            i % 7
+        ));
+    }
+    let mut tx = engine.transaction();
+    for quad in RdfParser::from_format(RdfFormat::Turtle).for_reader(data.as_bytes()) {
+        tx.insert(quad.unwrap().as_ref());
+    }
+    tx.commit().unwrap();
+    let luc = "<http://www.ontotext.com/owlim/lucene#idx>";
+    let two = format!("?x {luc} \"alpha\" . ?y {luc} \"beta\" . ?x :p ?y . ?y :q ?z");
+    for (text, patterns, rows) in [
+        // The two statements, and each search's own.
+        (format!("SELECT * {{ {two} }}"), 4, 40),
+        (
+            format!("SELECT * {{ VALUES ?z {{ :z1 :z2 }} LATERAL {{ {two} }} }}"),
+            5,
+            12,
+        ),
+        // Those of the group; the lone one beside it has no join to order.
+        (
+            "SELECT * { ?x :p ?y FILTER EXISTS { ?x :label ?l . ?y :q ?z . ?y :label ?m } }"
+                .to_owned(),
+            3,
+            40,
+        ),
+    ] {
+        let (asked, found) = counted(&engine.snapshot(), &format!("PREFIX : <http://e/> {text}"));
+        assert_eq!(found, rows, "{text}");
+        assert!(asked <= patterns, "asked for {asked} counts: {text}");
+    }
+}
+
+/// Spec: a count kept is the index's, and a query keeps few: a pattern asked for again after many others is
+/// counted anew.
+#[test]
+fn the_last_counts_are_kept_and_are_the_index_s() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut data = String::from("@prefix : <http://e/> . ");
+    for i in 0..COUNTS_KEPT + 4 {
+        (0..=i).for_each(|k| data.push_str(&format!(":s{k} :p{i} :o . ")));
+    }
+    let mut tx = engine.transaction();
+    for quad in RdfParser::from_format(RdfFormat::Turtle).for_reader(data.as_bytes()) {
+        tx.insert(quad.unwrap().as_ref());
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let ctx = Context::new(&snapshot, &QueryOptions::default(), None, None);
+    let ask = |i: usize| {
+        let before = INDEX_COUNTS.get();
+        let count = ctx.counted(&super::join_order_tests::scan(
+            &snapshot,
+            &format!("?s p{i} ?o"),
+        ));
+        assert_eq!(count, i as u64 + 1, "p{i}");
+        INDEX_COUNTS.get() - before
+    };
+    assert_eq!((0..COUNTS_KEPT).map(ask).sum::<usize>(), COUNTS_KEPT);
+    assert_eq!((0..COUNTS_KEPT).map(ask).sum::<usize>(), 0, "all are kept");
+    assert_eq!((COUNTS_KEPT..COUNTS_KEPT + 4).map(ask).sum::<usize>(), 4);
+    assert_eq!(ctx.counts.borrow().len(), COUNTS_KEPT);
+    assert_eq!((ask(4), ask(3)), (0, 1), "the oldest went");
 }

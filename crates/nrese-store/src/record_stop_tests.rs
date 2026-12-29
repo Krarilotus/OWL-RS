@@ -50,15 +50,24 @@ fn after_a_read_stopped_in_its_record_check_the_sessions_next_read_takes_the_rec
         let (latest, scope) = (store.engine().snapshot(), ReadScope::of(None));
         let (memory, cancel) = (nrese_exec::Envelope::unlimited(), CancellationToken::new());
         let base = latest.clone();
-        store.with_pending(latest, &pending(id), &scope, &memory, &cancel, |snapshot| {
-            let at = crate::dl::query::Revision::Pending {
-                base: &base,
-                snapshot,
-                deletes: false,
-                cancel: &cancel,
-            };
-            Ok(crate::dl::query::PendingAnswers::plain(&store, at))
-        })
+        store.with_pending(
+            latest,
+            &pending(id),
+            &scope,
+            &memory,
+            &cancel,
+            |(snapshot, _)| {
+                let at = crate::dl::query::Revision::Pending {
+                    base: &base,
+                    snapshot,
+                    deletes: false,
+                    cancel: &cancel,
+                    facts: None,
+                    memory: None,
+                };
+                Ok(crate::dl::query::PendingAnswers::plain(&store, at))
+            },
+        )
     };
     let never_stopped = open();
     read(&never_stopped, &CancellationToken::new()).unwrap();
@@ -90,9 +99,8 @@ fn after_a_read_stopped_in_its_record_check_the_sessions_next_read_takes_the_rec
 
 /// Spec: whether pending changes keep their base's record matters to a status under `owl2-dl`
 /// alone, so a read inside a transaction asks it there and under no other mode; not for a
-/// reader of some graphs, who is told no such status and would learn from the time it takes
-/// what a graph it can't read says; not for a read of the asserted statements, which has none;
-/// and not beside an equality, where the ontology alone decides that status.
+/// reader of some graphs, who is told no such status; not for a read of the asserted statements,
+/// which has none; and not beside an equality, where the ontology alone decides that status.
 #[test]
 fn only_a_read_told_a_status_under_owl2_dl_asks_whether_its_changes_keep_the_record() {
     let some = ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {

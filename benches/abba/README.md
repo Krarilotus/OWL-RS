@@ -40,6 +40,9 @@ fleet results set:abba-<name>-<b8>     # its member's results hold abba-verdict.
 - The family travels in the job (`ABBA_FAMILY`); `family.toml` beside the set file (default
   `jobs/NAME-B8/` in the private overlay) is the same family, for a combined report:
   `abba.py report PATH/family.toml R1 R2`.
+- Leave out a case that checks what A's perf lab doesn't report yet (the five with
+  `commits.statements_after`, where A is older than that count): the missing value counts as a failed
+  check, and the whole round then has no verdict.
 - A confirmation round: the same command with `--round 2`. Reports use the floor and overlay
   recorded in the passes and require matching overlays across rounds.
 - A reviewed recurring family stays possible: `benches/abba/NAME.toml` (format in `abba.py`'s

@@ -267,22 +267,44 @@ ENTRY_BUILDS = {"base": "21f41249892e0b15635b522e52f284157685b4c7", "main": "e7a
 BASELINES = {*ENTRY_BUILDS, *RELEASES}
 
 
+def by_number(release: str) -> list[int]:
+    """A release's place among the others: v1.5.10 comes after v1.5.9."""
+    return [int(n) for n in release[1:].split(".")]
+
+
 def entry_names(revision: str | None, release: str | None = None) -> frozenset[str]:
     """The names by which an entry speaks of this baseline: the one rule for all of them."""
     return frozenset({name for name, build in ENTRY_BUILDS.items() if build == revision} | ({release} & set(RELEASES)))
 
 
+# A path that not every release's tools report: the first release that does, and why the ones before don't. The case still
+# runs on those and its time counts; the value must then be missing (NOT_REPORTED), so that a tool that does report it is
+# noticed. A new release needs no line here: its number tells.
+REPORTED_FROM = {path: ("v1.5.3", "its perf lab doesn't count the statements")
+                 for path in ("commits.statements_after_adding", "commits.statements_after")}
+REPORTED_FROM |= {f"commits.read_rows.{query}.{end}": ("v1.5.3", "its perf lab doesn't say what the readers found")
+                  for query in ("advised", "linked", "person") for end in ("least", "most")}
+NOT_REPORTED = "not reported"
+
+
+def unreported(case: dict, release: str | None) -> dict[str, str]:
+    """What the case checks and RELEASE's tools don't report: path -> why. Nothing for a side that is no release."""
+    return {p: why for p, (first, why) in REPORTED_FROM.items()
+            if release and by_number(release) < by_number(first) and p in (case.get("check") or {})}
+
+
 def held_to(case: dict, release: str | None) -> dict:
     """The case as a side of RELEASE is checked: against that release's own counts (`older`) where the case gives them,
-    else as it is. A third count is wrong either way; the candidate has no release here, so only `check` holds for it."""
-    own = (case.get("older") or {}).get(release)
-    return {**case, "check": {**case["check"], **own["check"]}} if own else case
+    NOT_REPORTED where its tools are silent, else as it is. A third count is wrong either way; the candidate has no
+    release here, so only `check` holds for it."""
+    own = {**((case.get("older") or {}).get(release) or {}).get("check", {}), **dict.fromkeys(unreported(case, release), NOT_REPORTED)}
+    return {**case, "check": {**case["check"], **own}} if own else case
 
 
 def only_tell(releases: dict[str, str]) -> list[str]:
     """The baselines (name: release) that only tell: those of an earlier release, where the newest, by its version
     number, is timed beside them. Without the newest every baseline decides."""
-    newest = max(RELEASES, key=lambda release: [int(n) for n in release[1:].split(".")])
+    newest = max(RELEASES, key=by_number)
     return sorted(s for s, r in releases.items() if r != newest) if newest in releases.values() else []
 
 
