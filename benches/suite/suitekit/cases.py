@@ -259,7 +259,8 @@ def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
 # The releases a gate's baselines can be, each by its tree (two commits can hold one release's tree). A new release
 # adds its line.
 RELEASES = {"v1.5.0": "c8fee816ad0f78f66e6242a5a367034819983b08",
-            "v1.5.1": "c4c12933f9110258179ee8290f67546498357bbe"}
+            "v1.5.1": "c4c12933f9110258179ee8290f67546498357bbe",
+            "v1.5.2": "41bb14aabe8798d327201039aa831fee735505df"}
 # What an entry naming `base` or `main` speaks of (a case's `absent`, the policy file's `side` and `against`): the build
 # it was written for, whatever a later gate calls by that name. A new entry names a release.
 ENTRY_BUILDS = {"base": "21f41249892e0b15635b522e52f284157685b4c7", "main": "e7a479a33f0bc7879b7b647e1d3373edfd61c0a9"}
