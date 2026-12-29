@@ -405,6 +405,18 @@ impl<V: ReadView> Compiler<'_, V> {
         }
     }
 
+    /// A parameter whose values are literals of the datatype `xsd:string`: one with a language tag
+    /// or of another type is none.
+    fn xsd_string(&mut self, node: TermId, id: TermId, local: &str) -> Option<nrese_rdf::Literal> {
+        let string = self
+            .literal(id)
+            .filter(|literal| literal.datatype() == nrese_rdf::vocab::xsd::STRING);
+        if string.is_none() {
+            self.error(node, format!("sh:{local} isn't an xsd:string literal"));
+        }
+        string
+    }
+
     /// A non-negative integer parameter.
     fn count(&mut self, node: TermId, id: TermId, local: &str) -> Option<u64> {
         let count = self
@@ -762,17 +774,17 @@ impl<V: ReadView> Compiler<'_, V> {
                     .map(Constraint::MaxLength),
             );
         }
-        let flags = self
-            .one(node, "flags")
-            .and_then(|flags| self.literal(flags))
-            .map(|flags| flags.value().to_owned())
-            .unwrap_or_default();
+        // None where they are no string: what a pattern means is not known then.
+        let flags = match self.one(node, "flags") {
+            Some(flags) => self.xsd_string(node, flags, "flags"),
+            None => Some(nrese_rdf::Literal::new_simple_literal("")),
+        };
         for pattern in self.values(node, "pattern") {
-            let regex = self
-                .literal(pattern)
-                .ok_or(PatternError::Invalid)
-                .and_then(|pattern| self.patterns.matcher(pattern.value(), &flags));
-            match regex {
+            let pattern = self.xsd_string(node, pattern, "pattern");
+            let (Some(pattern), Some(flags)) = (pattern, &flags) else {
+                continue;
+            };
+            match self.patterns.matcher(pattern.value(), flags.value()) {
                 Ok(regex) => out.push(Constraint::Pattern(regex)),
                 Err(PatternError::Memory(refused)) => {
                     self.refused = Some(refused);
