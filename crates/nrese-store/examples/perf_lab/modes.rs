@@ -160,13 +160,15 @@ impl State {
 }
 
 /// The commits applied, those that moved the store's revision, and those of them that the SHACL
-/// gate checked, by the receipt each left: an update that changes nothing leaves the one before.
+/// gate checked or found no active shape for, by the receipt each left: an update that changes
+/// nothing leaves the one before.
 /// `kept`: whether the store has receipts at all.
 #[derive(Default)]
 pub struct Receipts {
     pub commits: usize,
     pub moved: usize,
     pub checked: usize,
+    pub without_shapes: usize,
     pub kept: bool,
 }
 
@@ -210,7 +212,8 @@ pub fn verdict(failed: &[String], kept: bool) -> String {
 /// The `gate` section, after the commits of `receipts`: whether the SHACL gate did what `policy`
 /// says. `proof` is `held`, or says which of three points failed:
 /// 1. the receipts: every commit changed the store, and was checked under a gate that is on, none
-///    under one that is off;
+///    under one that is off. With the second of `probes` the commits may take the last active
+///    shape away, which leaves the gate nothing to check with, and the receipt says so;
 /// 2. the update of the first of `probes`, which violates a shape: refused at its node, the first
 ///    it names, or let through by a gate that is off; and that of the second, which violated a
 ///    shape until the commits changed it: let through. One let through must change the store;
@@ -230,10 +233,12 @@ pub fn gate(
         commits,
         moved,
         checked,
+        without_shapes,
         kept,
     } = *receipts;
     let mut failed = Vec::new();
-    if moved != commits || (kept && checked != if on { commits } else { 0 }) {
+    let answered = checked + usize::from(probes[1].is_some()) * without_shapes;
+    if moved != commits || (kept && answered != if on { commits } else { 0 }) {
         failed.push(format!(
             "1 the receipts: {checked} of {commits} commits checked, {moved} changed the store"
         ));
@@ -366,10 +371,11 @@ pub fn commits(
         if let Some(receipts) = &mut receipts {
             let before = std::mem::replace(&mut revision, store.current_revision());
             let moved = revision != before;
-            let checked = receipt(&store) == "Checked";
+            let receipt = receipt(&store);
             receipts.commits += 1;
             receipts.moved += usize::from(moved);
-            receipts.checked += usize::from(moved && checked);
+            receipts.checked += usize::from(moved && receipt == "Checked");
+            receipts.without_shapes += usize::from(moved && receipt == "Marked(NoShapes)");
         }
         if !after.is_empty() {
             let query = &after[first_reads.len() % after.len()];
@@ -1313,7 +1319,8 @@ mod gate_tests {
         format!("INSERT DATA {{ GRAPH <{graph}> {{ <e:S> {off} }} }}")
     }
 
-    /// Spec: the proof holds when every commit was checked with the gate on and none with it off,
+    /// Spec: the proof holds when every commit was checked with the gate on, but for the one that
+    /// switches the last shape off and says so by its receipt, and none with it off,
     /// when the gate refuses an update that violates a shape at its node, or lets it through where
     /// it is off or the commits switched the shape off, and when a validation of the whole store
     /// finds after the commits exactly what it found before, an old violation included.
@@ -1325,7 +1332,7 @@ mod gate_tests {
             ("on", "enforce", "", TWO, REFUSED, (2, 2, 0)),
             ("off", "off", "", TWO, REFUSED, (2, 0, 0)),
             ("old", "enforce", OLD, touched, REFUSED, (2, 2, 1)),
-            ("switched", "enforce", "", off.as_str(), PASSES, (1, 1, 0)),
+            ("switched", "enforce", "", off.as_str(), PASSES, (1, 0, 0)),
         ] {
             let gate = gate(name, policy, more, commits, probe);
             assert_eq!(gate["proof"], "held", "{name}: {gate}");
@@ -1379,12 +1386,14 @@ mod gate_tests {
         assert_eq!(proofs, ["failed: 1", "failed: 1", "failed: 2", "failed: 2"]);
     }
 
-    /// Spec: a proof that fails says which point did.
+    /// Spec: a proof that fails says which point did; that the last shape is gone is a failure where
+    /// the run doesn't say that its commits change the shapes.
     #[test]
     fn a_proof_that_fails_names_the_point() {
         let harmless = ("--gate-probe", "INSERT DATA { <e:a> <e:note> 2 }");
         let elsewhere = "INSERT DATA { <e:a> <e:note> 2 . <e:new> a <e:Person> }";
         let nameless = NAMELESS.replace("new", "newer");
+        let off = switched_off();
         for (name, policy, commits, probe, point) in [
             ("harmless", "enforce", TWO, harmless, "2 the update"),
             (
@@ -1395,6 +1404,7 @@ mod gate_tests {
                 "2 the update",
             ),
             ("still-on", "enforce", TWO, PASSES, "2 the update"),
+            ("gone", "enforce", off.as_str(), REFUSED, "1 the receipts"),
             ("violated", "off", nameless.as_str(), REFUSED, "3 the data"),
         ] {
             let gate = gate(name, policy, "", commits, probe);
@@ -1412,6 +1422,7 @@ mod gate_tests {
             moved: 2,
             checked: 1,
             kept: true,
+            ..Default::default()
         };
         let gate = super::gate(&pipeline, ShaclGate::Off, &receipts, None, [None, None])
             .expect("measured");

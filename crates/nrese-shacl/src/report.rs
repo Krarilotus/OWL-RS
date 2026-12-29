@@ -334,6 +334,7 @@ pub(crate) fn decode<V: ReadView>(
     let Failures {
         list,
         held: failures_held,
+        ..
     } = failures;
     Ok(ValidationReport {
         results,

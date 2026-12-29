@@ -320,3 +320,52 @@ fn a_mark_write_whose_list_the_room_refuses_publishes_assessment_memory() {
 fn a_refuse_write_whose_list_the_room_refuses_is_rejected_undecided() {
     a_write_whose_list_the_room_refuses(UndecidedPolicy::Refuse);
 }
+
+/// Spec: a write of a valid literal that QL's check has no room to judge is applied with its
+/// assessment stopped for memory, never refused as cancelled: as the write's one statement, an
+/// annotation, and beside facts whose statements come before and after it; a rebuild over it
+/// likewise. With room each is consistent.
+#[test]
+fn a_literal_without_room_to_judge_leaves_ql_unassessed() {
+    use super::test_memory_watch::{long_json, with_little_room};
+    let mode = |mode| Arc::new(ReasonerService::new(ReasonerConfig::for_mode(mode)));
+    let comment = format!(
+        "<urn:m> <http://www.w3.org/2000/01/rdf-schema#comment> {} .",
+        long_json().0
+    );
+    let fact = |s: &str| format!("<urn:{s}> a <urn:C> .");
+    for (what, write) in [
+        ("alone", comment.clone()),
+        ("after a fact", format!("{} {comment}", fact("a"))),
+        ("before a fact", format!("{comment} {}", fact("z"))),
+    ] {
+        let write = format!("INSERT DATA {{ {write} }}");
+        for (little, expected) in [(true, "undecided"), (false, "consistent")] {
+            let store = store(UndecidedPolicy::Mark);
+            let writer = MutationPipeline::new(Arc::clone(&store), mode(ReasoningMode::Owl2Ql));
+            store.rematerialise(Ruleset::Owl2Ql).unwrap();
+            let before = store.current_revision();
+            let commit = || writer.execute_update_str(&write);
+            let outcome = if little {
+                with_little_room(commit)
+            } else {
+                commit()
+            };
+            assert!(outcome.is_ok(), "{what}, {expected}: {outcome:?}");
+            assert_eq!(store.current_revision(), before + 1);
+            let report = store.publication_report();
+            let ql = report.claim.ql_report().unwrap();
+            assert_eq!(ql.verdict, expected, "{what}: {:?}", ql.causes);
+            assert!(!little || ql.causes == ["assessment-memory"], "{what}");
+        }
+        let store = store(UndecidedPolicy::Mark);
+        MutationPipeline::new(Arc::clone(&store), mode(ReasoningMode::Disabled))
+            .execute_update_str(&write)
+            .unwrap();
+        let rebuild = || store.rematerialise(Ruleset::Owl2Ql).unwrap().consistency;
+        let without = with_little_room(rebuild);
+        assert_eq!(without.verdict, "undecided", "{what}, rebuilt");
+        assert_eq!(without.causes, ["assessment-memory"], "{what}, rebuilt");
+        assert_eq!(rebuild().verdict, "consistent", "{what}, rebuilt with room");
+    }
+}

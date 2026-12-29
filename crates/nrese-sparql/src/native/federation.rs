@@ -17,7 +17,7 @@ use nrese_rdf::{BlankNode, NamedOrBlankNode, Term, Triple, Variable};
 
 use crate::results::{CancellationToken, QueryEvaluationError};
 
-use super::passing::calls_endpoint;
+use super::passing::{FEW, Handed, calls_endpoint};
 use super::{Context, NativeError, NativeResult, Solutions, bound_variables};
 use crate::service::{BIND_CHUNK, BIND_LIMIT, ServiceCall};
 
@@ -52,6 +52,7 @@ impl Context<'_> {
     /// Where no row of the other inputs passes the `filter` around the group, the group is empty
     /// ([`Self::emptied`]). Their rows tell ([`Self::some_pass`]); where a call is made or a search
     /// goes first before those are there, or to save time, a reading ahead ([`Self::none_passes`]).
+    /// Rows that don't pass go before the first call where no search ranks fewer without them.
     ///
     /// The rest beside the last SERVICE is a group of its own: unless the groups stay as
     /// written, its nested joins are flattened (`join_all`), and a SERVICE in one of them is
@@ -59,7 +60,7 @@ impl Context<'_> {
     pub(super) fn service_join(
         &self,
         inputs: &[GraphPattern],
-        filter: Option<&Expression>,
+        filter: Option<Handed<'_>>,
     ) -> NativeResult<Solutions> {
         if self.as_written
             || !inputs
@@ -90,7 +91,7 @@ impl Context<'_> {
     fn service_pass(
         &self,
         inputs: &[GraphPattern],
-        filter: Option<&Expression>,
+        filter: Option<Handed<'_>>,
     ) -> NativeResult<Solutions> {
         fn service(pattern: &GraphPattern) -> (&NamedNodePattern, &GraphPattern, bool) {
             match pattern {
@@ -170,31 +171,46 @@ impl Context<'_> {
             }
         }
         // Unless a search goes first, the rest is evaluated whole, before any call but one inside.
-        let filter = filter.filter(|_| !self.as_written);
         let in_hand = start.is_none() && !others.iter().any(|p| calls_endpoint(p));
-        if let Some(filter) = filter
-            && self.none_passes(inputs, filter, in_hand)?
-        {
-            return self.emptied(inputs, false);
+        if let Some((filter, _)) = filter {
+            let told = match in_hand && others_estimate <= FEW as f64 {
+                true => (self.asked(|| self.few_tell(&first_rest, filter))?).flatten(),
+                false => None,
+            };
+            let ahead = || (self.none_passes(inputs, filter, in_hand)).map(|none| !none);
+            if !told.map_or_else(ahead, Ok)? {
+                return self.emptied(inputs, None);
+            }
         }
         let (mut bound, next) = match start {
             Some((s, search, estimate)) => (self.vector_probe(&rest(s), &search, estimate)?, s + 1),
             None if alone => (self.eval(&inputs[services[0]])?, 1),
             None => {
-                let rows = self.eval(&first_rest)?;
-                if let Some(filter) = filter
-                    && !self.some_pass(&rows, &first_rest, filter)?
-                {
-                    self.consumed(rows);
-                    return self.emptied(inputs, true);
+                let mut rows = self.eval(&first_rest)?;
+                if let Some((filter, above)) = filter {
+                    let each = |rows: &Solutions| {
+                        let mut own = services.iter().map(|&at| &inputs[at]);
+                        above(rows) && own.all(|service| self.finds_each(service, rows))
+                    };
+                    if !self.some_pass(&mut rows, &first_rest, (filter, &each))? {
+                        self.consumed(rows);
+                        return self.emptied(inputs, Some(0));
+                    }
                 }
                 (rows, 0)
             }
         };
-        for &at in &services[next..] {
+        for (done, &at) in services[next..].iter().enumerate() {
             self.check()?;
             let (name, inner, silent) = service(&inputs[at]);
             bound = if super::vectors::is_search(name) {
+                // A call may have left no row that passes: then the group is empty.
+                if let Some((filter, _)) = filter.filter(|_| done > 0)
+                    && !self.some_pass(&mut bound, &first_rest, (filter, &|_| false))?
+                {
+                    self.consumed(bound);
+                    return self.emptied(inputs, Some(at));
+                }
                 self.vector_given(bound, inner)?
             } else {
                 self.service_attached(name, inner, silent, bound, Attach::Join)?

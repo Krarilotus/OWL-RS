@@ -235,6 +235,16 @@ class Report(unittest.TestCase):
         self.assertEqual({row["row"] for row in self.said["rows"]}, set(self.rows) if result == DONE and (self.out / "plan.json").exists() else set(night.listed()))
         return {row["row"]: row for row in self.said["rows"]}
 
+    def test_a_run_whose_own_folder_is_gone_is_read_from_the_job_s_where_that_holds_the_same_run(self):
+        self.write()
+        ended = {"state": "done", "id": "j#one"}
+        for given, says in (({"run_path": str(self.out)}, "no more"), ({"run_path": None, "path": str(self.out), "run": {"incarnation": "one"}}, "no more"),
+                            ({"run_path": None, "path": str(self.out), "run": {"incarnation": "two"}}, "no count"), ({"run_path": None, "path": str(self.out)}, "no count"), ({"run_path": None, "path": None}, "no count")):
+            with self.subTest(given):
+                row = next(row for row in night.night("j", {"result": ended, **given})["rows"] if says == "no count" or row["row"] == "star")
+                self.assertEqual(row["says"], says)
+                self.assertEqual("this run's files aren't unpacked here" in "; ".join(row["why"]), says == "no count", row["why"])
+
     def assert_none(self, why: str, **given):
         for row in self.report(**given).values():
             self.assertFalse(row["compared"], row)

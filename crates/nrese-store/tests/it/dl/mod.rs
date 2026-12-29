@@ -30,6 +30,7 @@ mod long_chain;
 mod membership;
 mod mode;
 mod model_labels;
+mod named_rows;
 mod outside;
 mod plans;
 mod premise;
