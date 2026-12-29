@@ -914,13 +914,11 @@ fn not_compiled(errors: &[ShapeError]) -> Box<str> {
     let mut why = String::from(SHAPES_DONT_COMPILE);
     let limit = SHAPES_DIAGNOSTIC_BYTES - suffix.len() - '…'.len_utf8();
     if let Some(first) = errors.first() {
-        for part in [": shape ", &first.shape, ": ", &first.message] {
-            let end = part.floor_char_boundary(limit - why.len());
-            why.push_str(&part[..end]);
-            if end < part.len() {
-                why.push('…');
-                break;
-            }
+        let first = format!(": {first}");
+        let end = first.floor_char_boundary(limit - why.len());
+        why.push_str(&first[..end]);
+        if end < first.len() {
+            why.push('…');
         }
     }
     why.push_str(&suffix);

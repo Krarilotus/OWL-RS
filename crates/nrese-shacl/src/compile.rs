@@ -4,7 +4,7 @@
 //! types, and from there through every shape-valued parameter. An ill-formed shape is an
 //! error naming the shape and the parameter: nothing is validated with half a shape.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -28,6 +28,9 @@ const OWL_IMPORTS: &str = "http://www.w3.org/2002/07/owl#imports";
 
 /// The deepest path nesting accepted; a deeper (or cyclic) path is ill-formed.
 const MAX_PATH_DEPTH: usize = 64;
+
+/// The longest name of a property or a shape that [`ShapeError::place`] gives.
+const MAX_PLACE_NAME: usize = 200;
 
 /// Builds a path from its one inner path (`sh:inversePath` and the like).
 type UnaryPath = fn(Box<Path>) -> Path;
@@ -76,11 +79,19 @@ pub struct ShapeError {
     /// The shape, as it is written in the shapes graph.
     pub shape: String,
     pub message: String,
+    /// Where a shape without an IRI stands: its `sh:path` and the nearest shape above it that has
+    /// an IRI, as far as there are any of ordinary length.
+    pub place: Option<String>,
 }
 
 impl std::fmt::Display for ShapeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "shape {}: {}", self.shape, self.message)
+        write!(f, "shape {}: {}", self.shape, self.message)?;
+        // Last, so that a text cut short keeps the message.
+        match &self.place {
+            Some(place) => write!(f, " ({place})"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -172,7 +183,8 @@ pub(crate) fn compile_with<V: ReadView>(
         }
         Ok(Ok(shapes))
     } else {
-        Ok(Err(compiler.errors))
+        let errors = compiler.placed_errors();
+        errors.map(Err).ok_or(QueryEvaluationError::Cancelled)
     }
 }
 
@@ -236,7 +248,8 @@ struct Compiler<'a, V: ReadView> {
     may_have_cycles: bool,
     /// Whether a shape filled so far is one validation starts from.
     any_targeted: bool,
-    errors: Vec<ShapeError>,
+    /// Each problem with its shape.
+    errors: Vec<(TermId, String)>,
     /// The shapes graph's SPARQL-based constraint components.
     components: Vec<ComponentDef>,
     patterns: Arc<Patterns>,
@@ -309,10 +322,71 @@ impl<V: ReadView> Compiler<'_, V> {
     }
 
     fn error(&mut self, shape: TermId, message: impl Into<String>) {
-        self.errors.push(ShapeError {
-            shape: self.text(shape),
-            message: message.into(),
+        self.errors.push((shape, message.into()));
+    }
+
+    /// The problems, once every shape is visited; `None` if cancelled.
+    fn placed_errors(&self) -> Option<Vec<ShapeError>> {
+        let named = self.nearest_named()?;
+        let place = |node: TermId| {
+            let &shape = self.index.get(&node)?;
+            if node.kind() == TermKind::Iri {
+                return None;
+            }
+            let name = |id| Some(self.text(id)).filter(|name| name.len() <= MAX_PLACE_NAME);
+            let path = match self.shapes[shape].path {
+                Some(Path::Predicate(path)) => name(path).map(|path| format!("sh:path {path}")),
+                _ => None,
+            };
+            let above = named[shape].and_then(|above| name(self.shapes[above].node));
+            let above = above.map(|above| format!("in shape {above}"));
+            let place: Vec<String> = path.into_iter().chain(above).collect();
+            (!place.is_empty()).then(|| place.join(", "))
+        };
+        // Each may copy a long name.
+        let errors = self.errors.iter().map(|(node, message)| {
+            (!self.graph.cancelled()).then(|| ShapeError {
+                shape: self.text(*node),
+                message: message.clone(),
+                place: place(*node),
+            })
         });
+        errors.collect()
+    }
+
+    /// For each interned shape the nearest one with an IRI, from itself upwards: of several as near, the one
+    /// visited first. `None` if cancelled.
+    fn nearest_named(&self) -> Option<Vec<Option<ShapeRef>>> {
+        // A visited reference is a number, not a slot.
+        let mut slots = vec![0; self.shapes.len()];
+        for (slot, number) in self.numbering.iter().enumerate() {
+            if let Some(number) = number {
+                slots[number.position] = slot;
+            }
+        }
+        let mut next: VecDeque<ShapeRef> = (slots.iter().copied())
+            .filter(|&slot| self.shapes[slot].node.kind() == TermKind::Iri)
+            .collect();
+        let mut named = vec![None; self.shapes.len()];
+        next.iter().for_each(|&slot| named[slot] = Some(slot));
+        while let Some(shape) = next.pop_front() {
+            if self.graph.cancelled() {
+                return None;
+            }
+            for constraint in &self.shapes[shape].constraints {
+                let Constraint::Nested(nested) = constraint else {
+                    continue;
+                };
+                for &number in nested.below() {
+                    let below = slots[number];
+                    if named[below].is_none() {
+                        named[below] = named[shape];
+                        next.push_back(below);
+                    }
+                }
+            }
+        }
+        Some(named)
     }
 
     /// The single value of `local`, if any; more than one is an error.
