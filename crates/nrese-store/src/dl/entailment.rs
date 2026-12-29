@@ -840,8 +840,26 @@ pub(crate) fn admit_and_prepare(
             charge(&mut js, memo_bytes)?;
             // Polled: an admission past the deadline is no admission.
             let passed = || deadline.passed();
-            let findings = Poll::new(&passed)
-                .and_then(|mut poll| nrese_owl::membership_within(o, terms, &mut poll))
+            let misplaced = |d: &Diagnostic| {
+                matches!(
+                    d,
+                    Diagnostic::GlobalRestriction {
+                        what: MISPLACED_TOP,
+                        ..
+                    }
+                )
+            };
+            // An expression that both share is visited once, as the premise's, so whether the
+            // conclusion misplaces the property too is asked of the conclusion alone.
+            let (findings, misplaces) = Poll::new(&passed)
+                .and_then(|mut poll| {
+                    let joint = nrese_owl::membership_within(o, terms, &mut poll)?;
+                    let own = joint.iter().any(misplaced)
+                        && nrese_owl::membership_within(conclusion, terms, &mut poll)?
+                            .iter()
+                            .any(misplaced);
+                    Ok((joint, own))
+                })
                 .map_err(|_| Entailed::from(Stopped::Time))?;
             js.release(memo_bytes);
             let defines = (o.axioms.iter().zip(&origin)).any(|(axiom, from)| {
@@ -860,11 +878,10 @@ pub(crate) fn admit_and_prepare(
                         || (axioms.iter().all(Option::is_none)
                             && conclusion.anonymous.contains(&node))
                 }
-                // A restriction that premise and conclusion share is read once, as the premise's.
                 Diagnostic::GlobalRestriction {
                     what: MISPLACED_TOP,
                     ..
-                } => true,
+                } => misplaces,
                 // The premise's own, which its check has weighed. An undefined datatype's axiom is
                 // only the first to name it. Any other finding may be a definition's of the
                 // conclusion, whichever axiom it gives.

@@ -823,6 +823,48 @@ fn a_pattern_past_the_stores_limit_is_refused_in_updates_and_shapes() {
     }
 }
 
+/// Spec: a store that holds a shape with a pattern past its limit refuses every write, and the refusal and what
+/// the store says of its shapes tell how to get out: which shape it is, also where it has no IRI, and which
+/// setting can be raised.
+#[test]
+fn a_stored_pattern_past_the_limit_is_told_with_its_shape_and_the_setting() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let config = |text: usize| StoreConfig {
+        shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+        pattern_limits: PatternLimits {
+            text,
+            ..PatternLimits::DEFAULT
+        },
+        ..StoreConfig::on_disk(dir.path())
+    };
+    let before = pipeline_with(config(2));
+    let shapes = format!(
+        "INSERT DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{
+            ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:code ; sh:pattern \"ab\" ] }} }}"
+    );
+    update(&before, &shapes).expect("within the limit");
+    drop(before);
+    let after = pipeline_with(config(1));
+    let refused =
+        update(&after, "INSERT DATA { ex:x ex:y ex:z }").expect_err("the shapes don't compile");
+    let gate = after.store().shacl_gate_state();
+    let told = [
+        format!("{refused:?}"),
+        gate.not_counted.expect("the shapes don't compile"),
+    ];
+    for told in told {
+        for part in [
+            "(budgets.pattern_text, which the server's operator can raise)",
+            "(sh:path <http://example.com/code>, in shape <http://example.com/S>)",
+        ] {
+            assert!(told.contains(part), "{part}: {told}");
+        }
+    }
+    drop(after);
+    let raised = pipeline_with(config(2));
+    update(&raised, "INSERT DATA { ex:x ex:y ex:z }").expect("within the limit");
+}
+
 /// Spec (`budgets.pattern_work`): a shape whose pattern has very many large classes is refused by the
 /// setting's name, and stored where the setting is no limit.
 #[test]

@@ -11,8 +11,7 @@ machine. What it does is in [features and standards](what-it-covers.md), and the
 [README's picture](../README.md#how-it-fits-together) shows the parts a write and a query pass
 through.
 
-Correctness and speed are measured with the harness in `benches/nrese-bench-harness` and the
-benchmark kits in [`benches/`](../benches/README.md).
+Correctness and speed are measured with the benchmark kits in [`benches/`](../benches/README.md).
 
 ## 2. Layer model
 

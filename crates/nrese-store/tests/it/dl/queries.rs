@@ -204,8 +204,8 @@ const COURSES: &str = ":Student rdfs:subClassOf [ a owl:Restriction ; \
      :ann a :Student ; :takesCourse :c1 . :bob a :Student . :c1 a :Course .";
 
 /// U1's facts beyond L all name a Skolem constant (LUBM's case): where the query has a
-/// term or an answer variable at their ends, they give no answer, and L's answers are
-/// complete in one evaluation.
+/// term or a variable whose value it reads at their ends, they give no answer, and L's
+/// answers are complete in one evaluation.
 #[test]
 fn a_gap_of_skolem_constants_only_costs_one_evaluation_where_no_answer_can_name_them() {
     let dl = pipeline();
@@ -219,6 +219,10 @@ fn a_gap_of_skolem_constants_only_costs_one_evaluation_where_no_answer_can_name_
             "SELECT DISTINCT ?x ?y { { ?x :takesCourse ?y } UNION { ?y a :Work . ?x :takesCourse ?y } }",
             vec!["ann"],
         ),
+        (
+            "SELECT ?x ?y ?s { ?x :takesCourse ?y BIND(STR(?y) AS ?s) }",
+            vec!["ann"],
+        ),
     ] {
         let (rows, status) = query(&dl, q);
         assert_eq!(rows, want, "{q}");
@@ -229,11 +233,6 @@ fn a_gap_of_skolem_constants_only_costs_one_evaluation_where_no_answer_can_name_
     for (q, want) in [
         // An existential variable: bob takes some course.
         ("SELECT ?x { ?x :takesCourse ?y }", vec!["ann", "bob"]),
-        // A value computed from a Skolem constant is no Skolem constant.
-        (
-            "SELECT ?x ?y ?s { ?x :takesCourse ?y BIND(STR(?y) AS ?s) }",
-            vec!["ann"],
-        ),
         // A path's inner nodes: bob takes some course, a Course and a Work.
         (
             "SELECT ?x ?w { ?x :takesCourse/rdf:type ?w }",
@@ -596,4 +595,74 @@ fn a_filter_that_reads_the_other_group_keeps_two_groups_apart() {
     let (rows, status) = query(&dl, kept);
     assert_eq!(rows, ["y"], "{:?}", status.reasons());
     assert!(!status.is_complete(), "{:?}", status.bounds);
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, "What may be complete"): each reason why no certain row
+/// is missing earns the word by itself, so an answer that rests on it is told `complete`: the rules
+/// decide the ontology alone; the upper bound has nothing more on what the query reads, or only
+/// individuals no answer names; one certain row answers an ASK; every candidate was decided; the
+/// two bounds give the query the same rows; and stated facts, which no reasoning adds to.
+#[test]
+fn each_ground_earns_the_word() {
+    let rules = ":Student rdfs:subClassOf :Person . :s a :Student .";
+    let mut wrong = Vec::new();
+    for (ground, data, q, path) in [
+        (
+            "the rules alone",
+            rules,
+            "SELECT ?x { ?x a :Person }",
+            Some("closed-predicates"),
+        ),
+        (
+            "closed",
+            UNION,
+            "SELECT ?x { ?x :knows ?y }",
+            Some("closed-predicates"),
+        ),
+        (
+            "closed for answers",
+            COURSES,
+            "SELECT ?x { ?x a :Course }",
+            Some("skolem-only-gap"),
+        ),
+        (
+            "a certain row",
+            UNION,
+            "ASK { :y a :B }",
+            Some("lower-true-ask"),
+        ),
+        (
+            "equal bounds",
+            UNION,
+            "SELECT ?x { ?x a :B ; :knows ?z }",
+            Some("bounds-equal"),
+        ),
+        ("decided", UNION, "SELECT ?x { ?x a :C }", None),
+    ] {
+        let dl = pipeline();
+        insert(&dl, data).expect("data");
+        let (_, status) = query(&dl, q);
+        let decided = match path {
+            Some(path) => status.paths.contains(&path),
+            None => status
+                .bounds
+                .is_some_and(|b| b.refuted > 0 && b.unresolved == 0),
+        };
+        if !decided || !status.is_complete() {
+            wrong.push(format!(
+                "{ground}: {:?}, {:?}",
+                status.paths,
+                status.reasons()
+            ));
+        }
+    }
+    let dl = pipeline();
+    insert(&dl, UNION).expect("data");
+    let mut stated = SparqlQueryRequest::all(format!("{PREFIXES}SELECT ?x {{ ?x a :B }}"));
+    stated.read_model = Some(nrese_store::ReadModel::Asserted);
+    stated.dl_answers = Some(DlAnswers::Exact);
+    if let Err(refused) = dl.store().execute_query(&stated) {
+        wrong.push(format!("stated facts: {refused}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

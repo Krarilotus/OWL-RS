@@ -1,0 +1,3 @@
+# By predicate and object: 400 stated before the commits, which add one in 500 of theirs and take it away again.
+PREFIX e: <http://example.org/fast/>
+SELECT ?s WHERE { ?s e:advisor e:prof7 }

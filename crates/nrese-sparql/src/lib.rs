@@ -56,7 +56,7 @@ pub mod expression {
     pub use crate::native::expr::Evaluator;
 }
 
-pub use completeness::{Completeness, Outside, Regime};
+pub use completeness::{Completeness, Outside, Regime, Rows};
 pub use native::search::finds_literal;
 pub use native::typed_results::{AlignedSolutions, SolutionTable, TypedResults};
 pub use native::{ResultsFormat, geometry_literal};

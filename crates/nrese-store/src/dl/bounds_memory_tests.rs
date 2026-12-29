@@ -1202,3 +1202,26 @@ fn every_query_kind_sees_consistent_answers_across_commits_with_lazy_upper_view(
         "universal class holding of every name must not claim complete over individuals alone"
     );
 }
+
+/// Spec (*OWL 2 Mapping to RDF* §3.2.1: a header's statement by an undeclared property is an
+/// annotation; the Direct Semantics gives annotations no meaning): a store whose header alone
+/// holds a literal of no value is consistent, and its list of classes complete. The list is kept
+/// for the revision, so it is told again as it was, with no memory left to read the ontology a
+/// second time, and after the mode was registered anew.
+#[test]
+fn a_kept_list_beside_a_headers_literal_of_no_value_needs_no_second_reading() {
+    let store = pooled(
+        "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+         PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+         INSERT DATA { :o a owl:Ontology ; :note \"abc\"^^xsd:integer . }",
+    );
+    store.use_dl(true, false);
+    let told = || {
+        let report = store.classify(&crate::ReadScope::All).expect("the classes");
+        (report.consistency.as_str(), report.complete())
+    };
+    assert_eq!(told(), ("consistent", true), "the first");
+    store.use_dl(true, false);
+    let _held = squeeze(&store, 0);
+    assert_eq!(told(), ("consistent", true), "again, with no room");
+}

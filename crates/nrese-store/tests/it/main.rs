@@ -63,6 +63,7 @@ mod query_execution_tests;
 mod rdf12_tests;
 mod rdf12_version_tests;
 mod readable_graphs_tests;
+mod reader_facts_tests;
 mod reasoner_ttl_fixture_tests;
 mod replica_fail_closed_tests;
 mod replica_local_write_tests;

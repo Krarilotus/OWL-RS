@@ -275,7 +275,7 @@ async fn run() -> Result<()> {
     let config = ServerConfig::load_with(cli.config_path.as_deref(), &cli.overrides)?;
     if matches!(&cli.command, CliCommand::Load(_)) {
         config.store.check_bulk_load()?;
-        nrese_store::image_backup::check_marks(&config.store.data_dir)?;
+        nrese_store::image_backup::check_marks(&config.store.data_dir, true)?;
     }
     config.install_process_memory_policy()?;
     config.install_process_settings()?;
@@ -824,6 +824,11 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
         for example in &report.repaired.examples {
             eprintln!("  {example}");
         }
+    }
+    if let Some(why) = store.shacl_gate_state().dont_compile() {
+        eprintln!(
+            "warning: {why}. While the SHACL gate is on, data writes are refused until the shapes graph is repaired or cleared"
+        );
     }
     if report.quarantined_records > 0 {
         eprintln!("warning: {}, the first:", report.lost());

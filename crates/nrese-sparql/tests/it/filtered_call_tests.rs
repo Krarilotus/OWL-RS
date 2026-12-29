@@ -870,6 +870,160 @@ fn an_update_writes_for_the_rows_that_pass_a_filter_around_the_group() {
     }
 }
 
+/// Spec: SPARQL 1.1 §18.5 (Distinct), §11.1: DISTINCT, and an aggregate that ignores duplicates, are of the group's own
+/// solutions. So a search in the group ranks the group's rows there too, and a call is made to the endpoint they name.
+/// Of the items only `:f`, the farthest, is listed in the group.
+#[test]
+fn a_search_under_distinct_or_a_grouping_ranks_the_rows_of_its_group() {
+    let world = World::new(UP, None, 20);
+    let listed = "VALUES ?a { :f } ?a :emb ?v ; :ep ?ep .";
+    let call = "SERVICE ?ep { ?a :q ?c }";
+    let named = format!("SERVICE <{UP}> {{ ?a :q ?c }}");
+    for (group, answer, requests) in [
+        (format!("{listed} {SEARCH}"), "f -", 0),
+        (format!("{listed} {call}"), "f of", 1),
+        (format!("{listed} {call} {SEARCH}"), "f of", 1),
+        (format!("{listed} {named} {SEARCH}"), "f of", 1),
+        (
+            format!("{listed} {SEARCH} OPTIONAL {{ {call} }}"),
+            "f of",
+            1,
+        ),
+        // The endpoint's name comes from an OPTIONAL of its own.
+        (
+            format!(
+                "{listed} OPTIONAL {{ ?a :ep ?from }} OPTIONAL {{ SERVICE ?from {{ ?a :q ?c }} }}"
+            ),
+            "f of",
+            1,
+        ),
+        (
+            format!(
+                "{listed} OPTIONAL {{ ?a :ep ?from }} OPTIONAL {{ SERVICE SILENT ?from {{ ?a :q ?c }} }}"
+            ),
+            "f of",
+            1,
+        ),
+        (
+            format!("{{ {listed} {named} {SEARCH} }} UNION {{ ?a :other ?c }}"),
+            "f of",
+            1,
+        ),
+    ] {
+        for query in [
+            format!("SELECT DISTINCT ?a ?c {{ {group} }}"),
+            format!("SELECT DISTINCT ?a ?c {{ {group} FILTER(?a != :none) }}"),
+            format!("SELECT ?a ?c {{ {group} }} GROUP BY ?a ?c"),
+            format!("SELECT ?a (SAMPLE(?c) AS ?d) {{ {group} }} GROUP BY ?a"),
+        ] {
+            assert_eq!(
+                world.answer(&query, None),
+                (Ok(answer.to_owned()), requests),
+                "{query}"
+            );
+        }
+    }
+    // An aggregate that only orders or chooses the groups reads the call too, and with it the endpoint's name.
+    let group =
+        "VALUES ?a { :f } OPTIONAL { ?a :ep ?from } OPTIONAL { SERVICE ?from { ?a :q ?c } }";
+    for end in ["HAVING (SAMPLE(?c) = :of)", "ORDER BY MIN(?c)"] {
+        let query = format!("SELECT ?a {{ {group} }} GROUP BY ?a {end}");
+        assert_eq!(world.answer(&query, None), (Ok("f".into()), 1), "{query}");
+    }
+    // A call after them leaves an OPTIONAL that names its own endpoint as it is.
+    let own = "OPTIONAL { ?a :ep ?ep . SERVICE ?ep { ?a :q ?b } }";
+    let query = format!(
+        "SELECT DISTINCT ?a ?b ?c {{ ?a :emb ?v . {SEARCH} {own} OPTIONAL {{ {named} }} }}"
+    );
+    assert_eq!(
+        world.answer(&query, None),
+        (Ok("n on on".into()), 2),
+        "{query}"
+    );
+    // So does a later one whose EXISTS, true for any value, looks at what the call brings.
+    let own = "OPTIONAL { ?a :ep ?ep . SERVICE ?ep { ?a :q ?b } }";
+    let later =
+        "OPTIONAL { ?a :is ?c FILTER EXISTS { ?d :is ?c FILTER(!BOUND(?b) || ?b != :none) } }";
+    let query = format!(
+        "SELECT ?a (COUNT(DISTINCT ?b) AS ?n) (COUNT(DISTINCT ?c) AS ?m) {{ VALUES ?a {{ :f }} {own} {later} }} GROUP BY ?a"
+    );
+    let one = Literal::from(1_i32);
+    assert_eq!(
+        world.answer(&query, None),
+        (Ok(format!("f {one} {one}")), 1),
+        "{query}"
+    );
+}
+
+/// Spec: as above, and what stands outside a search's group chooses among what it finds: braces with a BIND find
+/// `:n`, the nearest item, which the FILTER around them drops.
+#[test]
+fn a_filter_around_braces_with_a_search_does_not_narrow_it_under_distinct() {
+    let world = World::new(UP, None, 20);
+    let group = format!("?a :ep ?ep . {{ ?a :is ?i ; :emb ?v . {SEARCH} BIND(1 AS ?d) }}");
+    for (filter, answer) in [("", "n"), ("FILTER(?a = :n)", "n"), ("FILTER(?a = :f)", "")] {
+        for query in [
+            format!("SELECT DISTINCT ?a {{ {group} {filter} }}"),
+            format!("SELECT (MIN(?a) AS ?b) {{ {group} {filter} }} GROUP BY ?a"),
+        ] {
+            assert_eq!(
+                world.answer(&query, None),
+                (Ok(answer.to_owned()), 0),
+                "{query}"
+            );
+        }
+    }
+}
+
+/// Spec: SPARQL 1.1 §11.2: a grouping gives its keys and aggregates; an OPTIONAL that neither reads removes no row, so
+/// its endpoint, here down, needs no request.
+#[test]
+fn an_optional_call_that_a_grouping_does_not_read_is_not_made() {
+    let world = World::new(DOWN, None, 20);
+    let one = "?a :ep ?ep OPTIONAL { SERVICE ?ep { ?a :q ?c } }";
+    // The second reads the first one's variable, the third example only in its EXISTS, but nothing reads the second.
+    let two = format!(
+        "OPTIONAL {{ SERVICE <{DOWN}> {{ ?a :via ?ep }} }} OPTIONAL {{ SERVICE ?ep {{ ?a :q ?c }} }}"
+    );
+    let exists = format!(
+        "OPTIONAL {{ SERVICE <{DOWN}> {{ ?a :q ?c }} }} OPTIONAL {{ ?a :is ?d FILTER EXISTS {{ ?c :ok ?d }} }}"
+    );
+    for group in [one, &two, &exists] {
+        for key in ["?a", "(MIN(?a) AS ?b)"] {
+            let query = format!("SELECT {key} {{ VALUES ?a {{ :f }} {group} }} GROUP BY ?a");
+            assert_eq!(
+                world.answer(&query, None),
+                (Ok("f".to_owned()), 0),
+                "{query}"
+            );
+        }
+    }
+}
+
+/// Spec: as above, and SPARQL 1.1 §18.5 (Filter): a FILTER around a subquery with a search chooses among the rows it finds.
+/// Under DISTINCT too it is asked before the call: where no row passes, the endpoint isn't.
+#[test]
+fn a_filter_around_a_subquery_with_a_search_is_asked_before_its_call_under_distinct() {
+    let world = World::new(UP, None, 20);
+    let group = format!("?a :emb ?v ; :ep ?ep . SERVICE ?ep {{ ?a :q ?c }} {SEARCH}");
+    for (item, answer, requests) in [("none", "", 0), ("n", "n on", 1), ("f", "", 1)] {
+        for query in [
+            format!(
+                "SELECT DISTINCT ?a ?c {{ {{ SELECT * {{ {group} }} }} FILTER(?a = :{item}) }}"
+            ),
+            format!(
+                "SELECT ?a ?c {{ {{ SELECT * {{ {group} }} }} FILTER(?a = :{item}) }} GROUP BY ?a ?c"
+            ),
+        ] {
+            assert_eq!(
+                world.answer(&query, None),
+                (Ok(answer.to_owned()), requests),
+                "{query}"
+            );
+        }
+    }
+}
+
 /// Spec: docs/ops/http-api.md, vector search: the `k` nearest of the vectors joined to it are found, so in a group with no
 /// more than `k` different vectors each is found, and a FILTER around the group leaves the same rows if it is asked before the search. Then only
 /// the rows that pass are sent to an endpoint, and one that is down for another row fails nothing. A rank is among all the
