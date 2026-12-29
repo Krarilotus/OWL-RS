@@ -137,7 +137,7 @@ The OWL 2 Direct Semantics over the asserted statements of every graph, read as 
 
 ## User rules with `owl2-dl`
 
-OWL 2 DL with arbitrary rules is undecidable; rules whose variables bind to named individuals only (DL-safe rules) keep it decidable. User rules (`reasoner.rules`) run with `owl2-dl` as they do with `owl2-rl`: over the RL closure, their variables bound to the store's terms (never to the anonymous individuals OWL 2 DL entails), so their conclusions are entailed under the DL-safe reading. But they never see what only OWL 2 DL entails, and U1 doesn't apply them: a conclusion drawn from such a fact is in neither bound. So with user rules, no answer is claimed complete (the reason names them); answers stay sound, and the DL engines' proofs of candidates still hold (more axioms only add entailments).
+OWL 2 DL with arbitrary rules is undecidable; rules whose variables bind to named individuals only (DL-safe rules) keep it decidable. User rules (`reasoner.rules`) run with `owl2-dl` as they do with `owl2-rl`: over the RL closure, their variables bound to the store's terms (never to the anonymous individuals OWL 2 DL entails), so their conclusions are entailed under the DL-safe reading. But they never see what only OWL 2 DL entails, and U1 doesn't apply them: a conclusion drawn from such a fact is in neither bound. So with user rules, no answer is claimed complete (the reason names them), and no statement is told not to hold: `/explain` leaves one that neither side gives undecided; answers stay sound, and the DL engines' proofs of candidates still hold (more axioms only add entailments).
 
 ## Graph scope
 
@@ -157,6 +157,8 @@ OWL 2 DL with arbitrary rules is undecidable; rules whose variables bind to name
 - Graph Store reads use the default.
 
 ## Consistency
+
+Beside `consistent`, a repository's `/info` (`consistency_ground`) and the report of a commit or rebuild (`ground`) say what the word rests on. `rules`: the rules in use found no contradiction, which doesn't show that there is none; under `owl2-dl` too where the OWL 2 RL rules alone decide the ontology, since they don't judge a value the store can't represent. `proven`: a check of this version found that the data can all be true together (the OWL 2 DL check of a query or commit under `owl2-dl` off the rules' route, or OWL 2 QL's own). Where the data import an ontology that isn't loaded, `/info`, which only a reader of every graph gets, names it (`unread_import`): the word then speaks of the loaded data alone.
 
 Under `owl2-ql`, the default `reasoner.ql_consistency = "off"` keeps the v1.5.0 closure denials and ranged datatype checks. A current closure with no rules violations reports `not-assessed`. That status means no OWL 2 QL consistency check ran. A rules violation still refuses the write or holds a rebuilt repository. An eligible inference read is capped at `sound-only` with `consistency-not-assessed`, or at `unsound` where a missing row can make its answers wrong.
 

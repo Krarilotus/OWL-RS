@@ -855,6 +855,15 @@ pub struct ShaclGateState {
     pub not_counted: Option<String>,
 }
 
+impl ShaclGateState {
+    /// Why the stored shapes don't compile. `None` where they do, and where they weren't counted
+    /// for another reason (a stop, too little memory).
+    pub fn dont_compile(&self) -> Option<&str> {
+        let why = self.not_counted.as_deref();
+        why.filter(|why| why.starts_with(SHAPES_DONT_COMPILE))
+    }
+}
+
 /// The result of compiling the watched graph, without the compiled shapes: their number and
 /// whether they are vacuous ([`ShaclGateState::vacuous`]).
 pub(crate) struct ShapesCounted(pub(crate) Result<(usize, bool), Box<str>>);
@@ -1044,13 +1053,7 @@ impl StoreService {
                 shapes = state.shapes,
                 "SHACL gate: no active shape has a target, so it checks nothing"
             ),
-            (None, _)
-                if on
-                    && state
-                        .not_counted
-                        .as_deref()
-                        .is_some_and(|why| why.starts_with(SHAPES_DONT_COMPILE)) =>
-            {
+            (None, _) if on && state.dont_compile().is_some() => {
                 tracing::warn!(
                     repository,
                     gate,

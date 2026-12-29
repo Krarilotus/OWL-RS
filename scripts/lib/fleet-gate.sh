@@ -66,11 +66,7 @@
 # to start in time for the tier's estimate to end within the limit), it ran past NRESE_GATE_MAX_S
 # (default 10800 s), or its result is missing or for something else. For push and quick without a terminal
 # the defaults are 86400 and 93600 s. The job is cancelled then (theirs is left on a silent fleet or an interrupt),
-# and nothing runs here instead: no verdict, no push. For windows the start window is 1800 s and
-# the ask 4 cores, measured: a 4-core run took 899 s and started within 11 min, where a 6-core
-# one hadn't started in 25 (PR #66's, 31 Oct 2026: the host's console cap gives the fleet 8 of its
-# 16 threads, its owner's own load 2-6 of those); 6 cores took 696 s, the suite contracts, one by
-# one then, 466 s of the 899.
+# and nothing runs here instead: no verdict, no push. For windows the start window is 1800 s.
 set -u
 mode=$1 list=$2 tree=$3 list_hash=$4 identity=$5 where=$6 commit=$7 base=${8:-}
 cd "$(git rev-parse --show-toplevel)" || exit 75
@@ -134,8 +130,9 @@ case $mode in
     # 9 GB job admitted at 16 GB that peaks at 7.5 GB still leaves 8.5 GB, clear of the 4 GB
     # eviction floor. 16 GB kept checks waiting while 11-15 GB
     # was free.
-    # est: the slowest whole 4-core run, 1,547 s, x 1.5 (others took 1,011-1,073 s).
-    cores=${NRESE_GATE_CORES:-4} ram=${NRESE_GATE_RAM_GB:-9} est=${NRESE_GATE_EST_MIN:-39}
+    # 6 cores: the Rust tests took 1,213 s six at a time, 1,632 s four at a time (29 Dec 2026). That job used 3.9
+    # cores on average, 5.7 in its busiest five minutes. est: an estimate from it.
+    cores=${NRESE_GATE_CORES:-6} ram=${NRESE_GATE_RAM_GB:-9} est=${NRESE_GATE_EST_MIN:-45}
     os=windows kind=owlrs.any confirm_list=gate_confirm_windows start_s=${NRESE_GATE_START_S:-1800}
     # What the tier uses there, in the fleet config's names: `rust`, rustup with its MSVC toolchain
     # and linker (scripts/lib/windows-job.sh installs the tree's pinned release). The rest comes with
@@ -149,9 +146,13 @@ case $mode in
     # tests at 4 build jobs, with these tests run, is expected at 6.3 GB on the Windows host (the
     # fleet's record of five runs). Its tier is a step argument (windows-job.ps1), so the fleet
     # measures it apart from the Windows part's test-profile build.
-    [ "$mode" = windows ] || { est=${NRESE_GATE_EST_MIN:-24}; reason="the stack guard on Windows (scripts/check.sh stack)"; } ;;
+    [ "$mode" = windows ] || { cores=${NRESE_GATE_CORES:-4} est=${NRESE_GATE_EST_MIN:-24}; reason="the stack guard on Windows (scripts/check.sh stack)"; } ;;
   *) cores=${NRESE_GATE_CORES:-2} ram=${NRESE_GATE_RAM_GB:-4} est=${NRESE_GATE_EST_MIN:-10} ;;
 esac
+# Its compilers: at most four for the Windows part. Six ran out of its 9 GB in five checks of five, four in 2 of 30
+# (scripts/check.sh windows_compile then goes on with half of them).
+compilers=$cores
+[ "$mode" != windows ] || [ "$cores" -le 4 ] || compilers=4
 priority=${NRESE_GATE_PRIORITY:-600}
 # The merge check's jobs (above): either tier's, for a commit that lands (gate-key.sh landing_ref:
 # engine-v2 or a release branch).
@@ -293,7 +294,7 @@ submit() {
     echo '[env]'
     # Its tests too: the fleet caps a slice's memory, not its CPUs, and a host shared with its
     # people (a presence cap) gets no more than the ask.
-    echo "CARGO_BUILD_JOBS = $(q "$cores")"
+    echo "CARGO_BUILD_JOBS = $(q "$compilers")"
     echo "NEXTEST_TEST_THREADS = $(q "${NEXTEST_TEST_THREADS:-$cores}")"
     echo "RUST_TEST_THREADS = $(q "$cores")"
     # Windows has no slice: the build's own job object holds it to the ask.

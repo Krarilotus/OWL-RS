@@ -138,7 +138,7 @@ mod tests {
                 .unwrap()
                 .object
                 .raw();
-            let statements = schema_statements(&snapshot, &|_| true);
+            let statements = schema_statements(&snapshot);
             let ontology = read_schema(&snapshot, &statements, Closure { lists: true });
             let key = (ontology.values.as_ref().unwrap().get(&id).cloned())
                 .unwrap_or_else(|| nrese_owl::BLANK_NODE.to_owned());
@@ -182,7 +182,7 @@ mod tests {
         }
         tx.commit().unwrap();
         let snapshot = engine.snapshot();
-        let statements = schema_statements(&snapshot, &|_| true);
+        let statements = schema_statements(&snapshot);
         let union_of = iri(&snapshot, OWL, "unionOf").unwrap().raw();
         let head = |class: &str| {
             let class = snapshot

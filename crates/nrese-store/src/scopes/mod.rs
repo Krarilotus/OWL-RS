@@ -27,8 +27,9 @@ use nrese_engine::{
 use nrese_exec::{Budget, ChargedVec, Envelope};
 use nrese_sparql::{CancellationToken, GraphAccess, GraphPatterns, PendingRead};
 
+use crate::reader_facts::ReaderFacts;
 use crate::support::{
-    Compilation, Kept, Supports, Unavailable, Work, dedup, made_with_other_rules,
+    Compilation, Kept, Supports, Unavailable, Viewed, Work, dedup, made_with_other_rules,
 };
 
 /// What a layer's closure is made with: the store's support sets and settings, the envelope
@@ -39,6 +40,10 @@ pub(crate) struct Means<'a> {
     pub(crate) memory: &'a Envelope,
     pub(crate) cancellation: Option<&'a CancellationToken>,
 }
+
+/// A version as a reader reads it, and what is kept of what it tells them ([`ReaderFacts`]);
+/// `None` where no view of theirs was made.
+pub(crate) type Read = (Snapshot, Option<Arc<ReaderFacts>>);
 
 /// What one read sees of the store.
 pub(crate) struct Resolved {
@@ -135,7 +140,7 @@ impl Layer {
 
     /// The layer's closure at `snapshot`, with the statements it is read beside: the one place
     /// a closure comes from.
-    fn fetch(&self, snapshot: &Snapshot) -> Result<Snapshot, Unavailable> {
+    fn fetch(&self, snapshot: &Snapshot) -> Result<Viewed, Unavailable> {
         self.supports.view(
             snapshot,
             &self.premises,
@@ -154,7 +159,9 @@ impl Layer {
     /// graphs it can't read. A refusal because the process's memory couldn't be read depends
     /// on no graph, and is told as it is. A dataset's layer asked by a reader of every graph
     /// is told whole: the selector is the query's, not the reader's.
-    pub(crate) fn committed(&self, snapshot: &Snapshot) -> Result<Snapshot, Unavailable> {
+    ///
+    /// With what is kept of what the view tells this reader; `None` where no view was made.
+    pub(crate) fn read(&self, snapshot: &Snapshot) -> Result<Read, Unavailable> {
         let generation = self.supports.generation_at(snapshot);
         if made_with_other_rules(&generation, snapshot, self.compilation.hide_unnamed_classes) {
             return Err(Unavailable::OtherProgram(self.compilation.replica));
@@ -162,6 +169,7 @@ impl Layer {
         match self.through_view(snapshot) {
             true => self
                 .fetch(snapshot)
+                .map(|(view, facts)| (view, Some(facts)))
                 .map_err(|unavailable| match unavailable {
                     Unavailable::Memory(exceeded)
                         if self.reader_of_some_graphs && !exceeded.unread =>
@@ -170,8 +178,13 @@ impl Layer {
                     }
                     unavailable => unavailable,
                 }),
-            false => Ok(snapshot.clone()),
+            false => Ok((snapshot.clone(), None)),
         }
+    }
+
+    /// [`Self::read`]'s view, for a read that is told no status.
+    pub(crate) fn committed(&self, snapshot: &Snapshot) -> Result<Snapshot, Unavailable> {
+        self.read(snapshot).map(|(view, _)| view)
     }
 
     /// A dataset's layer ([`of_dataset`]) for a read in `model`: it may use only a supported,

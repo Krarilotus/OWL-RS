@@ -87,9 +87,15 @@ fn tied<'p>(inputs: impl Iterator<Item = &'p GraphPattern>) -> Vec<GraphPattern>
     read
 }
 
+/// Whether a query that failed with `error` had no room for what it read.
+pub(super) fn out_of_room(error: &NativeError) -> bool {
+    use QueryEvaluationError::{MemoryLimit, TooLarge};
+    matches!(error, NativeError::Evaluation(MemoryLimit(_) | TooLarge(_)))
+}
+
 /// What of `filter` the solutions of `patterns` decide: its parts that are the same wherever they
 /// are evaluated and read only what those surely bind.
-fn decided(filter: &Expression, patterns: &[GraphPattern]) -> Option<Expression> {
+pub(super) fn decided(filter: &Expression, patterns: &[GraphPattern]) -> Option<Expression> {
     let bound: HashSet<Variable> = patterns.iter().flat_map(pushdown::certain).collect();
     let mut parts = Vec::new();
     pushdown::conjuncts_of(filter, &mut parts);
@@ -132,7 +138,8 @@ impl Context<'_> {
         filter: &Expression,
         in_hand: bool,
     ) -> NativeResult<bool> {
-        let none = self.asked(|| self.read_under(inputs, filter, !in_hand))?;
+        let need = !in_hand && inputs.iter().any(calls_endpoint);
+        let none = self.asked(|| self.read_under(inputs, filter, need))?;
         Ok(none.unwrap_or(false))
     }
 
@@ -142,9 +149,7 @@ impl Context<'_> {
         let told = ask();
         self.restore(point);
         match told {
-            Err(NativeError::Evaluation(
-                QueryEvaluationError::MemoryLimit(_) | QueryEvaluationError::TooLarge(_),
-            )) => Ok(None),
+            Err(refused) if out_of_room(&refused) => Ok(None),
             told => told.map(Some),
         }
     }
@@ -268,9 +273,9 @@ impl Context<'_> {
     }
 
     /// [`Self::none_passes`]: `inputs`, without their SERVICE clauses, are read under what they
-    /// decide of `filter`, triple patterns until a row passes. Of a group whose call doesn't `need`
-    /// it, its triple patterns and VALUES are read, and only where `filter` is estimated to pick few.
-    fn read_under(
+    /// decide of `filter`, triple patterns until a row passes. Where nothing makes that a `need`, its triple
+    /// patterns and VALUES are read, and only where `filter` is estimated to pick few.
+    pub(super) fn read_under(
         &self,
         inputs: &[GraphPattern],
         filter: &Expression,
@@ -282,7 +287,6 @@ impl Context<'_> {
         let copied = inputs.iter().map(|p| Node::Pattern(p).held_bytes());
         charge(copied.sum::<usize>() + Node::Expression(filter).held_bytes())
             .map_err(QueryEvaluationError::MemoryLimit)?;
-        let need = need && inputs.iter().any(calls_endpoint);
         let asked = |p: &&GraphPattern| {
             need || matches!(p, GraphPattern::Bgp { .. } | GraphPattern::Values { .. })
         };
@@ -568,5 +572,89 @@ mod tests {
             Err(QueryEvaluationError::Cancelled)
         ));
         assert_eq!(ctx.budget.used(), held);
+    }
+
+    /// `:up` gives a row for each item it is sent, `:down` fails, `:once` does so from its second request on.
+    #[derive(Default)]
+    struct Half(std::sync::atomic::AtomicUsize);
+
+    impl crate::ServiceClient for Half {
+        fn select(
+            &self,
+            endpoint: &str,
+            query: &str,
+            _: crate::ServiceCall<'_>,
+        ) -> Result<crate::ServiceResults, QueryEvaluationError> {
+            let asked = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if endpoint == "urn:down" || endpoint == "urn:once" && asked > 0 {
+                return Err(QueryEvaluationError::Service("down".into()));
+            }
+            let sent = query
+                .split("<urn:s")
+                .skip(1)
+                .filter_map(|s| s.split('>').next());
+            let row = |s: &str| {
+                vec![
+                    Some(Term::from(NamedNode::new_unchecked(format!("urn:s{s}")))),
+                    Some(Term::from(NamedNode::new_unchecked("urn:ok"))),
+                ]
+            };
+            let variables = ["s", "o"].map(Variable::new_unchecked).into();
+            Ok(crate::ServiceResults {
+                variables,
+                rows: sent.map(row).collect(),
+            })
+        }
+    }
+
+    /// Spec: docs/ops/http-api.md, `budgets.query_memory`: what a query holds is charged to it, and no more. The items take two
+    /// requests, of which the second fails: what the first gave is let go.
+    #[test]
+    fn a_call_that_failed_in_part_leaves_no_charge() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        let iri = |text: &str| NamedNode::new_unchecked(format!("urn:{text}"));
+        for n in 0..201 {
+            let vector = nrese_engine::vector::lexical(&[1.0, n as f32]);
+            let datatype =
+                nrese_rdf::Datatype::new(NamedNode::new_unchecked(nrese_engine::vector::DATATYPE))
+                    .unwrap();
+            let vector = nrese_rdf::Literal::new_typed_literal(vector, datatype);
+            for (p, o) in [("emb", Term::from(vector)), ("is", iri("item").into())] {
+                tx.insert(
+                    Quad::new(iri(&format!("s{n}")), iri(p), o, GraphName::DefaultGraph).as_ref(),
+                );
+            }
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let services = Some(crate::Services(Arc::new(Half::default())));
+        let ctx = Context::new(
+            &snapshot,
+            &QueryOptions {
+                services,
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let search = "SERVICE <urn:nrese:vector:search> { ?v <urn:nrese:vector:near> \"[1.0, 0.0]\"^^<urn:nrese:vector:vector> ; <urn:nrese:vector:k> 201 }";
+        let (group, filter) = filtered(&format!(
+            "VALUES ?k {{ <urn:item> }} ?s <urn:is> ?k ; <urn:emb> ?v . SERVICE SILENT <urn:once> {{ ?s <urn:q> ?o }} {search} FILTER(?s != <urn:none>)"
+        ));
+        let point = ctx.save();
+        let found = ctx.eval(&GraphPattern::Filter {
+            expr: filter,
+            inner: Box::new(group),
+        });
+        let found = found.map_err(QueryEvaluationError::from).unwrap();
+        assert_eq!(found.table.len(), 201);
+        ctx.consumed(found);
+        assert_eq!(
+            ctx.table_charges.get(),
+            Some(0),
+            "a table's charge is held that no table has"
+        );
+        ctx.restore(point);
     }
 }

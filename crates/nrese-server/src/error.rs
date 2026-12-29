@@ -30,7 +30,7 @@ pub enum ApiError {
         detail: String,
         reject: Box<Option<RejectExplanationView>>,
         shacl: Option<Arc<ShaclRefusal>>,
-        consistency: Option<ConsistencyReport>,
+        consistency: Option<Box<ConsistencyReport>>,
         rule_reject: Box<Option<RejectExplanationView>>,
     },
     #[error("unauthorized: {0}")]
@@ -120,7 +120,7 @@ impl ApiError {
                 crate::reject_view::reject_view(explanation, reject.attribution.as_ref())
             })),
             shacl: reject.shacl,
-            consistency: reject.consistency,
+            consistency: reject.consistency.map(Box::new),
             rule_reject: Box::new(reject.rule_reject.as_ref().map(|(rule, attribution)| {
                 crate::reject_view::reject_view(rule, attribution.as_ref())
             })),
@@ -600,7 +600,7 @@ struct ProblemJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     undecided: Option<UndecidedReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    consistency: Option<ConsistencyReport>,
+    consistency: Option<Box<ConsistencyReport>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rule_reject: Option<RejectExplanationView>,
     #[serde(flatten)]

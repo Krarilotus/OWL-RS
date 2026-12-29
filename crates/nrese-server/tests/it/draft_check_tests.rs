@@ -69,13 +69,13 @@ fn a_draft_that_clashes_is_told_to_its_client_alone() -> Result<(), Box<dyn std:
     Ok(())
 }
 
-async fn capabilities(app: &axum::Router) -> Result<Value, Box<dyn std::error::Error>> {
+pub(crate) async fn capabilities(app: &axum::Router) -> Result<Value, Box<dyn std::error::Error>> {
     let (status, text) = call(app, Method::GET, "/api/v1/draft-check/capabilities", None).await?;
     assert_eq!(status, StatusCode::OK, "{text}");
     Ok(serde_json::from_str(&text)?)
 }
 
-fn request(capabilities: &Value) -> Value {
+pub(crate) fn request(capabilities: &Value) -> Value {
     json!({
         "protocol": "store-check/1",
         "operation": "shacl",
@@ -90,7 +90,10 @@ fn request(capabilities: &Value) -> Value {
     })
 }
 
-async fn check(app: &axum::Router, body: Value) -> Result<Value, Box<dyn std::error::Error>> {
+pub(crate) async fn check(
+    app: &axum::Router,
+    body: Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
     let (status, text) = call(app, Method::POST, "/api/v1/draft-check", Some(body)).await?;
     assert_eq!(status, StatusCode::OK, "{text}");
     Ok(serde_json::from_str(&text)?)

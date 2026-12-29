@@ -80,9 +80,6 @@ come with. What is in is on
   ([full-text search](ops/http-api.md#sparql)). Words without `AND` match as any of them, as
   `OR` would. To require words, join them with `AND` (every word is then needed), and to search
   one property, name it in `text:query`'s list.
-- Under `SELECT DISTINCT`, a vector search (`SERVICE nrv:search`) whose query vector comes from
-  outside the `SERVICE` (a `VALUES`, say) can fail with an argument error: the vector isn't
-  passed in. Not fixed yet.
 - A named graph without statements doesn't exist. `CREATE GRAPH` stores nothing, and an
   emptied graph answers 404 ([Graph Store Protocol](ops/http-api.md#graph-store-protocol)).
   Read that 404 as an empty graph.
@@ -464,10 +461,13 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   while the store holds one, with no other clash, the store's consistency is `unknown` and no
   DL read is `complete`, the reason naming the literal once the store has found it. Under a
   range the rules check (a datatype of OWL 2's map, such as `xsd:integer`; not `xsd:date`) its
-  commit is refused. Where the literal is only an annotation's value (such as an
-  `rdfs:label`), an entailment check, classification and realisation read the ontology
-  without it, as the OWL 2 Direct Semantics does, where annotations carry no meaning; they
-  may then answer consistent and complete. A literal of
+  commit is refused. In every other mode, and without reasoning, an entailment check,
+  classification, realisation and the draft check say the same beside such a literal. Where it
+  is only an annotation's value (such as an `rdfs:label`), they read the ontology without it, as
+  the OWL 2 Direct Semantics does, where annotations carry no meaning, and may answer consistent
+  and complete; under `owl2-dl` they don't. The value of a property nothing declares counts as a
+  data property's, but for an ontology's header. Under `owl2-rl` the store's own `consistent`
+  goes on saying that its rules found no contradiction. A literal of
   a datatype the ontology names itself (`"x"^^:T`) is kept as written and never compared
   by value. A literal typed `rdfs:Literal` is ill-typed: under any range, `rdfs:Literal`
   included, its commit is refused.
@@ -742,8 +742,9 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   targets that reach a SPARQL constraint whole, after the commit and before it, to tell a new
   failure from one that was there.
 - With the gate set to `report` or `enforce`, a write that leaves an uncompilable shapes graph
-  unchanged is refused (a bulk load can store such shapes; the info's `shacl` then says why
-  they aren't counted). Repair or replace the shapes graph to restore writes. A validation
+  unchanged is refused. A bulk load can store such shapes: the import's report then says why
+  they don't compile (`shapes_problem`; not where the import ends in an error), as do a warning
+  of `nrese-server load` and the info's `shacl`. Repair or replace the shapes graph to restore writes. A validation
   stopped by its budget fails the write in either mode.
 
 ## Memory and stopping
