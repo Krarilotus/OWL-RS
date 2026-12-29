@@ -7822,7 +7822,9 @@ impl<'a> Context<'a> {
                     },
                 }
             };
-            let new: Vec<(u64, Number)> = if missing.len() < 2 * PARALLEL_EXPRESSION_ROWS {
+            // By chunk: joined into one list first, each number would be moved once more, on one
+            // thread.
+            let new: Vec<Vec<(u64, Number)>> = if missing.len() < 2 * PARALLEL_EXPRESSION_ROWS {
                 let serial = |term: &dyn Fn(u64) -> Option<Term>| -> Vec<(u64, Number)> {
                     let aggregator = Aggregator {
                         evaluator: &self.evaluator,
@@ -7843,9 +7845,9 @@ impl<'a> Context<'a> {
                     let computed = self.computed.borrow();
                     let decoder =
                         Decoder::new(&self.snapshot, &computed, &self.decodes, &self.budget);
-                    serial(&|id| decoder.term(id))
+                    vec![serial(&|id| decoder.term(id))]
                 } else {
-                    serial(&|id| self.term(id))
+                    vec![serial(&|id| self.term(id))]
                 }
             } else {
                 let computed = self.computed.borrow();
@@ -7854,7 +7856,7 @@ impl<'a> Context<'a> {
                 let (decodes, budget) = (&self.decodes, &self.budget);
                 missing
                     .par_chunks(PARALLEL_EXPRESSION_ROWS)
-                    .flat_map_iter(|part| {
+                    .map(|part| {
                         let decoder = Decoder::new(snapshot, computed, decodes, budget);
                         let term = |id: u64| decoder.term(id);
                         let aggregator = Aggregator {
@@ -7867,18 +7869,19 @@ impl<'a> Context<'a> {
                         };
                         part.iter()
                             .map(|&(id, row)| (id, number(&aggregator, row)))
-                            .collect::<Vec<_>>()
+                            .collect()
                     })
                     .collect()
             };
-            self.since
-                .borrow_mut()
+            let mut since = self.since.borrow_mut();
+            let since = since
                 .last_mut()
-                .expect("a numeric pass runs in a save point")
-                .numbers
-                .entry(key)
-                .or_default()
-                .extend(new);
+                .expect("a numeric pass runs in a save point");
+            let numbers = since.numbers.entry(key).or_default();
+            numbers.reserve(missing.len());
+            for part in new {
+                numbers.extend(part);
+            }
         }
         /// Every group's states, from every row in order, total `a`'s number of id `id` read
         /// by `known(a, id)`; `None` once a value isn't a number.
