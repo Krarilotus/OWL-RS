@@ -448,10 +448,12 @@ class TimedOnly(unittest.TestCase):
     def test_the_record_of_a_case_without_a_check_says_so(self):
         case = next(c for c in cases.load() if c.get("queries") == "@parse")
         asked = {k: v for k, v in case.items() if k not in ("check", "timed_only")}
-        for more, said in (({"timed_only": "it runs nothing"}, True), ({"check": {"q.a.rows": 1}}, False)):
+        for more, words in (({"timed_only": "it runs nothing"}, ["it runs nothing"]), ({}, ["it gives no reason"]),
+                            ({"check": {"q.a.rows": 1}}, [])):
             with self.subTest(more=more):
                 record, _ = measured({**asked, **more}, [{"name": "a", "rows": 1}])
-                self.assertEqual(any("timed only" in n and "it runs nothing" in n for n in record["notes"]), said, record["notes"])
+                self.assertEqual([n.partition("timed only, no check judges its answer: ")[2] for n in record["notes"]
+                                  if n.startswith("timed only")], words)
 
 
 if __name__ == "__main__":
