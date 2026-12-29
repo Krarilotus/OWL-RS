@@ -468,14 +468,26 @@ fn a_name_of_two_kinds_withholds_no_entailment_it_has_no_part_in() {
 /// is in axioms that don't name `owl:topDataProperty`, which the premise also misplaces (§11.2), so
 /// a conclusion that has nothing to do with it follows.
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn a_clash_beside_a_misplaced_top_data_property_entails_everything() {
-    let premise = format!(
-        "{INCONSISTENT} owl:topDataProperty a owl:DatatypeProperty . :P rdfs:subClassOf
+    let misplaced = "owl:topDataProperty a owl:DatatypeProperty . :P rdfs:subClassOf
          [ a owl:Restriction ; owl:onProperty owl:topDataProperty ;
-           owl:someValuesFrom xsd:integer ] ."
-    );
-    answers(&[(&premise, ":y a :Q .", "entailed", "inconsistent")]);
+           owl:someValuesFrom xsd:integer ] .";
+    let premise = format!("{INCONSISTENT} {misplaced}");
+    let model = format!("{CASES} {misplaced}");
+    answers(&[
+        (&premise, ":y a :Q .", "entailed", "inconsistent"),
+        // As a superproperty it is where it may be, in the conclusion too.
+        (
+            &premise,
+            ":p a owl:DatatypeProperty ; rdfs:subPropertyOf owl:topDataProperty .",
+            "entailed",
+            "inconsistent",
+        ),
+        (&premise, misplaced, "unknown", "inconsistent"),
+        // Without a clash the axiom left out may be the one that makes it, or that decides.
+        (&model, ":x a :D .", "unknown", "unknown"),
+        (&model, ":x a :F .", "unknown", "unknown"),
+    ]);
 }
 
 /// Structural Specification §§5.6.2 and 11.2: conclusion blanks are fresh
