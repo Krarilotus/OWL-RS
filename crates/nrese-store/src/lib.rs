@@ -26,6 +26,8 @@ pub mod error;
 /// [`StoreConfig::process_memory_bytes`] for their own watches; opening a store does not
 /// install a process-wide limit. An embedding host may install that fallback explicitly.
 pub use nrese_exec::memory;
+#[cfg(test)]
+mod creation_tests;
 pub mod graph_store;
 mod graph_store_executor;
 #[cfg(all(test, target_os = "linux"))]
