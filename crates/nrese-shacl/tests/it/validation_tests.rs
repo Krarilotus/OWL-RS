@@ -7,6 +7,7 @@ use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_shacl::{self, Component, PropertyPath, Selection, Shapes, ValidationReport, compile};
 use nrese_sparql::{CancellationToken, QueryEvaluationError, Resources};
 
+mod clean;
 #[path = "../support/validation_fixture.rs"]
 mod fixture;
 use fixture::{

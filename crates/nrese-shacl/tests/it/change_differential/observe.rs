@@ -85,6 +85,7 @@ impl<'a> Observer<'a> {
         Ok(Observation {
             results: counts(results),
             failures: counts(report.failures.iter().cloned()),
+            clean: report.clean,
         })
     }
 }
@@ -101,9 +102,15 @@ fn counts<K: Ord>(values: impl IntoIterator<Item = K>) -> BTreeMap<K, usize> {
 pub(crate) struct Observation {
     pub results: BTreeMap<ResultKey, usize>,
     pub failures: BTreeMap<String, usize>,
+    /// What the report says of the state it looked at ([`ValidationReport::clean`]).
+    pub clean: bool,
 }
 
 impl Observation {
+    pub(crate) fn conforms(&self) -> bool {
+        self.results.is_empty() && self.failures.is_empty()
+    }
+
     pub(crate) fn result_set(&self) -> BTreeSet<ResultKey> {
         self.results.keys().cloned().collect()
     }
@@ -216,8 +223,35 @@ pub(crate) fn compare(
     let expected = Observation {
         results: expected,
         failures,
+        clean: actual.clean,
     };
     difference(&expected, actual)
+}
+
+/// Where a check of a change says other of the state after than the full validations `before` and
+/// `after` do. From a state that conforms, it finds the state after clean exactly where that one
+/// conforms. From another it may not have looked at every finding, but where it found one, the
+/// state after doesn't conform. A full validation is clean exactly where the state conforms.
+pub(crate) fn clean_deviation(
+    before: &Observation,
+    after: &Observation,
+    actual: &Observation,
+) -> Option<String> {
+    for full in [before, after] {
+        assert_eq!(full.clean, full.conforms(), "a full validation: {full:?}");
+    }
+    let wrong = match before.conforms() {
+        true => actual.clean != after.conforms(),
+        false => !actual.clean && after.conforms(),
+    };
+    wrong.then(|| {
+        format!(
+            "the change's check says clean: {}, the state before conforms: {}, after: {}",
+            actual.clean,
+            before.conforms(),
+            after.conforms()
+        )
+    })
 }
 
 /// Every key the two observations count differently.
@@ -253,10 +287,12 @@ mod tests {
         let after = Observation {
             results: BTreeMap::from([(key.clone(), 3)]),
             failures: BTreeMap::from([("validation failed".into(), 2)]),
+            clean: false,
         };
         let actual = Observation {
             results: BTreeMap::from([(key, 2)]),
             failures: BTreeMap::from([("validation failed".into(), 1)]),
+            clean: false,
         };
         let deviation = compare(&before, &after, &actual);
         assert_eq!(
@@ -291,6 +327,7 @@ mod tests {
         let observed = |failures: &[(&str, usize)]| Observation {
             results: BTreeMap::new(),
             failures: failures.iter().map(|&(f, n)| (f.to_owned(), n)).collect(),
+            clean: false,
         };
         let (before, after) = (observed(&[(focus, 1)]), observed(&[(focus, 3), (wide, 1)]));
         let count = |expected, actual| Count { expected, actual };
