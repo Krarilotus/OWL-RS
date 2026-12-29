@@ -224,6 +224,19 @@ the plain union. Elsewhere (bags, `COUNT`), a pattern gives its materialised row
 their multiplicities, plus **one row per answer that only the rewriting finds**:
 `P ∪ (DISTINCT π_V(rewriting) FILTER NOT EXISTS P)`, `V` its non-existential variables.
 So queries without witnesses keep their bags exactly, and no answer is counted twice.
+
+**Where a label joins patterns (§2), each pattern of the query counts each solution of what is added, not each
+answer:** the joined one and those beside it, whose counts multiply. There `V` is the
+variables and blank nodes that a branch has a stored term for, whoever reads them. Two rows of one branch that differ
+in one of them are two solutions in every model. Rows of branches with other variables are compared in those that both
+have: with the same values there they may be one solution, so the later row is left out. Branches with more variables
+come first, and `P` before all (`native/ql/counts.rs`). For example, let `:A ⊑ ∃:p.⊤`, `:a a :A ; :q :u , :v`, and let
+`:p` stand on both sides of a path with one label: `:a` is a row for `:u` and one for `:v`, also if nobody reads
+`:q`'s object. If `:a :p :o` is stored too, the implied partner may be `:o`, and it isn't counted again. Past four
+kinds of branches the last ones count by the variables they have in common: no answer is lost, but one can come less
+often. An `OFFSET` or a `LIMIT` in such a query counts solutions, also in an `ASK`, an `EXISTS` or under a
+`DISTINCT`; so do a `REDUCED`, a `DISTINCT` with a name that nobody reads and a CONSTRUCT that makes blank nodes. Beside a text search blank nodes tell no rows apart.
+
 `COUNT(*)` reads every variable of the solutions it counts, so none of them is existential
 for it; `COUNT(DISTINCT *)` reads the query's own, not a path's inner node; `COUNT(?x)` reads only
 `?x`. A `COUNT(*)` in the same group keeps its reading for the others too. The union of the bag
@@ -286,8 +299,9 @@ Tree witnesses can be exponential in the query: k independent ones give 2^k bran
   existential arms on `ExplorationWellbore` becomes its class atom (0.6 ms).
 - **Bounds.** Per basic graph pattern: at most 16 existential variables, 64 tree
   witnesses, 256 branches, and 4,096 triple patterns in the rewriting (guard
-  `rewritings_stay_within_their_bounds`). Over a bound the pattern runs as written, and
-  the answer says it may be incomplete (§7). On NPD the same arms without the class atom
+  `rewritings_stay_within_their_bounds`). In a query where a label joins
+  patterns (§2), a pattern may have 16 variables for each pattern of the query that has a blank node; the other bounds
+  hold as they are. Over a bound the pattern runs as written, and the answer says it may be incomplete (§7). On NPD the same arms without the class atom
   hit the size bound at k = 8, the branch bound at k = 9 and 12, the variable bound at
   k = 17 and 47, each within 0.7 ms.
 - **A budget for the time.** The bounds above limit the result, not the work: the

@@ -366,6 +366,159 @@ fn rewritings_stay_within_their_bounds() {
     assert!(plan.rewrites.contains(&"ql-limit"));
 }
 
+/// `:a` has a `:p` only by its class, `:b` two stored ones, and `:c` both; each has one or two `:q`.
+const PARTNERS: &str =
+    ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] .
+    :a a :C ; :q :u , :v . :b :p :m , :n ; :q :u . :c a :C ; :p :n ; :q :w .";
+
+/// Spec (docs/design/ql-rewriting.md §3): beside a label on both sides of a path, a row comes once for each match of a
+/// variable that nobody reads.
+#[test]
+fn beside_a_shared_label_an_unread_variable_counts_its_matches() {
+    let e = engine(PARTNERS);
+    let body = "?x :p _:m . ?x :q ?z . ?x :e* ?k . ?k :p _:m";
+    assert_eq!(
+        rows(&e, &format!("SELECT ?x WHERE {{ {body} }}"), &on()),
+        ["?x=<a>", "?x=<a>", "?x=<b>", "?x=<b>", "?x=<c>"]
+    );
+    let count = format!("SELECT (COUNT(?x) AS ?n) WHERE {{ {body} }}");
+    let five = "?n=\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    assert_eq!(rows(&e, &count, &on()), [five]);
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): so it does for each match of another blank node, on one side of the path or
+/// on both.
+#[test]
+fn beside_a_shared_label_another_blank_node_counts_its_matches() {
+    let e = engine(PARTNERS);
+    for more in ["", " ; :q _:n"] {
+        let query =
+            format!("SELECT ?x WHERE {{ ?x :p _:m ; :q _:n . ?x :e* ?k . ?k :p _:m{more} }}");
+        assert_eq!(
+            rows(&e, &query, &on()),
+            ["?x=<a>", "?x=<a>", "?x=<b>", "?x=<b>", "?x=<c>"],
+            "{query}"
+        );
+    }
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): an `OFFSET` over patterns that a label joins counts solutions, whoever asks
+/// for a set. `:c` is one, though its class and a statement both give it a `:p`.
+#[test]
+fn an_offset_over_a_shared_label_counts_solutions() {
+    let e = engine(PARTNERS);
+    let one = ":c :p _:m . ?x :e* :c . :c :p _:m . FILTER(?x = :c)";
+    for tail in ["OFFSET 1", "LIMIT 1 OFFSET 1"] {
+        let inner = format!("SELECT ?x WHERE {{ {one} }} {tail}");
+        for (query, right) in [
+            (format!("ASK {{ {one} }} {tail}"), "false"),
+            (
+                format!("ASK {{ :a :q :u FILTER EXISTS {{ {inner} }} }}"),
+                "false",
+            ),
+            (
+                format!("ASK {{ :a :q :u FILTER NOT EXISTS {{ {inner} }} }}"),
+                "true",
+            ),
+            (format!("ASK {{ ?x :q :w MINUS {{ {inner} }} }}"), "true"),
+        ] {
+            assert_eq!(rows(&e, &query, &on()), [right], "{query}");
+        }
+        let query = format!("SELECT DISTINCT ?x WHERE {{ {{ {inner} }} }}");
+        assert!(rows(&e, &query, &on()).is_empty(), "{query}");
+    }
+}
+
+/// Spec (docs/design/ql-rewriting.md §3, §5): both hold too where a triple term with a variable stands among the
+/// triples that a label joins: a row for each match, and as many blank nodes on each side as alone.
+#[test]
+fn a_triple_term_beside_a_shared_label_changes_no_count_and_no_bound() {
+    let e = engine(&format!(
+        "{PARTNERS} :a :id :i . :r :says <<( :a :is :o )>> ."
+    ));
+    let said = ":r :says <<( ?x :is :o )>> . ?x :e* ?k . ?k :p _:m";
+    let query = format!("SELECT ?x WHERE {{ ?x :p _:m . ?x :q ?z . {said} }}");
+    assert_eq!(rows(&e, &query, &on()), ["?x=<a>"; 2], "{query}");
+    let nodes = vec!["[]"; 14].join(" , ");
+    let query = format!("SELECT ?x WHERE {{ ?x :p _:m ; :id {nodes} . {said} ; :id {nodes} }}");
+    assert_eq!(rows(&e, &query, &on()), ["?x=<a>"], "{query}");
+}
+
+/// Spec (docs/design/ql-rewriting.md §3): in a query where no label joins patterns, a pattern has one row for each
+/// answer that only the rewriting finds; beside patterns that a label joins it counts solutions as they do, and so
+/// does an `OFFSET` over it.
+#[test]
+fn a_pattern_counts_solutions_where_a_label_joins_others() {
+    let e = engine(PARTNERS);
+    let alone = "?x :p _:n . ?x :q ?z";
+    let joined = "?y :p _:m . ?y :e* :a . ?y :p _:m";
+    assert_eq!(
+        rows(&e, &format!("SELECT ?x WHERE {{ {alone} }}"), &on()),
+        ["?x=<a>", "?x=<b>", "?x=<b>", "?x=<c>"]
+    );
+    let query = format!("SELECT ?x ?y WHERE {{ {{ {alone} }} UNION {{ {joined} }} }}");
+    assert_eq!(
+        rows(&e, &query, &on()),
+        ["?x=<a>", "?x=<a>", "?x=<b>", "?x=<b>", "?x=<c>", "?y=<a>"]
+    );
+    let query = format!(
+        "ASK {{ {{ {alone} FILTER(?x = :a) }} UNION {{ {joined} FILTER(?y = :u) }} }} OFFSET 1"
+    );
+    assert_eq!(rows(&e, &query, &on()), ["true"], "{query}");
+}
+
+/// Spec (docs/design/ql-rewriting.md §2, §5): a blank node label on both sides of a property path is one node, also
+/// where each side has as many nodes without a name as one pattern may have, and along several paths.
+#[test]
+fn a_label_across_paths_keeps_its_rows_beside_many_nodes() {
+    let e = engine(
+        ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] .
+         :a a :C ; :id :i . :b :id :i .",
+    );
+    let side = |labels: &str, nodes: usize| {
+        let nodes = vec!["[]"; nodes].join(" , ");
+        format!("?x :p {labels} ; :id {nodes} .")
+    };
+    let (path, last) = ("?x :e* :a .", side("_:n", 15));
+    for body in [
+        format!("{} {path} {}", side("_:n", 15), last),
+        format!(
+            "{} {path} {} {path} {last}",
+            side("_:m", 15),
+            side("_:m , _:n", 14)
+        ),
+    ] {
+        let query = format!("SELECT ?x WHERE {{ {body} }}");
+        assert_eq!(rows(&e, &query, &on()), ["?x=<a>"], "{query}");
+    }
+    // One pattern with more than 16 runs as written, and the answer says so: alone, and where the path goes for it
+    // says nothing.
+    let many = side("_:n", 16);
+    for body in [many.clone(), format!("{many} _:n :e* _:n .")] {
+        let query = parse(&format!("SELECT ?x WHERE {{ {body} }}"));
+        let plan = plan_query(&e.snapshot(), &query, &on()).unwrap();
+        assert!(plan.rewrites.contains(&"ql-limit"), "{body}");
+    }
+    // Where a label joins patterns, one of them may have more: beside it, and as a side of the path.
+    for body in [
+        format!("{{ ?y :p _:m . ?y :e* :b . ?y :p _:m }} UNION {{ {many} }}"),
+        format!("{many} {path} ?x :p _:n ."),
+    ] {
+        let query = format!("SELECT ?x WHERE {{ {body} }}");
+        assert_eq!(rows(&e, &query, &on()), ["?x=<a>"], "{query}");
+    }
+    // An `OFFSET` over it counts solutions.
+    let star = vec!["[]"; 16].join(" , ");
+    let e = engine(
+        ":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] .
+         :a a :C ; :p :u ; :r :o . :z a :C .",
+    );
+    let query = format!(
+        "ASK {{ :a :r _:m . :a :e* :a . :a :r _:m . FILTER NOT EXISTS {{ SELECT ?x WHERE {{ ?x :p [] ; :r {star} FILTER(?x = :a) }} OFFSET 1 }} }}"
+    );
+    assert_eq!(rows(&e, &query, &on()), ["true"], "{query}");
+}
+
 /// Spec (design §8: a printed query answers as the store with the rewriting does): the
 /// printed query carries the rewriting's own word. `complete` where the rewriting follows all
 /// that the query reads, over no data too; not where it reads what the rewriting doesn't follow.

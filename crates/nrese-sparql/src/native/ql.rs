@@ -13,6 +13,7 @@
 //! variables, the others existential. There an answer it misses can make an answer of the
 //! query wrong: its incompleteness makes the query's answers `unsound`.
 
+mod counts;
 mod groups;
 
 use std::borrow::Cow;
@@ -30,6 +31,7 @@ use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
 
+use self::counts::{beside, beyond, binds, kinds, without};
 use self::groups::{
     as_bound, as_variables, ends, entered, free, holds, is_written, opened, plain, shared_blanks,
 };
@@ -131,23 +133,40 @@ pub(crate) struct DataCheck<'a> {
     pub options: crate::QueryOptions,
 }
 
+/// Whether a query that hands out a set, or `template`'s triples, counts no solution all the same: a CONSTRUCT makes
+/// its nodes once for each, which only a query with `joined` patterns tells yet.
+pub(crate) fn counts_none(template: &[TriplePattern], joined: usize) -> bool {
+    let mut nodes = Vec::new();
+    for t in template.iter().filter(|_| joined > 0) {
+        self::groups::blank_nodes(&t.subject, &mut nodes);
+        self::groups::blank_nodes(&t.object, &mut nodes);
+    }
+    nodes.is_empty()
+}
+
 /// The query pattern rewritten. `all_needed`: the query returns every variable it binds
 /// (SELECT's projection is in the pattern; CONSTRUCT and DESCRIBE read what they read);
 /// `set`: its answer is a set (ASK, CONSTRUCT, DESCRIBE); `access`: the graphs `tbox` was
-/// read from (`None`: every graph); `stop`: the request's, polled and charged by them. Its report
-/// states the ground of `complete`: the walk notes whatever it doesn't follow.
+/// read from (`None`: every graph); `stop`: the request's, polled and charged by them. `joined`: how many
+/// patterns [`gathered`] says. Its report states the ground of `complete`: the walk notes whatever it doesn't
+/// follow.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rewrite_query(
     pattern: &GraphPattern,
     tbox: &Tbox,
     snapshot: &Snapshot,
-    limits: &Limits,
+    (limits, joined): (&Limits, usize),
     needed: Option<Vec<Variable>>,
     set: bool,
     data: Option<&DataCheck<'_>>,
     access: Option<&GraphAccess>,
     stop: Option<&crate::Resources>,
 ) -> (GraphPattern, QlReport) {
+    // Read as one, they may have as many existential variables as each alone; the other bounds hold for the whole.
+    let limits = &Limits {
+        existential_vars: limits.existential_vars.saturating_mul(joined.max(1)),
+        ..*limits
+    };
     let (search, outside, blanks) = holds(pattern);
     let open = outside.then(|| opened(pattern, stop.and_then(|s| s.cancellation.as_ref())));
     let open = open.unwrap_or_default();
@@ -155,6 +174,7 @@ pub(crate) fn rewrite_query(
         tbox,
         snapshot,
         limits,
+        joined,
         budget: Budget::new(limits.query_work),
         data,
         stop,
@@ -194,6 +214,8 @@ struct Rewriter<'a> {
     tbox: &'a Tbox,
     snapshot: &'a Snapshot,
     limits: &'a Limits,
+    /// Where a label joins patterns, how many of the query's have a blank node; else 0.
+    joined: usize,
     /// The steps the query's patterns have left together.
     budget: Budget,
     data: Option<&'a DataCheck<'a>>,
@@ -402,21 +424,31 @@ impl Rewriter<'_> {
                     variables: variables.clone(),
                 }
             }
-            P::Distinct { inner } => P::Distinct {
-                inner: boxed(self.walk(inner, needed, true)),
-            },
+            P::Distinct { inner } => {
+                // With a name that nobody reads, a row with its value and one without would both stay.
+                let mut unread = false;
+                inner.on_in_scope_variable(|v| unread |= !needed.contains(v));
+                let set = set || self.joined == 0 || !unread;
+                P::Distinct {
+                    inner: boxed(self.walk(inner, needed, set)),
+                }
+            }
             P::Reduced { inner } => P::Reduced {
-                inner: boxed(self.walk(inner, needed, true)),
+                inner: boxed(self.walk(inner, needed, set || self.joined == 0)),
             },
             P::Slice {
                 inner,
                 start,
                 length,
-            } => P::Slice {
-                inner: boxed(self.walk(inner, needed, set)),
-                start: *start,
-                length: *length,
-            },
+            } => {
+                // Where a label joins patterns it counts solutions, whoever asks for a set.
+                let set = set && self.joined == 0;
+                P::Slice {
+                    inner: boxed(self.walk(inner, needed, set)),
+                    start: *start,
+                    length: *length,
+                }
+            }
             P::Group {
                 inner,
                 variables,
@@ -571,6 +603,9 @@ impl Rewriter<'_> {
         if self.stopped() {
             return GraphPattern::default();
         }
+        // Where a label joins patterns, each solution of what is added counts, not each answer: in all of them, for
+        // the counts of patterns beside each other multiply.
+        let counts = !set && self.joined > 0;
         // A term the query uses as a predicate and never as a class, which the axioms can
         // make hold of an individual no statement names.
         let predicate = |t: u64| {
@@ -650,8 +685,26 @@ impl Rewriter<'_> {
         self.report.witnesses += rewriting.witnesses;
         self.report.branches += rewriting.branches.len();
         self.report.atoms += rewriting.size();
+        // Where each solution counts, a blank node tells them apart as a name does: it is the variable that evaluation
+        // reads it as, in what is added and in what that is compared with. Not beside a search: a statement about
+        // no named node only asks there whether there is one.
+        let mut there = Cow::Borrowed(&original);
+        let label = |t: &TermPattern| match t {
+            TermPattern::BlankNode(b) => Some(b.clone()),
+            _ => None,
+        };
+        if counts && !self.searches {
+            let labels = terms.iter().filter_map(label).collect();
+            as_variables(there.to_mut(), &labels, &self.open);
+            for t in terms.iter_mut() {
+                if let Some(b) = label(t) {
+                    *t = internal::blank_variable(&b).into();
+                }
+            }
+        }
         // Names the new variables of each rewritten pattern apart.
         let names = Names {
+            counts,
             terms: &terms,
             free: &places,
             own: match self.searches && rewriting.branches.iter().any(|b| !b.merged.is_empty()) {
@@ -662,42 +715,44 @@ impl Rewriter<'_> {
         };
         let union = |this: &Self, branches: &mut dyn Iterator<Item = &Branch>| {
             let branches: Vec<GraphPattern> = branches
-                .map(|b| this.branch(b, patterns, &names, &cq, !set))
+                .map(|b| {
+                    if counts {
+                        beyond(b, &cq)
+                    } else {
+                        Cow::Borrowed(b)
+                    }
+                })
+                .map(|b| this.branch(&b, patterns, &names, &cq, !set))
                 .collect();
             (!branches.is_empty()).then(|| GraphPattern::union_all(branches))
         };
         if set {
             return union(self, &mut rewriting.branches.iter()).unwrap_or(original);
         }
-        // What the bag form adds comes from the branches other than the pattern as written:
-        // that one's rows are the materialised ones, all taken already.
-        let Some(union) = union(
-            self,
-            &mut rewriting.branches.iter().filter(|b| !as_written(b, &cq)),
-        ) else {
-            return original;
-        };
-        // Bags: the materialised rows as they are, and once each answer only the
-        // rewriting finds (design §3).
-        let visible: Vec<Variable> = terms
-            .iter()
-            .enumerate()
-            .filter(|&(v, _)| !cq.existential[v])
-            .filter_map(|(_, t)| match t {
-                TermPattern::Variable(v) if needed.contains(v) => Some(v.clone()),
+        // What the bag form adds comes from the branches other than the pattern as written: that one's rows are the
+        // materialised ones, all taken already. Each by the names it has a value for, where each solution counts;
+        // else all by those handed out.
+        let own = |b: &Branch| {
+            let own = terms.iter().zip(0u32..).filter_map(|(t, v)| match t {
+                TermPattern::Variable(t)
+                    if !cq.existential[v as usize] && needed.contains(t)
+                        || counts && binds(b, v) =>
+                {
+                    Some(t.clone())
+                }
                 _ => None,
-            })
-            .collect();
-        let added = GraphPattern::Filter {
-            expr: Expression::Not(Box::new(Expression::Exists(Box::new(original.clone())))),
-            inner: Box::new(GraphPattern::Distinct {
-                inner: Box::new(GraphPattern::Project {
-                    inner: Box::new(union),
-                    variables: visible,
-                }),
-            }),
+            });
+            own.collect()
         };
-        GraphPattern::union_all(vec![original, added])
+        let added = rewriting.branches.iter().filter(|b| !as_written(b, &cq));
+        let answers = |(own, branches): (_, Vec<&Branch>)| {
+            Some((own, union(self, &mut branches.into_iter())?))
+        };
+        let added = kinds(added, terms.len(), own).filter_map(answers).collect();
+        let less = |answers| without(answers, GraphPattern::clone(&there));
+        let mut rows = beside(added, less);
+        rows.insert(0, original);
+        GraphPattern::union_all(rows)
     }
 
     /// In set patterns, a universal edge from a named individual to another
@@ -1361,14 +1416,14 @@ impl Rewriter<'_> {
         }
         triples.extend(beside);
         // The variables this branch made one with another term: a search's own is held to it, and one that the
-        // context reads gets it.
+        // context reads, or that tells two solutions apart, gets it.
         let mut given = Vec::new();
         for &(v, to) in merged.iter() {
             let own = stays(v);
             let Some(TermPattern::Variable(variable)) = names.terms.get(v as usize) else {
                 continue;
             };
-            let read = own || !cq.existential[v as usize];
+            let read = own || names.counts || !cq.existential[v as usize];
             if !read || kept.contains(variable) {
                 continue;
             }
@@ -1545,6 +1600,8 @@ fn path_names(
 /// How the variables of a rewritten pattern are written: the query's own, and made ones
 /// (`ql <pattern>.<n>`, also for the pattern's blank nodes, which the branches share).
 struct Names<'a> {
+    /// Whether each solution of the branches counts.
+    counts: bool,
     terms: &'a [TermPattern],
     /// Which triples of the pattern are [`free`].
     free: &'a [bool],
