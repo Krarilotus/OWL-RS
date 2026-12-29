@@ -96,6 +96,12 @@ impl Regime {
         }
     }
 
+    /// Whether it reads the data as an OWL 2 ontology, which means its import closure (OWL 2
+    /// Structural Specification §3.4).
+    pub fn reads_imports(self) -> bool {
+        matches!(self, Self::Owl2Ql | Self::Owl2Rl | Self::Owl2Dl)
+    }
+
     /// The regime of a ruleset's closure, by its name.
     pub fn of_ruleset(name: &str) -> Self {
         match name {

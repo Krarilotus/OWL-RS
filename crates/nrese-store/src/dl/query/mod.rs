@@ -1781,15 +1781,9 @@ fn conditions(
         completeness.incomplete(source, reason.to_owned());
     }
     if (completeness.regime != Some(Owl2Ql) || access.is_some() || !store.assesses_ql("owl2-ql"))
-        && let Some(target) = unread_import(snapshot, own)
+        && let Some(why) = import_reason(snapshot, own)
     {
-        completeness.incomplete(
-            source,
-            format!(
-                "the store holds owl:imports {target}, and no ontology with that IRI is \
-                 loaded: its axioms take no part in reasoning"
-            ),
-        );
+        completeness.incomplete(source, why);
     }
     if completeness.regime == Some(Owl2Ql)
         && access.is_some_and(|a| a.inferred && a.inferred_by_support)
@@ -2159,6 +2153,29 @@ pub(crate) fn unread_import(snapshot: &Snapshot, own: Option<&Own<'_>>) -> Optio
             Some(_) => names.min(),
         }
     })
+}
+
+/// Why an answer may lack what an import that isn't loaded ([`unread_import`]) adds.
+pub(crate) fn import_reason(snapshot: &Snapshot, own: Option<&Own<'_>>) -> Option<String> {
+    unread_import(snapshot, own).map(|target| {
+        format!(
+            "the store holds owl:imports {target}, and no ontology with that IRI is loaded: its \
+             axioms take no part in reasoning"
+        )
+    })
+}
+
+/// [`import_reason`] for a reader of every graph, with its source, where `regime` reads imports.
+pub(crate) fn import_beside(
+    snapshot: &Snapshot,
+    regime: Option<nrese_sparql::Regime>,
+) -> Option<(&'static str, String)> {
+    let regime = regime.filter(|regime| regime.reads_imports())?;
+    let source = match regime {
+        nrese_sparql::Regime::Owl2Dl => "dl",
+        _ => "rules",
+    };
+    import_reason(snapshot, None).map(|why| (source, why))
 }
 
 /// Each ontology [`unread_import`] speaks of, some perhaps twice.
