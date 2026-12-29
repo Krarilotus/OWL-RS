@@ -62,12 +62,6 @@ fn asks_its_rows(part: &GraphPattern) -> bool {
         if matches!(name, NamedNodePattern::Variable(_)) || vectors::is_search(name))
 }
 
-/// Whether the OPTIONAL `right` of `left` does, or is a call to one endpoint beside a search in `left`, which leaves
-/// it few rows: alone, it is asked for all it has.
-fn asks_for_the_left(left: &GraphPattern, right: &GraphPattern) -> bool {
-    asks_its_rows(right) || matches!(right, GraphPattern::Service { .. }) && pushdown::ranks(left)
-}
-
 /// Whether `pattern` joins such a part, or braces with a search, which then isn't evaluated apart from the
 /// others: its rows are those of the query that keeps duplicates.
 fn joins_a_search(pattern: &GraphPattern) -> bool {
@@ -75,7 +69,7 @@ fn joins_a_search(pattern: &GraphPattern) -> bool {
         GraphPattern::Join { inputs } => {
             (inputs.iter()).any(|p| asks_its_rows(p) || pushdown::ranks(p))
         }
-        GraphPattern::LeftJoin { left, right, .. } => asks_for_the_left(left, right),
+        GraphPattern::LeftJoin { right, .. } => asks_its_rows(right),
         _ => false,
     }
 }
@@ -462,7 +456,7 @@ impl Context<'_> {
         having: Option<&Expression>,
     ) -> NativeResult<Option<Solutions>> {
         // The chain of OPTIONALs on top of the group's pattern, in the order they apply.
-        let (mut branches, mut asks) = (Vec::new(), Vec::new());
+        let mut branches = Vec::new();
         let mut base = inner;
         while let GraphPattern::LeftJoin {
             left,
@@ -471,11 +465,9 @@ impl Context<'_> {
         } = base
         {
             branches.push((&**right, expression.as_ref()));
-            asks.push(asks_for_the_left(left, right));
             base = left;
         }
         branches.reverse();
-        asks.reverse();
         // What each OPTIONAL reads (its pattern's variables, its condition's, those in an EXISTS too, and
         // the one that names its endpoint) and what it introduces.
         let mut scope = in_scope(base);
@@ -504,17 +496,20 @@ impl Context<'_> {
             reads.push(read);
             introduces.push(new);
         }
-        let mut detached: Vec<bool> = (0..branches.len())
-            .map(|i| {
-                let read = || arguments.iter().any(|a| shares(&introduces[i], a));
-                !(asks[i] && read())
-                    && !introduces[i].is_empty()
-                    && joins_bound[i]
-                    && !shares(&introduces[i], variables)
-                    && !branches[i].1.is_some_and(pushdown::per_solution)
-                    && (i + 1..branches.len()).all(|j| !shares(&introduces[i], &reads[j]))
-            })
-            .collect();
+        // From the last: what is read only by one that is left out, detached and with nothing an aggregate reads,
+        // nobody reads.
+        let used = |i: usize| arguments.iter().any(|a| shares(&introduces[i], a));
+        let mut detached = vec![false; branches.len()];
+        for i in (0..branches.len()).rev() {
+            let reads_it =
+                |j: usize| (!detached[j] || used(j)) && shares(&introduces[i], &reads[j]);
+            detached[i] = !(asks_its_rows(branches[i].0) && used(i))
+                && !introduces[i].is_empty()
+                && joins_bound[i]
+                && !shares(&introduces[i], variables)
+                && !branches[i].1.is_some_and(pushdown::per_solution)
+                && !(i + 1..branches.len()).any(reads_it);
+        }
         // An aggregate over two detached OPTIONALs needs their product: both stay.
         for argument in arguments {
             let touched: Vec<usize> = (0..branches.len())

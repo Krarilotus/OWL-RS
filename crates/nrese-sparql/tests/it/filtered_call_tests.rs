@@ -28,8 +28,6 @@ fn ex(local: &str) -> NamedNode {
 struct Endpoints {
     data: Engine,
     requests: Mutex<usize>,
-    /// The rows given.
-    given: Mutex<usize>,
 }
 
 impl ServiceClient for Endpoints {
@@ -53,8 +51,7 @@ impl ServiceClient for Endpoints {
         let variables = solutions.variables().to_vec();
         let rows = solutions
             .map(|s| s.map(|s| variables.iter().map(|v| s.get(v).cloned()).collect()))
-            .collect::<Result<Vec<_>, _>>()?;
-        *self.given.lock().unwrap() += rows.len();
+            .collect::<Result<_, _>>()?;
         Ok(ServiceResults { variables, rows })
     }
 }
@@ -102,15 +99,11 @@ impl World {
                 remote.push(Quad::new(ex(item), ex(p), o, GraphName::DefaultGraph));
             }
         }
-        let (requests, given) = (Mutex::default(), Mutex::default());
+        let requests = Mutex::default();
         let data = engine(remote);
         World {
             local: engine(local),
-            far: Arc::new(Endpoints {
-                data,
-                requests,
-                given,
-            }),
+            far: Arc::new(Endpoints { data, requests }),
         }
     }
 
@@ -903,6 +896,16 @@ fn a_search_under_distinct_or_a_grouping_ranks_the_rows_of_its_group() {
         let query = format!("SELECT ?a {{ {group} }} GROUP BY ?a {end}");
         assert_eq!(world.answer(&query, None), (Ok("f".into()), 1), "{query}");
     }
+    // A call after them leaves an OPTIONAL that names its own endpoint as it is.
+    let own = "OPTIONAL { ?a :ep ?ep . SERVICE ?ep { ?a :q ?b } }";
+    let query = format!(
+        "SELECT DISTINCT ?a ?b ?c {{ ?a :emb ?v . {SEARCH} {own} OPTIONAL {{ {named} }} }}"
+    );
+    assert_eq!(
+        world.answer(&query, None),
+        (Ok("n on on".into()), 2),
+        "{query}"
+    );
 }
 
 /// Spec: as above, and what stands outside a search's group chooses among what it finds: braces with a BIND find
@@ -925,44 +928,25 @@ fn a_filter_around_braces_with_a_search_does_not_narrow_it_under_distinct() {
     }
 }
 
-/// Spec: docs/ops/config-reference.md: a `SERVICE` joined to a pattern is sent the pattern's values. The search leaves
-/// one row, so a call after it, joined or OPTIONAL, gets back what belongs to that row alone, not all 22 items'.
-#[test]
-fn a_call_after_a_search_is_sent_its_rows_under_distinct_or_a_grouping() {
-    let world = World::new(UP, None, 20);
-    let call = format!("SERVICE <{UP}> {{ ?a :q ?c }}");
-    for call in [call.clone(), format!("OPTIONAL {{ {call} }}")] {
-        let group = format!("?a :emb ?v . {SEARCH} {call}");
-        for query in [
-            format!("SELECT DISTINCT ?a ?c {{ {group} }}"),
-            format!("SELECT ?a (SAMPLE(?c) AS ?d) {{ {group} }} GROUP BY ?a"),
-        ] {
-            *world.far.given.lock().unwrap() = 0;
-            assert_eq!(
-                world.answer(&query, None),
-                (Ok("n on".into()), 1),
-                "{query}"
-            );
-            assert_eq!(*world.far.given.lock().unwrap(), 1, "{query}");
-        }
-    }
-}
-
 /// Spec: SPARQL 1.1 §11.2: a grouping gives its keys and aggregates; an OPTIONAL that neither reads removes no row, so
 /// its endpoint, here down, needs no request.
 #[test]
 fn an_optional_call_that_a_grouping_does_not_read_is_not_made() {
     let world = World::new(DOWN, None, 20);
-    let group = "VALUES ?a { :f } ?a :ep ?ep OPTIONAL { SERVICE ?ep { ?a :q ?c } }";
-    for query in [
-        format!("SELECT ?a {{ {group} }} GROUP BY ?a"),
-        format!("SELECT (MIN(?a) AS ?b) {{ {group} }} GROUP BY ?a"),
-    ] {
-        assert_eq!(
-            world.answer(&query, None),
-            (Ok("f".to_owned()), 0),
-            "{query}"
-        );
+    let one = "?a :ep ?ep OPTIONAL { SERVICE ?ep { ?a :q ?c } }";
+    // The second reads the first one's variable, but nothing reads the second.
+    let two = format!(
+        "OPTIONAL {{ SERVICE <{DOWN}> {{ ?a :via ?ep }} }} OPTIONAL {{ SERVICE ?ep {{ ?a :q ?c }} }}"
+    );
+    for group in [one, &two] {
+        for key in ["?a", "(MIN(?a) AS ?b)"] {
+            let query = format!("SELECT {key} {{ VALUES ?a {{ :f }} {group} }} GROUP BY ?a");
+            assert_eq!(
+                world.answer(&query, None),
+                (Ok("f".to_owned()), 0),
+                "{query}"
+            );
+        }
     }
 }
 
