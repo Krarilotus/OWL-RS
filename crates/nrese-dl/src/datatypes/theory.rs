@@ -5,6 +5,9 @@
 //!
 //! - A variable's values are the intersection of its ranges and the complements of its
 //!   negated ones (`ValueSet`s, exact or bounded both ways: `ranges.rs`).
+//! - The data domain may hold values outside the datatype map, as many as a model needs. A
+//!   variable each constraint of which certainly holds all of those takes one, or as many as
+//!   are asked for: it never clashes for want of a value of the map.
 //! - A component needs distinct values where variables are unequal. A variable with at
 //!   least as many values as the component has variables always finds one; the others
 //!   (few values, listed) are searched, smallest first. Before the search, a set of
@@ -89,6 +92,8 @@ pub struct DatatypeTheory {
 struct Values {
     over: ValueSet,
     under: ValueSet,
+    /// Whether every constraint certainly holds all values outside the datatype map.
+    outside: bool,
     approximate: Option<String>,
     limited: Option<String>,
 }
@@ -151,12 +156,14 @@ impl DatatypeTheory {
         let mut v = Values {
             over: ValueSet::all(),
             under: ValueSet::all(),
+            outside: true,
             approximate: None,
             limited: None,
         };
         for c in constraints {
             let eval: Eval = ranges.eval(c.range).clone();
             let eval = if c.positive { eval } else { eval.not() };
+            v.outside &= eval.foreign_under;
             if v.over.combines(&eval.over) {
                 v.over = v.over.intersection(&eval.over);
             } else {
@@ -177,6 +184,9 @@ impl DatatypeTheory {
             if v.limited.is_none() {
                 v.limited = eval.limited;
             }
+        }
+        if v.outside {
+            v.over = ValueSet::all();
         }
         // Exact sets show it themselves.
         if (v.approximate.is_some() || v.limited.is_some())
@@ -264,7 +274,7 @@ impl DatatypeTheory {
         // A variable is certain if its subset has a value for everyone, uncertain
         // otherwise where it is approximated.
         for (_, values) in &vars {
-            if !values.under.count().at_least(n.max(1)) {
+            if !values.outside && !values.under.count().at_least(n.max(1)) {
                 if values.approximate.is_some() {
                     approximate = approximate.or_else(|| values.approximate.clone());
                 }
