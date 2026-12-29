@@ -574,6 +574,11 @@ impl PreparedQuery {
         self.access.as_ref()
     }
 
+    /// The memory limit its request asked for, if any.
+    pub(crate) fn memory_limit(&self) -> Option<usize> {
+        self.memory_limit
+    }
+
     /// Who sent the query, if the caller said.
     pub fn origin(&self) -> Option<&str> {
         self.origin.as_deref()

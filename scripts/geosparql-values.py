@@ -102,6 +102,8 @@ def number(name, shapes, unit):
             ring.AddPoint(lat, lon)
         return abs(ring.Compute(False, True)[2])
     if name == "length":
+        if a.geom_type == "GeometryCollection":  # the libraries add lines and boundaries up
+            raise NotAsked
         return GEOD.geometry_length(a) if geographic else a.length
     raise NotAsked
 

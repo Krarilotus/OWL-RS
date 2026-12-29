@@ -459,3 +459,68 @@ fn a_language_range_past_the_automaton_is_undecided() {
         "the range left out, a superset: {verdict:?}"
     );
 }
+
+/// A length past 64 bits is that length (OWL 2 Structural Specification §4.3): `x` in (the decimals
+/// from 0.0 to 0.0 without the integers, which are none) or the strings of 2⁶⁴ characters, unequal
+/// to `y` in {""}, has a value.
+#[test]
+fn strings_of_a_length_past_64_bits_are_values() {
+    let mut f = Fixture::new();
+    f.data.iris.insert(6, format!("{XSD}decimal"));
+    f.data.iris.insert(7, format!("{XSD}maxInclusive"));
+    f.data.iris.insert(8, format!("{XSD}length"));
+    let zero = f.literal("0.0", "decimal");
+    let past = f.literal("18446744073709551616", "nonNegativeInteger");
+    let empty = f.literal("", "string");
+    let integer = f.r(DataRange::Datatype(f.integer));
+    let not_integer = f.r(DataRange::Not(integer));
+    let decimal_zero = f.r(DataRange::Restriction(6, vec![(f.min, zero), (7, zero)]));
+    let none = f.r(DataRange::And(sorted(vec![decimal_zero, not_integer])));
+    let long = f.r(DataRange::Restriction(f.string, vec![(8, past)]));
+    let x = f.r(DataRange::Or(sorted(vec![none, long])));
+    let y = f.r(DataRange::OneOf(vec![empty]));
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+    ranges.finish();
+    let (mut deps, mut theory) = (DepSets::default(), DatatypeTheory::default());
+    let vars = [x, y].map(|range| {
+        let v = theory.var();
+        theory.add_range(v, range, true, DepSetId::EMPTY);
+        v
+    });
+    theory.add_not_equal(vars[0], vars[1], DepSetId::EMPTY);
+    let verdict = theory.check_until(&vars, &ranges, &mut deps, &|| false);
+    let exact = Verdict::Sat {
+        approximate: None,
+        limited: None,
+    };
+    assert_eq!(verdict, exact);
+}
+
+/// NaN is one value (OWL 2 Structural Specification §4.2): `x` in {INF, NaN, true, false}, unequal to
+/// `y` in {INF} and to `z` in {NaN}, is a boolean in every model.
+#[test]
+fn a_model_takes_no_second_nan() {
+    for datatype in ["float", "double"] {
+        let mut f = Fixture::new();
+        let [infinity, nan] = ["INF", "NaN"].map(|lexical| f.literal(lexical, datatype));
+        let [yes, no] = ["true", "false"].map(|lexical| f.literal(lexical, "boolean"));
+        let of = [vec![infinity, nan, yes, no], vec![infinity], vec![nan]]
+            .map(|values| f.r(DataRange::OneOf(values)));
+        let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+        ranges.finish();
+        let mut theory = DatatypeTheory::default();
+        let vars = of.map(|range| {
+            let v = theory.var();
+            theory.add_range(v, range, true, DepSetId::EMPTY);
+            v
+        });
+        for other in &vars[1..] {
+            theory.add_not_equal(vars[0], *other, DepSetId::EMPTY);
+        }
+        let model = theory.assign(&vars, &ranges, &|| false).expect("a model");
+        assert!(
+            matches!(model[0], Value::Boolean(_)),
+            "{datatype}: {model:?}"
+        );
+    }
+}

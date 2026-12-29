@@ -39,8 +39,10 @@ use crate::mutation::{
 use crate::query::GraphResultFormat;
 use crate::statements::{RdfPayload, StatementOp, StatementsRequest};
 
+mod aside;
 mod version;
 
+pub(crate) use aside::Aside;
 pub(crate) use version::FileVersion;
 
 pub(crate) const DIR: &str = "quarantine";
@@ -2597,11 +2599,13 @@ mod tests {
     /// Spec: docs/design/quarantine.md section 2: a record has its element verbatim, and the line and
     /// column it starts at, wherever a piece of the file that is read back ends.
     ///
-    /// - Input: bad elements one after another over some four pieces, of many lengths, one of them
-    ///   longer than a piece, with characters of two bytes.
+    /// - Input: bad elements one after another over some ten pieces, of many lengths, one of them
+    ///   longer than a piece, with characters of two bytes. More than may wait for their records, which
+    ///   are made on the parser's thread or beside it, where the first takes long enough for the parser
+    ///   to come and wait: one after another in either case.
     #[test]
     fn a_text_and_its_place_are_right_wherever_a_piece_ends() {
-        let elements: Vec<String> = (0..400)
+        let elements: Vec<String> = (0..1_200)
             .map(|i| {
                 let long = if i == 200 { WINDOW } else { i * 7 % 1000 };
                 format!(
@@ -2625,12 +2629,126 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.rdf");
         fs::write(&path, document).unwrap();
-        let (loaded, listed) = load_on(1, &path, Box::new(|_| ()));
-        assert_eq!(loaded.unwrap().quarantined_records, 400);
-        assert_eq!(listed.len(), 400);
-        let kept = (listed.into_iter()).map(|s| (s.line, s.column, s.text.unwrap()));
-        for (kept, right) in kept.zip(right) {
-            assert_eq!(kept, right);
+        for threads in [1, 4] {
+            let slow = |n| {
+                if n == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            };
+            let (loaded, listed) = load_on(threads, &path, Box::new(slow));
+            assert_eq!(loaded.unwrap().quarantined_records, 1_200);
+            assert_eq!(listed.len(), 1_200);
+            let kept = (listed.into_iter()).map(|s| (s.line, s.column, s.text.unwrap()));
+            for (kept, right) in kept.zip(&right) {
+                assert_eq!(kept, *right, "{threads} threads");
+            }
+        }
+    }
+
+    /// An RDF/XML document of a good element, `bad` ones and `end`.
+    fn elements(bad: usize, end: &str) -> String {
+        let elements: String = (0..bad)
+            .map(|i| format!("<r:Description r:about=\"urn:a {i}\" e:p=\"bad\"/>"))
+            .collect();
+        format!(
+            "<r:RDF xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"urn:e:\">\
+             <r:Description r:about=\"urn:s\" e:p=\"good\"/>{elements}{end}"
+        )
+    }
+
+    /// Spec: docs/design/quarantine.md section 1: malformed XML stops the load, also behind bad
+    /// elements that wait for their records, and nothing of them is kept.
+    #[test]
+    fn malformed_xml_behind_many_bad_elements_keeps_none_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rdf");
+        fs::write(&path, elements(300, "<r:Description></e:other>")).unwrap();
+        for threads in [1, 4] {
+            let (loaded, listed) = load_on(threads, &path, Box::new(|_| ()));
+            assert!(
+                matches!(loaded, Err(StoreError::FileParse { .. })),
+                "{loaded:?}"
+            );
+            assert!(listed.is_empty(), "{threads} threads: {}", listed.len());
+        }
+    }
+
+    /// Spec: a panic while a record is made reaches the load's caller, wherever the record is made; the
+    /// parser doesn't wait for a task that is gone.
+    #[test]
+    fn a_panic_beside_the_parser_reaches_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rdf");
+        fs::write(&path, elements(200, "</r:RDF>")).unwrap();
+        for threads in [1, 4] {
+            for at in [0, 20, 199] {
+                let before: BeforeReading = Box::new(move |n| assert_ne!(n, at, "as meant"));
+                let load = std::panic::AssertUnwindSafe(|| load_on(threads, &path, before));
+                let loaded = std::panic::catch_unwind(load);
+                assert!(loaded.is_err(), "{threads} threads, at {at}");
+            }
+        }
+    }
+
+    /// Spec: docs/design/quarantine.md section 2: of many bad elements, those read again before their
+    /// file is removed keep their texts and lines, and no later one has any. On Windows a file that is
+    /// open stays readable.
+    #[test]
+    fn a_file_removed_between_many_bad_elements_keeps_the_texts_before() {
+        for threads in [1, 4] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.rdf");
+            fs::write(&path, elements(300, "</r:RDF>")).unwrap();
+            let read = path.clone();
+            let before = move |n| {
+                if n == 100 {
+                    // The clock of a file system can be coarse.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    fs::remove_file(&read).unwrap();
+                }
+            };
+            let (loaded, listed) = load_on(threads, &path, Box::new(before));
+            assert_eq!(loaded.unwrap().quarantined_records, 300);
+            let kept: Vec<_> = (listed.iter())
+                .map(|s| (s.text.is_some(), s.line > 0))
+                .collect();
+            let right: Vec<_> = (0..300)
+                .map(|i| (i < 100 || cfg!(windows), i < 100 || cfg!(windows)))
+                .collect();
+            assert_eq!(kept, right, "{threads} threads");
+        }
+    }
+
+    /// Spec: docs/design/quarantine.md section 3: a load whose bad statements can't be recorded fails,
+    /// and publishes nothing, also where their records are made beside the parser.
+    #[test]
+    fn a_record_that_fails_beside_the_parser_ends_the_load() {
+        for bad in [1, 200] {
+            for threads in [1, 4] {
+                let dir = tempfile::tempdir().unwrap();
+                let store_dir = dir.path().join("store");
+                let path = dir.path().join("a.rdf");
+                fs::write(&path, elements(bad, "</r:RDF>")).unwrap();
+                let store =
+                    crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+                // A file where the quarantine's directory would be made for the first of them.
+                fs::write(store_dir.join(DIR), "").unwrap();
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+                let loaded = pool.build().unwrap().install(|| {
+                    store.bulk_load(&crate::BulkLoadRequest {
+                        files: vec![path],
+                        replace: false,
+                        graph: crate::GraphTarget::DefaultGraph,
+                        invalid: Some(InvalidStatements::Quarantine),
+                    })
+                });
+                assert!(
+                    matches!(loaded, Err(StoreError::Io(_))),
+                    "{bad} bad, {threads} threads: {loaded:?}"
+                );
+                assert_eq!(store.quarantine().open_count(), 0);
+                assert_eq!(store.engine().snapshot().revision(), 0);
+            }
         }
     }
 
