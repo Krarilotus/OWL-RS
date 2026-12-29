@@ -56,6 +56,9 @@ fn a_pattern_means_what_the_standard_says() {
         ("^(|a)b$", "", "b", "aab"),
         ("^a{2,}$", "", "aaa", "a"),
         ("^a{0}b$", "", "b", "ab"),
+        // Nothing, however often: no larger than once.
+        ("((?:^|$)^|(?:^|$)$){100000}a", "", "a", "b"),
+        ("((^)?$|(^)?^){100000}a", "", "a", "b"),
     ] {
         for (text, expected) in [(yes, true), (no, false)] {
             let got = matches(pattern, flags, text);

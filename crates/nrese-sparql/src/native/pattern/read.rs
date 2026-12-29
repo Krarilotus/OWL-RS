@@ -221,8 +221,16 @@ impl Reader<'_> {
         };
         if steady == 0 {
             if shared > 0 {
-                // The library takes off whatever all begin with: this one, which never matches, has no beginning.
-                all.push(Hir::fail());
+                // The library takes off whatever all begin with: this one, which never matches, has another
+                // beginning. Where all are empty it is too, so that repeating them stays repeating nothing.
+                let empty = |hir: &Hir| hir.properties().maximum_len() == Some(0);
+                all.push(match all.iter().all(empty) {
+                    true => Hir::concat(vec![
+                        Hir::look(hir::Look::WordAscii),
+                        Hir::look(hir::Look::WordAsciiNegate),
+                    ]),
+                    false => Hir::fail(),
+                });
             }
             return Ok(Hir::alternation(all));
         }
