@@ -131,6 +131,8 @@ pub(crate) fn name(dir: &Path) -> std::io::Result<()> {
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(test)]
+    tests::SYNCED.with_borrow_mut(|synced| synced.push(dir.to_path_buf()));
+    #[cfg(test)]
     if tests::FAIL_DIR_SYNC.get() {
         return Err(std::io::Error::other("directory sync failed (a test's)"));
     }
@@ -143,6 +145,9 @@ pub(crate) mod tests {
     thread_local! {
         /// Makes this thread's directory syncs fail: a test's fault after a rename.
         pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The directories this thread synced, in turn.
+        pub(crate) static SYNCED: std::cell::RefCell<Vec<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(Vec::new()) };
         /// Makes this thread's removals fail: a test's held or protected file.
         pub(crate) static FAIL_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Makes the sync after this thread's removals fail, the file unlinked.
