@@ -1262,11 +1262,23 @@ mod commit_tests {
             assert_eq!(commits["statements_after_adding"], adding, "of {n}");
             assert_eq!(commits["statements_after"], last, "of {n}");
         }
+        // The lab's own two reads, where no reader ran: all that was added, and what is left.
+        let query = Some("SELECT ?s ?o WHERE { ?s ?p ?o }".to_owned());
+        let commits = &run("read", ReasoningMode::Disabled, &all, query)["commits"];
+        assert_eq!(
+            commits["read_rows"]["q"],
+            serde_json::json!({"least": 2, "most": 6})
+        );
+        // A query that computes its value has no rows to count, and nothing is read for it.
+        let query = Some("SELECT (COUNT(?s) AS ?n) WHERE { ?s ?p ?o }".to_owned());
+        let commits = &run("computed", ReasoningMode::Disabled, &all, query)["commits"];
+        assert_eq!(commits["read_rows"], serde_json::json!({}));
         // Under rules the closure is checked instead.
         let commits = &run("uncounted", ReasoningMode::Owl2Rl, &all, None)["commits"];
         assert_eq!(commits["commits"], 5);
         assert!(commits["statements_after_adding"].is_null());
         assert!(commits["statements_after"].is_null());
+        assert!(commits["read_rows"].is_null());
     }
 
     #[test]
