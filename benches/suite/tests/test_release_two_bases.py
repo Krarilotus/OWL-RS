@@ -311,6 +311,37 @@ class OwnCount(Bases):
         self.assertIn("- held to its own count: lab-olympics against base (v1.5.1): reason.inferred 90 there, 115 here "
                       "(a fault since repaired)", text)
 
+    # A path that v1.5.1's tools don't report, and that this case checks; v1.5.0 has no line for it.
+    SILENT = {**CASE, "check": {"reason.inferred": 115, "commits.statements_after": 8}}
+    TABLE = {"v1.5.1": {"commits.statements_after": "its perf lab doesn't count them"}}
+
+    def test_a_missing_value_is_right_only_where_the_release_is_declared_not_to_report_it(self):
+        # Spec: a program that stops printing a value never passes unseen, on a baseline's side either.
+        with patch.object(cases, "UNREPORTED", self.TABLE):
+            for release, reported, right in (("v1.5.1", None, True), ("v1.5.1", 8, False), ("v1.5.0", None, False),
+                                             (None, None, False), (None, 8, True), ("v1.5.0", 8, True)):
+                with self.subTest(release=release, reported=reported):
+                    case = cases.held_to(self.SILENT, release)
+                    result = {"reason": {"inferred": 115}, "commits": {} if reported is None else {"statements_after": reported}}
+                    said = {p: fast.check(p, want, result, {}, {})["ok"] for p, want in case["check"].items()}
+                    self.assertEqual(said, {"reason.inferred": True, "commits.statements_after": right})
+            # A value whose source couldn't be read is a failure, declared or not.
+            unread = {"_unreadable": {"commits.statements_after": "no file"}}
+            self.assertIs(fast.check("commits.statements_after", cases.NOT_REPORTED, unread, {}, {})["ok"], False)
+
+    def test_the_verdict_names_what_a_release_was_not_checked_for(self):
+        with patch.object(cases, "UNREPORTED", self.TABLE):
+            text = self.verdict(self.rounds(against({}), catalog=(self.SILENT,)))[1]
+        self.assertEqual(text.count("- not checked: "), 1)
+        self.assertIn("- not checked: lab-olympics against base (v1.5.1): commits.statements_after (its perf lab doesn't count them)", text)
+
+    def test_the_table_holds_known_releases_and_paths_that_a_case_checks(self):
+        checked = {p for c in cases.load() for p in c.get("check") or {}}
+        self.assertLessEqual(set(cases.UNREPORTED), set(cases.RELEASES))
+        for release, paths in cases.UNREPORTED.items():
+            self.assertLessEqual(set(paths), checked, release)
+            self.assertTrue(all(why.strip() for why in paths.values()), release)
+
     def test_a_run_held_to_a_release_its_side_isn_t_is_an_error(self):
         for side in ("cand", "base"):
             def held(at, r):
