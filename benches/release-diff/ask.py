@@ -148,6 +148,8 @@ class Server(server.Server):
         """`told` with what was late here, and not on every server, asked once more: a busy host isn't a loss."""
         late = [i for i, a in told.items() if a["word"] == LATE and any(o.get(i) != a for o in others)]
         if "load" in late or late and any("update" in a for a in case["asks"]):  # a write is a part of what comes after it
+            if "load" not in late:
+                print(f"left out, {self.arm}'s first try of a case with a write, as an answer was late: {case['id']}", flush=True)
             return self.tell(case)
         again = self.tell({**case, "asks": [a for a in case["asks"] if a["id"] in late]}) if late else {}
         return told | {i: a for i, a in again.items() if i in late or a["word"] == ENDED}

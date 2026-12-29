@@ -63,13 +63,14 @@ The checkout that starts the job makes the cases, once for both sides. Whether a
   the question is left out and counted; above the limit in `known.toml` there is no verdict. A candidate that says anything
   else, answers in two ways itself, or never answers what the last release answered once, differs.
 - **LESS:** fewer rows, a weaker word (`complete`, `sound-only`, `unsound`), a refusal, an unreadable answer or an ended server
-  where there was an answer (a last release that ended itself has answered so), fewer explanations or one that names more statements. **MORE** is the reverse, but a row
+  where there was an answer, fewer explanations or one that names more statements. **MORE** is the reverse, but a row
   more only where the last release's answer says that some may be missing (`sound-only`) or was none: any other answer it contradicts,
   and one of the two is wrong. **OTHER** is that, or as many but other rows. LESS and OTHER need an entry.
 - **A server that ends right after an answer has ended on it,** or on the next question if it takes a moment. Where that is
   the next store, the store is loaded and asked all the same. A candidate that can't start, or ended or hung 20 times, isn't
   started again: every later store says "the server ended".
-- **What was late on some of the four servers is asked there once more,** since they share a host. Late again is late.
+- **What was late on some of the four servers is asked there once more,** since they share a host. Late again is late. A case with a
+  write is asked again whole, and only the second try counts: the report names it.
 - **Not compared:** the texts of errors and reasons, the order of rows where the query doesn't fix it, which statements an
   explanation of the same size names, whether it is verified and minimal, and a blank node beyond its own row. Questions neither
   release answered are named and counted, up to a limit in `known.toml`.

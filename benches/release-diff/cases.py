@@ -182,7 +182,7 @@ def every(dumped, all_rdf, written, only, release):
         planted = {"planted": SPARQL + c["planted"]} if "planted" in c else {}
         yield "plain/control", name, [["default", TTL, TURTLE + c["data"]]], [query("q", SPARQL + c["query"], ordered="ORDER BY" in c["query"], **planted)]
     for name, w in known["witness"].items():  # their texts bring their own prefixes beside these
-        since = w.pop("since", "")
+        since = w.get("since", "")
         if since and number(release) < number(since):
             continue  # it had the fault: nothing to hold a candidate against
         w = {k: re.sub(r"@(\d+)\*(.*?)@", lambda m: m[2] * int(m[1]), v) if isinstance(v, str) else v for k, v in w.items()}
