@@ -343,10 +343,11 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   cardinality, or compared), the consistency is `unknown` and no read is `complete`; a date
   nothing reads changes nothing. Use `xsd:dateTime`, which is in the map, where you can
   ([`owl2-dl`](spec/reasoning-semantics.md#owl2-dl-owl-2-dl-answers-with-their-completeness)).
-- <a id="outside-datatype-map"></a>Under `owl2-dl`, the exact engines count only the values of the OWL 2
-  datatype map, so where an ontology's data ranges leave out every datatype of the map, neither
-  `complete` nor `sound-only` can be relied on: an answer or a report can hold what doesn't
-  follow, and a write that is consistent can be refused.
+- <a id="outside-datatype-map"></a>Under `owl2-dl`, where an ontology's data ranges leave
+  out every datatype of the OWL 2 map and a value beside them has a datatype that isn't defined
+  there (a stored `xsd:date`, or one only your ontology names), neither `complete` nor
+  `sound-only` can be relied on: an answer or a report can hold what doesn't follow, and a write
+  that is consistent can be refused.
 - <a id="unnamed-unions-changed"></a>With `reasoner.unnamed_classes = "skip"`, a write that changes which
   unnamed unions are left out is judged with the memberships from before it: a write that
   contradicts the data can be accepted, and the store says so only after the inferences are
@@ -605,9 +606,9 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   reason, not 404, where these don't suffice and OWL 2 DL doesn't explain the statement either,
   where OWL 2 DL doesn't decide it, and where nothing gives it but an import that isn't loaded
   or, under `owl2-dl`, rules of your own may. Justifications (`justifications=…`) say
-  `complete: false` when a budget cut them short and, under `owl2-dl`, for all but `one`. The
-  axioms by which OWL 2 DL explains a statement come back unminimised, with `minimal: false`,
-  past `dl.explanation_tests` or `dl.timeout` ([HTTP interface](ops/http-api.md#engine-api-apiv1)).
+  `complete: false` when a budget cut them short and, under `owl2-dl`, for all but `one`, unless
+  the OWL 2 RL rules alone decide the ontology. The axioms by which OWL 2 DL explains a statement
+  come back unminimised, with `minimal: false`, past `dl.explanation_tests` or `dl.timeout` ([HTTP interface](ops/http-api.md#engine-api-apiv1)).
 - Bulk loads and the ontology file loaded at start-up skip the commit checks
   ([what a commit does](what-it-covers.md#what-a-commit-does),
   [storage](spec/02-storage-and-transactions.md#bulk-loads)), so neither SHACL nor the OWL 2 DL
