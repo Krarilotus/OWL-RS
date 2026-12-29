@@ -93,7 +93,7 @@ pub fn print<V: ReadView>(
 ) -> Result<Printed, QueryEvaluationError> {
     let snapshot = view.evaluation_snapshot()?;
     let snapshot: &Snapshot = &snapshot;
-    let statements = schema_statements(snapshot, &|_| true);
+    let statements = schema_statements(snapshot);
     let closure = Closure { lists: true };
     let ontology = read_schema(snapshot, &statements, closure);
     let thing = iri(snapshot, OWL, "Thing").map(TermId::raw);

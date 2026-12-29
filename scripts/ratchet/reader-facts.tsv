@@ -1,0 +1,1 @@
+large-file-lines	+85	what a version tells a reader is kept in a file of its own, reader_facts.rs; the questions stay where the status asks them (dl/query/mod.rs) and where the rewriting reads its schema (ql/mod.rs), and the reads hand the facts on from where their view is made (support.rs, service.rs, query_executor.rs) and noted (mutation/pipeline.rs)

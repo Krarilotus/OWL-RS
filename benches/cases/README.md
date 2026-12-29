@@ -72,7 +72,7 @@ est_min = 20
 | `expect` | `{ answers = [SYSTEM, ...] }`: the reference systems the comparators' captured answers are checked against, in order (the first with a complete, stable answer, confirmed by the next; never NRESE: [../suite/suitekit/answers.py](../suite/suitekit/answers.py)); default jena, oxigraph, virtuoso, qlever. Single answers the case checks (`q.NAME.value`, `q.NAME.rows`) are known answers to every system, but for one that runs its own rules of a name in `OWN_RULES` (below) |
 | `reference` | a reference taxonomy file for the classification cases |
 | `phases` | a classifier tool's case (`classify-el`, `classify-horn`): the phases it is compared by; default all the tool prints and `wall`, the process's whole run as the harness times it (below, "What the tool can resolve"). A case that leaves one out declares `wall` too. The others stay in each record and report. A server's case (`endpoint-classify`, `endpoint-consistency`) has its request alone and no `wall`: it declares `["request"]` |
-| `older` | `{ "v1.5.0" = { check = { "reason.inferred" = N }, why = "REASON" } }`: the count an earlier release gives where `check` pins another, a number and never a query's rows. A release gate checks that release's side against it, and no other side ([../PROTOCOL.md](../PROTOCOL.md) §5) |
+| `older` | `{ "v1.5.0" = { check = { "reason.inferred" = N }, why = "REASON" } }`: the count an earlier release gives where `check` pins another, a number and never a query's rows. A release gate checks that release's side against it, and no other side ([../PROTOCOL.md](../PROTOCOL.md) §5). What an older release's tools don't report at all stands once, with the first release that does (`REPORTED_FROM`, [../suite/suitekit/cases.py](../suite/suitekit/cases.py)) |
 | `absent` | `{ "v1.5.0" = "CAPABILITY" }`: a release-gate baseline, by its release (`base` and `main` mean the two builds before v1.5.0), whose product lacks what the case needs; the gate declares no hypothesis against it and the verdict names it "main has no CAPABILITY" ([../PROTOCOL.md](../PROTOCOL.md) §5). A baseline that has it but whose measurement build can't run it is absent only by the maintainer's entry in [../release-tradeoffs.toml](../release-tradeoffs.toml) |
 | `outcome`, `known`, `frontier` | a known product issue: the outcome a run ends as (`memory-limit`, `gave-up`, `timeout`, `unsupported`, `wrong`), what the issue is (required with an outcome), and the settings to run it once more past its limit (`cap_gb`, `timeout_s`) |
 | `systems` | the comparators, `SYSTEM:SEMANTICS`: `plain` (the same SPARQL on the same data), `closure` (NRESE's closure, for stores without reasoning), `rewritten` (NRESE's rewritten queries), or the system's own `rdfs`, `rdfs-plus`, `owl-horst`, `owl2-rl`, `owl2-ql`, `custom`, `el`, `dl`, `shacl`, `text`, `geosparql`, `federation`, `vector`. A system is a key of [../suite/systems.toml](../suite/systems.toml). `[]`: NRESE only. Required |
@@ -92,6 +92,28 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
 `whole_ms`, their telemetry's counters (`branch_points`, `clauses`, `nodes_created`, ...),
 `hash`.
 
+- `commits.statements_after_adding`: without reasoning, the asserted statements before the first commit that
+  doesn't insert, by the store's own number. The commits' data are added and removed again, so a lost insert
+  and its lost delete leave no trace at the end: only this number shows them.
+- `commits.statements_after`: those at the end, read one by one once the readers have stopped. The store's own
+  number must be the same, or the run fails: so a write that was counted and lost, at once or in a later
+  merge or checkpoint, is found. Both, and the look-up before a delete, use the index's subject order.
+- What neither shows: a statement missing only from the predicate or the object order, or one that reads miss for
+  a while and a delete still finds (`commits.read_rows` shows some of these); the same wrong graph or term in an
+  insert and its delete; one statement lost and one too many before the same count; what is missing on the disk
+  alone (`disk.proof` checks that).
+- `commits.read_rows.QUERY.least`, `.most`: without reasoning, the fewest and the most rows that a read of the
+  query found while the commits ran: by the readers beside them, and by two reads of the lab's own, untimed,
+  one before the first commit that doesn't insert and one at the end. So the most doesn't hang on when a reader
+  comes by. Reported where every query of the set names its variables and computes none; each row must have a
+  value for each, and no value holds a brace. `churn-stated` asks by predicate and object, by object and by
+  subject, so it shows a statement it asks for that one of these orders of the index lacks. It doesn't show:
+  - a statement it doesn't ask for: it asks for one added person in 500;
+  - a loss from the order by predicate, then subject: none of its queries reads that one;
+  - too few rows while people are being added, as long as the 400 stated before are there: 402 for 405 passes;
+  - a wrong term in the place of a right one: rows are counted, not compared.
+  Before these queries the readers of the same five cases asked for what only rules derive, and found nothing:
+  figures of those reads don't compare with today's.
 - `commits.refused_ms`: the time of the commit that was refused (it ends the commits, and is
   none of `commits.p50_ms`'s).
 - `first_reads.p50_ms`, `first_reads.p99_ms`: with `--first-read`, the query run right after each

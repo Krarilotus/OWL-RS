@@ -269,7 +269,8 @@ fn facts(store: &StoreService) -> Option<Vec<[String; 3]>> {
 /// All five cases run by default and with `NRESE_CHECK_TIER=nightly`.
 #[test]
 fn a_later_shacl_content_of_a_named_property_reads_as_a_fresh_store_with_the_bound_unavailable() {
-    let timeout = std::time::Duration::from_millis(500);
+    // No case needs it to pass: the one build that gives up is stopped by the seam.
+    let timeout = std::time::Duration::from_secs(10);
     let config = || StoreConfig {
         dl: crate::dl::DlConfig {
             timeout: Some(timeout),

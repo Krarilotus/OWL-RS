@@ -492,7 +492,7 @@ fn what_a_read_sees_is_decided_in_scopes_alone() {
         (".inference_scope", "src/service.rs", 7),
         // The access rules, which say it.
         (".inferred_by_support", "src/access/mod.rs", 1),
-        (".inferred_by_support", "src/dl/query/mod.rs", 3),
+        (".inferred_by_support", "src/dl/query/mod.rs", 2),
         (".inferred_by_support", "src/service.rs", 2),
         // How a view of the store's closure is computed.
         (".inferred_by_support", "src/support.rs", 1),

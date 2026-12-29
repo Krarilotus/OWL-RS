@@ -1218,7 +1218,7 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
         &crate::ReadScope::of(None),
         &memory,
         &cancel,
-        |snapshot| {
+        |(snapshot, _)| {
             Ok(store
                 .status_outside_dl(&prepared, None, Revision::Committed(snapshot), None)
                 .into_report())
@@ -1247,7 +1247,7 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
         &restricted,
         &memory,
         &cancel,
-        |snapshot| {
+        |(snapshot, _)| {
             Ok(store
                 .status_outside_dl(&prepared, None, Revision::Committed(snapshot), None)
                 .into_report())
@@ -1823,7 +1823,7 @@ fn a_readers_pending_view_scans_a_key_through_an_alias_of_has_key() {
         &reader,
         &memory,
         &CancellationToken::new(),
-        scan,
+        |(view, _)| scan(view),
     ))
     .expect("the reader's pending view");
     let full = store.engine.snapshot();
@@ -2208,6 +2208,69 @@ fn a_dl_witness_search_is_shared_when_the_last_ill_typed_literal_is_removed() {
     assert_eq!(recorded.consistency.verdict, crate::dl::Verdict::Consistent);
     assert_eq!(store.consistency(), crate::ConsistencyStatus::Consistent);
     assert!(status(&store, READ).starts_with("complete"));
+}
+
+/// Spec (*OWL 2 Direct Semantics*: annotations have no meaning; *Mapping to RDF* Table 10: which
+/// statements are annotations): outside `owl2-dl` a literal of no value counts where an axiom
+/// holds it. The value of a property nothing declares is a data assertion's, but for a header's
+/// and an annotated axiom's.
+#[test]
+fn a_literal_of_no_value_counts_where_an_axiom_holds_it() {
+    let bad = "\"abc\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let mut wrong = Vec::new();
+    for (case, data, counts) in [
+        ("a label", format!(":a rdfs:label {bad} ."), false),
+        (
+            "an annotation property",
+            format!(":p a owl:AnnotationProperty . :a :p {bad} ."),
+            false,
+        ),
+        (
+            "a data property",
+            format!(":p a owl:DatatypeProperty . :a :p {bad} ."),
+            true,
+        ),
+        ("an undeclared property", format!(":a :p {bad} ."), true),
+        (
+            "a header by an undeclared property",
+            format!(":o a owl:Ontology ; :p {bad} ."),
+            false,
+        ),
+        (
+            "an annotated axiom",
+            format!(
+                ":A rdfs:subClassOf :B . _:x a owl:Axiom ; owl:annotatedSource :A ; \
+                 owl:annotatedProperty rdfs:subClassOf ; owl:annotatedTarget :B ; :p {bad} ."
+            ),
+            false,
+        ),
+        (
+            "a restriction's value",
+            format!(
+                ":p a owl:DatatypeProperty . :A rdfs:subClassOf \
+                 [ a owl:Restriction ; owl:onProperty :p ; owl:hasValue {bad} ] ."
+            ),
+            true,
+        ),
+        (
+            "a label and a data property",
+            format!(":p a owl:DatatypeProperty . :a rdfs:label {bad} ; :p {bad} ."),
+            true,
+        ),
+    ] {
+        // Whether the list of classes is complete: beside a number, which no case minds, and beside
+        // the literal.
+        let told = [data.replace("abc", "29"), data].map(|data| {
+            let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+            commit(&pipeline(&store, ReasoningMode::Owl2Rl), &data);
+            let report = store.classify(&crate::ReadScope::All).expect("the classes");
+            report.complete()
+        });
+        if told != [true, !counts] {
+            wrong.push(format!("{case}: {told:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Even if the tableau finds a model, the commit gate must withhold consistency when its
@@ -2612,4 +2675,33 @@ fn a_rebuild_tells_the_quarantine_it_published_whatever_follows_it() {
     let told = told.0.lock().unwrap();
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("the data is inconsistent"), "{told:?}");
+}
+
+/// Spec (`StoreService::classify_until`: "one it runs itself stops at `stop` and answers
+/// incomplete"): a report whose request ends once the ontology is read isn't told `complete`,
+/// neither the first of a revision nor one that finds the lists kept.
+#[test]
+fn a_report_stopped_after_the_ontology_is_read_is_not_told_complete() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    for (case, kept) in [("the first", false), ("with the lists kept", true)] {
+        let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+        let data = ":o a owl:Ontology . :A rdfs:subClassOf :B . :o :note \"abc\"^^<http://www.w3.org/2001/XMLSchema#integer> .";
+        commit(&pipeline(&store, ReasoningMode::Owl2Rl), data);
+        let ended = Arc::new(AtomicBool::new(false));
+        if kept {
+            let report = store.classify(&crate::ReadScope::All).expect("the classes");
+            assert!(report.complete(), "{case}: {:?}", report.incomplete);
+            // A version of its own beside the kept lists, as a new registration leaves.
+            store.use_dl(false, false);
+        }
+        let end = Arc::clone(&ended);
+        hooks::AFTER_ONTOLOGY.set(Some(Box::new(move || end.store(true, Relaxed))));
+        let report = store.classify_until(&crate::ReadScope::All, &|| ended.load(Relaxed));
+        drop(hooks::AFTER_ONTOLOGY.take());
+        let complete = report.is_ok_and(|report| report.complete());
+        assert!(
+            !(ended.load(Relaxed) && complete),
+            "{case}: complete after its end"
+        );
+    }
 }

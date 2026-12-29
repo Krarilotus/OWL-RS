@@ -114,8 +114,6 @@ pub struct StoreService {
     /// Whether the reasoning state file may exist (see [`Self::reasoning_state`]); saves a
     /// file-system call per write once it is gone.
     marker: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Shared by the store's clones: a clone with its own record would never see a commit's mark.
-    pub(crate) lists: std::sync::Arc<crate::reasoning::ListsKept>,
     /// When queries are rewritten for OWL 2 QL ([`StoreConfig::ql_rewriting`], or the
     /// repository's own, [`Self::set_ql_rewriting`]).
     ql_mode: std::sync::Arc<std::sync::RwLock<crate::QlRewritingMode>>,
@@ -217,9 +215,6 @@ pub(crate) struct Certificate {
     ill_typed: Option<std::sync::Mutex<IllTyped>>,
 }
 
-/// An answer kept with what it was worked out on ([`PublicationBasis::kept`]).
-pub(crate) type Kept<T, I = nrese_engine::SnapshotIdentity> = std::sync::OnceLock<(I, T)>;
-
 /// Evidence owned by the published version. The engine attaches it with the stacks, including
 /// when a settings change replaces the version at the same revision.
 pub(crate) struct PublicationBasis {
@@ -239,20 +234,9 @@ pub(crate) struct PublicationBasis {
     pub(crate) omission: std::sync::Mutex<Option<Option<String>>>,
     /// The read status's annotation-property decision ([`Self::annotations`]), with the
     /// asserted statements it was decided on.
-    annotations: Kept<Option<String>, nrese_engine::AssertedIdentity>,
-    /// What a read's status asks of the whole version, for a reader of every graph: the first
-    /// `owl:imports` unread, whether two different terms are equal, whether a triple term is held,
-    /// what is told of a key without a property.
-    pub(crate) unread_import: Kept<Option<String>>,
-    pub(crate) equal_terms: Kept<bool>,
-    pub(crate) triple_terms: Kept<bool>,
-    pub(crate) key_without_property: Kept<Option<String>>,
-    /// And under which predicates it holds a literal that may have a second spelling, as reads ask.
-    pub(crate) spelled: Kept<std::sync::Arc<crate::dl::query::Spelled>>,
-    /// The properties of the statements about ontologies' nodes, in every graph
-    /// ([`crate::dl::query`]'s), each once, with the asserted statements they were read from.
-    pub(crate) headers:
-        Kept<std::sync::Arc<[nrese_engine::TermId]>, nrese_engine::AssertedIdentity>,
+    annotations: std::sync::OnceLock<(nrese_engine::AssertedIdentity, Option<String>)>,
+    /// What it tells a reader of every graph ([`crate::reader_facts`]).
+    pub(crate) facts: std::sync::Arc<crate::reader_facts::EveryGraphs>,
     shacl_receipt: receipt::PublicationReceipt,
 }
 
@@ -300,46 +284,27 @@ impl PublicationBasis {
             })
     }
 
-    /// `decide(snapshot)`, a function of its asserted statements alone, [`Self::kept`].
+    /// `decide(snapshot)`, a function of its asserted statements alone, decided once per
+    /// publication: kept from the first snapshot that shares the publication's state, and taken by
+    /// a snapshot only where it asserts the statements it was decided on (a pending or private one
+    /// has its own). A snapshot with a read budget decides for itself alone: its reads may be cut
+    /// off. Decided outside the slot: no read waits for another's decision, only for a concurrent
+    /// `set` to store its value.
     pub(crate) fn annotations(
         snapshot: &Snapshot,
         decide: fn(&Snapshot) -> Option<String>,
     ) -> Option<String> {
-        let identity = snapshot.asserted_identity();
-        Self::kept(snapshot, |basis| &basis.annotations, identity, decide)
-    }
-
-    /// `decide(snapshot)`, a function of what `identity` names of it, decided once per
-    /// publication: kept in `slot` from the first snapshot that shares the publication's state,
-    /// and taken by a snapshot only where its identity is the one it was decided on (a pending or
-    /// private one has its own). A snapshot with a read budget decides for itself alone: its
-    /// reads may be cut off. Decided outside the slot: no read waits for another's decision, only
-    /// for a concurrent `set` to store its value.
-    pub(crate) fn kept<T: Clone, I: PartialEq>(
-        snapshot: &Snapshot,
-        slot: fn(&Self) -> &Kept<T, I>,
-        identity: I,
-        decide: impl FnOnce(&Snapshot) -> T,
-    ) -> T {
+        let at = snapshot.asserted_identity();
         let basis = Self::of(snapshot).filter(|_| !snapshot.has_read_budget());
-        let slot = basis.map(slot);
-        if let Some((at, kept)) = slot.and_then(|slot| slot.get())
-            && *at == identity
-        {
+        let slot = basis.map(|basis| &basis.annotations);
+        if let Some((_, kept)) = slot.and_then(|slot| slot.get()).filter(|(of, _)| *of == at) {
             return kept.clone();
         }
         let decided = decide(snapshot);
         if let Some(slot) = slot.filter(|_| snapshot.shared_state().is_some()) {
-            let _ = slot.set((identity, decided.clone()));
+            let _ = slot.set((at, decided.clone()));
         }
         decided
-    }
-
-    /// Whether [`Self::kept`] keeps what it decides of `snapshot`.
-    pub(crate) fn keeps(snapshot: &Snapshot) -> bool {
-        Self::of(snapshot).is_some()
-            && snapshot.shared_state().is_some()
-            && !snapshot.has_read_budget()
     }
 
     /// The ontology's actual diagnostic, which can be known before the consistency verdict.
@@ -955,7 +920,6 @@ impl StoreService {
             preloaded_ontology,
             marker: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             unavailable,
-            lists: Default::default(),
             ql_mode: std::sync::Arc::new(std::sync::RwLock::new(ql_mode)),
             outside_profile: std::sync::Arc::new(std::sync::RwLock::new(outside_profile)),
             role,
@@ -1435,12 +1399,7 @@ impl StoreService {
             left_out: Default::default(),
             omission: Default::default(),
             annotations: Default::default(),
-            unread_import: Default::default(),
-            equal_terms: Default::default(),
-            triple_terms: Default::default(),
-            key_without_property: Default::default(),
-            spelled: Default::default(),
-            headers: Default::default(),
+            facts: Default::default(),
             shacl_receipt: receipt::PublicationReceipt::new(receipt),
         })
     }
@@ -2288,7 +2247,7 @@ impl StoreService {
             prepared.announce_rdf12();
         }
         if prepared.access().is_none() {
-            prepared.announce_on(&self.engine.snapshot());
+            prepared.announce_on(&self.engine.snapshot(), None);
         }
         Ok(prepared)
     }
@@ -2360,14 +2319,26 @@ impl StoreService {
         memory: impl FnOnce() -> nrese_exec::Envelope,
         cancellation: Option<&CancellationToken>,
     ) -> StoreResult<nrese_engine::Snapshot> {
+        let read = self.read_of(snapshot, access, memory, cancellation);
+        read.map(|(view, _)| view)
+    }
+
+    /// [`Self::view_of`], with what is kept of what the view tells its reader.
+    fn read_of(
+        &self,
+        snapshot: &nrese_engine::Snapshot,
+        access: Option<&std::sync::Arc<nrese_sparql::GraphAccess>>,
+        memory: impl FnOnce() -> nrese_exec::Envelope,
+        cancellation: Option<&CancellationToken>,
+    ) -> StoreResult<crate::scopes::Read> {
         #[cfg(feature = "fault-points")]
         self.record_explanation_work(ExplanationStage::ViewAdmission);
         let rights = crate::ReadScope::of(access.cloned());
         let own = std::cell::OnceCell::new();
         let means = || self.means(own.get_or_init(memory), cancellation);
         match crate::scopes::resolve(means, &rights, None).layer {
-            Some(layer) => Ok(layer.committed(snapshot)?),
-            None => Ok(snapshot.clone()),
+            Some(layer) => Ok(layer.read(snapshot)?),
+            None => Ok((snapshot.clone(), None)),
         }
     }
 
@@ -2391,24 +2362,26 @@ impl StoreService {
         prepared: &PreparedQuery,
         memory: &nrese_exec::Envelope,
         cancel: &CancellationToken,
-    ) -> StoreResult<Snapshot> {
+    ) -> StoreResult<crate::scopes::Read> {
         #[cfg(test)]
         if let Some(view) = hooks::QUERY_VIEW.with_borrow_mut(Option::take) {
-            return Ok(view(base));
+            return Ok((view(base), None));
         }
         let means = || self.means(memory, Some(cancel));
         let Some(layer) = crate::scopes::of_dataset_query(means, prepared) else {
-            return self.view_of(base, prepared.access(), || memory.clone(), Some(cancel));
+            return self.read_of(base, prepared.access(), || memory.clone(), Some(cancel));
         };
         let view = layer.scoped(base, prepared.read_model())?;
         self.refuse_exact(prepared, base, || {
             let at = Revision::View {
                 base,
                 snapshot: &view,
+                facts: None,
+                memory: Some(memory),
             };
             self.status_outside_dl(prepared, None, at, None)
         })?;
-        Ok(view)
+        Ok((view, None))
     }
 
     pub(crate) fn support_compilation(&self) -> crate::support::Compilation {
@@ -2761,12 +2734,9 @@ impl StoreService {
         let memory = memory.clone();
         // One snapshot the route, the answers and their status are all of (T3, N5).
         let base = self.engine.snapshot();
-        let snapshot = self.query_view(&base, prepared, &memory, cancellation)?;
-        let at = Revision::View {
-            base: &base,
-            snapshot: &snapshot,
-        };
-        prepared.announce_on(&snapshot);
+        let read = self.query_view(&base, prepared, &memory, cancellation)?;
+        let (snapshot, at) = (&read.0, Revision::of_read(&base, &read, &memory));
+        prepared.announce_on(snapshot, self.own(prepared, at).as_ref());
         let cache_enabled = self.settings.result_cache.is_some();
         if let Some(mode) = self.dl_mode(prepared, &base) {
             use crate::dl::query::{Outcome, Read};
@@ -2815,14 +2785,14 @@ impl StoreService {
         // Set where the status is decided, before the answer, a cached one too.
         let mut withheld = true;
         let ql = run_query(
-            &snapshot,
+            snapshot,
             prepared,
             &self.settings,
             cancellation,
             &memory,
             out,
             |mut ql| {
-                self.certify_ql(ql.as_deref_mut(), prepared, &snapshot);
+                self.certify_ql(ql.as_deref_mut(), prepared, at);
                 let ql = ql.as_deref();
                 let mut context = Vec::new();
                 let claim =
@@ -2917,7 +2887,7 @@ impl StoreService {
     /// operations aren't reasoned over before the commit, and may delete what their
     /// inferences rest on. Under `owl2-dl` the question-only
     /// individuals ([`crate::dl::query::mark`]); then the negation rule again, over all that
-    /// was taken away.
+    /// was taken away. Nothing is asked for a reader who is [`told_no_status`].
     fn compose_query_status(
         &self,
         prepared: &PreparedQuery,
@@ -2940,6 +2910,14 @@ impl StoreService {
             let bare = Certificate::bare(snapshot, ever);
             return (!bare).then(nrese_sparql::Completeness::not_certified);
         };
+        if told_no_status(
+            prepared,
+            certificate.dl,
+            reported,
+            self.config.equality_compact,
+        ) {
+            return Some(nrese_sparql::Completeness::not_certified());
+        }
         let mut status = route()?;
         let source = if certificate.dl { "dl" } else { "transaction" };
         if let Revision::Pending { deletes, .. } = at {
@@ -2957,14 +2935,12 @@ impl StoreService {
                 status.unsound("transaction", DELETES.to_owned());
             }
         }
-        // Inside a transaction a reader of some graphs is told none of it (`status_for_its_reader`):
-        // it reads every graph, and the time it takes would tell of one the reader can't read.
-        let untold = matches!(at, Revision::Pending { .. }) && prepared.access().is_some();
-        if certificate.dl && !untold {
+        // It reads every graph; a reader of some was answered above.
+        if certificate.dl {
             crate::dl::query::mark(self, prepared, at, &mut status);
         }
         let (reads, decided) = (prepared.reads(), matches!(at, Revision::Decided(_)));
-        let own = self.readable_graphs(prepared, snapshot);
+        let own = self.own(prepared, at);
         if matches!(at, Revision::Pending { .. }) {
             crate::dl::query::negation_rule(&mut status, reads, source);
         } else if certificate.dl {
@@ -2986,20 +2962,28 @@ impl StoreService {
         Some(status)
     }
 
-    /// The graphs of `snapshot` that `prepared`'s reader may read, where it may not read every
-    /// one, for its status: their list is held in an envelope of its own, under the query's limit.
-    fn readable_graphs<'a>(
+    /// The graphs of the data `at` that `prepared`'s reader may read, where it may not read every
+    /// one, for its status, with what is kept of it: their list is held in the run's envelope, in
+    /// one under the query's limit where no run asks.
+    fn own<'a>(
         &self,
         prepared: &'a PreparedQuery,
-        snapshot: &'a Snapshot,
-    ) -> Option<nrese_sparql::dataset::ReadableGraphs<'a>> {
+        at: Revision<'a>,
+    ) -> Option<crate::dl::query::Own<'a>> {
         prepared.access().map(|access| {
-            let memory = self.settings.envelope(prepared.memory_limit());
+            let alone = || self.settings.envelope(prepared.memory_limit());
             let resources = nrese_sparql::Resources {
-                memory,
+                memory: at.memory().cloned().unwrap_or_else(alone),
                 ..Default::default()
             };
-            nrese_sparql::dataset::ReadableGraphs::new(snapshot, access, resources)
+            crate::dl::query::Own {
+                graphs: nrese_sparql::dataset::ReadableGraphs::new(
+                    at.snapshot(),
+                    access,
+                    resources,
+                ),
+                facts: at.facts(),
+            }
         })
     }
 
@@ -3042,6 +3026,7 @@ impl StoreService {
         }
         let certificate = Certificate::of(at.snapshot())?;
         let omission_reason = prepared.dataset_omission_reason();
+        let own = self.own(prepared, at);
         if certificate.dl {
             // A read of every statement inside a transaction lacks only the pending
             // operations' reasoning (`Self::assess`); any other read, the DL bounds.
@@ -3065,7 +3050,7 @@ impl StoreService {
                 "dl",
                 Some(at.snapshot()),
                 self.canonical_spelling_read(prepared, at.snapshot()),
-                self.readable_graphs(prepared, at.snapshot()).as_ref(),
+                own.as_ref(),
             );
             return Some(status);
         }
@@ -3081,7 +3066,6 @@ impl StoreService {
             ),
         };
         status.incomplete("rules", reason);
-        let own = self.readable_graphs(prepared, at.snapshot());
         if status.regime == Some(nrese_sparql::Regime::Owl2Rl)
             && let Some(key) = crate::dl::query::key_without_property(at.snapshot(), own.as_ref())
         {
@@ -3209,11 +3193,8 @@ impl StoreService {
             .register(prepared.text(), prepared.origin(), cancellation);
         let memory = memory.clone();
         let base = self.engine.snapshot();
-        let snapshot = self.query_view(&base, prepared, &memory, cancellation)?;
-        let at = Revision::View {
-            base: &base,
-            snapshot: &snapshot,
-        };
+        let read = self.query_view(&base, prepared, &memory, cancellation)?;
+        let (snapshot, at) = (&read.0, Revision::of_read(&base, &read, &memory));
         #[cfg(test)]
         hooks::run(&hooks::AFTER_DECIDED);
         // EXPLAIN runs the query, so it asks for the answers the query asks for, and exact
@@ -3242,8 +3223,8 @@ impl StoreService {
             })?;
         }
         let mut explanation =
-            explain_prepared(&snapshot, prepared, &self.settings, cancellation, &memory)?;
-        self.certify_ql(explanation.ql.as_mut(), prepared, &snapshot);
+            explain_prepared(snapshot, prepared, &self.settings, cancellation, &memory)?;
+        self.certify_ql(explanation.ql.as_mut(), prepared, at);
         let claim = if let Some(mode) = dl_mode {
             let (status, detail) = match exact {
                 Some(decided) => decided,
@@ -3318,16 +3299,12 @@ impl StoreService {
     ) -> StoreResult<crate::PlannedQuery> {
         let memory = memory.clone();
         let base = self.engine.snapshot();
-        let snapshot = self.query_view(&base, prepared, &memory, cancellation)?;
-        let at = Revision::View {
-            base: &base,
-            snapshot: &snapshot,
-        };
+        let read = self.query_view(&base, prepared, &memory, cancellation)?;
+        let (snapshot, at) = (&read.0, Revision::of_read(&base, &read, &memory));
         #[cfg(test)]
         hooks::run(&hooks::AFTER_DECIDED);
-        let mut planned =
-            plan_prepared(&snapshot, prepared, &self.settings, cancellation, &memory)?;
-        self.certify_ql(planned.ql.as_mut(), prepared, &snapshot);
+        let mut planned = plan_prepared(snapshot, prepared, &self.settings, cancellation, &memory)?;
+        self.certify_ql(planned.ql.as_mut(), prepared, at);
         let claim = match self.dl_mode(prepared, &base) {
             Some(mode) => plan_status(self, at, prepared, mode, cancellation)?,
             None => self.status_outside_dl(prepared, planned.ql.as_ref(), at, None),
@@ -3458,7 +3435,8 @@ impl StoreService {
     /// operations), which are applied to a speculative transaction: never committed, so no
     /// writer slot is taken.
     /// In a session, the result is kept for its next read on the same data
-    /// ([`crate::sessions`]); `scope` is the reader's, by which the operations were scoped.
+    /// ([`crate::sessions`]), with what it told its reader; `scope` is the reader's, by which
+    /// the operations were scoped.
     /// What the operations' replay and the reader's view read and build is charged to
     /// `memory`, the reading query's envelope ([`Self::read_snapshot_within`]).
     /// A pending declaration rebuild and the reader's access view use `base`, the transaction's
@@ -3470,12 +3448,12 @@ impl StoreService {
         scope: &crate::ReadScope,
         memory: &nrese_exec::Envelope,
         cancellation: &CancellationToken,
-        read: impl FnOnce(&nrese_engine::Snapshot) -> StoreResult<T>,
+        read: impl FnOnce(&crate::sessions::Pending) -> StoreResult<T>,
     ) -> StoreResult<T> {
         let generation = PublicationBasis::of(&base).map(|basis| &basis.generation);
         let epoch = generation.map_or(0, |generation| generation.epoch);
-        if let Some(view) = self.sessions.view(&base, scope, pending, epoch) {
-            return read(&view);
+        if let Some(kept) = self.sessions.view(&base, scope, pending, epoch) {
+            return read(&kept);
         }
         // Never committed: no writer slot, so other clients commit meanwhile. The operations
         // read and change the graphs the reader may read: one on another graph is refused, as
@@ -3509,10 +3487,13 @@ impl StoreService {
             // equality, any) leave out the lists their base does (a reader's own view, above,
             // may drop equality's copies of list cells: it scans).
             None => {
-                use crate::reasoning::Program;
+                use crate::{reader_facts::ReaderFacts, reasoning::Program};
                 let view = tx.pending_snapshot_within(&budget)?;
-                if !Program::touches_a_list(&view, tx.inserted().chain(tx.deleted())) {
-                    self.lists.own(&view, || false);
+                if let Some(&known) = ReaderFacts::of_every_graph(tx.base()).list_left_out.get()
+                    && !Program::touches_a_list(&view, tx.inserted().chain(tx.deleted()))
+                {
+                    let facts = ReaderFacts::of_every_graph(&view);
+                    let _ = facts.list_left_out.set(known);
                 }
                 view
             }
@@ -3521,15 +3502,17 @@ impl StoreService {
         if scope.access().is_none() && Certificate::route(&base, &self.dl).0 {
             crate::dl::query::PendingAnswers::keep_changes(&view, &tx, memory);
         }
+        let facts = crate::reader_facts::ReaderFacts::of(&view);
+        let made = (view, facts);
         self.sessions.keep_view(
             tx.base().clone(),
             scope,
             pending,
-            view.clone(),
+            made.clone(),
             epoch,
             PublicationBasis::of(&self.engine.snapshot()).map_or(0, |basis| basis.generation.epoch),
         );
-        read(&view)
+        read(&made)
     }
 
     /// [`run_query`](Self::run_query) on the data as `pending` would leave it.
@@ -3601,8 +3584,12 @@ impl StoreService {
         // asserts itself isn't (a refused view is told as the run's refusal is).
         let latest = self.engine.snapshot();
         let own = || memory.clone();
-        let committed = self.view_of(&latest, prepared.access(), own, Some(cancellation));
-        if let Err(error) = committed.map(|view| prepared.announce_on(&view)) {
+        let committed = self.read_of(&latest, prepared.access(), own, Some(cancellation));
+        let announced = committed.map(|read| {
+            let at = Revision::of_read(&latest, &read, &memory);
+            prepared.announce_on(&read.0, self.own(prepared, at).as_ref());
+        });
+        if let Err(error) = announced {
             let run = Err(error);
             return for_its_reader(
                 prepared,
@@ -3618,7 +3605,7 @@ impl StoreService {
             &scope,
             &memory,
             cancellation,
-            |snapshot| {
+            |(snapshot, facts)| {
                 // The status the answers carry, of the pending state `at` they are read from.
                 // Under `owl2-dl` the QL rewriting doesn't run: the status needs no report.
                 let at = Revision::Pending {
@@ -3626,6 +3613,8 @@ impl StoreService {
                     snapshot,
                     deletes,
                     cancel: cancellation,
+                    facts: Some(facts),
+                    memory: Some(&memory),
                 };
                 let status = || self.status_outside_dl(prepared, None, at, None);
                 self.refuse_exact(prepared, &latest, status)?;
@@ -3638,7 +3627,7 @@ impl StoreService {
                     out,
                     |mut ql| {
                         // A transaction's pending state: never answered from the cache.
-                        self.certify_ql(ql.as_deref_mut(), prepared, snapshot);
+                        self.certify_ql(ql.as_deref_mut(), prepared, at);
                         let ql = ql.as_deref();
                         let status = self.status_outside_dl(prepared, ql, at, None);
                         report(status, None);
@@ -3794,7 +3783,7 @@ impl StoreService {
                 &context.scope,
                 &self.read_memory(context),
                 &context.cancel,
-                read,
+                |(view, _)| read(view),
             ),
         };
         (context.scope).told(entry, || self.read_memory(context), whole)
@@ -4341,40 +4330,33 @@ impl StoreService {
         self.explanation_work.record(stage);
     }
 
-    /// A revision no commit here recorded (a reopened store's, a replica's) is scanned. Only
-    /// a scan of the published version writes the record: a pending or a reader's own view
-    /// of it takes the latest version's answer at its revision, else the record's, else left
-    /// out, with a scan of its own statements.
-    pub(crate) fn lists_left_out(&self, snapshot: &nrese_engine::Snapshot) -> bool {
-        use crate::reasoning::Program;
-        let latest = self.engine.snapshot();
-        let base = match latest.revision() == snapshot.revision() {
-            true => {
-                (self.lists).left_out(latest.revision(), || Program::leaves_out_a_list(&latest))
-            }
-            false => self.lists.known(snapshot.revision()).unwrap_or(true),
-        };
-        base || (!latest.same_version(snapshot)
-            && (self.lists).own(snapshot, || Program::leaves_out_a_list(snapshot)))
+    /// Whether the closure of `version` leaves out a list axiom, asked once a version.
+    pub(crate) fn lists_left_out(&self, version: &nrese_engine::Snapshot) -> bool {
+        crate::reader_facts::ReaderFacts::of_every_graph(version).leaves_out_a_list(version)
     }
 
-    /// The QL rewriting's report of `prepared`'s read of `snapshot`, certified
+    /// The QL rewriting's report of `prepared`'s read of the data `at`, certified
     /// ([`crate::dl::query::certify_report`]) with this store's record of the lists its
     /// closure leaves out.
     fn certify_ql(
         &self,
         ql: Option<&mut nrese_sparql::ql::QlReport>,
         prepared: &PreparedQuery,
-        snapshot: &nrese_engine::Snapshot,
+        at: Revision<'_>,
     ) {
         let Some(ql) = ql else { return };
+        let snapshot = at.snapshot();
+        let dl = Certificate::of(snapshot).is_some_and(|certificate| certificate.dl);
+        if told_no_status(prepared, dl, true, self.config.equality_compact) {
+            return;
+        }
         crate::dl::query::certify_report(
             Some(&mut ql.completeness),
             prepared.reads(),
-            Some(snapshot),
+            Some((at.base(), snapshot)),
             self.canonical_spelling_read(prepared, snapshot),
             self,
-            self.readable_graphs(prepared, snapshot).as_ref(),
+            self.own(prepared, at).as_ref(),
         );
     }
 
@@ -4889,7 +4871,7 @@ fn read_model(infer: bool) -> crate::ReadModel {
     }
 }
 
-/// The status of its answers that `prepared`'s reader is told. A
+/// Whether `prepared`'s reader is told `not-certified` and no more, whatever is known: a
 /// reader of some graphs who sees every inference (`inferred = "visible"`) is told
 /// `not-certified` wherever the OWL 2 QL rewriting ran: its assessment reads the schema of
 /// every graph. Whether the rewriting runs depends on the query and the configuration, not
@@ -4899,6 +4881,12 @@ fn read_model(infer: bool) -> crate::ReadModel {
 /// ([`crate::dl::query::mark`]), and the regime is the configuration's. Under compact
 /// equality (`compact`) that reader reads the publication, whose closure isn't its own: it
 /// is told `not-certified` for every status, the data and its assessment the publication's.
+fn told_no_status(prepared: &PreparedQuery, dl: bool, rewritten: bool, compact: bool) -> bool {
+    (withholds_certification(prepared) && (rewritten || compact))
+        || (dl && prepared.access().is_some())
+}
+
+/// The status of its answers that `prepared`'s reader is told ([`told_no_status`]).
 fn status_for_its_reader(
     prepared: &PreparedQuery,
     status: Option<nrese_sparql::Completeness>,
@@ -4906,8 +4894,7 @@ fn status_for_its_reader(
     compact: bool,
 ) -> Option<nrese_sparql::Completeness> {
     let dl = status.as_ref().and_then(|s| s.regime) == Some(nrese_sparql::Regime::Owl2Dl);
-    let withheld = rewritten || (compact && status.is_some());
-    match (withheld && withholds_certification(prepared)) || (dl && prepared.access().is_some()) {
+    match told_no_status(prepared, dl, rewritten, compact && status.is_some()) {
         true => Some(nrese_sparql::Completeness::not_certified()),
         false => status,
     }
@@ -5185,6 +5172,8 @@ pub(crate) mod hooks {
         /// A pipeline write has passed its preflight certificate check and is about to take
         /// its transaction.
         pub(crate) static AFTER_PREFLIGHT: Hook = const { RefCell::new(None) };
+        /// A version's whole ontology has been read, and nothing has been done with it.
+        pub(crate) static AFTER_ONTOLOGY: Hook = const { RefCell::new(None) };
         /// A DL commit gate has proved consistency and is about to search for an ill-typed
         /// literal witness.
         pub(crate) static BEFORE_ILL_TYPED_SEARCH: Hook = const { RefCell::new(None) };
@@ -6457,7 +6446,7 @@ mod context_tests {
                             let real_view = match store
                                 .query_view(base, &prepared, &envelope, &cancel)
                             {
-                                Ok(v) => {
+                                Ok((v, _)) => {
                                     if !v.same_version(base) {
                                         support_restricted_views += 1;
                                     }
@@ -6487,6 +6476,8 @@ mod context_tests {
                                     Revision::View {
                                         base,
                                         snapshot: &withheld,
+                                        facts: None,
+                                        memory: None,
                                     },
                                     false,
                                 ),
@@ -6495,6 +6486,8 @@ mod context_tests {
                                     Revision::View {
                                         base,
                                         snapshot: &restricted_vouched,
+                                        facts: None,
+                                        memory: None,
                                     },
                                     bare_committed,
                                 ),
@@ -6503,6 +6496,8 @@ mod context_tests {
                                     Revision::View {
                                         base,
                                         snapshot: &masked_withheld,
+                                        facts: None,
+                                        memory: None,
                                     },
                                     false,
                                 ),
@@ -6511,6 +6506,8 @@ mod context_tests {
                                     Revision::View {
                                         base,
                                         snapshot: &added,
+                                        facts: None,
+                                        memory: None,
                                     },
                                     false,
                                 ),
@@ -6521,6 +6518,8 @@ mod context_tests {
                                         snapshot: &pending,
                                         deletes: false,
                                         cancel: &cancel,
+                                        facts: None,
+                                        memory: None,
                                     },
                                     false,
                                 ),
@@ -6531,6 +6530,8 @@ mod context_tests {
                                         snapshot: &pending,
                                         deletes: true,
                                         cancel: &cancel,
+                                        facts: None,
+                                        memory: None,
                                     },
                                     false,
                                 ),
@@ -6541,6 +6542,8 @@ mod context_tests {
                                     Revision::View {
                                         base,
                                         snapshot: view,
+                                        facts: None,
+                                        memory: None,
                                     },
                                     bare_committed && view.same_version(base),
                                 ));

@@ -53,6 +53,7 @@ pub mod quarantine;
 pub mod query;
 mod query_executor;
 mod rdf_io;
+mod reader_facts;
 pub mod reasoning;
 pub mod reasoning_state;
 mod removal;
