@@ -1481,8 +1481,11 @@ class Verdicts(unittest.TestCase):
                                             {"sweep": 0, "repeat": 0, "cache": "warm"})
             o.update(exit=0, checks=[], routes=[])
             return [{**record(case="parse-large", samples=o["samples"]), "observations": [o], "counters": o["counters"]}]
-        summary = run_gate(passes(records_of, sides=("base", "cand")), sides=("cand", "base"), require=("base",))
+        summary = run_gate(passes(records_of, sides=("base", "cand")), sides=("cand", "base"), require=("base",),
+                           catalog=[{**case, "timed_only": "it runs no query"}])
         self.assertEqual(summary["blocking"], [])
+        # Its answer is judged by no check, and the row says so (benches/cases/README.md, "Answers before time").
+        self.assertIn("timed only, no check judges its answer: it runs no query", summary["comparisons"]["base"]["parse-large"]["notes"])
         time = summary["comparisons"]["base"]["parse-large"]["dimensions"]["time/union-500"]
         self.assertAlmostEqual(time["ratio"], 0.851 / 1.107)  # the medians of the recorded samples
         self.assertTrue(summary["passed"])

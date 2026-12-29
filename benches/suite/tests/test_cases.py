@@ -60,6 +60,7 @@ class Mistakes(unittest.TestCase):
     SYSTEMS = {"nrese": {}, "jena": {}, "oxigraph": {}, "virtuoso": {}}
     GOOD = {"name": "c", "area": "query", "what": "w", "semantics": "none", "data": "volume:x.nt",
             "metric": "sum_p50_ms", "cap_gb": 4, "systems": ["jena:plain", "oxigraph:plain"], "check": {"q.a.rows": 1},
+            "pinned": "the generator writes one",
             "expect": {"answers": ["jena", "oxigraph"]}, "home_turf": "jena", "levels": ["full"]}
 
     def problems(self, **changes):
@@ -98,6 +99,19 @@ class Mistakes(unittest.TestCase):
             with self.subTest(changes=changes):
                 found = self.problems(**changes)
                 self.assertTrue(any(words in p for p in found), found)
+
+    def test_a_bare_number_says_where_it_comes_from(self):
+        """README.md `pinned`: a number or digest typed into the catalogue names its source; the generator's own answer,
+        a bound and a word need none."""
+        for check in ({"q.a.rows": 4}, {"q.a.value": "4"}, {"q.a.rows": 0}, {"log.answers": "c3e2c661d1f71079"},
+                      {"q.a.rows": "expect.a", "q.b.rows": 4}):
+            for pinned in (None, " "):
+                with self.subTest(check=check, pinned=pinned):
+                    found = self.problems(check=check, pinned=pinned)
+                    self.assertTrue(any("pinned: where the number" in p for p in found), found)
+        for check in ({"q.a.rows": "expect.a"}, {"recall": ">= 0.9"}, {"answer": "consistent"}, {"closure.equal": "true"}):
+            with self.subTest(check=check):
+                self.assertEqual(self.problems(check=check, pinned=None), [])
 
     def test_each_mistake_is_named(self):
         for changes, words in [

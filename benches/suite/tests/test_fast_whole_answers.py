@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "benches/suite"))
 sys.path.insert(0, str(ROOT / "benches/fast"))
 
 import fast  # noqa: E402
-from suitekit import cases  # noqa: E402
+from suitekit import cases, compare  # noqa: E402
 
 READS = ("benches/breadth/vectors/knn_filtered.py", "benches/cases/core.toml", "benches/cases/sparql.toml", "benches/competitors/queries/",
          "benches/datasets.toml", "benches/fast/compete.py", "benches/fast/fast.py", "benches/fast/queries/",
@@ -452,8 +452,40 @@ class TimedOnly(unittest.TestCase):
                             ({"check": {"q.a.rows": 1}}, [])):
             with self.subTest(more=more):
                 record, _ = measured({**asked, **more}, [{"name": "a", "rows": 1}])
-                self.assertEqual([n.partition("timed only, no check judges its answer: ")[2] for n in record["notes"]
-                                  if n.startswith("timed only")], words)
+                self.assertEqual(self.said(record), words)
+
+    def said(self, record):
+        return [n.partition("timed only, no check judges its answer: ")[2] for n in record["notes"] if n.startswith("timed only")]
+
+    def test_a_check_that_went_unread_leaves_the_time_unjudged(self):
+        # A perf lab run without --routes prints no query's value: a case that checks nothing else ends `ok` all the same.
+        case = next(c for c in cases.load() if c["name"] == "index-join-keys")
+        answers = {p.split(".")[1]: w for p, w in case["check"].items()}
+        for routes, words in ((True, 0), (False, 1)):
+            with self.subTest(routes=routes):
+                record, _ = measured(case, [{"name": q, "rows": 1, **({"value": v} if routes else {})} for q, v in answers.items()],
+                                     routes=routes)
+                self.assertEqual((record["status"], len(self.said(record))), ("ok", words), record["notes"])
+                self.assertTrue(all("unread" in w for w in self.said(record)))
+
+    def test_a_comparison_of_two_such_runs_says_so_beside_the_ratio(self):
+        for check, said in (({}, True), ({"q.a.rows": 1}, False)):
+            with self.subTest(check=check):
+                case = {**next(c for c in cases.load() if c.get("queries") == "@parse"), "check": check}
+                record, _ = measured(case, [{"name": "a", "rows": 1, "samples_ms": [1.0]}])
+                out = compare.Out()
+                pooled = compare.pooled({"records": [record], "reps": 1})
+                compare.compare_cases(pooled, pooled, 2.0, out)
+                lines = "\n".join(line for section in out.lines.values() for line in section)
+                self.assertIn(case["name"], lines)
+                self.assertEqual("timed only" in lines, said, lines)
+
+    def test_the_suite_s_row_of_such_a_run_keeps_the_words(self):
+        case = next(c for c in cases.load() if c.get("queries") == "@parse")
+        record, _ = measured(case, [{"name": "a", "rows": 1}])
+        report = {"started": "2026-01-01T00:00", "machine": {}, "runtime": "native", "git": {}, "records": [record]}
+        for row in fast.suite_rows(report, [case]):
+            self.assertIn("timed only, no check judges its answer: " + case["timed_only"], row.note)
 
 
 if __name__ == "__main__":
