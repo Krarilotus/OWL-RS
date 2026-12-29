@@ -167,6 +167,7 @@ impl super::Context<'_> {
             cross_chunk_rows: self.cross_chunk_rows,
             stream_rows: self.stream_rows,
             index_joins: self.index_joins,
+            effort: self.effort.clone(),
             merge_set: self.merge_set.clone(),
             named: self.named.clone(),
             store_default: self.store_default,

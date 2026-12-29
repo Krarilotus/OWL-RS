@@ -150,6 +150,10 @@ pub struct QueryOptions {
     /// the inferred statements, without a dataset, access restrictions or pre-bound
     /// variables.
     pub ql: Option<std::sync::Arc<crate::ql::QlRewriting>>,
+    /// Set only from the report of a query prepared by [`prepare_ql_query`]
+    /// ([`crate::ql::QlReport::gathered`]): its join orders are searched for within one effort. It
+    /// changes no answer.
+    pub gathered: bool,
     /// What search relevance and vector selection are computed over ([`SearchScope`]);
     /// subqueries, `EXISTS` and update `WHERE` clauses evaluate with their query's.
     pub search_scope: SearchScope,

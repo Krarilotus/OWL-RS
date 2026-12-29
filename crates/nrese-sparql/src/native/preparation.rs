@@ -195,6 +195,7 @@ fn ql_stage(
     );
     report.completeness.regime = Some(regime);
     let changed = report.patterns > 0;
+    report.gathered = changed && gathered.is_some();
     (changed.then_some(out), Some(report))
 }
 

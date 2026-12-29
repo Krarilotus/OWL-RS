@@ -182,6 +182,57 @@ fn prepared_algebra_runs_ql_once_even_with_warm_probe_caches() {
     }
 }
 
+/// Spec: a query whose patterns were gathered searches for its join orders within one effort,
+/// evaluated as it stands and prepared before, where the report hands that on; the rows are those of
+/// a search without an end.
+#[test]
+fn a_gathered_query_searches_within_one_effort_on_both_routes() {
+    use super::super::plan::{GATHERED_EFFORT, STATISTICS};
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let data = "@prefix : <http://e/> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] .
+        :ann a :A ; :id 1 ; :e :bob . :bob :p :n ; :id 2 ; :e :cid . :cid :p :n ; :id 3 .";
+    let mut tx = engine.transaction();
+    for quad in RdfParser::from_format(RdfFormat::Turtle).for_reader(data.as_bytes()) {
+        tx.insert(quad.unwrap().as_ref());
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let options = QueryOptions {
+        ql: Some(Arc::new(crate::ql::QlRewriting::new(crate::ql::Closure {
+            lists: true,
+        }))),
+        ..QueryOptions::default()
+    };
+    let text = "PREFIX : <http://e/> SELECT ?x ?k {
+        ?x :p _:m ; :id [] , [] , [] , [] , [] . ?x :e* ?k . ?k :p _:m ; :id [] , [] , [] , [] , [] }";
+    let query = Query::parse(text, None).unwrap();
+    let (prepared, report) = prepare_ql_query(&snapshot, &query, &options).unwrap();
+    assert!(report.unwrap().gathered);
+    let asked = |query: &Query, options: &QueryOptions| {
+        STATISTICS.set((0, 0));
+        let crate::QueryResults::Solutions(rows) =
+            crate::evaluate_query(&snapshot, query, options).unwrap()
+        else {
+            panic!("solutions")
+        };
+        // Each of the three with itself, and bob with cid, who share :n.
+        assert_eq!(rows.map(Result::unwrap).count(), 4);
+        STATISTICS.get().1
+    };
+    let execution = |gathered| QueryOptions {
+        ql: None,
+        gathered,
+        ..options.clone()
+    };
+    let within = asked(&query, &options);
+    assert!(within <= GATHERED_EFFORT + 12 * 6, "{within}");
+    assert_eq!(asked(&prepared, &execution(true)), within);
+    assert!(asked(&prepared, &execution(false)) > 10 * within);
+}
+
 /// Spec: an atom that the axioms imply in one other way is written beside the pattern's others, as
 /// the plan would put it: a join is left only where they imply it in several. The two `:few` are the
 /// answers, one by its `:p` and one by its class.
