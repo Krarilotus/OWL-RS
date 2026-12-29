@@ -1652,3 +1652,49 @@ fn a_thing_with_several_vectors_is_asked_about_once() {
         }
     }
 }
+
+/// Spec: docs/ops/http-api.md, vector search, `nrv:near`: the query vector may be a variable the rest of the query binds. SPARQL
+/// 1.1 §18.5, §11.2: under DISTINCT and in a grouping the rows are those of the query without it.
+#[test]
+fn a_query_vector_from_outside_the_search_is_found_under_distinct_and_in_a_grouping() {
+    let world = World::new(UP, None, 20);
+    let vector = |text: &str| format!("\"{text}\"^^<{DATATYPE}>");
+    let (near, far) = (vector("[1.0, 0.0]"), vector("[0.0, 1.0]"));
+    let search = "SERVICE nrv:search { ?v nrv:near ?q ; nrv:k 1 }";
+    for (group, rows) in [
+        (format!("VALUES ?q {{ {near} }} ?x :emb ?v . {search}"), "n"),
+        (format!("?x :emb ?v . {search} VALUES ?q {{ {near} }}"), "n"),
+        (
+            format!("VALUES ?q {{ {near} {far} }} ?x :emb ?v . {search}"),
+            "i19, n",
+        ),
+        (format!("BIND({near} AS ?q) ?x :emb ?v . {search}"), "n"),
+        (
+            format!("{{ SELECT ?q {{ VALUES ?q {{ {near} }} }} }} ?x :emb ?v . {search}"),
+            "n",
+        ),
+        (
+            format!("VALUES ?q {{ {near} }} {{ ?x :emb ?v . {search} }}"),
+            "n",
+        ),
+        (
+            format!("?x :is :item ; :emb ?w . :n :emb ?q . ?x :emb ?v . {search}"),
+            "n",
+        ),
+        (
+            format!("{{ VALUES ?q {{ {near} }} ?x :emb ?v . {search} }} UNION {{ ?x :no ?q }}"),
+            "n",
+        ),
+    ] {
+        for query in [
+            format!("SELECT ?x {{ {group} }}"),
+            format!("SELECT DISTINCT ?x {{ {group} }}"),
+            format!("SELECT DISTINCT ?x {{ {group} FILTER(?x != :none) }}"),
+            format!("SELECT ?x {{ {group} }} GROUP BY ?x"),
+            format!("SELECT ?x {{ {group} }} GROUP BY ?x HAVING (COUNT(DISTINCT ?v) = 1)"),
+        ] {
+            let (answer, _) = world.answer(&query, None);
+            assert_eq!(answer, Ok(rows.to_owned()), "{query}");
+        }
+    }
+}

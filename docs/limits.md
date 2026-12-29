@@ -80,9 +80,6 @@ come with. What is in is on
   ([full-text search](ops/http-api.md#sparql)). Words without `AND` match as any of them, as
   `OR` would. To require words, join them with `AND` (every word is then needed), and to search
   one property, name it in `text:query`'s list.
-- Under `SELECT DISTINCT`, a vector search (`SERVICE nrv:search`) whose query vector comes from
-  outside the `SERVICE` (a `VALUES`, say) can fail with an argument error: the vector isn't
-  passed in. Not fixed yet.
 - A named graph without statements doesn't exist. `CREATE GRAPH` stores nothing, and an
   emptied graph answers 404 ([Graph Store Protocol](ops/http-api.md#graph-store-protocol)).
   Read that 404 as an empty graph.
