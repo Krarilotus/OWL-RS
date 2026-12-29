@@ -388,7 +388,8 @@ pub(super) fn in_place(pattern: &mut Cow<'_, GraphPattern>, ctx: &Context<'_>) {
         let children = match part {
             NodeMut::Pattern(GraphPattern::Service { .. }) => return,
             NodeMut::Pattern(GraphPattern::Bgp { patterns }) => {
-                let owned = owned(patterns, named);
+                let mut owned = owned(patterns, named);
+                owned.retain(|&at, _| bds(&patterns[at]) != Some("search")); // an IRI's: no option
                 let kind = |(&at, &call): (&usize, &usize)| (call, &patterns[at].predicate);
                 let sole = owned.iter().map(kind).collect::<HashSet<_>>().len();
                 let other = |n: &NamedNode| !names_search(n.as_str()) || names_call(n.as_str());

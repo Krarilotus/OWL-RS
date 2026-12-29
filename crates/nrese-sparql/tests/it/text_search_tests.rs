@@ -2226,6 +2226,12 @@ fn each_of_two_searches_of_one_node_has_its_own_options() {
                 "SELECT ?r ?t { VALUES ?op { bds:rank } LATERAL { ?l bds:rank ?r ; ?op ?t ; bds:search \"alpha\" } }",
                 &[&["-", "1"]],
             ),
+            (
+                "bds, two ranks of the first search, one by a predicate from outside, beside a search for an IRI",
+                "SELECT ?r ?t { VALUES ?op { bds:rank } LATERAL {
+                 ?l bds:search \"one\", ex:c ; ?op ?t ; bds:rank ?r ; bds:search \"two\" } }",
+                &[&["2", "-"]],
+            ),
         ],
     );
     assert!(wrong.is_empty(), "{wrong:#?}");
