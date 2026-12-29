@@ -46,7 +46,6 @@ use nrese_store::{
 };
 
 use crate::error::ApiError;
-use crate::http::graph_store;
 use crate::http::guard;
 use crate::http::media::{GRAPHS, header_value_str, media_type_matches, negotiated};
 use crate::http::mutation;
@@ -664,51 +663,6 @@ pub async fn namespace_delete(
         .remove(&prefix)
         .map_err(store_error)?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-pub async fn graph_store_get(
-    authenticated: crate::auth::Authenticated,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    raw: RawQuery,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let state = state.for_repository(&id)?;
-    graph_store::get_graph(state, authenticated, raw, headers).await
-}
-
-pub async fn graph_store_put(
-    authenticated: crate::auth::Authenticated,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    raw: RawQuery,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<(StatusCode, HeaderMap), ApiError> {
-    let state = state.for_repository(&id)?;
-    graph_store::put_graph(state, authenticated, raw, headers, body).await
-}
-
-pub async fn graph_store_post(
-    authenticated: crate::auth::Authenticated,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    raw: RawQuery,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<(StatusCode, HeaderMap), ApiError> {
-    let state = state.for_repository(&id)?;
-    graph_store::post_graph(state, authenticated, raw, headers, body).await
-}
-
-pub async fn graph_store_delete(
-    authenticated: crate::auth::Authenticated,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    raw: RawQuery,
-) -> Result<(StatusCode, HeaderMap), ApiError> {
-    let state = state.for_repository(&id)?;
-    graph_store::delete_graph(state, authenticated, raw).await
 }
 
 /// `path` as an absolute URL of this server as the request reached it (the `Host` header,

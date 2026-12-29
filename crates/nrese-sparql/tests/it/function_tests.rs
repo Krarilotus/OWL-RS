@@ -364,6 +364,16 @@ fn a_pattern_within_the_size_limit_is_matched_and_an_invalid_one_is_an_error() {
         (r#"REGEX(?l, "(")"#, 0),
         (r#"!REGEX(?l, "(")"#, 0),
         (r#"REPLACE(?l, "(", "x") != "y""#, 0),
+        // The pattern and the flags are simple literals: one with a language tag is an error too.
+        (
+            r#"REGEX(?l, "^WORD"^^<http://www.w3.org/2001/XMLSchema#string>, "i")"#,
+            1,
+        ),
+        (r#"REGEX(?l, "^word"@en)"#, 0),
+        (r#"!REGEX(?l, "^word"@en)"#, 0),
+        (r#"REGEX(CONCAT(?l, ""), "^word"@en)"#, 0),
+        (r#"REGEX(?l, "^word", "i"@en)"#, 0),
+        (r#"REPLACE(?l, "word"@en, "x") != "y""#, 0),
     ] {
         assert_eq!(labels_kept(condition), Ok(kept), "{condition}");
     }

@@ -75,6 +75,26 @@ number = 24
 checksum = "fc8b7d0b3b1bf317"
 
 [[entry]]
+says = "Under `owl2-dl`, `/explain` with `justifications=one` gives the reason of a statement that only OWL 2 DL entails; 1.5.1 answered that it doesn't hold, and explained it without the parameter."
+ground = "docs/ops/http-api.md: a statement the rules don't derive but OWL 2 DL entails is explained by `owl2_dl`"
+[entry.cases]
+"owl2-dl/grid/xsd:integer/hierarchy#explain D one" = "complete, 1 rows 2a47c5b3, 4 statements"
+"owl2-dl/grid/xsd:date/hierarchy#explain D one" = "complete, 1 rows 2a47c5b3, 4 statements"
+"owl2-dl/grid/rdf:langString/hierarchy#explain D one" = "complete, 1 rows 2a47c5b3, 4 statements"
+"owl2-dl/grid/:Undefined/hierarchy#explain D one" = "complete, 1 rows 2a47c5b3, 4 statements"
+"owl2-dl/grid/xsd:anySimpleType/hierarchy#explain D one" = "sound-only, 1 rows 2a47c5b3, 4 statements"
+
+[[entry]]
+says = "Under `owl2-dl`, `/explain` with `justifications=all` says `complete` only where the rules alone decide the ontology. Elsewhere OWL 2 DL may have justifications that they don't know; 1.5.1 said `complete` there without looking."
+ground = "https://www.w3.org/TR/owl2-profiles/#Reasoning_in_OWL_2_RL_and_RDF_Graphs_using_Rules"
+[entry.cases]
+"owl2-dl/grid/xsd:integer/hierarchy#explain Agent all" = "sound-only, 1 rows 2a47c5b3, 2 statements"
+"owl2-dl/grid/xsd:date/hierarchy#explain Agent all" = "sound-only, 1 rows 2a47c5b3, 2 statements"
+"owl2-dl/grid/rdf:langString/hierarchy#explain Agent all" = "sound-only, 1 rows 2a47c5b3, 2 statements"
+"owl2-dl/grid/:Undefined/hierarchy#explain Agent all" = "sound-only, 1 rows 2a47c5b3, 2 statements"
+"owl2-dl/grid/xsd:anySimpleType/hierarchy#explain Agent all" = "sound-only, 1 rows 2a47c5b3, 2 statements"
+
+[[entry]]
 says = "Under owl2-dl, a store that holds an impossible value of xsd:ENTITY, xsd:ENTITIES or xsd:NOTATION is no longer called consistent, nor a read of it complete."
 ground = "https://www.w3.org/TR/xmlschema11-2/#ENTITY"
 cases = { "owl2-dl/grid/xsd:NOTATION/stated-impossible#persons" = "sound-only, 1 rows 4fa6315f", "owl2-dl/grid/xsd:NOTATION/stated-impossible#ask-value" = "sound-only, 1 rows a314fedb", "owl2-dl/grid/xsd:NOTATION/stated-impossible#values" = "sound-only, 1 rows e7300122", "owl2-dl/grid/xsd:NOTATION/stated-impossible#consistency" = "unknown, 0 rows e3b0c442", "owl2-dl/grid/xsd:ENTITY/stated-impossible#persons" = "sound-only, 1 rows 4fa6315f", "owl2-dl/grid/xsd:ENTITY/stated-impossible#ask-value" = "sound-only, 1 rows a314fedb", "owl2-dl/grid/xsd:ENTITY/stated-impossible#values" = "sound-only, 1 rows dd056e35", "owl2-dl/grid/xsd:ENTITY/stated-impossible#consistency" = "unknown, 0 rows e3b0c442", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#persons" = "sound-only, 1 rows 4fa6315f", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#ask-value" = "sound-only, 1 rows a314fedb", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#values" = "sound-only, 1 rows 75c8e86b", "owl2-dl/grid/xsd:ENTITIES/stated-impossible#consistency" = "unknown, 0 rows e3b0c442" }

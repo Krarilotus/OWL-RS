@@ -45,8 +45,8 @@ pub(crate) fn tbox_taxonomy(store: &StoreService, ontology: &Ontology) -> Taxono
             tbox.sources.push(sources.clone());
         }
     }
-    #[cfg_attr(not(test), allow(unused_mut))]
     let mut options = super::classification::options(store);
+    options.tableau.cancel = Some(store.dl().bounds.ended().clone());
     #[cfg(test)]
     if super::bounds::seam::at(
         &store.dl().bounds,

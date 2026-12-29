@@ -340,6 +340,60 @@ fn a_draft_lists_a_class_that_is_empty_without_a_name_of_two_kinds() {
     assert!(told.unsatisfiable_classes.contains(&empty), "{told:?}");
 }
 
+/// A class whose members need a value outside every datatype of the OWL 2 map can have some: the
+/// data domain may hold more than the map's values (*OWL 2 Direct Semantics* §2.2).
+#[test]
+fn a_draft_lists_no_class_empty_for_want_of_a_value_outside_the_map() {
+    let owl = |name: &str| format!("<http://www.w3.org/2002/07/owl#{name}>");
+    let xsd = |name: &str| format!("<http://www.w3.org/2001/XMLSchema#{name}>");
+    let rdf = |name: &str| format!("<http://www.w3.org/1999/02/22-rdf-syntax-ns#{name}>");
+    let datatype = "<http://www.w3.org/2000/01/rdf-schema#Datatype>";
+    let (k, d) = (ex("K"), ex("d"));
+    let mut schema = format!(
+        "{d} {RDF_TYPE} {} .\n{k} {RDF_TYPE} {} .\n{k} {SUBCLASS} _:r .\n\
+         _:r {RDF_TYPE} {} .\n_:r {} {d} .\n_:r {} _:n .\n\
+         _:n {RDF_TYPE} {datatype} .\n_:n {} _:u .\n_:u {RDF_TYPE} {datatype} .\n\
+         _:u {} _:l0 .\n",
+        owl("DatatypeProperty"),
+        owl("Class"),
+        owl("Restriction"),
+        owl("onProperty"),
+        owl("someValuesFrom"),
+        owl("datatypeComplementOf"),
+        owl("unionOf"),
+    );
+    let of_the_map = [
+        owl("real"),
+        rdf("PlainLiteral"),
+        rdf("XMLLiteral"),
+        xsd("float"),
+        xsd("double"),
+        xsd("boolean"),
+        xsd("hexBinary"),
+        xsd("base64Binary"),
+        xsd("anyURI"),
+        xsd("dateTime"),
+    ];
+    for (i, datatype) in of_the_map.iter().enumerate() {
+        let rest = match i + 1 == of_the_map.len() {
+            true => rdf("nil"),
+            false => format!("_:l{}", i + 1),
+        };
+        schema.push_str(&format!(
+            "_:l{i} {} {datatype} .\n_:l{i} {} {rest} .\n",
+            rdf("first"),
+            rdf("rest")
+        ));
+    }
+    let inputs = DraftInputs {
+        schema: Some(schema),
+        ..DraftInputs::default()
+    };
+    let report = check(DraftOperation::Reasoning, inputs);
+    assert_eq!(report.terminal_status, DraftStatus::Completed, "{report:?}");
+    assert!(report.unsatisfiable_classes.is_empty(), "{report:?}");
+}
+
 #[test]
 fn a_cancelled_check_times_out() {
     let cancellation = CancellationToken::new();
