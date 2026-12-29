@@ -3016,7 +3016,7 @@ impl<'a> Context<'a> {
         if with_service(pattern) {
             self.eval_by(pattern, |_| self.eval_with_service(pattern, Some(filter)))
         } else if passing::calls_endpoint(pattern) && self.none_passes(part, filter.0, false)? {
-            self.eval_by(pattern, |_| self.emptied(part, false))
+            self.eval_by(pattern, |_| self.emptied(part, None))
         } else {
             self.eval(pattern)
         }

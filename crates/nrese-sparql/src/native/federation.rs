@@ -173,18 +173,13 @@ impl Context<'_> {
         // Unless a search goes first, the rest is evaluated whole, before any call but one inside.
         let in_hand = start.is_none() && !others.iter().any(|p| calls_endpoint(p));
         if let Some((filter, _)) = filter {
-            let few = in_hand && others_estimate <= FEW as f64;
-            let told = if few {
-                self.few_tell(&first_rest, filter)?
-            } else {
-                None
+            let told = match in_hand && others_estimate <= FEW as f64 {
+                true => (self.asked(|| self.few_tell(&first_rest, filter))?).flatten(),
+                false => None,
             };
-            let some = match told {
-                Some(some) => some,
-                None => !self.none_passes(inputs, filter, in_hand)?,
-            };
-            if !some {
-                return self.emptied(inputs, false);
+            let ahead = || (self.none_passes(inputs, filter, in_hand)).map(|none| !none);
+            if !told.map_or_else(ahead, Ok)? {
+                return self.emptied(inputs, None);
             }
         }
         let (mut bound, next) = match start {
@@ -199,7 +194,7 @@ impl Context<'_> {
                     };
                     if !self.some_pass(&mut rows, &first_rest, (filter, &each))? {
                         self.consumed(rows);
-                        return self.emptied(inputs, true);
+                        return self.emptied(inputs, Some(0));
                     }
                 }
                 (rows, 0)
@@ -214,7 +209,7 @@ impl Context<'_> {
                     && !self.some_pass(&mut bound, &first_rest, (filter, &|_| false))?
                 {
                     self.consumed(bound);
-                    return self.emptied(inputs, true);
+                    return self.emptied(inputs, Some(at));
                 }
                 self.vector_given(bound, inner)?
             } else {

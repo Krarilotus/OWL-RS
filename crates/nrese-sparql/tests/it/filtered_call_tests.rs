@@ -99,13 +99,15 @@ impl World {
                 remote.push(Quad::new(ex(item), ex(p), o, GraphName::DefaultGraph));
             }
         }
-        // What all items share has one name.
-        local.push(Quad::new(
-            ex("item"),
-            ex("named"),
-            ex("one"),
-            GraphName::DefaultGraph,
-        ));
+        // What all items are has one name, and so has something that none is.
+        for kind in ["item", "empty"] {
+            local.push(Quad::new(
+                ex(kind),
+                ex("named"),
+                ex("one"),
+                GraphName::DefaultGraph,
+            ));
+        }
         let requests = Mutex::default();
         let data = engine(remote);
         World {
@@ -616,6 +618,20 @@ fn explain_tells_the_calls_made_and_those_no_row_needed() {
             .map(|step| (step.operator, step.detail));
         steps.collect::<Vec<(String, String)>>()
     };
+    // The call leaves only `:f`, which doesn't pass: it was made, and only the one behind the search wasn't.
+    let group = format!(
+        "?a :is ?i ; :ep ?ep . SERVICE <{UP}> {{ ?a :q :of }} {SEARCH} SERVICE ?ep {{ ?a :q ?c }}"
+    );
+    let mut told = steps(&group, "?a = :n");
+    told.retain(|(step, _)| step.ends_with("called"));
+    let named = |step: &str, detail: String| (step.to_owned(), detail);
+    assert_eq!(
+        told,
+        [
+            named("called", format!("<{UP}>")),
+            named("not called", "?ep: no row needed it".to_owned())
+        ]
+    );
     for name in ["?ep".to_owned(), format!("<{UP}>")] {
         for (filter, call, detail) in [
             ("?a = :n", "called", format!("<{UP}>")),
@@ -1011,12 +1027,31 @@ fn a_search_after_a_call_that_leaves_no_passing_row_takes_no_room() {
     assert!(memory.peak() < 100_000, "{} bytes", memory.peak());
 }
 
+/// Spec: docs/ops/http-api.md, `budgets.query_memory`: what a query holds is charged to it. A question asked ahead only
+/// saves time, so a query that never reads a long text isn't refused for it: the group is empty by its first VALUES.
+#[test]
+fn a_small_part_too_long_to_read_refuses_nothing() {
+    let world = World::new(UP, None, 0);
+    let nested = "GRAPH :g { SERVICE nrv:search { ?w nrv:near \"[1.0, 0.0]\"^^nrv:vector } }";
+    let long = "x".repeat(80 << 10);
+    let group = format!("VALUES ?z {{ }} VALUES ?a {{ \"{long}\" }} {nested} {SEARCH}");
+    let query = format!("SELECT ?a {{ {{ SELECT * {{ {group} }} }} FILTER(isLiteral(?a)) }}");
+    let options = QueryOptions {
+        resources: nrese_sparql::Resources {
+            memory: nrese_exec::Envelope::new(Some(128 << 10), None),
+            ..Default::default()
+        },
+        ..QueryOptions::default()
+    };
+    assert_eq!(world.answer_by(&query, options), (Ok(String::new()), 0));
+}
+
 /// Spec: docs/ops/http-api.md, `explain=true`, `rows`. A small count of one pattern says nothing of the rows of its group: `?i :named :one`
-/// has one, the group one for each of the 200 items. Where a VALUES gives the items, no other is read. Where nothing does and
-/// no row passes, the answer is empty.
+/// has two, the group one for each of the 400 items. Where a VALUES gives the items, no other is read; nor where the kind that
+/// passes has none. Where nothing says so before the items are read, the answer is empty.
 #[test]
 fn a_group_with_one_small_pattern_starts_from_its_values() {
-    let world = World::new(UP, None, 200);
+    let world = World::new(UP, None, 400);
     let star = "?i :named :one . ?a :is ?i ; :emb ?v ; :ep ?ep .";
     let call = "SERVICE ?ep { ?a :q ?c }";
     for (group, filter, answer) in [
@@ -1037,6 +1072,13 @@ fn a_group_with_one_small_pattern_starts_from_its_values() {
             "isIRI(?ep)",
             "n",
         ),
+        (format!("{star} {call} {SEARCH}"), "?i = :empty", ""),
+        (format!("{star} {SEARCH}"), "?i = :empty", ""),
+        (
+            format!("VALUES ?i {{ :item :empty }} {star} {SEARCH}"),
+            "?i = :empty",
+            "",
+        ),
     ] {
         let query = format!("SELECT ?a {{ {{ SELECT * {{ {group} }} }} FILTER({filter}) }}");
         assert_eq!(
@@ -1053,9 +1095,30 @@ fn a_group_with_one_small_pattern_starts_from_its_values() {
         };
         let ran = explain_query(&world.local.snapshot(), &query, &options).unwrap();
         let most = ran.steps.iter().max_by_key(|step| step.rows).unwrap();
-        let few = most.rows <= 11 || !group.starts_with("VALUES");
+        let few = most.rows <= 11 || !group.starts_with("VALUES") && filter == "?a = :none";
         assert!(few, "{group}: {} {}", most.operator, most.rows);
     }
+}
+
+/// Spec: as above, for a kind that itself has 10,100 vectors: where the one that passes has none, they aren't read to ask.
+#[test]
+fn a_thing_with_many_values_of_its_own_is_not_read_to_ask_a_filter() {
+    let world = World::new(UP, None, 0);
+    let mut tx = world.local.transaction();
+    for i in 0..10_100 {
+        let datatype = Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap();
+        let part = Literal::new_typed_literal(lexical(&[1.0, i as f32]), datatype);
+        tx.insert(Quad::new(ex("item"), ex("part"), part, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let group = format!("?i :named :one ; :part ?v . {SEARCH}");
+    let query =
+        format!("{PREFIXES}SELECT ?i {{ {{ SELECT * {{ {group} }} }} FILTER(?i = :empty) }}");
+    let query = SparqlParser::new().parse_query(&query).unwrap();
+    let ran = explain_query(&world.local.snapshot(), &query, &QueryOptions::default()).unwrap();
+    assert_eq!(ran.rows, 0);
+    let most = ran.steps.iter().max_by_key(|step| step.rows).unwrap();
+    assert!(most.rows <= 11, "{} {}", most.operator, most.rows);
 }
 
 /// Spec: SPARQL 1.1 §18.5: as for the places above, where another part stands between the call and an

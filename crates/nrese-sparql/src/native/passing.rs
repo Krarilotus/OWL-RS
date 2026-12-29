@@ -13,7 +13,7 @@ use std::sync::Arc;
 use nrese_exec::Reservation;
 use nrese_rdf::{Term, Variable};
 use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
-use nrese_sparql_syntax::term::NamedNodePattern;
+use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern};
 use nrese_sparql_syntax::visit::Node;
 
 use super::{Context, NativeError, NativeResult, Solutions, bound_variables, none_over, pushdown};
@@ -103,6 +103,21 @@ fn decided(filter: &Expression, patterns: &[GraphPattern]) -> Option<Expression>
 /// The most rows of one triple pattern or VALUES that are read to tell whether a row passes.
 pub(super) const FEW: usize = 10;
 
+/// The most rows the index counts of a triple pattern in a group that is then read without asking ahead.
+const MANY: f64 = 10_000.0;
+
+/// Whether the triple patterns and paths of `rest` only say more of what its part `one` names. Those that
+/// point to it may be many, as all who live in one of a few cities.
+fn says_more(rest: &GraphPattern, one: &GraphPattern) -> bool {
+    let named = pushdown::certain(one);
+    let of = |s: &TermPattern| matches!(s, TermPattern::Variable(v) if named.contains(v));
+    !rest.find(&mut |node| match node {
+        Node::Pattern(GraphPattern::Bgp { patterns }) => !patterns.iter().all(|t| of(&t.subject)),
+        Node::Pattern(GraphPattern::Path { subject, .. }) => !of(subject),
+        _ => false,
+    })
+}
+
 /// A FILTER handed to a group, and whether the searches above the group find each node of its rows,
 /// however many of the rows are left out ([`Context::finds_each`]).
 pub(super) type Handed<'f> = (&'f Expression, &'f dyn Fn(&Solutions) -> bool);
@@ -117,20 +132,27 @@ impl Context<'_> {
         filter: &Expression,
         in_hand: bool,
     ) -> NativeResult<bool> {
+        let none = self.asked(|| self.read_under(inputs, filter, !in_hand))?;
+        Ok(none.unwrap_or(false))
+    }
+
+    /// What `ask` tells ahead of the evaluation; `None` where the query's memory has no room to ask.
+    pub(super) fn asked<T>(&self, ask: impl Fn() -> NativeResult<T>) -> NativeResult<Option<T>> {
         let point = self.save();
-        let none = self.read_under(inputs, filter, !in_hand);
+        let told = ask();
         self.restore(point);
-        match none {
+        match told {
             Err(NativeError::Evaluation(
                 QueryEvaluationError::MemoryLimit(_) | QueryEvaluationError::TooLarge(_),
-            )) => Ok(false),
-            none => none,
+            )) => Ok(None),
+            told => told.map(Some),
         }
     }
 
     /// What one triple pattern or VALUES of `rest` tells of the `filter` around it: whether a row of it
-    /// passes what it decides. `None` if none of no more than [`FEW`] rows decides any. The index's count,
-    /// which may hold more than a reader sees, only chooses it: it is read alone, to one row past those.
+    /// passes what it decides. `None` if none of no more than [`FEW`] rows decides any, and if one passes but
+    /// the group may be large ([`says_more`], [`MANY`]). The index's count, which may hold more than a reader sees,
+    /// only chooses the part: it is read alone, to one row past those.
     pub(super) fn few_tell(
         &self,
         rest: &GraphPattern,
@@ -140,7 +162,7 @@ impl Context<'_> {
             GraphPattern::Join { inputs } => &inputs[..],
             one => std::slice::from_ref(one),
         };
-        let mut least: Option<(f64, GraphPattern)> = None;
+        let (mut least, mut most): (Option<(f64, GraphPattern)>, f64) = (None, 0.0);
         let mut take = |rows: f64, one: GraphPattern| {
             let less = least.as_ref().is_none_or(|(least, _)| rows < *least);
             if less && decided(filter, std::slice::from_ref(&one)).is_some() {
@@ -156,6 +178,7 @@ impl Context<'_> {
                     for triple in patterns.iter().filter(|t| !self.is_spatial(t)) {
                         self.go_on()?;
                         let rows = self.scan_rows(triple);
+                        most = most.max(rows);
                         if rows <= FEW as f64 {
                             let patterns = vec![triple.clone()];
                             take(rows, GraphPattern::Bgp { patterns });
@@ -169,12 +192,11 @@ impl Context<'_> {
             return Ok(None);
         };
         let mut rows = self.slice(&one, 0, Some(FEW + 1))?;
-        let told = match rows.table.len() <= FEW {
-            true => Some(self.some_pass(&mut rows, &one, (filter, &|_| false))?),
-            false => None,
-        };
+        let few = rows.table.len() <= FEW;
+        let passes = self.some_pass(&mut rows, &one, (filter, &|_| false))?;
         self.consumed(rows);
-        Ok(told)
+        let small = || most <= MANY && says_more(rest, &one);
+        Ok((few && (!passes || small())).then_some(passes))
     }
 
     /// Whether one of `rows`, the solutions of `pattern`, passes what of the filter they decide. The
@@ -197,11 +219,17 @@ impl Context<'_> {
     }
 
     /// The group of `inputs` of which no row passes the filter around it: its columns and no rows,
-    /// with nothing in it searched and no endpoint asked. Parts that `ran` told their own errors.
-    pub(super) fn emptied(&self, inputs: &[GraphPattern], ran: bool) -> NativeResult<Solutions> {
+    /// with nothing in it searched and no endpoint asked. Where its other parts ran, with the clauses
+    /// before `reached`, these told their own errors.
+    pub(super) fn emptied(
+        &self,
+        inputs: &[GraphPattern],
+        reached: Option<usize>,
+    ) -> NativeResult<Solutions> {
         let mut vars = Vec::new();
-        for input in inputs {
-            if !ran || matches!(input, GraphPattern::Service { .. }) {
+        for (at, input) in inputs.iter().enumerate() {
+            let left = |reached| at >= reached && matches!(input, GraphPattern::Service { .. });
+            if reached.is_none_or(left) {
                 self.refused_in(input)?;
             }
             bound_variables(input, &mut vars);
