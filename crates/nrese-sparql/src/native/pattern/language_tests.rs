@@ -5,7 +5,7 @@ use std::sync::Arc;
 use nrese_exec::Budget;
 use regex_syntax::hir::{Class, HirKind};
 
-use super::{PatternError, PatternLimits, Patterns, Wanted, read, xpath_replacement};
+use super::{PatternError, PatternLimits, Patterns, Wanted, build, read, xpath_replacement};
 
 fn patterns() -> Patterns {
     Patterns::within(Arc::new(Budget::unlimited()), None, PatternLimits::DEFAULT)
@@ -244,6 +244,29 @@ fn a_list_of_alternatives_that_begin_alike_may_be_long() {
         let built = patterns().find(same, "", wanted, 0).unwrap();
         assert!(built.is_match(&"ab".repeat(450)), "{wanted:?}");
     }
+    // One that is read twice asks for the room of its classes once.
+    let classes = Vec::from_iter((0..600).map(|_| r"-*\W")).join("|");
+    let room_for = |wanted| {
+        let mut asked = 0;
+        let mut room = |more| {
+            asked += more;
+            Ok(())
+        };
+        let flags = read::flags("").unwrap();
+        build::build(
+            &classes,
+            flags,
+            wanted,
+            build::PROGRAM,
+            0,
+            &mut room,
+            &|| false,
+        )
+        .unwrap();
+        asked
+    };
+    assert!(room_for(Wanted::Match) > 0);
+    assert_eq!(room_for(Wanted::Place), room_for(Wanted::Match));
     // "ing1" stands first in the pattern: it is taken, though "ing2" stands further behind.
     let place = patterns().find(r"\w+ing1|\w+ing2", "", Wanted::Place, 0);
     assert_eq!(place.unwrap().replace_all("xing1ing2", "#"), "#ing2");

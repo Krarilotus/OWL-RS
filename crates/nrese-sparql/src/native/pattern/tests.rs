@@ -182,7 +182,9 @@ fn a_filters_pattern_keeps_tables_for_the_rows_it_leaves_over() {
     let (_, patterns) = patterns(1 << 30);
     let text = r"\w+[0-9]\w";
     let filter = patterns.matcher(text, "").expect("compiles");
-    let pattern = patterns.find(text, "", false, 16).expect("compiles");
+    let pattern = patterns
+        .find(text, "", Wanted::Match, 16)
+        .expect("compiles");
     assert!(filter.is_match("ab7c") && pattern.is_match("ab7c"));
     let tables = |pattern: &Pattern| pattern.lend(|cache| cache.memory_usage());
     assert!(tables(&pattern) > tables(&patterns.get(r"\w+[1-9]\w", "", false).unwrap()));

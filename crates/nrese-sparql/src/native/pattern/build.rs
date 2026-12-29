@@ -54,8 +54,18 @@ pub(super) fn build(
     stopped: &dyn Fn() -> bool,
 ) -> Result<Built, PatternError> {
     let mut choice = wanted != Wanted::Match;
+    // What `room` gave for the classes of the first reading does for those of the second.
+    let mut given = 0;
     loop {
-        let Read { hir, groups, whole } = read::read(text, flags, choice, work, room, stopped)?;
+        let mut asked = 0;
+        let mut room = |more: usize| {
+            asked += more;
+            let beyond = asked.saturating_sub(given);
+            given += beyond;
+            if beyond > 0 { room(beyond) } else { Ok(()) }
+        };
+        let Read { hir, groups, whole } =
+            read::read(text, flags, choice, work, &mut room, stopped)?;
         if stopped() {
             return Err(PatternError::Stopped);
         }
