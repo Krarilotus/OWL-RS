@@ -125,6 +125,8 @@ def command(name: str, row: dict, side: str, calls: int, files: dict, work: Path
     args = ["./lab", "--load", data, "--threads", "1", "--timeout-s", "800", *row.get("args", [])]
     if "rules" in row:
         args += ["--rules", f"../rules/{row['rules']}.n3"]
+    if "quarantined" in row:
+        args += ["--quarantined", str(row["quarantined"] * (2 if source == files.get(row.get("twice")) else 1))]
     if "commits" in row:
         lines = Path(f"{source}{row['commits']}").read_text(encoding="utf-8").splitlines()[:calls]
         if len(lines) != calls:

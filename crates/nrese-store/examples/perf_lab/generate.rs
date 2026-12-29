@@ -954,10 +954,13 @@ fn gate_shapes(p: &Params, out: &str) -> std::io::Result<()> {
 /// For the cost of reading a format: `literals` typed literals, here as N-Triples and in
 /// `OUT.brf` as Binary RDF, by the product's writer; and in `OUT.rdf` `nodes` RDF/XML nodes as real
 /// data has them, ten statements each: a label with a language, a text with an entity, datatypes
-/// by entity and in full, relative IRIs and a nested node.
+/// by entity and in full, relative IRIs and a nested node. With `bad`, one node in so many has an
+/// address with a space in it, which no reader takes: its ten statements are lost.
 fn documents(p: &Params, nt: &mut Nt, out: &str) -> std::io::Result<Expect> {
     use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
     let (literals, nodes) = (p.get("literals", 20_000), p.get("nodes", 5_000));
+    let every = p.get("bad", 0);
+    let bad = |i: u64| every > 0 && i % every == every / 2;
     let file = File::create(format!("{out}.brf"))?;
     let mut brf = RdfSerializer::from_format(RdfFormat::BinaryRdf).for_writer(BufWriter::new(file));
     for i in 0..literals {
@@ -984,9 +987,10 @@ fn documents(p: &Params, nt: &mut Nt, out: &str) -> std::io::Result<Expect> {
     )?;
     for i in 0..nodes {
         let (group, near, year) = (i % 40, (i * 7) % nodes, 1000 + i % 1000);
+        let gap = if bad(i) { " " } else { "" };
         write!(
             rdf,
-            r##"  <ex:Item rdf:about="item{i}">
+            r##"  <ex:Item rdf:about="item{gap}{i}">
     <rdfs:label xml:lang="en">Item number {i}, with a label of some words</rdfs:label>
     <rdfs:comment>A longer text about item {i}: what it is &amp; where it was found, as such files have it.</rdfs:comment>
     <ex:weight rdf:datatype="&xsd;decimal">{i}.25</ex:weight>
@@ -1005,7 +1009,8 @@ fn documents(p: &Params, nt: &mut Nt, out: &str) -> std::io::Result<Expect> {
     writeln!(rdf, "</rdf:RDF>")?;
     rdf.flush()?;
     let mut e = Expect::new();
-    e.insert("node_statements".into(), json!(10 * nodes));
+    let read = (0..nodes).filter(|&i| !bad(i)).count();
+    e.insert("node_statements".into(), json!(10 * read));
     Ok(e)
 }
 
@@ -2414,6 +2419,12 @@ mod page_text_and_document_tests {
         assert_eq!(statements(&files[1], RdfFormat::BinaryRdf), plain);
         let nodes = statements(&files[2], RdfFormat::RdfXml);
         assert_eq!(nodes.iter().collect::<BTreeSet<_>>().len(), 12 * 10);
+        // One node in four can't be read; the others are the same as before.
+        let some = written("documents", &["literals=0", "nodes=12", "bad=4"], &[".rdf"]);
+        let whole = String::from_utf8(files[2].clone()).expect("text");
+        let some = String::from_utf8(some[0].clone()).expect("text");
+        assert_eq!(some.matches("about=\"item ").count(), 3);
+        assert_eq!(some.replace("about=\"item ", "about=\"item"), whole);
     }
 
     /// Spec: of the `own` rows every `partners`th has a partner in `pair`, or none does; `pair` is the
