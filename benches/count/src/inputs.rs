@@ -163,3 +163,29 @@ pub fn numbers(n: usize, individuals: usize) -> Vec<String> {
     out.extend((0..individuals).map(|i| typed(&iri(format!("x{i}")), &a)));
     out
 }
+
+/// `individuals` of one class, which is a part of the union of two disjoint ones, each with `values` texts of
+/// its own under as many data properties.
+pub fn values(individuals: usize, values: usize) -> Vec<String> {
+    let [b, b1, b2] = ["B", "B1", "B2"].map(iri);
+    let property = |k: usize| iri(format!("v{k}"));
+    let mut out = vec![
+        triple(&b, &owl("unionOf"), "_:u0"),
+        triple("_:u0", &rdf("first"), &b1),
+        triple("_:u0", &rdf("rest"), "_:u1"),
+        triple("_:u1", &rdf("first"), &b2),
+        triple("_:u1", &rdf("rest"), &rdf("nil")),
+        triple(&b1, &owl("disjointWith"), &b2),
+    ];
+    for k in 0..values {
+        out.push(typed(&property(k), &owl("DatatypeProperty")));
+        let text = "<http://www.w3.org/2001/XMLSchema#string>";
+        out.push(triple(&property(k), &format!("<{RDFS}range>"), text));
+    }
+    for i in 0..individuals {
+        let x = iri(format!("x{i}"));
+        out.push(typed(&x, &b1));
+        out.extend((0..values).map(|k| triple(&x, &property(k), &format!("\"value {k} of {i}\""))));
+    }
+    out
+}

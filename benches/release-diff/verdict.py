@@ -227,7 +227,7 @@ def main(answers, asked, commit, candidate):
                 if "planted" in c or commit != candidate and versions[0] in c.get("against", versions)}
     missed = [n for n, c in controls.items() if "planted" in c and n not in differences]
     text_of = lambda path: subprocess.run(["git", "show", f"{commit}:{path}"], capture_output=True, encoding="utf-8").stdout
-    left, wrong = unlisted(differences.values(), known.get("entry", []), {n: c["new"] for n, c in controls.items() if n not in missed}, asked, text_of)
+    left, wrong = unlisted(differences.values(), known.get("entry", []) if commit != candidate else [], {n: c["new"] for n, c in controls.items() if n not in missed}, asked, text_of)
     Path(answers).with_name("differences.tsv").write_text(f"of\t{commit}\t{candidate}\n" + "".join("\t".join(
         [d["direction"], d["id"], d["what"], d["old"], d["new"], "no entry" if d in left else "listed"]) + "\n" for d in differences.values()), encoding="utf-8")
     for d in left:

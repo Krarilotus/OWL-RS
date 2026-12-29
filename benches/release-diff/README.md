@@ -89,7 +89,7 @@ same words, with none gone. A lost row, a refusal, an ended server and a lost or
 
 The controls are known differences with the candidate's exact answer, each against the releases that show it; one that is gone
 fails like an entry. Against any other release the same question counts like the rest, and where the release
-is held against itself none is expected. One is planted: the candidate is asked
+is held against itself neither a control nor an entry is expected. One is planted: the candidate is asked
 another question, so a row lost behind `SERVICE` is there to find whatever the release. Without it there is no verdict.
 
 ## What it can't see

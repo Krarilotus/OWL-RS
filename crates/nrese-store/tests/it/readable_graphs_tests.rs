@@ -156,6 +156,7 @@ const COMPARED: &str = "SELECT ?x ?z { GRAPH mine:g { ?x :name ?y . ?z :name ?y 
 const OCCURS: &str = "SELECT ?x ?y { ?x :p ?y }";
 const NOWHERE: &str = "SELECT ?x ?y { ?x :q ?y }";
 /// A property with no literal, and a term no statement uses.
+#[cfg(debug_assertions)]
 const LINKS: &str = "SELECT ?x ?y { GRAPH mine:g { ?x :p ?y } }";
 const UNUSED: &str = "SELECT ?x ?y { ?x :unused ?y }";
 
