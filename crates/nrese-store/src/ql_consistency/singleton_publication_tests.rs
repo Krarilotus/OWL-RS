@@ -373,7 +373,7 @@ fn alias_supports_match_fresh() {
     };
     let check = |base: &QlAssessment, tx: &nrese_engine::Transaction<'_>, local: Option<bool>| {
         let publication = tx.asserted_identity_after();
-        let result = base.maintain(tx, publication, &|| false).unwrap();
+        let result = base.maintain(tx, publication, &|| false, None).unwrap();
         if let Some(local) = local {
             assert_eq!(result.is_some(), local, "route for the candidate edit");
         }
@@ -573,7 +573,7 @@ fn a_schema_decline_keeps_fact_writes_local() {
     tx.insert(raw_quads(":b a :A .")[0].as_ref());
     let identity = tx.asserted_identity_after();
     let maintained = base
-        .maintain(&tx, identity, &|| false)
+        .maintain(&tx, identity, &|| false, None)
         .unwrap()
         .expect("a disjoint schema continues to rule out a singleton");
     let mut fresh = decide(
@@ -689,7 +689,7 @@ fn check_assertion_trace(initial: &str, edits: &[(bool, nrese_rdf::Quad, Verdict
         let mut fresh = decide(&tx.pending_snapshot(), binding(), &|| false).unwrap();
         fresh.bind(identity);
         assert_eq!(fresh.verdict(), *verdict, "{quad}");
-        let maintained = base.maintain(&tx, identity, &|| false).unwrap();
+        let maintained = base.maintain(&tx, identity, &|| false, None).unwrap();
         assert_eq!(maintained.is_some(), *local, "{initial} / {quad}");
         base = if let Some(maintained) = maintained {
             maintained.assert_fresh(&fresh);
@@ -754,7 +754,7 @@ fn a_fact_write_respects_unavailable_identity_evidence() {
     assert_eq!(initial.verdict(), Verdict::Consistent);
     assert!(
         initial
-            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
             .unwrap()
             .is_none()
     );

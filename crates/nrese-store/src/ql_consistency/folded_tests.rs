@@ -118,7 +118,7 @@ fn a_characteristic_supplies_readable_edges_without_enabling_guarded_edits() {
     for assessment in [actual, expected] {
         assert!(
             assessment
-                .maintain(&tx, tx.asserted_identity_after(), &|| false)
+                .maintain(&tx, tx.asserted_identity_after(), &|| false, None)
                 .unwrap()
                 .is_none()
         );

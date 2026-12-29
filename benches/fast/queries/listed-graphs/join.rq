@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?s ?o FROM e:graph510 FROM e:graph511 WHERE { ?s e:own ?o . ?s e:is ?all }

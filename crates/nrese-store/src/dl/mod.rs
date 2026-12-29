@@ -156,7 +156,7 @@ impl Dl {
     ) -> Option<WhyUndecided> {
         #[cfg(test)]
         crate::witness::add(crate::witness::Site::ClashRead, 1);
-        why(source::fold_snapshot(snapshot, treatments, None, stop).map(|read| read.ontology))
+        why(source::fold_snapshot(snapshot, treatments, stop).map(|read| read.ontology))
     }
 
     /// [`Self::undecided`] for the data a commit `tx` leaves (`lists_left_out`: whether its
@@ -173,7 +173,7 @@ impl Dl {
         if self.bounds.keeps_route(tx, lists_left_out, stop) {
             return None;
         }
-        why(source::fold_pending(tx, treatments, None, stop).map(|read| read.ontology))
+        why(source::fold_pending(tx, treatments, stop).map(|read| read.ontology))
     }
 }
 
