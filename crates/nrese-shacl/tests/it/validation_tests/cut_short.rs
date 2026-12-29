@@ -11,8 +11,8 @@ use nrese_engine::{
 use nrese_exec::Budget;
 use nrese_rdf::NamedNodeRef;
 use nrese_shacl::{
-    Selection, SparqlFreeShapes, StoredRead, ValidationReport, compile,
-    compile_change_shapes_within, validate, validate_changes, validate_shapes_change,
+    SparqlFreeShapes, StoredRead, ValidationReport, compile, compile_change_shapes_within,
+    validate, validate_changes, validate_shapes_change,
 };
 use nrese_sparql::{QueryEvaluationError, Resources};
 
