@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use nrese_owl::DataRange;
 use nrese_xsd::owl::{Value, ValueSet};
 
 use super::ranges::{Eval, Ranges};
@@ -177,7 +178,45 @@ impl DatatypeTheory {
                 v.limited = eval.limited;
             }
         }
+        // Exact sets show it themselves.
+        if (v.approximate.is_some() || v.limited.is_some())
+            && Self::asked_both_ways(constraints, ranges)
+        {
+            v.over = ValueSet::empty();
+        }
         v
+    }
+
+    /// Whether `constraints` ask for a value in a range and not in it, through complements,
+    /// intersections and what is in none of a union: there is none, whatever the range holds.
+    fn asked_both_ways(constraints: &[Constraint], ranges: &Ranges) -> bool {
+        // Where nothing is denied and no range holds a denial, as with a date under its range.
+        let plain = |c: &Constraint| {
+            let range = ranges.get(c.range);
+            c.positive && !matches!(range, DataRange::Not(_) | DataRange::And(_))
+        };
+        if constraints.iter().all(plain) {
+            return false;
+        }
+        let mut asked = HashMap::new();
+        let mut left: Vec<_> = (constraints.iter())
+            .map(|c| (c.range, c.positive))
+            .collect();
+        while let Some((range, positive)) = left.pop() {
+            match asked.insert(range, positive) {
+                Some(before) if before != positive => return true,
+                Some(_) => continue,
+                None => {}
+            }
+            match (ranges.get(range), positive) {
+                (DataRange::Not(of), _) => left.push((*of, !positive)),
+                (DataRange::And(of), true) | (DataRange::Or(of), false) => {
+                    left.extend(of.iter().map(|&part| (part, positive)));
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// A minimal subset of `constraints` whose values are still empty, by deletion: the
