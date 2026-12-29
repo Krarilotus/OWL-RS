@@ -48,7 +48,8 @@ class Asking(unittest.TestCase):
                     "dump/t/d0/data.nq": "<a:a> <a:p> <a:b> .\n", "dump/t/d0/q0.rq": "ASK {}", "ontologies": "# 1\n<e:#C0> <e:#p0> <e:#a0> .\n" * 300,
                     "all": f'<r xmlns:t="{cases.TEST[1:-1]}"><t:x><t:identifier>w</t:identifier><t:rdfXmlPremiseOntology>x</t:rdfXmlPremiseOntology></t:x></r>'}.items():
                 Path(out, name).write_text(text)
-            cases.main(*(Path(out, name) for name in ("dump", "all", "ontologies", "")))
+            release = tomllib.loads((ROOT / "benches/count/night.toml").read_text(encoding="utf-8"))["release"]["name"]
+            cases.main(*(Path(out, name) for name in ("dump", "all", "ontologies", "")), release=release)
             for case in map(json.loads, Path(out, "cases.jsonl").read_text(encoding="utf-8").splitlines()):
                 mode, source = case["id"].split("/")[:2]
                 self.assertTrue(case["asks"], case["id"])
@@ -59,6 +60,21 @@ class Asking(unittest.TestCase):
                 seen.add(verdict.source(case["id"]))
         known = verdict.tomllib.loads((ROOT / "benches/release-diff/known.toml").read_text(encoding="utf-8"))
         self.assertEqual(seen, {*known["input"], verdict.CONTROLS})
+
+    def test_a_single_question_can_be_a_write_and_a_state_and_says_a_repeated_text_once(self):
+        """README.md, "What is asked": what a write answers, then a query, then the store's consistency; `@3*(@` stands for three brackets."""
+        listed = {"control": {}, "witness": {"a": {"mode": "owl2-dl", "data": ":a :p '@3*(@1@3*)@' .", "write": "INSERT DATA { :b :p 2 }", "query": "ASK { :b :p '@2*ab@' }", "consistency": True},
+                                             "b": {"mode": "plain", "since": "v1.10.0", "data": "", "query": "ASK {}"},
+                                             "c": {"mode": "plain", "times": 3, "data": "", "query": "ASK {}"}}}
+        with mock.patch.object(cases.tomllib, "loads", return_value=listed), mock.patch.object(cases, "dump", return_value=()):
+            asked = {release: [*cases.every("", "", "", "plain/witness", release)] for release in ("v1.10.0", "v1.9.2", "")}
+        (source, _, data, asks), (later, *_), *often = asked["v1.10.0"]
+        self.assertTrue(data[0][2].endswith(":a :p '(((1)))' .") and "@prefix" in data[0][2])
+        self.assertEqual([[*a] for a in asks], [["id", "update"], ["id", "query"], ["id", "get", "field"]])
+        self.assertTrue(asks[1]["query"].endswith("ASK { :b :p 'abab' }"))
+        self.assertEqual((source, later, asks[2]["field"]), ("owl2-dl/witness", "plain/witness-since-v1.10.0", "dl.consistency"))
+        self.assertEqual([[c[0] for c in asked[release]] for release in ("v1.9.2", "")], [["owl2-dl/witness"] + ["plain/witness"] * 3] * 2, "a release from before the repair isn't asked for it")
+        self.assertEqual(len({name for _, name, *_ in often}), 3, "each time a store of its own")
 
     def test_the_writes_of_a_replay_end_at_the_same_data(self):
         """README.md: "some loaded, the rest inserted, other statements put in and taken out again"."""
@@ -159,6 +175,40 @@ class Answers(unittest.TestCase):
                 self.assertEqual((told["q"]["word"], told["q"]["rows"]), (word, [] if beside[0] == 408 else [["yes"]]))
                 self.assertIn("/api/v1/repositories/r1/data?defaultwhole", server.asked)
                 self.assertIn("/api/v1/repositories/r2/updaterest", server.asked)
+
+    def test_what_a_write_answers_is_an_answer(self):
+        for says, word in (((200, {}), "accepted"), ((204, b""), "accepted"), ((408, {}), "no answer in time"), ((422, {"type": "https://e/problems/owl2-dl-consistency"}), "refused 422 owl2-dl-consistency")):
+            with self.subTest(word):
+                server, told = self.told({"/update": says}, {"update": "INSERT DATA { }"}, {"query": "ASK"})
+                self.assertEqual(told[0], (word, []))
+                self.assertIn("/api/v1/repositories/r1/updateINSERT DATA { }", server.asked)
+
+    def test_a_write_that_only_the_candidate_takes_shows_in_the_question_after_it(self):
+        """known.toml: a contradiction once in a while taken for sound. The write alone would read as a gain."""
+        for says, rows in (((400, {"type": "https://e/problems/bad-request"}), []), ((204, b""), ["<a>"])):
+            table = {"head": {"vars": ["v"]}, "results": {"bindings": [{"v": {"type": "uri", "value": "a"}} for _ in rows]}}
+            _, told = self.told({"/update": says, "SELECT": (200, table)}, {"update": "INSERT"}, {"query": "SELECT"})
+            self.assertEqual(told[1], ("sound-only", [[r] for r in rows]), "it is asked after a refusal too")
+        self.assertEqual(judged(said("complete"), said("complete"), said("complete", "<a>"))["direction"], "OTHER")
+
+    def test_a_question_after_a_write_is_asked_again_only_with_it(self):
+        with mock.patch("builtins.print"):
+            ask.ENDS.clear()
+            server = Stand("candidate", {"ASK": (408, {})})
+            case = {"id": "a/b/c", "settings": {"reasoning": "owl2-dl"}, "data": [["default", "t", "data"]], "asks": [{"id": "write", "update": "INSERT"}, {"id": "q", "query": "ASK"}]}
+            told = server.tell(case)
+            server.asked.clear()
+            server.tell_late(case, told, [{**told, "q": said("sound-only")}])
+        self.assertEqual([a.rpartition("/")[2] for a in server.asked if a.endswith(("INSERT", "ASK"))], ["updateINSERT", "queryASK"])
+
+    def test_a_last_release_that_ends_on_a_store_has_answered_so_and_runs_on(self):
+        """README.md, "What counts as a difference": where the last release ended and the candidate answers, the candidate answers more."""
+        for arm in ("last", "last again"):
+            server, told = self.told({"deep": (201, {}), "FINE": (200, {"boolean": True})}, {"query": "deep"}, {"query": "FINE"}, arm=arm, ends=("deep",))
+            self.assertEqual([word for word, *_ in told], ["the server ended", "sound-only"])
+            self.assertEqual(len(server.attempts), 2)
+        self.assertEqual(judged(END, TWO)["direction"], "MORE")
+        self.assertEqual(judged(TWO, END)["direction"], "LESS")
 
     def test_a_server_as_shipped_is_given_nothing_but_what_a_test_needs(self):
         with mock.patch.object(ask.Server, "launch"):

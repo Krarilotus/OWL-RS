@@ -101,6 +101,15 @@ class List(unittest.TestCase):
         with mock.patch.object(night, "release", lambda which="release": listed[which]), mock.patch.object(night, "git", lambda _, what: trees.get(what)):
             self.assertEqual([night.named(x) for x in ("tag", "head", "unknown")], ["b" * 40, "head", "unknown"])
 
+    def test_a_release_that_stepped_down_is_still_known_and_not_counted(self):
+        """benches/kept/README.md: a program is kept over any release that night.toml names; the plan has its two."""
+        listed = tomllib.loads((ROOT / "benches/count/night.toml").read_text(encoding="utf-8"))
+        for name, one in listed["released"].items():
+            with self.subTest(name), mock.patch.object(night, "git", lambda _, what: one["tree"] if what == f"{one['commit']}^{{tree}}" else None):
+                self.assertEqual((one["name"], night.released(name), night.released(one["commit"])), (name, one, one))
+        self.assertIn("v1.5.1", listed["released"])
+        self.assertLessEqual({night.plan("all")[x]["name"] for x in ("release", "first")}, {listed["release"]["name"], listed["first"]["name"]})
+
     def test_every_row_s_texts_and_the_catalogue_s_size_are_read_from_a_commit(self):
         files = night.texts("HEAD")
         self.assertEqual([], [name for name, row in night.listed().items() if night.made_of(row, files) is None])
