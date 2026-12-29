@@ -528,6 +528,8 @@ fn each_limit_refuses_by_its_name() {
             PatternLimit::Nesting,
         ),
         (r"\W".repeat(3000), "", PatternLimit::Work),
+        // One range, and thousands of cases to look up.
+        ("[ -\u{20000}]".repeat(3_500), "i", PatternLimit::Work),
         (r"\w{1,30}".to_owned(), "", PatternLimit::Program),
     ] {
         let error = refused(&text, flags);

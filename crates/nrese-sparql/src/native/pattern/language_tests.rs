@@ -215,6 +215,19 @@ fn seeded_alternatives_are_taken_in_order() {
     assert!(replaced > 5_000, "{replaced}");
 }
 
+/// Spec (`docs/limits.md`): a stop is heard while a pattern is read, of plain characters too.
+#[test]
+fn a_stop_is_heard_while_a_pattern_is_read() {
+    for text in ["a".repeat(1_000), r"\w".repeat(100), "[a-c]|".repeat(100)] {
+        let asked = std::cell::Cell::new(0);
+        let stopped = || asked.replace(asked.get() + 1) == 50;
+        let flags = read::flags("").unwrap();
+        let read = read::read(&text, flags, 0, &mut |_| Ok(()), &stopped);
+        assert!(matches!(read.err(), Some(PatternError::Stopped)));
+        assert_eq!(asked.get(), 51, "nothing is read after it");
+    }
+}
+
 /// Spec (`docs/ops/config-reference.md`, `budgets.pattern_work`): the steps are those that are made. A large
 /// class beside thousands of small ones is one class, joined once, however they are written.
 #[test]
