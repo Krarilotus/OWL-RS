@@ -633,6 +633,13 @@ fn the_index_counts_a_pattern_once_for_a_query() {
             5,
             12,
         ),
+        // Those of the group; the lone one beside it has no join to order.
+        (
+            "SELECT * { ?x :p ?y FILTER EXISTS { ?x :label ?l . ?y :q ?z . ?y :label ?m } }"
+                .to_owned(),
+            3,
+            40,
+        ),
     ] {
         let (asked, found) = counted(&engine.snapshot(), &format!("PREFIX : <http://e/> {text}"));
         assert_eq!(found, rows, "{text}");

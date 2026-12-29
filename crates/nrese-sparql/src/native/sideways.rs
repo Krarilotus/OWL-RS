@@ -31,8 +31,7 @@ use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
 
-use super::exists::mentioned;
-use super::exists::reads_and_draws;
+use super::exists::{Looked, mentioned, reads_and_draws};
 use super::spatial::constant;
 use super::{Context, NativeResult, PROBE_FACTOR, Solutions, as_path, bound_variables, pushdown};
 
@@ -514,10 +513,14 @@ impl Context<'_> {
             {
                 // Where every name it hands out is known, all that is asked is which values hold.
                 let known = variables.iter().all(|v| seed.column(v).is_some());
-                let looked = known.then(|| self.looked_up(&seed, projected));
-                let found = match looked.transpose()?.flatten() {
-                    None => self.set_from(&seed, inner, variables)?,
-                    looked => looked,
+                let looked = match known {
+                    true => self.looked_up(&seed, projected)?,
+                    false => Looked::Not,
+                };
+                let found = match looked {
+                    Looked::Found(rows) => Some(rows),
+                    Looked::Many => None,
+                    Looked::Not => self.set_from(&seed, inner, variables)?,
                 };
                 match found {
                     Some(rows) => self.join(seed, rows),

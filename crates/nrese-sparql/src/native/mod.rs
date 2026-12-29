@@ -1057,7 +1057,7 @@ fn optimised<'q>(
 thread_local! {
     /// The rewrite passes [`optimise`] ran on this thread.
     static PASSES_RUN: Cell<usize> = const { Cell::new(0) };
-    /// The patterns that the index was asked to count on this thread ([`Context::counted`]).
+    /// The patterns that the index was asked to count on this thread ([`Context::counted`], [`Context::count_ranges`]).
     static INDEX_COUNTS: Cell<usize> = const { Cell::new(0) };
     /// The lists [`Context::overlaps`] read on this thread ([`Context::read_list`]).
     static LIST_READS: Cell<usize> = const { Cell::new(0) };
@@ -3226,8 +3226,8 @@ impl<'a> Context<'a> {
             GraphPattern::Minus { left, right } => {
                 let mut left = self.eval(left)?;
                 let right = match self.looked_up(&left, right)? {
-                    Some(found) => found,
-                    None => self.eval(right)?,
+                    exists::Looked::Found(found) => found,
+                    _ => self.eval(right)?,
                 };
                 let (lk, rk) = shared_columns(&left, &right);
                 if lk.is_empty() {
@@ -4670,6 +4670,8 @@ impl<'a> Context<'a> {
         permutation: Permutation,
         ranges: &[(TermId, TermId)],
     ) -> u64 {
+        #[cfg(test)]
+        index_asked();
         let pattern = scan.quad_pattern();
         let count = |&(low, high): &(TermId, TermId)| {
             self.snapshot
