@@ -64,16 +64,24 @@ pub(super) type Names<'a> = HashSet<&'a str>;
 /// `holds`: without which it isn't true, as a filter asks. No default, as in [`atoms_of`].
 fn needs(e: &Expression, holds: bool) -> Names<'_> {
     use Expression as E;
+    // Neither builds a third set: a long condition has two for each of its parts.
+    fn either<'a>(a: Names<'a>, b: Names<'a>) -> Names<'a> {
+        let (few, mut many) = if a.len() < b.len() { (a, b) } else { (b, a) };
+        many.extend(few);
+        many
+    }
     fn both<'a>(a: Names<'a>, b: Names<'a>) -> Names<'a> {
-        &a & &b
+        let (mut few, many) = if a.len() < b.len() { (a, b) } else { (b, a) };
+        few.retain(|v| many.contains(v));
+        few
     }
     match e {
         E::NamedNode(_) | E::Literal(_) | E::Bound(_) | E::Exists(_) => Names::new(),
         E::Variable(v) => Names::from([v.as_str()]),
-        E::And(a, b) if holds => &needs(a, true) | &needs(b, true),
+        E::And(a, b) if holds => either(needs(a, true), needs(b, true)),
         E::And(a, b) => both(needs(a, false), needs(b, false)),
         E::Or(a, b) => both(needs(a, holds), needs(b, holds)),
-        E::If(test, a, b) => &needs(test, false) | &both(needs(a, false), needs(b, false)),
+        E::If(test, a, b) => either(needs(test, false), both(needs(a, false), needs(b, false))),
         E::Coalesce(list) => {
             let each = list.iter().map(|e| needs(e, false));
             each.reduce(both).unwrap_or_default()
@@ -81,7 +89,7 @@ fn needs(e: &Expression, holds: bool) -> Names<'_> {
         E::In(a, list) => {
             let each = list.iter().map(|e| needs(e, false));
             each.reduce(both)
-                .map_or_else(Names::new, |list| &needs(a, false) | &list)
+                .map_or_else(Names::new, |list| either(needs(a, false), list))
         }
         E::Equal(a, b)
         | E::SameTerm(a, b)
@@ -92,7 +100,7 @@ fn needs(e: &Expression, holds: bool) -> Names<'_> {
         | E::Add(a, b)
         | E::Subtract(a, b)
         | E::Multiply(a, b)
-        | E::Divide(a, b) => &needs(a, false) | &needs(b, false),
+        | E::Divide(a, b) => either(needs(a, false), needs(b, false)),
         E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => needs(a, false),
         // What kind of term it is, an individual without a name has an answer to.
         E::FunctionCall(
