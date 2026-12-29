@@ -503,7 +503,7 @@ pub struct Catalog {
     /// Ids (ASCII lowercase) being created or removed.
     reserved: Mutex<BTreeSet<String>>,
     /// The lock on `root` ([`FOLDER_LOCK`]), held as long as the catalogue lives: taken by the
-    /// open where the folder is there, else by the first creation.
+    /// open where the folder is there and the lock can be taken, else by the first creation.
     folder: Mutex<Option<nrese_engine::StoreLock>>,
     /// One-shot test hold placed after a rebuild chooses its program and before it takes
     /// the writer slot.
@@ -516,18 +516,45 @@ pub struct Catalog {
 /// twice. A leftover file means nothing; no repository's name holds a `~`.
 const FOLDER_LOCK: &str = "~lock";
 
-/// Locks the folder of repositories `root` ([`FOLDER_LOCK`]), or says that another server uses
-/// it.
-fn lock_folder(root: &std::path::Path) -> Result<nrese_engine::StoreLock, CatalogError> {
-    nrese_engine::StoreLock::acquire_file(root, FOLDER_LOCK).map_err(|error| match error {
-        nrese_engine::EngineError::Locked(_) => CatalogError::Store(format!(
-            "{}: another server uses this folder of repositories (it holds {FOLDER_LOCK} there), so this one doesn't serve it. Repair: give each server's data directory a folder of repositories of its own, or stop the other server",
-            root.display()
-        )),
-        error => CatalogError::Store(format!(
-            "{}: its {FOLDER_LOCK} can't be locked: {error}",
-            root.display()
-        )),
+/// Why the folder of repositories isn't locked ([`lock_folder`]).
+struct Unlocked {
+    /// Another server holds it; else the lock couldn't be taken (a full disk, a folder this
+    /// server may read but not write).
+    held: bool,
+    why: String,
+}
+
+impl From<Unlocked> for CatalogError {
+    fn from(unlocked: Unlocked) -> Self {
+        CatalogError::Store(unlocked.why)
+    }
+}
+
+/// Locks the folder of repositories `root` ([`FOLDER_LOCK`]), or says why not.
+fn lock_folder(root: &std::path::Path) -> Result<nrese_engine::StoreLock, Unlocked> {
+    #[cfg(test)]
+    let fails = tests::folder_lock_fails();
+    #[cfg(not(test))]
+    let fails: Option<std::io::Error> = None;
+    let taken = match fails {
+        Some(error) => Err(error.into()),
+        None => nrese_engine::StoreLock::acquire_file(root, FOLDER_LOCK),
+    };
+    taken.map_err(|error| match error {
+        nrese_engine::EngineError::Locked(_) => Unlocked {
+            held: true,
+            why: format!(
+                "{}: another server uses this folder of repositories (it holds {FOLDER_LOCK} there), so this one doesn't serve it. Repair: give each server's data directory a folder of repositories of its own, or stop the other server",
+                root.display()
+            ),
+        },
+        error => Unlocked {
+            held: false,
+            why: format!(
+                "{}: its {FOLDER_LOCK} can't be taken ({error}), so this server creates nothing there and clears nothing there. Repair: let the server's user write that folder, or free space on its disk",
+                root.display()
+            ),
+        },
     })
 }
 
@@ -652,7 +679,7 @@ impl Catalog {
     /// target is missing too; an entry with a repository's name of which it can't be told whether
     /// it is a folder (a link whose target is missing, a folder that can't be searched) is decided
     /// by its removal marks as any other, and where it would be opened, listed unavailable, with
-    /// its path and why.
+    /// its path and why. A folder whose `~lock` another server holds is an error too.
     pub fn open(store: StoreService, reasoner: ReasonerService) -> Result<Self, CatalogError> {
         let template = store.config().clone();
         let runtime = Arc::clone(store.runtime());
@@ -687,14 +714,32 @@ impl Catalog {
             #[cfg(feature = "fault-points")]
             rebuild_hold: Arc::default(),
         };
+        // Locked before it is listed: no other server makes or removes anything here between
+        // the listing and what this start decides by it. Only a lock another server holds stops
+        // the start; one that can't be taken (a full disk, a folder this server may read but not
+        // write) leaves the start as it was, clearing nothing, for without it this start doesn't
+        // know whether another makes something here. A creation tries it again.
+        let held = match &repositories.root {
+            Some(root) if removal::present(root).unwrap_or(false) => match lock_folder(root) {
+                Ok(lock) => {
+                    *repositories.folder.lock() = Some(lock);
+                    true
+                }
+                Err(unlocked @ Unlocked { held: true, .. }) => return Err(unlocked.into()),
+                Err(Unlocked { why, .. }) => {
+                    tracing::warn!(error = %why, "folder of repositories not locked: no old trash deleted and no removal mark beside no directory cleared at this start");
+                    false
+                }
+            },
+            // Nothing there, or what is there can't be told: the listing says which.
+            _ => false,
+        };
         if let Some(root) = &repositories.root
             && let Some(entries) = listing(root)?
         {
-            // Before anything is cleared or decided: no other server makes or removes anything
-            // here meanwhile.
-            *repositories.folder.lock() = Some(lock_folder(root)?);
             // Once, before anything is cleared or swept: what earlier runs did here is durable.
-            let synced = crate::metadata::sync(root)
+            let synced = held
+                && crate::metadata::sync(root)
                 .inspect_err(|error| tracing::warn!(dir = %root.display(), %error, "folder not synced: no old trash deleted and no removal mark beside no directory cleared at this start"))
                 .is_ok();
             let name = |entry: &std::fs::DirEntry| entry.file_name().to_str().map(str::to_owned);
@@ -1858,6 +1903,21 @@ pub(crate) mod tests {
         /// The step a test runs at the next creation's moment of this kind, on this thread.
         static AT_CREATION: std::cell::RefCell<Option<(Step, CreationStep)>> =
             const { std::cell::RefCell::new(None) };
+        /// Whether every lock of a folder of repositories on this thread fails, as on a full
+        /// disk ([`super::lock_folder`]).
+        static FOLDER_LOCK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Lets every lock of a folder of repositories on this thread fail, or no longer.
+    pub(crate) fn folder_lock_failing(fails: bool) {
+        FOLDER_LOCK_FAILS.set(fails);
+    }
+
+    /// The error of a lock of a folder of repositories, where [`folder_lock_failing`] set one.
+    pub(super) fn folder_lock_fails() -> Option<std::io::Error> {
+        FOLDER_LOCK_FAILS
+            .get()
+            .then(|| std::io::Error::other("no space left on the disk (a test's)"))
     }
 
     /// Runs `run` once, on this thread, at the next creation's moment `step`.

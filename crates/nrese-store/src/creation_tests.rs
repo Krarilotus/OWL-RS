@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::catalog::tests::{Step, arm};
+use crate::catalog::tests::{Step, arm, folder_lock_failing};
 use crate::catalog::{Catalog, CatalogError, Removal, RepositorySettings};
 
 /// The id the tests create.
@@ -254,6 +254,45 @@ fn a_folder_of_repositories_shared_by_two_data_directories_is_served_once() {
     assert_eq!(repository.settings.read().title.as_deref(), Some(TITLE));
     drop(catalog);
     assert_eq!(after_a_start(first.path(), ID), Shown::Whole);
+}
+
+/// Spec (`Catalog::open`): a folder of repositories whose lock can't be taken (a full disk, a
+/// folder the server may read but not write) doesn't stop the start: its repositories are served
+/// as before, nothing in it is cleared, and a creation is refused, saying why, until the lock
+/// can be taken.
+#[test]
+fn a_folder_of_repositories_that_cant_be_locked_is_served_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    on_disk(dir.path()).create(ID, settings()).unwrap();
+    let root = dir.path().join("repositories");
+    let trash = root.join(format!("{}gone-0", crate::removal::TRASH));
+    std::fs::create_dir(&trash).unwrap();
+    std::fs::write(trash.join("file"), "of a removed repository").unwrap();
+    folder_lock_failing(true);
+    let catalog = on_disk(dir.path());
+    let repository = catalog.get(ID).expect("its repository served");
+    assert_eq!(repository.settings.read().title.as_deref(), Some(TITLE));
+    assert!(trash.exists(), "a trash folder deleted without the lock");
+    let created = catalog.create("other", settings());
+    match created {
+        Err(error) => assert!(
+            error
+                .to_string()
+                .contains("~lock can't be taken (no space left"),
+            "refused, but not said why: {error}"
+        ),
+        Ok(()) => panic!("created without the lock"),
+    }
+    assert!(
+        !root.join("other").exists(),
+        "a refused creation left its folder"
+    );
+    folder_lock_failing(false);
+    catalog
+        .create("other", settings())
+        .expect("created once the lock can be taken");
+    drop(catalog);
+    assert_eq!(after_a_start(dir.path(), "other"), Shown::Whole);
 }
 
 /// The failure a test's step stands for.

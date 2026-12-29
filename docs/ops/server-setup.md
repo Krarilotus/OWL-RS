@@ -24,7 +24,9 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
   NFS, where Linux emulates the lock in a way any other close of the file releases. Its folder
   `repositories/` has a lock of its own, `~lock`, so two data directories that share that folder
   (by a link, say) aren't served twice: the second server doesn't start, or can't create a
-  repository there, and its message names the folder.
+  repository there, and its message names the folder. Where `~lock` can't be taken (a full disk,
+  a folder the server may read but not write), the server starts as before, but deletes nothing
+  left there and creates no repository until it can.
 - Opening a store creates the data directory and any missing directory above it, and syncs
   each one's name. If a holding directory can't be synced (one this process can't read, for
   example), the open is refused, so create the data directory beforehand.
