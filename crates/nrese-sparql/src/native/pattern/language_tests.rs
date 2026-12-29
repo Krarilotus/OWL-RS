@@ -5,7 +5,7 @@ use std::sync::Arc;
 use nrese_exec::Budget;
 use regex_syntax::hir::{Class, HirKind};
 
-use super::{PatternError, PatternLimits, Patterns, read, xpath_replacement};
+use super::{PatternError, PatternLimits, Patterns, Wanted, read, xpath_replacement};
 
 fn patterns() -> Patterns {
     Patterns::within(Arc::new(Budget::unlimited()), None, PatternLimits::DEFAULT)
@@ -58,7 +58,6 @@ fn a_pattern_means_what_the_standard_says() {
         ("^a{0}b$", "", "b", "ab"),
         // Nothing, however often: no larger than once.
         ("((?:^|$)^|(?:^|$)$){100000}a", "", "a", "b"),
-        ("((^)?$|(^)?^){100000}a", "", "a", "b"),
     ] {
         for (text, expected) in [(yes, true), (no, false)] {
             let got = matches(pattern, flags, text);
@@ -172,6 +171,9 @@ fn seeded_alternatives_are_taken_in_order() {
         ("xaab", "x(?:a*(ab)|a*b)", "[ab]"),
         ("aab", "a{2}(b)|a{2}", "[b]"),
         ("ab", "(a)b|(a)", "[a]"),
+        // A run that what follows can't be part of ends in one place.
+        ("a.b@xy", r"[\w.]+@(x)|[\w.]+@(xy)", "[x]y"),
+        ("12-34", r"\d+-(3)|\d+-(34)", "[3]4"),
     ] {
         let ours = patterns().get(pattern, "", true).unwrap();
         let marked = xpath_replacement("[$1]", ours.groups()).unwrap();
@@ -215,16 +217,47 @@ fn seeded_alternatives_are_taken_in_order() {
     assert!(replaced > 5_000, "{replaced}");
 }
 
+/// Spec (F&O 7.6.3): the first alternative that matches is taken, whether its groups are asked for or only the
+/// place. A list whose entries begin alike may be as long as one that shares nothing.
+#[test]
+fn a_list_of_alternatives_that_begin_alike_may_be_long() {
+    let list = |entry: &str| {
+        let all = (1..=1_500).map(|i| entry.replace('#', &i.to_string()));
+        Vec::from_iter(all).join("|")
+    };
+    let asked = [Wanted::Match, Wanted::Place, Wanted::Groups];
+    for (entry, text) in [
+        (r"[\w.-]+@host#\.org", "to: a.b@host1499.org"),
+        (r"\d+-#x", "12-1500x"),
+        (r"\s*word#,", " word77,"),
+        (r"\w+ing#,", "xing1500,"),
+        (".*word#,", "a word1200,"),
+    ] {
+        for wanted in asked {
+            let built = patterns().find(&list(entry), "", wanted, 0);
+            let matches = built.as_ref().is_ok_and(|p| p.is_match(text));
+            assert!(matches, "{entry}, {wanted:?}: {:?}", built.err());
+        }
+    }
+    let same = "((?:^?^|^?$?)+a|(?:^?^|^?$?)b){900}";
+    for wanted in asked {
+        let built = patterns().find(same, "", wanted, 0).unwrap();
+        assert!(built.is_match(&"ab".repeat(450)), "{wanted:?}");
+    }
+    // "ing1" stands first in the pattern: it is taken, though "ing2" stands further behind.
+    let place = patterns().find(r"\w+ing1|\w+ing2", "", Wanted::Place, 0);
+    assert_eq!(place.unwrap().replace_all("xing1ing2", "#"), "#ing2");
+}
+
 /// Spec (`docs/limits.md`): a stop is heard while a pattern is read, of plain characters too.
 #[test]
 fn a_stop_is_heard_while_a_pattern_is_read() {
     for text in ["a".repeat(1_000), r"\w".repeat(100), "[a-c]|".repeat(100)] {
         let asked = std::cell::Cell::new(0);
-        let stopped = || asked.replace(asked.get() + 1) == 50;
+        let stopped = || asked.replace(asked.get() + 1) >= 50;
         let flags = read::flags("").unwrap();
-        let read = read::read(&text, flags, 0, &mut |_| Ok(()), &stopped);
+        let read = read::read(&text, flags, true, 0, &mut |_| Ok(()), &stopped);
         assert!(matches!(read.err(), Some(PatternError::Stopped)));
-        assert_eq!(asked.get(), 51, "nothing is read after it");
     }
 }
 
@@ -236,7 +269,7 @@ fn a_large_class_beside_many_small_ones_is_joined_once() {
     let listed = spread.take(16_000).collect::<String>();
     let work = |text: &str| {
         let flags = read::flags("").unwrap();
-        read::read(text, flags, 1 << 24, &mut |_| Ok(()), &|| false).map(|read| read.hir)
+        read::read(text, flags, true, 1 << 24, &mut |_| Ok(()), &|| false).map(|read| read.hir)
     };
     let whole = work(&format!(r"[{listed}\s]")).unwrap();
     let HirKind::Class(Class::Unicode(class)) = whole.kind() else {

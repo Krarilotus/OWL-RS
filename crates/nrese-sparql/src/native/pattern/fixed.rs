@@ -201,7 +201,14 @@ impl Shortened {
     /// All of the pattern but its first part; it takes no more than the whole.
     fn without_run(&self) -> Option<meta::Regex> {
         // What it takes was looked at for the whole.
-        let read = read::read(&self.written, self.flags, 0, &mut |_| Ok(()), &|| false);
+        let read = read::read(
+            &self.written,
+            self.flags,
+            false,
+            0,
+            &mut |_| Ok(()),
+            &|| false,
+        );
         let hir = read.ok()?.hir;
         let mut parts = Vec::new();
         parts_of(&hir, &mut parts);
@@ -248,7 +255,8 @@ fn before_fixed<'a>(two: &[&'a Hir]) -> Option<(&'a Repetition, &'a ClassUnicode
         .then_some((run, class, text))
 }
 
-fn holds(class: &ClassUnicode, c: char) -> bool {
+/// Whether `c` is in `class`.
+pub(super) fn holds(class: &ClassUnicode, c: char) -> bool {
     let ranges = class.ranges();
     let at = ranges.partition_point(|r| r.end() < c);
     ranges.get(at).is_some_and(|r| r.start() <= c)

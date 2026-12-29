@@ -11,6 +11,7 @@ use regex_syntax::hir::{
 use nrese_rdf::vocab::xsd;
 use nrese_sparql_syntax::algebra::{Expression, Function};
 
+use super::fixed::holds;
 use super::{PatternError, PatternLimit};
 
 /// How deep the parts of a pattern may nest: the library's recursions follow it.
@@ -43,12 +44,16 @@ pub(super) struct Read {
     pub hir: Hir,
     /// The groups of the pattern as it is written: in `(a){0}` too, which the library leaves out.
     pub groups: usize,
+    /// Whether alternatives that begin alike were kept whole, for the choice between them.
+    pub whole: bool,
 }
 
-/// Reads `text` within `work` steps, 0 for any number, and what it asks of `room`.
+/// Reads `text` within `work` steps, 0 for any number, and what it asks of `room`; `choice`: which of its
+/// alternatives matches counts, not only whether one does.
 pub(super) fn read(
     text: &str,
     flags: Flags,
+    choice: bool,
     work: usize,
     room: &mut dyn FnMut(usize) -> Result<(), PatternError>,
     stopped: &dyn Fn() -> bool,
@@ -62,12 +67,14 @@ pub(super) fn read(
         covered: COVERED + spare,
         ranges: 0,
         groups: 0,
+        choice,
+        whole: false,
         room,
         stopped,
     };
     let Node { hir, .. } = xpath::read(text, flags, DEEPEST, &mut reader)?;
-    let groups = reader.groups;
-    Ok(Read { hir, groups })
+    let (groups, whole) = (reader.groups, reader.whole);
+    Ok(Read { hir, groups, whole })
 }
 
 /// The longest pattern that [`construct`] looks at, uncharged: it keeps nothing of what it reads.
@@ -158,6 +165,8 @@ struct Reader<'a> {
     covered: usize,
     ranges: usize,
     groups: usize,
+    choice: bool,
+    whole: bool,
     room: &'a mut dyn FnMut(usize) -> Result<(), PatternError>,
     stopped: &'a dyn Fn() -> bool,
 }
@@ -198,8 +207,8 @@ impl Reader<'_> {
     }
 
     /// Any one of `branches`: neighbours that are classes become one, since each takes one character and
-    /// the same follows; and what all begin with is taken off them, where it matches in one way only. Else
-    /// it would choose between them: `a*(ab)|a*b` finds "ab" behind an `a` in "aab", `a*(?:(ab)|b)` its `b`.
+    /// the same follows; and what all begin with is taken off them. Where the choice counts, only as far as
+    /// that ends in one place: `a*(ab)|a*b` finds "ab" behind an `a` in "aab", `a*(?:(ab)|b)` its `b`.
     fn alternatives(&mut self, branches: Vec<Hir>) -> Result<Hir, PatternError> {
         let mut all: Vec<Hir> = Vec::with_capacity(branches.len());
         let mut run: Vec<ClassUnicodeRange> = Vec::new();
@@ -213,24 +222,17 @@ impl Reader<'_> {
         }
         all.extend(self.joined(&mut run)?);
         let shared = shared(&all);
-        let steady = match all.first().map(Hir::kind) {
-            Some(HirKind::Concat(parts)) => {
-                parts[..shared].iter().take_while(|p| is_steady(p)).count()
-            }
-            _ => 0,
+        let taken = match self.choice {
+            true => (0..shared)
+                .take_while(|&at| ends_in_one_place(&all, at))
+                .count(),
+            false => shared,
         };
-        if steady == 0 {
+        if taken == 0 {
             if shared > 0 {
-                // The library takes off whatever all begin with: this one, which never matches, has another
-                // beginning. Where all are empty it is too, so that repeating them stays repeating nothing.
-                let empty = |hir: &Hir| hir.properties().maximum_len() == Some(0);
-                all.push(match all.iter().all(empty) {
-                    true => Hir::concat(vec![
-                        Hir::look(hir::Look::WordAscii),
-                        Hir::look(hir::Look::WordAsciiNegate),
-                    ]),
-                    false => Hir::fail(),
-                });
+                // The library takes off whatever all begin with: this one, which never matches, has no beginning.
+                self.whole = true;
+                all.push(Hir::fail());
             }
             return Ok(Hir::alternation(all));
         }
@@ -239,7 +241,7 @@ impl Reader<'_> {
             let HirKind::Concat(mut parts) = hir.into_kind() else {
                 unreachable!("each has parts, or none are shared")
             };
-            rest.push(Hir::concat(parts.split_off(steady)));
+            rest.push(Hir::concat(parts.split_off(taken)));
             if front.is_empty() {
                 front = parts;
             }
@@ -259,14 +261,74 @@ impl Reader<'_> {
     }
 }
 
-/// Whether `hir` matches in one way at most, wherever it stands.
+/// Whether what all of `branches` have as part `at` ends in one place, wherever it begins: it is steady by
+/// itself, or a run of characters of which none can follow it.
+fn ends_in_one_place(branches: &[Hir], at: usize) -> bool {
+    let Some(shared) = part(&branches[0], at) else {
+        return false;
+    };
+    if is_steady(shared) {
+        return true;
+    }
+    let HirKind::Repetition(of) = shared.kind() else {
+        return false;
+    };
+    only(&of.sub).is_some_and(|run| {
+        let mut following = branches.iter().map(|branch| part(branch, at + 1));
+        following.all(|next| next.is_some_and(|next| begins_apart(next, &run)))
+    })
+}
+
+fn part(hir: &Hir, at: usize) -> Option<&Hir> {
+    match hir.kind() {
+        HirKind::Concat(parts) => parts.get(at),
+        _ => None,
+    }
+}
+
+/// Whether `hir` ends in one place at most, wherever it begins.
 fn is_steady(hir: &Hir) -> bool {
     match hir.kind() {
-        HirKind::Empty | HirKind::Literal(_) | HirKind::Class(_) | HirKind::Look(_) => true,
+        // However it matches, it ends where it begins.
+        _ if hir.properties().maximum_len() == Some(0) => true,
+        HirKind::Literal(_) | HirKind::Class(_) => true,
         HirKind::Repetition(of) => of.max == Some(of.min) && is_steady(&of.sub),
-        HirKind::Capture(group) => is_steady(&group.sub),
         HirKind::Concat(parts) => parts.iter().all(is_steady),
-        HirKind::Alternation(_) => false,
+        _ => false,
+    }
+}
+
+/// Whether `hir` begins with a character, and with none of `run`.
+fn begins_apart(hir: &Hir, run: &ClassUnicode) -> bool {
+    match hir.kind() {
+        HirKind::Literal(text) => {
+            let text = std::str::from_utf8(&text.0).ok();
+            let first = text.and_then(|text| text.chars().next());
+            first.is_some_and(|c| !holds(run, c))
+        }
+        HirKind::Class(Class::Unicode(class)) => {
+            let mut both = class.clone();
+            both.intersect(run);
+            both.ranges().is_empty()
+        }
+        HirKind::Repetition(of) => of.min > 0 && begins_apart(&of.sub, run),
+        HirKind::Capture(group) => begins_apart(&group.sub, run),
+        HirKind::Concat(parts) => parts.first().is_some_and(|first| begins_apart(first, run)),
+        HirKind::Alternation(all) => all.iter().all(|hir| begins_apart(hir, run)),
+        HirKind::Empty | HirKind::Look(_) | HirKind::Class(Class::Bytes(_)) => false,
+    }
+}
+
+/// The characters of which `hir` is one.
+fn only(hir: &Hir) -> Option<ClassUnicode> {
+    match hir.kind() {
+        HirKind::Class(Class::Unicode(class)) => Some(class.clone()),
+        HirKind::Literal(text) => {
+            let mut chars = std::str::from_utf8(&text.0).ok()?.chars();
+            let c = chars.next().filter(|_| chars.next().is_none())?;
+            Some(ClassUnicode::new([ClassUnicodeRange::new(c, c)]))
+        }
+        _ => None,
     }
 }
 

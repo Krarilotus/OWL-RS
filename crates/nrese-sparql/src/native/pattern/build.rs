@@ -6,7 +6,7 @@ use regex_automata::nfa::thompson::{self, WhichCaptures};
 use regex_syntax::hir::{self, Hir, HirKind, Look, literal::Extractor};
 
 use super::read::{self, Read};
-use super::{PatternError, PatternLimit};
+use super::{PatternError, PatternLimit, Wanted};
 
 /// The program, forwards; as much again backwards.
 pub(super) const PROGRAM: usize = 1 << 20;
@@ -41,24 +41,35 @@ pub(super) struct Built {
 }
 
 /// Builds `text` to a program of at most `program` bytes in each direction, within [`ceiling`] and what
-/// it asks of `room`, and within `work` steps for its classes, 0 for any number; `capture`: its groups are
-/// asked for.
+/// it asks of `room`, and within `work` steps for its classes, 0 for any number. One that is too large with
+/// its alternatives kept whole for the choice between them is built as the library reads it, which may choose
+/// another: a list of thousands that begin alike has an answer, mostly the same.
 pub(super) fn build(
     text: &str,
     flags: Flags,
-    capture: bool,
+    wanted: Wanted,
     program: usize,
     work: usize,
     room: &mut dyn FnMut(usize) -> Result<(), PatternError>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Built, PatternError> {
-    let Read { hir, groups } = read::read(text, flags, work, room, stopped)?;
-    if stopped() {
-        return Err(PatternError::Stopped);
+    let mut choice = wanted != Wanted::Match;
+    loop {
+        let Read { hir, groups, whole } = read::read(text, flags, choice, work, room, stopped)?;
+        if stopped() {
+            return Err(PatternError::Stopped);
+        }
+        let aided = text.len() <= AIDED || hir.properties().is_alternation_literal();
+        match library(&hir, wanted == Wanted::Groups, program, aided) {
+            Err(PatternError::Limit(PatternLimit::Program)) if whole && program >= PROGRAM => {
+                choice = false;
+            }
+            regex => {
+                let regex = regex?;
+                return Ok(Built { regex, hir, groups });
+            }
+        }
     }
-    let aided = text.len() <= AIDED || hir.properties().is_alternation_literal();
-    let regex = library(&hir, capture, program, aided)?;
-    Ok(Built { regex, hir, groups })
 }
 
 /// The library's pattern of `hir`, to a program of at most `program` bytes in each direction; `aided`: it

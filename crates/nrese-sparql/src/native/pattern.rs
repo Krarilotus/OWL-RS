@@ -216,14 +216,25 @@ impl Pattern {
     }
 }
 
-/// A pattern as a request writes it: its text, its flags, and whether its groups are asked for.
-type Written = (String, String, bool);
+/// What is asked of a pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Wanted {
+    /// Whether a text matches: any alternative will do.
+    Match,
+    /// Where: the first alternative that matches.
+    Place,
+    /// That, and what each group matched.
+    Groups,
+}
+
+/// A pattern as a request writes it: its text, its flags, and what is asked of it.
+type Written = (String, String, Wanted);
 /// What a request has of it: the pattern, or what is wrong with it, charged for its text.
 type Known = Result<Arc<Pattern>, (PatternError, Reservation)>;
 
 /// [`Written`], borrowed: a row looks its pattern up without a copy of it.
 #[derive(Hash)]
-struct Asked<'a>(&'a str, &'a str, bool);
+struct Asked<'a>(&'a str, &'a str, Wanted);
 
 impl Equivalent<Written> for Asked<'_> {
     fn equivalent(&self, key: &Written) -> bool {
@@ -332,7 +343,12 @@ impl Patterns {
         flags: &str,
         capture: bool,
     ) -> Result<Arc<Pattern>, PatternError> {
-        self.find(text, flags, capture, 0)
+        let wanted = if capture {
+            Wanted::Groups
+        } else {
+            Wanted::Match
+        };
+        self.find(text, flags, wanted, 0)
     }
 
     /// [`Self::get`], of a pattern that keeps its tables where fewer than `sharing` of the request do.
@@ -340,7 +356,7 @@ impl Patterns {
         &self,
         text: &str,
         flags: &str,
-        capture: bool,
+        wanted: Wanted,
         sharing: usize,
     ) -> Result<Arc<Pattern>, PatternError> {
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
@@ -348,7 +364,7 @@ impl Patterns {
         if self.stopped() {
             return Err(PatternError::Stopped);
         }
-        let asked = Asked(text, flags, capture);
+        let asked = Asked(text, flags, wanted);
         if let Some(known) = known.get(&asked) {
             let pattern = known.as_ref().map_err(|(error, _)| error.clone())?;
             self.keep_tables(pattern, sharing);
@@ -398,7 +414,7 @@ impl Patterns {
                 compiled => break compiled,
             }
         };
-        let written = || (text.to_owned(), flags.to_owned(), capture);
+        let written = || (text.to_owned(), flags.to_owned(), wanted);
         match compiled {
             Ok(pattern) => {
                 self.keep_tables(&pattern, sharing);
@@ -429,7 +445,7 @@ impl Patterns {
     /// then holds what it takes and `beside`.
     fn compile(
         &self,
-        &Asked(text, _, capture): &Asked<'_>,
+        &Asked(text, _, wanted): &Asked<'_>,
         flags: Flags,
         program: usize,
         mut held: Reservation,
@@ -442,7 +458,7 @@ impl Patterns {
         };
         let work = self.limits.work;
         let stopped = || self.stopped();
-        let built = build::build(text, flags, capture, program, work, &mut more, &stopped);
+        let built = build::build(text, flags, wanted, program, work, &mut more, &stopped);
         let build::Built { regex, hir, groups } = match built {
             Ok(built) => built,
             Err(error) => return Err((error, held)),
@@ -459,6 +475,7 @@ impl Patterns {
         // They are counted where they may be many: a state takes 24 bytes of the program at least.
         let program = regex.memory_usage();
         let slots = regex.group_info().slot_len();
+        let capture = wanted == Wanted::Groups;
         let mut rows = program * 2 / 3 * slots;
         if capture && rows > build::PROGRAM {
             rows = 16 * slots * build::states(&hir);
