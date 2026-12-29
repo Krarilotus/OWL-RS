@@ -161,8 +161,6 @@ pub struct MaterialisationReport {
     /// hierarchies, transitive and equivalence properties and equality, merging,
     /// consistency); zero for a commit.
     pub phases: nrese_reasoner::batch::Phases,
-    /// A commit's: [`nrese_reasoner::engine::Maintenance::unstored`].
-    pub(crate) unstored: bool,
     /// What a commit's maintenance did, in counts (zero for a rematerialisation).
     pub work: nrese_reasoner::delta::policy::Counts,
 }
@@ -228,7 +226,6 @@ pub(crate) fn apply_delta(
         violations_at_least: !done.violations.complete(),
         rounds: done.rounds,
         elapsed: started.elapsed(),
-        unstored: done.unstored,
         work: done.work,
         ..MaterialisationReport::default()
     }

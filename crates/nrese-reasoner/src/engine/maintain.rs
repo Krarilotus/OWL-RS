@@ -242,9 +242,6 @@ pub struct Maintenance {
     /// (an `owl:sameAs` with a literal subject): dropped as no store holds it, so a later
     /// commit's statements miss its copies. Its absence says nothing of the state before.
     pub literal_equality: bool,
-    /// The change derived a fact no store holds (a literal typed by a range), or was rebuilt, which
-    /// doesn't tell: what goes on from the state it leaves can miss a clash through such a fact.
-    pub unstored: bool,
 }
 
 /// Whether `base` holds an inverse property expression (`_:x owl:inverseOf :p`), OWL 2's
@@ -636,8 +633,6 @@ pub fn maintain_with(
     // A first load's facts no store holds are among them (above).
     let mut literal_equality =
         (update.insert.iter()).any(|&fact| super::equates_literal(fact, program.same_as));
-    let mut unstored = (update.insert.iter())
-        .any(|&fact| !storable(fact) && !fact.into_iter().any(crate::lists::internal));
     // A change after which an axiom's list is read otherwise (left out where it was read, or
     // read where it was left out): the delta can't follow the rules it gave or gives, so the
     // change is rebuilt and judged by the rebuild's report. A list left out before and after,
@@ -701,7 +696,6 @@ pub fn maintain_with(
     }
     let mut rebuilt_violations = None;
     if rebuild {
-        unstored = true;
         let mut closure = match rebuilt.take() {
             Some(closure) => closure,
             None => super::materialise_with(program, &tx.pending_snapshot(), operation, memory)?,
@@ -777,7 +771,6 @@ pub fn maintain_with(
         work: update.policy,
         rebuilt_violations,
         literal_equality,
-        unstored,
     })
 }
 

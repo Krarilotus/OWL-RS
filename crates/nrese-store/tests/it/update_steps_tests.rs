@@ -397,11 +397,12 @@ fn a_request_reads_and_keeps_what_one_rule_of_equality_gives() {
     );
 }
 
-/// An operation may take back what an earlier one said, with a clause between them that had to be told.
-/// Then the request leaves what its net change leaves, also where an inference rests on a fact no
-/// store holds (here: that `1` is an integer), which can't be derived again.
+/// What a request leaves is what its net change leaves, whatever a clause within it had to be told:
+/// also where an inference rests on a fact no store holds (here: that `1` is an integer), which can't
+/// be derived again. So with a change taken back, a fact moved to another graph, and a second ground
+/// that came and went.
 #[test]
-fn a_change_taken_back_leaves_what_was_there() {
+fn a_request_leaves_what_its_net_change_leaves() {
     let restriction = ":p rdfs:range xsd:integer . \
         :R owl:onProperty :p ; owl:someValuesFrom xsd:integer ; rdfs:subClassOf :C . :x :p 1";
     let clash = ":p rdfs:domain :C ; rdfs:range :A . :q rdfs:range :B . :A owl:disjointWith :B";
@@ -436,6 +437,38 @@ fn a_change_taken_back_leaves_what_was_there() {
             assert_eq!(after, before, "{beside}{there}");
         }
     }
+    // The fact moves to `:g`; the intersection it is a premise of stays.
+    let pipeline = open(ReasoningMode::Owl2Rl, false, "");
+    let both = ":H owl:intersectionOf (:R :F) . :x a :F";
+    update(
+        &pipeline,
+        &format!("INSERT DATA {{ {restriction} . {both} }}"),
+    )
+    .unwrap();
+    let moved = "DELETE DATA { :x a :F } ; \
+        INSERT { GRAPH :g { :x a :F } } WHERE { OPTIONAL { :x a :H } }";
+    update(&pipeline, moved).unwrap();
+    let rows = statements(&pipeline);
+    for class in ["R", "H"] {
+        let held =
+            |row: &String| row.contains(&format!("http://e/{class}\"")) && row.contains("e/x\"");
+        assert!(rows.iter().any(held), "{class}: {rows:#?}");
+    }
+    // `:x a :R` holds without the domain that came to say it too, and so the clash.
+    let axioms = ":R owl:disjointWith :B . :q rdfs:domain :R";
+    let pipeline = open(ReasoningMode::Owl2Rl, false, "");
+    update(
+        &pipeline,
+        &format!("INSERT DATA {{ {restriction} . {axioms} }}"),
+    )
+    .unwrap();
+    let clash = "INSERT DATA { :x :q :y } ; \
+        DELETE { :q rdfs:domain :R } INSERT { :x a :B } WHERE { :x a :R }";
+    let refused = update(&pipeline, clash);
+    assert!(
+        matches!(refused, Err(MutationError::Rejected(_))),
+        "{refused:?}"
+    );
 }
 
 /// A literal's class is a fact no store holds: one that an operation derives still clashes with what

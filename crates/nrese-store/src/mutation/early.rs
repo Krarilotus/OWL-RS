@@ -9,15 +9,13 @@
 //!
 //! - **Only where the clause may read what moved.** The ground rules say what a change can move
 //!   ([`Program::moved_by`]); a clause that reads none of it needs no run.
-//! - **Judged as a whole.** Only the state the request ends in is judged. Where every early run
-//!   found nothing, nothing was introduced up to its state, and the commit goes on from there; one
-//!   that found something is forgotten, and the commit works from the base. So a request may
-//!   break a rule between two operations. The same where it took back a change of its own: what the
-//!   change moved and maintenance can't bring back (a premise no store holds) is as it was.
+//! - **For the clauses alone.** The commit's own run starts from the base, over the whole request, as
+//!   if none had run before it. So what a request leaves and whether it is accepted rest on its net
+//!   change, and it may break a rule between two operations.
 
 use std::sync::Arc;
 
-use nrese_engine::{EngineError, ReadModel, Snapshot, Transaction};
+use nrese_engine::{EngineError, Snapshot, Transaction};
 use nrese_exec::Budget;
 use nrese_rdf::NamedNodeRef;
 use nrese_reasoner::delta::Interrupted;
@@ -90,9 +88,6 @@ struct Left {
     /// The asserted changes it knows ([`Transaction::changes_since`]).
     mark: usize,
     ground: Option<Arc<GroundProgram>>,
-    /// No run up to here introduced a violation, left a list out, equated a literal or derived a
-    /// fact no store holds.
-    clean: bool,
 }
 
 /// The early runs of one request.
@@ -100,8 +95,6 @@ pub(super) struct EarlyRuns {
     /// The base's ground program, where it is at hand.
     ground: Option<Arc<GroundProgram>>,
     last: Option<Left>,
-    /// The net asserted changes the first run found, and the mark it left.
-    first: (usize, usize),
     /// What the asserted changes since the last run may have moved, of those up to `asked`.
     reach: Reach,
     asked: Option<usize>,
@@ -112,7 +105,6 @@ impl EarlyRuns {
         Self {
             ground,
             last: None,
-            first: (0, 0),
             reach: Reach::default(),
             asked: None,
         }
@@ -135,28 +127,22 @@ impl EarlyRuns {
         let last = self.last.take();
         let before =
             (last.as_ref()).map_or_else(|| self.ground.clone(), |last| last.ground.clone());
-        let (violations, report, ground, literal) = match &last {
+        let ground = match &last {
             Some(last) => last.go_on(step, tx)?,
             None => {
-                let done = step.run(before.as_deref(), tx)?;
+                let (_, _, ground, _) = step.run(before.as_deref(), tx)?;
                 tx.take_over_inferred();
-                done
+                ground
             }
         };
-        let found =
-            !violations.consistent() || report.diagnostics_total > 0 || literal || report.unstored;
         let state = tx.pending_snapshot_within(budget)?;
         let mark = tx.follow_changes();
-        if last.is_none() {
-            self.first = (net_changes(tx), mark);
-        }
         self.reach = Reach::default();
         self.asked = Some(mark);
         self.last = Some(Left {
             state,
             mark,
             ground: ground.or(before),
-            clean: !found && last.map_or(step.base_consistent, |last| last.clean),
         });
         Ok(())
     }
@@ -193,44 +179,29 @@ impl EarlyRuns {
         !self.reach.is_empty() && may_read(pattern, tx, &self.reach)
     }
 
-    /// The commit's own step over the whole request, in `tx`: as [`apply_delta`] from the base,
-    /// whose ground program `ground` is.
+    /// The commit's own step over the whole request, in `tx`: [`apply_delta`] from the base, whose
+    /// ground program `ground` is.
     pub(super) fn finish(
         self,
         step: &Step<'_>,
         ground: Option<&GroundProgram>,
         tx: &mut Transaction<'_>,
     ) -> Result<Done, Stopped> {
-        // Each change since the first run is still there, so none was taken back.
-        let (found, mark) = self.first;
-        let all_stand = net_changes(tx) == found + tx.changes_since(mark).len();
-        let Some(last) = self.last.filter(|last| last.clean && all_stand) else {
+        if self.last.is_some() {
             tx.forget_inferred();
-            return Ok(step.run(ground, tx)?);
-        };
-        let (violations, mut report, changed, literal) = last.go_on(step, tx)?;
-        // Of the whole request, not of its last run. One that is stated now isn't counted as gone.
-        let gone = (tx.inferred_deleted())
-            .filter(|fact| !tx.contains_in(ReadModel::Asserted, &fact.in_default_graph()));
-        report.inferred_deleted = gone.count() as u64;
-        report.inferred_inserted = tx.inferred_pending().0 as u64;
-        let regrounded = last
-            .ground
-            .filter(|now| !ground.is_some_and(|before| std::ptr::eq(Arc::as_ptr(now), before)));
-        Ok((violations, report, changed.or(regrounded), literal))
+        }
+        Ok(step.run(ground, tx)?)
     }
-}
-
-/// How many quads `tx` asserts anew or retracts.
-fn net_changes(tx: &Transaction<'_>) -> usize {
-    let (inserted, deleted) = tx.pending();
-    inserted + deleted
 }
 
 impl Left {
     /// `step` over this state and what `tx` was given since: what it changes of the inferred
-    /// statements, `tx` gets.
-    fn go_on(&self, step: &Step<'_>, tx: &mut Transaction<'_>) -> Result<Done, Stopped> {
+    /// statements, `tx` gets. The ground program, where it changed.
+    fn go_on(
+        &self,
+        step: &Step<'_>,
+        tx: &mut Transaction<'_>,
+    ) -> Result<Option<Arc<GroundProgram>>, Stopped> {
         let mut since = tx.uncommitted_over(&self.state);
         since.charge_pending_to(Arc::clone(step.memory))?;
         for &(quad, added) in tx.changes_since(self.mark) {
@@ -239,7 +210,7 @@ impl Left {
                 false => since.try_remove_encoded(quad)?,
             };
         }
-        let done = step.run(self.ground.as_deref(), &mut since)?;
+        let (_, _, ground, _) = step.run(self.ground.as_deref(), &mut since)?;
         for fact in since.inferred_deleted() {
             tx.remove_inferred(fact);
         }
@@ -247,7 +218,7 @@ impl Left {
             tx.insert_inferred(fact);
         }
         tx.settle_inferred_since(self.mark);
-        Ok(done)
+        Ok(ground)
     }
 }
 
