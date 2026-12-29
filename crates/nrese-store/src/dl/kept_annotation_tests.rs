@@ -88,8 +88,8 @@ fn w1(extra: &str) -> (Arc<StoreService>, Snapshot, Snapshot) {
             "nothing left out",
             PublicationBasis::left_out(&full) == Some(None),
         ),
-        ("the snapshot equates two terms", equal_terms(&full)),
-        ("the reader's view doesn't", !equal_terms(&support)),
+        ("the snapshot equates two terms", equal_terms(&full, None)),
+        ("the reader's view doesn't", !equal_terms(&support, None)),
         ("the view is published", support.shared_state().is_some()),
         (
             "the view's statements",
@@ -116,6 +116,8 @@ fn after_a_publications_first_read_its_reads_probe_no_asserted_statement() {
                 true => Revision::View {
                     base: &full,
                     snapshot: &support,
+                    facts: None,
+                    memory: None,
                 },
                 false => Revision::Committed(&full),
             };
@@ -157,6 +159,8 @@ fn a_reader_by_support_and_a_reader_of_every_graph_are_each_told_their_own_mark(
         let by_support = Revision::View {
             base: &full,
             snapshot: &support,
+            facts: None,
+            memory: None,
         };
         let every_graph = Revision::Committed(&full);
         let order = match first {
@@ -233,6 +237,8 @@ fn a_pending_state_neither_keeps_nor_takes_its_publications_decision() {
             snapshot: &pending,
             deletes: false,
             cancel: &CancellationToken::new(),
+            facts: None,
+            memory: None,
         };
         let read = |at: Revision<'_>| {
             let told = reads_differently(&store, at);
@@ -457,6 +463,8 @@ fn a_kept_decision_is_told_as_deciding_anew_tells_after_each_event() {
         let by_support = support.as_ref().map(|snapshot| Revision::View {
             base: &full,
             snapshot,
+            facts: None,
+            memory: None,
         });
         let reads = [
             ("every graph", Some(Revision::Committed(&full))),
@@ -480,6 +488,27 @@ fn a_kept_decision_is_told_as_deciding_anew_tells_after_each_event() {
     );
 }
 
+/// Spec (docs/spec/reasoning-semantics.md: an answer isn't `complete` while a list axiom is left
+/// out): a version still held that leaves none out says so after a later commit that does, first
+/// asked then, and so does a reader's view of it.
+#[test]
+fn a_held_version_isnt_told_of_a_list_a_later_commit_leaves_out() {
+    let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+    let writes = pipeline(&store, ReasoningMode::Owl2Rl);
+    commit(&writes, "INSERT DATA { :rex :p :b }");
+    let held = store.engine().snapshot();
+    let view = store.read_snapshot(Some(&reader_by_support())).unwrap();
+    commit(
+        &writes,
+        "INSERT DATA { :q owl:propertyChainAxiom _:l . \
+         _:l <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> :r }",
+    );
+    let latest = store.engine().snapshot();
+    let told = [(&held, &held), (&held, &view), (&latest, &latest)]
+        .map(|read| list_left_out(&store, read, None));
+    assert_eq!(told, [false, false, true], "held, a view of it, the latest");
+}
+
 /// Spec: an answer kept with a version is one read to its end. What a snapshot with a read
 /// budget works out, which the budget may have cut off, is told to that snapshot alone,
 /// whichever asks first; it takes no kept answer either.
@@ -495,12 +524,8 @@ fn a_snapshot_with_a_read_budget_neither_leaves_nor_takes_a_kept_answer() {
         let budget = Arc::new(nrese_exec::Budget::unlimited());
         let budgeted = version.reading_within(budget).expect("room for its state");
         let ask = |snapshot: &Snapshot, answer: &'static str| {
-            of_the_version(
-                snapshot,
-                None,
-                |b| &b.key_without_property,
-                |_| Some(answer.to_owned()),
-            )
+            let facts = facts_of(snapshot, None);
+            once(&facts.key_without_property, || Some(answer.to_owned()))
         };
         if budgeted_first {
             assert_eq!(ask(&budgeted, "cut off").as_deref(), Some("cut off"));
@@ -543,13 +568,7 @@ fn a_header_property_is_sought_no_further_than_the_header_that_states_it() {
     let first = first
         .trim_matches(['<', '>'])
         .trim_start_matches("urn:test:");
-    let kept = || {
-        PublicationBasis::of(&version)
-            .unwrap()
-            .headers
-            .get()
-            .is_some()
-    };
+    let kept = || facts_of(&version, None).headers.get().is_some();
     let (told, steps) = read(first);
     assert!(
         told && steps <= 20 && !kept(),

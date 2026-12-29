@@ -1218,7 +1218,7 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
         &crate::ReadScope::of(None),
         &memory,
         &cancel,
-        |snapshot| {
+        |(snapshot, _)| {
             Ok(store
                 .status_outside_dl(&prepared, None, Revision::Committed(snapshot), None)
                 .into_report())
@@ -1247,7 +1247,7 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
         &restricted,
         &memory,
         &cancel,
-        |snapshot| {
+        |(snapshot, _)| {
             Ok(store
                 .status_outside_dl(&prepared, None, Revision::Committed(snapshot), None)
                 .into_report())
@@ -1823,7 +1823,7 @@ fn a_readers_pending_view_scans_a_key_through_an_alias_of_has_key() {
         &reader,
         &memory,
         &CancellationToken::new(),
-        scan,
+        |(view, _)| scan(view),
     ))
     .expect("the reader's pending view");
     let full = store.engine.snapshot();

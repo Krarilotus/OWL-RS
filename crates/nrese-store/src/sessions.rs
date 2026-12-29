@@ -28,6 +28,7 @@ use nrese_engine::Snapshot;
 use nrese_exec::{Budget, BudgetExceeded};
 
 use crate::ReadScope;
+use crate::reader_facts::ReaderFacts;
 use crate::statements::{StatementOp, StatementOps, StatementsRequest};
 
 /// How long an untouched session lives.
@@ -44,6 +45,9 @@ struct Session {
     view: Option<View>,
 }
 
+/// The data as a transaction's operations leave it, and what it told its reader so far.
+pub(crate) type Pending = (Snapshot, Arc<ReaderFacts>);
+
 /// The data as a session's operations leave it, and what it was computed from.
 struct View {
     /// The committed data the operations were applied to.
@@ -56,6 +60,8 @@ struct View {
     /// rules had been set when its base was published.
     epoch: u64,
     snapshot: Snapshot,
+    /// What the data told its reader so far.
+    facts: Arc<ReaderFacts>,
 }
 
 /// The open sessions of one store.
@@ -249,7 +255,7 @@ impl Sessions {
         scope: &ReadScope,
         request: &StatementsRequest,
         epoch: u64,
-    ) -> Option<Snapshot> {
+    ) -> Option<Pending> {
         let id = request.session.as_deref()?;
         let open = self.lock();
         let view = open.get(id)?.view.as_ref()?;
@@ -257,7 +263,7 @@ impl Sessions {
             && view.ops == request.ops.len()
             && view.scope == *scope
             && view.epoch == epoch)
-            .then(|| view.snapshot.clone())
+            .then(|| (view.snapshot.clone(), Arc::clone(&view.facts)))
     }
 
     /// Keeps `snapshot`, the data as `request` leaves `base` under the rules set `epoch`
@@ -268,7 +274,7 @@ impl Sessions {
         base: Snapshot,
         scope: &ReadScope,
         request: &StatementsRequest,
-        snapshot: Snapshot,
+        (snapshot, facts): Pending,
         epoch: u64,
         current: u64,
     ) {
@@ -287,6 +293,7 @@ impl Sessions {
                 scope: scope.clone(),
                 epoch,
                 snapshot,
+                facts,
             });
         }
     }
@@ -350,7 +357,7 @@ mod tests {
                 snapshot.clone(),
                 &ReadScope::All,
                 &request,
-                view,
+                (view, Arc::default()),
                 epoch,
                 current,
             );

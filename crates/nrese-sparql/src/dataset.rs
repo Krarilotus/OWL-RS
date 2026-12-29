@@ -228,38 +228,6 @@ impl<'a> ReadableGraphs<'a> {
             sought.as_mut()?.next()
         })
     }
-
-    /// The first `wanted` one of the asserted statements in these graphs with `predicate`, by
-    /// object, as a scan over every graph has them.
-    pub fn first(
-        &self,
-        predicate: TermId,
-        mut wanted: impl FnMut(&EncodedQuad) -> bool,
-    ) -> Option<EncodedQuad> {
-        let mut pattern = QuadPattern::all();
-        pattern.predicate = Some(predicate);
-        let mut others = 0;
-        for statement in self.scan(&pattern, GraphSelector::Any) {
-            if self.has(statement.graph) {
-                if wanted(&statement) {
-                    return Some(statement);
-                }
-                continue;
-            }
-            others += 1;
-            if self.past(others) {
-                // Each graph's own first, read no further than the least found before it.
-                let own = self.each().filter(|&g| self.holds(&pattern, g));
-                return own.fold(None, |least: Option<EncodedQuad>, g| {
-                    (self.scan(&pattern, GraphSelector::Exact(g)))
-                        .take_while(|q| least.is_none_or(|least| q.object < least.object))
-                        .find(&mut wanted)
-                        .or(least)
-                });
-            }
-        }
-        None
-    }
 }
 
 /// The default graph merged from `ids` (sorted, each once): nothing, the store's default

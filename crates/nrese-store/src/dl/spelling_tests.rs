@@ -25,12 +25,15 @@ fn own<'a>(
     prepared: &'a PreparedQuery,
     snapshot: &'a Snapshot,
     memory: &nrese_exec::Envelope,
-) -> Option<ReadableGraphs<'a>> {
+) -> Option<Own<'a>> {
     let resources = nrese_sparql::Resources {
         memory: memory.clone(),
         ..Default::default()
     };
-    (prepared.access()).map(|access| ReadableGraphs::new(snapshot, access, resources))
+    (prepared.access()).map(|access| Own {
+        graphs: ReadableGraphs::new(snapshot, access, resources),
+        facts: Arc::default(),
+    })
 }
 
 const OBJECTS: &str = "SELECT DISTINCT ?o WHERE { <urn:s> <urn:p> ?o }";
@@ -183,6 +186,10 @@ fn spelling_evidence_for_a_subject_join_depends_on_literal_aliases() {
     let restricted = query(
         join,
         Some(GraphAccess {
+            patterns: GraphPatterns {
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             ..GraphAccess::default()
         }),

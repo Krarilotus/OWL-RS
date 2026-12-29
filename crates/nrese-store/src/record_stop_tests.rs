@@ -50,15 +50,24 @@ fn after_a_read_stopped_in_its_record_check_the_sessions_next_read_takes_the_rec
         let (latest, scope) = (store.engine().snapshot(), ReadScope::of(None));
         let (memory, cancel) = (nrese_exec::Envelope::unlimited(), CancellationToken::new());
         let base = latest.clone();
-        store.with_pending(latest, &pending(id), &scope, &memory, &cancel, |snapshot| {
-            let at = crate::dl::query::Revision::Pending {
-                base: &base,
-                snapshot,
-                deletes: false,
-                cancel: &cancel,
-            };
-            Ok(crate::dl::query::PendingAnswers::plain(&store, at))
-        })
+        store.with_pending(
+            latest,
+            &pending(id),
+            &scope,
+            &memory,
+            &cancel,
+            |(snapshot, _)| {
+                let at = crate::dl::query::Revision::Pending {
+                    base: &base,
+                    snapshot,
+                    deletes: false,
+                    cancel: &cancel,
+                    facts: None,
+                    memory: None,
+                };
+                Ok(crate::dl::query::PendingAnswers::plain(&store, at))
+            },
+        )
     };
     let never_stopped = open();
     read(&never_stopped, &CancellationToken::new()).unwrap();

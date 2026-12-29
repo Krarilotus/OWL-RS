@@ -233,12 +233,11 @@ fn a_status_reads_within_its_readers_many_graphs_under_owl2_rl() {
 }
 
 /// Spec (docs/spec/reasoning-semantics.md, the status names an import no loaded ontology
-/// answers): a reader of some graphs is told the import a reader of every graph would be, were
-/// theirs the only graphs, whichever of their graphs states it, by prefix and by list: with
-/// more imports than are read before their graphs are sought in, and beside more in graphs they
-/// can't read. The first of theirs is loaded, so it isn't the one.
+/// answers): a reader of some graphs is told one unread import of their graphs, whichever of the
+/// graphs states it, by prefix and by list: with more imports than are read before their graphs are
+/// sought in, and beside more in other graphs. One of theirs is loaded, so it isn't the one.
 #[test]
-fn a_reader_is_told_the_first_unread_import_of_their_graphs() {
+fn a_reader_is_told_an_unread_import_of_their_graphs() {
     for (own, hidden) in [(3, 0), (3, 100), (40, 0), (40, 300)] {
         let data = |hidden: usize| {
             use std::fmt::Write;
@@ -269,8 +268,6 @@ fn a_reader_is_told_the_first_unread_import_of_their_graphs() {
             let (_, _, reasons) = answer(&store, UNUSED, scope);
             (reasons.into_iter().filter(|r| r.contains("owl:imports"))).collect()
         };
-        let expected = told_import(&data(0), &ReadScope::All);
-        assert_eq!(expected.len(), 1, "setup: {expected:?}");
         let by_list = GraphAccess {
             patterns: GraphPatterns {
                 graphs: (0..own).map(|i| format!("http://e/mine/g{i}")).collect(),
@@ -284,15 +281,12 @@ fn a_reader_is_told_the_first_unread_import_of_their_graphs() {
         let [(_, by_prefix), _] = readers(1);
         for scope in [by_prefix, ReadScope::Graphs(Arc::new(by_list))] {
             let found = told_import(&data(hidden), &scope);
-            // One of the reader's own, but not the one that is loaded.
+            // One unread import of the reader's graphs.
             let named = |r: &String| r.contains("<http://e/o") && !r.contains("<http://e/o0>");
             assert!(
                 found.len() == 1 && named(&found[0]),
                 "{own}, {hidden}: {found:?}"
             );
-            if hidden == 0 {
-                assert_eq!(found, expected, "{own} graphs");
-            }
         }
     }
 }

@@ -335,7 +335,7 @@ impl StoreService {
                 crate::dl::query::certify_report(
                     Some(&mut status),
                     (query, &reads),
-                    Some(snapshot),
+                    Some((basis, snapshot)),
                     false,
                     self,
                     None,
