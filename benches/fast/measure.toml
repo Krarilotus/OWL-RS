@@ -384,6 +384,14 @@ passes = 4
 seconds = 5.9
 power = 0.777
 
+[case.mem-load-2g-disk]
+# By hand: not calibrated, only a pass's time is known.
+seconds = 11.0
+
+[case.mem-load-2g-spill]
+# By hand: not calibrated, only a pass's time is known.
+seconds = 19.0
+
 [case.mem-reason-2g]
 repeat = 2
 noise = 0.0059
