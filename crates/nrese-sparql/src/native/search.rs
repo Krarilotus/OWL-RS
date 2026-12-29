@@ -377,7 +377,8 @@ fn owned(triples: &[TriplePattern], call: fn(&TriplePattern) -> bool) -> HashMap
 }
 
 /// Puts each option right behind its search: a value put in may give two nodes one name, and then only the order says
-/// which is whose ([`owned`]). Not beside a statement that a value may make an option, nor where a search has two alike.
+/// which is whose ([`owned`]). Not beside a statement that a value may make an option, nor where a search has two alike:
+/// then none of that vocabulary's.
 pub(super) fn in_place(pattern: &mut Cow<'_, GraphPattern>, ctx: &Context<'_>) {
     fn named(t: &TriplePattern) -> bool {
         let index = |name: &str| !matches!(name, "score" | "snippet");
@@ -390,15 +391,20 @@ pub(super) fn in_place(pattern: &mut Cow<'_, GraphPattern>, ctx: &Context<'_>) {
             NodeMut::Pattern(GraphPattern::Bgp { patterns }) => {
                 let mut owned = owned(patterns, named);
                 owned.retain(|&at, _| bds(&patterns[at]) != Some("search")); // an IRI's: no option
-                let kind = |(&at, &call): (&usize, &usize)| (call, &patterns[at].predicate);
-                let sole = owned.iter().map(kind).collect::<HashSet<_>>().len();
                 let other = |n: &NamedNode| !names_search(n.as_str()) || names_call(n.as_str());
-                let may = |t: &&TriplePattern| !matches!(&t.predicate, NamedNodePattern::NamedNode(n) if other(n));
-                if patterns.iter().filter(may).count() == sole {
-                    let mut all: Vec<_> = (0..).zip(std::mem::take(patterns)).collect();
-                    all.sort_by_key(|(at, _)| owned.get(at).map_or((*at, false), |n| (*n, true)));
-                    patterns.extend(all.into_iter().map(|(_, triple)| triple));
+                for lucene in [false, true] {
+                    let of = |t: &TriplePattern| luc(t).is_some() == lucene;
+                    let kind = |(&at, &call): (&usize, &usize)| (call, &patterns[at].predicate);
+                    let own = owned.iter().filter(|(at, _)| of(&patterns[**at]));
+                    let sole = own.map(kind).collect::<HashSet<_>>().len();
+                    let may = |t: &&TriplePattern| !matches!(&t.predicate, NamedNodePattern::NamedNode(n) if other(n) || !of(t));
+                    if patterns.iter().filter(may).count() != sole {
+                        owned.retain(|&at, _| !of(&patterns[at]));
+                    }
                 }
+                let mut all: Vec<_> = (0..).zip(std::mem::take(patterns)).collect();
+                all.sort_by_key(|(at, _)| owned.get(at).map_or((*at, false), |n| (*n, true)));
+                patterns.extend(all.into_iter().map(|(_, triple)| triple));
                 return;
             }
             NodeMut::Pattern(pattern) => pattern.children_mut(),

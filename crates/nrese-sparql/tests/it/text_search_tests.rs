@@ -2237,6 +2237,49 @@ fn each_of_two_searches_of_one_node_has_its_own_options() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec: the same beside searches of the other vocabulary, whose options are none of theirs: a second `bds:rank` there
+/// leaves its first variable unbound, and a second `luc:score` is a stored statement.
+#[test]
+fn two_options_alike_change_nothing_for_the_searches_of_the_other_vocabulary() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> .
+         ex:a ex:l \"alpha\", \"beta gamma delta\", \"one two three\" .
+         ex:a <http://www.ontotext.com/owlim/lucene#score> 7 .
+         ex:b ex:l \"beta\", \"one\" .",
+    );
+    let relevance =
+        "SELECT ?r { ?l bds:search \"one\" ; bds:relevance ?r FILTER(?l = \"one two three\") }";
+    let one = rows(&engine, relevance, &QueryOptions::default())
+        .concat()
+        .concat();
+    assert_ne!(one, "1", "the other search's");
+    let beside =
+        "VALUES (?x ?y) { (ex:a ex:a) } LATERAL { ?x luc:idx \"alpha\" . ?y luc:idx \"beta\" .
+                  ?x luc:score ?r . ?l bds:search \"alpha\" ; bds:rank ?u, ?v }";
+    let wrong = wrong_answers(
+        &engine,
+        &[
+            (
+                "two luc searches beside a doubled rank",
+                &format!("SELECT ?r ?u ?v {{ {beside} }}"),
+                &[&["1", "-", "1"]],
+            ),
+            (
+                "the same, a FILTER on the score",
+                &format!("SELECT ?r ?v {{ {beside} FILTER(?r = 1) }}"),
+                &[&["1", "1"]],
+            ),
+            (
+                "two bds searches beside a doubled score",
+                "SELECT ?r ?t ?u ?v { ?l bds:search \"one\", \"two\" ; bds:relevance ?r, ?t .
+                 ex:a luc:idx \"alpha\" ; luc:score ?u, ?v }",
+                &[&[one.as_str(), "1", "1", "7"]],
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Spec: the same in an update's WHERE (SPARQL 1.1 Update §3.1.3): the first search's score, written behind both.
 #[test]
 fn an_update_s_searches_keep_their_own_scores_where_a_value_makes_their_nodes_one() {
