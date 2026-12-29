@@ -2063,6 +2063,7 @@ fn each_of_two_searches_of_one_node_has_its_own_options() {
     let engine = engine_of(
         "@prefix ex: <http://example.com/> .
          ex:a ex:l \"alpha\", \"beta gamma delta\", \"one two three\" .
+         ex:a <http://www.ontotext.com/owlim/lucene#snippet> ex:c .
          ex:b ex:l \"alpha\", \"beta\", \"one\" .",
     );
     let score = |word: &str| {
@@ -2132,6 +2133,24 @@ fn each_of_two_searches_of_one_node_has_its_own_options() {
                 "SELECT ?r { VALUES ?x { ex:a } LATERAL {
                  ex:a luc:idx \"alpha\" . ?x luc:score ?r . ex:a luc:idx \"beta\" } }",
                 &[&[both[0]]],
+            ),
+            (
+                "luc, two scores of one search before both, its node from outside",
+                "SELECT ?r ?t { VALUES ?x { ex:a } LATERAL {
+                 ?x luc:score ?r, ?t . ex:a luc:idx \"alpha\" . ?x luc:idx \"beta\" } }",
+                &[],
+            ),
+            (
+                "luc, the same, the other search first and its node from outside too",
+                "SELECT ?r ?t { VALUES (?x ?z) { (ex:a ex:a) } LATERAL {
+                 ?x luc:score ?r, ?t . ?z luc:idx \"beta\" . ?x luc:idx \"alpha\" } }",
+                &[],
+            ),
+            (
+                "luc, a statement that is no search before the score's own",
+                "SELECT ?r { VALUES ?x { ex:a } LATERAL { ex:a luc:idx \"alpha\" . ?x luc:snippet ex:c .
+                 ex:a luc:idx \"beta\" . ?x luc:score ?r } }",
+                &[&[both[1]]],
             ),
             (
                 "luc, a search of a list's first item that is a bds search's node too",

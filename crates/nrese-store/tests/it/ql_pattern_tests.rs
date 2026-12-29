@@ -3288,3 +3288,92 @@ fn a_vector_search_keeps_no_label_apart_at_a_bind() {
         }
     }
 }
+
+/// Spec: a value that a `LATERAL` puts in is read as if it were written there (docs/ops/http-api.md, Full-text search), so
+/// a search with two scores answers as the query with the values in it. And what is no search, a stored statement with a
+/// predicate of the vocabulary, changes nothing between searches that have one score each. Each in any order.
+#[test]
+fn a_value_put_in_leaves_two_searches_the_scores_they_have_with_it_written() {
+    let luc = "http://www.ontotext.com/owlim/lucene#";
+    let labels = [("a", "alpha"), ("a", "beta gamma delta"), ("b", "beta")];
+    let labels =
+        labels.map(|(node, label)| format!("<http://e/{node}> <http://e/label> \"{label}\" .\n"));
+    let snapshot = engine(&format!(
+        "{}<http://e/a> <{luc}snippet> <http://e/c> .\n<http://e/a> <{luc}idx> <http://e/c> .\n",
+        labels.concat()
+    ))
+    .snapshot();
+    let ask = |text: &str| {
+        let query = parse(text).unwrap();
+        let mut rows = evaluate(&snapshot, &query, &QueryOptions::default())
+            .map(|a| a.rows)
+            .unwrap();
+        rows.sort();
+        rows
+    };
+    let (x, y) = ("?x luc:idx \"alpha\" .", "?y luc:idx \"beta\" .");
+    let (mut asked, mut wrong) = (0, Vec::new());
+    for (statements, written) in [
+        (vec![x, y, "?x luc:score ?r .", "?x luc:score ?t ."], true),
+        (
+            vec![
+                x,
+                y,
+                "?x luc:score ?r .",
+                "?y luc:score ?t .",
+                "?x luc:score ?q .",
+            ],
+            true,
+        ),
+        (
+            vec![
+                x,
+                y,
+                "?x luc:score ?r .",
+                "?y luc:score ?t .",
+                "?x luc:snippet :c .",
+            ],
+            false,
+        ),
+        (
+            vec![
+                x,
+                y,
+                "?x luc:score ?r .",
+                "?y luc:score ?t .",
+                "?x luc:idx :c .",
+            ],
+            false,
+        ),
+    ] {
+        let n = statements.len();
+        for order in 0..n.pow(n as u32) {
+            let order: Vec<usize> = (0..n).map(|i| order / n.pow(i as u32) % n).collect();
+            if !(0..n).all(|i| order.contains(&i)) {
+                continue;
+            }
+            let pattern: Vec<&str> = order.iter().map(|i| statements[*i]).collect();
+            let pattern = pattern.join(" ");
+            for node in [":a", ":b"] {
+                let put_in = format!(
+                    "SELECT ?r ?t {{ VALUES (?x ?y) {{ (:a {node}) }} LATERAL {{ {pattern} }} }}"
+                );
+                let right = match written {
+                    true => pattern.replace("?x", ":a").replace("?y", node),
+                    // By the names each has its own score, in whatever order.
+                    false => format!("{x} ?x luc:score ?r . {y} ?y luc:score ?t .")
+                        .replace("?x", ":a")
+                        .replace("?y", node),
+                };
+                let (found, right) = (ask(&put_in), ask(&format!("SELECT ?r ?t {{ {right} }}")));
+                asked += 1;
+                if found != right {
+                    wrong.push(format!("{found:?}, not {right:?}: {put_in}"));
+                }
+            }
+        }
+    }
+    assert_eq!(asked, 2 * (24 + 3 * 120));
+    let first = &wrong[..wrong.len().min(6)];
+    assert!(wrong.is_empty(), "{} of {asked}: {first:#?}", wrong.len());
+}

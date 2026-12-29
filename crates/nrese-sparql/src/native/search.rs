@@ -66,7 +66,7 @@
 mod tests;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nrese_engine::{GraphSelector, QuadPattern, TermId, TextQuery, TextScope};
 use nrese_rdf::{Literal, NamedNode, Term, Variable, vocab::rdf};
@@ -344,9 +344,8 @@ fn calls(triple: &TriplePattern) -> bool {
     is_jena(triple) || bds_search(triple).is_some()
 }
 
-/// Which `call` each option among `triples` belongs to, by their places: its vocabulary's last one before it on its
-/// node. Where several stand in a row, the options of one kind that follow together are the last ones', in the same
-/// order; more than there are searches go to the last. One before every search counts as right behind the first.
+/// Which `call` of its vocabulary, on its node, each option among `triples` belongs to, by their places: the rule of
+/// docs/ops/http-api.md, Full-text search. One before every search counts as right behind the first.
 fn owned(triples: &[TriplePattern], call: fn(&TriplePattern) -> bool) -> HashMap<usize, usize> {
     let (mut places, mut owned) = (HashMap::<_, Vec<usize>>::new(), HashMap::new());
     for (at, triple) in triples.iter().enumerate() {
@@ -378,19 +377,23 @@ fn owned(triples: &[TriplePattern], call: fn(&TriplePattern) -> bool) -> HashMap
 }
 
 /// Puts each option right behind its search: a value put in may give two nodes one name, and then only the order says
-/// which is whose ([`owned`]). Not beside a statement that a value may make an option, nor in a `SERVICE`.
+/// which is whose ([`owned`]). Not beside a statement that a value may make an option, nor where a search has two alike.
 pub(super) fn in_place(pattern: &mut Cow<'_, GraphPattern>, ctx: &Context<'_>) {
-    fn named(triple: &TriplePattern) -> bool {
-        matches!(&triple.predicate, NamedNodePattern::NamedNode(n) if names_call(n.as_str()))
+    fn named(t: &TriplePattern) -> bool {
+        let index = |name: &str| !matches!(name, "score" | "snippet");
+        let call = bds(t) == Some("search") || luc(t).is_some_and(index);
+        call && matches!(t.object, TermPattern::Literal(_) | TermPattern::Variable(_)) // may come
     }
     fn place(part: NodeMut<'_>, ctx: &Context<'_>) {
         let children = match part {
             NodeMut::Pattern(GraphPattern::Service { .. }) => return,
             NodeMut::Pattern(GraphPattern::Bgp { patterns }) => {
                 let owned = owned(patterns, named);
-                let open = |t: &TriplePattern| matches!(t.predicate, NamedNodePattern::Variable(_));
-                let may = |t: &&TriplePattern| open(t) || !named(t) && bds(t).or(luc(t)).is_some();
-                if patterns.iter().filter(may).count() == owned.len() {
+                let kind = |(&at, &call): (&usize, &usize)| (call, &patterns[at].predicate);
+                let sole = owned.iter().map(kind).collect::<HashSet<_>>().len();
+                let other = |n: &NamedNode| !names_search(n.as_str()) || names_call(n.as_str());
+                let may = |t: &&TriplePattern| !matches!(&t.predicate, NamedNodePattern::NamedNode(n) if other(n));
+                if patterns.iter().filter(may).count() == sole {
                     let mut all: Vec<_> = (0..).zip(std::mem::take(patterns)).collect();
                     all.sort_by_key(|(at, _)| owned.get(at).map_or((*at, false), |n| (*n, true)));
                     patterns.extend(all.into_iter().map(|(_, triple)| triple));
@@ -433,14 +436,13 @@ fn split_from(triples: &[TriplePattern], before: usize) -> Option<Parts> {
     let owned = std::cell::LazyCell::new(|| owned(&triples, calls));
     let mut rest = Vec::new();
     for (at, triple) in triples.iter().enumerate() {
-        if called.binary_search(&at).is_ok() {
-            continue;
-        }
+        let call = called.binary_search(&at);
+        let Err(_) = call else { continue };
         let node = bds(triple).map(|_| node(triple, &[]));
         let on_node = |n: &usize| Some(&searches[base + n].matched) == node.as_ref();
         let mut own = (0..called.len()).filter(on_node);
         let search = match (own.next(), own.next()) {
-            (_, Some(_)) => called.iter().position(|call| owned.get(&at) == Some(call)),
+            (_, Some(_)) => (owned.get(&at)).and_then(|call| called.binary_search(call).ok()),
             (call, None) => call,
         };
         let (Some(name), Some(search)) = (bds(triple), search) else {
