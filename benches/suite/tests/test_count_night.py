@@ -11,6 +11,7 @@ import io
 import itertools
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,10 +21,11 @@ from pathlib import Path
 from unittest import mock
 
 READS = ("benches/count/", "benches/cases/", "benches/fast/queries/", "benches/fast/updates/after-load/", "benches/fast/rules/", "crates/**/Cargo.toml",
-         "benches/suite/tests/test_job_namespace.py", "scripts/lib/fleet-job.sh")
+         "benches/suite/tests/test_job_namespace.py", "benches/suite/suitekit/", "scripts/lib/fleet-job.sh")
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "benches/count"))
+import isolation  # noqa: E402
 import night  # noqa: E402
 import report  # noqa: E402
 from test_job_namespace import BASH  # noqa: E402
@@ -71,6 +73,13 @@ class List(unittest.TestCase):
             night.listed("nrese-dl,nrese-none")
         with self.assertRaisesRegex(ValueError, "the name is nrese-dl"):
             night.listed("dl")
+
+    def test_a_release_is_told_where_the_count_stands_alone(self):
+        # Scripts and small copies of the repository ask it only for a release's name (night.sh, release-diff/run.sh, kept/kept.sh).
+        with tempfile.TemporaryDirectory() as alone:
+            shutil.copytree(ROOT / "benches/count", Path(alone, "benches/count"), ignore=shutil.ignore_patterns("__pycache__"))
+            done = subprocess.run([sys.executable, "-B", "benches/count/night.py", "release"], cwd=alone, capture_output=True, text=True, timeout=60, env=isolation.inherit())
+        self.assertEqual((done.returncode, done.stdout.split()), (0, [night.release()["commit"], night.release()["tree"]]), done.stderr)
 
     def test_the_last_release_is_told_by_its_commit_first(self):
         # night.sh and the comparison of a candidate's answers (release-diff/run.sh) read the first word, night-job.sh both.

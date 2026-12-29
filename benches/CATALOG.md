@@ -160,6 +160,20 @@ Later goals, from QLever's other strengths (catalogue rows only; no work now):
 | BSBM | Apache-2.0 | 100 M: 25 GB N-Triples, store 6 GB | 1.5 (generator and driver in Docker) | 100 M: load as WatDiv; 30 min per system per mix | all SPARQL systems |
 | BEAR | to check | 30 M to 1 B versions | 2 | – | NRESE once revisions are queryable |
 
+**LDBC SPB, its rules, its graphs and its validation** (the kit is [reasoning/spb](reasoning/spb/spb.py)):
+- **Rules.** SPB's README asks for `owl:sameAs` with its ruleset, whose file has no rule for it: GraphDB, for which
+  the file is written, adds it by itself. NRESE runs the file in mode `custom` with the five rules of equality
+  written out beside it, and stores every statement they give; GraphDB needn't. The generated data are made with
+  SPB's file alone, because SPB counts its entities without `owl:sameAs`.
+- **Graphs.** SPB loads its creative works into named graphs and asks the default graph, so NRESE runs it with
+  `store.default_graph = union`, the setting the configuration reference documents for that client pattern. GraphDB
+  reads all graphs by itself. The `load` row of each system that is timed names its rules and its default graph.
+- **Validation.** No system is timed before it passes the 15 checks of the benchmark's own validation. That looks
+  for missing rows: a system that passes gave every expected row. Rows too many are no error to it; the kit
+  shows their number. SPB's standard query 6 selects a column that it never binds, so it is judged by the others,
+  for every system alike, and by its number of rows: the places and dates of the works it found are checked, not
+  which works they are.
+
 ### 3.4 Rule reasoning and incremental maintenance
 
 | Benchmark | Measures; who publishes | Check | Shows about NRESE | Mark | Now |
@@ -647,6 +661,8 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `graphs4-reader` | query | none | none: NRESE's own column |  | graphs4's data read by a reader restricted to two of the four graphs (graph-level access control): GRAPH ?g and FROM all four graphs, each limited to the readable two (a perf lab older than --read-graphs can't run it) |
 | `text-search` | service | none | qlever: text, jena: text, virtuoso: text | QLever | full-text search over 1 M short documents: four words and a prefix |
 | `search-in-transaction` | text | none | none: NRESE's own column |  | what a user waits for at the first full-text search inside an open transaction that changed a few of 200,000 short documents, or 10,000: the search, and before it the changes, which this first read parses and applies and whose texts it indexes. One search is for a word, one for a phrase, and the time is their sum; so is transaction.again_p50_ms, for the next searches in the unchanged transaction. transaction.word and transaction.phrase have each alone, beside q.word and q.phrase on the published data. Every answer is checked document by document: the ones added are found, the ones removed aren't, and the rollback leaves the published answer as it was |
+| `listed-graphs` | query | none | none: NRESE's own column |  | two of 512 named graphs listed by FROM: a join of two patterns over them, 200 rows, and the first ten rows of a pattern that has 51,000 in the other graphs, of which only the number is checked. What the graphs that aren't listed cost |
+| `vector-first` | service | none | none: NRESE's own column |  | the ten nearest of 1,000 embeddings, searched one by one, and the kind of each: a vector search joined with two patterns |
 | `vector-knn-exact` | service | none | none: NRESE's own column |  | exact k-NN (k = 10, cosine) over 200 k 64-dimensional embeddings, filtered to one kind in ten |
 | `vector-exact-4095` | service | none | none: NRESE's own column |  | exact k-NN over 4,095 embeddings, one kind in ten: a corpus one short of a whole chunk |
 | `vector-exact-4096` | service | none | none: NRESE's own column |  | exact k-NN over 4,096 embeddings: exactly one chunk |
@@ -681,6 +697,8 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `fits` | memory | rdfs | none: NRESE's own column |  | 131,072 rows of one pattern, half stated and half inferred, read after a commit elsewhere under a memory limit of 2.76 MB: the least that v1.5.0 answers under, and 5 %. The case passes where the query is answered; its time says little. The loaded store isn't asked, as it needs 4.2 MB |
 | `ten-patterns` | query | none | none: NRESE's own column |  | one query of ten triple patterns around one subject, one row, repeated with the result cache on. What is timed is the key of a query of ten patterns and its lookup, without parsing and planning. A watch |
 | `filter-ids` | operator | none | none: NRESE's own column |  | a FILTER with an OR that is decided on ids, without a term's text, over 100,000 rows of which it keeps one in a hundred: its cost a row |
+| `filter-arithmetic` | operator | none | none: NRESE's own column |  | a FILTER that computes with each of 5,000 numbers before it compares: the cost of reading an integer and of the arithmetic, a row |
+| `exists-tiny` | query | none | none: NRESE's own column |  | FILTER EXISTS over 20 outer rows, of which ten have what it asks for, beside 200,000 statements that it doesn't touch, without reasoning: what preparing a tiny one costs in a store like a user's |
 | `exists-ql` | query | owl2-ql | none: NRESE's own column |  | FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL, beside 200,000 statements that it doesn't touch: what preparing a tiny one costs in a store like a user's. Five rows have a value that isn't inside, and fail |
 | `exists-ql-large` | query | owl2-ql | none: NRESE's own column |  | FILTER NOT EXISTS over 300 outer rows and two patterns of 100,000 rows each, of which three join, under OWL 2 QL: the walk over the inner patterns' groups. The rows without a value and three others fail |
 | `tiny-ql` | query | owl2-ql | none: NRESE's own column |  | three questions of 2 to 20 rows under OWL 2 QL over a property that an axiom generates: a join, a join with a text search, and a FILTER EXISTS with a text search inside. So short that preparing one shows, which longer queries hide. In each some rows fail |

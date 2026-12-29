@@ -1703,4 +1703,22 @@ mod tests {
             }
         }
     }
+
+    /// A length past 64 bits is that length: strings of 2⁶⁴ characters are many, none is
+    /// "", and NCNames of that length are many too.
+    #[test]
+    fn a_length_past_64_bits_is_never_read_as_a_short_one() {
+        let past = lit("18446744073709551616", Datatype::NonNegativeInteger);
+        let long = restricted(Datatype::String, &[(Facet::Length, past.clone())]);
+        let empty = lit("", Datatype::String);
+        assert!(!long.contains(&empty));
+        assert!(long.count().at_least(2), "{:?}", long.count());
+        assert_eq!(long.values(2), None);
+        assert!(!long.sample(1).contains(&empty));
+        let with_empty = long.union(&ValueSet::single(&empty));
+        assert_eq!(with_empty.values(2), None);
+        assert_eq!(with_empty.sample(2), vec![empty]);
+        let names = restricted(Datatype::NcName, &[(Facet::Length, past)]);
+        assert!(names.count().at_least(2), "{:?}", names.count());
+    }
 }
