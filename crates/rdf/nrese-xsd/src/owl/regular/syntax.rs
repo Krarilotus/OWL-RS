@@ -18,6 +18,30 @@ pub(crate) enum Ast {
     Repeat(Box<Ast>, u32, Option<u32>),
 }
 
+impl Ast {
+    /// Moves its operands to `out`.
+    fn take_operands(&mut self, out: &mut Vec<Ast>) {
+        match self {
+            Ast::Class(_) => {}
+            Ast::Concat(parts) | Ast::Alt(parts) => out.append(parts),
+            Ast::Repeat(inner, ..) => {
+                out.push(std::mem::replace(&mut **inner, Ast::Concat(Vec::new())));
+            }
+        }
+    }
+}
+
+/// Its parts are freed from a list.
+impl Drop for Ast {
+    fn drop(&mut self) {
+        let mut parts = Vec::new();
+        self.take_operands(&mut parts);
+        while let Some(mut part) = parts.pop() {
+            part.take_operands(&mut parts);
+        }
+    }
+}
+
 /// Why a pattern isn't a regular expression of XML Schema.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("not an XML Schema regular expression at character {at}: {message}")]
@@ -26,12 +50,16 @@ pub struct PatternError {
     pub message: String,
 }
 
+/// The most groups, or classes, open at once, the one being read included. The automaton's
+/// states have the same bound (`dfa`).
+const MAX_OPEN: usize = 1 << 16;
+
 pub(crate) fn parse(pattern: &str) -> Result<Ast, PatternError> {
     let mut p = Parser {
         chars: pattern.chars().collect(),
         at: 0,
     };
-    let ast = p.alternatives()?;
+    let ast = p.expression()?;
     match p.peek() {
         None => Ok(ast),
         Some(c) => Err(p.error(format!("unexpected {c:?}"))),
@@ -41,6 +69,36 @@ pub(crate) fn parse(pattern: &str) -> Result<Ast, PatternError> {
 struct Parser {
     chars: Vec<char>,
     at: usize,
+}
+
+/// An open group: its branches so far, and the pieces of the one being read.
+#[derive(Default)]
+struct Group {
+    branches: Vec<Ast>,
+    pieces: Vec<Ast>,
+}
+
+impl Group {
+    fn end_branch(&mut self) {
+        let pieces = std::mem::take(&mut self.pieces);
+        self.branches.push(joined(pieces, Ast::Concat));
+    }
+
+    fn end(mut self) -> Ast {
+        self.end_branch();
+        joined(self.branches, Ast::Alt)
+    }
+}
+
+/// The only one of `parts`, or `many` of them.
+fn joined(mut parts: Vec<Ast>, many: fn(Vec<Ast>) -> Ast) -> Ast {
+    match parts.pop() {
+        Some(only) if parts.is_empty() => only,
+        last => {
+            parts.extend(last);
+            many(parts)
+        }
+    }
 }
 
 impl Parser {
@@ -74,34 +132,48 @@ impl Parser {
         }
     }
 
-    /// `regExp ::= branch ( '|' branch )*`.
-    fn alternatives(&mut self) -> Result<Ast, PatternError> {
-        let mut branches = vec![self.branch()?];
-        while self.eat('|') {
-            branches.push(self.branch()?);
+    /// `regExp ::= branch ( '|' branch )*`, `branch ::= piece*`, `piece ::= atom quantifier?`,
+    /// and among the atoms `'(' regExp ')'`: the groups open here are in a list.
+    fn expression(&mut self) -> Result<Ast, PatternError> {
+        let mut outer: Vec<Group> = Vec::new();
+        let mut group = Group::default();
+        while let Some(c) = self.peek() {
+            let atom = match c {
+                '|' => {
+                    self.at += 1;
+                    group.end_branch();
+                    continue;
+                }
+                '(' => {
+                    self.room(outer.len())?;
+                    self.at += 1;
+                    outer.push(std::mem::take(&mut group));
+                    continue;
+                }
+                ')' => {
+                    let Some(around) = outer.pop() else {
+                        break;
+                    };
+                    self.at += 1;
+                    std::mem::replace(&mut group, around).end()
+                }
+                _ => self.atom()?,
+            };
+            let piece = self.quantified(atom)?;
+            group.pieces.push(piece);
         }
-        Ok(if branches.len() == 1 {
-            branches.pop().unwrap_or(Ast::Concat(Vec::new()))
-        } else {
-            Ast::Alt(branches)
-        })
+        if !outer.is_empty() {
+            return Err(self.error("unclosed '('".into()));
+        }
+        Ok(group.end())
     }
 
-    /// `branch ::= piece*`.
-    fn branch(&mut self) -> Result<Ast, PatternError> {
-        let mut pieces = Vec::new();
-        while let Some(c) = self.peek() {
-            if c == '|' || c == ')' {
-                break;
-            }
-            let atom = self.atom()?;
-            pieces.push(self.quantified(atom)?);
+    /// Whether one more may be open beside `open`.
+    fn room(&self, open: usize) -> Result<(), PatternError> {
+        if open == MAX_OPEN {
+            return Err(self.error(format!("more than {MAX_OPEN} are open")));
         }
-        Ok(if pieces.len() == 1 {
-            pieces.pop().unwrap_or(Ast::Concat(Vec::new()))
-        } else {
-            Ast::Concat(pieces)
-        })
+        Ok(())
     }
 
     /// `quantifier ::= [?*+] | ( '{' quantity '}' )`.
@@ -147,19 +219,12 @@ impl Parser {
             .map_err(|_| self.error("a quantity is a number".into()))
     }
 
-    /// `atom ::= NormalChar | charClass | ( '(' regExp ')' )`.
+    /// `atom ::= NormalChar | charClass`, and a group, which [`Self::expression`] reads.
     fn atom(&mut self) -> Result<Ast, PatternError> {
         let Some(c) = self.next() else {
             return Err(self.error("an atom expected".into()));
         };
         Ok(match c {
-            '(' => {
-                let inner = self.alternatives()?;
-                if !self.eat(')') {
-                    return Err(self.error("unclosed '('".into()));
-                }
-                inner
-            }
             '[' => Ast::Class(self.class_expression()?),
             '.' => Ast::Class(CharSet::dot()),
             '\\' => Ast::Class(self.escape()?.into_set()),
@@ -216,26 +281,42 @@ impl Parser {
     }
 
     /// After `[`: `charGroup ']'`, where `charGroup ::= ( posCharGroup | negCharGroup )
-    /// ( '-' charClassExpr )?`.
+    /// ( '-' charClassExpr )?`. The classes that wait for what they subtract are in a list.
     fn class_expression(&mut self) -> Result<CharSet, PatternError> {
+        let mut outer: Vec<CharSet> = Vec::new();
+        let mut set = loop {
+            let (set, subtracts) = self.group()?;
+            if !subtracts {
+                break set;
+            }
+            outer.push(set);
+            self.room(outer.len())?;
+        };
+        while let Some(around) = outer.pop() {
+            if !self.eat(']') {
+                return Err(self.error("a subtraction ends the class".into()));
+            }
+            set = around.minus(&set);
+        }
+        Ok(set)
+    }
+
+    /// `posCharGroup | negCharGroup`, up to the `]` that ends the class or, where one is
+    /// subtracted from it (`true`), past the `-[` that starts it.
+    fn group(&mut self) -> Result<(CharSet, bool), PatternError> {
         let negated = self.eat('^');
         let mut set = CharSet::empty();
         let mut first = true;
-        loop {
+        let subtracts = loop {
             match self.peek() {
                 None => return Err(self.error("unclosed '['".into())),
                 Some(']') if !first => {
                     self.at += 1;
-                    break;
+                    break false;
                 }
                 Some('-') if self.peek_at(1) == Some('[') && !first => {
                     self.at += 2;
-                    let subtracted = self.class_expression()?;
-                    if !self.eat(']') {
-                        return Err(self.error("a subtraction ends the class".into()));
-                    }
-                    let set = if negated { set.complement() } else { set };
-                    return Ok(set.minus(&subtracted));
+                    break true;
                 }
                 _ => {}
             }
@@ -273,8 +354,9 @@ impl Parser {
                 return Err(self.error(format!("the range {from:?}-{to:?} is reversed")));
             }
             set = set.union(&CharSet::from_ranges([(u32::from(from), u32::from(to))]));
-        }
-        Ok(if negated { set.complement() } else { set })
+        };
+        let set = if negated { set.complement() } else { set };
+        Ok((set, subtracts))
     }
 }
 
@@ -336,15 +418,26 @@ mod tests {
 
     #[test]
     fn classes_subtract_and_negate() {
-        let Ast::Repeat(inner, 1, None) = parse("[a-z-[aeiou]]+").unwrap() else {
+        let repeated = parse("[a-z-[aeiou]]+").unwrap();
+        let Ast::Repeat(inner, 1, None) = &repeated else {
             panic!()
         };
-        let Ast::Class(set) = *inner else { panic!() };
+        let Ast::Class(set) = &**inner else { panic!() };
         assert_eq!(set.len(), 21);
         assert!(!set.contains('e') && set.contains('b'));
-        let Ast::Class(set) = parse("[^a-z]").unwrap() else {
-            panic!()
-        };
+        let negated = parse("[^a-z]").unwrap();
+        let Ast::Class(set) = &negated else { panic!() };
         assert!(!set.contains('q') && set.contains('Q'));
+    }
+
+    /// Spec ([`MAX_OPEN`]): that many groups, or classes, are read, and one more is refused.
+    #[test]
+    fn groups_and_classes_are_read_up_to_the_bound() {
+        let groups = |n: usize| format!("{}a{}", "(".repeat(n), ")".repeat(n));
+        let classes = |n: usize| format!("{}[a]{}", "[a-".repeat(n - 1), "]".repeat(n - 1));
+        assert!(parse(&groups(MAX_OPEN)).is_ok());
+        assert!(parse(&groups(MAX_OPEN + 1)).is_err());
+        assert!(parse(&classes(MAX_OPEN)).is_ok());
+        assert!(parse(&classes(MAX_OPEN + 1)).is_err());
     }
 }
