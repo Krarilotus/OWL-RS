@@ -47,13 +47,32 @@ use nrese_sparql_syntax::algebra::{
     AggregateExpression, AggregateFunction, Expression, GraphPattern,
 };
 use nrese_sparql_syntax::internal;
-use nrese_sparql_syntax::term::{TermPattern, TriplePattern};
+use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 
 use super::{
     Context, NativeResult, Solutions, as_path, bound_variables, expression_variables, pushdown,
-    search, triple_variables,
+    search, triple_variables, vectors,
 };
 use crate::QueryEvaluationError;
+
+/// Whether `part` is a vector search or a call whose endpoint the rows beside it name: alone, the one
+/// ranks every vector there is and the other has no endpoint.
+fn asks_its_rows(part: &GraphPattern) -> bool {
+    matches!(part, GraphPattern::Service { name, .. }
+        if matches!(name, NamedNodePattern::Variable(_)) || vectors::is_search(name))
+}
+
+/// Whether `pattern` joins such a part, or braces with a search, which then isn't evaluated apart from the
+/// others: its rows are those of the query that keeps duplicates.
+fn joins_a_search(pattern: &GraphPattern) -> bool {
+    match pattern {
+        GraphPattern::Join { inputs } => {
+            (inputs.iter()).any(|p| asks_its_rows(p) || pushdown::ranks(p))
+        }
+        GraphPattern::LeftJoin { right, .. } => asks_its_rows(right),
+        _ => false,
+    }
+}
 
 /// The variables each aggregate reads, if none of the aggregates counts duplicate rows.
 pub(super) fn insensitive_arguments(
@@ -215,6 +234,7 @@ impl Context<'_> {
         needed: &[Variable],
     ) -> NativeResult<Solutions> {
         let solutions = match pattern {
+            _ if joins_a_search(pattern) => self.eval(pattern)?,
             // Paths joined to triple patterns: ordered with them (`path_joins`).
             GraphPattern::Join { .. }
                 if !self.as_written && super::path_joins::PathJoin::of(pattern).is_some() =>
@@ -321,7 +341,7 @@ impl Context<'_> {
                 solutions
             }
             GraphPattern::Filter { expr, inner }
-                if !pushdown::per_solution(expr) && joins(inner) =>
+                if !pushdown::per_solution(expr) && joins(inner) && !joins_a_search(inner) =>
             {
                 let mut keep = needed.to_vec();
                 add(&mut keep, expression_variables(expr));
@@ -473,7 +493,9 @@ impl Context<'_> {
         }
         let mut detached: Vec<bool> = (0..branches.len())
             .map(|i| {
-                !introduces[i].is_empty()
+                let read = || arguments.iter().any(|a| shares(&introduces[i], a));
+                !(asks_its_rows(branches[i].0) && read())
+                    && !introduces[i].is_empty()
                     && joins_bound[i]
                     && !shares(&introduces[i], variables)
                     && !branches[i].1.is_some_and(pushdown::per_solution)

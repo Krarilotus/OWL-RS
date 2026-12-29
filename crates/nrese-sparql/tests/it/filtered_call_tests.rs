@@ -836,6 +836,84 @@ fn an_update_writes_for_the_rows_that_pass_a_filter_around_the_group() {
     }
 }
 
+/// Spec: SPARQL 1.1 §18.5 (Distinct), §11.1: DISTINCT, and an aggregate that ignores duplicates, are of the group's own
+/// solutions. So a search in the group ranks the group's rows there too, and a call is made to the endpoint they name.
+/// Of the items only `:f`, the farthest, is listed in the group.
+#[test]
+fn a_search_under_distinct_or_a_grouping_ranks_the_rows_of_its_group() {
+    let world = World::new(UP, None, 20);
+    let listed = "VALUES ?a { :f } ?a :emb ?v ; :ep ?ep .";
+    let call = "SERVICE ?ep { ?a :q ?c }";
+    let named = format!("SERVICE <{UP}> {{ ?a :q ?c }}");
+    for (group, answer, requests) in [
+        (format!("{listed} {SEARCH}"), "f -", 0),
+        (format!("{listed} {call}"), "f of", 1),
+        (format!("{listed} {call} {SEARCH}"), "f of", 1),
+        (format!("{listed} {named} {SEARCH}"), "f of", 1),
+        (
+            format!("{listed} {SEARCH} OPTIONAL {{ {call} }}"),
+            "f of",
+            1,
+        ),
+        (
+            format!("{{ {listed} {named} {SEARCH} }} UNION {{ ?a :other ?c }}"),
+            "f of",
+            1,
+        ),
+    ] {
+        for query in [
+            format!("SELECT DISTINCT ?a ?c {{ {group} }}"),
+            format!("SELECT DISTINCT ?a ?c {{ {group} FILTER(?a != :none) }}"),
+            format!("SELECT ?a ?c {{ {group} }} GROUP BY ?a ?c"),
+            format!("SELECT ?a (SAMPLE(?c) AS ?d) {{ {group} }} GROUP BY ?a"),
+        ] {
+            assert_eq!(
+                world.answer(&query, None),
+                (Ok(answer.to_owned()), requests),
+                "{query}"
+            );
+        }
+    }
+}
+
+/// Spec: as above, and what stands outside a search's group chooses among what it finds: braces with a BIND find
+/// `:n`, the nearest item, which the FILTER around them drops.
+#[test]
+fn a_filter_around_braces_with_a_search_does_not_narrow_it_under_distinct() {
+    let world = World::new(UP, None, 20);
+    let group = format!("?a :ep ?ep . {{ ?a :is ?i ; :emb ?v . {SEARCH} BIND(1 AS ?d) }}");
+    for (filter, answer) in [("", "n"), ("FILTER(?a = :n)", "n"), ("FILTER(?a = :f)", "")] {
+        for query in [
+            format!("SELECT DISTINCT ?a {{ {group} {filter} }}"),
+            format!("SELECT (MIN(?a) AS ?b) {{ {group} {filter} }} GROUP BY ?a"),
+        ] {
+            assert_eq!(
+                world.answer(&query, None),
+                (Ok(answer.to_owned()), 0),
+                "{query}"
+            );
+        }
+    }
+}
+
+/// Spec: SPARQL 1.1 §11.2: a grouping gives its keys and aggregates; an OPTIONAL that neither reads removes no row, so
+/// its endpoint, here down, needs no request.
+#[test]
+fn an_optional_call_that_a_grouping_does_not_read_is_not_made() {
+    let world = World::new(DOWN, None, 20);
+    let group = "VALUES ?a { :f } ?a :ep ?ep OPTIONAL { SERVICE ?ep { ?a :q ?c } }";
+    for query in [
+        format!("SELECT ?a {{ {group} }} GROUP BY ?a"),
+        format!("SELECT (MIN(?a) AS ?b) {{ {group} }} GROUP BY ?a"),
+    ] {
+        assert_eq!(
+            world.answer(&query, None),
+            (Ok("f".to_owned()), 0),
+            "{query}"
+        );
+    }
+}
+
 /// Spec: SPARQL 1.1 §18.5: as for the places above, where another part stands between the call and an
 /// OPTIONAL that is a search.
 #[test]
