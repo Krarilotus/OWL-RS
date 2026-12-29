@@ -50,8 +50,8 @@ use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 
 use super::{
-    Context, NativeResult, Solutions, as_path, bound_variables, exists, expression_variables,
-    pushdown, search, triple_variables, vectors,
+    Context, NativeResult, Solutions, as_path, bound_variables, expression_variables, pushdown,
+    search, triple_variables, vectors,
 };
 use crate::QueryEvaluationError;
 
@@ -468,8 +468,8 @@ impl Context<'_> {
             base = left;
         }
         branches.reverse();
-        // What each OPTIONAL reads (its pattern's variables, its condition's, those in an EXISTS too, and
-        // the one that names its endpoint) and what it introduces.
+        // What each OPTIONAL reads (its pattern's variables, its condition's and the one that names its
+        // endpoint) and what it introduces.
         let mut scope = in_scope(base);
         // An OPTIONAL that shares a variable which may be unbound on its left binds it
         // where it is: it changes rows, and stays in the core.
@@ -485,7 +485,7 @@ impl Context<'_> {
             joins_bound.push(read.iter().all(|v| new.contains(v) || certain.contains(v)));
             add(
                 &mut read,
-                expression.iter().flat_map(|e| exists::deep_variables(e)),
+                expression.iter().flat_map(|e| expression_variables(e)),
             );
             if let GraphPattern::Service { name, .. } = right
                 && let NamedNodePattern::Variable(endpoint) = name
@@ -498,12 +498,13 @@ impl Context<'_> {
         }
         // From the last: what is read only by one that is left out, detached and with nothing an aggregate reads,
         // nobody reads.
-        let used = |i: usize| arguments.iter().any(|a| shares(&introduces[i], a));
+        let used = |new: &Vec<Variable>| arguments.iter().any(|a| shares(new, a));
+        let used: Vec<bool> = introduces.iter().map(used).collect();
         let mut detached = vec![false; branches.len()];
         for i in (0..branches.len()).rev() {
             let reads_it =
-                |j: usize| (!detached[j] || used(j)) && shares(&introduces[i], &reads[j]);
-            detached[i] = !(asks_its_rows(branches[i].0) && used(i))
+                |j: usize| (!detached[j] || used[j]) && shares(&introduces[i], &reads[j]);
+            detached[i] = !(asks_its_rows(branches[i].0) && used[i])
                 && !introduces[i].is_empty()
                 && joins_bound[i]
                 && !shares(&introduces[i], variables)

@@ -906,6 +906,19 @@ fn a_search_under_distinct_or_a_grouping_ranks_the_rows_of_its_group() {
         (Ok("n on on".into()), 2),
         "{query}"
     );
+    // So does a later one whose EXISTS, true for any value, looks at what the call brings.
+    let own = "OPTIONAL { ?a :ep ?ep . SERVICE ?ep { ?a :q ?b } }";
+    let later =
+        "OPTIONAL { ?a :is ?c FILTER EXISTS { ?d :is ?c FILTER(!BOUND(?b) || ?b != :none) } }";
+    let query = format!(
+        "SELECT ?a (COUNT(DISTINCT ?b) AS ?n) (COUNT(DISTINCT ?c) AS ?m) {{ VALUES ?a {{ :f }} {own} {later} }} GROUP BY ?a"
+    );
+    let one = Literal::from(1_i32);
+    assert_eq!(
+        world.answer(&query, None),
+        (Ok(format!("f {one} {one}")), 1),
+        "{query}"
+    );
 }
 
 /// Spec: as above, and what stands outside a search's group chooses among what it finds: braces with a BIND find
@@ -934,11 +947,14 @@ fn a_filter_around_braces_with_a_search_does_not_narrow_it_under_distinct() {
 fn an_optional_call_that_a_grouping_does_not_read_is_not_made() {
     let world = World::new(DOWN, None, 20);
     let one = "?a :ep ?ep OPTIONAL { SERVICE ?ep { ?a :q ?c } }";
-    // The second reads the first one's variable, but nothing reads the second.
+    // The second reads the first one's variable, the third example only in its EXISTS, but nothing reads the second.
     let two = format!(
         "OPTIONAL {{ SERVICE <{DOWN}> {{ ?a :via ?ep }} }} OPTIONAL {{ SERVICE ?ep {{ ?a :q ?c }} }}"
     );
-    for group in [one, &two] {
+    let exists = format!(
+        "OPTIONAL {{ SERVICE <{DOWN}> {{ ?a :q ?c }} }} OPTIONAL {{ ?a :is ?d FILTER EXISTS {{ ?c :ok ?d }} }}"
+    );
+    for group in [one, &two, &exists] {
         for key in ["?a", "(MIN(?a) AS ?b)"] {
             let query = format!("SELECT {key} {{ VALUES ?a {{ :f }} {group} }} GROUP BY ?a");
             assert_eq!(

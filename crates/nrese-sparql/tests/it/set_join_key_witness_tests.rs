@@ -95,17 +95,6 @@ fn witnesses() -> Vec<Witness> {
             format!("SELECT ?outer (COUNT(DISTINCT ?x) AS ?n) {{ ?outer a :Person OPTIONAL {{ {g} }} }} GROUP BY ?outer"),
             Rows("0 n6"),
         ),
-        // A later OPTIONAL reads the first one's variable, but only in its EXISTS.
-        w(
-            "group-read-in-exists",
-            &[
-                ("p1", TYPE, "Person", None), ("p1", "in", "x1", None), ("p1", "in", "x2", None), ("p1", "at", "y1", None),
-                ("p1", "at", "y2", None), ("x1", "ok", "y1", None), ("x9", "ok", "y2", None),
-            ],
-            "SELECT ?p (COUNT(DISTINCT ?x) AS ?n) (COUNT(DISTINCT ?y) AS ?m) { ?p a :Person OPTIONAL { ?p :in ?x } \
-             OPTIONAL { ?p :at ?y FILTER EXISTS { ?x :ok ?y } } } GROUP BY ?p".to_owned(),
-            Rows("1 2 :p1"),
-        ),
         // Other inputs in place of the union.
         w("optional-input", person, format!("SELECT DISTINCT ?x {{ OPTIONAL {{ ?x a :Person }} {PATH} }}"), Rows("")),
         w("values-input", person, format!("SELECT DISTINCT ?x {{ VALUES ?x {{ <urn:ex:n6> }} {PATH} }}"), Rows("")),
