@@ -1,8 +1,10 @@
 //! The `owl2-dl` entailment check at its seams: its time is one budget, from its start, and
 //! it reads one revision.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nrese_rdf::{BlankNode, NamedNode, Triple};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
@@ -73,27 +75,67 @@ fn not_in(a: &str, class: &str) -> Vec<Triple> {
     ]
 }
 
+/// The defaults with `timeout` as `dl.timeout` (`None`: no limit).
+fn dl_timeout(timeout: Option<Duration>) -> DlConfig {
+    DlConfig {
+        timeout,
+        ..DlConfig::default()
+    }
+}
+
+/// What `asked` gives where the call reaches `seam` in time and is held there until its
+/// `dl.timeout` is over. How fast the machine is decides nothing: a call that gets there late
+/// shows nothing, and another is made with twice the time.
+fn held_past_the_time<A>(
+    store: impl Fn(DlConfig) -> (Arc<StoreService>, MutationPipeline),
+    seam: impl Fn(Option<Box<dyn FnOnce()>>),
+    asked: impl Fn(&StoreService) -> A,
+) -> A {
+    let mut timeout = Duration::from_millis(300);
+    while timeout < Duration::from_secs(120) {
+        let (store, _pipeline) = store(dl_timeout(Some(timeout)));
+        let in_time = Rc::new(Cell::new(None));
+        let reached = Rc::clone(&in_time);
+        // Before the call, so its deadline is no earlier than `timeout` from here.
+        let started = Instant::now();
+        seam(Some(Box::new(move || {
+            reached.set(Some(started.elapsed() < timeout));
+            std::thread::sleep(timeout * 2);
+        })));
+        let answer = asked(&store);
+        let had_time = started.elapsed() < timeout;
+        seam(None);
+        match in_time.get() {
+            Some(true) => return answer,
+            None if had_time => panic!("the call ended in time and never reached the seam"),
+            _ => timeout *= 2,
+        }
+    }
+    panic!("no call reached the seam in time");
+}
+
+/// `answer` in short: `undecided`, or as it is.
+fn told(answer: crate::StoreResult<crate::Entailment>) -> String {
+    match answer {
+        Err(crate::StoreError::Undecided(_)) => "undecided".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
 /// Spec (`entails_dl`: decided within `dl.timeout` per test, the operation's remaining time
 /// for each nested check, `Budget::remaining`): when the premise's check leaves no time, the
 /// conclusion's tests decide nothing; with the time they need, they decide it.
 #[test]
 fn the_conclusion_is_tested_in_what_the_premise_check_left() {
-    let dl = DlConfig {
-        timeout: Some(Duration::from_millis(300)),
-        ..DlConfig::default()
-    };
-    let (store, _pipeline) = dl_store(dl, EMPTY_C);
     let conclusion = not_in("a", "C");
-    assert_eq!(
-        store.entails_dl(&conclusion).unwrap().answer,
-        Entailed::Yes,
-        "with time"
+    let ask = |store: &StoreService| store.entails_dl(&conclusion).unwrap().answer;
+    let (store, _pipeline) = dl_store(dl_timeout(None), EMPTY_C);
+    assert_eq!(ask(&store), Entailed::Yes, "with time");
+    let late = held_past_the_time(
+        |dl| dl_store(dl, EMPTY_C),
+        |hold| hooks::AFTER_DL_PREMISE.set(hold),
+        ask,
     );
-    hooks::AFTER_DL_PREMISE.set(Some(Box::new(|| {
-        std::thread::sleep(Duration::from_millis(600));
-    })));
-    let late = store.entails_dl(&conclusion).unwrap().answer;
-    hooks::AFTER_DL_PREMISE.set(None);
     assert!(
         matches!(late, Entailed::Unknown(_)),
         "past the deadline: {late:?}"
@@ -101,123 +143,61 @@ fn the_conclusion_is_tested_in_what_the_premise_check_left() {
 }
 
 /// Spec (`entails_dl`: the deadline stops only unfinished work; a verdict found stands): a
-/// check whose work ends well within a 300 ms timeout answers, though the thread is then held
-/// 600 ms after it, as a slow teardown or a descheduled thread would hold it. So the memory
-/// watch's watcher, polling in steps, sees the work end only past the deadline.
+/// check whose work ends in time answers, though the thread is then held past the deadline, as
+/// a slow teardown or a descheduled thread would hold it. So the memory watch's watcher,
+/// polling in steps, sees the work end only past the deadline.
 #[test]
 fn an_answer_found_in_time_stays_an_answer_however_long_its_teardown() {
-    let timeout = Duration::from_millis(300);
-    let dl = DlConfig {
-        timeout: Some(timeout),
-        ..DlConfig::default()
-    };
-    let (store, _pipeline) = dl_store(dl, EMPTY_C);
-    let conclusion = not_in("a", "C");
-    let started = std::time::Instant::now();
-    let ended = Arc::new(std::sync::Mutex::new(None));
-    let seen = Arc::clone(&ended);
-    hooks::AFTER_DL_WORK.set(Some(Box::new(move || {
-        *seen.lock().unwrap() = Some(started.elapsed());
-        std::thread::sleep(timeout * 2);
-    })));
-    let answer = store.entails_dl(&conclusion).unwrap().answer;
-    hooks::AFTER_DL_WORK.set(None);
-    let ended = ended
-        .lock()
-        .unwrap()
-        .expect("the work ended and reached the seam");
-    assert!(ended < timeout / 2, "the work itself took {ended:?}");
-    assert_eq!(answer, Entailed::Yes, "the work ended after {ended:?}");
+    let answer = held_past_the_time(
+        |dl| dl_store(dl, EMPTY_C),
+        |hold| hooks::AFTER_DL_WORK.set(hold),
+        |store| store.entails_dl(&not_in("a", "C")).unwrap().answer,
+    );
+    assert_eq!(answer, Entailed::Yes);
 }
 
-/// Spec (as above): a check whose tests are decided well within a 300 ms timeout answers,
-/// though the thread is then held 600 ms before the tests' batch and the premise's copy are
-/// let go.
+/// Spec (as above): a check whose tests are decided in time answers, though the thread is then
+/// held past the deadline before the tests' batch and the premise's copy are let go.
 #[test]
 fn an_answer_found_in_time_stands_however_long_its_tests_take_to_let_go() {
-    let timeout = Duration::from_millis(300);
-    let dl = DlConfig {
-        timeout: Some(timeout),
-        ..DlConfig::default()
-    };
-    let (store, _pipeline) = dl_store(dl, EMPTY_C);
-    let conclusion = not_in("a", "C");
-    let started = std::time::Instant::now();
-    let decided = Arc::new(std::sync::Mutex::new(None));
-    let seen = Arc::clone(&decided);
-    crate::dl::entailment::test_hooks::AFTER_TESTS_DECIDED.set(Some(Box::new(move || {
-        *seen.lock().unwrap() = Some(started.elapsed());
-        std::thread::sleep(timeout * 2);
-    })));
-    let answer = store.entails_dl(&conclusion).unwrap().answer;
-    crate::dl::entailment::test_hooks::AFTER_TESTS_DECIDED.set(None);
-    let decided = decided
-        .lock()
-        .unwrap()
-        .expect("the tests were decided and reached the seam");
-    assert!(decided < timeout / 2, "the tests took {decided:?}");
-    assert_eq!(answer, Entailed::Yes, "decided after {decided:?}");
+    let answer = held_past_the_time(
+        |dl| dl_store(dl, EMPTY_C),
+        |hold| crate::dl::entailment::test_hooks::AFTER_TESTS_DECIDED.set(hold),
+        |store| store.entails_dl(&not_in("a", "C")).unwrap().answer,
+    );
+    assert_eq!(answer, Entailed::Yes);
 }
 
-/// Spec (as above): over an inconsistent premise, a conclusion admitted well within a 300 ms
-/// timeout is entailed, though rebuilding the premise's copy and letting go of the
-/// admission's lists and scratch then takes 600 ms.
+/// Spec (as above): over an inconsistent premise, a conclusion admitted in time is entailed,
+/// though rebuilding the premise's copy and letting go of the admission's lists and scratch
+/// then ends past the deadline.
 #[test]
 fn an_inconsistent_premise_s_answer_stands_however_long_its_admission_takes_to_let_go() {
-    let timeout = Duration::from_millis(300);
-    let dl = DlConfig {
-        timeout: Some(timeout),
-        ..DlConfig::default()
-    };
-    let (store, _pipeline) = clash_store(dl, 64 << 20);
-    let conclusion = many_restrictions(1);
-    let started = std::time::Instant::now();
-    let admitted = Arc::new(std::sync::Mutex::new(None));
-    let seen = Arc::clone(&admitted);
-    crate::dl::entailment::test_hooks::AFTER_ADMISSION.set(Some(Box::new(move || {
-        *seen.lock().unwrap() = Some(started.elapsed());
-        std::thread::sleep(timeout * 2);
-    })));
-    let found = store.entails_dl(&conclusion).unwrap();
-    crate::dl::entailment::test_hooks::AFTER_ADMISSION.set(None);
-    let admitted = admitted
-        .lock()
-        .unwrap()
-        .expect("the conclusion was admitted and reached the seam");
+    let found = held_past_the_time(
+        |dl| clash_store(dl, 64 << 20),
+        |hold| crate::dl::entailment::test_hooks::AFTER_ADMISSION.set(hold),
+        |store| store.entails_dl(&many_restrictions(1)).unwrap(),
+    );
     assert_eq!(found.premise, crate::dl::Verdict::Inconsistent);
-    assert!(admitted < timeout / 2, "the admission took {admitted:?}");
-    assert_eq!(found.answer, Entailed::Yes, "admitted after {admitted:?}");
+    assert_eq!(found.answer, Entailed::Yes);
 }
 
 /// Spec (`entails_dl` and `entails` under `owl2-dl`: the deadline stops only unfinished work;
-/// a verdict found stands): a check that ends well within a 300 ms timeout answers through both
-/// entry points, though its watcher's shutdown then takes 400 ms.
+/// a verdict found stands): a check that ends in time answers through both entry points, though
+/// its watcher's shutdown then ends past the deadline.
 #[test]
 fn an_answer_in_time_stays_one_however_long_its_watcher_takes_to_stop() {
-    let dl = DlConfig {
-        timeout: Some(Duration::from_millis(300)),
-        ..DlConfig::default()
-    };
-    let (store, _pipeline) = dl_store(dl, EMPTY_C);
     let conclusion = not_in("a", "C");
-    let slow_join = || {
-        hooks::BEFORE_WATCHER_JOIN.set(Some(Box::new(|| {
-            std::thread::sleep(Duration::from_millis(400));
-        })));
-    };
-    slow_join();
-    let direct = store.entails_dl(&conclusion).map(|found| found.answer);
-    slow_join();
-    let rules = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl)
-        .materialised_program()
-        .unwrap();
-    let generic = store.entails(rules, &conclusion);
-    hooks::BEFORE_WATCHER_JOIN.set(None);
-    assert_eq!(direct.unwrap(), Entailed::Yes, "entails_dl");
-    assert!(
-        matches!(generic, Ok(super::Entailment::Entailed)),
-        "entails: {generic:?}"
-    );
+    let store = |dl| dl_store(dl, EMPTY_C);
+    let slow_join = |hold| hooks::BEFORE_WATCHER_JOIN.set(hold);
+    let direct = held_past_the_time(store, slow_join, |store| {
+        store.entails_dl(&conclusion).unwrap().answer
+    });
+    assert_eq!(direct, Entailed::Yes, "entails_dl");
+    let generic = held_past_the_time(store, slow_join, |store| {
+        store.entails(dl_rules(), &conclusion)
+    });
+    assert_eq!(told(generic), "Ok(Entailed)", "entails");
 }
 
 /// Spec (`entailment` module docs: what the DL engines can't decide is undecided): where the
@@ -225,23 +205,12 @@ fn an_answer_in_time_stays_one_however_long_its_watcher_takes_to_stop() {
 /// undecided, never denied.
 #[test]
 fn a_dl_check_out_of_time_leaves_the_answer_undecided() {
-    let dl = DlConfig {
-        timeout: Some(Duration::from_millis(300)),
-        ..DlConfig::default()
-    };
-    let (store, _pipeline) = dl_store(dl, EMPTY_C);
-    let rules = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl)
-        .materialised_program()
-        .unwrap();
-    hooks::AFTER_DL_PREMISE.set(Some(Box::new(|| {
-        std::thread::sleep(Duration::from_millis(600));
-    })));
-    let answer = store.entails(rules, &not_in("a", "C"));
-    hooks::AFTER_DL_PREMISE.set(None);
-    assert!(
-        matches!(answer, Err(crate::StoreError::Undecided(_))),
-        "{answer:?}"
+    let answer = held_past_the_time(
+        |dl| dl_store(dl, EMPTY_C),
+        |hold| hooks::AFTER_DL_PREMISE.set(hold),
+        |store| store.entails(dl_rules(), &not_in("a", "C")),
     );
+    assert_eq!(told(answer), "undecided");
 }
 
 /// The ground statement `:s <predicate> <object>`, both full IRIs.
@@ -262,28 +231,15 @@ fn time_spent_before_the_dl_check_leaves_it_none() {
         "http://www.w3.org/2000/01/rdf-schema#subClassOf",
         &format!("{OWL}Nothing"),
     )];
-    let answers = [false, true].map(|late| {
-        let dl = DlConfig {
-            timeout: Some(Duration::from_millis(300)),
-            ..DlConfig::default()
-        };
-        let (store, _pipeline) = dl_store(dl, EMPTY_C);
-        let rules = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl)
-            .materialised_program()
-            .unwrap();
-        if late {
-            hooks::AFTER_CERTIFIED.set(Some(Box::new(|| {
-                std::thread::sleep(Duration::from_millis(600));
-            })));
-        }
-        let answer = store.entails(rules, &conclusion);
-        hooks::AFTER_CERTIFIED.set(None);
-        match answer {
-            Err(crate::StoreError::Undecided(_)) => "undecided".to_owned(),
-            other => format!("{other:?}"),
-        }
-    });
-    assert_eq!(answers, ["Ok(Entailed)".to_owned(), "undecided".to_owned()]);
+    let ask = |store: &StoreService| told(store.entails(dl_rules(), &conclusion));
+    let (store, _pipeline) = dl_store(dl_timeout(None), EMPTY_C);
+    assert_eq!(ask(&store), "Ok(Entailed)", "with time");
+    let late = held_past_the_time(
+        |dl| dl_store(dl, EMPTY_C),
+        |hold| hooks::AFTER_CERTIFIED.set(hold),
+        ask,
+    );
+    assert_eq!(late, "undecided");
 }
 
 /// Spec (`entails` under `owl2-dl`: one `dl.timeout` from the call; past it, no answer of
@@ -291,12 +247,8 @@ fn time_spent_before_the_dl_check_leaves_it_none() {
 /// no answer; within it, `InconsistentPremise`.
 #[test]
 fn an_inconsistent_premise_found_past_the_time_is_undecided() {
-    let answers = [false, true].map(|late| {
-        let dl = DlConfig {
-            timeout: Some(Duration::from_millis(300)),
-            ..DlConfig::default()
-        };
-        let (store, _pipeline) = dl_store(dl, ":a a :D .");
+    let inconsistent = |dl| {
+        let (store, pipeline) = dl_store(dl, ":a a :D .");
         // Past the gates, which would refuse it: `:x` in two disjoint classes.
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("data.ttl");
@@ -314,54 +266,30 @@ fn an_inconsistent_premise_found_past_the_time_is_undecided() {
                 invalid: Some(crate::InvalidStatements::Strict),
             })
             .unwrap();
-        let rules = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl)
-            .materialised_program()
-            .unwrap();
-        store.rematerialise(rules.clone()).unwrap();
-        if late {
-            hooks::AFTER_CERTIFIED.set(Some(Box::new(|| {
-                std::thread::sleep(Duration::from_millis(600));
-            })));
-        }
-        let answer = store.entails(
-            rules,
-            &[Triple::new(iri("x"), nrese_rdf::vocab::rdf::TYPE, iri("C"))],
-        );
-        hooks::AFTER_CERTIFIED.set(None);
-        match answer {
-            Err(crate::StoreError::Undecided(_)) => "undecided".to_owned(),
-            other => format!("{other:?}"),
-        }
-    });
-    assert_eq!(
-        answers,
-        ["Ok(InconsistentPremise)".to_owned(), "undecided".to_owned()]
-    );
+        store.rematerialise(dl_rules()).unwrap();
+        (store, pipeline)
+    };
+    let conclusion = [Triple::new(iri("x"), nrese_rdf::vocab::rdf::TYPE, iri("C"))];
+    let ask = |store: &StoreService| told(store.entails(dl_rules(), &conclusion));
+    let (store, _pipeline) = inconsistent(dl_timeout(None));
+    assert_eq!(ask(&store), "Ok(InconsistentPremise)", "with time");
+    let late = held_past_the_time(inconsistent, |hold| hooks::AFTER_CERTIFIED.set(hold), ask);
+    assert_eq!(late, "undecided");
 }
 
 /// Spec (`entails_dl`: decided within one `dl.timeout` from the call; past it, unknown):
 /// the empty conclusion is entailed, but not past the time.
 #[test]
 fn the_empty_conclusion_past_the_time_is_unknown() {
-    let answers = [false, true].map(|late| {
-        let dl = DlConfig {
-            timeout: Some(Duration::from_millis(300)),
-            ..DlConfig::default()
-        };
-        let (store, _pipeline) = dl_store(dl, EMPTY_C);
-        if late {
-            hooks::AFTER_DL_PREMISE.set(Some(Box::new(|| {
-                std::thread::sleep(Duration::from_millis(600));
-            })));
-        }
-        let answer = store.entails_dl(&[]).unwrap().answer;
-        hooks::AFTER_DL_PREMISE.set(None);
-        match answer {
-            Entailed::Unknown(_) => "unknown".to_owned(),
-            other => format!("{other:?}"),
-        }
-    });
-    assert_eq!(answers, ["Yes".to_owned(), "unknown".to_owned()]);
+    let ask = |store: &StoreService| store.entails_dl(&[]).unwrap().answer;
+    let (store, _pipeline) = dl_store(dl_timeout(None), EMPTY_C);
+    assert_eq!(ask(&store), Entailed::Yes, "with time");
+    let late = held_past_the_time(
+        |dl| dl_store(dl, EMPTY_C),
+        |hold| hooks::AFTER_DL_PREMISE.set(hold),
+        ask,
+    );
+    assert!(matches!(late, Entailed::Unknown(_)), "{late:?}");
 }
 
 /// Spec (`entails`: the mode at the call's start gives its route and, under `owl2-dl`, its one
@@ -407,60 +335,27 @@ impl From<SlowProgram> for nrese_reasoner::RuleProgram {
 
 /// Spec (`entails` under `owl2-dl`: one `dl.timeout` from the call; past it, no answer of
 /// any kind): the caller's conversion of its program is part of the call, so where it takes
-/// the time, the answer is undecided; with a quick one, entailed.
+/// the time, the answer is undecided; with no limit, entailed.
 #[test]
 fn a_program_conversion_that_takes_the_time_leaves_the_answer_undecided() {
-    let answers = [false, true].map(|slow| {
-        let dl = DlConfig {
-            timeout: Some(Duration::from_millis(300)),
-            ..DlConfig::default()
-        };
-        let (store, _pipeline) = dl_store(dl, EMPTY_C);
-        let rules = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl)
-            .materialised_program()
-            .unwrap();
-        let answer = match slow {
-            true => store.entails(SlowProgram(rules), &not_in("a", "C")),
-            false => store.entails(rules, &not_in("a", "C")),
-        };
-        match answer {
-            Err(crate::StoreError::Undecided(_)) => "undecided".to_owned(),
-            other => format!("{other:?}"),
-        }
+    let answers = [None, Some(Duration::from_millis(300))].map(|timeout| {
+        let (store, _pipeline) = dl_store(dl_timeout(timeout), EMPTY_C);
+        told(store.entails(SlowProgram(dl_rules()), &not_in("a", "C")))
     });
-    assert_eq!(answers, ["Ok(Entailed)".to_owned(), "undecided".to_owned()]);
+    assert_eq!(answers, ["Ok(Entailed)", "undecided"]);
 }
 
 /// Spec (`entails` under `owl2-dl`: one `dl.timeout` from the call; an answer found within
 /// it stands): where the time runs out only after the check has its answer and has let its
-/// snapshot go, the answer found in time stands; so it does with no hold.
+/// snapshot go, the answer found in time stands.
 #[test]
 fn an_answer_found_in_time_stands_past_the_time_after_the_reads() {
-    let answers = [false, true].map(|late| {
-        let dl = DlConfig {
-            timeout: Some(Duration::from_millis(300)),
-            ..DlConfig::default()
-        };
-        let (store, _pipeline) = dl_store(dl, EMPTY_C);
-        let rules = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl)
-            .materialised_program()
-            .unwrap();
-        if late {
-            hooks::AFTER_ENTAILMENT_READS.set(Some(Box::new(|| {
-                std::thread::sleep(Duration::from_millis(600));
-            })));
-        }
-        let answer = store.entails(rules, &not_in("a", "C"));
-        hooks::AFTER_ENTAILMENT_READS.set(None);
-        match answer {
-            Err(crate::StoreError::Undecided(_)) => "undecided".to_owned(),
-            other => format!("{other:?}"),
-        }
-    });
-    assert_eq!(
-        answers,
-        ["Ok(Entailed)".to_owned(), "Ok(Entailed)".to_owned()]
+    let answer = held_past_the_time(
+        |dl| dl_store(dl, EMPTY_C),
+        |hold| hooks::AFTER_ENTAILMENT_READS.set(hold),
+        |store| store.entails(dl_rules(), &not_in("a", "C")),
     );
+    assert_eq!(told(answer), "Ok(Entailed)");
 }
 
 /// The entailment answers the version and route it pinned. The subsequent DL commit puts
@@ -615,51 +510,35 @@ fn many_restrictions(count: usize) -> Vec<Triple> {
 }
 
 /// Importing a wide conclusion polls the deadline inside the import and stops
-/// before completing all visits.
+/// before completing all visits: the first begins in time and ends past it.
 #[test]
 fn import_stops_at_the_deadline() {
     use crate::dl::entailment::test_hooks::IMPORT_VISIT;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    // Leave generous time to read 10,000 axioms under parallel debug load; the first
-    // import visit sleeps just past the deadline so the next poll interval stops it.
-    let timeout = Duration::from_secs(15);
     let conclusion = many_restrictions(10_000);
-    let (store, _pipeline) = clash_store(
-        DlConfig {
-            timeout: Some(timeout),
-            ..DlConfig::default()
+    let visits = Rc::new(Cell::new(0));
+    let result = held_past_the_time(
+        |dl| clash_store(dl, 0),
+        |hold| {
+            IMPORT_VISIT.set(hold.map(|hold| {
+                let (counted, hold) = (Rc::clone(&visits), Cell::new(Some(hold)));
+                counted.set(0);
+                Box::new(move || {
+                    counted.set(counted.get() + 1);
+                    if let Some(hold) = hold.take() {
+                        hold();
+                    }
+                }) as Box<dyn Fn()>
+            }));
         },
-        0,
+        |store| store.entails_dl(&conclusion).unwrap(),
     );
-    let visits = Arc::new(AtomicUsize::new(0));
-    let first_before = Arc::new(AtomicBool::new(false));
-    let started = std::time::Instant::now();
-    let v = Arc::clone(&visits);
-    let f = Arc::clone(&first_before);
-    IMPORT_VISIT.replace(Some(Box::new(move || {
-        if v.fetch_add(1, Ordering::Relaxed) == 0 {
-            let elapsed = started.elapsed();
-            f.store(elapsed < timeout, Ordering::Relaxed);
-            std::thread::sleep(
-                timeout
-                    .saturating_sub(elapsed)
-                    .saturating_add(Duration::from_millis(50)),
-            );
-        }
-    })));
-    let result = store.entails_dl(&conclusion).unwrap();
-    IMPORT_VISIT.replace(None);
     assert!(
         matches!(&result.answer, Entailed::Unknown(why) if why.contains("dl.timeout")),
         "{result:?}"
     );
     assert!(!result.holds());
-    assert!(
-        first_before.load(Ordering::Relaxed),
-        "first visit must precede deadline"
-    );
-    let total = visits.load(Ordering::Relaxed);
+    let total = visits.get();
     assert!(
         total > 0 && total <= 8_192,
         "expected <= 8192 visits, got {total}"
@@ -675,13 +554,7 @@ fn import_counts_every_visit_without_stop() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let conclusion = many_restrictions(10_000);
-    let (store, _pipeline) = clash_store(
-        DlConfig {
-            timeout: Some(Duration::from_secs(60)),
-            ..DlConfig::default()
-        },
-        0,
-    );
+    let (store, _pipeline) = clash_store(dl_timeout(None), 0);
     let visits = Arc::new(AtomicUsize::new(0));
     let v = Arc::clone(&visits);
     IMPORT_VISIT.replace(Some(Box::new(move || {
@@ -698,7 +571,6 @@ fn import_counts_every_visit_without_stop() {
 fn check_shared_dag_import(conclusion: &str, levels: usize) {
     use crate::dl::entailment::test_hooks::IMPORT_VISIT;
     use nrese_rdf_io::{RdfFormat, RdfParser};
-    use std::{cell::Cell, rc::Rc};
 
     let text = format!("{PREFIXES} PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> {conclusion}");
     let triples: Vec<_> = RdfParser::from_format(RdfFormat::Turtle)
