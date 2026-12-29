@@ -1,5 +1,6 @@
 //! The theory against brute force: random constraints over a finite universe (each
-//! variable confined to it by an enumeration), decided by trying every assignment, with
+//! variable confined to it by an enumeration, in half the rounds to it and the values outside
+//! the datatype map), decided by trying every assignment, with
 //! the membership of a value in a range computed straight from the range's meaning, not
 //! through value sets. A clash must hold for exactly the constraints its dependency set
 //! names (what backjumping relies on).
@@ -116,6 +117,42 @@ impl Fixture {
         }
     }
 
+    /// Every value outside the datatype map: the complement of the union of its datatypes.
+    fn outside(&mut self) -> RangeId {
+        let of_the_map = [
+            "http://www.w3.org/2002/07/owl#real",
+            "http://www.w3.org/2001/XMLSchema#float",
+            "http://www.w3.org/2001/XMLSchema#double",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#PlainLiteral",
+            "http://www.w3.org/2001/XMLSchema#boolean",
+            "http://www.w3.org/2001/XMLSchema#hexBinary",
+            "http://www.w3.org/2001/XMLSchema#base64Binary",
+            "http://www.w3.org/2001/XMLSchema#anyURI",
+            "http://www.w3.org/2001/XMLSchema#dateTime",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral",
+        ];
+        let datatypes = of_the_map.iter().map(|iri| {
+            self.next += 1;
+            self.data.iris.insert(self.next, (*iri).to_owned());
+            RangeId(self.table.intern(DataRange::Datatype(self.next)))
+        });
+        let datatypes = datatypes.collect();
+        let map = self.r(DataRange::Or(datatypes));
+        self.r(DataRange::Not(map))
+    }
+
+    /// Whether a value outside the datatype map is in `r`, from the range's meaning: any one is
+    /// as good as any other.
+    fn holds_outside(&self, r: RangeId) -> bool {
+        match self.table.get(r.0) {
+            DataRange::Literal => true,
+            DataRange::Datatype(_) | DataRange::Restriction(..) | DataRange::OneOf(_) => false,
+            DataRange::Not(x) => !self.holds_outside(*x),
+            DataRange::And(xs) => xs.iter().all(|x| self.holds_outside(*x)),
+            DataRange::Or(xs) => xs.iter().any(|x| self.holds_outside(*x)),
+        }
+    }
+
     /// Membership from the range's meaning.
     fn member(&self, r: RangeId, v: &Value) -> bool {
         let integer = |v: &Value| matches!(v, Value::Real(q) if q.is_integer());
@@ -155,29 +192,38 @@ struct Case {
     constraints: Vec<(usize, RangeId, bool, u32)>,
     unequal: Vec<(usize, usize, u32)>,
     merges: Vec<(usize, usize, u32)>,
+    /// Whether the values outside the map are tried too, one for each variable (each variable is
+    /// in the universe or outside the map).
+    outside: bool,
 }
 
 /// Whether the constraints whose points are in `allowed` (all if `None`) are satisfiable.
 fn brute_force(f: &Fixture, case: &Case, allowed: Option<&[u32]>) -> bool {
     let ok = |p: u32| allowed.is_none_or(|a| a.contains(&p));
-    let values: Vec<&Value> = f.universe.iter().map(|(_, v)| v).collect();
+    // `None`: a value outside the map, each of them another.
+    let mut values: Vec<Option<&Value>> = f.universe.iter().map(|(_, v)| Some(v)).collect();
+    values.extend(vec![None; if case.outside { case.vars } else { 0 }]);
+    let member = |r, v: usize| match values[v] {
+        Some(value) => f.member(r, value),
+        None => f.holds_outside(r),
+    };
     let mut assignment = vec![0usize; case.vars];
     loop {
         let holds = case
             .constraints
             .iter()
             .filter(|c| ok(c.3))
-            .all(|&(v, r, positive, _)| f.member(r, values[assignment[v]]) == positive)
+            .all(|&(v, r, positive, _)| member(r, assignment[v]) == positive)
             && case
                 .unequal
                 .iter()
                 .filter(|u| ok(u.2))
-                .all(|&(a, b, _)| values[assignment[a]] != values[assignment[b]])
+                .all(|&(a, b, _)| assignment[a] != assignment[b])
             && case
                 .merges
                 .iter()
                 .filter(|m| ok(m.2))
-                .all(|&(a, b, _)| values[assignment[a]] == values[assignment[b]]);
+                .all(|&(a, b, _)| assignment[a] == assignment[b]);
         if holds {
             return true;
         }
@@ -255,13 +301,19 @@ fn data_values_agree_with_brute_force_and_the_theorys_clashes_suffice() {
     for round in 0..3000 {
         let mut f = Fixture::new();
         let all: Vec<Term> = f.universe.iter().map(|(t, _)| *t).collect();
-        let universe = f.r(DataRange::OneOf(all));
+        let mut universe = f.r(DataRange::OneOf(all));
+        let outside = round % 2 == 1;
+        if outside {
+            let beyond = f.outside();
+            universe = f.r(DataRange::Or(sorted(vec![universe, beyond])));
+        }
         let vars = 1 + rng(4) as usize;
         let mut case = Case {
             vars,
             constraints: Vec::new(),
             unequal: Vec::new(),
             merges: Vec::new(),
+            outside,
         };
         let mut point = 0u32;
         for v in 0..vars {
@@ -346,6 +398,216 @@ fn data_values_agree_with_brute_force_and_the_theorys_clashes_suffice() {
         sat > 300 && clash > 300 && merged.iter().all(|&n| n > 100),
         "each kind occurs: {sat} sat, {clash} clash, {merged:?} merged"
     );
+}
+
+/// Spec (*Direct Semantics* §2.2, §2.2.3: a datatype of the map holds its own values,
+/// `rdfs:Literal` the whole domain, a complement the rest of it): whether a value can meet the
+/// ranges it is given, however each is built. Where a range may or may not hold a value outside
+/// the map, a complement of it doesn't surely hold one: that is told, never taken for a value.
+/// What a clash depends on has no value by itself either.
+#[test]
+fn a_range_says_what_it_holds_outside_the_map() {
+    #[derive(Debug, PartialEq)]
+    enum Told {
+        AValue,
+        NoValue,
+        NotDecided,
+    }
+    use Told::{AValue, NoValue, NotDecided};
+    let mut f = Fixture::new();
+    for (term, iri) in [
+        (6, format!("{XSD}pattern")),
+        (7, "http://www.w3.org/2000/01/rdf-schema#Literal".to_owned()),
+        (
+            8,
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString".to_owned(),
+        ),
+        (9, "http://example.org/undefined".to_owned()),
+        (10, "http://example.org/defined".to_owned()),
+    ] {
+        f.data.iris.insert(term, iri);
+    }
+    let outside = f.outside();
+    let five = f.literal("5", "integer");
+    let ill_typed = f.literal("five", "integer");
+    let too_large = f.literal(&format!("1{}", "0".repeat(40)), "integer");
+    let of_undefined = f.literal("5", "integer");
+    let literal = f.data.literals.get_mut(&of_undefined).expect("made above");
+    literal.datatype = Some("http://example.org/undefined".to_owned());
+    let every = f.r(DataRange::Literal);
+    let no_facet = f.r(DataRange::Restriction(7, Vec::new()));
+    let misplaced_facet = f.r(DataRange::Restriction(7, vec![(f.min, five)]));
+    let ill_typed = f.r(DataRange::OneOf(vec![ill_typed]));
+    let too_large = f.r(DataRange::OneOf(vec![too_large]));
+    let of_undefined = f.r(DataRange::OneOf(vec![of_undefined]));
+    let tagged = f.r(DataRange::Datatype(8));
+    let undefined = f.r(DataRange::Datatype(9));
+    let defined = f.r(DataRange::Datatype(10));
+    let not_undefined = f.r(DataRange::Not(undefined));
+    let undefined_and_not = f.r(DataRange::And(sorted(vec![undefined, not_undefined])));
+    let patterns = "abcdefghijklm".chars().map(|letter| {
+        let pattern = f.literal(&letter.to_string(), "string");
+        f.r(DataRange::Restriction(f.string, vec![(6, pattern)]))
+    });
+    let patterns = patterns.collect();
+    let past_the_patterns = f.r(DataRange::Or(patterns));
+    let DataRange::Or(patterns) = f.table.get(past_the_patterns.0).clone() else {
+        unreachable!("made above")
+    };
+    let none_of_them = patterns.iter().map(|&pattern| f.r(DataRange::Not(pattern)));
+    let none_of_them = none_of_them.collect();
+    let none_of_them = f.r(DataRange::And(none_of_them));
+    let definitions = HashMap::from([(10, outside)]);
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), definitions);
+    ranges.finish();
+    let mut wrong = Vec::new();
+    for (name, of, want) in [
+        ("not a value", vec![(every, false)], NoValue),
+        ("not a value, by no facet", vec![(no_facet, false)], NoValue),
+        (
+            "of no facet, and outside",
+            vec![(no_facet, true), (outside, true)],
+            AValue,
+        ),
+        (
+            "not of a facet it has none of",
+            vec![(misplaced_facet, false)],
+            NotDecided,
+        ),
+        (
+            "not an ill-typed literal",
+            vec![(ill_typed, false)],
+            NotDecided,
+        ),
+        (
+            "not a literal of an undefined datatype",
+            vec![(of_undefined, false)],
+            NotDecided,
+        ),
+        (
+            "not of an undefined datatype",
+            vec![(undefined, false)],
+            NotDecided,
+        ),
+        (
+            "in an undefined datatype and not",
+            vec![(undefined, true), (undefined, false)],
+            NoValue,
+        ),
+        (
+            "in a range that says so",
+            vec![(undefined_and_not, true)],
+            NoValue,
+        ),
+        (
+            "not a number too large to hold",
+            vec![(too_large, false)],
+            AValue,
+        ),
+        ("outside", vec![(outside, true)], AValue),
+        ("not outside", vec![(outside, false)], AValue),
+        (
+            "outside and not",
+            vec![(outside, true), (outside, false)],
+            NoValue,
+        ),
+        (
+            "tagged and outside",
+            vec![(tagged, true), (outside, true)],
+            NoValue,
+        ),
+        (
+            "not tagged and outside",
+            vec![(tagged, false), (outside, true)],
+            AValue,
+        ),
+        ("defined as outside", vec![(defined, true)], AValue),
+        (
+            "not that and outside",
+            vec![(defined, false), (outside, true)],
+            NoValue,
+        ),
+        (
+            "of none of 13 patterns and outside",
+            vec![(past_the_patterns, false), (outside, true)],
+            AValue,
+        ),
+        (
+            "in 13 complements of a pattern and outside",
+            vec![(none_of_them, true), (outside, true)],
+            AValue,
+        ),
+    ] {
+        // What is told, and the places of the constraints a clash depends on.
+        let told = |of: &[(RangeId, bool)]| {
+            let (mut deps, mut theory) = (DepSets::default(), DatatypeTheory::default());
+            let x = theory.var();
+            for (point, &(range, positive)) in (1..).zip(of) {
+                theory.add_range(x, range, positive, deps.single(point));
+            }
+            match theory.check_until(&[x], &ranges, &mut deps, &|| false) {
+                Verdict::Sat {
+                    approximate: None,
+                    limited: None,
+                } => (AValue, Vec::new()),
+                Verdict::Sat { .. } => (NotDecided, Vec::new()),
+                Verdict::Clash(dep) => (NoValue, deps.points(dep)),
+                Verdict::Stopped => unreachable!("never stopped"),
+            }
+        };
+        let (value, clash) = told(&of);
+        if value != want {
+            wrong.push(format!("{name}: {value:?}, not {want:?}"));
+        }
+        let part: Vec<_> = clash.iter().map(|&point| of[point as usize - 1]).collect();
+        if value == NoValue && told(&part).0 != NoValue {
+            wrong.push(format!(
+                "{name}: its clash names {clash:?}, which has a value"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (*Direct Semantics* §2.2: a complement is the rest of the domain, which may hold values
+/// outside the map): nothing is in an undefined `T` and not in it. The first two ranges ask for
+/// both; the last two don't, and a value of `T` outside the map is in them. So the clash depends on
+/// the first two, though a set of texts past its limit of patterns hides that from every other
+/// check: `m` is the thirteenth beside `a|…|l`.
+#[test]
+fn a_clash_of_a_range_asked_both_ways_depends_on_both() {
+    let mut f = Fixture::new();
+    f.data.iris.insert(6, format!("{XSD}pattern"));
+    f.data
+        .iris
+        .insert(9, "http://example.org/undefined".to_owned());
+    let outside = f.outside();
+    let mut pattern = |letter: char| {
+        let pattern = f.literal(&letter.to_string(), "string");
+        f.r(DataRange::Restriction(f.string, vec![(6, pattern)]))
+    };
+    let twelve = "abcdefghijkl".chars().map(&mut pattern).collect();
+    let thirteenth = pattern('m');
+    let twelve = f.r(DataRange::Or(twelve));
+    let undefined = f.r(DataRange::Datatype(9));
+    let not_undefined = f.r(DataRange::Not(undefined));
+    let wide = f.r(DataRange::Or(sorted(vec![outside, twelve])));
+    let first = f.r(DataRange::And(sorted(vec![thirteenth, not_undefined])));
+    let second = f.r(DataRange::And(sorted(vec![undefined, wide])));
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+    ranges.finish();
+    let (mut deps, mut theory) = (DepSets::default(), DatatypeTheory::default());
+    let x = theory.var();
+    for (point, range, positive) in [(1, first, true), (2, second, true), (3, twelve, false)] {
+        theory.add_range(x, range, positive, deps.single(point));
+    }
+    let verdict = theory.check_until(&[x], &ranges, &mut deps, &|| false);
+    let Verdict::Clash(on) = verdict else {
+        unreachable!("nothing is in T and not in it: {verdict:?}")
+    };
+    let mut on = deps.points(on);
+    on.sort_unstable();
+    assert_eq!(on, [1, 2]);
 }
 
 /// The answer doesn't depend on the thread it runs on.
