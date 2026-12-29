@@ -2000,7 +2000,10 @@ fn asserted_in(
 /// whole store's, or, for a reader of some graphs (`own`), its own graphs': a reader by
 /// support reasons over them alone, and one who sees every inference is told nothing of a
 /// graph it can't read. One index lookup where the store never held `owl:imports`.
-fn unread_import(snapshot: &Snapshot, own: Option<&ReadableGraphs<'_>>) -> Option<String> {
+pub(crate) fn unread_import(
+    snapshot: &Snapshot,
+    own: Option<&ReadableGraphs<'_>>,
+) -> Option<String> {
     let first = |snapshot: &Snapshot| {
         let target = unread_imports(snapshot, own, &|| false).next()?;
         let name = snapshot.decode(target).map(|term| term.to_string());

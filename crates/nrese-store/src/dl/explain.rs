@@ -241,6 +241,32 @@ pub enum HeldBecause {
     Dl(Box<DlExplanation>),
 }
 
+/// Whether the rules know every justification that OWL 2 DL has of `statement`, which they
+/// derive. So it is for a membership in a class of the data's own, of a consistent ontology on
+/// the rules' route, read whole and without user rules: each part of it is on the route and
+/// consistent too, so the rules derive the membership from exactly the parts that entail it
+/// (theorem PR1, OWL 2 Profiles §4.3). Where no read has built the bounds of `snapshot` yet, the
+/// route is asked by building them, as the first query does.
+pub(crate) fn rules_know_every_reason(
+    store: &crate::StoreService,
+    snapshot: &Snapshot,
+    user_rules: bool,
+    [_, predicate, class]: [nrese_rdf::TermRef<'_>; 3],
+) -> bool {
+    use nrese_rdf::{TermRef::NamedNode, vocab::rdf};
+    let membership = matches!(predicate, NamedNode(p) if p == rdf::TYPE)
+        && matches!(class, NamedNode(c) if !nrese_owl::diagnostics::reserved_vocabulary(c.as_str()));
+    let task = store.dl_stop(None);
+    let stop = || task.reached();
+    membership
+        && !user_rules
+        && super::bounds::rules_prove(snapshot)
+        && super::query::unread_import(snapshot, None).is_none()
+        && super::bounds::holds_ill_typed(store, snapshot, &stop) == Some(false)
+        && matches!(super::bounds::view_until(store, snapshot, None, Some(&stop)),
+            Some(Ok(view)) if view.rules)
+}
+
 /// What an answer to `mode` can claim, noted in `status`, whoever gave it. Justifications may be
 /// missing where the rules' search was `cut`, and `under_dl`, where the rules know their own only
 /// and the engines look for one (which is all that `One` asks for). Each set given still entails
@@ -321,11 +347,11 @@ impl crate::StoreService {
         use crate::StoreError::Incomplete;
         scope.require_explanation_access()?;
         let program = program.into();
-        let (under_dl, _) = self.dl().mode_of(&program);
+        let dl @ (under_dl, _) = self.dl().mode_of(&program);
         let snapshot = self.explanation_snapshot();
         let by_rules = match justify {
             Some(mode) => self
-                .justify_statement_at(&snapshot, under_dl, program, statement, mode)
+                .justify_statement_at(&snapshot, dl, program, statement, mode)
                 .map(|found| found.map(|sets| HeldBecause::Justified(Box::new(sets)))),
             None => self
                 .explain_statement_at(&snapshot, program, statement)

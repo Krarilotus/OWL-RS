@@ -4214,8 +4214,9 @@ impl StoreService {
     /// minimal sets of asserted statements it follows from, as `mode` asks
     /// ([`crate::reasoning::justify_fact`]). `None` if the rules don't hold it;
     /// [`StoreError::Incomplete`] if they do and the search found none within its limits. Under
-    /// `owl2-dl` OWL 2 DL may have justifications the rules don't know, so only [`One`] can be
-    /// complete. `Core` and `Union` aren't sound there, nor where a limit cut the search. Whether
+    /// `owl2-dl` OWL 2 DL may have justifications the rules don't know: only [`One`] can be
+    /// complete then, and `Core` and `Union` aren't sound; nor where a limit cut the search. Of a
+    /// membership on the rules' route they know every one (`rules_know_every_reason`). Whether
     /// OWL 2 DL entails the statement is [`Self::explain_held`]'s to say.
     /// Requires a grant to read every graph.
     ///
@@ -4229,16 +4230,17 @@ impl StoreService {
     ) -> StoreResult<Option<StatementJustification>> {
         scope.require_explanation_access()?;
         let program = program.into();
-        let (under_dl, _) = self.dl().mode_of(&program);
+        let dl = self.dl().mode_of(&program);
         let snapshot = self.explanation_snapshot();
-        self.justify_statement_at(&snapshot, under_dl, program, statement, mode)
+        self.justify_statement_at(&snapshot, dl, program, statement, mode)
     }
 
-    /// [`Self::justify_statement`] at `snapshot`, for a reader of every graph.
+    /// [`Self::justify_statement`] at `snapshot`, for a reader of every graph; whether the
+    /// statement is asked under `owl2-dl`, and beside user rules.
     pub(crate) fn justify_statement_at(
         &self,
         snapshot: &Snapshot,
-        under_dl: bool,
+        (under_dl, user_rules): (bool, bool),
         program: nrese_reasoner::RuleProgram,
         statement: [nrese_rdf::TermRef<'_>; 3],
         mode: crate::reasoning::JustificationMode,
@@ -4256,8 +4258,12 @@ impl StoreService {
         let found = (found.transpose())
             .map_err(|exhausted| self.unexplained(snapshot, regime, exhausted))?;
         Ok(found.map(|answer| {
+            use crate::dl::explain::{limit_claim, rules_know_every_reason};
             let mut status = nrese_sparql::Completeness::under(regime);
-            crate::dl::explain::limit_claim(&mut status, mode, !answer.complete, under_dl);
+            let under_dl = under_dl
+                && mode != crate::reasoning::JustificationMode::One
+                && !rules_know_every_reason(self, snapshot, user_rules, statement);
+            limit_claim(&mut status, mode, !answer.complete, under_dl);
             let claim = self.assess(
                 Revision::Committed(snapshot),
                 Evidence::Service {
