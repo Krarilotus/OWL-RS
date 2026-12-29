@@ -279,6 +279,10 @@ reading, still fails.
   is wrong on either side, and the head is only ever held to `check`. The verdict names each case held
   to an own count, with both. Never for a query's rows, whose times would be of different work, and
   never in a paired look, whose two trees must count alike.
+- *Not reported.* What a release's own tools don't print at all is declared once, at the release
+  (`UNREPORTED`, [suite/suitekit/cases.py](suite/suitekit/cases.py)). Its value must then be missing, its time is
+  compared as any other, and the verdict says "not checked", with the path and the reason. A value that is missing
+  without a declaration fails on every side.
 - *Its cost.* A third side adds its share of the timed minutes; `release_gate.py jobs` prints it.
 
 The verdict also counts, over all parts, the catalogue's cases none of them planned ("Not planned"),
