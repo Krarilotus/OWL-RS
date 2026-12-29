@@ -226,8 +226,12 @@ fn a_store_whose_removal_waits_isnt_opened() {
     drop(store);
     let root = dir.path().join("repositories");
     std::fs::File::create(crate::removal::mark_path(&root, ID)).unwrap();
-    let long = crate::StoreService::new(crate::StoreConfig::on_disk(root.join("a".repeat(250))));
-    assert!(long.is_ok(), "a name too long for a mark: {:?}", long.err());
+    #[cfg(unix)] // On Windows a store's path this long fails before any mark, as it did before.
+    if let Err(error) =
+        crate::StoreService::new(crate::StoreConfig::on_disk(root.join("a".repeat(250))))
+    {
+        panic!("a name too long for a mark: {error}");
+    }
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join(ID), dir.path().join("link")).unwrap();
     for path in [root.join(ID), dir.path().join("link")]
