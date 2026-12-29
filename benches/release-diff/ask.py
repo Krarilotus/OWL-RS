@@ -102,6 +102,9 @@ class Server(server.Server):
         return {"word": "accepted", "rows": []} if status in (200, 201, 204) else failed(status, body)
 
     def ask(self, ask, text):
+        if "update" in ask:
+            status, _, body = self.send("POST", f"{self.api}/update", text, {"Content-Type": "application/sparql-update"})
+            return {"word": "accepted", "rows": []} if status in (200, 201, 204) else failed(status, body)
         if text:
             status, headers, body = self.send("POST", f"{self.api}/query", text.replace("@HERE@", f"{self.base}{self.api}"), {
                 "Content-Type": "application/sparql-query", "Accept": "application/sparql-results+json"})
@@ -125,7 +128,7 @@ class Server(server.Server):
                 told[ask["id"]] = again
                 break
             planted = ask.get("planted") if self.arm.startswith("candidate") else None
-            told[ask["id"]] = answer = self.ask(ask, planted or ask.get("query"))
+            told[ask["id"]] = answer = self.ask(ask, planted or ask.get("query") or ask.get("update"))
             here, held = self.api, [(self.api, ask["direct"], "not as asked directly")] if "direct" in ask else []
             for api, text, apart in held + ([(self.beside, ask["query"], "not as loaded at once")] if self.beside else []):
                 if answer["word"].startswith(("refused", "the ", "no answer", "unreadable")):
@@ -144,7 +147,7 @@ class Server(server.Server):
     def tell_late(self, case, told, others):
         """`told` with what was late here, and not on every server, asked once more: a busy host isn't a loss."""
         late = [i for i, a in told.items() if a["word"] == LATE and any(o.get(i) != a for o in others)]
-        if "load" in late:
+        if "load" in late or late and any("update" in a for a in case["asks"]):  # a write is a part of what comes after it
             return self.tell(case)
         again = self.tell({**case, "asks": [a for a in case["asks"] if a["id"] in late]}) if late else {}
         return told | {i: a for i, a in again.items() if i in late or a["word"] == ENDED}

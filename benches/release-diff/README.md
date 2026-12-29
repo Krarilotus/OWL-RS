@@ -48,7 +48,7 @@ reason. `fleet results SET-answers` has its report.txt, differences.tsv and answ
 |---|---|---|---|
 | `plain/dump`, `union/dump`, `owl2-rl/dump`, `owl2-ql/dump` | the random data sets of the differential tests ([the dump](../oracle/README.md)); under `union` in two named graphs; under a regime with a few schema statements | reasoning off, off with the union default graph, `owl2-rl`, `owl2-ql` | the tests' random queries |
 | `plain/service` | the same | reasoning off | each query through `SERVICE` to the server itself, held against its own direct answer; its word is compared too |
-| `plain/witness`, `owl2-ql/witness` | a small store each, in `known.toml` | reasoning off, `owl2-ql` | single questions beside the drawn ones |
+| `MODE/witness`, `MODE/witness-since-RELEASE` | a small store each, in `known.toml` | reasoning off, or any regime | single questions beside the drawn ones: what a `write` answers, then a `query`, then the store's `consistency`. Those of a repair say `since` which release has it, and aren't held against an earlier one |
 | `plain/replayed`, `owl2-rl/replayed` | the same by writes: some loaded, the rest inserted, other statements put in and taken out again; no `owl:inverseOf`, as OWL 2 has none for literals | reasoning off, `owl2-rl` | the same, also held against the same data loaded at once |
 | `plain/shipped` | the same as `plain/dump` | as shipped, in memory: only the port, the folder and the reasoning are given beside that | the same |
 | `MODE/grid` | every datatype in up to eight small stores: named, with a value, with an impossible one, beside a class hierarchy | `owl2-dl`, `owl2-rl`, `owl2-ql` | reads, the store's consistency; under `owl2-dl` also `/classification` and `/realisation`; `/explain` in the hierarchy stores |
@@ -63,7 +63,7 @@ The checkout that starts the job makes the cases, once for both sides. Whether a
   the question is left out and counted; above the limit in `known.toml` there is no verdict. A candidate that says anything
   else, answers in two ways itself, or never answers what the last release answered once, differs.
 - **LESS:** fewer rows, a weaker word (`complete`, `sound-only`, `unsound`), a refusal, an unreadable answer or an ended server
-  where there was an answer, fewer explanations or one that names more statements. **MORE** is the reverse, but a row
+  where there was an answer (a last release that ended itself has answered so), fewer explanations or one that names more statements. **MORE** is the reverse, but a row
   more only where the last release's answer says that some may be missing (`sound-only`) or was none: any other answer it contradicts,
   and one of the two is wrong. **OTHER** is that, or as many but other rows. LESS and OTHER need an entry.
 - **A server that ends right after an answer has ended on it,** or on the next question if it takes a moment. Where that is
